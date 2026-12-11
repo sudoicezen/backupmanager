@@ -1286,6 +1286,8 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    for mod in list(LOCAL_PLUGINS.values()):   # (your plugins' own checks — their mistakes never stop the Doctor)
+        out.extend(plugin_doctor_rows(mod, state))
     # the 📮 outbox carries every alert from a job root runs: when its watcher isn't running they never reach you (a
     # job saved while it couldn't be set up said so once; this says it until it's fixed)
     if state_has_root_jobs(state) and not DEMO:

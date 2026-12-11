@@ -1,8 +1,14 @@
     # ----- 🚀 first-backup guide: what → where → set that place up → which tool → how often → password → summary -----
     # (each step: ❓ Explain opens a short explanation (FB_LEARN), ‹ Back goes one step back; nothing is made until
     # the summary's "Create it")
-    def _firstrun_guide(self) -> None:
-        self._fb = {"host": socket.gethostname().split(".")[0] or "this-computer"}
+    def _firstrun_guide(self, preset: dict | None = None) -> None:
+        """preset (from a plugin, e.g. Immich): what to back up and the steps before each backup are decided —
+        the guide starts at "where" (step 1 is shown as decided)."""
+        self._fb = {"host": socket.gethostname().split(".")[0] or "this-computer", "preset": preset}
+        if preset:
+            self._fb.update(sources=list(preset["sources"]), home_all=False)
+            self._fb_where()
+            return
         self._fb_what()
 
     def _fb_form(self, step: int, title: str, fields: list[dict], on_ok, learn: str, back=None,
@@ -84,7 +90,11 @@
                 return
             {"drive": self._fb_drive, "folder": self._fb_folder, "ssh": self._fb_ssh, "b2": self._fb_b2,
              "s3": self._fb_s3, "consumer": self._fb_consumer, "remote": self._fb_remote}[v["kind"]]()
-        self._fb_form(2, "Where should the backup go?", fields, ok, "where", back=self._fb_what)
+        if self._fb.get("preset"):   # (what is decided by the plugin: said here)
+            fields.insert(0, {"kind": "note", "value": f"[b]{self._fb['preset']['title']}:[/b] "
+                                                      f"{self._fb['preset'].get('note', '')}"})
+        self._fb_form(2, "Where should the backup go?", fields, ok, "where",
+                      back=None if self._fb.get("preset") else self._fb_what)
 
     def _fb_inside_sources(self, path: str) -> bool:
         p = os.path.realpath(os.path.expanduser(path))
@@ -633,6 +643,12 @@
         if not job:
             self._result("🚀 First backup", False, "The job couldn't be created — see the status line.")
             return
+        if (fb.get("preset") or {}).get("pre_steps"):   # (a plugin's steps before each backup: e.g. a database dump)
+            job["pre_steps"] = list(fb["preset"]["pre_steps"])
+            ok_h, msg_h = install_pre_hook("restic" if engine == "restic" else engine, job)
+            save_state(self.state)
+            if not ok_h:
+                self.notify(f"⚠️ The steps before each backup weren't written: {msg_h}", severity="warning", timeout=12)
         log_activity("Setup", f"First-backup guide made {name} ({engine}): {', '.join(fb['sources'])} → {repo}")
         self._firstrun_after_create(job, name, engine)
 
@@ -641,9 +657,11 @@
         removed earlier: a typed password would replace the only key to its backups)."""
         names = taken_job_names(self.state)
         pw_of = lambda nm: RESTIC_SECRETS_DIR / (f"{nm}.pass" if engine == "restic" else f"{engine}-{nm}.pass")  # noqa: E731
-        name, n = "my-files", 2
+        base = re.sub(r"[^a-z0-9-]", "-", str((self._fb.get("preset") or {}).get("name") or "my-files").lower())[:30] \
+            or "my-files"
+        name, n = base, 2
         while name in names or pw_of(name).exists():
-            name, n = f"my-files-{n}", n + 1
+            name, n = f"{base}-{n}", n + 1
         return name
 
     def _firstrun_after_create(self, job: dict, name: str, engine: str) -> None:

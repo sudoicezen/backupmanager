@@ -50,6 +50,7 @@ lib/48_uninstall_share_syncthing.py	# --- 🧹 CLEAN UNINSTALL: remove everythin
 lib/49_virtual_machines.py	# --- 🖥 VIRTUAL MACHINES: which VMs there are, which job protects each, and how to get one back ---
 lib/50_first_backup_guide.py	# --- 🚀 FIRST-BACKUP GUIDE: what → where → set that place up → which engine → how often → password → summary ---
 lib/51_host_for_others.py	# --- 🏠 HOST BACKUPS FOR SOMEONE ELSE: a locked-down account here, and ONE script for their computer that pushes
+lib/52_local_plugins.py	# --- 🧩 YOUR OWN PLUGINS: .py files in ~/.config/backupmanager/plugins — loaded only once you approved that exact
 app/00_app_core.py	class BackupManagerApp(App):
 app/01_topbar_dependencies.py	    # --- dependency indicator (top bar) ---
 app/02_sync_jobs.py	    # --- SYNC JOBS (app side) ---
@@ -87,6 +88,7 @@ app/34_changed_files.py	    # ----- 🗂 changed files: originals & earlier vers
 app/35_locations_markers.py	    # ----- 📍 choose where a backup goes (point and click) -----
 app/36_first_backup_guide.py	    # ----- 🚀 first-backup guide: what → where → set that place up → which tool → how often → password → summary -----
 app/37_host_for_others.py	    # ----- 🏠 host backups for someone else: a locked-down account here + one script for their computer -----
+app/38_local_plugins.py	    # ----- 🧩 your own plugins: approve a file once (its exact SHA-256), then its actions are here -----
 main.py	def run_self_test() -> int:
 
 # Built modules: the pieces after '@module <name> <what it is>' go into modules/<name>.py (lib/ pieces first,

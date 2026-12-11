@@ -1580,6 +1580,7 @@ class BackupManagerApp(App):
                             "are checked against this version's SHA-256 fingerprints before they run.", classes="hint")
                 with Horizontal(classes="toolbar"):
                     yield Button("🚀 Guided Setup…", variant="primary", id="btn-mod-guided")
+                    yield Button("🧩 Your Own Plugins…", id="btn-mod-local")
                     yield Button("✅ Install / Turn On Selected", variant="success", id="btn-mod-install")
                     yield Button("⏸ Turn Off Selected", id="btn-mod-disable")
                     yield Button("🗑 Remove Selected (downloaded ones)", variant="error", id="btn-mod-remove")
@@ -1622,6 +1623,13 @@ class BackupManagerApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
+        # your own plugins: only for this screen app (never the background services — the uptime monitor, the 📮
+        # outbox — which must not depend on code you added), and only the files you approved, exactly as approved
+        if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+            probs = load_local_plugins(self.state)
+            if probs:
+                self.set_timer(2.0, lambda: self.notify("\n".join(probs) + "\n(🧩 Plugins › 🧩 Your Own Plugins)",
+                                                        title="Plugins not loaded", severity="warning", timeout=15))
         self.bm_session = session_info()
         if self.bm_session["remote"]:
             # The terminal window / tab title says it too.

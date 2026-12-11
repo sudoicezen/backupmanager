@@ -409,6 +409,13 @@ pick goes in the menu; change it any time under *🧩 Plugins › 🚀 Guided Se
 | `~/.config/systemd/user/backupmanager-cfgbak-*` | Scheduled config backup timers |
 | `~/.config/backupmanager/freeze-reports.log` | Diagnostics if the UI ever becomes unresponsive |
 
+## Your own plugins
+
+A plugin adds support for one more program or place — like the official **Immich** plugin, which backs up Immich's
+database and photos together. You (or your LLM) can write one: see **[PLUGINS.md](PLUGINS.md)** and the worked
+example `modules/plugin_immich.py`. Put the file in `~/.config/backupmanager/plugins/` and approve it under
+🧩 Plugins › 🧩 Your Own Plugins. It never loads by itself, and a changed file is asked about again.
+
 ## Safety notes
 
 - Sync jobs only run when both sides contain a `.sync` marker file, and backups only for marked
@@ -495,6 +502,55 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.177
+
+**🧩 Your own plugins.** A plugin adds support for one more program or place. Anyone can write one, or have their
+LLM write one, for their own computer.
+
+- **Where:** a plugin is one Python file in `~/.config/backupmanager/plugins/`.
+- **How it's trusted:**
+  - **It never loads by itself.** Under 🧩 Plugins › 🧩 Your Own Plugins you see what it says it is (read without
+    running it), where it is, and its first lines, and you approve it with a typed "I agree".
+  - **The approval is for that exact file.** If one byte changes, it isn't loaded until you approve it again.
+  - **A file anyone but you could change is refused.**
+  - **A plugin's mistakes are logged,** and never stop the app.
+- **How to write one:** [PLUGINS.md](PLUGINS.md) describes the contract (`PLUGIN`, `actions(app)`, `doctor_rows`), the
+  app's building blocks worth using, and the rules to keep. Point your LLM at it.
+- **Official plugins** (in this repository) are pinned by each version like the modules, and install without the
+  approval step.
+
+**📸 The first official plugin: Immich**, the worked example. It backs up Immich the way Immich's own docs say.
+- **What it finds:** your running Immich (Docker or Podman), its compose folder and `.env`.
+- **What it backs up together:**
+  - its **database**, dumped before every backup with `pg_dumpall`, the dump Immich's docs recommend;
+  - the photo folders that matter (`library`, `upload`, `profile`, `backups`). Thumbnails and transcoded video are
+    left out, since Immich makes them again.
+  - its `.env` and compose file;
+  - **which Immich version** made the backup, because a dump must go back into the same version.
+- **The rest:** where the backup goes, which tool, how often and the password are picked in the first-backup guide
+  you already know.
+- **Putting it back:** "♻️ How to put Immich back" gives the steps from Immich's docs.
+- **🩺 The Setup Doctor** says when Immich runs here but nothing backs up its database.
+- **Checked for real on every change (CI):** Immich's own Postgres image (the tag read from Immich's latest release)
+  gets 500 rows. The plugin's generated dump step runs, the dump is restored into a fresh database following the
+  plugin's restore steps, and all 500 rows come back.
+- **Next:** deploying Immich through the Docker plugin (optional).
+
+**Made safe in review, before release:**
+- **What you approve is what runs.**
+  - The whole file is shown, as plain text, before the question. Nothing in it can style itself out of sight.
+  - A file that sets PLUGIN more than once, or not at the top, is refused, so what it says it is can't differ from
+    what runs.
+- **Untrusting an official plugin sticks.** An official plugin from an older version is offered as an update.
+- **Plugins load only for the screen app,** never for the background services (the uptime monitor, the 📮 outbox).
+- **A plugin's bad Setup Doctor rows are dropped,** and can't break the Doctor.
+- **Immich:**
+  - it's found under Docker and Podman, also right after an image update;
+  - every compose file is kept;
+  - the restore steps use the names found here;
+  - the version recorded is the image's exact ID and version, not just a tag like "release";
+  - the search doesn't freeze the screen.
+
 ### 2026.12.10.176
 
 **🏠 Back Up Someone Else Here (Home):** a short guide for when this computer is the backup server, and someone you
@@ -679,61 +735,6 @@ couldn't be set up, and every alert was then dropped.
 ZFS refuses with "dataset is busy" (holds came in 2026.12.10.172). The app's own Roll back does this itself, and the
 README's safety notes say how. `tools/root-checks.sh` now does the same before its hand rollback. Its other 32 checks
 passed on real ZFS 2.2.2 and Btrfs 6.6.3, including the new two-replications checks.
-
-### 2026.12.10.172
-
-Data fixes from the focused review of features that hadn't run on a real system yet. Each was reviewed again before
-release. **Your job files are rewritten once** (you're asked when the app starts), so existing jobs get these fixes
-too. That includes setups with only replications or snapshot schedules, which weren't asked before.
-
-**Two replications of the same dataset or subvolume no longer delete each other's base.**
-- **The problem:** two copies of one dataset in different places (a common 3-2-1 setup) share the replication
-  snapshots here, and each job thinned all of them. Within hours one job took the other's last common snapshot. Then
-  ZFS refused to carry on (and suggested removing the copy there), and Btrfs sent a whole copy every run.
-- **ZFS now:**
-  - each job holds its own last base (`zfs hold`), and ZFS never destroys a held snapshot;
-  - many more bookmarks are kept (500; they're tiny), so a replication whose base snapshot went anyway carries on
-    from its bookmark instead of sending everything again;
-  - the app's own Destroy and Roll back let go of these holds on the snapshots involved, and say so;
-  - removing a replication or uninstalling lets go of its hold;
-  - if you delete replication snapshots by hand, release their holds first (`zfs holds`, `zfs release`).
-- **Btrfs now:**
-  - each job keeps its own list of what it sent, and the newest one each job sent is never thinned;
-  - the old shared list still counts for 30 days after it was last written, then it goes.
-- **Checks:** `tools/root-checks.sh` has new checks for this; they run as root, on test pools.
-
-**VM backups in snapshot mode (the VM keeps running), checked against a real throw-away VM:**
-- **Disks whose path has a space** are merged back after the backup. Before, the VM was left running on its backup
-  overlay, with no message.
-- **A failed merge** shows its reason in the backup's log and says what to run, instead of being thrown away.
-- **A snapshot file left from an earlier run** is named, with what to do. Before, the message wrongly said
-  "qcow2 / raw file disks only".
-- **A snapshot that finishes after its 5-minute timeout** is merged back too.
-- **The VM's saved definition** is no longer replaced while it runs on a backup snapshot (it would point at the
-  overlay).
-- **The overlay files (`*.bm-backup`)** are left out of the job that makes them, Backrest plans included. Only that
-  job: in any other backup, an overlay may hold a stuck VM's newest writes.
-- **The guest agent** is asked through `domfsinfo` (a raw agent command marks a VM "tainted" in libvirt's logs).
-- **The restore script** also brings back the base images a disk is built on (cloud images, linked clones). It puts
-  them back only where they're missing; one that's there is left alone, because other VMs may share it.
-
-**Kopia:**
-- **A new repository in a local folder that doesn't exist yet:** the folder is now made when you save the job, if
-  the folder it goes in exists. Before, the first run failed with "cannot connect".
-- **A folder that's missing when a backup runs** stays an error: it may be an unplugged disk.
-- **Changing a job's destination now really moves it there.** Before, its old connection stayed, and backups,
-  checks and restores quietly went on to the old repository.
-  - **How:** the connection file is named after the repository.
-  - **Existing jobs:** each keeps its connection, and Kopia's saved password with it, when the connection is to
-    exactly the same repository. Otherwise it connects afresh.
-- **The restore kit** finds the connection under either name, so a config backup from before this version
-  still works.
-- **Not run against a real Kopia here:** downloading Kopia was refused. The fixes follow Kopia's documented
-  behaviour.
-
-**Migrated Backrest plans thin only their own snapshots.** Their thinning, preview and drills filter by the plan's
-`plan:<id>` tag. Before, they used whichever tag came first; if that was Backrest's `created-by:` tag, every plan of
-that Backrest instance was thinned as one. A plan's root-owned pre-backup steps are also rewritten now with the rest.
 <!-- recent-changes:end -->
 
 ## License

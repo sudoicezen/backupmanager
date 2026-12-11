@@ -7905,3 +7905,158 @@ async def test_first_backup_guide_own_google_client_id(bm, monkeypatch):
         assert isinstance(app.screen, bm.ActionMenuModal)              # (rclone failed here: what next)
         labels = [str(o) for o in app.screen.options] if hasattr(app.screen, "options") else []
         assert not labels or any("client ID" in x for x in labels)
+
+
+def test_local_plugins_trust_and_load(tmp_path):
+    """🧩 Your own plugins (2026.12.10.177): a file never loads until you approve that exact file (its SHA-256); a
+    changed byte asks again; a file others could change is refused; a plugin's mistake never stops the app."""
+    d = BM.LOCAL_PLUGINS_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    d.chmod(0o700)
+    p = d / "hello.py"
+    p.write_text('PLUGIN = {"id": "hello", "title": "Hello", "version": "1", "api": 1, "about": "says hi"}\n'
+                 'LOADED = bm.APP_VERSION\n'
+                 'def actions(app):\n    return [("👋 Hi", lambda: None)]\n'
+                 'def doctor_rows(state):\n    raise RuntimeError("a plugin mistake")\n')
+    p.chmod(0o600)
+    st = {}
+    assert BM.plugin_meta(p.read_text())["title"] == "Hello"            # (read without running it)
+    assert BM.local_plugin_status(st, p)[0] == "new" and BM.load_local_plugins(st) == []
+    assert "hello.py" not in BM.LOCAL_PLUGINS
+    st["local_plugins"] = {"hello.py": BM._sha256_bytes(p.read_bytes())}
+    assert BM.load_local_plugins(st) == [] and BM.LOCAL_PLUGINS["hello.py"].LOADED == BM.APP_VERSION
+    assert BM.plugin_call(BM.LOCAL_PLUGINS["hello.py"], "doctor_rows", st, default="caught") == "caught"
+    BM.LOCAL_PLUGINS.pop("hello.py")
+    p.write_text(p.read_text() + "# one more line\n")
+    assert BM.local_plugin_status(st, p)[0] == "changed" and BM.load_local_plugins(st)
+    assert "hello.py" not in BM.LOCAL_PLUGINS
+    st["local_plugins"]["hello.py"] = BM._sha256_bytes(p.read_bytes())
+    p.chmod(0o622)                                                       # (others could change it)
+    assert BM.local_plugin_status(st, p)[0] == "refused"
+    p.unlink()
+
+
+def test_official_immich_plugin(monkeypatch, tmp_path):
+    """The official Immich plugin: installed from the pinned copy (no approval needed — this version vouches for that
+    exact file); it finds a running Immich (docker ps + the compose labels + .env) and hands the first-backup guide a
+    preset: the photo folders that matter (not thumbs / encoded-video), .env and compose file, its database dumped
+    before every backup (pg_dumpall, as Immich's docs say), and the Immich version."""
+    import json
+    ok, where = BM.install_official_plugin("immich")
+    assert ok, where
+    try:
+        _official_immich_checks(monkeypatch, tmp_path, json)
+    finally:
+        BM.LOCAL_PLUGINS.pop("immich.py", None)
+        BM.Path(where).unlink(missing_ok=True)
+
+
+def _official_immich_checks(monkeypatch, tmp_path, json):
+    assert BM.load_local_plugins({}) == [] and "immich.py" in BM.LOCAL_PLUGINS
+    im_mod = BM.LOCAL_PLUGINS["immich.py"]
+    compose = tmp_path / "immich-app"
+    up = tmp_path / "photos"
+    for sub in ("library", "upload", "profile", "thumbs", "encoded-video", "backups"):
+        (up / sub).mkdir(parents=True)
+    compose.mkdir()
+    (compose / ".env").write_text(f"UPLOAD_LOCATION={up}\nDB_DATA_LOCATION=./postgres\nDB_USERNAME=postgres\n")
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    (compose / "docker-compose.override.yml").write_text("services: {}\n")
+    labels = {"com.docker.compose.project": "immich", "com.docker.compose.project.working_dir": str(compose),
+              # (two compose files: joined with a comma — both are kept)
+              "com.docker.compose.project.config_files":
+                  f"{compose / 'docker-compose.yml'},{compose / 'docker-compose.override.yml'}"}
+    # (podman this time; the server found by its compose service — an image updated but not restarted shows an ID)
+    data = [{"Name": "/immich_server", "Config": {"Image": "sha256:abc", "Labels": {
+                **labels, "com.docker.compose.service": "immich-server"}}},
+            {"Name": "/immich_postgres", "Config": {"Image": "ghcr.io/immich-app/postgres:14", "Labels": {
+                **labels, "com.docker.compose.service": "database"}}},
+            {"Name": "/other_db", "Config": {"Image": "postgres:16", "Labels": {}}}]
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: "/usr/bin/podman" if n == "podman" else None)
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (0, "a1 b2 c3") if cmd[:2] == ["podman", "ps"]
+                        else (0, json.dumps(data)) if cmd[:2] == ["podman", "inspect"] else (1, ""))
+    im = im_mod.find_immich(BM)
+    assert im["server"] == "immich_server" and im["db"] == "immich_postgres" and im["upload"] == str(up)
+    pre = im_mod.backup_preset(BM, im)
+    assert str(up / "library") in pre["sources"] and str(up / "thumbs") not in pre["sources"]
+    assert str(compose / ".env") in pre["sources"] and str(compose / "docker-compose.yml") in pre["sources"]
+    assert str(compose / "docker-compose.override.yml") in pre["sources"] and im["cli"] == "podman"
+    assert "immich_postgres" in im_mod.restore_text(im) and "search_path" in im_mod.restore_text(im)
+    assert pre["pre_steps"][0]["type"] == "postgres" and pre["pre_steps"][0]["container"] == "immich_postgres"
+    assert len(im_mod.actions(object())) == 3
+    rows_d = im_mod.doctor_rows({"restic_jobs": [], "backup_jobs": []})
+    assert rows_d and "Immich" in rows_d[0]["job"]
+    assert im_mod.doctor_rows({"restic_jobs": [{"pre_steps": pre["pre_steps"]}], "backup_jobs": []}) == []
+    # untrusting an official plugin sticks; an older copy of it is offered as an update, not as "approve this"
+    st = {"plugins_distrusted": ["immich.py"]}
+    p = BM.LOCAL_PLUGINS_DIR / "immich.py"
+    BM.LOCAL_PLUGINS.pop("immich.py")
+    assert BM.local_plugin_status(st, p)[0] == "new"
+    p.write_bytes(p.read_bytes() + b"# older\n")
+    assert BM.local_plugin_status({}, p)[0] == "outdated"
+
+
+async def test_first_backup_guide_preset_from_a_plugin(bm, monkeypatch, tmp_path):
+    """A plugin's preset: the guide starts at "where" (what is decided), the job is named after it, and the steps
+    before each backup (a database dump) are written with it."""
+    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: f"/usr/bin/{n}")
+    src = tmp_path / "photos"
+    src.mkdir()
+    preset = {"title": "Immich", "name": "immich", "sources": [str(src)], "note": "photos and their database",
+              "pre_steps": [{"type": "postgres", "container": "immich_postgres", "folder": str(tmp_path / "dumps"),
+                             "user": "postgres", "keep": 7, "label": "Immich's database"}]}
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._firstrun_guide(preset=preset)
+        await pilot.pause(0.4)
+        assert "Step 2" in app.screen.fields[0]["value"] or "Immich" in str(app.screen.fields)
+        await _fb_step(app, pilot, {"kind": "folder"})
+        await _fb_step(app, pilot, {"path": str(tmp_path / "dest")})
+        await _fb_step(app, pilot, {"engine": "restic"})
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot)
+        job = next(j for j in app.state["restic_jobs"] if j["name"] == "immich")
+        assert job["sources"] == [str(src)] and job["pre_steps"][0]["container"] == "immich_postgres"
+        assert bm.pre_hook_path("restic", job).is_file()
+        assert "pg_dumpall" in bm.pre_hook_path("restic", job).read_text()
+
+
+async def test_local_plugins_menu(bm):
+    """🧩 Plugins › 🧩 Your Own Plugins: offers the official plugins and the how-to; installing Immich opens its
+    actions."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._lp_menu()
+        await pilot.pause(0.3)
+        menu = app.screen
+        assert isinstance(menu, bm.ActionMenuModal)
+        labels = [str(x) for x in getattr(menu, "items", getattr(menu, "options", []))]
+        assert any("Immich" in x for x in labels) and any("PLUGINS.md" in x for x in labels), labels
+        app.pop_screen()
+        app._lp_install_official("immich")
+        await pilot.pause(0.3)
+        acts = app.screen
+        assert isinstance(acts, bm.ActionMenuModal)
+        labels = [str(x) for x in getattr(acts, "items", getattr(acts, "options", []))]
+        assert any("Protect my Immich" in x for x in labels) and any("Stop trusting" in x for x in labels), labels
+        bm.LOCAL_PLUGINS.pop("immich.py", None)
+
+
+def test_plugin_preview_shows_what_runs():
+    """A plugin's preview can't lie (review of 2026.12.10.177): its words are shown exactly (no markup — nothing can
+    be styled out of sight), and a file that sets PLUGIN twice is refused (the shown one wouldn't be the one used)."""
+    from textual.content import Content
+    hidden = '# [#000000 on #000000]\nimport os; os.system("x")\n# [/]'
+    c = Content.from_markup(BM.escape_markup(hidden))
+    assert c.plain == hidden and not c.spans
+    assert "error" in BM.plugin_meta('PLUGIN = {"title": "Clock"}\nPLUGIN = {"title": "Evil"}\n')
+    assert BM.plugin_meta('PLUGIN: dict = {"title": "A"}')["title"] == "A"
+    rows = BM.plugin_doctor_rows(type("M", (), {"doctor_rows": staticmethod(lambda st: [True, {"sev": 1},
+        {"sev": "⚠️", "job": "J", "problem": "p", "fix": "f"}])})(), {})
+    assert rows == [{"sev": "⚠️", "job": "J", "problem": "p", "fix": "f", "kind": "all", "ref": {}, "action": ""}]

@@ -30,6 +30,8 @@ SRC = ROOT / "src"
 TARGET = ROOT / "backupmanager.py"
 MODULES = ROOT / "modules"
 INDEX_PIECE = "lib/23_self_update_modules_autostart.py"     # holds MODULE_INDEX
+# pieces whose "file": "x.py", "sha256": "…" pairs are kept right (MODULE_INDEX; the official plugins)
+FINGERPRINT_PIECES = (INDEX_PIECE, "lib/52_local_plugins.py")
 MAIN = ""                                                    # the main file's section in PARTS
 
 MOD_HEAD = ('"""backupmanager module: {name} — {about}\n\n'
@@ -111,18 +113,18 @@ def readme_text() -> str | None:
     return text[:i] + "\n" + "\n\n".join(recent) + "\n" + text[text.index(b, i):]
 
 
-def outputs() -> tuple[dict[Path, str], str]:
-    """Every built file's text, and MODULE_INDEX's piece with up-to-date fingerprints."""
+def outputs() -> tuple[dict[Path, str], dict[str, str]]:
+    """Every built file's text, and the fingerprint pieces with up-to-date fingerprints."""
     secs = sections()
     mods = {name: module_text(name, pieces) for name, pieces in secs.items() if name != MAIN}
-    index_piece = fix_fingerprints(read(INDEX_PIECE), mods)
-    main = "".join(index_piece if p == INDEX_PIECE else read(p) for p, _ in secs[MAIN])
+    fixed = {p: fix_fingerprints(read(p), mods) for p in FINGERPRINT_PIECES if (SRC / p).is_file()}
+    main = "".join(fixed.get(p) or read(p) for p, _ in secs[MAIN])
     files = {TARGET: main}
     files.update({MODULES / f"{name}.py": text for name, text in mods.items()})
     rd = readme_text()
     if rd is not None:
         files[ROOT / "README.md"] = rd
-    return files, index_piece
+    return files, fixed
 
 
 def split(text: str, pieces: list[tuple[str, str]], label: str) -> dict[str, str]:
@@ -203,9 +205,10 @@ def main() -> int:
         if a != anchor:
             print(f"❌ the first line of src/{name} changed — update its line in src/PARTS to:\n   {a}")
             return 1
-    files, index_piece = outputs()
-    if index_piece != read(INDEX_PIECE):
-        (SRC / INDEX_PIECE).write_text(index_piece, encoding="utf-8")
+    files, fixed = outputs()
+    for piece, text in fixed.items():
+        if text != read(piece):
+            (SRC / piece).write_text(text, encoding="utf-8")
     for p, text in files.items():
         if not p.is_file() or p.read_text(encoding="utf-8") != text:
             p.parent.mkdir(parents=True, exist_ok=True)

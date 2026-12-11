@@ -60,6 +60,8 @@ jobs:
         run: cd tests && ../.venv-tests/bin/python -m pytest -q -p no:cacheprovider --timeout=600 -rfs test_real_runs.py
       - name: Root checks (throw-away pools and filesystems made from files)
         run: sudo bash tools/root-checks.sh
+      - name: Immich plugin — its database dump and restore, with Immich's own Postgres image
+        run: bash tools/immich-check.sh
   python-versions:
     # the oldest and newest Python the app supports (3.10 is the minimum; distros ship 3.10 to 3.14)
     if: github.event_name != 'schedule'

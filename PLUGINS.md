@@ -1,0 +1,81 @@
+# Writing a backupmanager plugin
+
+A plugin adds what this utility does for one more program or place — "back up Immich right", "dump this app's
+database before each backup", "check that X is protected" — on top of the app's own building blocks. You (or your
+LLM) can write one for your own computer. **Read `modules/plugin_immich.py` first: it's the worked example.**
+
+## Where it goes, and how it's trusted
+
+- A plugin is one Python file: `~/.config/backupmanager/plugins/<name>.py`.
+- It **never loads by itself**. 🧩 Plugins › 🧩 Your Own Plugins shows it; you open it, read what it says it is
+  (its `PLUGIN = {...}`, read without running it) and its first lines, and approve it with a typed "I agree".
+- The approval is for **that exact file** (its SHA-256). Change one byte and it isn't loaded until you approve it
+  again — so nothing can slip new code into a plugin you trusted.
+- A file (or folder) anyone but you could change is refused.
+- A plugin runs inside the app with **your** rights. It gets root only the way the app does: commands shown in a
+  terminal and confirmed with sudo there.
+- Official plugins (in this repository's `modules/plugin_*.py`) are pinned by this version of the app, like the
+  modules, and install without the approval step.
+
+## The contract
+
+```python
+PLUGIN = {                      # plain values only (it's read without running the file)
+    "id": "myapp",              # short, unique
+    "title": "My App",          # shown in the menu
+    "version": "1",
+    "api": 1,                   # the contract version this file was written for
+    "about": "One or two plain sentences: what it does for the user.",
+}
+
+def actions(app) -> list:       # menu entries under 🧩 Your Own Plugins › <title>
+    return [("📸 Do the thing", lambda: do_the_thing(app))]
+
+def doctor_rows(state) -> list: # optional: rows for 🩺 Setup Doctor
+    return [{"sev": "⚠️", "job": "My App", "problem": "what's wrong, plainly",
+             "fix": "where to fix it", "kind": "all", "ref": {}, "action": ""}]
+```
+
+The loader gives the file a global **`bm`**: the app's own module. Everything below is reached through it
+(`bm.shutil`, `bm.Path`, `bm._run_quiet(...)`). A plugin's mistakes are caught and logged (📜 Activity); they never
+stop the app.
+
+## Building blocks worth using (don't rebuild these)
+
+| What | How |
+|---|---|
+| Run a command quietly (timeout, no crash) | `rc, out = bm._run_quiet([...], timeout=20)` |
+| Show a message / text / result | `app.notify(...)`, `app._show_text(title, text)`, `app._result(title, ok, text)` |
+| A form (inputs, selects, checkboxes, ❓ buttons) | `app.push_screen(bm.FormModal(title, fields, "OK", "primary", validate), done)` |
+| A pick-one menu | `app._menu_fns(title, [(label, fn), …])` |
+| Ask before something destructive | `app._confirm(title, text, "Do it", fn, "error")` (red = typed "I agree") |
+| Root commands the user sees and confirms | `app._run_terminal_steps([["sudo", …]], "what this does")` |
+| **Make a backup job, guided** (where, tool, schedule, password) | `app._firstrun_guide(preset={...})` — see below |
+| Steps before each backup | job `pre_steps`: `{"type": "postgres"\|"mysql", "container", "folder", "user", "keep"}`, `{"type": "command", "command"}`, `{"type": "quiesce", "containers"}`, … |
+| Settings (persisted) | `app.state` + `bm.save_state(app.state)` |
+| A note in the activity log | `bm.log_activity("My App", "what happened")` (never a password) |
+
+**The preset** — what a plugin usually wants: it decides *what* is backed up and *what runs first*; the user picks
+where it goes, which tool, how often and the password in the first-backup guide they already know:
+
+```python
+app._firstrun_guide(preset={
+    "title": "Immich", "name": "immich",                 # the job is called immich (immich-2, …)
+    "sources": ["/srv/immich/library", "/home/alex/immich-db-dumps"],
+    "note": "what's in it, in one sentence (shown on the 'where' step)",
+    "pre_steps": [{"type": "postgres", "container": "immich_postgres", "folder": "/home/alex/immich-db-dumps",
+                   "user": "postgres", "keep": 7, "label": "Immich's database"}],
+})
+```
+
+## Rules the app keeps — keep them in your plugin
+
+- **The user's data and secrets come first.** Never put a password, key or token on a command line (`ps` shows it to
+  every user) or in the activity log; use files only you can read, or stdin/env.
+- **Never change what the user didn't ask for**: firewall rules, other jobs, system files — warn, offer, and let them
+  say yes.
+- **Destructive = typed "I agree"** (`_confirm(..., "error")`), with what will be lost said plainly.
+- **Guide, don't own**: what you set up should be plain scripts / units the user can read and run without the app.
+- **Plain words** in everything the user reads: say what a thing does, not what it's like.
+- **Check facts against the program's own docs**, and say in your plugin's `__doc__` which page you followed and
+  that versions change (Immich's backup steps changed in 2.5).

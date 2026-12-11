@@ -409,6 +409,9 @@
         if bid == "btn-mod-guided":
             self._guided_setup()
             return True
+        if bid == "btn-mod-local":
+            self._lp_menu()
+            return True
         if bid not in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove", "btn-mod-refresh"):
             return False
         if bid == "btn-mod-refresh":

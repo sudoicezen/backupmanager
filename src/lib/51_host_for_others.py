@@ -214,7 +214,7 @@ if [ "$METHOD" = backup ]; then
 else
     for f in "${{FOLDERS[@]}}"; do
         # (named after its whole path — two folders called Documents never land in the same place there)
-        rel="${{f#$HOME/}}"; rel="${{rel#/}}"; name="${{rel//\//__}}"
+        rel="${{f#$HOME/}}"; rel="${{rel#/}}"; name="${{rel//\\//__}}"
         rsync -a --delete --partial -e "$SSH" "$f/" "$ACCT@$HOST:$name/" || exit 1
     done
 fi

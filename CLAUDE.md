@@ -160,6 +160,16 @@ to run or restore their backups.
 - Plugins: `PLUGINS` in `src/lib/02_catalog_plugins_dependencies.py` (each has `group` + `goal` for the 🚀
   Guided Setup, `tools` for auto-detection). New areas → new plugin; core pages stay always on.
 
+## Your own plugins (decided 2026-12-11)
+
+- Anyone may load their OWN plugins: `~/.config/backupmanager/plugins/*.py`, loaded only after the user approved that
+  exact file (SHA-256 in state `local_plugins`; a changed file asks again; a file others could write is refused).
+  Code: `src/lib/52_local_plugins.py`, `src/app/38_local_plugins.py`; the contract is in `PLUGINS.md` (keep it in step).
+- Official plugins: `modules/plugin_*.py`, pinned in `OFFICIAL_PLUGINS` (tools/build.py keeps the fingerprint right,
+  like MODULE_INDEX); installing one needs no approval. `modules/plugin_immich.py` is the reference example.
+- A plugin decides what's backed up and what runs first; the user picks the rest in the first-backup guide:
+  `app._firstrun_guide(preset={...})`.
+
 ## Big features (where to look)
 
 - Practice lab (throw-away libvirt VMs; built into `modules/vmlab.py`): `src/lib/44_practice_lab.py` (cloud-init, packages, apt cache on

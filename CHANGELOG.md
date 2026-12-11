@@ -4,6 +4,55 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.177
+
+**🧩 Your own plugins.** A plugin adds support for one more program or place. Anyone can write one, or have their
+LLM write one, for their own computer.
+
+- **Where:** a plugin is one Python file in `~/.config/backupmanager/plugins/`.
+- **How it's trusted:**
+  - **It never loads by itself.** Under 🧩 Plugins › 🧩 Your Own Plugins you see what it says it is (read without
+    running it), where it is, and its first lines, and you approve it with a typed "I agree".
+  - **The approval is for that exact file.** If one byte changes, it isn't loaded until you approve it again.
+  - **A file anyone but you could change is refused.**
+  - **A plugin's mistakes are logged,** and never stop the app.
+- **How to write one:** [PLUGINS.md](PLUGINS.md) describes the contract (`PLUGIN`, `actions(app)`, `doctor_rows`), the
+  app's building blocks worth using, and the rules to keep. Point your LLM at it.
+- **Official plugins** (in this repository) are pinned by each version like the modules, and install without the
+  approval step.
+
+**📸 The first official plugin: Immich**, the worked example. It backs up Immich the way Immich's own docs say.
+- **What it finds:** your running Immich (Docker or Podman), its compose folder and `.env`.
+- **What it backs up together:**
+  - its **database**, dumped before every backup with `pg_dumpall`, the dump Immich's docs recommend;
+  - the photo folders that matter (`library`, `upload`, `profile`, `backups`). Thumbnails and transcoded video are
+    left out, since Immich makes them again.
+  - its `.env` and compose file;
+  - **which Immich version** made the backup, because a dump must go back into the same version.
+- **The rest:** where the backup goes, which tool, how often and the password are picked in the first-backup guide
+  you already know.
+- **Putting it back:** "♻️ How to put Immich back" gives the steps from Immich's docs.
+- **🩺 The Setup Doctor** says when Immich runs here but nothing backs up its database.
+- **Checked for real on every change (CI):** Immich's own Postgres image (the tag read from Immich's latest release)
+  gets 500 rows. The plugin's generated dump step runs, the dump is restored into a fresh database following the
+  plugin's restore steps, and all 500 rows come back.
+- **Next:** deploying Immich through the Docker plugin (optional).
+
+**Made safe in review, before release:**
+- **What you approve is what runs.**
+  - The whole file is shown, as plain text, before the question. Nothing in it can style itself out of sight.
+  - A file that sets PLUGIN more than once, or not at the top, is refused, so what it says it is can't differ from
+    what runs.
+- **Untrusting an official plugin sticks.** An official plugin from an older version is offered as an update.
+- **Plugins load only for the screen app,** never for the background services (the uptime monitor, the 📮 outbox).
+- **A plugin's bad Setup Doctor rows are dropped,** and can't break the Doctor.
+- **Immich:**
+  - it's found under Docker and Podman, also right after an image update;
+  - every compose file is kept;
+  - the restore steps use the names found here;
+  - the version recorded is the image's exact ID and version, not just a tag like "release";
+  - the search doesn't freeze the screen.
+
 ### 2026.12.10.176
 
 **🏠 Back Up Someone Else Here (Home):** a short guide for when this computer is the backup server, and someone you

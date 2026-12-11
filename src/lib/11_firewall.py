@@ -225,9 +225,12 @@ def get_restic_timer_status(slug: str) -> dict:
     service_name = f"restic-backup-{slug}.service"
     timer_path = SYSTEMD_USER_DIR / timer_name
     installed = timer_path.exists()
-    _, timer_active = run_systemctl_user("is-active", timer_name)
-    _, timer_enabled = run_systemctl_user("is-enabled", timer_name)
-    _, svc_active = run_systemctl_user("is-active", service_name)
+    # (one systemctl call, not three: this runs for every job each time the page is refreshed)
+    _ok, out = run_systemctl_user("show", "-p", "ActiveState,UnitFileState", "--", timer_name, service_name)
+    blocks = [dict(line.split("=", 1) for line in b.splitlines() if "=" in line) for b in out.split("\n\n")]
+    tm, sv = (blocks + [{}, {}])[:2]
+    timer_active, timer_enabled = tm.get("ActiveState", ""), tm.get("UnitFileState", "")
+    svc_active = sv.get("ActiveState", "")
     return {
         "installed": installed,
         "timer_name": timer_name,

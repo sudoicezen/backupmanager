@@ -4,6 +4,51 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.186
+
+**Easier for someone new to Linux** (the review's ease-of-use findings).
+- **Esc closes windows:** forms, text windows, the folder picker and the "programs needed" window. A form you've
+  typed in asks first ("Press Esc again to close without saving"), so a stray key never loses your typing.
+- **Enter in a text box presses OK.** A form never starts on a tick box, so Enter on the first-backup guide's first
+  step no longer unticks "My whole home folder".
+- **Home page:**
+  - Plain words first: "Back up your files, get them back, and know they're safe", then three steps.
+  - The old "typical first run" pointed to menu entries that no longer exist. It's gone.
+  - The duplicate 🎨 Theme button is gone (it's in the top bar).
+  - The health line tells one story: "all fine" never sits next to a red mark any more. What isn't protected yet
+    is said as such, with where to look.
+- **"↩ Bring Back a Removed Job"** is the new name for "♻ Restore Deleted", which brought back removed *jobs*, not
+  files. It sat next to getting files back, where someone looking for a lost file would pick it. It's now in the
+  Backups overview part of the menu.
+- **Schedules in plain words:** "every day at 1:30" and "Sundays at 3:00", not "*-*-* 01:30:00". The Restic
+  table's headings say "Job" and "Keeps", not "Job Slug" and "Retention (D/W/M)".
+- **First-backup guide:**
+  - Cloud storage without rclone offers to install it right there and keeps your answers. It used to send you to a
+    "🔧 Tools" menu that doesn't exist, and throw your answers away.
+  - The tool it set up is turned on quietly. No "this plugin is off" question right after your first backup.
+- **Small terminals (80x24):** the first-run window's list scrolls, so its buttons stay on the screen.
+- **Esc in a guide asks first:** a step of the first-backup guide, and its password step, always ask before Esc
+  closes them. Closing a step ends the guide, and your earlier answers with it. The folder picker asks too once
+  you've ticked folders.
+- **The home line never says "ran fine"** for a job that hasn't run yet or is switched off.
+- **Removed Jobs:** "↩ Bring Back" on its page too, with a pointer to ♻️ Get a File Back for lost files. Choosing
+  it from ≡ Actions no longer asks "which row?" first: it's a whole-page action.
+- **More schedules in plain words:** "every 6 hours", "every 3 days at 2:00", and jobs whose timer is off.
+
+**Lighter on the computer** (the review's speed findings — they count most on a Raspberry Pi):
+- **The Health page** ran an rclone command on the screen's own thread every second when there were no SSH hosts:
+  now it looks once.
+- **Fewer systemctl calls:**
+  - Each backup job's timer is checked with one call instead of three, each time a page refreshes.
+  - "What's running right now" is asked once every few seconds and shared. The badge, Home and the backup pages
+    each used to ask on their own, every 2–4 seconds.
+- **/etc/os-release is read once,** not about 40 times on every page switch.
+- **Installing an official add-on** that has to be downloaded runs in the background, so the screen doesn't
+  freeze on a slow line.
+- **Live Logs** doesn't follow the whole computer's journal when there are no jobs yet. That was everything else on
+  the computer (sudo's lines too, with their commands), and work in the background for nothing.
+
+
 ### 2026.12.10.185
 
 **🔑 The password the first-backup guide makes is saved somewhere else before the guide finishes** (found in the

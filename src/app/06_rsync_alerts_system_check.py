@@ -14,7 +14,7 @@
                 yield Button("▶ Run Now", variant="primary", id="btn-rs-run")
                 yield Button("🗑 Remove", variant="error", id="btn-rs-del")
                 yield Button("🧷 .sync Markers of the Job…", id="btn-rs-markers")
-                yield Button("♻ Restore Deleted…", id="btn-trash-open-rsync")
+                yield Button("↩ Bring Back a Removed Job…", id="btn-trash-open-rsync")
                 yield Button("🔄 Refresh", id="btn-rs-refresh")
             yield DataTable(id="rs-table")
 

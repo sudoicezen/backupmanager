@@ -8601,3 +8601,91 @@ async def test_first_backup_guide_password_is_saved_elsewhere(bm, monkeypatch, t
         app.state["restic_jobs"].remove(job)
         assert not [r for r in bm.doctor_checks(app.state) if str(r.get("action", "")).startswith("pwsaved:")]
         await close_popups(app, pilot)
+
+
+async def test_escape_closes_dialogs_but_never_loses_typing(bm):
+    """Review of 2026.12.10.183 (#33): Esc did nothing in most dialogs, and Enter on the guide's first step unticked
+    the recommended choice. Now Esc closes a form — once something was typed, the first Esc asks first — Enter in a
+    text box presses OK, and a form never starts focused on a tick box."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        got = []
+        app.push_screen(bm.FormModal("t", [{"kind": "input", "id": "a", "label": "A", "value": ""}]), got.append)
+        await pilot.pause(0.3)
+        await pilot.press("escape")                                   # (untouched: closes at once)
+        await pilot.pause(0.2)
+        assert got == [None] and len(app.screen_stack) == 1
+        app.push_screen(bm.FormModal("t", [{"kind": "input", "id": "a", "label": "A", "value": ""}]), got.append)
+        await pilot.pause(0.3)
+        app.screen.query_one("#f-a").value = "typed"
+        await pilot.press("escape")                                   # (typed: asks first)
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, bm.FormModal)
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert got == [None, None]
+        app.push_screen(bm.FormModal("t", [{"kind": "input", "id": "a", "label": "A", "value": "x"}]), got.append)
+        await pilot.pause(0.3)
+        app.screen.query_one("#f-a").focus()
+        await pilot.press("enter")                                    # (Enter in a text box: OK)
+        await pilot.pause(0.3)
+        assert got[-1] == {"a": "x"}
+        app.push_screen(bm.FormModal("t", [{"kind": "checkbox", "id": "c", "label": "C", "value": True}]), got.append)
+        await pilot.pause(0.4)
+        assert not isinstance(app.screen.focused, bm.Checkbox)        # (Enter never unticks the default)
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert got[-1] == {"c": True}
+        app._show_text("📦 x", "text")
+        await pilot.pause(0.3)
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert len(app.screen_stack) == 1
+
+
+async def test_small_terminal_first_screen_keeps_its_buttons(bm):
+    """Review of 2026.12.10.183 (#34): at 80x24 the first-run Guided Setup showed only tick boxes — its title and
+    both buttons were off the screen. The list now scrolls; the buttons stay in view."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        items = [(f"Item number {i} with a long description of what it does", str(i)) for i in range(30)]
+        app.push_screen(bm.JobChecklistModal("👋 Welcome! " + "A long title " * 3, items,
+                                             hint="A hint that explains things. " * 6, ok_label="✅ Set Up My Menu",
+                                             all_label=None))
+        await pilot.pause(0.5)
+        b = app.screen.query_one("#jc-run")
+        assert 0 <= b.region.y and b.region.y + b.region.height <= 24, b.region
+
+
+def test_schedule_words_covers_the_apps_own_schedules():
+    """Review of 2026.12.10.186: the schedules the app itself writes, in plain words — never a wrong one."""
+    w = BM.schedule_words
+    assert w("*-*-* 01:30:00") == "every day at 1:30" and w("Sun *-*-* 03:00:00") == "Sundays at 3:00"
+    assert w("*-*-* 00/6:00:00") == "every 6 hours" and w("*-*-01/3 02:00:00") == "every 3 days at 2:00"
+    assert w("*-*-* 02:00:00 ⏸ timer off") == "every day at 2:00 ⏸ timer off"
+    assert w("Mon *-*-1 3:00:00") == "Mon *-*-1 3:00:00"          # (a weekday AND a day: as written, not half of it)
+    assert w("*:0/0") == "*:0/0" and w("*-*-02 04:00") == "every month on the 2nd at 4:00"
+    assert w(None) == "—" and w("manual") == "manual"
+    for preset in getattr(BM, "SCHEDULE_PRESETS", {}).values() if isinstance(getattr(BM, "SCHEDULE_PRESETS", None), dict) else []:
+        assert w(preset)                                              # (never empty, never a crash)
+
+
+async def test_guide_step_esc_asks_before_ending_the_guide(bm):
+    """Review of 2026.12.10.186: one Esc on a later step of the first-backup guide ended it and lost every answer.
+    A guide's step (and the password step) always asks first."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, bm.FormModal)                   # (asked, still there)
+        await pilot.press("escape")
+        await pilot.pause(0.3)
+        assert not isinstance(app.screen, bm.FormModal)

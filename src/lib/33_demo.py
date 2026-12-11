@@ -77,6 +77,10 @@ def demo_answer(cmd) -> tuple[int, str]:
                        f" {vms[name][1]}   disk     vda      {vms[name][2]}\n file   cdrom    sda      -\n")
         return 0, ""
     if p == "systemctl":
+        if "show" in rest and "ActiveState,UnitFileState" in rest:   # (a job's timer + service, in one call)
+            units = rest[rest.index("--") + 1:] if "--" in rest else []
+            return 0, "\n\n".join("ActiveState=active\nUnitFileState=enabled" if u.endswith(".timer") else
+                                   "ActiveState=inactive\nUnitFileState=static" for u in units) + "\n"
         if "is-active" in rest:
             return 0, "active\n"
         if "is-enabled" in rest:

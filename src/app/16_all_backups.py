@@ -9,7 +9,7 @@
         t.clear()
         for r in rows:
             where = r["where"][0] + (f"  (+{len(r['where']) - 1} more)" if len(r["where"]) > 1 else "")
-            t.add_row("…", r["name"], r["tool"], r["what"][:40], where[:48], r["schedule"], "…")
+            t.add_row("…", r["name"], r["tool"], r["what"][:40], where[:48], schedule_words(r["schedule"]), "…")
         if not rows:
             t.add_row("", "No backups yet — ➕ New Backup", "", "", "", "", "")
         try:

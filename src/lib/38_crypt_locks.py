@@ -287,7 +287,7 @@ def repo_activity(state: dict, repos: set[str], skip_task: str = "") -> list[dic
         if out[-1]["pid"]:
             task_pids.add(out[-1]["pid"])
     try:
-        for u in running_backup_units(state):
+        for u in running_backup_units(state, max_age=0):   # (before a risky action: always a fresh look)
             kind = u.get("kind")
             job = None
             if kind in ("restic", "borg", "kopia", "tar"):

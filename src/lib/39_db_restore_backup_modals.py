@@ -779,6 +779,11 @@ class BackupProgressModal(ModalScreen[None]):
 
 
 class ResticSnapshotsModal(ModalScreen[None]):
+    BINDINGS = [Binding("escape", "close_text", "Close", show=False)]
+
+    def action_close_text(self) -> None:
+        self.dismiss(None)
+
     def __init__(self, job_name: str, output_text: str):
         super().__init__()
         self.job_name = job_name
@@ -786,7 +791,7 @@ class ResticSnapshotsModal(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
-            yield Label(f"📦 {self.job_name}", classes="modal-title")
+            yield Label(self.job_name, classes="modal-title")     # (the caller's title has its own icon)
             yield TextArea(self.output_text, read_only=True, id="snap-text")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Close", variant="primary", id="close")
@@ -890,6 +895,11 @@ class StaleMountsModal(ModalScreen[str | None]):
 
 
 class DependencyModal(ModalScreen[list[list[str]] | None]):
+    BINDINGS = [Binding("escape", "skip_deps", "Not now", show=False)]
+
+    def action_skip_deps(self) -> None:
+        self.dismiss(None)
+
     def __init__(
         self,
         missing: list[dict],

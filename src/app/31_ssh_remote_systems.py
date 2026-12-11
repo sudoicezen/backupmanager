@@ -471,6 +471,7 @@
             t.cursor_type = "row"
 
     def refresh_ssh_page(self) -> None:
+        self._health_hosts_looked = False      # (a host added or removed: the Health page looks again)
         self.ssh_keys = list_local_ssh_pubkeys()
         kt = self.query_one("#ssh-keys-table", DataTable)
         kt.clear()

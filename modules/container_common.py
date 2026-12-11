@@ -1040,7 +1040,7 @@ class Page:
               classes="section-header"),
             H(B("📂 Open a Compose Folder…", id=f"{p}-openf"), B("➕ New Stack…", id=f"{p}-newst"),
               B("💾 Back Up Compose Files…", variant="success", id=f"{p}-bkall"),
-              B("♻ Restore Deleted…", id=f"{p}-trash"), classes="toolbar"),
+              B("↩ Bring Back a Removed Stack…", id=f"{p}-trash"), classes="toolbar"),
             tables["st"],
             L("🖼 Images", id=f"{p}-im-label", classes="section-header"),
             tables["im"],
@@ -2430,7 +2430,7 @@ rm -f "$out"
         if cmd:
             self._progress(title, cmd)
 
-    # -- deleting a stack (its compose file + .env are kept for ♻ Restore Deleted)
+    # -- deleting a stack (its compose file + .env are kept for ↩ Bring Back a Removed Stack)
     def delete_stack(self, s: dict) -> None:
         def work() -> None:
             rc, out = self.eng.run("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={s['name']}")
@@ -2489,7 +2489,7 @@ rm -f "$out"
                            "label": f"Also delete its {len(vols)} named volume(s) — their data is gone for good: "
                                     + ", ".join(vols)[:120]})
         fields += [
-            {"kind": "note", "value": "💾 A copy of the compose file(s) and .env is kept — ♻ Restore Deleted brings "
+            {"kind": "note", "value": "💾 A copy of the compose file(s) and .env is kept — ↩ Bring Back a Removed Stack brings "
                                       "the stack back (▶ Up starts it again). [bold]Data isn't copied[/bold]: back it "
                                       "up first if you might need it."},
             {"kind": "button", "id": "bk", "label": "💾 Back Up First…", "status": "",
@@ -2538,7 +2538,7 @@ rm -f "$out"
         def footer(v) -> str | None:
             if v.get("what") == "files" and not v.get("vols"):
                 return ("[bold yellow]Your data isn't touched — folders and volumes stay. Only the compose file(s) and "
-                        ".env are deleted, and a copy of them is kept: ♻ Restore Deleted… brings the stack back."
+                        ".env are deleted, and a copy of them is kept: ↩ Bring Back a Removed Stack brings it back."
                         "[/bold yellow]")
             return None      # data is deleted: the standard can't-be-undone warning
         self.app.push_screen(bm.FormModal(f"🗑 Delete stack {s['name']}?", fields, "Delete", "error", validate,

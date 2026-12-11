@@ -1845,13 +1845,13 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             root_rb = root_rclone_bin()
             if rb and not root_rb:
                 return False, (f"rclone is in {Path(rb).parent}, a folder your user can change — root won't run "
-                               "programs from there. Install rclone system-wide first (🔧 Tools › Update rclone), "
+                               "programs from there. Install rclone system-wide first (⚙️ System › Tool Updates), "
                                "or run this job as you instead of as root.")
             ver = rclone_bin_version(root_rb) if root_rb else None
             if ver and job.get("mode") == "bisync" and ver < (1, 66):
                 return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
                                "two-way syncs (they need 1.66 or newer). Update the system's rclone first "
-                               "(🔧 Tools › Update rclone), or run this job as you.")
+                               "(⚙️ System › Tool Updates), or run this job as you.")
             if root_rb and rb and root_rb != rb:
                 notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +
                              f", not your {rb}")

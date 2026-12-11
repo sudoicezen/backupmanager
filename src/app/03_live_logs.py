@@ -44,6 +44,16 @@
                 cmd.extend(["-u", f"{backup_unit_base(bj['engine'], bj['name'])}.service"])
         else:
             cmd.extend(["-u", unit_filter])
+        if "-u" not in cmd:
+            # (nothing of yours runs yet: following the whole journal would fill this page with everything else on
+            # the computer — sudo's lines too, with their commands — and keep working in the background for nothing)
+            anyjob = any(self.state.get(k) for k in ("syncs", "restic_jobs", "backup_jobs", "backrest_jobs", "mounts"))
+            self._append_log_entry("[journald] nothing to follow yet", (
+                "[dim]Your jobs here run on a schedule (cron) or as root — their runs are in each job's own log: "
+                "Enter on the job › 📜 Last log.[/dim]" if anyjob else
+                "[dim]No jobs yet — their logs appear here once you have some (🚀 Set Up My First Backup on Home)."
+                "[/dim]"))
+            return
 
         header_plain = f"[journald] {' '.join(cmd)}"
         self._append_log_entry(header_plain, f"[bold magenta]▶ Journald:[/bold magenta] {' '.join(cmd)}")

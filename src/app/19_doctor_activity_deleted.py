@@ -315,7 +315,7 @@
         try:
             self.query_one("#act-summary", Label).update(
                 f"{len(items)} change(s){' matching ' + repr(flt) if flt else ''}. ↩ = the settings from before can "
-                "be put back · ♻ = in Deleted Jobs · 🛡 = firewall rules saved before · 📄 = earlier file kept. "
+                "be put back · ♻ = in Removed Jobs · 🛡 = firewall rules saved before · 📄 = earlier file kept. "
                 f"Log: {ACTIVITY_LOG}")
         except Exception:
             pass
@@ -340,7 +340,7 @@
         for l in a.get("links", []):
             typ, path = l.get("type"), l.get("path", "")
             if typ == "trash" and os.path.isdir(path):
-                items.append(("♻ Restore it from Deleted Jobs…", lambda p=path: self._act_open_trash(p)))
+                items.append(("↩ Bring it back from Removed Jobs…", lambda p=path: self._act_open_trash(p)))
             elif typ == "fw" and os.path.isdir(path):
                 items.append(("🛡 Put the firewall rules back as they were before…",
                               lambda p=path: self._act_fw_restore(p)))
@@ -351,7 +351,7 @@
                 what = {"added": "↩ Undo: take it out again…", "removed": "↩ Undo: put it back (settings)…"}.get(
                     l.get("change"), "↩ Undo: put it back the way it was before…")
                 if l.get("change") == "removed" and any(x.get("type") == "trash" for x in a.get("links", [])):
-                    continue   # Deleted Jobs brings back its files too — offered above
+                    continue   # Removed Jobs brings back its files too — offered above
                 items.append((what, lambda ln=l, aa=a: self._act_undo(aa, ln)))
         return items
 
@@ -430,7 +430,7 @@
             self._act_refresh()
             self.set_status("🧹 Activity log cleared.")
         self._confirm("🧹 Clear the activity log?",
-                      "Forgets the list of changes and the settings copies kept for ↩ Undo. Your jobs, Deleted Jobs "
+                      "Forgets the list of changes and the settings copies kept for ↩ Undo. Your jobs, Removed Jobs "
                       "and firewall backups are not touched.", "🧹 Clear", go, variant="warning")
 
     def _recovery_sheet_make(self) -> None:

@@ -250,7 +250,7 @@ command it ran as admin. Nothing secret is written to the log (webhooks and pass
 
 **Enter on a line** for its details and, where a copy from before was kept:
 * **↩ Undo** — puts that one job or setting back the way it was (and rewrites its script / timer).
-* **♻ Restore** — for removed jobs, opens Deleted Jobs with it selected (brings back its files too).
+* **♻ Restore** — for removed jobs, opens Removed Jobs with it selected (brings back its files too).
 * **🛡** — puts the firewall rules back from the copy saved just before.
 * **📄** — shows the earlier compose / .env file.
 
@@ -558,32 +558,27 @@ what your distro offers and with the newest upstream release.
     "view-home": """
 # Welcome to Backup Manager
 
-Backup Manager sets up and runs **rclone** (cloud storage, mounts, syncs), **encrypted backups**
-(Restic, Borg, Kopia, Tar, Clonezilla), **filesystem snapshots** (ZFS, Btrfs) and **SSH** access —
-all from one place, without writing scripts or systemd units by hand.
+**Back up your files, get them back, and know they're safe.** It sets up trusted backup tools for you, checks they
+work, and tells you when something goes wrong. Everything it makes keeps working without it.
+
+## Three steps
+1. **🚀 Set Up My First Backup** (button below): what to back up, where to, and how often — it walks you through.
+2. **♻️ Get a File Back** (button below): find a lost or older file in any backup, and put it back.
+3. **🛟 Am I protected?** (≡ Menu › 🛟 Backups › Recovery Scorecard): what's safe, and what isn't yet.
 
 ## Getting around
-- **≡ Menu** (or `m`): pick a category, then a utility. The coloured box in the top bar shows
-  where you are.
+- **≡ Menu** (or `m`): everything else, by topic. The box at the top shows where you are.
 - **❓ Help** (or `F1`): explains the page you're on.
-- **Search actions** (`Ctrl+P`): type a few letters of anything — a page, a button, a job — and go straight there.
-- **Dependency button** (top bar): green when every tool this page needs is installed; red when
-  something is missing — click it to see what and install it.
-- `h` takes you back to this home page, `r` refreshes, `q` quits, `Esc` leaves a text box.
-- Long lists to pick from: start typing to jump to an entry.
-- Over SSH, or on a terminal that shows emoji as boxes: 🎨 Theme → plain symbols (on its own on the Linux console).
-- From scripts: `backupmanager.py --help` lists the commands (status, list, run, doctor) — no window needed.
+- **Ctrl+P**: type a few letters of anything (a page, a button, a job) and go straight there.
+- **Enter on a row** of any table: what you can do with that item. **≡ Actions**: what works on the whole page.
+- `h` comes back here, `Esc` closes a window or leaves a text box, `q` quits.
+- The button at the top turns red when a program a page needs is missing: click it to install it.
+- Emoji showing as boxes (over SSH, or the Linux console)? 🎨 Theme → plain symbols.
 
-## A typical first run
-1. **Sync & Cloud → Rclone: Remotes & Discovery**: press *Launch 'rclone config' Wizard* to add your cloud
-   accounts (or set up an SFTP host under **SSH** first).
-2. **Sync & Cloud → Rclone: Systemd Mounts** or **Real-Time Sync & Jobs** to use those remotes.
-3. **Encrypted Backups** to back folders up on a schedule.
-4. **🛟 Backups → Config Backup & Restore** to save all of this somewhere safe.
-
-## Safety
-Syncs and backups only run when a `.sync` marker file exists in the folders involved, so an
-unmounted drive can't wipe your copies. Destructive actions always ask first.
+## How it keeps you safe
+- **It never removes or overwrites without asking** — and for anything that can't be undone, you type "I agree".
+- **A backup never runs from the wrong place:** each folder it backs up has a small `.sync` file. If a drive isn't
+  plugged in, the backup stops and tells you, rather than saving an empty folder or wiping your copies.
 """,
     "view-remotes": """
 # Rclone: Remotes & Discovery

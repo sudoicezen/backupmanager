@@ -517,6 +517,30 @@
         """Install (or update) and load an official plugin; already on → its actions."""
         title = OFFICIAL_PLUGINS[pid]["title"]
         if official_plugin_state(self.state, pid) in ("missing", "outdated"):
+            if official_local_copy(pid) is None:
+                # (a download — up to a minute on a slow line, more when older versions are tried: in the background,
+                # never freezing the screen; it carries on here when it's done — one at a time)
+                busy = self.__dict__.setdefault("_official_fetching", set())
+                if pid in busy:
+                    self.set_status(f"⬇️ {title} is still downloading…")
+                    return False
+                busy.add(pid)
+                self.set_status(f"⬇️ Downloading {title}…")
+
+                def fetch() -> None:
+                    try:
+                        ok, msg = install_official_plugin(pid)
+                    except Exception as e:  # noqa: BLE001 — a full disk, a folder you can't write: said, not lost
+                        ok, msg = False, f"Couldn't install it: {e}"
+                    busy.discard(pid)
+                    try:      # (the app may have been closed meanwhile)
+                        self.call_from_thread(lambda: (self.set_status(f"✅ {title} is installed."),
+                                                       self._official_on(pid, quiet)) if ok else
+                                              (self.set_status(""), self._result(f"🧩 {title}", False, msg)))
+                    except Exception:  # noqa: BLE001
+                        pass
+                threading.Thread(target=fetch, name=f"official-{pid}", daemon=True).start()
+                return False
             ok, msg = install_official_plugin(pid)
             if not ok:
                 self._result(f"🧩 {title}", False, msg)

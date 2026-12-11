@@ -680,8 +680,8 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
     if kind == "tar" and (a.get("compression") != b.get("compression")):
         lines.append(f"Compression: '{a['name']}'s ({a.get('compression', 'zstd')}) from now on — old archives keep "
                      "theirs and still restore.")
-    lines += ["", f"'{b['name']}' itself is removed — its timer is turned off and a copy goes to Deleted Jobs "
-              "(♻ Restore Deleted brings it back). No backup in any destination is touched."]
+    lines += ["", f"'{b['name']}' itself is removed — its timer is turned off and a copy goes to Removed Jobs "
+              "(↩ Bring Back a Removed Job brings it back). No backup in any destination is touched."]
     return "\n".join(lines)
 
 

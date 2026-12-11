@@ -8,9 +8,12 @@
 
     def _health_all_hosts(self) -> list[tuple[str, str, dict | None]]:
         """(key, label, host or None for this computer)."""
-        if not getattr(self, "sshc_hosts", None):
+        # (looked up once: with no SSH hosts the list stays empty — rebuilding the SSH page, and its rclone call,
+        # every second on the screen's own thread made the Health page stutter)
+        if not getattr(self, "sshc_hosts", None) and not getattr(self, "_health_hosts_looked", False):
             try:
                 self.refresh_ssh_connect()
+                self._health_hosts_looked = True     # (only once it worked: a failed look is tried again)
             except Exception:
                 pass
         out: list[tuple[str, str, dict | None]] = [("__local__", f"💻 This computer ({socket.gethostname()})", None)]
@@ -49,11 +52,13 @@
             self._health_poll()
 
     def _health_poll(self) -> None:
+        if getattr(self, "_health_busy", False):
+            return
+        self._health_last = time.time()      # (also with nothing to look at: not tried again every second)
         targets = [x for x in self._health_all_hosts() if x[0] in self._health_cfg()["hosts"]]
-        if not targets or getattr(self, "_health_busy", False):
+        if not targets:
             return
         self._health_busy = True
-        self._health_last = time.time()
 
         def work_() -> None:
             res: dict = {}

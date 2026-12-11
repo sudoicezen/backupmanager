@@ -72,7 +72,7 @@
                     yield Button("🧷 .sync Markers of the Job…", id=f"btn-{eng_id}-markers")
                     yield Button("Toggle Timer", id=f"btn-{eng_id}-timer")
                     yield Button("- Remove", variant="error", id=f"btn-{eng_id}-del")
-                    yield Button("♻ Restore Deleted…", id=f"btn-trash-open-{eng_id}")
+                    yield Button("↩ Bring Back a Removed Job…", id=f"btn-trash-open-{eng_id}")
                     yield Button("📈 Show Progress / Cancel", id=f"btn-{eng_id}-progress")
                     yield Button("🗄️ Pre-backup Steps (database dumps)…", id=f"btn-{eng_id}-presteps")
                     yield Button("🩺 Repository Check…", id=f"btn-{eng_id}-check")
@@ -148,7 +148,7 @@
                     yield Button("Run Now", variant="primary", id=f"btn-{fs}sched-run")
                     yield Button("🧹 Prune Now", id=f"btn-{fs}sched-prune")
                     yield Button("- Remove Schedule", variant="error", id=f"btn-{fs}sched-del")
-                    yield Button("♻ Restore Deleted…", id=f"btn-trash-open-snapshot-{fs}")
+                    yield Button("↩ Bring Back a Removed Job…", id=f"btn-trash-open-snapshot-{fs}")
                 yield DataTable(id=f"{fs}sched-table")
 
     def _setup_extra_tables(self) -> None:

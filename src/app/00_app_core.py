@@ -177,6 +177,10 @@ class BackupManagerApp(App):
         height: auto;
         max-height: 20;
     }
+    /* a small terminal (80x24): the list scrolls, so its title, hint and buttons always fit */
+    JobChecklistModal #jobcheck-list {
+        max-height: 35vh;
+    }
     #snap-box {
         width: 96%;
         height: 92%;
@@ -1149,7 +1153,6 @@ class BackupManagerApp(App):
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
                     yield Button("🏠 Back Up Someone Else Here…", id="btn-home-guests")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
-                    yield Button("🎨 Change Theme", id="btn-home-theme")
             with LazyPane(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("⚙️ Remote Setup — add / edit / rename / classic rclone config…", variant="primary",
@@ -1177,7 +1180,7 @@ class BackupManagerApp(App):
                     yield Button("- Remove Selected", variant="error", id="btn-del-mount")
                     yield Button("Start / Restart", variant="primary", id="btn-start-mount")
                     yield Button("Stop", id="btn-stop-mount")
-                    yield Button("♻ Restore Deleted…", id="btn-trash-open-mount")
+                    yield Button("↩ Bring Back a Removed Job…", id="btn-trash-open-mount")
                 yield DataTable(id="mounts-table")
 
             with LazyPane(id="view-syncs", classes="view-pane"):
@@ -1190,7 +1193,7 @@ class BackupManagerApp(App):
                     yield Button("Rebuild Two-Way Baseline…", variant="warning", id="btn-bisync-resync")
                     yield Button("🧷 Create Missing .sync Markers", variant="warning", id="btn-sync-markers")
                     yield Button("Audit & Optimize", variant="warning", id="btn-audit-sync")
-                    yield Button("♻ Restore Deleted…", id="btn-trash-open-sync")
+                    yield Button("↩ Bring Back a Removed Job…", id="btn-trash-open-sync")
                 with Horizontal(classes="toolbar"):
                     yield Label("Sync jobs: checking...", id="sync-svc-status-label")
                     yield Button("🔄 Restart Selected Real-time Job", variant="primary", id="btn-restart-sync")
@@ -1265,7 +1268,7 @@ class BackupManagerApp(App):
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
-                    yield Button("♻ Restore Deleted…", id="btn-trash-open-restic")
+                    yield Button("↩ Bring Back a Removed Job…", id="btn-trash-open-restic")
                 yield DataTable(id="restic-table")
                 yield Label("[bold]🗄 Repositories[/bold] — every place the jobs above back up to. Enter on one: "
                             "check it, read its data back, see its size and locks, prune, repair, password & keys.",
@@ -1542,13 +1545,14 @@ class BackupManagerApp(App):
                     yield Button("🧹 Clear Log", id="btn-act-clear")
                 yield DataTable(id="act-table")
             with LazyPane(id="view-trash", classes="view-pane"):
-                yield Label("[bold]♻ Deleted jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
+                yield Label("[bold]↩ Removed jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
                             "or snapshot schedule, its settings and the files it needed (services, timers, scripts) "
-                            "are copied here first. ♻ Restore puts everything back the way it was, timers included.",
+                            "are copied here first. ↩ Bring Back puts the job back the way it was, timers included. "
+                            "(Looking for a lost FILE? That's ♻️ Get a File Back on Home.)",
                             classes="hint")
                 yield Label("", id="trash-summary", classes="hint")
                 with Horizontal(classes="toolbar"):
-                    yield Button("♻ Restore Selected", variant="success", id="btn-trash-restore")
+                    yield Button("↩ Bring Back Selected", variant="success", id="btn-trash-restore")
                     yield Button("🔍 What's Inside", id="btn-trash-show")
                     yield Button("🗑 Delete Selected for Good", variant="error", id="btn-trash-delete")
                     yield Button("👁 Show All Kinds", id="btn-trash-all")
@@ -1571,7 +1575,7 @@ class BackupManagerApp(App):
                     yield Button("💾 Save Copies of All Now", id="btn-fh-saveall")
                     yield Button("🗑 Delete Copies of Selected…", variant="error", id="btn-fh-delete")
                     yield Button("⚙ Keep Settings…", id="btn-fh-settings")
-                    yield Button("♻ Deleted Jobs…", id="btn-fh-trash")
+                    yield Button("↩ Removed Jobs…", id="btn-fh-trash")
                     yield Button("🔄 Refresh", id="btn-fh-refresh")
                 yield DataTable(id="fh-table")
             with LazyPane(id="view-modules", classes="view-pane"):
@@ -1699,7 +1703,7 @@ class BackupManagerApp(App):
         ajt.cursor_type = "row"
 
         rst = self.query_one("#restic-table", DataTable)
-        rst.add_columns("Job Slug", "Source", "Repository", "Schedule", "Retention (D/W/M)", "Status / Progress",
+        rst.add_columns("Job", "Source", "Repository", "Schedule", "Keeps (days/weeks/months)", "Status / Progress",
                         "Health", "Size (growth)")
         rst.cursor_type = "row"
 

@@ -138,7 +138,7 @@
                         if p.is_file()), None)
         if not hostkey:
             self._result("🏠 Backups from someone else", False, "This computer has no SSH server yet (no host key in "
-                         "/etc/ssh). Install openssh-server (🔧 Tools), then run this again.")
+                         "/etc/ssh). Install openssh-server (in a terminal: sudo apt install openssh-server — or your system's package tool), then run this again.")
             return
         hk = " ".join(hostkey.read_text().split()[:2])
         known = (g["address"] if g["port"] == "22" else f"[{g['address']}]:{g['port']}") + " " + hk

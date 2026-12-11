@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.185"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.186"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -615,7 +615,8 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
                "view-disks": "💽 Disks", "view-diskhealth": "💽 Disks", "view-fstab": "📂 Mounts & permissions",
                "view-perms": "📂 Mounts & permissions", "view-smbshares": "🤝 Sharing", "view-nfsexports": "🤝 Sharing"},
     "cat-backup": {**{v: "📋 Overview" for v in ("view-backups", "view-doctor", "view-schedule", "view-fleet")},
-                   **{v: "♻ Restore" for v in ("view-findfile", "view-files", "view-trash", "view-cfgbak")},
+                   **{v: "♻ Restore" for v in ("view-findfile", "view-files", "view-cfgbak")},
+                   "view-trash": "📋 Overview",   # (removed JOBS — not files: never next to getting files back)
                    **{v: "🛡 Am I safe?" for v in ("view-recovery", "view-seccheck", "view-ransom", "view-rehearsal")}},
     "cat-tools": {**{v: "🛠 Backup engines" for v in ("view-restic", "view-borg", "view-kopia", "view-tar",
                                                      "view-clonezilla")},
@@ -640,9 +641,9 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
         ("📅 Schedule: When Everything Runs (and Clashes)", "view-schedule"),
         ("🌐 All My Computers: Backup Status", "view-fleet"),
+        ("↩ Removed Jobs: Bring One Back", "view-trash"),
         ("🔎 Restore: Find a File in Any Backup", "view-findfile"),
         ("🗂 Changed Files: Originals & Earlier Versions", "view-files"),
-        ("♻ Deleted Jobs: Restore", "view-trash"),
         ("💾 Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
         ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
         ("🔐 Security Check: Missing Safeguards", "view-seccheck"),
@@ -1390,7 +1391,17 @@ def _installed_version(dep: dict) -> tuple[int, ...] | None:
 
 
 # --- LINUX DISTRIBUTIONS: Debian/Ubuntu, Fedora, RHEL/Rocky/Alma, Arch (+ openSUSE, Alpine) ---
+_OS_RELEASE: dict = {}
+
+
 def os_release() -> dict:
+    """/etc/os-release as a dict — read once (it was read about 40 times on every page switch); a copy each time."""
+    if not _OS_RELEASE:
+        _OS_RELEASE["v"] = _read_os_release()
+    return dict(_OS_RELEASE["v"])
+
+
+def _read_os_release() -> dict:
     data: dict = {}
     for path in ("/etc/os-release", "/usr/lib/os-release"):
         try:
@@ -4446,7 +4457,7 @@ def trash_save(kind: str, entry: dict, files: list, units: list[tuple[str, str]]
         fd = os.open(d / "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as fh:
             json.dump(manifest, fh, indent=2, default=str)
-        return "💾 A copy was kept — ♻ Restore Deleted brings it back." + (
+        return "💾 A copy was kept — ↩ Bring Back a Removed Job brings it back." + (
             f" (Couldn't copy {len(missed)} root-only file(s).)" if missed else "")
     except OSError as e:
         return f"⚠️ Couldn't keep a copy: {e.strerror or e}"
@@ -5661,9 +5672,12 @@ def get_restic_timer_status(slug: str) -> dict:
     service_name = f"restic-backup-{slug}.service"
     timer_path = SYSTEMD_USER_DIR / timer_name
     installed = timer_path.exists()
-    _, timer_active = run_systemctl_user("is-active", timer_name)
-    _, timer_enabled = run_systemctl_user("is-enabled", timer_name)
-    _, svc_active = run_systemctl_user("is-active", service_name)
+    # (one systemctl call, not three: this runs for every job each time the page is refreshed)
+    _ok, out = run_systemctl_user("show", "-p", "ActiveState,UnitFileState", "--", timer_name, service_name)
+    blocks = [dict(line.split("=", 1) for line in b.splitlines() if "=" in line) for b in out.split("\n\n")]
+    tm, sv = (blocks + [{}, {}])[:2]
+    timer_active, timer_enabled = tm.get("ActiveState", ""), tm.get("UnitFileState", "")
+    svc_active = sv.get("ActiveState", "")
     return {
         "installed": installed,
         "timer_name": timer_name,
@@ -9910,13 +9924,13 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             root_rb = root_rclone_bin()
             if rb and not root_rb:
                 return False, (f"rclone is in {Path(rb).parent}, a folder your user can change — root won't run "
-                               "programs from there. Install rclone system-wide first (🔧 Tools › Update rclone), "
+                               "programs from there. Install rclone system-wide first (⚙️ System › Tool Updates), "
                                "or run this job as you instead of as root.")
             ver = rclone_bin_version(root_rb) if root_rb else None
             if ver and job.get("mode") == "bisync" and ver < (1, 66):
                 return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
                                "two-way syncs (they need 1.66 or newer). Update the system's rclone first "
-                               "(🔧 Tools › Update rclone), or run this job as you.")
+                               "(⚙️ System › Tool Updates), or run this job as you.")
             if root_rb and rb and root_rb != rb:
                 notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +
                              f", not your {rb}")
@@ -17035,7 +17049,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "a3713d6eb43e9dbdf11be2417746d47e0a5821558fb8cb6e0b91c0294ee9105b", "requires": [], "view": "",
+                         "sha256": "79552f30af5625a4fe00469c0a43ea58e84ded2f80aa0ed10a46559a8af16cac", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -18718,7 +18732,7 @@ command it ran as admin. Nothing secret is written to the log (webhooks and pass
 
 **Enter on a line** for its details and, where a copy from before was kept:
 * **↩ Undo** — puts that one job or setting back the way it was (and rewrites its script / timer).
-* **♻ Restore** — for removed jobs, opens Deleted Jobs with it selected (brings back its files too).
+* **♻ Restore** — for removed jobs, opens Removed Jobs with it selected (brings back its files too).
 * **🛡** — puts the firewall rules back from the copy saved just before.
 * **📄** — shows the earlier compose / .env file.
 
@@ -19026,32 +19040,27 @@ what your distro offers and with the newest upstream release.
     "view-home": """
 # Welcome to Backup Manager
 
-Backup Manager sets up and runs **rclone** (cloud storage, mounts, syncs), **encrypted backups**
-(Restic, Borg, Kopia, Tar, Clonezilla), **filesystem snapshots** (ZFS, Btrfs) and **SSH** access —
-all from one place, without writing scripts or systemd units by hand.
+**Back up your files, get them back, and know they're safe.** It sets up trusted backup tools for you, checks they
+work, and tells you when something goes wrong. Everything it makes keeps working without it.
+
+## Three steps
+1. **🚀 Set Up My First Backup** (button below): what to back up, where to, and how often — it walks you through.
+2. **♻️ Get a File Back** (button below): find a lost or older file in any backup, and put it back.
+3. **🛟 Am I protected?** (≡ Menu › 🛟 Backups › Recovery Scorecard): what's safe, and what isn't yet.
 
 ## Getting around
-- **≡ Menu** (or `m`): pick a category, then a utility. The coloured box in the top bar shows
-  where you are.
+- **≡ Menu** (or `m`): everything else, by topic. The box at the top shows where you are.
 - **❓ Help** (or `F1`): explains the page you're on.
-- **Search actions** (`Ctrl+P`): type a few letters of anything — a page, a button, a job — and go straight there.
-- **Dependency button** (top bar): green when every tool this page needs is installed; red when
-  something is missing — click it to see what and install it.
-- `h` takes you back to this home page, `r` refreshes, `q` quits, `Esc` leaves a text box.
-- Long lists to pick from: start typing to jump to an entry.
-- Over SSH, or on a terminal that shows emoji as boxes: 🎨 Theme → plain symbols (on its own on the Linux console).
-- From scripts: `backupmanager.py --help` lists the commands (status, list, run, doctor) — no window needed.
+- **Ctrl+P**: type a few letters of anything (a page, a button, a job) and go straight there.
+- **Enter on a row** of any table: what you can do with that item. **≡ Actions**: what works on the whole page.
+- `h` comes back here, `Esc` closes a window or leaves a text box, `q` quits.
+- The button at the top turns red when a program a page needs is missing: click it to install it.
+- Emoji showing as boxes (over SSH, or the Linux console)? 🎨 Theme → plain symbols.
 
-## A typical first run
-1. **Sync & Cloud → Rclone: Remotes & Discovery**: press *Launch 'rclone config' Wizard* to add your cloud
-   accounts (or set up an SFTP host under **SSH** first).
-2. **Sync & Cloud → Rclone: Systemd Mounts** or **Real-Time Sync & Jobs** to use those remotes.
-3. **Encrypted Backups** to back folders up on a schedule.
-4. **🛟 Backups → Config Backup & Restore** to save all of this somewhere safe.
-
-## Safety
-Syncs and backups only run when a `.sync` marker file exists in the folders involved, so an
-unmounted drive can't wipe your copies. Destructive actions always ask first.
+## How it keeps you safe
+- **It never removes or overwrites without asking** — and for anything that can't be undone, you type "I agree".
+- **A backup never runs from the wrong place:** each folder it backs up has a small `.sync` file. If a drive isn't
+  plugged in, the backup stops and tells you, rather than saving an empty folder or wiping your copies.
 """,
     "view-remotes": """
 # Rclone: Remotes & Discovery
@@ -19985,8 +19994,24 @@ def _unit_start_epoch(unit: str, system: bool) -> float | None:
         return None
 
 
-def running_backup_units(state: dict) -> list[dict]:
-    """Backups that systemd is running right now (started by their timer or by hand outside this window)."""
+_RUNNING_CACHE: dict = {"t": 0.0, "v": None}
+_RUNNING_LOCK = threading.Lock()
+
+
+def running_backup_units(state: dict, max_age: float = 3.0) -> list[dict]:
+    """Backups that systemd is running right now (started by their timer or by hand outside this window). The answer
+    is shared for a few seconds: the top bar's badge, Home and the backup pages each polled it on their own — two
+    systemctl runs each, every 2–4 seconds, on every page (max_age=0: look now)."""
+    with _RUNNING_LOCK:
+        if _RUNNING_CACHE["v"] is not None and time.time() - _RUNNING_CACHE["t"] < max_age:
+            return [dict(x) for x in _RUNNING_CACHE["v"]]
+    found = _running_backup_units(state)
+    with _RUNNING_LOCK:
+        _RUNNING_CACHE.update(t=time.time(), v=found)
+    return [dict(x) for x in found]
+
+
+def _running_backup_units(state: dict) -> list[dict]:
     found: list[dict] = []
     for system in (False, True):
         cmd = ["systemctl"] + ([] if system else ["--user"]) + ["list-units", "--type=service", "--no-legend",
@@ -23111,6 +23136,62 @@ HUB_TOOL = {"restic": "restic", "borg": "borg", "kopia": "kopia", "tar": "tar", 
             "pbs": "Proxmox Backup", "replication": "replication", "snapshot": "snapshots"}
 
 
+_DAYS = {"mon": "Mondays", "tue": "Tuesdays", "wed": "Wednesdays", "thu": "Thursdays", "fri": "Fridays",
+         "sat": "Saturdays", "sun": "Sundays"}
+
+
+def schedule_words(sched: str) -> str:
+    """A schedule in plain words: "*-*-* 01:30:00" → "every day at 1:30", "Sun *-*-* 03:00:00" → "Sundays at 3:00",
+    a cron line "0 2 * * *" → "every day at 2:00". Anything else is shown as it is."""
+    s = str(sched or "").strip()
+    if not s:
+        return "—"
+    for tail in (" ⏸ timer off", " (timer off)"):      # (a note the app adds: kept, the rest in words)
+        if s.endswith(tail):
+            return schedule_words(s[:-len(tail)]) + tail
+    low = s.lower()
+    if low in ("daily", "hourly", "weekly", "monthly", "minutely"):
+        return {"daily": "every day (at midnight)", "hourly": "every hour", "weekly": "every week (Monday)",
+                "monthly": "every month (the 1st)", "minutely": "every minute"}[low]
+
+    def hm(h: str, m: str) -> str:
+        return f"{int(h)}:{int(m):02d}" if h.isdigit() and m.isdigit() else ""
+    m = re.fullmatch(r"\*-\*-\* 0{0,2}/(\d+):(\d{2})(?::\d{2})?", s)            # (every N hours)
+    if m and int(m.group(1)) > 0:
+        return f"every {int(m.group(1))} hours"
+    m = re.fullmatch(r"\*-\*-01/(\d+) (\d{1,2}):(\d{2})(?::\d{2})?", s)       # (every N days)
+    if m and int(m.group(1)) > 0:
+        return f"every {int(m.group(1))} days at {hm(m.group(2), m.group(3))}"
+    m = re.fullmatch(r"(?:([A-Za-z]{3})(?:\.\.([A-Za-z]{3}))? )?\*-\*-(\*|\d{1,2}) (\d{1,2}|\*):(\d{2})(?::\d{2})?", s)
+    if m:
+        d1, d2, day, h, mi = m.groups()
+        if d1 and day != "*":          # (a weekday AND a day of the month: said as written)
+            return s
+        if h == "*":
+            return "every hour" if mi == "00" else f"every hour at :{mi}"
+        at = f"at {hm(h, mi)}"
+        if day != "*":
+            n = int(day)
+            suf = "th" if 11 <= n <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+            return f"every month on the {n}{suf} {at}"
+        if d1 and d2:
+            return f"{d1.capitalize()}–{d2.capitalize()} {at}"
+        if d1:
+            return f"{_DAYS.get(d1.lower(), d1)} {at}"
+        return f"every day {at}"
+    m = re.fullmatch(r"\*:0/(\d+)(?::00)?", s)
+    if m and int(m.group(1)) > 0:
+        return f"every {int(m.group(1))} minutes"
+    m = re.fullmatch(r"(\d{1,2}) (\d{1,2}) \* \* (\*|[0-7])", s)      # (cron: minute hour * * weekday)
+    if m:
+        mi, h, wd = m.groups()
+        at = f"at {hm(h, mi)}"
+        if wd == "*":
+            return f"every day {at}"
+        return f"{list(_DAYS.values())[(int(wd) - 1) % 7]} {at}"
+    return s
+
+
 def hub_rows(state: dict) -> list[dict]:
     """One entry per backup job, whatever made it: {kind, job, name, tool, what, where[], schedule, root}."""
     out = []
@@ -24697,6 +24778,10 @@ def demo_answer(cmd) -> tuple[int, str]:
                        f" {vms[name][1]}   disk     vda      {vms[name][2]}\n file   cdrom    sda      -\n")
         return 0, ""
     if p == "systemctl":
+        if "show" in rest and "ActiveState,UnitFileState" in rest:   # (a job's timer + service, in one call)
+            units = rest[rest.index("--") + 1:] if "--" in rest else []
+            return 0, "\n\n".join("ActiveState=active\nUnitFileState=enabled" if u.endswith(".timer") else
+                                   "ActiveState=inactive\nUnitFileState=static" for u in units) + "\n"
         if "is-active" in rest:
             return 0, "active\n"
         if "is-enabled" in rest:
@@ -27727,7 +27812,7 @@ def repo_activity(state: dict, repos: set[str], skip_task: str = "") -> list[dic
         if out[-1]["pid"]:
             task_pids.add(out[-1]["pid"])
     try:
-        for u in running_backup_units(state):
+        for u in running_backup_units(state, max_age=0):   # (before a risky action: always a fresh look)
             kind = u.get("kind")
             job = None
             if kind in ("restic", "borg", "kopia", "tar"):
@@ -28566,6 +28651,11 @@ class BackupProgressModal(ModalScreen[None]):
 
 
 class ResticSnapshotsModal(ModalScreen[None]):
+    BINDINGS = [Binding("escape", "close_text", "Close", show=False)]
+
+    def action_close_text(self) -> None:
+        self.dismiss(None)
+
     def __init__(self, job_name: str, output_text: str):
         super().__init__()
         self.job_name = job_name
@@ -28573,7 +28663,7 @@ class ResticSnapshotsModal(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
-            yield Label(f"📦 {self.job_name}", classes="modal-title")
+            yield Label(self.job_name, classes="modal-title")     # (the caller's title has its own icon)
             yield TextArea(self.output_text, read_only=True, id="snap-text")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Close", variant="primary", id="close")
@@ -28677,6 +28767,11 @@ class StaleMountsModal(ModalScreen[str | None]):
 
 
 class DependencyModal(ModalScreen[list[list[str]] | None]):
+    BINDINGS = [Binding("escape", "skip_deps", "Not now", show=False)]
+
+    def action_skip_deps(self) -> None:
+        self.dismiss(None)
+
     def __init__(
         self,
         missing: list[dict],
@@ -30102,7 +30197,15 @@ class FolderBrowserModal(ModalScreen):
     For a remote the result is relative to the remote ('' = its root); for local it's absolute.
     """
 
-    BINDINGS = [Binding("space", "tick", "Tick / untick", show=False)]
+    BINDINGS = [Binding("space", "tick", "Tick / untick", show=False),
+                Binding("escape", "close_browser", "Cancel", show=False)]
+
+    def action_close_browser(self) -> None:
+        if getattr(self, "ticked", None) and not getattr(self, "_esc_armed", False):   # (ticked folders: asked first)
+            self._esc_armed = True
+            self.app.notify("Press Esc again to close without the folders you ticked.", timeout=4)
+            return
+        self.dismiss(None)
 
     def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan",
                  files: bool = False, browse_only: bool = False, show_files: bool = False, multi: bool = False):
@@ -30494,7 +30597,7 @@ AGREE_LOSS = ("[bold red]This can't be undone. Data it removes or overwrites is 
               "remote it works on.[/bold red]")
 AGREE_RESTORABLE = ("[bold yellow]No files are deleted — not on this computer, not on the remote. Only this tool's "
                     "settings and the service / script files it made are removed, and a copy of them is kept: "
-                    "♻ Restore Deleted… puts it back exactly as it was.[/bold yellow]")
+                    "↩ Bring Back a Removed Job puts it back exactly as it was.[/bold yellow]")
 
 
 class AgreeModal(ModalScreen[bool]):
@@ -30573,9 +30676,15 @@ class FormModal(ModalScreen[dict | None]):
     validate(values) -> error message or None. Returns {} when there are no fields.
     """
 
+    # Esc closes it (as Cancel) — once you've typed something, the first Esc asks first: nothing typed is lost by a
+    # stray key. Enter in a text box presses OK.
+    BINDINGS = [Binding("escape", "esc", "Cancel", show=False)]
+
     def __init__(self, title: str, fields: list[dict], confirm_label: str = "OK",
-                 confirm_variant: str = "primary", validate=None, agree=None, agree_footer=None):
-        """agree: None = ask for "I agree" when the button is red (confirm_variant "error"); True / False to force;
+                 confirm_variant: str = "primary", validate=None, agree=None, agree_footer=None,
+                 esc_asks: bool = False):
+        """esc_asks: Esc always asks first (a step of a guide: closing it ends the guide, and its earlier answers).
+        agree: None = ask for "I agree" when the button is red (confirm_variant "error"); True / False to force;
         or a function of the values (e.g. only when a destructive option is chosen)."""
         super().__init__()
         self.title_text = title
@@ -30585,6 +30694,7 @@ class FormModal(ModalScreen[dict | None]):
         self.validate = validate
         self.agree = (confirm_variant == "error") if agree is None else agree
         self.agree_footer = agree_footer      # text (or a function of the values) under the warning
+        self.esc_asks = esc_asks
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
@@ -30722,6 +30832,35 @@ class FormModal(ModalScreen[dict | None]):
         try:
             self.query_one(f"#f-{fid}-status", Label).update(text)
         except Exception:
+            pass
+
+    def on_mount(self) -> None:
+        self._start_values = self.collect()      # (at once: typing that comes before the first refresh still counts)
+        self._esc_armed = False
+        self.call_after_refresh(self._remember_start)
+
+    def _remember_start(self) -> None:
+        # (the first thing focused is never a tick box: Enter there would untick it instead of going on)
+        if isinstance(self.focused, Checkbox):
+            try:
+                self.query_one("#form-ok", Button).focus()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def action_esc(self) -> None:
+        changed = self.esc_asks or self.collect() != getattr(self, "_start_values", self.collect())
+        if changed and not getattr(self, "_esc_armed", False):
+            self._esc_armed = True
+            self.app.notify("Press Esc again to close" + (" — this ends it." if self.esc_asks else
+                                                          " without saving."), timeout=4)
+            return
+        self.dismiss(None)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        try:
+            self.query_one("#form-ok", Button).press()
+        except Exception:  # noqa: BLE001
             pass
 
     def collect(self) -> dict:
@@ -32481,8 +32620,8 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
     if kind == "tar" and (a.get("compression") != b.get("compression")):
         lines.append(f"Compression: '{a['name']}'s ({a.get('compression', 'zstd')}) from now on — old archives keep "
                      "theirs and still restore.")
-    lines += ["", f"'{b['name']}' itself is removed — its timer is turned off and a copy goes to Deleted Jobs "
-              "(♻ Restore Deleted brings it back). No backup in any destination is touched."]
+    lines += ["", f"'{b['name']}' itself is removed — its timer is turned off and a copy goes to Removed Jobs "
+              "(↩ Bring Back a Removed Job brings it back). No backup in any destination is touched."]
     return "\n".join(lines)
 
 
@@ -34875,11 +35014,9 @@ def plugin_call(mod, fn: str, *args, default=None):
         return default
 
 
-def install_official_plugin(pid: str) -> tuple[bool, str]:
-    """An official plugin: the exact file this version pins (a git checkout's copy, or downloaded), into your
-    plugins folder."""
+def official_local_copy(pid: str) -> bytes | None:
+    """The pinned file from a git checkout next to the app (no download needed), or None."""
     info = OFFICIAL_PLUGINS[pid]
-    data = None
     for c in (Path(os.path.abspath(sys.argv[0] or __file__)).parent / "modules" / info["file"],
               Path(os.path.abspath(__file__)).parent / "modules" / info["file"]):
         try:
@@ -34887,8 +35024,15 @@ def install_official_plugin(pid: str) -> tuple[bool, str]:
         except OSError:
             continue
         if b and _sha256_bytes(b) == info["sha256"]:   # (the very bytes checked are the ones written)
-            data = b
-            break
+            return b
+    return None
+
+
+def install_official_plugin(pid: str) -> tuple[bool, str]:
+    """An official plugin: the exact file this version pins (a git checkout's copy, or downloaded), into your
+    plugins folder."""
+    info = OFFICIAL_PLUGINS[pid]
+    data = official_local_copy(pid)
     if data is None:
         data, err = fetch_module_bytes(info["file"], info["sha256"])
         if data is None:
@@ -35158,6 +35302,10 @@ class BackupManagerApp(App):
     #jobcheck-list {
         height: auto;
         max-height: 20;
+    }
+    /* a small terminal (80x24): the list scrolls, so its title, hint and buttons always fit */
+    JobChecklistModal #jobcheck-list {
+        max-height: 35vh;
     }
     #snap-box {
         width: 96%;
@@ -36131,7 +36279,6 @@ class BackupManagerApp(App):
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
                     yield Button("🏠 Back Up Someone Else Here…", id="btn-home-guests")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
-                    yield Button("🎨 Change Theme", id="btn-home-theme")
             with LazyPane(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("⚙️ Remote Setup — add / edit / rename / classic rclone config…", variant="primary",
@@ -36159,7 +36306,7 @@ class BackupManagerApp(App):
                     yield Button("- Remove Selected", variant="error", id="btn-del-mount")
                     yield Button("Start / Restart", variant="primary", id="btn-start-mount")
                     yield Button("Stop", id="btn-stop-mount")
-                    yield Button("♻ Restore Deleted…", id="btn-trash-open-mount")
+                    yield Button("↩ Bring Back a Removed Job…", id="btn-trash-open-mount")
                 yield DataTable(id="mounts-table")
 
             with LazyPane(id="view-syncs", classes="view-pane"):
@@ -36172,7 +36319,7 @@ class BackupManagerApp(App):
                     yield Button("Rebuild Two-Way Baseline…", variant="warning", id="btn-bisync-resync")
                     yield Button("🧷 Create Missing .sync Markers", variant="warning", id="btn-sync-markers")
                     yield Button("Audit & Optimize", variant="warning", id="btn-audit-sync")
-                    yield Button("♻ Restore Deleted…", id="btn-trash-open-sync")
+                    yield Button("↩ Bring Back a Removed Job…", id="btn-trash-open-sync")
                 with Horizontal(classes="toolbar"):
                     yield Label("Sync jobs: checking...", id="sync-svc-status-label")
                     yield Button("🔄 Restart Selected Real-time Job", variant="primary", id="btn-restart-sync")
@@ -36247,7 +36394,7 @@ class BackupManagerApp(App):
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
-                    yield Button("♻ Restore Deleted…", id="btn-trash-open-restic")
+                    yield Button("↩ Bring Back a Removed Job…", id="btn-trash-open-restic")
                 yield DataTable(id="restic-table")
                 yield Label("[bold]🗄 Repositories[/bold] — every place the jobs above back up to. Enter on one: "
                             "check it, read its data back, see its size and locks, prune, repair, password & keys.",
@@ -36524,13 +36671,14 @@ class BackupManagerApp(App):
                     yield Button("🧹 Clear Log", id="btn-act-clear")
                 yield DataTable(id="act-table")
             with LazyPane(id="view-trash", classes="view-pane"):
-                yield Label("[bold]♻ Deleted jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
+                yield Label("[bold]↩ Removed jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
                             "or snapshot schedule, its settings and the files it needed (services, timers, scripts) "
-                            "are copied here first. ♻ Restore puts everything back the way it was, timers included.",
+                            "are copied here first. ↩ Bring Back puts the job back the way it was, timers included. "
+                            "(Looking for a lost FILE? That's ♻️ Get a File Back on Home.)",
                             classes="hint")
                 yield Label("", id="trash-summary", classes="hint")
                 with Horizontal(classes="toolbar"):
-                    yield Button("♻ Restore Selected", variant="success", id="btn-trash-restore")
+                    yield Button("↩ Bring Back Selected", variant="success", id="btn-trash-restore")
                     yield Button("🔍 What's Inside", id="btn-trash-show")
                     yield Button("🗑 Delete Selected for Good", variant="error", id="btn-trash-delete")
                     yield Button("👁 Show All Kinds", id="btn-trash-all")
@@ -36553,7 +36701,7 @@ class BackupManagerApp(App):
                     yield Button("💾 Save Copies of All Now", id="btn-fh-saveall")
                     yield Button("🗑 Delete Copies of Selected…", variant="error", id="btn-fh-delete")
                     yield Button("⚙ Keep Settings…", id="btn-fh-settings")
-                    yield Button("♻ Deleted Jobs…", id="btn-fh-trash")
+                    yield Button("↩ Removed Jobs…", id="btn-fh-trash")
                     yield Button("🔄 Refresh", id="btn-fh-refresh")
                 yield DataTable(id="fh-table")
             with LazyPane(id="view-modules", classes="view-pane"):
@@ -36681,7 +36829,7 @@ class BackupManagerApp(App):
         ajt.cursor_type = "row"
 
         rst = self.query_one("#restic-table", DataTable)
-        rst.add_columns("Job Slug", "Source", "Repository", "Schedule", "Retention (D/W/M)", "Status / Progress",
+        rst.add_columns("Job", "Source", "Repository", "Schedule", "Keeps (days/weeks/months)", "Status / Progress",
                         "Health", "Size (growth)")
         rst.cursor_type = "row"
 
@@ -38697,6 +38845,16 @@ class BackupManagerApp(App):
                 cmd.extend(["-u", f"{backup_unit_base(bj['engine'], bj['name'])}.service"])
         else:
             cmd.extend(["-u", unit_filter])
+        if "-u" not in cmd:
+            # (nothing of yours runs yet: following the whole journal would fill this page with everything else on
+            # the computer — sudo's lines too, with their commands — and keep working in the background for nothing)
+            anyjob = any(self.state.get(k) for k in ("syncs", "restic_jobs", "backup_jobs", "backrest_jobs", "mounts"))
+            self._append_log_entry("[journald] nothing to follow yet", (
+                "[dim]Your jobs here run on a schedule (cron) or as root — their runs are in each job's own log: "
+                "Enter on the job › 📜 Last log.[/dim]" if anyjob else
+                "[dim]No jobs yet — their logs appear here once you have some (🚀 Set Up My First Backup on Home)."
+                "[/dim]"))
+            return
 
         header_plain = f"[journald] {' '.join(cmd)}"
         self._append_log_entry(header_plain, f"[bold magenta]▶ Journald:[/bold magenta] {' '.join(cmd)}")
@@ -39179,7 +39337,7 @@ class BackupManagerApp(App):
                     yield Button("🧷 .sync Markers of the Job…", id=f"btn-{eng_id}-markers")
                     yield Button("Toggle Timer", id=f"btn-{eng_id}-timer")
                     yield Button("- Remove", variant="error", id=f"btn-{eng_id}-del")
-                    yield Button("♻ Restore Deleted…", id=f"btn-trash-open-{eng_id}")
+                    yield Button("↩ Bring Back a Removed Job…", id=f"btn-trash-open-{eng_id}")
                     yield Button("📈 Show Progress / Cancel", id=f"btn-{eng_id}-progress")
                     yield Button("🗄️ Pre-backup Steps (database dumps)…", id=f"btn-{eng_id}-presteps")
                     yield Button("🩺 Repository Check…", id=f"btn-{eng_id}-check")
@@ -39255,7 +39413,7 @@ class BackupManagerApp(App):
                     yield Button("Run Now", variant="primary", id=f"btn-{fs}sched-run")
                     yield Button("🧹 Prune Now", id=f"btn-{fs}sched-prune")
                     yield Button("- Remove Schedule", variant="error", id=f"btn-{fs}sched-del")
-                    yield Button("♻ Restore Deleted…", id=f"btn-trash-open-snapshot-{fs}")
+                    yield Button("↩ Bring Back a Removed Job…", id=f"btn-trash-open-snapshot-{fs}")
                 yield DataTable(id=f"{fs}sched-table")
 
     def _setup_extra_tables(self) -> None:
@@ -40817,7 +40975,7 @@ class BackupManagerApp(App):
                 yield Button("▶ Run Now", variant="primary", id="btn-rs-run")
                 yield Button("🗑 Remove", variant="error", id="btn-rs-del")
                 yield Button("🧷 .sync Markers of the Job…", id="btn-rs-markers")
-                yield Button("♻ Restore Deleted…", id="btn-trash-open-rsync")
+                yield Button("↩ Bring Back a Removed Job…", id="btn-trash-open-rsync")
                 yield Button("🔄 Refresh", id="btn-rs-refresh")
             yield DataTable(id="rs-table")
 
@@ -41949,7 +42107,7 @@ class BackupManagerApp(App):
                 rj["name"],
                 sources_display(rj),
                 rj["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
-                rj.get("schedule", "manual"),
+                schedule_words(rj.get("schedule", "manual")),
                 ret_str,
                 status[i],
                 *health.get(f"restic:{rj['name']}", ("…", "…")),
@@ -41962,7 +42120,7 @@ class BackupManagerApp(App):
             nd = len(br_dests(j))
             rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""),
                         j["uri"] + (f"  (+{nd - 1} more)" if nd > 1 else ""),
-                        j.get("schedule") or "manual", ret, status[i], *health.get(f"backrest:{j['name']}", ("…", "…")))
+                        schedule_words(j.get("schedule") or "manual"), ret, status[i], *health.get(f"backrest:{j['name']}", ("…", "…")))
             i += 1
         if cur is not None and rst.row_count:
             try:
@@ -42444,9 +42602,11 @@ class BackupManagerApp(App):
             return
         t.clear()
         nbad = 0
+        nok = 0
         for r in rows:
             flag = health_flag(r)
             nbad += flag in ("❌", "⚠️")
+            nok += flag == "✅"
             last_run = ("—" if r["last_time"] is None else
                         ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
                         time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
@@ -42456,11 +42616,24 @@ class BackupManagerApp(App):
                       r["check"] or "—", size)
         t.display = bool(rows)
         rec = getattr(self, "rec_home", None)
-        rec_txt = (f"   ·   🛟 3-2-1: ✅ {rec[0]} 🟡 {rec[1]} 🔴 {rec[2]} (Backups › Recovery Scorecard)"
-                   if rec and any(rec) else "")
-        lbl.update((f"📋 Backup health — {len(rows)} job(s)" + (f", [bold]{nbad} need attention[/bold]" if nbad else
-                                                                 ", all fine") if rows else "📋 Backup health — no jobs yet")
-                   + rec_txt)
+        # (one plain story: "all fine" only when nothing is red anywhere — the jobs ran fine is a different thing
+        # from "you're protected", which the scorecard says)
+        red = rec[2] if rec else 0
+        if not rows:
+            head = "📋 Backups — none yet: 🚀 Set Up My First Backup"
+        elif nbad:
+            head = f"📋 Backups — {len(rows)} job(s), [bold]{nbad} need attention[/bold]"
+        elif nok == len(rows):
+            head = f"📋 Backups — {len(rows)} job(s) ran fine"
+        else:      # (jobs not run yet, or switched off: never "ran fine")
+            head = f"📋 Backups — {len(rows)} job(s): {nok} ran fine, {len(rows) - nok} not run yet or switched off"
+        if red:
+            head += f"   ·   🔴 {red} thing(s) not protected yet — 🛟 Am I protected? (Backups › Recovery Scorecard)"
+        elif rec and rec[1]:
+            head += f"   ·   🟡 {rec[1]} could be safer — 🛟 Recovery Scorecard"
+        elif rows and not nbad and nok == len(rows) and rec and any(rec):
+            head += "   ·   🛟 protected"
+        lbl.update(head)
 
     def _home_mount_rows(self) -> list[tuple]:
         """rclone mounts and network / extra fstab mounts, with whether they're mounted right now."""
@@ -45557,7 +45730,7 @@ class BackupManagerApp(App):
                     self.notify(msg, severity="warning", timeout=20)
                 self._result("🔀 Merged", True,
                              f"'{keep['name']}' now backs up to {len(restic_repos(keep))} destinations; "
-                             f"'{other['name']}' is in Deleted Jobs.\n\n{plan}")
+                             f"'{other['name']}' is in Removed Jobs.\n\n{plan}")
             self._confirm(f"🔀 Merge '{other['name']}' into '{keep['name']}'?", plan, "🔀 Merge", do,
                           variant="warning")
         self.push_screen(FormModal(f"🔀 Merge {kind} jobs '{a['name']}' and '{b['name']}'", fields, "Next ›",
@@ -45676,7 +45849,7 @@ class BackupManagerApp(App):
                              "".join(f"\n     {n}" for n in notes) +
                              "\n     → " + "\n       ".join(dests))
             body = ("\n\n".join(lines) + "\n\nThe jobs that are folded in are removed — their timers turned off, "
-                    "a copy kept in Deleted Jobs (♻ Restore Deleted brings any back). Nothing at any destination "
+                    "a copy kept in Removed Jobs (↩ Bring Back a Removed Job brings any back). Nothing at any destination "
                     "is touched.")
 
             def do() -> None:
@@ -45747,7 +45920,7 @@ class BackupManagerApp(App):
             dests = sync_dests(keep) + [d for d in sync_dests(other) if d not in sync_dests(keep)]
             plan = (f"'{sync_name(keep)}' keeps running and copies {keep.get('source')} to:\n" +
                     "\n".join(f"  • {d}" for d in dests) + f"\n\nRuns: {trig(when)}\nPre-sync steps: both syncs' steps."
-                    f"\n\n'{sync_name(other)}' is removed (a copy goes to Deleted Jobs). The .sync safety markers "
+                    f"\n\n'{sync_name(other)}' is removed (a copy goes to Removed Jobs). The .sync safety markers "
                     "at each destination stay valid. Nothing at any destination is touched.")
 
             def do() -> None:
@@ -47404,7 +47577,7 @@ class BackupManagerApp(App):
         t.clear()
         for r in rows:
             where = r["where"][0] + (f"  (+{len(r['where']) - 1} more)" if len(r["where"]) > 1 else "")
-            t.add_row("…", r["name"], r["tool"], r["what"][:40], where[:48], r["schedule"], "…")
+            t.add_row("…", r["name"], r["tool"], r["what"][:40], where[:48], schedule_words(r["schedule"]), "…")
         if not rows:
             t.add_row("", "No backups yet — ➕ New Backup", "", "", "", "", "")
         try:
@@ -48594,7 +48767,7 @@ class BackupManagerApp(App):
         try:
             self.query_one("#act-summary", Label).update(
                 f"{len(items)} change(s){' matching ' + repr(flt) if flt else ''}. ↩ = the settings from before can "
-                "be put back · ♻ = in Deleted Jobs · 🛡 = firewall rules saved before · 📄 = earlier file kept. "
+                "be put back · ♻ = in Removed Jobs · 🛡 = firewall rules saved before · 📄 = earlier file kept. "
                 f"Log: {ACTIVITY_LOG}")
         except Exception:
             pass
@@ -48619,7 +48792,7 @@ class BackupManagerApp(App):
         for l in a.get("links", []):
             typ, path = l.get("type"), l.get("path", "")
             if typ == "trash" and os.path.isdir(path):
-                items.append(("♻ Restore it from Deleted Jobs…", lambda p=path: self._act_open_trash(p)))
+                items.append(("↩ Bring it back from Removed Jobs…", lambda p=path: self._act_open_trash(p)))
             elif typ == "fw" and os.path.isdir(path):
                 items.append(("🛡 Put the firewall rules back as they were before…",
                               lambda p=path: self._act_fw_restore(p)))
@@ -48630,7 +48803,7 @@ class BackupManagerApp(App):
                 what = {"added": "↩ Undo: take it out again…", "removed": "↩ Undo: put it back (settings)…"}.get(
                     l.get("change"), "↩ Undo: put it back the way it was before…")
                 if l.get("change") == "removed" and any(x.get("type") == "trash" for x in a.get("links", [])):
-                    continue   # Deleted Jobs brings back its files too — offered above
+                    continue   # Removed Jobs brings back its files too — offered above
                 items.append((what, lambda ln=l, aa=a: self._act_undo(aa, ln)))
         return items
 
@@ -48709,7 +48882,7 @@ class BackupManagerApp(App):
             self._act_refresh()
             self.set_status("🧹 Activity log cleared.")
         self._confirm("🧹 Clear the activity log?",
-                      "Forgets the list of changes and the settings copies kept for ↩ Undo. Your jobs, Deleted Jobs "
+                      "Forgets the list of changes and the settings copies kept for ↩ Undo. Your jobs, Removed Jobs "
                       "and firewall backups are not touched.", "🧹 Clear", go, variant="warning")
 
     def _recovery_sheet_make(self) -> None:
@@ -49664,6 +49837,30 @@ class BackupManagerApp(App):
         """Install (or update) and load an official plugin; already on → its actions."""
         title = OFFICIAL_PLUGINS[pid]["title"]
         if official_plugin_state(self.state, pid) in ("missing", "outdated"):
+            if official_local_copy(pid) is None:
+                # (a download — up to a minute on a slow line, more when older versions are tried: in the background,
+                # never freezing the screen; it carries on here when it's done — one at a time)
+                busy = self.__dict__.setdefault("_official_fetching", set())
+                if pid in busy:
+                    self.set_status(f"⬇️ {title} is still downloading…")
+                    return False
+                busy.add(pid)
+                self.set_status(f"⬇️ Downloading {title}…")
+
+                def fetch() -> None:
+                    try:
+                        ok, msg = install_official_plugin(pid)
+                    except Exception as e:  # noqa: BLE001 — a full disk, a folder you can't write: said, not lost
+                        ok, msg = False, f"Couldn't install it: {e}"
+                    busy.discard(pid)
+                    try:      # (the app may have been closed meanwhile)
+                        self.call_from_thread(lambda: (self.set_status(f"✅ {title} is installed."),
+                                                       self._official_on(pid, quiet)) if ok else
+                                              (self.set_status(""), self._result(f"🧩 {title}", False, msg)))
+                    except Exception:  # noqa: BLE001
+                        pass
+                threading.Thread(target=fetch, name=f"official-{pid}", daemon=True).start()
+                return False
             ok, msg = install_official_plugin(pid)
             if not ok:
                 self._result(f"🧩 {title}", False, msg)
@@ -51084,9 +51281,12 @@ class BackupManagerApp(App):
 
     def _health_all_hosts(self) -> list[tuple[str, str, dict | None]]:
         """(key, label, host or None for this computer)."""
-        if not getattr(self, "sshc_hosts", None):
+        # (looked up once: with no SSH hosts the list stays empty — rebuilding the SSH page, and its rclone call,
+        # every second on the screen's own thread made the Health page stutter)
+        if not getattr(self, "sshc_hosts", None) and not getattr(self, "_health_hosts_looked", False):
             try:
                 self.refresh_ssh_connect()
+                self._health_hosts_looked = True     # (only once it worked: a failed look is tried again)
             except Exception:
                 pass
         out: list[tuple[str, str, dict | None]] = [("__local__", f"💻 This computer ({socket.gethostname()})", None)]
@@ -51125,11 +51325,13 @@ class BackupManagerApp(App):
             self._health_poll()
 
     def _health_poll(self) -> None:
+        if getattr(self, "_health_busy", False):
+            return
+        self._health_last = time.time()      # (also with nothing to look at: not tried again every second)
         targets = [x for x in self._health_all_hosts() if x[0] in self._health_cfg()["hosts"]]
-        if not targets or getattr(self, "_health_busy", False):
+        if not targets:
             return
         self._health_busy = True
-        self._health_last = time.time()
 
         def work_() -> None:
             res: dict = {}
@@ -56534,6 +56736,7 @@ class BackupManagerApp(App):
             t.cursor_type = "row"
 
     def refresh_ssh_page(self) -> None:
+        self._health_hosts_looked = False      # (a host added or removed: the Health page looks again)
         self.ssh_keys = list_local_ssh_pubkeys()
         kt = self.query_one("#ssh-keys-table", DataTable)
         kt.clear()
@@ -57692,7 +57895,7 @@ class BackupManagerApp(App):
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
                              r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone|real paths", re.I)
     # Whole-page actions whose label sounds like a row action ("restore", "connect", "password"…): they stay in
-    # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ♻ Restore Deleted — counts too.)
+    # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ↩ Bring Back a Removed Job — counts too.)
     PAGE_WIDE = {"btn-cfgbak-prune", "btn-cfgbak-kit", "btn-fw-restore", "btn-fs-restore", "btn-nfs-info",
                  "btn-smb-info", "btn-smb-pass", "btn-rec-costs", "btn-rec-forecast", "btn-rec-passwords",
                  "btn-sshc-other", "btn-sshc-deploy", "btn-zfs-unlock", "btn-zfs-newpool", "btn-btrfs-newfs",
@@ -57865,8 +58068,8 @@ class BackupManagerApp(App):
         return False
 
     def _needs_row_pick(self, pid: str, b: Button) -> bool:
-        if b.id in self.ROW_PICK_SKIP or (b.id or "").startswith("btn-disk-"):   # disk buttons ask for themselves
-            return False
+        if b.id in self.ROW_PICK_SKIP or (b.id or "").startswith("btn-disk-") or self._page_wide(b.id or ""):
+            return False      # (disk buttons ask for themselves; a whole-page action never asks for a row)
         try:
             tables = list(self.screen_stack[0].query_one(f"#{pid}").query(DataTable))
         except Exception:
@@ -58435,14 +58638,14 @@ class BackupManagerApp(App):
                         self._confirm(f"Delete the remote {target_remote}?",
                                       f"Removes {target_remote} (and its saved login) from your rclone config"
                                       + (" and removes the mounts, sync jobs and backup jobs that use it (copies of "
-                                         "those jobs are kept for ♻ Restore Deleted)." if choice == "cascade" else ".")
+                                         "those jobs are kept for ↩ Bring Back a Removed Job)." if choice == "cascade" else ".")
                                       + " Files stored on the remote itself aren't deleted.", "Delete Remote",
                                       lambda: self._delete_remote_and_cascade(target_remote,
                                                                               cascade=(choice == "cascade")),
                                       footer="[bold yellow]No files are deleted — not here, not on the remote. "
                                              "What's lost is the remote's saved login: to use it again you'd set it "
                                              "up again (🔐 rclone config). Jobs removed with it are kept for "
-                                             "♻ Restore Deleted.[/bold yellow]")
+                                             "↩ Bring Back a Removed Job.[/bold yellow]")
 
                 self.push_screen(RemoteRemovalModal(deps), handle_remote_del)
             else:
@@ -58773,7 +58976,7 @@ class BackupManagerApp(App):
                                     "preserved).")
                 self._confirm(f"Remove Restic job '{victim['name']}'?", "Stops its timer and deletes its script and "
                               "schedule. The backups already in the repository stay (a copy of the job is kept — "
-                              "♻ Restore Deleted brings it back).", "Remove Job", go_rm, footer=AGREE_RESTORABLE)
+                              "↩ Bring Back a Removed Job brings it back).", "Remove Job", go_rm, footer=AGREE_RESTORABLE)
             else:
                 self.set_status("Select a Restic backup job row first.")
 
@@ -59896,7 +60099,7 @@ class BackupManagerApp(App):
                 back()
             else:
                 on_ok(v)
-        self.push_screen(FormModal(f"🚀 {title}", head + fields + tail, confirm, variant, validate), done)
+        self.push_screen(FormModal(f"🚀 {title}", head + fields + tail, confirm, variant, validate, esc_asks=True), done)
 
     # 1. what
     def _fb_what(self) -> None:
@@ -60187,10 +60390,23 @@ class BackupManagerApp(App):
                                  f"{v['bucket'].strip()}/{v['path'].strip().strip('/') or 'backups'}", provs[[p[1] for p in provs].index(v["prov"])][0])
         self._fb_form(3, "Your S3 bucket", fields, ok, "s3", back=self._fb_where, validate=validate)
 
+    def _fb_need_rclone(self, retry) -> bool:
+        """rclone is needed for cloud storage: offered for install right here, then on with your answers kept."""
+        if shutil.which("rclone"):
+            return True
+
+        def install() -> None:
+            self._menu_fns("📦 Installing rclone — when it's done:", [
+                ("▶ Go on — it's installed now", retry), ("‹ Back — choose another place", self._fb_where)])
+            self.check_utility_dependencies(force_prompt=True, dep_ids_override=["rclone"],
+                                            label_override="the first-backup guide (cloud storage)")
+        self._menu_fns("📦 Cloud storage needs rclone — install it, then go on (your answers are kept)", [
+            ("📦 Install it now", install), ("▶ Go on — it's installed now", retry),
+            ("‹ Back — choose another place", self._fb_where)])
+        return False
+
     def _fb_make_remote(self, name: str, rtype: str, values: dict, path: str, label: str) -> None:
-        if not shutil.which("rclone"):
-            self._result("☁️ Cloud storage", False, "rclone is needed for this — install it (🔧 Tools), then run the "
-                         "guide again.")
+        if not self._fb_need_rclone(lambda: self._fb_make_remote(name, rtype, values, path, label)):
             return
         fh_keep(rclone_config_path(), f"before adding the rclone remote {name}: (first-backup guide)")
         ok, err = rclone_conf_put(name, values, rtype=rtype)
@@ -60241,9 +60457,7 @@ class BackupManagerApp(App):
 
         def ok(v: dict) -> None:
             label = {"drive": "Google Drive", "onedrive": "OneDrive", "dropbox": "Dropbox"}[v["svc"]]
-            if not shutil.which("rclone"):
-                self._result(f"☁️ {label}", False, "rclone is needed for this — install it (🔧 Tools), then run "
-                             "the guide again.")
+            if not self._fb_need_rclone(lambda: ok(v)):
                 return
             base = v["svc"] if v["svc"] != "drive" else "gdrive"
             if base in self._fb.get("made", {}) and self._fb.get("signed_in", {}).get(base):
@@ -60541,6 +60755,12 @@ class BackupManagerApp(App):
         """After the guide made the job: its password (made here: shown once, and saved somewhere off this computer
         before going on — kept only here, a dead computer would take every backup with it), who hears about
         failures, and the first run."""
+        # (the guide made a job of this tool: its page is turned on quietly — never a "this plugin is off" question
+        # in the middle of a first backup)
+        view = "view-restic" if engine == "restic" else BACKUP_ENGINES.get(engine, {}).get("view", "")
+        pid = PLUGIN_OF_VIEW.get(view, "")
+        if view in HIDDEN_VIEWS and pid and not PLUGINS.get(pid, {}).get("module"):
+            self._plugin_on(pid, quiet=True)
         if engine == "restic":
             self._switch_to_view("view-restic")
         how = (getattr(self, "_fb", None) or {}).get("pw", {}).get("how")
@@ -60688,7 +60908,8 @@ class BackupManagerApp(App):
         # (marked "not saved" until it is: quitting the app here, or a crash, still leaves the Doctor's reminder)
         self.state["pw_unsaved"] = sorted(set(self.state.get("pw_unsaved") or []) | {name})
         save_state(self.state)
-        self.push_screen(FormModal(f"🔑 '{name}': save its password", fields, "✅ It's saved", "primary", validate),
+        self.push_screen(FormModal(f"🔑 '{name}': save its password", fields, "✅ It's saved", "primary", validate,
+                                   esc_asks=True),
                          done)
     # ----- 🏠 host backups for someone else: a locked-down account here + one script for their computer -----
     def _hfo_menu(self) -> None:
@@ -60830,7 +61051,7 @@ class BackupManagerApp(App):
                         if p.is_file()), None)
         if not hostkey:
             self._result("🏠 Backups from someone else", False, "This computer has no SSH server yet (no host key in "
-                         "/etc/ssh). Install openssh-server (🔧 Tools), then run this again.")
+                         "/etc/ssh). Install openssh-server (in a terminal: sudo apt install openssh-server — or your system's package tool), then run this again.")
             return
         hk = " ".join(hostkey.read_text().split()[:2])
         known = (g["address"] if g["port"] == "22" else f"[{g['address']}]:{g['port']}") + " " + hk

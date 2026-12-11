@@ -710,7 +710,7 @@
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
                              r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone|real paths", re.I)
     # Whole-page actions whose label sounds like a row action ("restore", "connect", "password"…): they stay in
-    # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ♻ Restore Deleted — counts too.)
+    # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ↩ Bring Back a Removed Job — counts too.)
     PAGE_WIDE = {"btn-cfgbak-prune", "btn-cfgbak-kit", "btn-fw-restore", "btn-fs-restore", "btn-nfs-info",
                  "btn-smb-info", "btn-smb-pass", "btn-rec-costs", "btn-rec-forecast", "btn-rec-passwords",
                  "btn-sshc-other", "btn-sshc-deploy", "btn-zfs-unlock", "btn-zfs-newpool", "btn-btrfs-newfs",
@@ -883,8 +883,8 @@
         return False
 
     def _needs_row_pick(self, pid: str, b: Button) -> bool:
-        if b.id in self.ROW_PICK_SKIP or (b.id or "").startswith("btn-disk-"):   # disk buttons ask for themselves
-            return False
+        if b.id in self.ROW_PICK_SKIP or (b.id or "").startswith("btn-disk-") or self._page_wide(b.id or ""):
+            return False      # (disk buttons ask for themselves; a whole-page action never asks for a row)
         try:
             tables = list(self.screen_stack[0].query_one(f"#{pid}").query(DataTable))
         except Exception:
@@ -1453,14 +1453,14 @@
                         self._confirm(f"Delete the remote {target_remote}?",
                                       f"Removes {target_remote} (and its saved login) from your rclone config"
                                       + (" and removes the mounts, sync jobs and backup jobs that use it (copies of "
-                                         "those jobs are kept for ♻ Restore Deleted)." if choice == "cascade" else ".")
+                                         "those jobs are kept for ↩ Bring Back a Removed Job)." if choice == "cascade" else ".")
                                       + " Files stored on the remote itself aren't deleted.", "Delete Remote",
                                       lambda: self._delete_remote_and_cascade(target_remote,
                                                                               cascade=(choice == "cascade")),
                                       footer="[bold yellow]No files are deleted — not here, not on the remote. "
                                              "What's lost is the remote's saved login: to use it again you'd set it "
                                              "up again (🔐 rclone config). Jobs removed with it are kept for "
-                                             "♻ Restore Deleted.[/bold yellow]")
+                                             "↩ Bring Back a Removed Job.[/bold yellow]")
 
                 self.push_screen(RemoteRemovalModal(deps), handle_remote_del)
             else:
@@ -1791,7 +1791,7 @@
                                     "preserved).")
                 self._confirm(f"Remove Restic job '{victim['name']}'?", "Stops its timer and deletes its script and "
                               "schedule. The backups already in the repository stay (a copy of the job is kept — "
-                              "♻ Restore Deleted brings it back).", "Remove Job", go_rm, footer=AGREE_RESTORABLE)
+                              "↩ Bring Back a Removed Job brings it back).", "Remove Job", go_rm, footer=AGREE_RESTORABLE)
             else:
                 self.set_status("Select a Restic backup job row first.")
 

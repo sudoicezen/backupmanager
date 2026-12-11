@@ -1047,7 +1047,7 @@
                     self.notify(msg, severity="warning", timeout=20)
                 self._result("🔀 Merged", True,
                              f"'{keep['name']}' now backs up to {len(restic_repos(keep))} destinations; "
-                             f"'{other['name']}' is in Deleted Jobs.\n\n{plan}")
+                             f"'{other['name']}' is in Removed Jobs.\n\n{plan}")
             self._confirm(f"🔀 Merge '{other['name']}' into '{keep['name']}'?", plan, "🔀 Merge", do,
                           variant="warning")
         self.push_screen(FormModal(f"🔀 Merge {kind} jobs '{a['name']}' and '{b['name']}'", fields, "Next ›",
@@ -1166,7 +1166,7 @@
                              "".join(f"\n     {n}" for n in notes) +
                              "\n     → " + "\n       ".join(dests))
             body = ("\n\n".join(lines) + "\n\nThe jobs that are folded in are removed — their timers turned off, "
-                    "a copy kept in Deleted Jobs (♻ Restore Deleted brings any back). Nothing at any destination "
+                    "a copy kept in Removed Jobs (↩ Bring Back a Removed Job brings any back). Nothing at any destination "
                     "is touched.")
 
             def do() -> None:
@@ -1237,7 +1237,7 @@
             dests = sync_dests(keep) + [d for d in sync_dests(other) if d not in sync_dests(keep)]
             plan = (f"'{sync_name(keep)}' keeps running and copies {keep.get('source')} to:\n" +
                     "\n".join(f"  • {d}" for d in dests) + f"\n\nRuns: {trig(when)}\nPre-sync steps: both syncs' steps."
-                    f"\n\n'{sync_name(other)}' is removed (a copy goes to Deleted Jobs). The .sync safety markers "
+                    f"\n\n'{sync_name(other)}' is removed (a copy goes to Removed Jobs). The .sync safety markers "
                     "at each destination stay valid. Nothing at any destination is touched.")
 
             def do() -> None:

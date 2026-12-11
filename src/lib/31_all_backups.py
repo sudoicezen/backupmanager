@@ -5,6 +5,62 @@ HUB_TOOL = {"restic": "restic", "borg": "borg", "kopia": "kopia", "tar": "tar", 
             "pbs": "Proxmox Backup", "replication": "replication", "snapshot": "snapshots"}
 
 
+_DAYS = {"mon": "Mondays", "tue": "Tuesdays", "wed": "Wednesdays", "thu": "Thursdays", "fri": "Fridays",
+         "sat": "Saturdays", "sun": "Sundays"}
+
+
+def schedule_words(sched: str) -> str:
+    """A schedule in plain words: "*-*-* 01:30:00" → "every day at 1:30", "Sun *-*-* 03:00:00" → "Sundays at 3:00",
+    a cron line "0 2 * * *" → "every day at 2:00". Anything else is shown as it is."""
+    s = str(sched or "").strip()
+    if not s:
+        return "—"
+    for tail in (" ⏸ timer off", " (timer off)"):      # (a note the app adds: kept, the rest in words)
+        if s.endswith(tail):
+            return schedule_words(s[:-len(tail)]) + tail
+    low = s.lower()
+    if low in ("daily", "hourly", "weekly", "monthly", "minutely"):
+        return {"daily": "every day (at midnight)", "hourly": "every hour", "weekly": "every week (Monday)",
+                "monthly": "every month (the 1st)", "minutely": "every minute"}[low]
+
+    def hm(h: str, m: str) -> str:
+        return f"{int(h)}:{int(m):02d}" if h.isdigit() and m.isdigit() else ""
+    m = re.fullmatch(r"\*-\*-\* 0{0,2}/(\d+):(\d{2})(?::\d{2})?", s)            # (every N hours)
+    if m and int(m.group(1)) > 0:
+        return f"every {int(m.group(1))} hours"
+    m = re.fullmatch(r"\*-\*-01/(\d+) (\d{1,2}):(\d{2})(?::\d{2})?", s)       # (every N days)
+    if m and int(m.group(1)) > 0:
+        return f"every {int(m.group(1))} days at {hm(m.group(2), m.group(3))}"
+    m = re.fullmatch(r"(?:([A-Za-z]{3})(?:\.\.([A-Za-z]{3}))? )?\*-\*-(\*|\d{1,2}) (\d{1,2}|\*):(\d{2})(?::\d{2})?", s)
+    if m:
+        d1, d2, day, h, mi = m.groups()
+        if d1 and day != "*":          # (a weekday AND a day of the month: said as written)
+            return s
+        if h == "*":
+            return "every hour" if mi == "00" else f"every hour at :{mi}"
+        at = f"at {hm(h, mi)}"
+        if day != "*":
+            n = int(day)
+            suf = "th" if 11 <= n <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+            return f"every month on the {n}{suf} {at}"
+        if d1 and d2:
+            return f"{d1.capitalize()}–{d2.capitalize()} {at}"
+        if d1:
+            return f"{_DAYS.get(d1.lower(), d1)} {at}"
+        return f"every day {at}"
+    m = re.fullmatch(r"\*:0/(\d+)(?::00)?", s)
+    if m and int(m.group(1)) > 0:
+        return f"every {int(m.group(1))} minutes"
+    m = re.fullmatch(r"(\d{1,2}) (\d{1,2}) \* \* (\*|[0-7])", s)      # (cron: minute hour * * weekday)
+    if m:
+        mi, h, wd = m.groups()
+        at = f"at {hm(h, mi)}"
+        if wd == "*":
+            return f"every day {at}"
+        return f"{list(_DAYS.values())[(int(wd) - 1) % 7]} {at}"
+    return s
+
+
 def hub_rows(state: dict) -> list[dict]:
     """One entry per backup job, whatever made it: {kind, job, name, tool, what, where[], schedule, root}."""
     out = []

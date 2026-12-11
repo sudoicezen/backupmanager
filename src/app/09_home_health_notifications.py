@@ -35,9 +35,11 @@
             return
         t.clear()
         nbad = 0
+        nok = 0
         for r in rows:
             flag = health_flag(r)
             nbad += flag in ("❌", "⚠️")
+            nok += flag == "✅"
             last_run = ("—" if r["last_time"] is None else
                         ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
                         time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
@@ -47,11 +49,24 @@
                       r["check"] or "—", size)
         t.display = bool(rows)
         rec = getattr(self, "rec_home", None)
-        rec_txt = (f"   ·   🛟 3-2-1: ✅ {rec[0]} 🟡 {rec[1]} 🔴 {rec[2]} (Backups › Recovery Scorecard)"
-                   if rec and any(rec) else "")
-        lbl.update((f"📋 Backup health — {len(rows)} job(s)" + (f", [bold]{nbad} need attention[/bold]" if nbad else
-                                                                 ", all fine") if rows else "📋 Backup health — no jobs yet")
-                   + rec_txt)
+        # (one plain story: "all fine" only when nothing is red anywhere — the jobs ran fine is a different thing
+        # from "you're protected", which the scorecard says)
+        red = rec[2] if rec else 0
+        if not rows:
+            head = "📋 Backups — none yet: 🚀 Set Up My First Backup"
+        elif nbad:
+            head = f"📋 Backups — {len(rows)} job(s), [bold]{nbad} need attention[/bold]"
+        elif nok == len(rows):
+            head = f"📋 Backups — {len(rows)} job(s) ran fine"
+        else:      # (jobs not run yet, or switched off: never "ran fine")
+            head = f"📋 Backups — {len(rows)} job(s): {nok} ran fine, {len(rows) - nok} not run yet or switched off"
+        if red:
+            head += f"   ·   🔴 {red} thing(s) not protected yet — 🛟 Am I protected? (Backups › Recovery Scorecard)"
+        elif rec and rec[1]:
+            head += f"   ·   🟡 {rec[1]} could be safer — 🛟 Recovery Scorecard"
+        elif rows and not nbad and nok == len(rows) and rec and any(rec):
+            head += "   ·   🛟 protected"
+        lbl.update(head)
 
     def _home_mount_rows(self) -> list[tuple]:
         """rclone mounts and network / extra fstab mounts, with whether they're mounted right now."""

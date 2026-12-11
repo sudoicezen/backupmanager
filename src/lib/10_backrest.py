@@ -836,7 +836,7 @@ def trash_save(kind: str, entry: dict, files: list, units: list[tuple[str, str]]
         fd = os.open(d / "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as fh:
             json.dump(manifest, fh, indent=2, default=str)
-        return "💾 A copy was kept — ♻ Restore Deleted brings it back." + (
+        return "💾 A copy was kept — ↩ Bring Back a Removed Job brings it back." + (
             f" (Couldn't copy {len(missed)} root-only file(s).)" if missed else "")
     except OSError as e:
         return f"⚠️ Couldn't keep a copy: {e.strerror or e}"

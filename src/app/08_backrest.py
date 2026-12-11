@@ -83,7 +83,7 @@
                 rj["name"],
                 sources_display(rj),
                 rj["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
-                rj.get("schedule", "manual"),
+                schedule_words(rj.get("schedule", "manual")),
                 ret_str,
                 status[i],
                 *health.get(f"restic:{rj['name']}", ("…", "…")),
@@ -96,7 +96,7 @@
             nd = len(br_dests(j))
             rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""),
                         j["uri"] + (f"  (+{nd - 1} more)" if nd > 1 else ""),
-                        j.get("schedule") or "manual", ret, status[i], *health.get(f"backrest:{j['name']}", ("…", "…")))
+                        schedule_words(j.get("schedule") or "manual"), ret, status[i], *health.get(f"backrest:{j['name']}", ("…", "…")))
             i += 1
         if cur is not None and rst.row_count:
             try:

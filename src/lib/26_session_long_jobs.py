@@ -351,8 +351,24 @@ def _unit_start_epoch(unit: str, system: bool) -> float | None:
         return None
 
 
-def running_backup_units(state: dict) -> list[dict]:
-    """Backups that systemd is running right now (started by their timer or by hand outside this window)."""
+_RUNNING_CACHE: dict = {"t": 0.0, "v": None}
+_RUNNING_LOCK = threading.Lock()
+
+
+def running_backup_units(state: dict, max_age: float = 3.0) -> list[dict]:
+    """Backups that systemd is running right now (started by their timer or by hand outside this window). The answer
+    is shared for a few seconds: the top bar's badge, Home and the backup pages each polled it on their own — two
+    systemctl runs each, every 2–4 seconds, on every page (max_age=0: look now)."""
+    with _RUNNING_LOCK:
+        if _RUNNING_CACHE["v"] is not None and time.time() - _RUNNING_CACHE["t"] < max_age:
+            return [dict(x) for x in _RUNNING_CACHE["v"]]
+    found = _running_backup_units(state)
+    with _RUNNING_LOCK:
+        _RUNNING_CACHE.update(t=time.time(), v=found)
+    return [dict(x) for x in found]
+
+
+def _running_backup_units(state: dict) -> list[dict]:
     found: list[dict] = []
     for system in (False, True):
         cmd = ["systemctl"] + ([] if system else ["--user"]) + ["list-units", "--type=service", "--no-legend",

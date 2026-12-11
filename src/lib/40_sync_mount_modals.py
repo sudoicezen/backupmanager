@@ -886,7 +886,15 @@ class FolderBrowserModal(ModalScreen):
     For a remote the result is relative to the remote ('' = its root); for local it's absolute.
     """
 
-    BINDINGS = [Binding("space", "tick", "Tick / untick", show=False)]
+    BINDINGS = [Binding("space", "tick", "Tick / untick", show=False),
+                Binding("escape", "close_browser", "Cancel", show=False)]
+
+    def action_close_browser(self) -> None:
+        if getattr(self, "ticked", None) and not getattr(self, "_esc_armed", False):   # (ticked folders: asked first)
+            self._esc_armed = True
+            self.app.notify("Press Esc again to close without the folders you ticked.", timeout=4)
+            return
+        self.dismiss(None)
 
     def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan",
                  files: bool = False, browse_only: bool = False, show_files: bool = False, multi: bool = False):
@@ -1278,7 +1286,7 @@ AGREE_LOSS = ("[bold red]This can't be undone. Data it removes or overwrites is 
               "remote it works on.[/bold red]")
 AGREE_RESTORABLE = ("[bold yellow]No files are deleted — not on this computer, not on the remote. Only this tool's "
                     "settings and the service / script files it made are removed, and a copy of them is kept: "
-                    "♻ Restore Deleted… puts it back exactly as it was.[/bold yellow]")
+                    "↩ Bring Back a Removed Job puts it back exactly as it was.[/bold yellow]")
 
 
 class AgreeModal(ModalScreen[bool]):
@@ -1357,9 +1365,15 @@ class FormModal(ModalScreen[dict | None]):
     validate(values) -> error message or None. Returns {} when there are no fields.
     """
 
+    # Esc closes it (as Cancel) — once you've typed something, the first Esc asks first: nothing typed is lost by a
+    # stray key. Enter in a text box presses OK.
+    BINDINGS = [Binding("escape", "esc", "Cancel", show=False)]
+
     def __init__(self, title: str, fields: list[dict], confirm_label: str = "OK",
-                 confirm_variant: str = "primary", validate=None, agree=None, agree_footer=None):
-        """agree: None = ask for "I agree" when the button is red (confirm_variant "error"); True / False to force;
+                 confirm_variant: str = "primary", validate=None, agree=None, agree_footer=None,
+                 esc_asks: bool = False):
+        """esc_asks: Esc always asks first (a step of a guide: closing it ends the guide, and its earlier answers).
+        agree: None = ask for "I agree" when the button is red (confirm_variant "error"); True / False to force;
         or a function of the values (e.g. only when a destructive option is chosen)."""
         super().__init__()
         self.title_text = title
@@ -1369,6 +1383,7 @@ class FormModal(ModalScreen[dict | None]):
         self.validate = validate
         self.agree = (confirm_variant == "error") if agree is None else agree
         self.agree_footer = agree_footer      # text (or a function of the values) under the warning
+        self.esc_asks = esc_asks
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
@@ -1506,6 +1521,35 @@ class FormModal(ModalScreen[dict | None]):
         try:
             self.query_one(f"#f-{fid}-status", Label).update(text)
         except Exception:
+            pass
+
+    def on_mount(self) -> None:
+        self._start_values = self.collect()      # (at once: typing that comes before the first refresh still counts)
+        self._esc_armed = False
+        self.call_after_refresh(self._remember_start)
+
+    def _remember_start(self) -> None:
+        # (the first thing focused is never a tick box: Enter there would untick it instead of going on)
+        if isinstance(self.focused, Checkbox):
+            try:
+                self.query_one("#form-ok", Button).focus()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def action_esc(self) -> None:
+        changed = self.esc_asks or self.collect() != getattr(self, "_start_values", self.collect())
+        if changed and not getattr(self, "_esc_armed", False):
+            self._esc_armed = True
+            self.app.notify("Press Esc again to close" + (" — this ends it." if self.esc_asks else
+                                                          " without saving."), timeout=4)
+            return
+        self.dismiss(None)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        try:
+            self.query_one("#form-ok", Button).press()
+        except Exception:  # noqa: BLE001
             pass
 
     def collect(self) -> dict:

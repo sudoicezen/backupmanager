@@ -1,5 +1,15 @@
 # --- LINUX DISTRIBUTIONS: Debian/Ubuntu, Fedora, RHEL/Rocky/Alma, Arch (+ openSUSE, Alpine) ---
+_OS_RELEASE: dict = {}
+
+
 def os_release() -> dict:
+    """/etc/os-release as a dict — read once (it was read about 40 times on every page switch); a copy each time."""
+    if not _OS_RELEASE:
+        _OS_RELEASE["v"] = _read_os_release()
+    return dict(_OS_RELEASE["v"])
+
+
+def _read_os_release() -> dict:
     data: dict = {}
     for path in ("/etc/os-release", "/usr/lib/os-release"):
         try:

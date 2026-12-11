@@ -179,11 +179,9 @@ def plugin_call(mod, fn: str, *args, default=None):
         return default
 
 
-def install_official_plugin(pid: str) -> tuple[bool, str]:
-    """An official plugin: the exact file this version pins (a git checkout's copy, or downloaded), into your
-    plugins folder."""
+def official_local_copy(pid: str) -> bytes | None:
+    """The pinned file from a git checkout next to the app (no download needed), or None."""
     info = OFFICIAL_PLUGINS[pid]
-    data = None
     for c in (Path(os.path.abspath(sys.argv[0] or __file__)).parent / "modules" / info["file"],
               Path(os.path.abspath(__file__)).parent / "modules" / info["file"]):
         try:
@@ -191,8 +189,15 @@ def install_official_plugin(pid: str) -> tuple[bool, str]:
         except OSError:
             continue
         if b and _sha256_bytes(b) == info["sha256"]:   # (the very bytes checked are the ones written)
-            data = b
-            break
+            return b
+    return None
+
+
+def install_official_plugin(pid: str) -> tuple[bool, str]:
+    """An official plugin: the exact file this version pins (a git checkout's copy, or downloaded), into your
+    plugins folder."""
+    info = OFFICIAL_PLUGINS[pid]
+    data = official_local_copy(pid)
     if data is None:
         data, err = fetch_module_bytes(info["file"], info["sha256"])
         if data is None:

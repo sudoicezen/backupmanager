@@ -33,7 +33,7 @@
                 back()
             else:
                 on_ok(v)
-        self.push_screen(FormModal(f"🚀 {title}", head + fields + tail, confirm, variant, validate), done)
+        self.push_screen(FormModal(f"🚀 {title}", head + fields + tail, confirm, variant, validate, esc_asks=True), done)
 
     # 1. what
     def _fb_what(self) -> None:
@@ -324,10 +324,23 @@
                                  f"{v['bucket'].strip()}/{v['path'].strip().strip('/') or 'backups'}", provs[[p[1] for p in provs].index(v["prov"])][0])
         self._fb_form(3, "Your S3 bucket", fields, ok, "s3", back=self._fb_where, validate=validate)
 
+    def _fb_need_rclone(self, retry) -> bool:
+        """rclone is needed for cloud storage: offered for install right here, then on with your answers kept."""
+        if shutil.which("rclone"):
+            return True
+
+        def install() -> None:
+            self._menu_fns("📦 Installing rclone — when it's done:", [
+                ("▶ Go on — it's installed now", retry), ("‹ Back — choose another place", self._fb_where)])
+            self.check_utility_dependencies(force_prompt=True, dep_ids_override=["rclone"],
+                                            label_override="the first-backup guide (cloud storage)")
+        self._menu_fns("📦 Cloud storage needs rclone — install it, then go on (your answers are kept)", [
+            ("📦 Install it now", install), ("▶ Go on — it's installed now", retry),
+            ("‹ Back — choose another place", self._fb_where)])
+        return False
+
     def _fb_make_remote(self, name: str, rtype: str, values: dict, path: str, label: str) -> None:
-        if not shutil.which("rclone"):
-            self._result("☁️ Cloud storage", False, "rclone is needed for this — install it (🔧 Tools), then run the "
-                         "guide again.")
+        if not self._fb_need_rclone(lambda: self._fb_make_remote(name, rtype, values, path, label)):
             return
         fh_keep(rclone_config_path(), f"before adding the rclone remote {name}: (first-backup guide)")
         ok, err = rclone_conf_put(name, values, rtype=rtype)
@@ -378,9 +391,7 @@
 
         def ok(v: dict) -> None:
             label = {"drive": "Google Drive", "onedrive": "OneDrive", "dropbox": "Dropbox"}[v["svc"]]
-            if not shutil.which("rclone"):
-                self._result(f"☁️ {label}", False, "rclone is needed for this — install it (🔧 Tools), then run "
-                             "the guide again.")
+            if not self._fb_need_rclone(lambda: ok(v)):
                 return
             base = v["svc"] if v["svc"] != "drive" else "gdrive"
             if base in self._fb.get("made", {}) and self._fb.get("signed_in", {}).get(base):
@@ -678,6 +689,12 @@
         """After the guide made the job: its password (made here: shown once, and saved somewhere off this computer
         before going on — kept only here, a dead computer would take every backup with it), who hears about
         failures, and the first run."""
+        # (the guide made a job of this tool: its page is turned on quietly — never a "this plugin is off" question
+        # in the middle of a first backup)
+        view = "view-restic" if engine == "restic" else BACKUP_ENGINES.get(engine, {}).get("view", "")
+        pid = PLUGIN_OF_VIEW.get(view, "")
+        if view in HIDDEN_VIEWS and pid and not PLUGINS.get(pid, {}).get("module"):
+            self._plugin_on(pid, quiet=True)
         if engine == "restic":
             self._switch_to_view("view-restic")
         how = (getattr(self, "_fb", None) or {}).get("pw", {}).get("how")
@@ -825,5 +842,6 @@
         # (marked "not saved" until it is: quitting the app here, or a crash, still leaves the Doctor's reminder)
         self.state["pw_unsaved"] = sorted(set(self.state.get("pw_unsaved") or []) | {name})
         save_state(self.state)
-        self.push_screen(FormModal(f"🔑 '{name}': save its password", fields, "✅ It's saved", "primary", validate),
+        self.push_screen(FormModal(f"🔑 '{name}': save its password", fields, "✅ It's saved", "primary", validate,
+                                   esc_asks=True),
                          done)

@@ -42,7 +42,8 @@
                         ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
                         time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
             size = (human_size(r["size"]) + (f" ({r['growth']})" if r["growth"] else "")) if r["size"] else "—"
-            t.add_row(flag, r["name"], r["kind"], fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
+            t.add_row(flag, r["name"], r["kind"], "just created — first run to come" if r.get("new") else
+                      fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
                       r["check"] or "—", size)
         t.display = bool(rows)
         rec = getattr(self, "rec_home", None)
@@ -216,6 +217,7 @@
             "Discord webhooks:     " + (", ".join(("⭐ " if c == dflt else "") + c for c in chans) if chans else
                                         "— (add one with 💬 Discord Webhooks)")
             + f" — sends: {', '.join(cfg['discord_levels']) or 'nothing'}",
+            f"Desktop notification: {'on' if cfg.get('desktop') else '—'}",
             f"ntfy:                 {cfg['ntfy_url'] or '—'}" + (" (token set)" if sec.get("ntfy_token") else ""),
             f"Gotify:               {cfg['gotify_url'] or '—'}" + (" (token set)" if sec.get("gotify_token") else ""),
             f"Email:                {cfg['email_to'] or '—'}" + (f" via {cfg['smtp_host']}:{cfg['smtp_port']}" if cfg['smtp_host'] else ""),
@@ -339,6 +341,8 @@
         days = [("Monday", "Mon"), ("Tuesday", "Tue"), ("Wednesday", "Wed"), ("Thursday", "Thu"), ("Friday", "Fri"),
                 ("Saturday", "Sat"), ("Sunday", "Sun")]
         fields = [
+            {"kind": "checkbox", "id": "desktop", "value": bool(cfg.get("desktop")),
+             "label": "🖥 Desktop notification on this computer — nothing to set up (shows while you're logged in)"},
             {"kind": "note", "value": "[bold]ntfy[/bold] — e.g. https://ntfy.sh/my-secret-topic (pick a hard-to-guess "
                                       "topic), or your own server."},
             {"kind": "input", "id": "ntfy_url", "label": "ntfy topic URL:", "value": cfg["ntfy_url"]},
@@ -425,7 +429,8 @@
             if not v:
                 return
             new = {k: v[k].strip() for k in ("ntfy_url", "gotify_url", "email_to", "email_from", "smtp_host", "smtp_user")}
-            new.update(smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
+            new.update(desktop=bool(v.get("desktop")),
+                       smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
                        smtp_verify=bool(v.get("smtp_verify", True)),
                        stale_alerts=bool(v["stale_alerts"]), stale_days=int(v["stale_days"]), digest=bool(v["digest"]),
                        digest_day=v["digest_day"], monthly=bool(v.get("monthly")),

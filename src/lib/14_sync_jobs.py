@@ -1672,6 +1672,52 @@ def sync_emptied(job: dict) -> int:
         return 0
 
 
+def sync_kept_locations(job: dict) -> list[str]:
+    """Where a two-way sync keeps copies it didn't throw away — the other version of a file a baseline settled, what
+    a held deletion moved aside: the dated folders under each of these (the same places its script uses)."""
+    import hashlib
+    out = []
+    for n, side in ((1, job.get("source", "")), (2, (sync_dests(job) or [""])[0])):
+        if not side:
+            continue
+        pair = hashlib.md5(f"{job.get('source', '')}|{side if n == 2 else (sync_dests(job) or [''])[0]}"
+                           .encode()).hexdigest()[:12]
+        if side.startswith("/"):
+            out.append(str(sync_run_dirs(job)["bisync"] / "kept" / f"{pair}-path{n}"))
+            out.append(side.rstrip("/") + "/.backupmanager-kept")
+        elif ":" in side:
+            r, p = side.split(":", 1)
+            a = "/" if p.startswith("/") else ""
+            p = p.strip("/")
+            if p:
+                d, b = os.path.dirname(p), os.path.basename(p)
+                out.append(f"{r}:{a}{d + '/' if d else ''}.backupmanager-kept/{b}")
+            out.append(f"{side}.backupmanager-kept" if side.endswith(":") else f"{side.rstrip('/')}/.backupmanager-kept")
+    return out
+
+
+KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}$")
+
+
+def sync_kept_folders(job: dict) -> list[dict]:
+    """The dated kept-copy folders that exist now: {where, name, path, date (time.struct or None)}."""
+    res = []
+    for loc in sync_kept_locations(job):
+        if loc.startswith("/"):
+            try:
+                names = [e.name for e in os.scandir(loc) if e.is_dir()]
+            except OSError:
+                names = []
+        else:
+            rc, outp = _run_quiet(["rclone", "lsf", "--dirs-only", "--max-depth", "1", loc], timeout=120)
+            names = [x.strip().rstrip("/") for x in outp.splitlines() if x.strip()] if rc == 0 else []
+        for name in names:
+            m = KEPT_DATE_RE.search(name)
+            res.append({"where": loc, "name": name, "path": f"{loc.rstrip('/')}/{name}",
+                        "date": time.strptime(m.group(1), "%Y-%m-%d") if m else None})
+    return res
+
+
 def sync_hold(job: dict) -> dict | None:
     """A sync held for your decision (its script writes one per destination; cleared at the next run):
     {'kind': 'deletes', 'n': N, 'dest': …} — a mirror would delete more than its limit there — or

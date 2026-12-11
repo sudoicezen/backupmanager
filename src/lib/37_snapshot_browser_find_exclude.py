@@ -432,9 +432,7 @@ def exclude_advice(kind: str, job: dict, state: dict, budget: float = 60.0, canc
     sources = [os.path.realpath(os.path.expanduser(s)) for s in
                (job.get("paths") or [] if kind == "backrest" else job_sources(job))]
     tar_base = os.path.dirname(sources[0]) if len(sources) == 1 else "/"
-    current = job.get("excludes") or []
-    if isinstance(current, str):
-        current = [e.strip() for e in current.split(",") if e.strip()]
+    current = excl_list(job.get("excludes") or [])
     have = set(current)
     deadline = time.time() + budget
     items: dict[str, dict] = {}

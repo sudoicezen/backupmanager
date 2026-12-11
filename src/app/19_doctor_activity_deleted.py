@@ -114,9 +114,11 @@
         n_jobs = len(all_jobs(self.state))
         bad = sum(1 for r in rows if r["sev"] in ("❌", "⚠️"))
         if not rows:
-            t.add_row("✅", "", f"All {n_jobs} job(s) check out.", "")
+            t.add_row("○" if not n_jobs else "✅", "", "No backups yet — 🚀 Set Up My First Backup (Home)" if not n_jobs
+                      else f"All {n_jobs} job(s) check out.", "")
         self.query_one("#doctor-summary", Label).update(
-            (f"✅ All {n_jobs} job(s) check out" if not bad else f"{bad} problem(s) across {n_jobs} job(s)")
+            ("No backups yet — nothing to check. 🚀 Set Up My First Backup is on the Home page" if not n_jobs and not bad
+             else f"✅ All {n_jobs} job(s) check out" if not bad else f"{bad} problem(s) across {n_jobs} job(s)")
             + (f" · ✋ {sum(1 for r in rows if r['sev'] == '✋')} file(s) edited by hand" if any(
                 r["sev"] == "✋" for r in rows) else "") + f" — checked {time.strftime('%H:%M')}.")
 
@@ -538,7 +540,11 @@
                       "✅" if r["offsite"] else "❌",
                       (fmt_age((time.time() - r["newest"]) / 86400) if r["newest"] else "never") +
                       ("" if r["fresh"] else " ⚠️"),
-                      {"drill": "✅ restore drill", "check": "◐ repository check"}.get(r["verified"], "❌ never"),
+                      # (the recovery target: a restore drill within 90 days — when did you last PROVE it comes back?)
+                      (f"✅ drill {fmt_age((time.time() - r['drilled']) / 86400)}" if r.get("drilled") and
+                       r["verified"] == "drill" else
+                       f"⚠️ drill {fmt_age((time.time() - r['drilled']) / 86400)}" if r.get("drilled") else
+                       "◐ check only — no restore drill" if r["verified"] == "check" else "❌ never"),
                       ", ".join(sorted({f"{c['kind']} {c['name']}" for c in r["copies"]}))[:70])
         if not rows:
             t.add_row("🔴", "Nothing is backed up yet", "", "", "", "", "", "add a backup job, or see the list below")
@@ -629,7 +635,7 @@
                 pf = {"name": slug, "source": paths[0], "sources": paths}
                 if name == "restic":
                     self.push_screen(ResticJobModal(prefill={**pf, "_new": True, "pre_steps": [],
-                                                             "excludes": ",".join(exclude or [])},
+                                                             "excludes": excl_text(exclude or [])},
                                                     notice="Prefilled — pick where it goes and Save."),
                                      lambda r: r and self._save_restic_entry(r))
                 else:

@@ -705,9 +705,9 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
         a.setdefault("extra_repos", []).append(e)
     a["schedule"] = schedule
     if excl_mode == "union":
-        a["excludes"] = ",".join(sorted(set(_excl(a)) | set(_excl(b))))
+        a["excludes"] = excl_text(sorted(set(_excl(a)) | set(_excl(b))))
     elif excl_mode == "common":
-        a["excludes"] = ",".join(sorted(set(_excl(a)) & set(_excl(b))))
+        a["excludes"] = excl_text(sorted(set(_excl(a)) & set(_excl(b))))
     have = {_step_key(x) for x in a.get("pre_steps") or []}
     for st in b.get("pre_steps") or []:
         if _step_key(st) not in have:
@@ -1118,6 +1118,12 @@ def doctor_checks(state: dict) -> list[dict]:
         elif kind == "mount":
             locs = [job.get("remote", "")]
         for loc in locs:
+            # (Borg never uses rclone remotes and Kopia's are written rclone:… — their ssh://… and user@host:path
+            # addresses aren't remotes)
+            if kind in ("borg", "kopia") and not str(loc or "").startswith("rclone:"):
+                continue
+            if str(loc or "").startswith(("ssh://", "sftp://")):
+                continue
             m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", loc or "")
             if m and not loc.startswith(("/", "~", "sftp:", "s3:", "b2:", "rest:", "azure:", "gs:", "swift:")) \
                     and remotes and m.group(1) not in remotes:

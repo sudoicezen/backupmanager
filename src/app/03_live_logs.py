@@ -374,6 +374,9 @@
             "import_existing": bool(res.get("import_existing")),
         }
         previous = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        created = previous.get("created") if previous else int(time.time())   # ("just created", not "overdue")
+        if created:
+            job_entry["created"] = created
         if previous:
             # Editing keeps everything the editor doesn't show (limits & always unlock, alert channel, tag,
             # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.

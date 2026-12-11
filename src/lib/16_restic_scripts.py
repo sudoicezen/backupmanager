@@ -151,7 +151,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     pass_file = job["password_file"]
     sources = job_sources(job)
     repo = job["repo"]
-    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = excl_list(job.get("excludes", ""))
     keep_daily = int(job.get("keep_daily", 7))
     keep_weekly = int(job.get("keep_weekly", 4))
     keep_monthly = int(job.get("keep_monthly", 6))

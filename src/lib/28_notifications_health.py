@@ -2,7 +2,7 @@
 # --- NOTIFICATIONS (Discord, ntfy, Gotify, email), BACKUP HEALTH, REPOSITORY SIZES ---
 # =========================================================================================
 NOTIFY_SECRETS = CONFIG_DIR / "notify-secrets.json"
-NOTIFY_DEFAULTS = {"ntfy_url": "", "gotify_url": "", "email_to": "", "email_from": "", "smtp_host": "",
+NOTIFY_DEFAULTS = {"desktop": False, "ntfy_url": "", "gotify_url": "", "email_to": "", "email_from": "", "smtp_host": "",
                    "smtp_port": 587, "smtp_user": "", "smtp_security": "starttls", "on_success": False,
                    "digest": True, "digest_day": "Mon", "stale_alerts": True, "stale_days": 2,
                    "discord_levels": ["error", "warning", "success"], "anomaly_alerts": True, "anomaly_factor": 5}
@@ -303,11 +303,15 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         age = (now - r["last_success"]) / 86400 if r["last_success"] else None
         limit = None if interval is None else max(interval, 1) + max(0, int(cfg.get("stale_days", 2)) - 1)
         off = bool(j.get("health_off"))      # ✅ What's Checked: left out of overdue alerts and reports
-        stale = not off and limit is not None and (age is None or age > limit)
+        # a job that hasn't had its first scheduled run yet is new, not overdue
+        new = age is None and r["last_time"] is None and bool(j.get("created")) and limit is not None and \
+            now - j["created"] < limit * 86400
+        stale = not off and not new and limit is not None and (age is None or age > limit)
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
+                     "new": new,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
                      "needs_repair": r.get("needs_repair", False), "off": off,
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),

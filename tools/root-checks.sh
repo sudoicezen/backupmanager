@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# backupmanager — checks that need root, on THROW-AWAY file-backed disks only.
+#   sudo bash tools/root-checks.sh            (from the project folder; paste the output back)
+# What it does: makes two small ZFS pools and two Btrfs filesystems inside files in a temporary folder, runs the
+# app's own generated scripts (replication, snapshot rotation) against them, prints PASS / FAIL per check, and
+# removes everything again. It never touches a real disk or pool: pools are made from files it creates, and it
+# refuses to start if a pool with its test names already exists.
+set -uo pipefail
+[[ $EUID -eq 0 ]] || { echo "Run it with sudo: sudo bash $0"; exit 1; }
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+PY="$REPO/.venv-tests/bin/python"
+[[ -x "$PY" ]] || { echo "Needs the project's test environment first (as your user): python3 -m venv .venv-tests && .venv-tests/bin/pip install -r tests/requirements.txt"; exit 1; }
+WORK=$(mktemp -d /var/tmp/bm-rootcheck.XXXXXX)
+P1=bmchk_src P2=bmchk_dst
+LOOPS=()
+PASS=0 FAIL=0
+ok()   { echo "PASS  $*"; PASS=$((PASS + 1)); }
+bad()  { echo "FAIL  $*"; FAIL=$((FAIL + 1)); }
+note() { echo "      $*"; }
+cleanup() {
+    for p in "$P1" "$P2"; do zpool list -H "$p" >/dev/null 2>&1 && zpool destroy -f "$p"; done
+    for m in "$WORK/b1" "$WORK/b2"; do mountpoint -q "$m" 2>/dev/null && umount "$m"; done
+    for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null; done
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+echo "=== backupmanager root checks — $(date) ==="
+echo "kernel $(uname -r) · $(zfs version 2>/dev/null | head -n 1 || echo 'zfs: not installed') · $(btrfs --version 2>/dev/null || echo 'btrfs: not installed')"
+for p in "$P1" "$P2"; do
+    zpool list -H "$p" >/dev/null 2>&1 && { echo "A pool called $p exists already — not touching it. Stopped."; trap - EXIT; rm -rf "$WORK"; exit 1; }
+done
+
+# the app's own generated scripts (HOME points into the throw-away folder: nothing of yours is read or written)
+gen() {   # gen KIND JSON → script text on stdout
+    HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$1" "$2" <<'PYEOF'
+import importlib.util, json, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1])
+bm = importlib.util.module_from_spec(spec)
+sys.argv = [sys.argv[0], sys.argv[2], sys.argv[3]]
+spec.loader.exec_module(bm)
+job = json.loads(sys.argv[2])
+print(bm.rep_script(job, "root") if sys.argv[1] == "rep" else bm._snapshot_script(job))
+PYEOF
+}
+no_outbox() {   # (their alerts go to a folder inside the throw-away one — never the real outbox)
+    sed -e "s|/var/lib/backupmanager|$WORK/varlib|g"
+}
+local_remote() {   # the replication script talks to "the other machine" over ssh — here: this machine, no ssh
+    sed -e 's|^R=(.*)$|R=(bash -c)|' -e 's|^SNAP_MADE=""$|bm_outbox() { echo "ALERT: $1 — $3"; }\nSNAP_MADE=""|' \
+        -e "s|/var/lib/backupmanager|$WORK/varlib|g"
+}
+
+if command -v zpool >/dev/null 2>&1; then
+    echo; echo "--- ZFS ---"
+    truncate -s 256M "$WORK/z1" "$WORK/z2"
+    if zpool create -f -o ashift=12 -m none "$P1" "$WORK/z1" && zpool create -f -o ashift=12 -m none "$P2" "$WORK/z2"; then
+        ok "test pools made from files ($P1, $P2)"
+        zfs create -o mountpoint="$WORK/zsrc" "$P1/data" && zfs create -o mountpoint=none "$P2/rep"
+        echo one > "$WORK/zsrc/a.txt"
+        # 1. replication: the real generated script, full then incremental
+        REP=$(gen rep "{\"name\": \"chk\", \"fs\": \"zfs\", \"source\": \"$P1/data\", \"host\": \"localhost\", \"user\": \"root\", \"target\": \"$P2/rep/data\", \"keep\": 7, \"schedule\": \"hourly\"}" | local_remote)
+        printf '%s\n' "$REP" > "$WORK/rep.sh"
+        if bash -n "$WORK/rep.sh"; then ok "replication script: bash -n"; else bad "replication script: bash -n"; fi
+        bash "$WORK/rep.sh" > "$WORK/r1.log" 2>&1 && grep -q "first run" "$WORK/r1.log" && ok "replication: first run (full send)" || { bad "replication: first run"; tail -n 5 "$WORK/r1.log" | sed 's/^/      /'; }
+        sleep 1; echo two > "$WORK/zsrc/b.txt"
+        bash "$WORK/rep.sh" > "$WORK/r2.log" 2>&1 && grep -q "incremental" "$WORK/r2.log" && ok "replication: second run (incremental)" || { bad "replication: second run"; tail -n 5 "$WORK/r2.log" | sed 's/^/      /'; }
+        sleep 1; bash "$WORK/rep.sh" > "$WORK/r3.log" 2>&1
+        N=$(zfs list -H -t snapshot -o name -d 1 "$P2/rep/data" | grep -c bmrep-)
+        note "the copy has $N replication snapshot(s)"
+        # 2. a rollback here: the script must refuse with the exact advice — never remove the copy
+        FIRST=$(zfs list -H -t snapshot -o name -s creation -d 1 "$P1/data" | grep bmrep- | head -n 1)
+        zfs rollback -r "$FIRST" && note "rolled $P1/data back to ${FIRST#*@} (newer snapshots there are gone)"
+        sleep 1; bash "$WORK/rep.sh" > "$WORK/r4.log" 2>&1
+        if grep -q "newer than this side" "$WORK/r4.log"; then
+            ok "replication after a rollback: refuses, with the rollback advice"
+            ADV=$(grep -o "zfs rollback -r [^ ]*" "$WORK/r4.log" | head -n 1)
+            note "advice: $ADV"
+            $ADV && ok "the advised rollback runs on the copy" || bad "the advised rollback: $ADV"
+            sleep 1; bash "$WORK/rep.sh" > "$WORK/r5.log" 2>&1 && grep -q incremental "$WORK/r5.log" \
+                && ok "replication carries on (incremental) after the advised rollback" \
+                || { bad "replication after the advised rollback"; tail -n 5 "$WORK/r5.log" | sed 's/^/      /'; }
+        else
+            bad "replication after a rollback — expected the refusal with advice; got:"; tail -n 5 "$WORK/r4.log" | sed 's/^/      /'
+        fi
+        zfs list -H "$P2/rep/data" >/dev/null 2>&1 && ok "the copy is still there" || bad "the copy is gone"
+        # 3. snapshot rotation: keep 3; manual snapshots and other jobs' never touched
+        zfs snapshot "$P1/data@manual-keepme"; zfs snapshot "$P1/data@auto-other-20200101-000000"
+        SNAP=$(gen snap "{\"name\": \"chk\", \"fs\": \"zfs\", \"target\": \"$P1/data\", \"keep\": 3, \"schedule\": \"hourly\"}" | no_outbox)
+        printf '%s\n' "$SNAP" > "$WORK/snap.sh"
+        bash -n "$WORK/snap.sh" && ok "snapshot script: bash -n" || bad "snapshot script: bash -n"
+        for i in 1 2 3 4 5; do bash "$WORK/snap.sh" > "$WORK/s$i.log" 2>&1; sleep 1.2; done
+        A=$(zfs list -H -t snapshot -o name -d 1 "$P1/data" | grep -c "@auto-chk-")
+        [[ "$A" == 3 ]] && ok "snapshot rotation keeps 3" || { bad "snapshot rotation kept $A (wanted 3)"; tail -n 4 "$WORK/s5.log" | sed 's/^/      /'; }
+        zfs list -H "$P1/data@manual-keepme" >/dev/null 2>&1 && ok "a manual snapshot is never rotated" || bad "a manual snapshot was deleted"
+        zfs list -H "$P1/data@auto-other-20200101-000000" >/dev/null 2>&1 && ok "another job's snapshot is never rotated" || bad "another job's snapshot was deleted"
+        # 4. export / import and the path the app reads disks with
+        zpool status -P "$P1" | grep -q "$WORK/z1" && ok "zpool status -P shows full device paths" || bad "zpool status -P"
+        zpool export "$P2" && zpool import -d "$WORK" "$P2" >/dev/null 2>&1 && ok "export + import -d (the 'stable names' switch)" || bad "export / import -d"
+    else
+        bad "couldn't make the test pools"
+    fi
+else
+    echo; echo "--- ZFS: not installed — skipped ---"
+fi
+
+if command -v mkfs.btrfs >/dev/null 2>&1; then
+    echo; echo "--- Btrfs ---"
+    truncate -s 300M "$WORK/b1.img" "$WORK/b2.img"
+    L1=$(losetup -f --show "$WORK/b1.img") && LOOPS+=("$L1"); L2=$(losetup -f --show "$WORK/b2.img") && LOOPS+=("$L2")
+    mkdir -p "$WORK/b1" "$WORK/b2"
+    if mkfs.btrfs -q -f "$L1" && mkfs.btrfs -q -f "$L2" && mount "$L1" "$WORK/b1" && mount "$L2" "$WORK/b2"; then
+        ok "test Btrfs filesystems made from files"
+        btrfs subvolume create "$WORK/b1/data" >/dev/null && echo one > "$WORK/b1/data/a.txt"
+        mkdir -p "$WORK/b2/rep"
+        REP=$(gen rep "{\"name\": \"bchk\", \"fs\": \"btrfs\", \"source\": \"$WORK/b1/data\", \"host\": \"localhost\", \"user\": \"root\", \"target\": \"$WORK/b2/rep\", \"keep\": 7, \"schedule\": \"hourly\"}" | local_remote)
+        printf '%s\n' "$REP" > "$WORK/brep.sh"
+        bash -n "$WORK/brep.sh" && ok "Btrfs replication script: bash -n" || bad "Btrfs replication script: bash -n"
+        bash "$WORK/brep.sh" > "$WORK/br1.log" 2>&1 && ok "Btrfs replication: first run" || { bad "Btrfs replication: first run"; tail -n 6 "$WORK/br1.log" | sed 's/^/      /'; }
+        sleep 1.2; echo two > "$WORK/b1/data/b.txt"
+        bash "$WORK/brep.sh" > "$WORK/br2.log" 2>&1 && ok "Btrfs replication: second run" || { bad "Btrfs replication: second run"; tail -n 6 "$WORK/br2.log" | sed 's/^/      /'; }
+        N=$(ls "$WORK/b2/rep" 2>/dev/null | grep -c bmrep- || true)
+        [[ "$N" -ge 1 ]] && ok "Btrfs copy received ($N snapshot(s) there)" || bad "nothing received on the Btrfs copy"
+        F=$(ls -d "$WORK"/b2/rep/bmrep-* 2>/dev/null | tail -n 1)
+        [[ -n "$F" && -f "$F/b.txt" ]] && ok "the newest received snapshot has the new file" || bad "the newest received snapshot misses the new file"
+    else
+        bad "couldn't make / mount the test Btrfs filesystems"
+    fi
+else
+    echo; echo "--- Btrfs: not installed — skipped ---"
+fi
+
+echo; echo "=== $PASS passed, $FAIL failed — everything made for the checks is removed now ==="

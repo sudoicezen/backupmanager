@@ -573,8 +573,8 @@
             if not chosen:
                 return
             pats = [res["items"][int(c)]["pattern"] for c in chosen]
-            cur = [e.strip() for e in (job.get("excludes") or "").split(",") if e.strip()]
-            job["excludes"] = ",".join(cur + [p for p in pats if p not in cur])
+            cur = excl_list(job.get("excludes") or "")
+            job["excludes"] = excl_text(cur + [p for p in pats if p not in cur])
             save_state(self.state)
             ok, msg = self._regenerate_job(kind, job)
             saved = sum(res["items"][int(c)]["size"] for c in chosen)

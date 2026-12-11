@@ -308,7 +308,7 @@ def _norm_sources(job: dict) -> tuple[str, ...]:
 
 
 def _excl(job: dict) -> list[str]:
-    return [e.strip() for e in (job.get("excludes") or "").split(",") if e.strip()]
+    return excl_list(job.get("excludes") or "")
 
 
 def _step_key(st: dict) -> tuple:

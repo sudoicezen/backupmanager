@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.158"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.159"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -281,6 +281,51 @@ from textual.widgets import (
     TextArea,
 )
 
+
+def _bm_cell_markup():
+    """Table cells: Textual reads every text cell as Rich markup — a file called "song [live].mp3" lost "[live]",
+    a remote "gdrive:Notes:" became an emoji, and "[/x]" in a name crashed the table. The app's own styling tags
+    ([bold], [dim], [red on default]…) still work; anything else in brackets shows as typed; no :emoji: codes."""
+    try:
+        import textual.widgets._data_table as _dt
+        from rich.style import Style
+        from rich.text import Text
+    except Exception:  # noqa: BLE001  (another Textual: its own formatter stays)
+        return
+    orig = _dt.default_cell_formatter
+    tag_re = re.compile(r"(?<!\\)\[([^\[\]]*)\]")
+
+    # only the words the app's own tags use (a file called "[b] notes" or "x [i].txt" stays as it is)
+    words = {"bold", "dim", "italic", "underline", "reverse", "strike", "blink", "not", "on", "default", "red",
+             "green", "yellow", "blue", "cyan", "magenta", "white", "black", "grey50", "bright_red", "bright_green",
+             "bright_yellow", "bright_cyan", "orange1", "dark_orange"}
+
+    def keep(m) -> str:
+        name = m.group(1).strip().lstrip("/").strip()
+        if not name and m.group(1).strip() == "/":
+            return m.group(0)
+        if name and all(w in words for w in name.split()):
+            try:
+                Style.parse(name)
+                return m.group(0)
+            except Exception:  # noqa: BLE001
+                pass
+        return "\\" + m.group(0)
+
+    def fmt(obj, wrap: bool = True, height: int = 0):
+        if not isinstance(obj, str):
+            return orig(obj, wrap, height)
+        try:
+            text = Text.from_markup(tag_re.sub(keep, obj), emoji=False, end="")
+        except Exception:  # noqa: BLE001
+            text = Text(obj, end="")
+        text.no_wrap = not wrap
+        return text
+    _dt.default_cell_formatter = fmt
+
+
+_bm_cell_markup()
+
 # Debian/Ubuntu give non-root users a PATH without the sbin dirs, where zfs, zpool and
 # clonezilla live — without this they'd be reported "missing" even when installed.
 for _sbin in ("/usr/local/sbin", "/usr/sbin", "/sbin"):
@@ -305,6 +350,22 @@ _RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid(
 LOCK_DIR = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp")) / "rclone-sync-locks"
 BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
+
+def excl_list(value) -> list[str]:
+    """A job's exclude patterns. Saved one per line now (a folder named "Invoices, 2024" stays ONE pattern); a list
+    saved by an older version — comma-separated, no line break — is read exactly as before."""
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    s = str(value or "")
+    parts = s.splitlines() if "\n" in s else s.split(",")
+    return [x.strip() for x in parts if x.strip()]
+
+
+def excl_text(items) -> str:
+    """Patterns as they're saved: one per line (the line break also marks the new way of reading them)."""
+    items = excl_list(items)
+    return "\n".join(items) + "\n" if items else ""
+
 
 # The settings' format: raised when a version needs settings or files written by older versions put right first.
 # Format 1 = the job files were written by 2026.12.10.130 or newer (the git tag "bridge-1" is the last version that
@@ -9149,6 +9210,52 @@ def sync_emptied(job: dict) -> int:
         return 0
 
 
+def sync_kept_locations(job: dict) -> list[str]:
+    """Where a two-way sync keeps copies it didn't throw away — the other version of a file a baseline settled, what
+    a held deletion moved aside: the dated folders under each of these (the same places its script uses)."""
+    import hashlib
+    out = []
+    for n, side in ((1, job.get("source", "")), (2, (sync_dests(job) or [""])[0])):
+        if not side:
+            continue
+        pair = hashlib.md5(f"{job.get('source', '')}|{side if n == 2 else (sync_dests(job) or [''])[0]}"
+                           .encode()).hexdigest()[:12]
+        if side.startswith("/"):
+            out.append(str(sync_run_dirs(job)["bisync"] / "kept" / f"{pair}-path{n}"))
+            out.append(side.rstrip("/") + "/.backupmanager-kept")
+        elif ":" in side:
+            r, p = side.split(":", 1)
+            a = "/" if p.startswith("/") else ""
+            p = p.strip("/")
+            if p:
+                d, b = os.path.dirname(p), os.path.basename(p)
+                out.append(f"{r}:{a}{d + '/' if d else ''}.backupmanager-kept/{b}")
+            out.append(f"{side}.backupmanager-kept" if side.endswith(":") else f"{side.rstrip('/')}/.backupmanager-kept")
+    return out
+
+
+KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}$")
+
+
+def sync_kept_folders(job: dict) -> list[dict]:
+    """The dated kept-copy folders that exist now: {where, name, path, date (time.struct or None)}."""
+    res = []
+    for loc in sync_kept_locations(job):
+        if loc.startswith("/"):
+            try:
+                names = [e.name for e in os.scandir(loc) if e.is_dir()]
+            except OSError:
+                names = []
+        else:
+            rc, outp = _run_quiet(["rclone", "lsf", "--dirs-only", "--max-depth", "1", loc], timeout=120)
+            names = [x.strip().rstrip("/") for x in outp.splitlines() if x.strip()] if rc == 0 else []
+        for name in names:
+            m = KEPT_DATE_RE.search(name)
+            res.append({"where": loc, "name": name, "path": f"{loc.rstrip('/')}/{name}",
+                        "date": time.strptime(m.group(1), "%Y-%m-%d") if m else None})
+    return res
+
+
 def sync_hold(job: dict) -> dict | None:
     """A sync held for your decision (its script writes one per destination; cleared at the next run):
     {'kind': 'deletes', 'n': N, 'dest': …} — a mirror would delete more than its limit there — or
@@ -10462,7 +10569,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     pass_file = job["password_file"]
     sources = job_sources(job)
     repo = job["repo"]
-    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = excl_list(job.get("excludes", ""))
     keep_daily = int(job.get("keep_daily", 7))
     keep_weekly = int(job.get("keep_weekly", 4))
     keep_monthly = int(job.get("keep_monthly", 6))
@@ -11168,12 +11275,12 @@ def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], 
             notes.append(f"{p} is a link — the job backs up the folder it points to: {real}")
         else:
             out.append(s)
-    parts = [x.strip() for x in (excludes or "").split(",")]
+    parts = excl_list(excludes)
     for i, ex in enumerate(parts):
         for old, new in moved:
             if ex == old or ex.startswith(old + "/"):
                 parts[i] = new + ex[len(old):]
-    return out, ",".join(x for x in parts if x) if excludes else excludes, notes
+    return out, (excl_text(parts) if moved else excludes), notes
 
 
 def sources_problem(paths: list[str]) -> str | None:
@@ -11420,7 +11527,7 @@ exit 0
 
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = excl_list(job.get("excludes", ""))
     exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") or re.match(r"(fm|sh|re|pp|pf):", ex) else "*/" + ex)}" \\\n'
                             for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
     repos = restic_repos(job)
@@ -11519,7 +11626,7 @@ def _kopia_keep(v) -> int:
 
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [".sync", CRUMB_NAME] + [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = [".sync", CRUMB_NAME] + excl_list(job.get("excludes", ""))
     ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     return f"""
@@ -11620,7 +11727,7 @@ def _tar_script_body(job: dict) -> str:
     ext, comp_cmd, _ = TAR_COMPRESSION.get(comp, TAR_COMPRESSION["zstd"])
     encrypt = bool(job.get("encrypt"))
     full_ext = f".tar{ext}{'.gpg' if encrypt else ''}"
-    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = excl_list(job.get("excludes", ""))
     exclude_flags = " ".join(f'--exclude="{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     dests = [r["repo"] for r in repos]
@@ -16851,8 +16958,9 @@ class ResticJobModal(ModalScreen[dict | None]):
                     yield Label("Keep Yearly (0 = none):")
                     yield Input(value=str(j.get("keep_yearly", 0) or 0), id="r-yearly")
 
-            yield Label("Exclude Patterns (comma-separated, e.g. *.tmp,*.cache,node_modules):")
-            yield Input(value=j.get("excludes", "*.tmp,*.part,*~"), id="r-excludes")
+            yield Label("Leave out (one per line — a name, a path or a pattern, e.g. *.tmp, node_modules, Downloads/*.iso):")
+            yield TextArea("\n".join(excl_list(j.get("excludes", "*.tmp,*.part,*~"))), id="r-excludes",
+                           classes="form-paths")
 
             yield Label("Repository Password File Path (leave blank to auto-generate in ~/.config/backupmanager/restic-secrets/):")
             yield Input(value=j.get("password_file", ""), placeholder="Auto-managed secure keyfile", id="r-passfile")
@@ -16962,7 +17070,7 @@ class ResticJobModal(ModalScreen[dict | None]):
         if ":" not in repo:
             repo = os.path.expanduser(repo)
         schedule = self.query_one("#r-sched-custom", Input).value.strip() or "manual"
-        excludes = self.query_one("#r-excludes", Input).value.strip()
+        excludes = excl_text(self.query_one("#r-excludes", TextArea).text.splitlines())
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value
         create_marker = self.query_one("#r-marker", Checkbox).value
@@ -18862,8 +18970,7 @@ def _inside(path: str, folder: str) -> bool:
 
 def job_excluded_dirs(kind: str, job: dict) -> list[str]:
     """A job's excludes that are plain folders (no wildcards), as paths on this computer."""
-    ex = job.get("excludes") or []
-    ex = [e.strip() for e in (ex.split(",") if isinstance(ex, str) else ex) if e and e.strip()]
+    ex = excl_list(job.get("excludes") or [])
     out = []
     for e in ex:
         if not e.startswith("/") or any(ch in e for ch in "*?["):
@@ -19439,7 +19546,7 @@ def last_check_result(kind: str, job: dict) -> str:
 # --- NOTIFICATIONS (Discord, ntfy, Gotify, email), BACKUP HEALTH, REPOSITORY SIZES ---
 # =========================================================================================
 NOTIFY_SECRETS = CONFIG_DIR / "notify-secrets.json"
-NOTIFY_DEFAULTS = {"ntfy_url": "", "gotify_url": "", "email_to": "", "email_from": "", "smtp_host": "",
+NOTIFY_DEFAULTS = {"desktop": False, "ntfy_url": "", "gotify_url": "", "email_to": "", "email_from": "", "smtp_host": "",
                    "smtp_port": 587, "smtp_user": "", "smtp_security": "starttls", "on_success": False,
                    "digest": True, "digest_day": "Mon", "stale_alerts": True, "stale_days": 2,
                    "discord_levels": ["error", "warning", "success"], "anomaly_alerts": True, "anomaly_factor": 5}
@@ -19740,11 +19847,15 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         age = (now - r["last_success"]) / 86400 if r["last_success"] else None
         limit = None if interval is None else max(interval, 1) + max(0, int(cfg.get("stale_days", 2)) - 1)
         off = bool(j.get("health_off"))      # ✅ What's Checked: left out of overdue alerts and reports
-        stale = not off and limit is not None and (age is None or age > limit)
+        # a job that hasn't had its first scheduled run yet is new, not overdue
+        new = age is None and r["last_time"] is None and bool(j.get("created")) and limit is not None and \
+            now - j["created"] < limit * 86400
+        stale = not off and not new and limit is not None and (age is None or age > limit)
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
+                     "new": new,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
                      "needs_repair": r.get("needs_repair", False), "off": off,
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),
@@ -20053,6 +20164,23 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 if cf:
                     with contextlib.suppress(OSError):
                         os.unlink(cf)
+    if cfg.get("desktop") and shutil.which("notify-send"):
+        # a desktop notification — nothing to set up. Sent from a timer or root's outbox (no desktop session of its
+        # own): through your session's message bus, if you're logged in (if not, the other services still get it)
+        env = dict(os.environ)
+        bus = f"/run/user/{os.getuid()}/bus"
+        if not env.get("DBUS_SESSION_BUS_ADDRESS") and os.path.exists(bus):
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        try:
+            r = subprocess.run(["notify-send", "-a", "backupmanager", "-u", "normal" if ok else "critical",
+                                "-i", "dialog-information" if ok else "dialog-warning", "--", tagged[:200], text[:600]],
+                               env=env, capture_output=True, text=True, timeout=15)
+            if r.returncode == 0:
+                report["sent"] += 1
+            else:
+                errors.append(f"desktop: {(r.stderr or '').strip()[-150:] or 'no desktop session'}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            errors.append(f"desktop: {e}")
     return errors
 
 
@@ -20549,11 +20677,14 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
             problems.append("only mirrored (no history)")
         if not fresh:
             problems.append("no recent successful backup")
-        if not verified:
+        if not verified and not drilled:
             problems.append("never proven restorable")
+        if drilled and now - drilled >= 90 * 86400 and verified != "check":
+            problems.append("last restore drill over 90 days ago")
         grade = "✅" if not problems else ("🔴" if (not fresh or total < 2) else "🟡")
         out.append({**r, "total": total, "media": media, "offsite": offsite, "newest": newest, "fresh": fresh,
-                    "verified": verified, "problems": problems, "grade": grade})
+                    "verified": verified, "problems": problems, "grade": grade, "drilled": drilled,
+                    "checked": checked})
     return out, repo_dirs
 
 
@@ -24334,7 +24465,8 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
         return True, "OS error alerts are off."
     nc = notify_cfg(state)
     if not (job_channel(state, cfg) or (job_extras(state, cfg) and (
-            nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or notify_secrets().get("webhook_url")))):
+            nc.get("desktop") or nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or
+            notify_secrets().get("webhook_url")))):
         return False, ("Set up somewhere to send them first: a Discord webhook or ntfy / Gotify / email under "
                        "🔔 Notifications — and pick it here.")
     write_os_alerts_script(state)
@@ -25537,9 +25669,7 @@ def exclude_advice(kind: str, job: dict, state: dict, budget: float = 60.0, canc
     sources = [os.path.realpath(os.path.expanduser(s)) for s in
                (job.get("paths") or [] if kind == "backrest" else job_sources(job))]
     tar_base = os.path.dirname(sources[0]) if len(sources) == 1 else "/"
-    current = job.get("excludes") or []
-    if isinstance(current, str):
-        current = [e.strip() for e in current.split(",") if e.strip()]
+    current = excl_list(job.get("excludes") or [])
     have = set(current)
     deadline = time.time() + budget
     items: dict[str, dict] = {}
@@ -26222,6 +26352,38 @@ def restic_env_run(env: dict, args: list[str], sudo: bool, timeout: float = 300)
 _RESTIC_VER: tuple | None = None
 
 
+_TOOL_VER: dict[str, tuple] = {}
+
+
+def tool_version(tool: str) -> tuple:
+    """(major, minor, patch) of an installed tool, () when it isn't installed or can't say (cached)."""
+    if tool not in _TOOL_VER:
+        rc, out = _run_quiet([tool, "version"] if tool in ("rclone", "restic") else [tool, "--version"], timeout=15) \
+            if shutil.which(tool) else (1, "")
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", out or "")
+        _TOOL_VER[tool] = tuple(int(x or 0) for x in m.groups()) if rc == 0 and m else ()
+    return _TOOL_VER[tool]
+
+
+# what a job needs from the tool it runs (checked when the job is saved — not found out by a failing run)
+TOOL_MINIMUMS = [
+    ("sync", lambda j: j.get("mode") == "bisync" and j.get("tool", "rclone") == "rclone", "rclone", (1, 66),
+     "two-way sync (bisync's --resync-mode, --conflict-resolve and --recover)"),
+]
+
+
+def job_tool_problem(kind: str, job: dict) -> str | None:
+    """⚠️ text when the installed tool is too old for what this job does (None = fine, or not installed / unknown)."""
+    for k, applies, tool, need, what in TOOL_MINIMUMS:
+        if k == kind and applies(job):
+            have = tool_version(tool)
+            if have and have < need:
+                return (f"{tool} {'.'.join(map(str, have))} is older than {'.'.join(map(str, need))}, which {what} "
+                        f"needs — this job would fail at every run. Update {tool} (⚙️ System › Tool Updates), then "
+                        "run it.")
+    return None
+
+
 def restic_version() -> tuple:
     global _RESTIC_VER
     if _RESTIC_VER is None:
@@ -26607,6 +26769,39 @@ def task_word(title: str) -> str:
     return ""
 
 
+# a failed run's last lines → what it means and where to fix it (the commonest causes; checked in this order)
+FAILURE_HINTS = [
+    (r"would be deleted|deletions held|too many deletes|everything in path \d was deleted",
+     "Deletions are held for you — Enter on the job → 🗑 Approve (or bring the files back)."),
+    (r"no \.sync marker|\.sync marker (LOST|REPLACED)|marker (is )?(missing|gone|lost)",
+     "A .sync safety marker is missing or different — a drive not plugged in, or a new folder. If the folder is "
+     "right: Enter on the job → 🧷 .sync Markers → create it."),
+    (r"is a link \(to", "A source folder is a link — open the job (✏️ Edit) and Save: it switches to the real folder."),
+    (r"wrong password|no key found|incorrect passphrase|password is incorrect",
+     "The password doesn't open this repository — Enter on the job → 🔑 Password & keys."),
+    (r"already locked|repository is locked",
+     "Another run (or one that was cut off) holds a lock — wait a minute and run it again, or Enter on the job → "
+     "🛠 Upkeep → 🔓 Unlock."),
+    (r"no space left|quota exceeded|disk full", "The destination is full — free space there, or keep fewer snapshots."),
+    (r"login rejected|\b(401|403)\b|unauthori|token.*(expired|revoked)",
+     "The cloud login was refused — reconnect the remote: ☁️ Sync & Cloud › Rclone: Remotes → Enter on it."),
+    (r"no route to host|connection refused|timed out|could not resolve|network is unreachable|can.t reach",
+     "The destination can't be reached — is the drive plugged in, the server on, the network up?"),
+    (r"does not exist|directory not found|no such file", "A folder isn't there — a drive not mounted, or a moved "
+     "folder. Check the job's folders (✏️ Edit)."),
+    (r"permission denied|not allowed to write", "Not allowed to read or write there — the folder's owner or a "
+     "read-only drive. 🔐 Ownership & Permissions can help."),
+]
+
+
+def failure_hint(text: str) -> str | None:
+    """What a failed run's output most likely means, said in one line with where to fix it (None = not known)."""
+    for pat, hint in FAILURE_HINTS:
+        if re.search(pat, text or "", re.I):
+            return hint
+    return None
+
+
 class BackupProgressModal(ModalScreen[None]):
     """Live progress of a backup started from the app. Hiding it doesn't stop the backup."""
 
@@ -26624,7 +26819,9 @@ class BackupProgressModal(ModalScreen[None]):
             yield ProgressBar(total=None, show_eta=True, show_percentage=True, id="bp-bar")
             yield Label("Starting…", id="bp-status")
             yield TextArea("", read_only=True, show_line_numbers=False, soft_wrap=True, id="bp-tail")
+            yield Label("", id="bp-fix")
             with Horizontal(classes="modal-buttons"):
+                yield Button("🔧 Show Me the Job", variant="primary", id="bp-gofix")
                 yield Button("Hide (keeps running — press p to reopen)", id="bp-hide")
                 yield Button(f"⏹ Cancel {task_word(self.title_text)}".rstrip(), variant="error", id="bp-cancel")
 
@@ -26639,8 +26836,22 @@ class BackupProgressModal(ModalScreen[None]):
             ta.load_text(text)
             ta.scroll_end(animate=False)
 
-    def finish(self, ok: bool, message: str) -> None:
+    def on_mount(self) -> None:
+        self.query_one("#bp-gofix", Button).display = False
+        self.query_one("#bp-fix", Label).display = False
+
+    def finish(self, ok: bool, message: str, fix=None) -> None:
+        """fix: a function that opens the job (its page, the row picked) — offered with a hint when the run failed."""
         self.done = True
+        if not ok and not message.startswith("⏹"):
+            hint = failure_hint(self.query_one("#bp-tail", TextArea).text + "\n" + message)
+            lab = self.query_one("#bp-fix", Label)
+            lab.update(f"[bold]How to fix:[/bold] {hint}" if hint else
+                       "[bold]How to fix:[/bold] the last lines above say why — 🩺 Setup Doctor checks the whole setup.")
+            lab.display = True
+            if fix:
+                self._fix = fix
+                self.query_one("#bp-gofix", Button).display = True
         bar = self.query_one("#bp-bar", ProgressBar)
         if ok:
             bar.update(total=100, progress=100)
@@ -26658,6 +26869,10 @@ class BackupProgressModal(ModalScreen[None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
+        if event.button.id == "bp-gofix":
+            self.dismiss(None)
+            self._fix()
+            return
         if event.button.id == "bp-cancel":
             if self.done or not self.on_cancel:
                 return
@@ -29143,7 +29358,7 @@ def _norm_sources(job: dict) -> tuple[str, ...]:
 
 
 def _excl(job: dict) -> list[str]:
-    return [e.strip() for e in (job.get("excludes") or "").split(",") if e.strip()]
+    return excl_list(job.get("excludes") or "")
 
 
 def _step_key(st: dict) -> tuple:
@@ -30592,9 +30807,9 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
         a.setdefault("extra_repos", []).append(e)
     a["schedule"] = schedule
     if excl_mode == "union":
-        a["excludes"] = ",".join(sorted(set(_excl(a)) | set(_excl(b))))
+        a["excludes"] = excl_text(sorted(set(_excl(a)) | set(_excl(b))))
     elif excl_mode == "common":
-        a["excludes"] = ",".join(sorted(set(_excl(a)) & set(_excl(b))))
+        a["excludes"] = excl_text(sorted(set(_excl(a)) & set(_excl(b))))
     have = {_step_key(x) for x in a.get("pre_steps") or []}
     for st in b.get("pre_steps") or []:
         if _step_key(st) not in have:
@@ -31005,6 +31220,12 @@ def doctor_checks(state: dict) -> list[dict]:
         elif kind == "mount":
             locs = [job.get("remote", "")]
         for loc in locs:
+            # (Borg never uses rclone remotes and Kopia's are written rclone:… — their ssh://… and user@host:path
+            # addresses aren't remotes)
+            if kind in ("borg", "kopia") and not str(loc or "").startswith("rclone:"):
+                continue
+            if str(loc or "").startswith(("ssh://", "sftp://")):
+                continue
             m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", loc or "")
             if m and not loc.startswith(("/", "~", "sftp:", "s3:", "b2:", "rest:", "azure:", "gs:", "swift:")) \
                     and remotes and m.group(1) not in remotes:
@@ -31279,7 +31500,7 @@ def sec_checks(state: dict) -> list[dict]:
                     "Send them to an encrypted rclone folder instead (no change at the provider)", "crypt-sync")
                 break
     # everything-wide
-    has_channel = bool(discord_channels(state) or cfg.get("ntfy_url") or cfg.get("gotify_url") or
+    has_channel = bool(discord_channels(state) or cfg.get("desktop") or cfg.get("ntfy_url") or cfg.get("gotify_url") or
                        cfg.get("email_to") or notify_secrets().get("webhook_url"))
     if all_jobs(state) and not has_channel:
         add("⚠️", "", None, "Nobody is told when a backup fails",
@@ -34499,6 +34720,14 @@ class BackupManagerApp(App):
             if plain:
                 self._crypt_ask_new_sync(res, plain)
                 return
+        # a mirror deletes on Path 2 whatever isn't in Path 1: a new one, or a two-way job switched to one — what it
+        # would do is shown first (a dry run), before anything is saved or run (a real-time job starts at once)
+        if res.get("tool", "rclone") == "rclone" and res.get("mode") == "oneway" and not res.get("_previewed") and \
+                (existing is None or existing.get("mode") != "oneway" or existing.get("source") != res.get("source")
+                 or set(sync_dests(existing)) != set(sync_dests(res))):
+            self._sync_preview(res, existing)
+            return
+        res.pop("_previewed", None)
         create_marker = res.pop("create_marker", False)
         trigger = res["trigger"]
         need = {"realtime": ["inotifywait"], "cron-user": ["cron"], "cron-root": ["cron", "sudo"]}.get(trigger, [])
@@ -34563,6 +34792,9 @@ class BackupManagerApp(App):
             install_pre_hook("sync", job)   # (its steps were already rewritten for the new settings: put back)
             msg += " — nothing was changed; the job still runs as before."
         cron_warn = job.get("trigger", "").startswith("cron-") and not cron_daemon_running()
+        too_old = job_tool_problem("sync", job)
+        if too_old:
+            note += f" ⚠️ {too_old}"
         if job.get("mode") == "bisync" and not job.get("download_hash"):
             for loc in [job["source"]] + sync_dests(job):
                 lim = remote_compare_limits(loc)
@@ -34650,6 +34882,92 @@ class BackupManagerApp(App):
                       "get them back from it). Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
                       "folder)? Cancel and choose ↩ bring them back instead.", "Delete Them There Too", go,
                       variant="warning")
+
+    def _sync_preview(self, res: dict, existing: dict | None) -> None:
+        self.set_status("⏳ Working out what this mirror would do (a dry run — nothing is changed)…")
+
+        def work() -> None:
+            excl = [".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~", ".backupmanager-kept/**"] + \
+                skip_patterns(res)
+            copies, deletes, errs = 0, [], []
+            for d in sync_dests(res):
+                try:      # (rclone says what it would do on stderr)
+                    r = subprocess.run(["rclone", "sync", res["source"], d, "--dry-run", "--log-level", "NOTICE"] +
+                                       [x for p in excl for x in ("--exclude", p)], stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, timeout=600)
+                    rc, out = r.returncode, r.stdout
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    rc, out = 1, str(e)
+                copies += len(re.findall(r"Skipped (copy|update)", out))
+                deletes += [f"{d}: " + ln.split(": Skipped delete")[0].split("NOTICE: ")[-1]
+                            for ln in out.splitlines() if "Skipped delete" in ln]
+                if rc != 0 and "Skipped" not in out:
+                    errs.append(f"{d}: {(out.strip().splitlines() or ['?'])[-1][-160:]}")
+            self.call_from_thread(ask, copies, deletes, errs)
+
+        def go() -> None:
+            self._save_sync_job({**res, "_previewed": True}, existing)
+
+        def ask(copies: int, deletes: list[str], errs: list[str]) -> None:
+            if errs:
+                self._confirm("👁 Couldn't preview it", "The dry run didn't go through — " + "; ".join(errs) +
+                              "\n\nSave it anyway? (Its runs are protected by the deletion limit.)", "Save It Anyway",
+                              go, variant="warning")
+                return
+            if not deletes:
+                self.notify(f"👁 Preview: {copies} file(s) to copy, nothing to delete.", timeout=6)
+                go()
+                return
+            sample = "\n".join(f"  🗑 {x}" for x in deletes[:12]) + ("\n  …" if len(deletes) > 12 else "")
+            self._confirm(f"👁 This mirror would DELETE {len(deletes)} file(s)",
+                          f"A mirror makes Path 2 the same as Path 1: files that are only on Path 2 are deleted. "
+                          f"The first run would copy {copies} file(s) and delete {len(deletes)}:\n\n{sample}\n\n"
+                          "Not what you want? Cancel and choose 'copy' (never deletes) or two-way.",
+                          f"Save — Delete Those {len(deletes)}", go, variant="error")
+        self.run_worker(work, thread=True, group="sync-preview")
+
+    def _sync_kept(self, job: dict) -> None:
+        """🗂 What a two-way sync kept instead of throwing away — and cleaning out the old ones (they're never
+        cleared by themselves)."""
+        self.set_status("⏳ Looking for kept copies…")
+
+        def work() -> None:
+            folders = sync_kept_folders(job)
+            self.call_from_thread(show, folders)
+
+        def show(folders: list[dict]) -> None:
+            if not folders:
+                self._result("🗂 Kept copies", True, "Nothing kept for this job — no file was settled the other way "
+                             "and no deletion was moved aside.")
+                return
+            cutoff = time.time() - 30 * 86400
+            old = [f for f in folders if f["date"] and time.mktime(f["date"]) < cutoff]
+            text = ("Copies this two-way sync kept instead of throwing away (the other version of a file a baseline "
+                    "settled; what an approved deletion moved aside). They're never cleared by themselves:\n\n" +
+                    "\n".join(f"  {f['path']}" for f in folders))
+            if not old:
+                self._show_text("🗂 Kept copies", text + "\n\nNone is older than 30 days.")
+                return
+
+            def clean() -> None:
+                def gone() -> None:
+                    bad = []
+                    for f in old:
+                        if f["path"].startswith("/"):
+                            rc = subprocess.run(["rm", "-rf", "--", f["path"]], capture_output=True).returncode
+                        else:
+                            rc = _run_quiet(["rclone", "purge", f["path"]], timeout=600)[0]
+                        if rc != 0:
+                            bad.append(f["path"])
+                    log_activity("Sync", f"Cleaned {len(old) - len(bad)} kept-copy folder(s) of "
+                                 f"{job.get('label') or job['id']}", ", ".join(bad))
+                    self.call_from_thread(self._result, "🧹 Kept copies", not bad,
+                                          f"Deleted {len(old) - len(bad)} folder(s) older than 30 days." +
+                                          (f"\nCouldn't delete: {', '.join(bad)}" if bad else ""))
+                self.run_worker(gone, thread=True, group="sync-kept")
+            self._confirm(f"🗂 {len(folders)} kept folder(s)", text + f"\n\n{len(old)} of them are older than "
+                          "30 days.", f"Delete the {len(old)} Older Than 30 Days", clean, variant="error")
+        self.run_worker(work, thread=True, group="sync-kept")
 
     def _sync_hold_apply(self, job: dict) -> None:
         """A held run — more deletions than the limit (a mirror) or rclone's "too many deletes" (two-way): run it once
@@ -35068,7 +35386,9 @@ class BackupManagerApp(App):
                     hint = "Use 🧷 Create Missing .sync Markers if that location is correct."
                 self.set_status(f"🛑 Skipped — {why}. {hint}")
             else:
-                self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}")
+                hint = failure_hint(err + "\n" + sync_last_run(job))
+                self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}"
+                                + (f" — How to fix: {hint}" if hint else ""))
         except Exception as e:
             self.set_status(f"❌ Error launching sync: {e}")
 
@@ -35294,7 +35614,8 @@ class BackupManagerApp(App):
         run["final"] = (final_ok, final_msg)
         modal = run["modal"]
         if modal.is_attached:
-            modal.finish(final_ok, final_msg)
+            key = repair_key or job_key
+            modal.finish(final_ok, final_msg, fix=(lambda: self._open_job_key(key)) if key else None)
         else:
             self.set_status(f"{title}: {final_msg}")
         if run["cancelled"] and rc == 0:
@@ -35852,6 +36173,9 @@ class BackupManagerApp(App):
             "import_existing": bool(res.get("import_existing")),
         }
         previous = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        created = previous.get("created") if previous else int(time.time())   # ("just created", not "overdue")
+        if created:
+            job_entry["created"] = created
         if previous:
             # Editing keeps everything the editor doesn't show (limits & always unlock, alert channel, tag,
             # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.
@@ -37840,7 +38164,8 @@ class BackupManagerApp(App):
         active = run_systemctl_user("is-active", f"{OS_ALERTS_UNIT}.timer")[1].strip() == "active"
         parts = [f"Timer: {'[green]running[/green]' if active else '[yellow]off[/yellow]'}"]
         nc = notify_cfg(self.state)
-        others = [n for n, k in (("ntfy", "ntfy_url"), ("Gotify", "gotify_url"), ("email", "email_to")) if nc.get(k)
+        others = [n for n, k in (("desktop", "desktop"), ("ntfy", "ntfy_url"), ("Gotify", "gotify_url"),
+                                 ("email", "email_to")) if nc.get(k)
                   and job_extras(self.state, cfg)]
         sel = self.query_one("#osa-alert", Select)
         af = alert_fields(self.state, cfg)[0]
@@ -39267,7 +39592,8 @@ class BackupManagerApp(App):
                         ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
                         time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
             size = (human_size(r["size"]) + (f" ({r['growth']})" if r["growth"] else "")) if r["size"] else "—"
-            t.add_row(flag, r["name"], r["kind"], fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
+            t.add_row(flag, r["name"], r["kind"], "just created — first run to come" if r.get("new") else
+                      fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
                       r["check"] or "—", size)
         t.display = bool(rows)
         rec = getattr(self, "rec_home", None)
@@ -39441,6 +39767,7 @@ class BackupManagerApp(App):
             "Discord webhooks:     " + (", ".join(("⭐ " if c == dflt else "") + c for c in chans) if chans else
                                         "— (add one with 💬 Discord Webhooks)")
             + f" — sends: {', '.join(cfg['discord_levels']) or 'nothing'}",
+            f"Desktop notification: {'on' if cfg.get('desktop') else '—'}",
             f"ntfy:                 {cfg['ntfy_url'] or '—'}" + (" (token set)" if sec.get("ntfy_token") else ""),
             f"Gotify:               {cfg['gotify_url'] or '—'}" + (" (token set)" if sec.get("gotify_token") else ""),
             f"Email:                {cfg['email_to'] or '—'}" + (f" via {cfg['smtp_host']}:{cfg['smtp_port']}" if cfg['smtp_host'] else ""),
@@ -39564,6 +39891,8 @@ class BackupManagerApp(App):
         days = [("Monday", "Mon"), ("Tuesday", "Tue"), ("Wednesday", "Wed"), ("Thursday", "Thu"), ("Friday", "Fri"),
                 ("Saturday", "Sat"), ("Sunday", "Sun")]
         fields = [
+            {"kind": "checkbox", "id": "desktop", "value": bool(cfg.get("desktop")),
+             "label": "🖥 Desktop notification on this computer — nothing to set up (shows while you're logged in)"},
             {"kind": "note", "value": "[bold]ntfy[/bold] — e.g. https://ntfy.sh/my-secret-topic (pick a hard-to-guess "
                                       "topic), or your own server."},
             {"kind": "input", "id": "ntfy_url", "label": "ntfy topic URL:", "value": cfg["ntfy_url"]},
@@ -39650,7 +39979,8 @@ class BackupManagerApp(App):
             if not v:
                 return
             new = {k: v[k].strip() for k in ("ntfy_url", "gotify_url", "email_to", "email_from", "smtp_host", "smtp_user")}
-            new.update(smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
+            new.update(desktop=bool(v.get("desktop")),
+                       smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
                        smtp_verify=bool(v.get("smtp_verify", True)),
                        stale_alerts=bool(v["stale_alerts"]), stale_days=int(v["stale_days"]), digest=bool(v["digest"]),
                        digest_day=v["digest_day"], monthly=bool(v.get("monthly")),
@@ -41881,8 +42211,8 @@ class BackupManagerApp(App):
             if not chosen:
                 return
             pats = [res["items"][int(c)]["pattern"] for c in chosen]
-            cur = [e.strip() for e in (job.get("excludes") or "").split(",") if e.strip()]
-            job["excludes"] = ",".join(cur + [p for p in pats if p not in cur])
+            cur = excl_list(job.get("excludes") or "")
+            job["excludes"] = excl_text(cur + [p for p in pats if p not in cur])
             save_state(self.state)
             ok, msg = self._regenerate_job(kind, job)
             saved = sum(res["items"][int(c)]["size"] for c in chosen)
@@ -43395,7 +43725,7 @@ class BackupManagerApp(App):
         self._commit_restic_entry({"name": name, "source": sources[0], "sources": sources, "repo": repo,
                                    "schedule": v["when"], "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 12,
                                    "excludes": excl, "custom_pass_file": "", "raw_pass": "",
-                                   "create_marker": False, "import_existing": False})
+                                   "create_marker": True, "import_existing": False})   # (you just picked the folder)
         job = next((j for j in self.state.get("restic_jobs", []) if j["name"] == name), None)
         if not job:
             self._result("🚀 First backup", False, "The job couldn't be created — see the status line.")
@@ -43403,14 +43733,41 @@ class BackupManagerApp(App):
         log_activity("Setup", f"First-run guide created {name}: {', '.join(sources)} → {repo}")
         pw = job["password_file"]
         self._switch_to_view("view-restic")
+        self.notify(f"⚠️ Your backup password is in {pw}. Without it the backup can't be opened — copy it "
+                    "somewhere safe (password manager or the 🧾 DR sheet).", severity="warning", timeout=20)
+        cfg = notify_cfg(self.state)
+        told = bool(discord_channels(self.state) or cfg.get("desktop") or cfg.get("ntfy_url") or
+                    cfg.get("gotify_url") or cfg.get("email_to"))
+
+        def desktop_on() -> None:
+            self.state.setdefault("notify", {})["desktop"] = True
+            save_state(self.state)
+            self.notify("🖥 Desktop notifications are on — a failed backup tells you (more choices: 🔔 Alerts).",
+                        timeout=8)
+            self._firstrun_next(job, name)
+        if not told:      # (a backup that fails without anyone knowing is the commonest way to lose data)
+            self._menu_fns(f"✅ '{name}' is set up. 🔔 Who should hear about it when a backup fails?", [
+                ("🖥 A notification on this computer's desktop (recommended — nothing to set up)", desktop_on),
+                ("📱 My phone or email (ntfy, email, Discord…) — opens 🔔 Alerts", lambda: (
+                    self._switch_to_view("view-notify"), self._firstrun_next(job, name))),
+                ("Nobody for now", lambda: self._firstrun_next(job, name))])
+            return
+        self._firstrun_next(job, name)
+
+    def _firstrun_next(self, job: dict, name: str) -> None:
         self._menu_fns(f"✅ '{name}' is set up", [
             ("▶ Run the first backup now (then it runs on its schedule)",
              lambda: self.run_restic_action_worker(job, mode="backup")),
             ("🛟 Show my Recovery Scorecard (what else to protect)", lambda: self._switch_to_view("view-recovery")),
-            ("🧾 Print the Disaster-Recovery Sheet (the password!)", lambda: self._switch_to_view("view-recovery")),
+            ("🧾 Print the Disaster-Recovery Sheet (the password!)", self._firstrun_dr_sheet),
             ("Later", lambda: None)])
-        self.notify(f"⚠️ Your backup password is in {pw}. Without it the backup can't be opened — copy it "
-                    "somewhere safe (password manager or the 🧾 DR sheet).", severity="warning", timeout=20)
+
+    def _firstrun_dr_sheet(self) -> None:
+        self._switch_to_view("view-recovery")
+        fn = getattr(self, "_recovery_sheet_make", None)
+        if fn:
+            fn()
+
 
     # ----- 🔐 backup security check -----
     def _sec_refresh(self) -> None:
@@ -43436,7 +43793,9 @@ class BackupManagerApp(App):
             mark = "  🔧" if r["action"].split(":")[0] in SEC_SAFE_ACTIONS else ""
             t.add_row(r["sev"], r["job"][:34], r["what"][:80], r["fix"][:70] + mark)
         if not rows:
-            t.add_row("✅", "", "Nothing missing — every recommended safeguard is in place.", "")
+            t.add_row(*(("○", "", "No backups yet — 🚀 Set Up My First Backup (Home page) — then this checks it.", "")
+                        if not all_jobs(self.state) else
+                        ("✅", "", "Nothing missing — every recommended safeguard is in place.", "")))
         n = {k: sum(r["sev"] == k for r in rows) for k in ("❌", "⚠️", "ℹ️", "💡")}
         safe = sum(r["action"].split(":")[0] in SEC_SAFE_ACTIONS for r in rows)
         self.query_one("#sec-summary", Label).update(
@@ -44360,8 +44719,8 @@ class BackupManagerApp(App):
             flag, last = ("—", "—") if not h else (health_flag(h), fmt_age(h["age"]))
             bad += flag in ("❌", "⚠️")
             try:
-                t.update_cell_at((i, 0), flag)
-                t.update_cell_at((i, 6), last)
+                t.update_cell_at((i, 0), flag, update_width=True)   # (the ✅ / ⚠️ is wider than the "…" it replaces)
+                t.update_cell_at((i, 6), last, update_width=True)
             except Exception:
                 pass
         try:
@@ -44369,6 +44728,16 @@ class BackupManagerApp(App):
                 f"{len(rows)} backup job(s)" + (f" — {bad} need attention (Enter on one)" if bad else " — all healthy"))
         except Exception:
             pass
+
+    def _open_job_key(self, key: str) -> None:
+        """A run's job ("restic:docs", "borg:x", "br:plan") on its own page, its row picked — "🔧 Show Me the Job"."""
+        kind, _s, name = key.partition(":")
+        kind = {"br": "backrest"}.get(kind, kind)
+        pools = {"restic": self.state.get("restic_jobs", []), "backrest": self.state.get("backrest_jobs", [])}
+        jobs = pools.get(kind) or [j for j in self.state.get("backup_jobs", []) if j.get("engine", "borg") == kind]
+        job = next((j for j in jobs if name in (j.get("name"), j.get("plan_id"))), None)
+        if job:
+            self._hub_goto({"kind": kind, "job": job})
 
     def _hub_goto(self, r: dict, bid: str = "") -> None:
         """Open the job on its own page with its row selected, and optionally press one of that page's buttons."""
@@ -45312,9 +45681,11 @@ class BackupManagerApp(App):
         n_jobs = len(all_jobs(self.state))
         bad = sum(1 for r in rows if r["sev"] in ("❌", "⚠️"))
         if not rows:
-            t.add_row("✅", "", f"All {n_jobs} job(s) check out.", "")
+            t.add_row("○" if not n_jobs else "✅", "", "No backups yet — 🚀 Set Up My First Backup (Home)" if not n_jobs
+                      else f"All {n_jobs} job(s) check out.", "")
         self.query_one("#doctor-summary", Label).update(
-            (f"✅ All {n_jobs} job(s) check out" if not bad else f"{bad} problem(s) across {n_jobs} job(s)")
+            ("No backups yet — nothing to check. 🚀 Set Up My First Backup is on the Home page" if not n_jobs and not bad
+             else f"✅ All {n_jobs} job(s) check out" if not bad else f"{bad} problem(s) across {n_jobs} job(s)")
             + (f" · ✋ {sum(1 for r in rows if r['sev'] == '✋')} file(s) edited by hand" if any(
                 r["sev"] == "✋" for r in rows) else "") + f" — checked {time.strftime('%H:%M')}.")
 
@@ -45736,7 +46107,11 @@ class BackupManagerApp(App):
                       "✅" if r["offsite"] else "❌",
                       (fmt_age((time.time() - r["newest"]) / 86400) if r["newest"] else "never") +
                       ("" if r["fresh"] else " ⚠️"),
-                      {"drill": "✅ restore drill", "check": "◐ repository check"}.get(r["verified"], "❌ never"),
+                      # (the recovery target: a restore drill within 90 days — when did you last PROVE it comes back?)
+                      (f"✅ drill {fmt_age((time.time() - r['drilled']) / 86400)}" if r.get("drilled") and
+                       r["verified"] == "drill" else
+                       f"⚠️ drill {fmt_age((time.time() - r['drilled']) / 86400)}" if r.get("drilled") else
+                       "◐ check only — no restore drill" if r["verified"] == "check" else "❌ never"),
                       ", ".join(sorted({f"{c['kind']} {c['name']}" for c in r["copies"]}))[:70])
         if not rows:
             t.add_row("🔴", "Nothing is backed up yet", "", "", "", "", "", "add a backup job, or see the list below")
@@ -45827,7 +46202,7 @@ class BackupManagerApp(App):
                 pf = {"name": slug, "source": paths[0], "sources": paths}
                 if name == "restic":
                     self.push_screen(ResticJobModal(prefill={**pf, "_new": True, "pre_steps": [],
-                                                             "excludes": ",".join(exclude or [])},
+                                                             "excludes": excl_text(exclude or [])},
                                                     notice="Prefilled — pick where it goes and Save."),
                                      lambda r: r and self._save_restic_entry(r))
                 else:
@@ -51231,8 +51606,9 @@ class BackupManagerApp(App):
                  "value": j.get("encrypt", False)},
             ]
         fields += [
-            {"kind": "input", "id": "excludes", "label": "Exclude Patterns (comma-separated):",
-             "value": j.get("excludes", "*.tmp,*.part,*~")},
+            {"kind": "textarea", "id": "excludes",
+             "label": "Leave out (one per line — a name, a path or a pattern, e.g. *.tmp, node_modules):",
+             "value": "\n".join(excl_list(j.get("excludes", "*.tmp,*.part,*~")))},
             {"kind": "input", "id": "passfile",
              "label": "Password File (blank = auto-generate under ~/.config/backupmanager/restic-secrets/):",
              "value": j.get("password_file", ""), "placeholder": "Auto-managed keyfile"},
@@ -51327,13 +51703,14 @@ class BackupManagerApp(App):
                 generate_if_missing=not v.get("import"),
             ))
         job = {
+            "created": int(time.time()),     # ("just created", not "overdue"; an edit keeps the first one)
             "engine": engine,
             "name": name,
             "source": source,
             "sources": sources,
             "repo": repo,
             "schedule": v.get("sched-custom") or "manual",
-            "excludes": v.get("excludes", ""),
+            "excludes": excl_text(str(v.get("excludes", "")).splitlines()),
             "password_file": pass_file,
             "import_existing": bool(v.get("import")),
             "timer_enabled": True,
@@ -51356,6 +51733,10 @@ class BackupManagerApp(App):
                 for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"):
                     kept.pop(k, None)
             job = {**kept, **job, "timer_enabled": previous.get("timer_enabled", True)}
+            if previous.get("created"):
+                job["created"] = previous["created"]
+            else:
+                job.pop("created", None)
             if not job.get("password_file") and previous.get("password_file"):
                 # encryption switched off: older archives are still encrypted and need this key to restore
                 job["password_file"] = previous["password_file"]
@@ -52630,6 +53011,7 @@ class BackupManagerApp(App):
 
     def _save_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
+        v["excludes"] = excl_text(str(v.get("excludes", "")).splitlines())     # (one per line, as typed)
         srcs, v["excludes"], link_notes = resolve_link_sources(list(v.get("source") or []), v.get("excludes", ""))
         v["source"] = srcs
         for n in link_notes:
@@ -54446,6 +54828,7 @@ class BackupManagerApp(App):
             items.append(("🔄 Restart its real-time service", "btn-restart-sync"))
         if job.get("mode") == "bisync":
             items.append(("♻️ Rebuild the two-way baseline…", "btn-bisync-resync"))
+            items.append(("🗂 Kept copies — what it didn't throw away (and cleaning old ones)…", "__sync:kept"))
         items += [("🧷 Its .sync markers (see, check, put back)…", "btn-sync-jobmarkers"),
                   ("🧷 Create this job's missing .sync markers", "btn-sync-markers"),
                   ("📜 View its script", "btn-sync-viewscript"),
@@ -54669,6 +55052,11 @@ class BackupManagerApp(App):
                 return
             if bid == "__sync:pause":
                 self._sync_pause_toggle()
+                return
+            if bid == "__sync:kept":
+                job = self._selected_sync_job()
+                if job:
+                    self._sync_kept(job)
                 return
             if bid == "__sync:hold-apply":
                 job = self._selected_sync_job()

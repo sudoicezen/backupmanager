@@ -833,6 +833,7 @@
             items.append(("🔄 Restart its real-time service", "btn-restart-sync"))
         if job.get("mode") == "bisync":
             items.append(("♻️ Rebuild the two-way baseline…", "btn-bisync-resync"))
+            items.append(("🗂 Kept copies — what it didn't throw away (and cleaning old ones)…", "__sync:kept"))
         items += [("🧷 Its .sync markers (see, check, put back)…", "btn-sync-jobmarkers"),
                   ("🧷 Create this job's missing .sync markers", "btn-sync-markers"),
                   ("📜 View its script", "btn-sync-viewscript"),
@@ -1056,6 +1057,11 @@
                 return
             if bid == "__sync:pause":
                 self._sync_pause_toggle()
+                return
+            if bid == "__sync:kept":
+                job = self._selected_sync_job()
+                if job:
+                    self._sync_kept(job)
                 return
             if bid == "__sync:hold-apply":
                 job = self._selected_sync_job()

@@ -146,6 +146,14 @@
             if plain:
                 self._crypt_ask_new_sync(res, plain)
                 return
+        # a mirror deletes on Path 2 whatever isn't in Path 1: a new one, or a two-way job switched to one — what it
+        # would do is shown first (a dry run), before anything is saved or run (a real-time job starts at once)
+        if res.get("tool", "rclone") == "rclone" and res.get("mode") == "oneway" and not res.get("_previewed") and \
+                (existing is None or existing.get("mode") != "oneway" or existing.get("source") != res.get("source")
+                 or set(sync_dests(existing)) != set(sync_dests(res))):
+            self._sync_preview(res, existing)
+            return
+        res.pop("_previewed", None)
         create_marker = res.pop("create_marker", False)
         trigger = res["trigger"]
         need = {"realtime": ["inotifywait"], "cron-user": ["cron"], "cron-root": ["cron", "sudo"]}.get(trigger, [])
@@ -210,6 +218,9 @@
             install_pre_hook("sync", job)   # (its steps were already rewritten for the new settings: put back)
             msg += " — nothing was changed; the job still runs as before."
         cron_warn = job.get("trigger", "").startswith("cron-") and not cron_daemon_running()
+        too_old = job_tool_problem("sync", job)
+        if too_old:
+            note += f" ⚠️ {too_old}"
         if job.get("mode") == "bisync" and not job.get("download_hash"):
             for loc in [job["source"]] + sync_dests(job):
                 lim = remote_compare_limits(loc)
@@ -297,6 +308,92 @@
                       "get them back from it). Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
                       "folder)? Cancel and choose ↩ bring them back instead.", "Delete Them There Too", go,
                       variant="warning")
+
+    def _sync_preview(self, res: dict, existing: dict | None) -> None:
+        self.set_status("⏳ Working out what this mirror would do (a dry run — nothing is changed)…")
+
+        def work() -> None:
+            excl = [".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~", ".backupmanager-kept/**"] + \
+                skip_patterns(res)
+            copies, deletes, errs = 0, [], []
+            for d in sync_dests(res):
+                try:      # (rclone says what it would do on stderr)
+                    r = subprocess.run(["rclone", "sync", res["source"], d, "--dry-run", "--log-level", "NOTICE"] +
+                                       [x for p in excl for x in ("--exclude", p)], stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, timeout=600)
+                    rc, out = r.returncode, r.stdout
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    rc, out = 1, str(e)
+                copies += len(re.findall(r"Skipped (copy|update)", out))
+                deletes += [f"{d}: " + ln.split(": Skipped delete")[0].split("NOTICE: ")[-1]
+                            for ln in out.splitlines() if "Skipped delete" in ln]
+                if rc != 0 and "Skipped" not in out:
+                    errs.append(f"{d}: {(out.strip().splitlines() or ['?'])[-1][-160:]}")
+            self.call_from_thread(ask, copies, deletes, errs)
+
+        def go() -> None:
+            self._save_sync_job({**res, "_previewed": True}, existing)
+
+        def ask(copies: int, deletes: list[str], errs: list[str]) -> None:
+            if errs:
+                self._confirm("👁 Couldn't preview it", "The dry run didn't go through — " + "; ".join(errs) +
+                              "\n\nSave it anyway? (Its runs are protected by the deletion limit.)", "Save It Anyway",
+                              go, variant="warning")
+                return
+            if not deletes:
+                self.notify(f"👁 Preview: {copies} file(s) to copy, nothing to delete.", timeout=6)
+                go()
+                return
+            sample = "\n".join(f"  🗑 {x}" for x in deletes[:12]) + ("\n  …" if len(deletes) > 12 else "")
+            self._confirm(f"👁 This mirror would DELETE {len(deletes)} file(s)",
+                          f"A mirror makes Path 2 the same as Path 1: files that are only on Path 2 are deleted. "
+                          f"The first run would copy {copies} file(s) and delete {len(deletes)}:\n\n{sample}\n\n"
+                          "Not what you want? Cancel and choose 'copy' (never deletes) or two-way.",
+                          f"Save — Delete Those {len(deletes)}", go, variant="error")
+        self.run_worker(work, thread=True, group="sync-preview")
+
+    def _sync_kept(self, job: dict) -> None:
+        """🗂 What a two-way sync kept instead of throwing away — and cleaning out the old ones (they're never
+        cleared by themselves)."""
+        self.set_status("⏳ Looking for kept copies…")
+
+        def work() -> None:
+            folders = sync_kept_folders(job)
+            self.call_from_thread(show, folders)
+
+        def show(folders: list[dict]) -> None:
+            if not folders:
+                self._result("🗂 Kept copies", True, "Nothing kept for this job — no file was settled the other way "
+                             "and no deletion was moved aside.")
+                return
+            cutoff = time.time() - 30 * 86400
+            old = [f for f in folders if f["date"] and time.mktime(f["date"]) < cutoff]
+            text = ("Copies this two-way sync kept instead of throwing away (the other version of a file a baseline "
+                    "settled; what an approved deletion moved aside). They're never cleared by themselves:\n\n" +
+                    "\n".join(f"  {f['path']}" for f in folders))
+            if not old:
+                self._show_text("🗂 Kept copies", text + "\n\nNone is older than 30 days.")
+                return
+
+            def clean() -> None:
+                def gone() -> None:
+                    bad = []
+                    for f in old:
+                        if f["path"].startswith("/"):
+                            rc = subprocess.run(["rm", "-rf", "--", f["path"]], capture_output=True).returncode
+                        else:
+                            rc = _run_quiet(["rclone", "purge", f["path"]], timeout=600)[0]
+                        if rc != 0:
+                            bad.append(f["path"])
+                    log_activity("Sync", f"Cleaned {len(old) - len(bad)} kept-copy folder(s) of "
+                                 f"{job.get('label') or job['id']}", ", ".join(bad))
+                    self.call_from_thread(self._result, "🧹 Kept copies", not bad,
+                                          f"Deleted {len(old) - len(bad)} folder(s) older than 30 days." +
+                                          (f"\nCouldn't delete: {', '.join(bad)}" if bad else ""))
+                self.run_worker(gone, thread=True, group="sync-kept")
+            self._confirm(f"🗂 {len(folders)} kept folder(s)", text + f"\n\n{len(old)} of them are older than "
+                          "30 days.", f"Delete the {len(old)} Older Than 30 Days", clean, variant="error")
+        self.run_worker(work, thread=True, group="sync-kept")
 
     def _sync_hold_apply(self, job: dict) -> None:
         """A held run — more deletions than the limit (a mirror) or rclone's "too many deletes" (two-way): run it once
@@ -715,7 +812,9 @@
                     hint = "Use 🧷 Create Missing .sync Markers if that location is correct."
                 self.set_status(f"🛑 Skipped — {why}. {hint}")
             else:
-                self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}")
+                hint = failure_hint(err + "\n" + sync_last_run(job))
+                self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}"
+                                + (f" — How to fix: {hint}" if hint else ""))
         except Exception as e:
             self.set_status(f"❌ Error launching sync: {e}")
 
@@ -941,7 +1040,8 @@
         run["final"] = (final_ok, final_msg)
         modal = run["modal"]
         if modal.is_attached:
-            modal.finish(final_ok, final_msg)
+            key = repair_key or job_key
+            modal.finish(final_ok, final_msg, fix=(lambda: self._open_job_key(key)) if key else None)
         else:
             self.set_status(f"{title}: {final_msg}")
         if run["cancelled"] and rc == 0:

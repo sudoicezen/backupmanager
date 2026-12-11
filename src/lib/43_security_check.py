@@ -184,7 +184,7 @@ def sec_checks(state: dict) -> list[dict]:
                     "Send them to an encrypted rclone folder instead (no change at the provider)", "crypt-sync")
                 break
     # everything-wide
-    has_channel = bool(discord_channels(state) or cfg.get("ntfy_url") or cfg.get("gotify_url") or
+    has_channel = bool(discord_channels(state) or cfg.get("desktop") or cfg.get("ntfy_url") or cfg.get("gotify_url") or
                        cfg.get("email_to") or notify_secrets().get("webhook_url"))
     if all_jobs(state) and not has_channel:
         add("⚠️", "", None, "Nobody is told when a backup fails",

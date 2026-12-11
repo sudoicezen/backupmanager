@@ -63,8 +63,9 @@
                  "value": j.get("encrypt", False)},
             ]
         fields += [
-            {"kind": "input", "id": "excludes", "label": "Exclude Patterns (comma-separated):",
-             "value": j.get("excludes", "*.tmp,*.part,*~")},
+            {"kind": "textarea", "id": "excludes",
+             "label": "Leave out (one per line — a name, a path or a pattern, e.g. *.tmp, node_modules):",
+             "value": "\n".join(excl_list(j.get("excludes", "*.tmp,*.part,*~")))},
             {"kind": "input", "id": "passfile",
              "label": "Password File (blank = auto-generate under ~/.config/backupmanager/restic-secrets/):",
              "value": j.get("password_file", ""), "placeholder": "Auto-managed keyfile"},
@@ -159,13 +160,14 @@
                 generate_if_missing=not v.get("import"),
             ))
         job = {
+            "created": int(time.time()),     # ("just created", not "overdue"; an edit keeps the first one)
             "engine": engine,
             "name": name,
             "source": source,
             "sources": sources,
             "repo": repo,
             "schedule": v.get("sched-custom") or "manual",
-            "excludes": v.get("excludes", ""),
+            "excludes": excl_text(str(v.get("excludes", "")).splitlines()),
             "password_file": pass_file,
             "import_existing": bool(v.get("import")),
             "timer_enabled": True,
@@ -188,6 +190,10 @@
                 for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"):
                     kept.pop(k, None)
             job = {**kept, **job, "timer_enabled": previous.get("timer_enabled", True)}
+            if previous.get("created"):
+                job["created"] = previous["created"]
+            else:
+                job.pop("created", None)
             if not job.get("password_file") and previous.get("password_file"):
                 # encryption switched off: older archives are still encrypted and need this key to restore
                 job["password_file"] = previous["password_file"]

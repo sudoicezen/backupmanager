@@ -867,7 +867,7 @@ def test_merge_same_folder_jobs():
     assert "photos-cloud" in BM.merge_plan_text(a, b, "hourly", "union", "copy")
     BM.merge_jobs(a, b, "hourly", "union", "copy")
     assert a["extra_repos"][0]["tag"] == "photos-cloud" and a["extra_repos"][0]["keep_daily"] == 30
-    assert len(a["pre_steps"]) == 1 and set(a["excludes"].split(",")) == {"*.tmp", "*.bak"}
+    assert len(a["pre_steps"]) == 1 and set(BM.excl_list(a["excludes"])) == {"*.tmp", "*.bak"}
     BM.generate_restic_backup_files(a, st)
     sh = (BM.SCRIPTS_DIR / "restic-backup-photos-nas.sh").read_text()
     assert "MODES=(" in sh and "restic copy --from-repo" in sh and "photos-cloud" in sh
@@ -1312,7 +1312,7 @@ def test_audit1_engine_fixes(tmp_path):
     (tmp_path / "Documents").symlink_to(real)
     link = str(tmp_path / "Documents")
     srcs, excl, notes = BM.resolve_link_sources([link, "/srv"], f"*.tmp,{link}/cache")
-    assert srcs == [str(real), "/srv"] and excl == f"*.tmp,{real}/cache" and notes
+    assert srcs == [str(real), "/srv"] and BM.excl_list(excl) == ["*.tmp", f"{real}/cache"] and notes
     assert "A lock is in the way of removing old snapshots" in src and "old snapshots weren't removed" in src
     # tar: the archive pattern is anchored — a .partial never matches
     pat = "^t1-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.](tar|tgz)([.](gz|zst|xz|bz2|lz4|gpg))*$"
@@ -1517,6 +1517,55 @@ def test_audit4_root_scripts_never_run_text(tmp_path, monkeypatch):
            {"path": "/dev/sde1", "type": "part", "children": [], "mounts": [], "fstype": "iso9660", "uuid": "I",
             "stable": "b", "parent": "/dev/sde"}]
     assert BM.device_guard(iso[1], iso, {})[0] is None
+
+
+def test_excludes_one_per_line():
+    """2026.12.10.159: excludes are one per line — a folder named "Invoices, 2024" stays ONE pattern (comma-
+    separated, it became two: one skipped things you wanted, the folder still went in). Older comma lists are read
+    exactly as before."""
+    assert BM.excl_list("*.tmp,*.part, node_modules") == ["*.tmp", "*.part", "node_modules"]   # (an older job)
+    new = BM.excl_text(["Invoices, 2024", "*.iso"])
+    assert new == "Invoices, 2024\n*.iso\n" and BM.excl_list(new) == ["Invoices, 2024", "*.iso"]
+    assert BM.excl_list(BM.excl_text(["a, b"])) == ["a, b"]                  # (one pattern with a comma, alone)
+    assert BM.excl_text([]) == ""
+
+
+async def test_mirror_preview_counts_deletions(bm, tmp_path, monkeypatch):
+    """2026.12.10.159: a new mirror (or one switched to mirror) shows what it would do first — a dry run. (Review:
+    rclone says it on stderr — the first version read stdout and always saw "nothing to delete".)"""
+    import shutil
+    import pytest
+    if not shutil.which("rclone", path="/usr/bin:/usr/local/bin:/snap/bin"):
+        pytest.skip("rclone isn't installed here")
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "keep.txt").write_text("1")
+    (b / "only-there.txt").write_text("2")
+    guarded = bm.subprocess.run
+
+    def real_rclone(cmd, *a, **k):     # (tests block rclone; this one runs it on two local folders only)
+        if isinstance(cmd, list) and cmd and cmd[0] == "rclone" and all(not str(x).startswith(("http", "s3:"))
+                                                                         for x in cmd):
+            p = bm.subprocess.Popen(cmd, stdout=k.get("stdout"), stderr=k.get("stderr"), text=True)
+            out, _e = p.communicate(timeout=60)
+            return bm.subprocess.CompletedProcess(cmd, p.returncode, out, "")
+        return guarded(cmd, *a, **k)
+    monkeypatch.setattr(bm.subprocess, "run", real_rclone)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        asked, saved = [], []
+        app._confirm = lambda title, text, ok, fn, variant="": asked.append((title, text, variant))
+        app._save_sync_job = lambda res, existing: saved.append(res)
+        app._sync_preview({"source": str(a), "dest": str(b), "mode": "oneway", "tool": "rclone", "skip": []}, None)
+        for _ in range(60):
+            await pilot.pause(0.2)
+            if asked or saved:
+                break
+        assert asked and "DELETE 1" in asked[0][0] and "only-there.txt" in asked[0][1] and asked[0][2] == "error"
+        assert not saved                                  # (nothing is saved before you say so)
 
 
 def test_crypt_helpers_and_restore_sources(tmp_path):
@@ -1807,7 +1856,7 @@ def test_merge_groups_and_plan(tmp_path):
     assert notes                                            # excludes differ → note about the common rules
     for o in others:
         BM.merge_jobs(keep, o, sched, "common", "backup", "restic")
-    assert len(BM.restic_repos(keep)) == 3 and keep["excludes"] == "*.tmp"
+    assert len(BM.restic_repos(keep)) == 3 and BM.excl_list(keep["excludes"]) == ["*.tmp"]
 
 
 def test_lab_guide_window_and_desktop(tmp_path):
@@ -5428,6 +5477,7 @@ async def test_new_cloud_sync_asks_before_saving(bm, tmp_path, monkeypatch):
         src = tmp_path / "docs"
         src.mkdir()
         res = {"source": str(src), "dest": "gd:Docs", "mode": "oneway", "tool": "rclone", "trigger": "manual",
+               "_previewed": True,      # (the mirror preview has its own test: this one is about encryption)
                "schedule": "", "label": "docs", "skip": []}
         n = len(app.state.get("syncs", []))
         app._save_sync_job(dict(res), None)

@@ -508,8 +508,9 @@ class ResticJobModal(ModalScreen[dict | None]):
                     yield Label("Keep Yearly (0 = none):")
                     yield Input(value=str(j.get("keep_yearly", 0) or 0), id="r-yearly")
 
-            yield Label("Exclude Patterns (comma-separated, e.g. *.tmp,*.cache,node_modules):")
-            yield Input(value=j.get("excludes", "*.tmp,*.part,*~"), id="r-excludes")
+            yield Label("Leave out (one per line — a name, a path or a pattern, e.g. *.tmp, node_modules, Downloads/*.iso):")
+            yield TextArea("\n".join(excl_list(j.get("excludes", "*.tmp,*.part,*~"))), id="r-excludes",
+                           classes="form-paths")
 
             yield Label("Repository Password File Path (leave blank to auto-generate in ~/.config/backupmanager/restic-secrets/):")
             yield Input(value=j.get("password_file", ""), placeholder="Auto-managed secure keyfile", id="r-passfile")
@@ -619,7 +620,7 @@ class ResticJobModal(ModalScreen[dict | None]):
         if ":" not in repo:
             repo = os.path.expanduser(repo)
         schedule = self.query_one("#r-sched-custom", Input).value.strip() or "manual"
-        excludes = self.query_one("#r-excludes", Input).value.strip()
+        excludes = excl_text(self.query_one("#r-excludes", TextArea).text.splitlines())
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value
         create_marker = self.query_one("#r-marker", Checkbox).value

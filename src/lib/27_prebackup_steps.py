@@ -162,8 +162,7 @@ def _inside(path: str, folder: str) -> bool:
 
 def job_excluded_dirs(kind: str, job: dict) -> list[str]:
     """A job's excludes that are plain folders (no wildcards), as paths on this computer."""
-    ex = job.get("excludes") or []
-    ex = [e.strip() for e in (ex.split(",") if isinstance(ex, str) else ex) if e and e.strip()]
+    ex = excl_list(job.get("excludes") or [])
     out = []
     for e in ex:
         if not e.startswith("/") or any(ch in e for ch in "*?["):

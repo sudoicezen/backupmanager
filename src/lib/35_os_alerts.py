@@ -149,7 +149,8 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
         return True, "OS error alerts are off."
     nc = notify_cfg(state)
     if not (job_channel(state, cfg) or (job_extras(state, cfg) and (
-            nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or notify_secrets().get("webhook_url")))):
+            nc.get("desktop") or nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or
+            notify_secrets().get("webhook_url")))):
         return False, ("Set up somewhere to send them first: a Discord webhook or ntfy / Gotify / email under "
                        "🔔 Notifications — and pick it here.")
     write_os_alerts_script(state)

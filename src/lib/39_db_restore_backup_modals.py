@@ -217,6 +217,38 @@ def restic_env_run(env: dict, args: list[str], sudo: bool, timeout: float = 300)
 _RESTIC_VER: tuple | None = None
 
 
+_TOOL_VER: dict[str, tuple] = {}
+
+
+def tool_version(tool: str) -> tuple:
+    """(major, minor, patch) of an installed tool, () when it isn't installed or can't say (cached)."""
+    if tool not in _TOOL_VER:
+        rc, out = _run_quiet([tool, "version"] if tool in ("rclone", "restic") else [tool, "--version"], timeout=15) \
+            if shutil.which(tool) else (1, "")
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", out or "")
+        _TOOL_VER[tool] = tuple(int(x or 0) for x in m.groups()) if rc == 0 and m else ()
+    return _TOOL_VER[tool]
+
+
+# what a job needs from the tool it runs (checked when the job is saved — not found out by a failing run)
+TOOL_MINIMUMS = [
+    ("sync", lambda j: j.get("mode") == "bisync" and j.get("tool", "rclone") == "rclone", "rclone", (1, 66),
+     "two-way sync (bisync's --resync-mode, --conflict-resolve and --recover)"),
+]
+
+
+def job_tool_problem(kind: str, job: dict) -> str | None:
+    """⚠️ text when the installed tool is too old for what this job does (None = fine, or not installed / unknown)."""
+    for k, applies, tool, need, what in TOOL_MINIMUMS:
+        if k == kind and applies(job):
+            have = tool_version(tool)
+            if have and have < need:
+                return (f"{tool} {'.'.join(map(str, have))} is older than {'.'.join(map(str, need))}, which {what} "
+                        f"needs — this job would fail at every run. Update {tool} (⚙️ System › Tool Updates), then "
+                        "run it.")
+    return None
+
+
 def restic_version() -> tuple:
     global _RESTIC_VER
     if _RESTIC_VER is None:
@@ -602,6 +634,39 @@ def task_word(title: str) -> str:
     return ""
 
 
+# a failed run's last lines → what it means and where to fix it (the commonest causes; checked in this order)
+FAILURE_HINTS = [
+    (r"would be deleted|deletions held|too many deletes|everything in path \d was deleted",
+     "Deletions are held for you — Enter on the job → 🗑 Approve (or bring the files back)."),
+    (r"no \.sync marker|\.sync marker (LOST|REPLACED)|marker (is )?(missing|gone|lost)",
+     "A .sync safety marker is missing or different — a drive not plugged in, or a new folder. If the folder is "
+     "right: Enter on the job → 🧷 .sync Markers → create it."),
+    (r"is a link \(to", "A source folder is a link — open the job (✏️ Edit) and Save: it switches to the real folder."),
+    (r"wrong password|no key found|incorrect passphrase|password is incorrect",
+     "The password doesn't open this repository — Enter on the job → 🔑 Password & keys."),
+    (r"already locked|repository is locked",
+     "Another run (or one that was cut off) holds a lock — wait a minute and run it again, or Enter on the job → "
+     "🛠 Upkeep → 🔓 Unlock."),
+    (r"no space left|quota exceeded|disk full", "The destination is full — free space there, or keep fewer snapshots."),
+    (r"login rejected|\b(401|403)\b|unauthori|token.*(expired|revoked)",
+     "The cloud login was refused — reconnect the remote: ☁️ Sync & Cloud › Rclone: Remotes → Enter on it."),
+    (r"no route to host|connection refused|timed out|could not resolve|network is unreachable|can.t reach",
+     "The destination can't be reached — is the drive plugged in, the server on, the network up?"),
+    (r"does not exist|directory not found|no such file", "A folder isn't there — a drive not mounted, or a moved "
+     "folder. Check the job's folders (✏️ Edit)."),
+    (r"permission denied|not allowed to write", "Not allowed to read or write there — the folder's owner or a "
+     "read-only drive. 🔐 Ownership & Permissions can help."),
+]
+
+
+def failure_hint(text: str) -> str | None:
+    """What a failed run's output most likely means, said in one line with where to fix it (None = not known)."""
+    for pat, hint in FAILURE_HINTS:
+        if re.search(pat, text or "", re.I):
+            return hint
+    return None
+
+
 class BackupProgressModal(ModalScreen[None]):
     """Live progress of a backup started from the app. Hiding it doesn't stop the backup."""
 
@@ -619,7 +684,9 @@ class BackupProgressModal(ModalScreen[None]):
             yield ProgressBar(total=None, show_eta=True, show_percentage=True, id="bp-bar")
             yield Label("Starting…", id="bp-status")
             yield TextArea("", read_only=True, show_line_numbers=False, soft_wrap=True, id="bp-tail")
+            yield Label("", id="bp-fix")
             with Horizontal(classes="modal-buttons"):
+                yield Button("🔧 Show Me the Job", variant="primary", id="bp-gofix")
                 yield Button("Hide (keeps running — press p to reopen)", id="bp-hide")
                 yield Button(f"⏹ Cancel {task_word(self.title_text)}".rstrip(), variant="error", id="bp-cancel")
 
@@ -634,8 +701,22 @@ class BackupProgressModal(ModalScreen[None]):
             ta.load_text(text)
             ta.scroll_end(animate=False)
 
-    def finish(self, ok: bool, message: str) -> None:
+    def on_mount(self) -> None:
+        self.query_one("#bp-gofix", Button).display = False
+        self.query_one("#bp-fix", Label).display = False
+
+    def finish(self, ok: bool, message: str, fix=None) -> None:
+        """fix: a function that opens the job (its page, the row picked) — offered with a hint when the run failed."""
         self.done = True
+        if not ok and not message.startswith("⏹"):
+            hint = failure_hint(self.query_one("#bp-tail", TextArea).text + "\n" + message)
+            lab = self.query_one("#bp-fix", Label)
+            lab.update(f"[bold]How to fix:[/bold] {hint}" if hint else
+                       "[bold]How to fix:[/bold] the last lines above say why — 🩺 Setup Doctor checks the whole setup.")
+            lab.display = True
+            if fix:
+                self._fix = fix
+                self.query_one("#bp-gofix", Button).display = True
         bar = self.query_one("#bp-bar", ProgressBar)
         if ok:
             bar.update(total=100, progress=100)
@@ -653,6 +734,10 @@ class BackupProgressModal(ModalScreen[None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
+        if event.button.id == "bp-gofix":
+            self.dismiss(None)
+            self._fix()
+            return
         if event.button.id == "bp-cancel":
             if self.done or not self.on_cancel:
                 return

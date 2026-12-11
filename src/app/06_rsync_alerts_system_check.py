@@ -214,7 +214,8 @@
         active = run_systemctl_user("is-active", f"{OS_ALERTS_UNIT}.timer")[1].strip() == "active"
         parts = [f"Timer: {'[green]running[/green]' if active else '[yellow]off[/yellow]'}"]
         nc = notify_cfg(self.state)
-        others = [n for n, k in (("ntfy", "ntfy_url"), ("Gotify", "gotify_url"), ("email", "email_to")) if nc.get(k)
+        others = [n for n, k in (("desktop", "desktop"), ("ntfy", "ntfy_url"), ("Gotify", "gotify_url"),
+                                 ("email", "email_to")) if nc.get(k)
                   and job_extras(self.state, cfg)]
         sel = self.query_one("#osa-alert", Select)
         af = alert_fields(self.state, cfg)[0]

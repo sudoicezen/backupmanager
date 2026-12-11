@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.158"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.159"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -280,6 +280,51 @@ from textual.widgets import (
     Static,
     TextArea,
 )
+
+
+def _bm_cell_markup():
+    """Table cells: Textual reads every text cell as Rich markup — a file called "song [live].mp3" lost "[live]",
+    a remote "gdrive:Notes:" became an emoji, and "[/x]" in a name crashed the table. The app's own styling tags
+    ([bold], [dim], [red on default]…) still work; anything else in brackets shows as typed; no :emoji: codes."""
+    try:
+        import textual.widgets._data_table as _dt
+        from rich.style import Style
+        from rich.text import Text
+    except Exception:  # noqa: BLE001  (another Textual: its own formatter stays)
+        return
+    orig = _dt.default_cell_formatter
+    tag_re = re.compile(r"(?<!\\)\[([^\[\]]*)\]")
+
+    # only the words the app's own tags use (a file called "[b] notes" or "x [i].txt" stays as it is)
+    words = {"bold", "dim", "italic", "underline", "reverse", "strike", "blink", "not", "on", "default", "red",
+             "green", "yellow", "blue", "cyan", "magenta", "white", "black", "grey50", "bright_red", "bright_green",
+             "bright_yellow", "bright_cyan", "orange1", "dark_orange"}
+
+    def keep(m) -> str:
+        name = m.group(1).strip().lstrip("/").strip()
+        if not name and m.group(1).strip() == "/":
+            return m.group(0)
+        if name and all(w in words for w in name.split()):
+            try:
+                Style.parse(name)
+                return m.group(0)
+            except Exception:  # noqa: BLE001
+                pass
+        return "\\" + m.group(0)
+
+    def fmt(obj, wrap: bool = True, height: int = 0):
+        if not isinstance(obj, str):
+            return orig(obj, wrap, height)
+        try:
+            text = Text.from_markup(tag_re.sub(keep, obj), emoji=False, end="")
+        except Exception:  # noqa: BLE001
+            text = Text(obj, end="")
+        text.no_wrap = not wrap
+        return text
+    _dt.default_cell_formatter = fmt
+
+
+_bm_cell_markup()
 
 # Debian/Ubuntu give non-root users a PATH without the sbin dirs, where zfs, zpool and
 # clonezilla live — without this they'd be reported "missing" even when installed.

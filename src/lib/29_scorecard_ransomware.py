@@ -205,11 +205,14 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
             problems.append("only mirrored (no history)")
         if not fresh:
             problems.append("no recent successful backup")
-        if not verified:
+        if not verified and not drilled:
             problems.append("never proven restorable")
+        if drilled and now - drilled >= 90 * 86400 and verified != "check":
+            problems.append("last restore drill over 90 days ago")
         grade = "✅" if not problems else ("🔴" if (not fresh or total < 2) else "🟡")
         out.append({**r, "total": total, "media": media, "offsite": offsite, "newest": newest, "fresh": fresh,
-                    "verified": verified, "problems": problems, "grade": grade})
+                    "verified": verified, "problems": problems, "grade": grade, "drilled": drilled,
+                    "checked": checked})
     return out, repo_dirs
 
 

@@ -36,8 +36,8 @@
             flag, last = ("—", "—") if not h else (health_flag(h), fmt_age(h["age"]))
             bad += flag in ("❌", "⚠️")
             try:
-                t.update_cell_at((i, 0), flag)
-                t.update_cell_at((i, 6), last)
+                t.update_cell_at((i, 0), flag, update_width=True)   # (the ✅ / ⚠️ is wider than the "…" it replaces)
+                t.update_cell_at((i, 6), last, update_width=True)
             except Exception:
                 pass
         try:
@@ -45,6 +45,16 @@
                 f"{len(rows)} backup job(s)" + (f" — {bad} need attention (Enter on one)" if bad else " — all healthy"))
         except Exception:
             pass
+
+    def _open_job_key(self, key: str) -> None:
+        """A run's job ("restic:docs", "borg:x", "br:plan") on its own page, its row picked — "🔧 Show Me the Job"."""
+        kind, _s, name = key.partition(":")
+        kind = {"br": "backrest"}.get(kind, kind)
+        pools = {"restic": self.state.get("restic_jobs", []), "backrest": self.state.get("backrest_jobs", [])}
+        jobs = pools.get(kind) or [j for j in self.state.get("backup_jobs", []) if j.get("engine", "borg") == kind]
+        job = next((j for j in jobs if name in (j.get("name"), j.get("plan_id"))), None)
+        if job:
+            self._hub_goto({"kind": kind, "job": job})
 
     def _hub_goto(self, r: dict, bid: str = "") -> None:
         """Open the job on its own page with its row selected, and optionally press one of that page's buttons."""

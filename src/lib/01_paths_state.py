@@ -17,6 +17,22 @@ LOCK_DIR = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp")) / "rclone-s
 BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
 
+def excl_list(value) -> list[str]:
+    """A job's exclude patterns. Saved one per line now (a folder named "Invoices, 2024" stays ONE pattern); a list
+    saved by an older version — comma-separated, no line break — is read exactly as before."""
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    s = str(value or "")
+    parts = s.splitlines() if "\n" in s else s.split(",")
+    return [x.strip() for x in parts if x.strip()]
+
+
+def excl_text(items) -> str:
+    """Patterns as they're saved: one per line (the line break also marks the new way of reading them)."""
+    items = excl_list(items)
+    return "\n".join(items) + "\n" if items else ""
+
+
 # The settings' format: raised when a version needs settings or files written by older versions put right first.
 # Format 1 = the job files were written by 2026.12.10.130 or newer (the git tag "bridge-1" is the last version that
 # still patched older scripts in place). Settings below it: their job files are written again (_settings_format_check).

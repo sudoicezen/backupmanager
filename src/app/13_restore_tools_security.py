@@ -831,7 +831,7 @@
         self._commit_restic_entry({"name": name, "source": sources[0], "sources": sources, "repo": repo,
                                    "schedule": v["when"], "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 12,
                                    "excludes": excl, "custom_pass_file": "", "raw_pass": "",
-                                   "create_marker": False, "import_existing": False})
+                                   "create_marker": True, "import_existing": False})   # (you just picked the folder)
         job = next((j for j in self.state.get("restic_jobs", []) if j["name"] == name), None)
         if not job:
             self._result("🚀 First backup", False, "The job couldn't be created — see the status line.")
@@ -839,14 +839,41 @@
         log_activity("Setup", f"First-run guide created {name}: {', '.join(sources)} → {repo}")
         pw = job["password_file"]
         self._switch_to_view("view-restic")
+        self.notify(f"⚠️ Your backup password is in {pw}. Without it the backup can't be opened — copy it "
+                    "somewhere safe (password manager or the 🧾 DR sheet).", severity="warning", timeout=20)
+        cfg = notify_cfg(self.state)
+        told = bool(discord_channels(self.state) or cfg.get("desktop") or cfg.get("ntfy_url") or
+                    cfg.get("gotify_url") or cfg.get("email_to"))
+
+        def desktop_on() -> None:
+            self.state.setdefault("notify", {})["desktop"] = True
+            save_state(self.state)
+            self.notify("🖥 Desktop notifications are on — a failed backup tells you (more choices: 🔔 Alerts).",
+                        timeout=8)
+            self._firstrun_next(job, name)
+        if not told:      # (a backup that fails without anyone knowing is the commonest way to lose data)
+            self._menu_fns(f"✅ '{name}' is set up. 🔔 Who should hear about it when a backup fails?", [
+                ("🖥 A notification on this computer's desktop (recommended — nothing to set up)", desktop_on),
+                ("📱 My phone or email (ntfy, email, Discord…) — opens 🔔 Alerts", lambda: (
+                    self._switch_to_view("view-notify"), self._firstrun_next(job, name))),
+                ("Nobody for now", lambda: self._firstrun_next(job, name))])
+            return
+        self._firstrun_next(job, name)
+
+    def _firstrun_next(self, job: dict, name: str) -> None:
         self._menu_fns(f"✅ '{name}' is set up", [
             ("▶ Run the first backup now (then it runs on its schedule)",
              lambda: self.run_restic_action_worker(job, mode="backup")),
             ("🛟 Show my Recovery Scorecard (what else to protect)", lambda: self._switch_to_view("view-recovery")),
-            ("🧾 Print the Disaster-Recovery Sheet (the password!)", lambda: self._switch_to_view("view-recovery")),
+            ("🧾 Print the Disaster-Recovery Sheet (the password!)", self._firstrun_dr_sheet),
             ("Later", lambda: None)])
-        self.notify(f"⚠️ Your backup password is in {pw}. Without it the backup can't be opened — copy it "
-                    "somewhere safe (password manager or the 🧾 DR sheet).", severity="warning", timeout=20)
+
+    def _firstrun_dr_sheet(self) -> None:
+        self._switch_to_view("view-recovery")
+        fn = getattr(self, "_recovery_sheet_make", None)
+        if fn:
+            fn()
+
 
     # ----- 🔐 backup security check -----
     def _sec_refresh(self) -> None:
@@ -872,7 +899,9 @@
             mark = "  🔧" if r["action"].split(":")[0] in SEC_SAFE_ACTIONS else ""
             t.add_row(r["sev"], r["job"][:34], r["what"][:80], r["fix"][:70] + mark)
         if not rows:
-            t.add_row("✅", "", "Nothing missing — every recommended safeguard is in place.", "")
+            t.add_row(*(("○", "", "No backups yet — 🚀 Set Up My First Backup (Home page) — then this checks it.", "")
+                        if not all_jobs(self.state) else
+                        ("✅", "", "Nothing missing — every recommended safeguard is in place.", "")))
         n = {k: sum(r["sev"] == k for r in rows) for k in ("❌", "⚠️", "ℹ️", "💡")}
         safe = sum(r["action"].split(":")[0] in SEC_SAFE_ACTIONS for r in rows)
         self.query_one("#sec-summary", Label).update(

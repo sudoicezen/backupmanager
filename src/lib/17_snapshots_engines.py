@@ -256,12 +256,12 @@ def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], 
             notes.append(f"{p} is a link — the job backs up the folder it points to: {real}")
         else:
             out.append(s)
-    parts = [x.strip() for x in (excludes or "").split(",")]
+    parts = excl_list(excludes)
     for i, ex in enumerate(parts):
         for old, new in moved:
             if ex == old or ex.startswith(old + "/"):
                 parts[i] = new + ex[len(old):]
-    return out, ",".join(x for x in parts if x) if excludes else excludes, notes
+    return out, (excl_text(parts) if moved else excludes), notes
 
 
 def sources_problem(paths: list[str]) -> str | None:
@@ -508,7 +508,7 @@ exit 0
 
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = excl_list(job.get("excludes", ""))
     exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") or re.match(r"(fm|sh|re|pp|pf):", ex) else "*/" + ex)}" \\\n'
                             for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
     repos = restic_repos(job)
@@ -607,7 +607,7 @@ def _kopia_keep(v) -> int:
 
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [".sync", CRUMB_NAME] + [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = [".sync", CRUMB_NAME] + excl_list(job.get("excludes", ""))
     ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     return f"""
@@ -708,7 +708,7 @@ def _tar_script_body(job: dict) -> str:
     ext, comp_cmd, _ = TAR_COMPRESSION.get(comp, TAR_COMPRESSION["zstd"])
     encrypt = bool(job.get("encrypt"))
     full_ext = f".tar{ext}{'.gpg' if encrypt else ''}"
-    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = excl_list(job.get("excludes", ""))
     exclude_flags = " ".join(f'--exclude="{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     dests = [r["repo"] for r in repos]

@@ -205,6 +205,23 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 if cf:
                     with contextlib.suppress(OSError):
                         os.unlink(cf)
+    if cfg.get("desktop") and shutil.which("notify-send"):
+        # a desktop notification — nothing to set up. Sent from a timer or root's outbox (no desktop session of its
+        # own): through your session's message bus, if you're logged in (if not, the other services still get it)
+        env = dict(os.environ)
+        bus = f"/run/user/{os.getuid()}/bus"
+        if not env.get("DBUS_SESSION_BUS_ADDRESS") and os.path.exists(bus):
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        try:
+            r = subprocess.run(["notify-send", "-a", "backupmanager", "-u", "normal" if ok else "critical",
+                                "-i", "dialog-information" if ok else "dialog-warning", "--", tagged[:200], text[:600]],
+                               env=env, capture_output=True, text=True, timeout=15)
+            if r.returncode == 0:
+                report["sent"] += 1
+            else:
+                errors.append(f"desktop: {(r.stderr or '').strip()[-150:] or 'no desktop session'}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            errors.append(f"desktop: {e}")
     return errors
 
 

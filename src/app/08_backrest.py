@@ -92,7 +92,7 @@
         # Backrest plans migrated to plain restic (root jobs) are listed after your own restic jobs.
         for j in self.state.get("backrest_jobs", []):
             ret = " ".join(f"{k.replace('keep-', '')[0]}{v}" for k, v in j.get("retention", {}).items()) or "keep all"
-            src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j["paths"])
+            src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths") or [])
             nd = len(br_dests(j))
             rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""),
                         j["uri"] + (f"  (+{nd - 1} more)" if nd > 1 else ""),
@@ -193,7 +193,7 @@
             return
         t.clear()
         for j in self._br_jobs():
-            maps = ", ".join(f"{m['snap']} ← {m['host']}" for m in j.get("maps", [])) or ", ".join(j["paths"])
+            maps = ", ".join(f"{m['snap']} ← {m['host']}" for m in j.get("maps", [])) or ", ".join(j.get("paths") or [])
             ret = " ".join(f"{k.replace('keep-', '')} {v}" for k, v in j.get("retention", {}).items()) or "keep all"
             timer = "manual" if not j.get("schedule") else (
                 "● on" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off")

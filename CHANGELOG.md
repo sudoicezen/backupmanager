@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.168
+
+**The app still couldn't start on Python 3.10 (Ubuntu 22.04 and its family): fixed for real this time.**
+- **What 2026.12.10.167 missed:** two more lines put the f-string's own quote inside `{…}`, but only inside another
+  string, like `"Couldn't …"` within `f'…'`. Python 3.12+ reads that; 3.10 doesn't.
+- **How it was found:** a real Ubuntu 22.04 machine (a throw-away VM) running the app, not just a check.
+- **Guard:** the test that looks for these now also catches that case, and it checks `tools/` too. CI still compiles on
+  3.10.
+- **No change to what the app does:** the ZFS scrub schedule's command and the VM-restore script come out exactly as
+  before.
+
+**A saved Backrest plan without a folder list no longer stops the app from starting.** Before, it crashed while
+filling the Backrest table.
+
+**tools/distro-checks.sh (for development):** Debian's cloud images and the newer x86-64-v2 distros (Rocky 9,
+openSUSE Tumbleweed) now really run their checks.
+- **Debian:** its trimmed cloud kernel couldn't read the virtual CD with the setup. It now comes as a disk.
+- **Rocky 9 and openSUSE Tumbleweed:** the VM gets the host's CPU type.
+
 ### 2026.12.10.167
 
 **The app couldn't start on Python 3.10, which is Ubuntu 22.04's** (and so Mint 21, Zorin 17 and Pop!_OS 22.04).

@@ -7237,32 +7237,33 @@ def test_runs_on_python_310():
     if sys.version_info < (3, 12):
         return   # (3.10 / 3.11 compile the file themselves in CI)
 
-    def clash(inner, outer):
-        if outer[:3] in ('"""', "'''"):
-            return inner.startswith(outer[:3])
-        return inner[:1] == outer[:1]
     root = BM.Path(__file__).resolve().parents[1]
     bad = []
-    for path in [root / "backupmanager.py", *sorted((root / "modules").glob("*.py")), *sorted((root / "tests").glob("*.py"))]:
-        stack = []
+    files = [root / "backupmanager.py", *sorted((root / "modules").glob("*.py")), *sorted((root / "tests").glob("*.py")),
+             *sorted((root / "tools").glob("*.py"))]
+    for path in files:
+        stack = []   # [the f-string's quote, how deep inside {…} we are]
+        start_line = []
         for t in tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8")).readline):
-            where = f"{path.name}:{t.start[0]}"
             if t.type == tokenize.FSTRING_START:
-                q = t.string.lstrip("rRbBfFuU")
-                if stack and stack[-1][1] > 0 and clash(q, stack[-1][0]):
-                    bad.append(where)
-                stack.append([q, 0])
+                outer = [s for s in stack if s[1] > 0]
+                stack.append([t.string.lstrip("rRbBfFuU"), 0])
+                start_line.append(t.start[0])
             elif t.type == tokenize.FSTRING_END:
-                stack.pop()
-            elif stack:
-                if any(s[1] > 0 for s in stack[:-1]) and t.type == tokenize.FSTRING_MIDDLE and "\\" in t.string:
-                    bad.append(where)
-                if t.type == tokenize.OP and t.string == "{":
-                    stack[-1][1] += 1
-                elif t.type == tokenize.OP and t.string == "}":
-                    stack[-1][1] -= 1
-                elif stack[-1][1] > 0 and (
-                        (t.type == tokenize.STRING and ("\\" in t.string or clash(t.string.lstrip("rRbBuU"), stack[-1][0])))
-                        or t.type == tokenize.COMMENT):
-                    bad.append(where)
+                q, _ = stack.pop()
+                first = start_line.pop()
+                outer = [s for s in stack if s[1] > 0]
+                if len(q) == 1 and t.end[0] != first:
+                    # (a one-quote f-string over several lines — a line break or a "\" line end inside {…}: 3.10 can't)
+                    bad.append(f"{path.name}:{first}")
+            else:
+                outer = [s for s in stack if s[1] > 0]
+            # 3.10 first reads an f-string as a plain string: inside {…} its own quote (anywhere — even in another
+            # string: "Couldn't" inside f'…'), a backslash or a comment ends or breaks it
+            for q, _ in outer:
+                if t.type == tokenize.COMMENT or "\\" in t.string or (q if len(q) == 3 else q[:1]) in t.string:
+                    bad.append(f"{path.name}:{t.start[0]}")
+                    break
+            if stack and t.type == tokenize.OP and t.string in "{}":
+                stack[-1][1] += 1 if t.string == "{" else -1
     assert not bad, "f-strings Python 3.10 can't read: " + ", ".join(sorted(set(bad)))

@@ -488,6 +488,25 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.168
+
+**The app still couldn't start on Python 3.10 (Ubuntu 22.04 and its family): fixed for real this time.**
+- **What 2026.12.10.167 missed:** two more lines put the f-string's own quote inside `{…}`, but only inside another
+  string, like `"Couldn't …"` within `f'…'`. Python 3.12+ reads that; 3.10 doesn't.
+- **How it was found:** a real Ubuntu 22.04 machine (a throw-away VM) running the app, not just a check.
+- **Guard:** the test that looks for these now also catches that case, and it checks `tools/` too. CI still compiles on
+  3.10.
+- **No change to what the app does:** the ZFS scrub schedule's command and the VM-restore script come out exactly as
+  before.
+
+**A saved Backrest plan without a folder list no longer stops the app from starting.** Before, it crashed while
+filling the Backrest table.
+
+**tools/distro-checks.sh (for development):** Debian's cloud images and the newer x86-64-v2 distros (Rocky 9,
+openSUSE Tumbleweed) now really run their checks.
+- **Debian:** its trimmed cloud kernel couldn't read the virtual CD with the setup. It now comes as a disk.
+- **Rocky 9 and openSUSE Tumbleweed:** the VM gets the host's CPU type.
+
 ### 2026.12.10.167
 
 **The app couldn't start on Python 3.10, which is Ubuntu 22.04's** (and so Mint 21, Zorin 17 and Pop!_OS 22.04).
@@ -641,33 +660,6 @@ Two extra options, picked by the owner.
   all on a test file.
 - rclone 1.76: an encrypted config opened by the right password, refused with a wrong one, and opened by a job script
   through the stored file.
-
-### 2026.12.10.163
-
-The rest of the research follow-ups: app-only, so no job files to rewrite.
-
-- **Doctor:**
-  - It warns when your rclone settings are encrypted and cloud jobs run without you (on a schedule or in real time).
-    Such a job can't type the password, so it fails.
-  - It notes a Google Drive remote that uses rclone's shared Google app, which Google limits and rclone is retiring.
-  - It notes a B2 bucket that may keep (and bill) every deleted file as an old version.
-  - Both notes also find a remote used through an encrypted remote.
-- **Failed-run hints** now cover:
-  - a cloud login that ran out (`invalid_grant`): reconnect it
-  - encrypted rclone settings
-  - a server that redirects from https to plain http, which rclone 1.76+ refuses
-- **New encrypted remotes on OneDrive or Dropbox** use rclone's shorter spelling for encrypted names, so longer file
-  names fit. Existing remotes are unchanged.
-- **Desktop popups** now also work on systems without systemd's per-user message bus. The address is read from one of
-  your own desktop programs.
-- **WireGuard:** saving a tunnel now warns when:
-  - it sets DNS but no `resolvconf` command is installed, so the tunnel wouldn't come up
-  - the server is given by name while its address is kept outside a full tunnel, since a changing address would cut the
-    tunnel off
-- **Samba:** the guest-share note explains that a mistyped user name logs in as a guest.
-
-**Left out:** a Doctor row for restic snapshots under this computer's old name. Finding them means opening every
-repository, which is too slow for the Doctor. The Integrity check is the place for it if it's wanted.
 <!-- recent-changes:end -->
 
 ## License

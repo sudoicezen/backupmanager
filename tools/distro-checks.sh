@@ -161,10 +161,10 @@ run_one() {
     virsh -c "$URI" destroy "bmchk-$d" >/dev/null 2>&1; virsh -c "$URI" undefine "bmchk-$d" --nvram >/dev/null 2>&1
     echo "== $d: starting the VM (2 CPUs, 2 GB) — up to $TIMEOUT_MIN minutes"
     virt-install --connect "$URI" --name "bmchk-$d" --memory 2048 --vcpus 2 --import \
-        --disk "path=$disk,format=qcow2" --disk "path=$seed,device=cdrom" --os-variant "${OSV[$d]}" \
+        --disk "path=$disk,format=qcow2" --disk "path=$seed,device=disk,bus=virtio" --cpu host-passthrough --os-variant "${OSV[$d]}" \
         --network user --graphics none --serial "file,path=$log" --noautoconsole >/dev/null 2>"$WORK/run/$d-install.err" \
       || virt-install --connect "$URI" --name "bmchk-$d" --memory 2048 --vcpus 2 --import \
-        --disk "path=$disk,format=qcow2" --disk "path=$seed,device=cdrom" --os-variant generic \
+        --disk "path=$disk,format=qcow2" --disk "path=$seed,device=disk,bus=virtio" --cpu host-passthrough --os-variant generic \
         --network user --graphics none --serial "file,path=$log" --noautoconsole >/dev/null 2>>"$WORK/run/$d-install.err" \
       || { echo "BMCHK $d FAIL couldn't start the VM: $(tail -n 2 "$WORK/run/$d-install.err" | tr '\n' ' ')"; return; }
     local end=$(( $(date +%s) + TIMEOUT_MIN * 60 ))

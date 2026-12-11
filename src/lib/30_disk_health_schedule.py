@@ -114,7 +114,9 @@ def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, 
     # (ZFS: -w waits until it's done, so the unit shows it running and its low priority applies; one already running
     # — another schedule's, or yours — is fine, not a failure)
     zp = root_tool('zpool')
-    cmd = (f"/bin/sh -c {shlex.quote(f'{zp} scrub -w {shlex.quote(target)} || {zp} scrub {shlex.quote(target)} || {zp} status {shlex.quote(target)} | grep -q "scrub in progress"')}"
+    tq = shlex.quote(target)
+    zfs_inner = f'{zp} scrub -w {tq} || {zp} scrub {tq} || {zp} status {tq} | grep -q "scrub in progress"'
+    cmd = (f"/bin/sh -c {shlex.quote(zfs_inner)}"
            if kind == "zfs" else
            f"{root_tool('btrfs')} scrub start -B {shlex.quote(target)}")
     pct = lambda s: s.replace("%", "%%")       # systemd reads % as a placeholder

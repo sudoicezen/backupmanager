@@ -391,7 +391,7 @@ def br_script(job: dict) -> str:
                   '    else\n'
                   '        unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
                   '    fi')
-    where = ", ".join(br_live_paths(job) if real else job["paths"])
+    where = ", ".join(br_live_paths(job) if real else (job.get("paths") or []))
     return f"""#!/usr/bin/env bash
 # backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
 # Same repository, password, host name and tags as Backrest, and the same snapshot paths: the real

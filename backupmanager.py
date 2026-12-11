@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.167"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.168"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -3928,7 +3928,7 @@ def br_script(job: dict) -> str:
                   '    else\n'
                   '        unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
                   '    fi')
-    where = ", ".join(br_live_paths(job) if real else job["paths"])
+    where = ", ".join(br_live_paths(job) if real else (job.get("paths") or []))
     return f"""#!/usr/bin/env bash
 # backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
 # Same repository, password, host name and tags as Backrest, and the same snapshot paths: the real
@@ -22012,7 +22012,9 @@ def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, 
     # (ZFS: -w waits until it's done, so the unit shows it running and its low priority applies; one already running
     # — another schedule's, or yours — is fine, not a failure)
     zp = root_tool('zpool')
-    cmd = (f"/bin/sh -c {shlex.quote(f'{zp} scrub -w {shlex.quote(target)} || {zp} scrub {shlex.quote(target)} || {zp} status {shlex.quote(target)} | grep -q "scrub in progress"')}"
+    tq = shlex.quote(target)
+    zfs_inner = f'{zp} scrub -w {tq} || {zp} scrub {tq} || {zp} status {tq} | grep -q "scrub in progress"'
+    cmd = (f"/bin/sh -c {shlex.quote(zfs_inner)}"
            if kind == "zfs" else
            f"{root_tool('btrfs')} scrub start -B {shlex.quote(target)}")
     pct = lambda s: s.replace("%", "%%")       # systemd reads % as a placeholder
@@ -33490,7 +33492,8 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
               # copied next to it first: a copy that fails (disk full…) never touches the current disk; the current
               # one is then kept under a name of its own for every restore (an older safety copy is never replaced)
               f'    if ! sudo cp --sparse=always "$R"{q(d)} {part}; then',
-              f'        echo {q("Couldn't copy " + d + " — the current disk was not changed (delete the half copy " + d + ".restore-part when you're done).")}; exit 1',
+              "        echo " + q("Couldn't copy " + d + " — the current disk was not changed (delete the half copy " + d
+                                  + ".restore-part when you're done).") + "; exit 1",
               "    fi",
               f'    if [[ -e {q(d)} ]]; then sudo mv -- {q(d)} {q(d + ".before-restore-")}"$(date +%Y%m%d-%H%M%S)"; fi',
               f"    sudo mv -- {part} {q(d)}", "fi"]
@@ -40437,7 +40440,7 @@ class BackupManagerApp(App):
         # Backrest plans migrated to plain restic (root jobs) are listed after your own restic jobs.
         for j in self.state.get("backrest_jobs", []):
             ret = " ".join(f"{k.replace('keep-', '')[0]}{v}" for k, v in j.get("retention", {}).items()) or "keep all"
-            src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j["paths"])
+            src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths") or [])
             nd = len(br_dests(j))
             rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""),
                         j["uri"] + (f"  (+{nd - 1} more)" if nd > 1 else ""),
@@ -40538,7 +40541,7 @@ class BackupManagerApp(App):
             return
         t.clear()
         for j in self._br_jobs():
-            maps = ", ".join(f"{m['snap']} ← {m['host']}" for m in j.get("maps", [])) or ", ".join(j["paths"])
+            maps = ", ".join(f"{m['snap']} ← {m['host']}" for m in j.get("maps", [])) or ", ".join(j.get("paths") or [])
             ret = " ".join(f"{k.replace('keep-', '')} {v}" for k, v in j.get("retention", {}).items()) or "keep all"
             timer = "manual" if not j.get("schedule") else (
                 "● on" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off")

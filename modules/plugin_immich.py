@@ -1,7 +1,7 @@
 """backupmanager plugin: Immich (photos) — back it up the way Immich's own docs say, and how to put it back.
 
 This is the reference plugin (see PLUGINS.md): it uses only `bm` (the app's building blocks) and the plugin contract —
-PLUGIN, actions(app), doctor_rows(state). Immich's docs (docs.immich.app › Administration › Backup and Restore):
+PLUGIN, actions(app), page(app), doctor_rows(state). Immich's docs (docs.immich.app › Administration › Backup and Restore):
 back up the database AND the files together — Immich keeps the file paths in its database and doesn't rescan the
 library; the files that matter are UPLOAD_LOCATION's library/, upload/ and profile/ (thumbs/ and encoded-video/ are
 made again from them); a database dump must be restored into the same Immich version it came from.
@@ -10,7 +10,7 @@ made again from them); a database dump must be restored into the same Immich ver
 PLUGIN = {
     "id": "immich",
     "title": "Immich (photos)",
-    "version": "1",
+    "version": "2",
     "api": 1,
     "about": "Finds your running Immich, backs up its database (a dump before every backup) together with the "
              "photo folders that matter, its .env and compose file, and the Immich version — and explains how to "
@@ -382,18 +382,79 @@ def actions(app) -> list:
             ("❓ What gets backed up, and why", lambda: app._show_text("📸 Immich", __doc__))]
 
 
+def _protecting_jobs(state: dict, im: dict) -> list:
+    """The backup jobs that dump this Immich's database first."""
+    jobs = state.get("restic_jobs", []) + state.get("backup_jobs", []) + state.get("backrest_jobs", [])
+    return [j for j in jobs if any(st.get("type") in ("postgres", "command") and
+                                   (im.get("db") and im["db"] in str(st.get("container", "")) or
+                                    "immich" in str(st.get("label", "")).lower()) for st in j.get("pre_steps") or [])]
+
+
+def _age(seconds: float) -> str:
+    m = int(seconds // 60)
+    return f"{m} min ago" if m < 120 else f"{m // 60} h ago" if m < 48 * 60 else f"{m // 1440} days ago"
+
+
+def page(app) -> dict:
+    """🧩 Add-ons › Immich: how it's doing — running, its version, where its photos are, which backup protects it and
+    how fresh its last database dump is. (Runs in the background; the app draws it.)"""
+    import os
+    import time
+    im = find_immich(BM)
+    acts = actions(app)
+    if not im:
+        return {"title": "📸 Immich", "intro": "No running Immich found here (Docker or Podman). Set one up, or start "
+                "yours and press 🔄 Refresh.", "columns": ["What", "State"],
+                "rows": [["Immich", "✗ not running here"]], "actions": acts}
+    dumps = os.path.join(str(BM.Path.home()), "immich-db-dumps")
+    ver = ""
+    try:
+        with open(os.path.join(dumps, "immich-version.txt"), encoding="utf-8") as fh:
+            ver = " ".join(fh.read().split())[:120]
+    except OSError:
+        pass
+    newest = max((os.path.getmtime(os.path.join(dumps, f)) for f in (os.listdir(dumps) if os.path.isdir(dumps) else [])
+                  if f.endswith((".sql", ".sql.gz", ".gz"))), default=0)
+    jobs = _protecting_jobs(app.state, im)
+    age = time.time() - newest if newest else None
+    fresh = ("✗ never — no backup has run yet" if age is None else
+             f"{'✓' if age < 2 * 86400 else '⚠️'} {_age(age)}" + ("" if age < 2 * 86400 else " — more than two days"))
+    free = ""
+    if im["upload"] and os.path.isdir(im["upload"]):
+        st = os.statvfs(im["upload"])
+        free = f" — {st.f_bavail * st.f_frsize / 1e9:.0f} GB free there"
+    rows = [
+        ["Immich", f"✓ running ({im['cli']}: {im['server']})", im["image"]],
+        ["Database", f"✓ {im['db']}" if im["db"] else "⚠️ its database container wasn't found", im["db_data"]],
+        ["Photos", im["upload"] or "⚠️ UPLOAD_LOCATION not found in .env", free.lstrip(" —")],
+        ["Protected by", ", ".join(str(j.get("name", "?")) for j in jobs) if jobs else "✗ no backup dumps its database",
+         "" if jobs else "📸 Protect my Immich"],
+        ["Last database dump", fresh, dumps],
+        ["Version in the backup", ver or "— (written at the next backup)", "a dump goes back into this version only"],
+        ["Folder", im["dir"] or "?", "docker-compose.yml and .env"],
+    ]
+
+    def row_actions(i: int) -> list:
+        what = rows[i][0]
+        if what in ("Protected by", "Last database dump") or what == "Database":
+            return [a for a in acts if a[0].startswith("📸")] + [a for a in acts if a[0].startswith("♻️")]
+        if what == "Version in the backup":
+            return [a for a in acts if a[0].startswith("♻️")]
+        return [a for a in acts if a[0].startswith(("📸", "❓"))]
+    return {"title": "📸 Immich", "intro": "Your Immich and its backup. Its photos can only be put back together with "
+            "its database, so a backup must dump the database first.", "columns": ["What", "State", "Details"],
+            "rows": rows, "row_actions": row_actions, "actions": acts}
+
+
 def doctor_rows(state: dict) -> list:
     """The Setup Doctor: a running Immich with no job that dumps its database first."""
     im = find_immich(BM)
     if not im:
         return []
-    jobs = state.get("restic_jobs", []) + state.get("backup_jobs", []) + state.get("backrest_jobs", [])
-    if any(st.get("type") in ("postgres", "command") and (im.get("db") and im["db"] in str(st.get("container", "")) or
-                                                          "immich" in str(st.get("label", "")).lower())
-           for j in jobs for st in j.get("pre_steps") or []):
+    if _protecting_jobs(state, im):
         return []
     return [{"sev": "⚠️", "job": "Immich", "problem": "Immich runs here, but no backup dumps its database (its photos "
-             "can't be put back without it)", "fix": "🧩 Plugins › select Immich (photos) › ✅ › 📸 Protect my Immich",
+             "can't be put back without it)", "fix": "🧩 Add-ons › Immich (photos) › 📸 Protect my Immich",
              "kind": "all", "ref": {}, "action": ""}]
 
 

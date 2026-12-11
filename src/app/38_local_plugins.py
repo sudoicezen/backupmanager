@@ -34,6 +34,7 @@
             return
         if st == "approved":
             ok, why = load_local_plugin(self.state, p)
+            self.refresh_addon_menu()
             if ok:
                 self._lp_open(p)
             else:
@@ -54,6 +55,7 @@
             save_state(self.state)
             log_activity("Plugin", f"approved {p} (sha256 {sha[:16]}…)")
             ok, why2 = load_local_plugin(self.state, p)
+            self.refresh_addon_menu()
             if ok:
                 self._lp_open(p)
             else:
@@ -77,5 +79,6 @@
             d.append(p.name)
         save_state(self.state)
         LOCAL_PLUGINS.pop(p.name, None)
+        self.refresh_addon_menu()
         log_activity("Plugin", f"stopped trusting {p}")
         self.set_status(f"🧩 {p.name}: not trusted any more (its actions are gone; the file is still there).")

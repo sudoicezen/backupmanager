@@ -1,6 +1,10 @@
-# Writing a backupmanager plugin
+# Writing a backupmanager add-on (a plugin of your own)
 
-A plugin adds what this utility does for one more program or place — "back up Immich right", "dump this app's
+**Words:** in the app, **🧩 Add-ons** are these files, yours or official ones like Immich. Each one that's on gets its
+own entry in the menu's 🧩 Add-ons section. **Plugins** are the app's built-in page groups (Restic, Docker…) you turn
+on and off. Both are managed in 🧩 Plugins.
+
+An add-on adds what this utility does for one more program or place — "back up Immich right", "dump this app's
 database before each backup", "check that X is protected" — on top of the app's own building blocks. You (or your
 LLM) can write one for your own computer. **Read `modules/plugin_immich.py` first: it's the worked example.**
 
@@ -30,13 +34,32 @@ PLUGIN = {                      # plain values only (it's read without running t
     "about": "One or two plain sentences: what it does for the user.",
 }
 
-def actions(app) -> list:       # menu entries under 🧩 Your Own Plugins › <title>
+def actions(app) -> list:       # what it can do: its menu entry, its page's "What It Can Do…", Ctrl+P
     return [("📸 Do the thing", lambda: do_the_thing(app))]
+
+def page(app) -> dict:          # optional: its own page (🧩 Add-ons › <title>) — described, the app draws it
+    return {
+        "title": "📸 My App",
+        "intro": "One or two plain sentences above the table.",
+        "columns": ["What", "State", "Details"],
+        "rows": [["My App", "✓ running", "v1.2"], ["Last backup", "⚠️ 3 days ago", ""]],
+        "row_actions": lambda i: [("📸 Do the thing", lambda: do_the_thing(app))],   # Enter on row i
+        "actions": actions(app),                                                     # optional: the page's button
+    }
 
 def doctor_rows(state) -> list: # optional: rows for 🩺 Setup Doctor
     return [{"sev": "⚠️", "job": "My App", "problem": "what's wrong, plainly",
              "fix": "where to fix it", "kind": "all", "ref": {}, "action": ""}]
 ```
+
+**About `page(app)`:**
+- **It runs in the background,** so it may run commands or read files. Don't touch the screen from it.
+- **You describe the page, the app draws it** with its own table, buttons and look. Every value is shown exactly as
+  written: text in `[brackets]` is never read as styling.
+- **The 🔄 Refresh button** calls `page(app)` again.
+- **Limits:** up to 12 columns and 2000 rows; a row with too few cells is filled with blanks.
+- **Without `page`,** the add-on's menu entry opens its `actions` as a menu.
+- **If `page` fails** (an error, or not a dict), the page is shown empty and says so. The error goes to 📜 Activity.
 
 The loader gives the file a global **`bm`**: the app's own module. Everything below is reached through it
 (`bm.shutil`, `bm.Path`, `bm._run_quiet(...)`). A plugin's mistakes are caught and logged (📜 Activity); they never

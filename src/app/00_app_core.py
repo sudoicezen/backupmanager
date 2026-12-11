@@ -1585,6 +1585,13 @@ class BackupManagerApp(App):
                     yield Button("🧩 Your Own Plugins…", id="btn-mod-local")
                     yield Button("🔄 Refresh", id="btn-mod-refresh")
                 yield DataTable(id="mods-table")
+            with LazyPane(id="view-addon", classes="view-pane"):   # (an add-on's own page: whichever is open)
+                yield Label("", id="addon-head")
+                yield Label("", id="addon-intro", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🧩 What It Can Do…", variant="primary", id="btn-addon-actions")
+                    yield Button("🔄 Refresh", id="btn-addon-refresh")
+                yield DataTable(id="addon-table")
             with LazyPane(id="view-notify", classes="view-pane"):
                 yield Label("Notifications for backup failures, overdue backups and a weekly summary. Add your "
                             "Discord webhook once (💬) — every job uses it. A job can be switched off, or given its own "
@@ -1626,6 +1633,7 @@ class BackupManagerApp(App):
         # outbox — which must not depend on code you added), and only the files you approved, exactly as approved
         if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
             probs = load_local_plugins(self.state)
+            self.refresh_addon_menu()
             if probs:
                 self.set_timer(2.0, lambda: self.notify("\n".join(probs) + "\n(🧩 Plugins › 🧩 Your Own Plugins)",
                                                         title="Plugins not loaded", severity="warning", timeout=15))
@@ -1637,6 +1645,7 @@ class BackupManagerApp(App):
         self.module_row_menus = getattr(self, "module_row_menus", {})
         self.module_row_menus["disks-table"] = self._disk_row_menu
         self.module_row_menus["mods-table"] = self._mods_row_menu   # (a plugin: install / turn on / off / remove it)
+        self.module_row_menus["addon-table"] = self._addon_row_menu   # (an add-on page's row: what the add-on offers)
         self.module_row_menus["fw-table"] = lambda: self._fw_row_menu() if self._ns_offer("firewall") else []
         self.module_row_menus["sshc-table"] = self._sshc_row_menu
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
@@ -1806,6 +1815,9 @@ class BackupManagerApp(App):
                 return
 
     def _switch_to_view(self, view_id: str) -> None:
+        if view_id.startswith("addon:"):     # (an add-on from the menu: its page or its actions)
+            self._addon_open(view_id[6:])
+            return
         if view_id not in VIEW_TO_CATEGORY:
             return
         if view_id in HIDDEN_VIEWS and view_id in PLUGIN_OF_VIEW:
@@ -1821,7 +1833,7 @@ class BackupManagerApp(App):
             self._ns_page_ready(view_id)     # module page: its own widgets, or the "install the module" note
         self.query_one("#content-switcher", ContentSwitcher).current = view_id
 
-        self.query_one("#nav-location", Label).update(nav_location(view_id, getattr(self, "nav_cat", None)))
+        self.query_one("#nav-location", Label).update(nav_location(self._menu_view(view_id), getattr(self, "nav_cat", None)))
         self._fav_button_refresh(view_id)
 
         if view_id == "view-zfs":

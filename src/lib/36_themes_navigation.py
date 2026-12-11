@@ -212,7 +212,8 @@ class NavMenuModal(ModalScreen[str | None]):
         self.open_cat = None
         for lvl in self.query(".nav-level"):
             lvl.set_class(lvl.id != "nav-main", "hidden")
-        target = self.query_one(f"#navcat-{focus_cat}", NavCategoryItem) if focus_cat else None
+        # (a category may have gone — 🧩 Add-ons with its last add-on turned off: the first one, then)
+        target = next(iter(self.query(f"#navcat-{focus_cat}")), None) if focus_cat else None
         (target or self.query(NavCategoryItem).first()).focus()
 
     def show_cat(self, cat_id: str) -> None:

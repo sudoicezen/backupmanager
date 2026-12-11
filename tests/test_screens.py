@@ -8252,3 +8252,105 @@ def test_docker_compose_is_a_dependency(monkeypatch):
     monkeypatch.setattr(BM.os.path, "isfile", lambda p: p == "/usr/libexec/docker/cli-plugins/docker-compose")
     assert BM.dep_installed("docker-compose")                      # (compose v2: docker's plugin file)
     assert "docker-compose" in BM.VIEW_TO_DEPS["view-docker"]        # (the Docker page offers it)
+
+
+async def test_addons_menu_and_their_own_page(bm, monkeypatch):
+    """🧩 Add-ons (owner, 2026.12.10.182): each add-on that's on gets a menu entry; one that describes a page
+    (page(app) → title, intro, columns, rows, row_actions, actions) gets it drawn by the app — its text shown as written
+    (never markup), its mistakes caught; none on: no 🧩 Add-ons section."""
+    import types
+    calls = []
+    good = types.SimpleNamespace(
+        PLUGIN={"id": "demo", "title": "Demo [b]thing[/b]", "api": 1},
+        actions=lambda app: [("Do it", lambda: calls.append("did"))],
+        page=lambda app: {"title": "Demo", "intro": "[red]not markup[/red]", "columns": ["What", "State"],
+                          "rows": [["a [/x] b", "ok"], ["only one cell"]],
+                          "row_actions": lambda i: [(f"Row {i}", lambda: calls.append(i))],
+                          "actions": [("Page-wide", lambda: calls.append("wide"))]})
+    broken = types.SimpleNamespace(PLUGIN={"id": "bad", "title": "Bad"}, page=lambda app: 1 / 0)
+    plain = types.SimpleNamespace(PLUGIN={"id": "plain", "title": "Plain"},
+                                  actions=lambda app: [("Plain one", lambda: calls.append("plain"))])
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        monkeypatch.setattr(bm, "LOCAL_PLUGINS", {})
+        app.refresh_addon_menu()
+        assert bm.CATEGORY_UTILITIES["cat-addons"] == []           # (none on: the section isn't shown)
+        bm.LOCAL_PLUGINS.update({"demo.py": good, "official:bad": broken, "plain.py": plain})
+        app.refresh_addon_menu()
+        entries = bm.CATEGORY_UTILITIES["cat-addons"]
+        assert [v for _l, v in entries] == ["addon:official:bad", "addon:demo.py", "addon:plain.py", "view-modules"]
+        app._switch_to_view("addon:demo.py")
+        await pilot.pause(0.6)
+        assert app.current_view == "view-addon"
+        t = app.query_one("#addon-table", bm.DataTable)
+        assert t.row_count == 2 and str(t.get_row_at(0)[0]) == "a [/x] b" and str(t.get_row_at(1)[1]) == ""
+        assert "[red]" in str(app.query_one("#addon-intro").render())     # (shown as written)
+        t.move_cursor(row=1)
+        menu = app._addon_row_menu()
+        assert [label for label, _f in menu] == ["Row 1"]
+        menu[0][1]()
+        assert calls == [1]
+        app._handle_addon_button("btn-addon-actions")
+        await pilot.pause(0.2)
+        await close_popups(app, pilot)
+        app._switch_to_view("addon:official:bad")                         # (a page that crashes: said, no crash)
+        await pilot.pause(0.6)
+        assert app.query_one("#addon-table", bm.DataTable).row_count == 0 and app.current_view == "view-addon"
+        app._switch_to_view("addon:plain.py")                            # (no page: its actions, as a menu)
+        await pilot.pause(0.3)
+        assert len(app.screen_stack) > 1
+        await close_popups(app, pilot)
+        names = [n for n, _f, _h in bm.palette_entries(app)]               # (Ctrl+P finds them — once each)
+        assert "Go to: 🧩 Add-ons › Demo [b]thing[/b]" in names and "Plain: Plain one" in names
+        assert len([n for n in names if "Demo" in n and n.startswith("Go to")]) == 1
+        app._switch_to_view("addon:demo.py")
+        await pilot.pause(0.6)
+        assert app._menu_view(app.current_view) == "addon:demo.py"
+        assert "view-addon" not in str(app.query_one("#nav-location").render())   # (the top bar: its name)
+        # turned off (or untrusted) while its page is open: nothing of it runs any more, and the menu still opens
+        bm.LOCAL_PLUGINS.clear()
+        app.refresh_addon_menu()
+        calls.clear()
+        app._handle_addon_button("btn-addon-actions")
+        await pilot.pause(0.2)
+        assert len(app.screen_stack) == 1 and calls == [] and app._addon_row_menu() == []
+        app.action_open_menu()
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.NavMenuModal)
+        await close_popups(app, pilot)
+    bm.CATEGORY_UTILITIES["cat-addons"] = []
+    bm.VIEW_TO_CATEGORY.pop("addon:demo.py", None)
+
+
+def test_immich_page(monkeypatch, tmp_path):
+    """🧩 Add-ons › Immich (2026.12.10.182): running, version, photos, which backup protects it, the last dump's age."""
+    import types
+    import time
+    mod = types.ModuleType("p")
+    mod.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "plugin_immich.py").read_text(), mod.__dict__)
+    app = types.SimpleNamespace(state={"restic_jobs": []}, _show_text=lambda *a: None)
+    monkeypatch.setattr(mod, "find_immich", lambda bm: None)
+    spec = BM.addon_page_spec(mod.page(app))
+    assert "not running" in spec["rows"][0][1]
+    monkeypatch.setattr(BM.Path, "home", lambda: tmp_path)
+    (tmp_path / "immich-db-dumps").mkdir()
+    (tmp_path / "immich-db-dumps" / "immich-db-2026-12-11_010000.sql.gz").write_bytes(b"x")
+    (tmp_path / "immich-db-dumps" / "immich-version.txt").write_text("ghcr.io/immich-app/immich-server:v3.1.4 sha256:ab\nv3.1.4\n")
+    im = {"cli": "docker", "server": "immich_server", "image": "ghcr.io/immich-app/immich-server:v3.1.4",
+          "db": "immich_postgres", "dir": str(tmp_path), "upload": str(tmp_path), "db_user": "postgres",
+          "db_name": "immich", "db_data": "/srv/pg", "files": []}
+    monkeypatch.setattr(mod, "find_immich", lambda bm: im)
+    rows = {r[0]: r for r in BM.addon_page_spec(mod.page(app))["rows"]}
+    assert rows["Protected by"][1].startswith("✗") and rows["Last database dump"][1].startswith("✓")
+    assert "v3.1.4" in rows["Version in the backup"][1]
+    app.state["restic_jobs"] = [{"name": "photos", "pre_steps": [{"type": "postgres", "container": "immich_postgres"}]}]
+    old = time.time() - 5 * 86400
+    import os
+    os.utime(tmp_path / "immich-db-dumps" / "immich-db-2026-12-11_010000.sql.gz", (old, old))
+    spec = BM.addon_page_spec(mod.page(app))
+    rows = {r[0]: r for r in spec["rows"]}
+    assert rows["Protected by"][1] == "photos" and rows["Last database dump"][1].startswith("⚠️ 5 days ago")
+    assert spec["row_actions"] and spec["row_actions"](0)

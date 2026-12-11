@@ -8,6 +8,7 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
     ("🔐 Remote & Security", "cat-ssh"),
     ("🐳 Containers & VMs", "cat-containers"),
     ("⚙️ System", "cat-system"),
+    ("🧩 Add-ons", "cat-addons"),     # (filled by the app: one entry per add-on that's on — none: not shown)
     ("🧩 Plugins", "cat-plugins"),
 ]
 
@@ -94,8 +95,9 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🖥 Virtual Machines: Backup & Restore", "view-vms"),
         ("Kubernetes (plugin coming later)", "view-k8s"),
     ],
+    "cat-addons": [],
     "cat-plugins": [
-        ("Plugins: Install, Turn On / Off & Remove", "view-modules"),
+        ("Plugins & Add-ons: Install, Turn On / Off & Remove", "view-modules"),
     ],
     "cat-system": [
         ("🔔 Alerts & Notifications: Discord, Email, ntfy", "view-notify"),
@@ -296,6 +298,7 @@ VIEW_TO_CATEGORY: dict[str, str] = {}
 for _cat_id, _items in CATEGORY_UTILITIES.items():
     for _label, _view_id in _items:
         VIEW_TO_CATEGORY.setdefault(_view_id, _cat_id)
+VIEW_TO_CATEGORY["view-addon"] = "cat-addons"   # (an add-on's own page — opened from its 🧩 Add-ons entry)
 # The SSH page is one menu entry with tabs along its top; each tab is its own pane.
 SSH_TABS: list[tuple[str, str]] = [("🔑 Hosts & Keys", "view-ssh"), ("🖥 Sessions & Remote Systems", "view-ssh-connect"),
                                    ("📈 Health Monitor", "view-health")]

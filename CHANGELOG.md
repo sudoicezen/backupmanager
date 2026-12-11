@@ -4,6 +4,32 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.182
+
+**🧩 Add-ons in the menu, each with its own page** (your idea).
+- **The words:** add-ons are the files you add, your own or official ones like 📸 Immich. Plugins are still the app's
+  built-in page groups (Restic, Docker…). Both are managed on one page, now called "Plugins & Add-ons".
+- **The menu:** a new 🧩 Add-ons section lists each add-on that's on, with "Manage add-ons" at its end. It's only there
+  when an add-on is on.
+- **Its own page:** an add-on can describe a page — a short intro, a table, what each row offers, and its actions. The
+  app draws it the same way as every other page.
+  - Everything an add-on writes is shown exactly as written (never read as styling).
+  - A mistake in an add-on shows an empty page that says so, and never stops the app.
+  - An add-on you turn off or stop trusting stops at once, even on a page that's already open: none of its actions
+    run any more.
+  - ⭐ Favorites and the top bar know each add-on's page by its name.
+  - An add-on without a page opens its actions as a menu.
+- **📸 Immich's page:**
+  - whether Immich is running, and its image;
+  - its database and where its photos are, with the free space there;
+  - which backup protects it;
+  - how old the last database dump is (⚠️ after two days);
+  - which Immich version the backup was made with.
+
+  Enter on a row offers what fits that row, such as 📸 Protect or ♻️ how to put it back.
+- **Ctrl+P finds add-ons** and every action they offer.
+- **PLUGINS.md** explains `page(app)`, so you or your LLM can give your own add-on a page.
+
 ### 2026.12.10.181
 
 **Docker Compose is in the dependency list** (your report: it wasn't).

@@ -89,6 +89,7 @@ app/35_locations_markers.py	    # ----- 📍 choose where a backup goes (point a
 app/36_first_backup_guide.py	    # ----- 🚀 first-backup guide: what → where → set that place up → which tool → how often → password → summary -----
 app/37_host_for_others.py	    # ----- 🏠 host backups for someone else: a locked-down account here + one script for their computer -----
 app/38_local_plugins.py	    # ----- 🧩 your own plugins: approve a file once (its exact SHA-256), then its actions are here -----
+app/39_addons.py	    # ----- 🧩 add-ons: their menu entries, and the page an add-on describes (drawn here, the app's own way) -----
 main.py	def run_self_test() -> int:
 
 # Built modules: the pieces after '@module <name> <what it is>' go into modules/<name>.py (lib/ pieces first,

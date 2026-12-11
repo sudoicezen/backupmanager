@@ -1129,7 +1129,7 @@
                          "☆ Add this page to ⭐ Favorites (top of the menu)")
 
     def action_toggle_fav_page(self) -> None:
-        v = self.current_view or "view-home"
+        v = self._menu_view(self.current_view or "view-home")   # (an add-on's page: that add-on's entry)
         now = self.toggle_favorite(v)
         self.set_status(("⭐ Added to Favorites (top of the menu)." if now else "Removed from Favorites."))
 

@@ -502,6 +502,32 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.182
+
+**🧩 Add-ons in the menu, each with its own page** (your idea).
+- **The words:** add-ons are the files you add, your own or official ones like 📸 Immich. Plugins are still the app's
+  built-in page groups (Restic, Docker…). Both are managed on one page, now called "Plugins & Add-ons".
+- **The menu:** a new 🧩 Add-ons section lists each add-on that's on, with "Manage add-ons" at its end. It's only there
+  when an add-on is on.
+- **Its own page:** an add-on can describe a page — a short intro, a table, what each row offers, and its actions. The
+  app draws it the same way as every other page.
+  - Everything an add-on writes is shown exactly as written (never read as styling).
+  - A mistake in an add-on shows an empty page that says so, and never stops the app.
+  - An add-on you turn off or stop trusting stops at once, even on a page that's already open: none of its actions
+    run any more.
+  - ⭐ Favorites and the top bar know each add-on's page by its name.
+  - An add-on without a page opens its actions as a menu.
+- **📸 Immich's page:**
+  - whether Immich is running, and its image;
+  - its database and where its photos are, with the free space there;
+  - which backup protects it;
+  - how old the last database dump is (⚠️ after two days);
+  - which Immich version the backup was made with.
+
+  Enter on a row offers what fits that row, such as 📸 Protect or ♻️ how to put it back.
+- **Ctrl+P finds add-ons** and every action they offer.
+- **PLUGINS.md** explains `page(app)`, so you or your LLM can give your own add-on a page.
+
 ### 2026.12.10.181
 
 **Docker Compose is in the dependency list** (your report: it wasn't).
@@ -573,55 +599,6 @@ Immich is found.
   as the official one.
 - **An update after you turned it off** installs and loads in one press.
 - **🚀 Guided Setup** doesn't tick a plugin you turned off just because its program runs.
-
-### 2026.12.10.177
-
-**🧩 Your own plugins.** A plugin adds support for one more program or place. Anyone can write one, or have their
-LLM write one, for their own computer.
-
-- **Where:** a plugin is one Python file in `~/.config/backupmanager/plugins/`.
-- **How it's trusted:**
-  - **It never loads by itself.** Under 🧩 Plugins › 🧩 Your Own Plugins you see what it says it is (read without
-    running it), where it is, and its first lines, and you approve it with a typed "I agree".
-  - **The approval is for that exact file.** If one byte changes, it isn't loaded until you approve it again.
-  - **A file anyone but you could change is refused.**
-  - **A plugin's mistakes are logged,** and never stop the app.
-- **How to write one:** [PLUGINS.md](PLUGINS.md) describes the contract (`PLUGIN`, `actions(app)`, `doctor_rows`), the
-  app's building blocks worth using, and the rules to keep. Point your LLM at it.
-- **Official plugins** (in this repository) are pinned by each version like the modules, and install without the
-  approval step.
-
-**📸 The first official plugin: Immich**, the worked example. It backs up Immich the way Immich's own docs say.
-- **What it finds:** your running Immich (Docker or Podman), its compose folder and `.env`.
-- **What it backs up together:**
-  - its **database**, dumped before every backup with `pg_dumpall`, the dump Immich's docs recommend;
-  - the photo folders that matter (`library`, `upload`, `profile`, `backups`). Thumbnails and transcoded video are
-    left out, since Immich makes them again.
-  - its `.env` and compose file;
-  - **which Immich version** made the backup, because a dump must go back into the same version.
-- **The rest:** where the backup goes, which tool, how often and the password are picked in the first-backup guide
-  you already know.
-- **Putting it back:** "♻️ How to put Immich back" gives the steps from Immich's docs.
-- **🩺 The Setup Doctor** says when Immich runs here but nothing backs up its database.
-- **Checked for real on every change (CI):** Immich's own Postgres image (the tag read from Immich's latest release)
-  gets 500 rows. The plugin's generated dump step runs, the dump is restored into a fresh database following the
-  plugin's restore steps, and all 500 rows come back.
-- **Next:** deploying Immich through the Docker plugin (optional).
-
-**Made safe in review, before release:**
-- **What you approve is what runs.**
-  - The whole file is shown, as plain text, before the question. Nothing in it can style itself out of sight.
-  - A file that sets PLUGIN more than once, or not at the top, is refused, so what it says it is can't differ from
-    what runs.
-- **Untrusting an official plugin sticks.** An official plugin from an older version is offered as an update.
-- **Plugins load only for the screen app,** never for the background services (the uptime monitor, the 📮 outbox).
-- **A plugin's bad Setup Doctor rows are dropped,** and can't break the Doctor.
-- **Immich:**
-  - it's found under Docker and Podman, also right after an image update;
-  - every compose file is kept;
-  - the restore steps use the names found here;
-  - the version recorded is the image's exact ID and version, not just a tag like "release";
-  - the search doesn't freeze the screen.
 <!-- recent-changes:end -->
 
 ## License

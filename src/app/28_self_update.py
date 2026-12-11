@@ -369,7 +369,7 @@
             else:
                 self.call_after_refresh(self._focus_view_table, self.current_view)
 
-        self.push_screen(NavMenuModal(self.current_view, getattr(self, "nav_cat", None)), chosen)
+        self.push_screen(NavMenuModal(self._menu_view(self.current_view), getattr(self, "nav_cat", None)), chosen)
 
     def _setup_themes(self) -> None:
         for t in make_custom_themes():

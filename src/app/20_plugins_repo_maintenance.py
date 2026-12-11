@@ -525,6 +525,7 @@
         self.state["official_off"] = [x for x in self.state.get("official_off") or [] if x != pid]
         save_state(self.state)
         ok, why = load_official_plugin(self.state, pid)
+        self.refresh_addon_menu()
         if not ok:
             self._result(f"🧩 {title}", False, why)
             return False
@@ -549,6 +550,7 @@
 
         def off() -> None:
             LOCAL_PLUGINS.pop(f"official:{pid}", None)
+            self.refresh_addon_menu()
             if pid not in (self.state.setdefault("official_off", [])):
                 self.state["official_off"].append(pid)
             save_state(self.state)

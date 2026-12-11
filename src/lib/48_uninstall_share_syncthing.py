@@ -340,12 +340,20 @@ def palette_entries(app) -> list[tuple[str, object, str]]:
     labels: dict[str, str] = {}
     for cid, items in CATEGORY_UTILITIES.items():
         for label, vid in items:
-            if vid not in HIDDEN_VIEWS:
+            if vid not in HIDDEN_VIEWS and not vid.startswith("addon:"):   # (add-ons: their own entries below)
                 labels.setdefault(vid, f"{cats.get(cid, '').strip()} › {label}" if cats.get(cid) else label)
     for vid, label in SUB_VIEW_LABELS.items():
         if vid not in HIDDEN_VIEWS:
             labels.setdefault(vid, label)
+    labels.pop("view-addon", None)     # (opened through its add-on: one entry per add-on below)
     out = [(f"Go to: {lbl}", (lambda v=vid: app._switch_to_view(v)), "page") for vid, lbl in labels.items()]
+    for key, mod in list(LOCAL_PLUGINS.items()):    # 🧩 add-ons: their page, and each thing they can do
+        title = str((getattr(mod, "PLUGIN", {}) or {}).get("title") or key)
+        out.append((f"Go to: 🧩 Add-ons › {title}", (lambda k=key: app._addon_open(k)), "add-on"))
+        acts = plugin_call(mod, "actions", app, default=[]) or []
+        for a in acts if isinstance(acts, (list, tuple)) else []:
+            if isinstance(a, (list, tuple)) and len(a) == 2 and callable(a[1]):
+                out.append((f"{title}: {a[0]}", app._addon_guard(key, a[1]), "add-on"))
     try:
         base = app.screen_stack[0]
         panes = list(base.query(".view-pane"))

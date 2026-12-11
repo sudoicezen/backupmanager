@@ -1126,6 +1126,8 @@
         if bid == "btn-fav-toggle":
             self.action_toggle_fav_page()
             return
+        if bid and self._handle_addon_button(bid):
+            return
         if bid and self._handle_module_button(bid):
             return
         if bid and self._handle_trash_button(bid):

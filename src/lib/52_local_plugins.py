@@ -13,7 +13,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "0001628bf52cec970a4c151b6eecbade9a6e985006ba455e29dd3c7a9261fbf1",
+               "sha256": "a12a70141f430bec0e78b15a68e571087aa3805a64d3bffedb0043bc4deb06cb",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -258,3 +258,25 @@ def official_detect() -> dict[str, str]:
             if rc == 0 and info.get("detect_image") and info["detect_image"] in out:
                 found[pid] = f"{info['title']} runs here ({cli})"
     return found
+
+
+def addon_page_spec(spec) -> dict:
+    """An add-on's page(app) answer, made safe to draw: plain text everywhere (shown as written), a table of
+    strings, functions only where functions belong. A broken answer becomes an empty page that says so."""
+    out = {"title": "", "intro": "", "columns": ["—"], "rows": [], "row_actions": None, "actions": [], "error": ""}
+    if not isinstance(spec, dict):
+        out["error"] = "⚠️ This add-on's page didn't answer (see 📜 Activity)."
+        return out
+    out["title"] = str(spec.get("title") or "")[:120]
+    out["intro"] = str(spec.get("intro") or "")[:2000]
+    cols = spec.get("columns") if isinstance(spec.get("columns"), (list, tuple)) else []
+    out["columns"] = [str(c)[:60] for c in cols][:12] or ["—"]
+    rows = spec.get("rows") if isinstance(spec.get("rows"), (list, tuple)) else []
+    n = len(out["columns"])
+    for r in list(rows)[:2000]:
+        cells = [str(x)[:300] for x in (r if isinstance(r, (list, tuple)) else [r])][:n]
+        out["rows"].append(cells + [""] * (n - len(cells)))
+    out["row_actions"] = spec.get("row_actions") if callable(spec.get("row_actions")) else None
+    acts = spec.get("actions") if isinstance(spec.get("actions"), (list, tuple)) else []
+    out["actions"] = [(str(a[0]), a[1]) for a in acts if isinstance(a, (list, tuple)) and len(a) == 2 and callable(a[1])]
+    return out

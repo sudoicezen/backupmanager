@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.181"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.182"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -604,6 +604,7 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
     ("🔐 Remote & Security", "cat-ssh"),
     ("🐳 Containers & VMs", "cat-containers"),
     ("⚙️ System", "cat-system"),
+    ("🧩 Add-ons", "cat-addons"),     # (filled by the app: one entry per add-on that's on — none: not shown)
     ("🧩 Plugins", "cat-plugins"),
 ]
 
@@ -690,8 +691,9 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🖥 Virtual Machines: Backup & Restore", "view-vms"),
         ("Kubernetes (plugin coming later)", "view-k8s"),
     ],
+    "cat-addons": [],
     "cat-plugins": [
-        ("Plugins: Install, Turn On / Off & Remove", "view-modules"),
+        ("Plugins & Add-ons: Install, Turn On / Off & Remove", "view-modules"),
     ],
     "cat-system": [
         ("🔔 Alerts & Notifications: Discord, Email, ntfy", "view-notify"),
@@ -892,6 +894,7 @@ VIEW_TO_CATEGORY: dict[str, str] = {}
 for _cat_id, _items in CATEGORY_UTILITIES.items():
     for _label, _view_id in _items:
         VIEW_TO_CATEGORY.setdefault(_view_id, _cat_id)
+VIEW_TO_CATEGORY["view-addon"] = "cat-addons"   # (an add-on's own page — opened from its 🧩 Add-ons entry)
 # The SSH page is one menu entry with tabs along its top; each tab is its own pane.
 SSH_TABS: list[tuple[str, str]] = [("🔑 Hosts & Keys", "view-ssh"), ("🖥 Sessions & Remote Systems", "view-ssh-connect"),
                                    ("📈 Health Monitor", "view-health")]
@@ -26634,7 +26637,8 @@ class NavMenuModal(ModalScreen[str | None]):
         self.open_cat = None
         for lvl in self.query(".nav-level"):
             lvl.set_class(lvl.id != "nav-main", "hidden")
-        target = self.query_one(f"#navcat-{focus_cat}", NavCategoryItem) if focus_cat else None
+        # (a category may have gone — 🧩 Add-ons with its last add-on turned off: the first one, then)
+        target = next(iter(self.query(f"#navcat-{focus_cat}")), None) if focus_cat else None
         (target or self.query(NavCategoryItem).first()).focus()
 
     def show_cat(self, cat_id: str) -> None:
@@ -33722,12 +33726,20 @@ def palette_entries(app) -> list[tuple[str, object, str]]:
     labels: dict[str, str] = {}
     for cid, items in CATEGORY_UTILITIES.items():
         for label, vid in items:
-            if vid not in HIDDEN_VIEWS:
+            if vid not in HIDDEN_VIEWS and not vid.startswith("addon:"):   # (add-ons: their own entries below)
                 labels.setdefault(vid, f"{cats.get(cid, '').strip()} › {label}" if cats.get(cid) else label)
     for vid, label in SUB_VIEW_LABELS.items():
         if vid not in HIDDEN_VIEWS:
             labels.setdefault(vid, label)
+    labels.pop("view-addon", None)     # (opened through its add-on: one entry per add-on below)
     out = [(f"Go to: {lbl}", (lambda v=vid: app._switch_to_view(v)), "page") for vid, lbl in labels.items()]
+    for key, mod in list(LOCAL_PLUGINS.items()):    # 🧩 add-ons: their page, and each thing they can do
+        title = str((getattr(mod, "PLUGIN", {}) or {}).get("title") or key)
+        out.append((f"Go to: 🧩 Add-ons › {title}", (lambda k=key: app._addon_open(k)), "add-on"))
+        acts = plugin_call(mod, "actions", app, default=[]) or []
+        for a in acts if isinstance(acts, (list, tuple)) else []:
+            if isinstance(a, (list, tuple)) and len(a) == 2 and callable(a[1]):
+                out.append((f"{title}: {a[0]}", app._addon_guard(key, a[1]), "add-on"))
     try:
         base = app.screen_stack[0]
         panes = list(base.query(".view-pane"))
@@ -34539,7 +34551,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "0001628bf52cec970a4c151b6eecbade9a6e985006ba455e29dd3c7a9261fbf1",
+               "sha256": "a12a70141f430bec0e78b15a68e571087aa3805a64d3bffedb0043bc4deb06cb",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -34784,6 +34796,28 @@ def official_detect() -> dict[str, str]:
             if rc == 0 and info.get("detect_image") and info["detect_image"] in out:
                 found[pid] = f"{info['title']} runs here ({cli})"
     return found
+
+
+def addon_page_spec(spec) -> dict:
+    """An add-on's page(app) answer, made safe to draw: plain text everywhere (shown as written), a table of
+    strings, functions only where functions belong. A broken answer becomes an empty page that says so."""
+    out = {"title": "", "intro": "", "columns": ["—"], "rows": [], "row_actions": None, "actions": [], "error": ""}
+    if not isinstance(spec, dict):
+        out["error"] = "⚠️ This add-on's page didn't answer (see 📜 Activity)."
+        return out
+    out["title"] = str(spec.get("title") or "")[:120]
+    out["intro"] = str(spec.get("intro") or "")[:2000]
+    cols = spec.get("columns") if isinstance(spec.get("columns"), (list, tuple)) else []
+    out["columns"] = [str(c)[:60] for c in cols][:12] or ["—"]
+    rows = spec.get("rows") if isinstance(spec.get("rows"), (list, tuple)) else []
+    n = len(out["columns"])
+    for r in list(rows)[:2000]:
+        cells = [str(x)[:300] for x in (r if isinstance(r, (list, tuple)) else [r])][:n]
+        out["rows"].append(cells + [""] * (n - len(cells)))
+    out["row_actions"] = spec.get("row_actions") if callable(spec.get("row_actions")) else None
+    acts = spec.get("actions") if isinstance(spec.get("actions"), (list, tuple)) else []
+    out["actions"] = [(str(a[0]), a[1]) for a in acts if isinstance(a, (list, tuple)) and len(a) == 2 and callable(a[1])]
+    return out
 class BackupManagerApp(App):
 
     TITLE = "Backup Manager"
@@ -36371,6 +36405,13 @@ class BackupManagerApp(App):
                     yield Button("🧩 Your Own Plugins…", id="btn-mod-local")
                     yield Button("🔄 Refresh", id="btn-mod-refresh")
                 yield DataTable(id="mods-table")
+            with LazyPane(id="view-addon", classes="view-pane"):   # (an add-on's own page: whichever is open)
+                yield Label("", id="addon-head")
+                yield Label("", id="addon-intro", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🧩 What It Can Do…", variant="primary", id="btn-addon-actions")
+                    yield Button("🔄 Refresh", id="btn-addon-refresh")
+                yield DataTable(id="addon-table")
             with LazyPane(id="view-notify", classes="view-pane"):
                 yield Label("Notifications for backup failures, overdue backups and a weekly summary. Add your "
                             "Discord webhook once (💬) — every job uses it. A job can be switched off, or given its own "
@@ -36412,6 +36453,7 @@ class BackupManagerApp(App):
         # outbox — which must not depend on code you added), and only the files you approved, exactly as approved
         if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
             probs = load_local_plugins(self.state)
+            self.refresh_addon_menu()
             if probs:
                 self.set_timer(2.0, lambda: self.notify("\n".join(probs) + "\n(🧩 Plugins › 🧩 Your Own Plugins)",
                                                         title="Plugins not loaded", severity="warning", timeout=15))
@@ -36423,6 +36465,7 @@ class BackupManagerApp(App):
         self.module_row_menus = getattr(self, "module_row_menus", {})
         self.module_row_menus["disks-table"] = self._disk_row_menu
         self.module_row_menus["mods-table"] = self._mods_row_menu   # (a plugin: install / turn on / off / remove it)
+        self.module_row_menus["addon-table"] = self._addon_row_menu   # (an add-on page's row: what the add-on offers)
         self.module_row_menus["fw-table"] = lambda: self._fw_row_menu() if self._ns_offer("firewall") else []
         self.module_row_menus["sshc-table"] = self._sshc_row_menu
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
@@ -36592,6 +36635,9 @@ class BackupManagerApp(App):
                 return
 
     def _switch_to_view(self, view_id: str) -> None:
+        if view_id.startswith("addon:"):     # (an add-on from the menu: its page or its actions)
+            self._addon_open(view_id[6:])
+            return
         if view_id not in VIEW_TO_CATEGORY:
             return
         if view_id in HIDDEN_VIEWS and view_id in PLUGIN_OF_VIEW:
@@ -36607,7 +36653,7 @@ class BackupManagerApp(App):
             self._ns_page_ready(view_id)     # module page: its own widgets, or the "install the module" note
         self.query_one("#content-switcher", ContentSwitcher).current = view_id
 
-        self.query_one("#nav-location", Label).update(nav_location(view_id, getattr(self, "nav_cat", None)))
+        self.query_one("#nav-location", Label).update(nav_location(self._menu_view(view_id), getattr(self, "nav_cat", None)))
         self._fav_button_refresh(view_id)
 
         if view_id == "view-zfs":
@@ -38347,7 +38393,7 @@ class BackupManagerApp(App):
                          "☆ Add this page to ⭐ Favorites (top of the menu)")
 
     def action_toggle_fav_page(self) -> None:
-        v = self.current_view or "view-home"
+        v = self._menu_view(self.current_view or "view-home")   # (an add-on's page: that add-on's entry)
         now = self.toggle_favorite(v)
         self.set_status(("⭐ Added to Favorites (top of the menu)." if now else "Removed from Favorites."))
 
@@ -49439,6 +49485,7 @@ class BackupManagerApp(App):
         self.state["official_off"] = [x for x in self.state.get("official_off") or [] if x != pid]
         save_state(self.state)
         ok, why = load_official_plugin(self.state, pid)
+        self.refresh_addon_menu()
         if not ok:
             self._result(f"🧩 {title}", False, why)
             return False
@@ -49463,6 +49510,7 @@ class BackupManagerApp(App):
 
         def off() -> None:
             LOCAL_PLUGINS.pop(f"official:{pid}", None)
+            self.refresh_addon_menu()
             if pid not in (self.state.setdefault("official_off", [])):
                 self.state["official_off"].append(pid)
             save_state(self.state)
@@ -54112,7 +54160,7 @@ class BackupManagerApp(App):
             else:
                 self.call_after_refresh(self._focus_view_table, self.current_view)
 
-        self.push_screen(NavMenuModal(self.current_view, getattr(self, "nav_cat", None)), chosen)
+        self.push_screen(NavMenuModal(self._menu_view(self.current_view), getattr(self, "nav_cat", None)), chosen)
 
     def _setup_themes(self) -> None:
         for t in make_custom_themes():
@@ -57874,6 +57922,8 @@ class BackupManagerApp(App):
         if bid == "btn-fav-toggle":
             self.action_toggle_fav_page()
             return
+        if bid and self._handle_addon_button(bid):
+            return
         if bid and self._handle_module_button(bid):
             return
         if bid and self._handle_trash_button(bid):
@@ -60546,6 +60596,7 @@ class BackupManagerApp(App):
             return
         if st == "approved":
             ok, why = load_local_plugin(self.state, p)
+            self.refresh_addon_menu()
             if ok:
                 self._lp_open(p)
             else:
@@ -60566,6 +60617,7 @@ class BackupManagerApp(App):
             save_state(self.state)
             log_activity("Plugin", f"approved {p} (sha256 {sha[:16]}…)")
             ok, why2 = load_local_plugin(self.state, p)
+            self.refresh_addon_menu()
             if ok:
                 self._lp_open(p)
             else:
@@ -60589,8 +60641,148 @@ class BackupManagerApp(App):
             d.append(p.name)
         save_state(self.state)
         LOCAL_PLUGINS.pop(p.name, None)
+        self.refresh_addon_menu()
         log_activity("Plugin", f"stopped trusting {p}")
         self.set_status(f"🧩 {p.name}: not trusted any more (its actions are gone; the file is still there).")
+    # ----- 🧩 add-ons: their menu entries, and the page an add-on describes (drawn here, the app's own way) -----
+    def _addon_keys(self) -> list[str]:
+        return sorted(LOCAL_PLUGINS, key=lambda k: str(getattr(LOCAL_PLUGINS[k], "PLUGIN", {}).get("title", k)).lower())
+
+    def _addon_title(self, key: str) -> str:
+        mod = LOCAL_PLUGINS.get(key)
+        return str((getattr(mod, "PLUGIN", {}) or {}).get("title") or key) if mod else key
+
+    def _menu_view(self, view_id: str) -> str:
+        """The menu's name for a page: an add-on's page is that add-on's entry (★, ●, the top bar)."""
+        key = getattr(self, "_addon_key", "")
+        return f"addon:{key}" if view_id == "view-addon" and key in LOCAL_PLUGINS else view_id
+
+    def _addon_guard(self, key: str, fn):
+        """An add-on's function as a menu entry: run only while that add-on is still on, its mistakes caught."""
+        def run():
+            if key not in LOCAL_PLUGINS:
+                self._result("🧩 Add-on", False, "That add-on isn't on any more — nothing was run.")
+                return
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                log_activity("Plugin", f"{key}: an action failed: {type(e).__name__}: {e}")
+                self._result("🧩 " + self._addon_title(key), False, f"That didn't work: {type(e).__name__}: {e}\n"
+                             "(the add-on's mistake — 📜 Activity has it)")
+        return run
+
+    def refresh_addon_menu(self) -> None:
+        """🧩 Add-ons in the menu: one entry per add-on that's on (none on: the section isn't there)."""
+        keys = self._addon_keys()
+        CATEGORY_UTILITIES["cat-addons"] = ([(f"🧩 {escape_markup(self._addon_title(k))}", f"addon:{k}") for k in keys] +
+                                            [("Manage add-ons (install, turn on / off, your own)", "view-modules")]
+                                            ) if keys else []
+        for v in [v for v in VIEW_TO_CATEGORY if v.startswith("addon:")]:
+            del VIEW_TO_CATEGORY[v]
+        VIEW_TO_CATEGORY.update({f"addon:{k}": "cat-addons" for k in keys})
+        if getattr(self, "_addon_key", "") and self._addon_key not in LOCAL_PLUGINS:
+            self._addon_gone()
+
+    def _addon_gone(self) -> None:
+        """The add-on whose page is open was turned off (or untrusted): its page and its functions go with it."""
+        self._addon_spec = None
+        try:
+            self.query_one("#addon-intro", Label).update("This add-on isn't on any more (🧩 Plugins › Manage "
+                                                         "add-ons) — nothing of it runs from here.")
+            t = self.query_one("#addon-table", DataTable)
+            self._when_mounted(t, lambda: t.clear(columns=True))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _addon_open(self, key: str) -> None:
+        """An add-on from the menu: its page when it has one, else its actions."""
+        mod = LOCAL_PLUGINS.get(key)
+        if not mod:
+            self._result("🧩 Add-on", False, "That add-on isn't on any more (🧩 Plugins › Manage add-ons).")
+            return
+        if callable(getattr(mod, "page", None)):
+            self._addon_key = key
+            self._switch_to_view("view-addon")
+            self._addon_refresh()
+            return
+        self._addon_actions_menu(key)
+
+    def _addon_actions_menu(self, key: str) -> None:
+        mod = LOCAL_PLUGINS.get(key)
+        acts = plugin_call(mod, "actions", self, default=[]) or []
+        items = [(str(label), self._addon_guard(key, fn)) for label, fn in acts if callable(fn)] \
+            if isinstance(acts, (list, tuple)) else []
+        if not items:
+            self.set_status(f"🧩 {self._addon_title(key)} has no actions.")
+            return
+        self._menu_fns(f"🧩 {escape_markup(self._addon_title(key))}", items)
+
+    def _addon_refresh(self) -> None:
+        key = getattr(self, "_addon_key", "")
+        if key not in LOCAL_PLUGINS:
+            self._addon_gone()
+            self.set_status("🧩 That add-on isn't on any more.")
+            return
+        self._addon_spec = None          # (until the new answer is in: nothing of the old page runs)
+        self.set_status(f"🧩 {self._addon_title(key)}: looking…")
+        self._addon_load(key)
+
+    @work(thread=True, exclusive=True, group="addon-page")
+    def _addon_load(self, key: str) -> None:
+        spec = plugin_call(LOCAL_PLUGINS[key], "page", self, default=None)   # (may run commands: off the screen)
+        self.call_from_thread(self._addon_render, key, addon_page_spec(spec))
+
+    def _addon_render(self, key: str, spec: dict) -> None:
+        if key != getattr(self, "_addon_key", "") or key not in LOCAL_PLUGINS:
+            return                      # (a late answer for an add-on that isn't the one open any more)
+        self._addon_spec = spec
+        self.query_one("#addon-head", Label).update(f"[bold]🧩 {escape_markup(spec['title'] or self._addon_title(key))}"
+                                                    "[/bold]")
+        self.query_one("#addon-intro", Label).update(escape_markup(spec["intro"]))
+        t = self.query_one("#addon-table", DataTable)
+
+        def fill() -> None:
+            from rich.text import Text
+            t.clear(columns=True)
+            for c in spec["columns"]:
+                t.add_column(Text(c))
+            for r in spec["rows"]:
+                t.add_row(*(Text(x) for x in r))        # (Text: shown as written — never read as markup)
+        self._when_mounted(t, fill)
+        self.set_status(spec.get("error") or f"🧩 {self._addon_title(key)} — Enter on a row for what can be done with it.")
+
+    def _addon_row_menu(self) -> list:
+        key, spec = getattr(self, "_addon_key", ""), getattr(self, "_addon_spec", None)
+        if key not in LOCAL_PLUGINS or not spec:
+            return []
+        try:
+            r = self.query_one("#addon-table", DataTable).cursor_row
+        except Exception:  # noqa: BLE001
+            return []
+        if r is None or not (0 <= r < len(spec["rows"])):
+            return []
+        fn = spec.get("row_actions")
+        acts = plugin_call(types.SimpleNamespace(f=fn, __file__=key), "f", r, default=[]) if callable(fn) else []
+        return [(str(label), self._addon_guard(key, f)) for label, f in acts if callable(f)] \
+            if isinstance(acts, (list, tuple)) else []
+
+    def _handle_addon_button(self, bid: str) -> bool:
+        if bid == "btn-addon-actions":
+            key, spec = getattr(self, "_addon_key", ""), getattr(self, "_addon_spec", None) or {}
+            if key not in LOCAL_PLUGINS:
+                self._addon_gone()
+                self.set_status("🧩 That add-on isn't on any more — nothing was run.")
+                return True
+            items = [(str(label), self._addon_guard(key, fn)) for label, fn in spec.get("actions") or [] if callable(fn)]
+            if items:
+                self._menu_fns(f"🧩 {escape_markup(self._addon_title(key))}", items)
+            else:
+                self._addon_actions_menu(key)
+            return True
+        if bid == "btn-addon-refresh":
+            self._addon_refresh()
+            return True
+        return False
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
     Changes nothing: no job is run and nothing is saved."""

@@ -51,12 +51,9 @@
             btn = self.query_one("#btn-check-current-deps", Button)
         except Exception:      # the page is being built or torn down
             return
-        if btn.has_class("dep-flash-red"):
-            btn.remove_class("dep-flash-red")
-            btn.add_class("dep-flash-yellow")
-        else:
-            btn.remove_class("dep-flash-yellow")
-            btn.add_class("dep-flash-red")
+        # (steady, not blinking: blinking is hard on some eyes, and redraws the screen twice a second over SSH)
+        btn.remove_class("dep-flash-yellow")
+        btn.add_class("dep-flash-red")
 
     def show_dependency_report(self) -> None:
         """Indicator clicked: re-check everything for this page and show the details."""

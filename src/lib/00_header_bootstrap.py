@@ -6,9 +6,21 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.165"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.166"  # shown in the title bar and by --version; bump on every release
+CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
+
+  backupmanager.py status [--json]     health of everything: monitors, backups, space
+  backupmanager.py list [--json]       every backup job, its schedule and last success
+  backupmanager.py run NAME [--wait]   start a backup job now (as its timer would)
+  backupmanager.py doctor [--json]     Setup Doctor's findings (exit code 1 if anything is broken)
+  backupmanager.py runbook             the recovery runbook as text (markdown)
+  backupmanager.py costs               what the cloud copies cost, and a full restore costs and takes
+"""
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
+    sys.exit(0)
+if sys.argv[1:2] in (["-h"], ["--help"]):   # (answered at once — nothing set up, no window opened)
+    print(f"backupmanager {APP_VERSION}\n\n{CLI_HELP}")
     sys.exit(0)
 
 # --- STARTUP BOOTSTRAPPER (ONLY ENSURES PYTHON/TEXTUAL CAN RUN THE TUI) ---
@@ -71,6 +83,9 @@ def _confirm(prompt: str) -> bool:
 
 
 MIN_TEXTUAL = (8, 0, 0)   # the oldest Textual this version works with (an older one is upgraded at start)
+# (and the newest major it's tested with: each Textual major renames things — 8.0 made Select.BLANK a plain False —
+# so the next one is taken only after a release has been tested with it; CI also runs the tests on the newest)
+TEXTUAL_SPEC = "textual>=8,<9"
 _TEXTUAL_CHECK = ("from textual import work; from textual.widgets import Select, TextArea; import textual, re, sys; "
                   "v = tuple(int(x) for x in re.findall(r'\\d+', textual.__version__)[:3]); "
                   f"sys.exit(0 if v >= {MIN_TEXTUAL!r} else 3)")
@@ -99,13 +114,21 @@ class _VenvLock:
             self.fh.close()
 
 
+def _bsrun(cmd, *a, **k):
+    """A start-up check or install, run from a folder of root's ("/"), never the one you started the app in: Python
+    run with -c (or -m) looks there first — a json.py or shutil.py lying in your Downloads would be imported, run as
+    you, and could make a working setup look broken (and get it rebuilt)."""
+    k.setdefault("cwd", "/")
+    return subprocess.run(cmd, *a, **k)
+
+
 def _has_modern_textual(python_bin: str) -> bool:
-    res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
     if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
         if not sys.stdin.isatty():
             return True   # a timer (every minute, maybe offline): use it as it is — upgrading is for when you start it
         with _VenvLock():
-            res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)   # done meanwhile?
+            res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)   # done meanwhile?
             if res.returncode != 3:
                 return res.returncode == 0
             return _upgrade_venv_textual(python_bin)
@@ -114,8 +137,8 @@ def _has_modern_textual(python_bin: str) -> bool:
 
 def _upgrade_venv_textual(python_bin: str) -> bool:
     print("Updating the 'textual' TUI library for this version of backupmanager…", flush=True)
-    subprocess.run([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", "textual"])
-    res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    _bsrun([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC])
+    res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
     if res.returncode == 3:   # offline? an older one is better than none: try it
         print("  (couldn't update it — trying the installed one)", flush=True)
         return True
@@ -124,7 +147,7 @@ def _upgrade_venv_textual(python_bin: str) -> bool:
 
 def _try_build_venv() -> bool:
     with _VenvLock():
-        if VENV_PYTHON.exists() and subprocess.run([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+        if VENV_PYTHON.exists() and _bsrun([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
                                                    capture_output=True).returncode == 0:
             return True   # another start just built it
         return _build_venv()
@@ -134,7 +157,7 @@ def _build_venv() -> bool:
     base = _base_python()
     shutil.rmtree(VENV_DIR, ignore_errors=True)
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
+    res = _bsrun(
         [base, "-m", "venv", str(VENV_DIR)],
         capture_output=True,
         text=True,
@@ -142,15 +165,30 @@ def _build_venv() -> bool:
     if res.returncode != 0:
         shutil.rmtree(VENV_DIR, ignore_errors=True)
         return False
-    pip_res = subprocess.run(
-        [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", "textual"],
+    pip_res = _bsrun(
+        [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC],
     )
     # (checked directly: _has_modern_textual would wait for the lock this start already holds)
-    if pip_res.returncode != 0 or subprocess.run([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+    if pip_res.returncode != 0 or _bsrun([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
                                                  capture_output=True).returncode not in (0, 3):
         shutil.rmtree(VENV_DIR, ignore_errors=True)
         return False
     return True
+
+
+def _exec_in_venv() -> None:
+    """Start again with the venv's Python — loaded so Python keeps its compiled copy (__pycache__): run as a plain
+    script, all of this file is compiled again at every start (about half a second, more on a small computer)."""
+    me = os.path.abspath(sys.argv[0])
+    args = [me, "--bootstrapped", *sys.argv[1:]]
+    # (sys.path[0] = the app's own folder, as a script run has it: with -c it'd be the folder you started from, and a
+    # json.py or shutil.py lying there would be imported instead of Python's own — and run as you)
+    code = (f"import importlib.util as u, sys; sys.path[0] = {os.path.dirname(me)!r}; sys.argv = {args!r}; "
+            f"s = u.spec_from_file_location('__main__', {me!r}); m = u.module_from_spec(s); "
+            "sys.modules['__main__'] = m; s.loader.exec_module(m)")
+    if os.path.isfile(me) and me.endswith(".py"):
+        os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), "-c", code])
+    os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
 
 
 def _bootstrap_textual() -> None:
@@ -177,14 +215,14 @@ def _bootstrap_textual() -> None:
         sys.exit(1)
 
     if VENV_PYTHON.exists() and _has_modern_textual(str(VENV_PYTHON)):
-        os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+        _exec_in_venv()
     if old_ok and not sys.stdin.isatty():
         return   # a timer / service: run with the installed (older) Textual; setting up a newer one is for you
 
     print("First-run setup: installing 'textual' TUI library...", flush=True)
 
     if _try_build_venv():
-        os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+        _exec_in_venv()
 
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
     venv_install: list[list[str]] = []
@@ -229,11 +267,11 @@ def _bootstrap_textual() -> None:
             print("  " + " ".join(cmd))
         if _confirm("Install it now?"):
             for cmd in venv_install:
-                subprocess.run(cmd, check=False)
+                _bsrun(cmd, check=False)
             if _try_build_venv():
-                os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+                _exec_in_venv()
 
-    pip_cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "textual"]
+    pip_cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", TEXTUAL_SPEC]
     print("Fallback: install 'textual' into your user site-packages:\n  " + " ".join(pip_cmd))
     if not _confirm("Run it?"):
         if old_ok:
@@ -241,7 +279,7 @@ def _bootstrap_textual() -> None:
             return
         print("Aborted: 'textual' is required to run the TUI.", file=sys.stderr)
         sys.exit(1)
-    res = subprocess.run(pip_cmd, check=False)
+    res = _bsrun(pip_cmd, check=False)
     if res.returncode != 0:
         # (newer distros protect the system Python (PEP 668): never forced — that would put Textual into every
         # script's Python; the venv is the way, and its package is named)
@@ -324,6 +362,49 @@ from textual.widgets import (
 )
 
 
+BM_TAG_WORDS = {"bold", "dim", "italic", "underline", "reverse", "strike", "blink", "not", "on", "default", "red",
+                "green", "yellow", "blue", "cyan", "magenta", "white", "black", "grey50", "bright_red", "bright_green",
+                "bright_yellow", "bright_cyan", "orange1", "dark_orange", "b", "i", "u", "s"}
+_BM_TAG_RE = re.compile(r"(?<!\\)\[([^\[\]]*)\]")
+
+
+def sel_empty(v) -> bool:
+    """A Select with nothing picked (Textual 8 calls it Select.NULL; before, Select.BLANK — which Textual 8 turned
+    into a plain False, so comparing with it is always wrong)."""
+    return type(v).__name__ == "NoSelection"
+
+
+def safe_markup(text: str) -> str:
+    """Text for a markup widget (status line, toasts): the app's own styling tags ([bold], [red]…) stay; anything
+    else in brackets — a path like [/srv/restic], a file "song [live].mp3", a name — shows as typed."""
+    def keep(m) -> str:
+        name = m.group(1).strip().lstrip("/").strip()
+        if not name and m.group(1).strip() == "/":
+            return m.group(0)
+        if name and all(w in BM_TAG_WORDS for w in name.split()):
+            return m.group(0)
+        return "\\" + m.group(0)
+    return _BM_TAG_RE.sub(keep, str(text))
+
+
+def _bm_safe_content():
+    """Anywhere else Textual reads text as markup (labels, buttons, notes with names in them): text it can't read
+    as markup (an unmatched [/x]) is shown as plain text — instead of the whole app stopping with an error."""
+    try:
+        from textual.content import Content
+        from textual.markup import MarkupError
+    except Exception:  # noqa: BLE001
+        return
+    orig = Content.from_markup.__func__
+
+    def from_markup(cls, markup, **variables):
+        try:
+            return orig(cls, markup, **variables)
+        except MarkupError:
+            return cls(markup) if isinstance(markup, str) else orig(cls, str(markup))
+    Content.from_markup = classmethod(from_markup)
+
+
 def _bm_cell_markup():
     """Table cells: Textual reads every text cell as Rich markup — a file called "song [live].mp3" lost "[live]",
     a remote "gdrive:Notes:" became an emoji, and "[/x]" in a name crashed the table. The app's own styling tags
@@ -366,7 +447,50 @@ def _bm_cell_markup():
     _dt.default_cell_formatter = fmt
 
 
+def _bm_keep_cursor():
+    """A table cleared and filled again (a refresh — 'r', or after an action) keeps your place: the cursor goes back
+    to the row it was on, once the new rows reach it — instead of jumping to the top every time."""
+    try:
+        from textual.widgets import DataTable
+    except Exception:  # noqa: BLE001
+        return
+    orig_clear, orig_add = DataTable.clear, DataTable.add_row
+
+    # (tables whose rows change meaning when refilled — a folder listing, the snapshot list: never)
+    skip = {"snap-files", "snap-list", "fb-table"}
+
+    def first(cell) -> str:
+        return str(getattr(cell, "plain", cell))
+
+    def clear(self, columns: bool = False):
+        back = None
+        if getattr(self, "row_count", 0) and self.cursor_row > 0 and self.id not in skip:
+            try:   # (the same ITEM, by its first column — not the same row number: the rows may be others now)
+                back = first(self.get_row_at(self.cursor_row)[0])
+            except Exception:  # noqa: BLE001
+                back = None
+        res = orig_clear(self, columns)
+        self._bm_back_to = back
+        if back is not None:   # (only for the refill that follows now — never a later, unrelated row)
+            self.call_after_refresh(lambda: setattr(self, "_bm_back_to", None))
+        return res
+
+    def add_row(self, *cells, **kw):
+        key = orig_add(self, *cells, **kw)
+        back = getattr(self, "_bm_back_to", None)
+        if back is not None and cells and first(cells[0]) == back:
+            self._bm_back_to = None
+            try:
+                self.move_cursor(row=self.row_count - 1, animate=False)
+            except Exception:  # noqa: BLE001
+                pass
+        return key
+    DataTable.clear, DataTable.add_row = clear, add_row
+
+
 _bm_cell_markup()
+_bm_safe_content()
+_bm_keep_cursor()
 
 # Debian/Ubuntu give non-root users a PATH without the sbin dirs, where zfs, zpool and
 # clonezilla live — without this they'd be reported "missing" even when installed.

@@ -1234,15 +1234,6 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
 
 
 # --- 🧾 command line: for scripts, cron and quick checks over ssh ---
-CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
-
-  backupmanager.py status [--json]     health of everything: monitors, backups, space
-  backupmanager.py list [--json]       every backup job, its schedule and last success
-  backupmanager.py run NAME [--wait]   start a backup job now (as its timer would)
-  backupmanager.py doctor [--json]     Setup Doctor's findings (exit code 1 if anything is broken)
-  backupmanager.py runbook             the recovery runbook as text (markdown)
-  backupmanager.py costs               what the cloud copies cost, and a full restore costs and takes
-"""
 CLI_CMDS = ("status", "list", "run", "doctor", "runbook", "costs", "help")
 
 

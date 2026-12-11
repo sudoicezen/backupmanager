@@ -6,9 +6,21 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.165"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.166"  # shown in the title bar and by --version; bump on every release
+CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
+
+  backupmanager.py status [--json]     health of everything: monitors, backups, space
+  backupmanager.py list [--json]       every backup job, its schedule and last success
+  backupmanager.py run NAME [--wait]   start a backup job now (as its timer would)
+  backupmanager.py doctor [--json]     Setup Doctor's findings (exit code 1 if anything is broken)
+  backupmanager.py runbook             the recovery runbook as text (markdown)
+  backupmanager.py costs               what the cloud copies cost, and a full restore costs and takes
+"""
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
+    sys.exit(0)
+if sys.argv[1:2] in (["-h"], ["--help"]):   # (answered at once — nothing set up, no window opened)
+    print(f"backupmanager {APP_VERSION}\n\n{CLI_HELP}")
     sys.exit(0)
 
 # --- STARTUP BOOTSTRAPPER (ONLY ENSURES PYTHON/TEXTUAL CAN RUN THE TUI) ---
@@ -71,6 +83,9 @@ def _confirm(prompt: str) -> bool:
 
 
 MIN_TEXTUAL = (8, 0, 0)   # the oldest Textual this version works with (an older one is upgraded at start)
+# (and the newest major it's tested with: each Textual major renames things — 8.0 made Select.BLANK a plain False —
+# so the next one is taken only after a release has been tested with it; CI also runs the tests on the newest)
+TEXTUAL_SPEC = "textual>=8,<9"
 _TEXTUAL_CHECK = ("from textual import work; from textual.widgets import Select, TextArea; import textual, re, sys; "
                   "v = tuple(int(x) for x in re.findall(r'\\d+', textual.__version__)[:3]); "
                   f"sys.exit(0 if v >= {MIN_TEXTUAL!r} else 3)")
@@ -99,13 +114,21 @@ class _VenvLock:
             self.fh.close()
 
 
+def _bsrun(cmd, *a, **k):
+    """A start-up check or install, run from a folder of root's ("/"), never the one you started the app in: Python
+    run with -c (or -m) looks there first — a json.py or shutil.py lying in your Downloads would be imported, run as
+    you, and could make a working setup look broken (and get it rebuilt)."""
+    k.setdefault("cwd", "/")
+    return subprocess.run(cmd, *a, **k)
+
+
 def _has_modern_textual(python_bin: str) -> bool:
-    res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
     if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
         if not sys.stdin.isatty():
             return True   # a timer (every minute, maybe offline): use it as it is — upgrading is for when you start it
         with _VenvLock():
-            res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)   # done meanwhile?
+            res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)   # done meanwhile?
             if res.returncode != 3:
                 return res.returncode == 0
             return _upgrade_venv_textual(python_bin)
@@ -114,8 +137,8 @@ def _has_modern_textual(python_bin: str) -> bool:
 
 def _upgrade_venv_textual(python_bin: str) -> bool:
     print("Updating the 'textual' TUI library for this version of backupmanager…", flush=True)
-    subprocess.run([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", "textual"])
-    res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    _bsrun([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC])
+    res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
     if res.returncode == 3:   # offline? an older one is better than none: try it
         print("  (couldn't update it — trying the installed one)", flush=True)
         return True
@@ -124,7 +147,7 @@ def _upgrade_venv_textual(python_bin: str) -> bool:
 
 def _try_build_venv() -> bool:
     with _VenvLock():
-        if VENV_PYTHON.exists() and subprocess.run([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+        if VENV_PYTHON.exists() and _bsrun([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
                                                    capture_output=True).returncode == 0:
             return True   # another start just built it
         return _build_venv()
@@ -134,7 +157,7 @@ def _build_venv() -> bool:
     base = _base_python()
     shutil.rmtree(VENV_DIR, ignore_errors=True)
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
+    res = _bsrun(
         [base, "-m", "venv", str(VENV_DIR)],
         capture_output=True,
         text=True,
@@ -142,15 +165,30 @@ def _build_venv() -> bool:
     if res.returncode != 0:
         shutil.rmtree(VENV_DIR, ignore_errors=True)
         return False
-    pip_res = subprocess.run(
-        [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", "textual"],
+    pip_res = _bsrun(
+        [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC],
     )
     # (checked directly: _has_modern_textual would wait for the lock this start already holds)
-    if pip_res.returncode != 0 or subprocess.run([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+    if pip_res.returncode != 0 or _bsrun([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
                                                  capture_output=True).returncode not in (0, 3):
         shutil.rmtree(VENV_DIR, ignore_errors=True)
         return False
     return True
+
+
+def _exec_in_venv() -> None:
+    """Start again with the venv's Python — loaded so Python keeps its compiled copy (__pycache__): run as a plain
+    script, all of this file is compiled again at every start (about half a second, more on a small computer)."""
+    me = os.path.abspath(sys.argv[0])
+    args = [me, "--bootstrapped", *sys.argv[1:]]
+    # (sys.path[0] = the app's own folder, as a script run has it: with -c it'd be the folder you started from, and a
+    # json.py or shutil.py lying there would be imported instead of Python's own — and run as you)
+    code = (f"import importlib.util as u, sys; sys.path[0] = {os.path.dirname(me)!r}; sys.argv = {args!r}; "
+            f"s = u.spec_from_file_location('__main__', {me!r}); m = u.module_from_spec(s); "
+            "sys.modules['__main__'] = m; s.loader.exec_module(m)")
+    if os.path.isfile(me) and me.endswith(".py"):
+        os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), "-c", code])
+    os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
 
 
 def _bootstrap_textual() -> None:
@@ -177,14 +215,14 @@ def _bootstrap_textual() -> None:
         sys.exit(1)
 
     if VENV_PYTHON.exists() and _has_modern_textual(str(VENV_PYTHON)):
-        os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+        _exec_in_venv()
     if old_ok and not sys.stdin.isatty():
         return   # a timer / service: run with the installed (older) Textual; setting up a newer one is for you
 
     print("First-run setup: installing 'textual' TUI library...", flush=True)
 
     if _try_build_venv():
-        os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+        _exec_in_venv()
 
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
     venv_install: list[list[str]] = []
@@ -229,11 +267,11 @@ def _bootstrap_textual() -> None:
             print("  " + " ".join(cmd))
         if _confirm("Install it now?"):
             for cmd in venv_install:
-                subprocess.run(cmd, check=False)
+                _bsrun(cmd, check=False)
             if _try_build_venv():
-                os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+                _exec_in_venv()
 
-    pip_cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "textual"]
+    pip_cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", TEXTUAL_SPEC]
     print("Fallback: install 'textual' into your user site-packages:\n  " + " ".join(pip_cmd))
     if not _confirm("Run it?"):
         if old_ok:
@@ -241,7 +279,7 @@ def _bootstrap_textual() -> None:
             return
         print("Aborted: 'textual' is required to run the TUI.", file=sys.stderr)
         sys.exit(1)
-    res = subprocess.run(pip_cmd, check=False)
+    res = _bsrun(pip_cmd, check=False)
     if res.returncode != 0:
         # (newer distros protect the system Python (PEP 668): never forced — that would put Textual into every
         # script's Python; the venv is the way, and its package is named)
@@ -324,6 +362,49 @@ from textual.widgets import (
 )
 
 
+BM_TAG_WORDS = {"bold", "dim", "italic", "underline", "reverse", "strike", "blink", "not", "on", "default", "red",
+                "green", "yellow", "blue", "cyan", "magenta", "white", "black", "grey50", "bright_red", "bright_green",
+                "bright_yellow", "bright_cyan", "orange1", "dark_orange", "b", "i", "u", "s"}
+_BM_TAG_RE = re.compile(r"(?<!\\)\[([^\[\]]*)\]")
+
+
+def sel_empty(v) -> bool:
+    """A Select with nothing picked (Textual 8 calls it Select.NULL; before, Select.BLANK — which Textual 8 turned
+    into a plain False, so comparing with it is always wrong)."""
+    return type(v).__name__ == "NoSelection"
+
+
+def safe_markup(text: str) -> str:
+    """Text for a markup widget (status line, toasts): the app's own styling tags ([bold], [red]…) stay; anything
+    else in brackets — a path like [/srv/restic], a file "song [live].mp3", a name — shows as typed."""
+    def keep(m) -> str:
+        name = m.group(1).strip().lstrip("/").strip()
+        if not name and m.group(1).strip() == "/":
+            return m.group(0)
+        if name and all(w in BM_TAG_WORDS for w in name.split()):
+            return m.group(0)
+        return "\\" + m.group(0)
+    return _BM_TAG_RE.sub(keep, str(text))
+
+
+def _bm_safe_content():
+    """Anywhere else Textual reads text as markup (labels, buttons, notes with names in them): text it can't read
+    as markup (an unmatched [/x]) is shown as plain text — instead of the whole app stopping with an error."""
+    try:
+        from textual.content import Content
+        from textual.markup import MarkupError
+    except Exception:  # noqa: BLE001
+        return
+    orig = Content.from_markup.__func__
+
+    def from_markup(cls, markup, **variables):
+        try:
+            return orig(cls, markup, **variables)
+        except MarkupError:
+            return cls(markup) if isinstance(markup, str) else orig(cls, str(markup))
+    Content.from_markup = classmethod(from_markup)
+
+
 def _bm_cell_markup():
     """Table cells: Textual reads every text cell as Rich markup — a file called "song [live].mp3" lost "[live]",
     a remote "gdrive:Notes:" became an emoji, and "[/x]" in a name crashed the table. The app's own styling tags
@@ -366,7 +447,50 @@ def _bm_cell_markup():
     _dt.default_cell_formatter = fmt
 
 
+def _bm_keep_cursor():
+    """A table cleared and filled again (a refresh — 'r', or after an action) keeps your place: the cursor goes back
+    to the row it was on, once the new rows reach it — instead of jumping to the top every time."""
+    try:
+        from textual.widgets import DataTable
+    except Exception:  # noqa: BLE001
+        return
+    orig_clear, orig_add = DataTable.clear, DataTable.add_row
+
+    # (tables whose rows change meaning when refilled — a folder listing, the snapshot list: never)
+    skip = {"snap-files", "snap-list", "fb-table"}
+
+    def first(cell) -> str:
+        return str(getattr(cell, "plain", cell))
+
+    def clear(self, columns: bool = False):
+        back = None
+        if getattr(self, "row_count", 0) and self.cursor_row > 0 and self.id not in skip:
+            try:   # (the same ITEM, by its first column — not the same row number: the rows may be others now)
+                back = first(self.get_row_at(self.cursor_row)[0])
+            except Exception:  # noqa: BLE001
+                back = None
+        res = orig_clear(self, columns)
+        self._bm_back_to = back
+        if back is not None:   # (only for the refill that follows now — never a later, unrelated row)
+            self.call_after_refresh(lambda: setattr(self, "_bm_back_to", None))
+        return res
+
+    def add_row(self, *cells, **kw):
+        key = orig_add(self, *cells, **kw)
+        back = getattr(self, "_bm_back_to", None)
+        if back is not None and cells and first(cells[0]) == back:
+            self._bm_back_to = None
+            try:
+                self.move_cursor(row=self.row_count - 1, animate=False)
+            except Exception:  # noqa: BLE001
+                pass
+        return key
+    DataTable.clear, DataTable.add_row = clear, add_row
+
+
 _bm_cell_markup()
+_bm_safe_content()
+_bm_keep_cursor()
 
 # Debian/Ubuntu give non-root users a PATH without the sbin dirs, where zfs, zpool and
 # clonezilla live — without this they'd be reported "missing" even when installed.
@@ -17144,11 +17268,11 @@ class ZfsCreateModal(ModalScreen[dict | None]):
             return
         name = self.query_one("#zfs-c-name", Input).value.strip()
         kind_sel = self.query_one("#zfs-c-type", Select)
-        kind = str(kind_sel.value) if kind_sel.value != Select.BLANK else "filesystem"
+        kind = str(kind_sel.value) if not sel_empty(kind_sel.value) else "filesystem"
         size = self.query_one("#zfs-c-size", Input).value.strip()
         mp = self.query_one("#zfs-c-mp", Input).value.strip()
         comp_sel = self.query_one("#zfs-c-comp", Select)
-        comp = str(comp_sel.value) if comp_sel.value != Select.BLANK else "lz4"
+        comp = str(comp_sel.value) if not sel_empty(comp_sel.value) else "lz4"
         if name:
             self.dismiss({
                 "name": name,
@@ -17206,7 +17330,7 @@ class ZfsEditTuneModal(ModalScreen[dict | None]):
                 yield Button("Cancel", id="cancel")
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "zfs-preset" and event.value != Select.BLANK:
+        if event.select.id == "zfs-preset" and not sel_empty(event.value):
             preset = ZFS_TUNING_PRESETS.get(str(event.value))
             if preset:
                 pr = preset["props"]
@@ -17326,7 +17450,7 @@ class BtrfsEditTuneModal(ModalScreen[dict | None]):
                 yield Button("Cancel", id="cancel")
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "bt-preset" and event.value != Select.BLANK:
+        if event.select.id == "bt-preset" and not sel_empty(event.value):
             preset = BTRFS_TUNING_PRESETS.get(str(event.value))
             if preset:
                 self.query_one("#bt-mount-opts", Input).value = preset["mount_opts"]
@@ -17502,7 +17626,7 @@ class SshKeyWizardModal(ModalScreen[dict | None]):
         selected_pub = ""
         if self.existing_keys and not gen_new:
             sel = self.query_one("#ssh-key-select", Select)
-            if sel.value != Select.BLANK:
+            if not sel_empty(sel.value):
                 selected_pub = str(sel.value)
 
         self.dismiss({
@@ -17645,7 +17769,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 yield Button("Cancel", id="cancel")
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "r-sched-preset" and event.value != Select.BLANK:
+        if event.select.id == "r-sched-preset" and not sel_empty(event.value):
             val = str(event.value)
             if val != "CUSTOM":
                 self.query_one("#r-sched-custom", Input).value = val
@@ -18471,9 +18595,13 @@ all from one place, without writing scripts or systemd units by hand.
 - **≡ Menu** (or `m`): pick a category, then a utility. The coloured box in the top bar shows
   where you are.
 - **❓ Help** (or `F1`): explains the page you're on.
-- **Dependency button** (top bar): green when every tool this page needs is installed; it flashes
-  red/yellow when something is missing — click it to see what and install it.
+- **Search actions** (`Ctrl+P`): type a few letters of anything — a page, a button, a job — and go straight there.
+- **Dependency button** (top bar): green when every tool this page needs is installed; red when
+  something is missing — click it to see what and install it.
 - `h` takes you back to this home page, `r` refreshes, `q` quits, `Esc` leaves a text box.
+- Long lists to pick from: start typing to jump to an entry.
+- Over SSH, or on a terminal that shows emoji as boxes: 🎨 Theme → plain symbols (on its own on the Linux console).
+- From scripts: `backupmanager.py --help` lists the commands (status, list, run, doctor) — no window needed.
 
 ## A typical first run
 1. **Sync & Cloud → Rclone: Remotes & Discovery**: press *Launch 'rclone config' Wizard* to add your cloud
@@ -23882,15 +24010,6 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
 
 
 # --- 🧾 command line: for scripts, cron and quick checks over ssh ---
-CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
-
-  backupmanager.py status [--json]     health of everything: monitors, backups, space
-  backupmanager.py list [--json]       every backup job, its schedule and last success
-  backupmanager.py run NAME [--wait]   start a backup job now (as its timer would)
-  backupmanager.py doctor [--json]     Setup Doctor's findings (exit code 1 if anything is broken)
-  backupmanager.py runbook             the recovery runbook as text (markdown)
-  backupmanager.py costs               what the cloud copies cost, and a full restore costs and takes
-"""
 CLI_CMDS = ("status", "list", "run", "doctor", "runbook", "costs", "help")
 
 
@@ -28338,7 +28457,7 @@ class MountEditorModal(ModalScreen[dict | None]):
 
     def _remote_value(self) -> str:
         v = self.query_one("#m-remote", Select).value
-        return "" if v == Select.BLANK else str(v)
+        return "" if sel_empty(v) else str(v)
 
     def _autofill_from_remote(self) -> None:
         """New mounts: name the service and mount point after the remote until the user types their own."""
@@ -28378,7 +28497,7 @@ class MountEditorModal(ModalScreen[dict | None]):
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
         sid = event.select.id
-        if sid == "m-preset" and event.value != Select.BLANK:
+        if sid == "m-preset" and not sel_empty(event.value):
             pid = str(event.value)
             self.query_one("#m-preset-desc", Label).update(self._preset_desc(pid))
             if pid != MOUNT_CUSTOM and not self._matches_preset(pid):
@@ -28399,7 +28518,7 @@ class MountEditorModal(ModalScreen[dict | None]):
     def _maybe_mark_custom(self) -> None:
         """Typing your own value switches the preset dropdown to Custom so it never lies."""
         sel = self.query_one("#m-preset", Select)
-        pid = "" if sel.value == Select.BLANK else str(sel.value)
+        pid = "" if sel_empty(sel.value) else str(sel.value)
         if pid in MOUNT_PRESETS and not self._matches_preset(pid):
             with self.prevent(Select.Changed):
                 sel.value = MOUNT_CUSTOM
@@ -28460,7 +28579,7 @@ class MountEditorModal(ModalScreen[dict | None]):
                 for k, fid in self.FIELD_IDS.items()}
         vals["cache_size"] = vals["cache_size"] or "10G"
         vfs = self.query_one("#m-vfsmode", Select).value
-        vals["vfs_cache_mode"] = "full" if vfs == Select.BLANK else str(vfs)
+        vals["vfs_cache_mode"] = "full" if sel_empty(vfs) else str(vfs)
         if not vals["transfers"].isdigit():
             self.app.notify("Parallel uploads must be a number.", severity="error")
             return
@@ -28470,7 +28589,7 @@ class MountEditorModal(ModalScreen[dict | None]):
             "remote": remote_name + sub,
             "mount_point": path,
             **vals,
-            "preset": MOUNT_CUSTOM if preset_sel == Select.BLANK else str(preset_sel),
+            "preset": MOUNT_CUSTOM if sel_empty(preset_sel) else str(preset_sel),
             "fast_list": False,
             "unit_type": "notify",
             "has_lazy_unmount": True,
@@ -28689,7 +28808,7 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def _kind(self, key: str) -> str:
         v = self.query_one(f"#s-{key}-kind", Select).value
-        return LOCAL_SOURCE if v == Select.BLANK else str(v)
+        return LOCAL_SOURCE if sel_empty(v) else str(v)
 
     def _update_side_hint(self, key: str) -> None:
         kind = self._kind(key)
@@ -28741,7 +28860,7 @@ class SyncJobModal(ModalScreen[dict | None]):
     def _watch_desc(self) -> str:
         """How each watched side is watched: local folders instantly, remotes on an interval."""
         wv = self.query_one("#s-watch", Select).value
-        sides = "path1" if wv == Select.BLANK else str(wv)
+        sides = "path1" if sel_empty(wv) else str(wv)
         poll = self._timing_value("bisync_poll_seconds")
         parts = []
         for key, label, want in (("src", "Path 1", sides != "path2"), ("dst", "Path 2", sides != "path1")):
@@ -28759,7 +28878,7 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def _update_trigger_ui(self) -> None:
         tv = self.query_one("#s-trigger", Select).value
-        trig = "manual" if tv == Select.BLANK else str(tv)
+        trig = "manual" if sel_empty(tv) else str(tv)
         row = self.query_one("#s-sched-row")
         if trig.startswith("cron-"):
             row.remove_class("hidden")
@@ -28813,7 +28932,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             for key in ("src", "dst"):
                 self._update_side_hint(key)
         elif sid in ("s-trigger", "s-sched", "s-watch"):
-            if sid == "s-sched" and event.value not in (Select.BLANK, CUSTOM_CHOICE):
+            if sid == "s-sched" and not sel_empty(event.value) and event.value != CUSTOM_CHOICE:
                 self.query_one("#s-cron", Input).value = str(event.value)
             self._update_trigger_ui()
 
@@ -28868,7 +28987,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             mv, tv = self.query_one("#s-mode", Select).value, self.query_one("#s-trigger", Select).value
             sv = self.query_one("#s-sched", Select).value
             src = self._location("src")
-            probe = {"mode": str(mv), "trigger": "manual" if tv == Select.BLANK else str(tv), "source": src,
+            probe = {"mode": str(mv), "trigger": "manual" if sel_empty(tv) else str(tv), "source": src,
                      "schedule": self.query_one("#s-cron", Input).value.strip() if sv == CUSTOM_CHOICE else str(sv)}
             why = sync_presteps_problem(probe)
             if why and not self.draft["pre_steps"]:
@@ -28949,9 +29068,9 @@ class SyncJobModal(ModalScreen[dict | None]):
                             "or use one-way / copy.", severity="error")
             return
         tv = self.query_one("#s-trigger", Select).value
-        trigger = "manual" if tv == Select.BLANK else str(tv)
+        trigger = "manual" if sel_empty(tv) else str(tv)
         wv = self.query_one("#s-watch", Select).value
-        watch = "path1" if wv == Select.BLANK else str(wv)
+        watch = "path1" if sel_empty(wv) else str(wv)
         timing: dict = {}
         for key, iid, label in (("settle_seconds", "s-settle", "Wait after the last change"),
                                 ("max_wait_seconds", "s-maxwait", "Sync anyway after"),
@@ -29136,13 +29255,13 @@ class NetworkScanModal(ModalScreen[dict | None]):
 
     def _selected_cidr(self) -> str:
         val = self.query_one("#ns-net", Select).value
-        if val == CUSTOM_CHOICE or val == Select.BLANK:
+        if val == CUSTOM_CHOICE or sel_empty(val):
             return self.query_one("#ns-cidr", Input).value.strip()
         return str(val)
 
     def _selected_ports(self) -> list[int]:
         val = self.query_one("#ns-port-choice", Select).value
-        if val == CUSTOM_CHOICE or val == Select.BLANK:
+        if val == CUSTOM_CHOICE or sel_empty(val):
             return parse_ports(self.query_one("#ns-ports", Input).value)
         return parse_ports(str(val))
 
@@ -29343,7 +29462,7 @@ class CopyModal(ModalScreen[dict | None]):
 
     def _side(self, side: str) -> tuple[str, str]:
         kind = self.query_one(f"#cp-{side}-kind", Select).value
-        kind = LOCAL_SOURCE if kind == Select.BLANK else str(kind)
+        kind = LOCAL_SOURCE if sel_empty(kind) else str(kind)
         return kind, self.query_one(f"#cp-{side}-path", Input).value.strip()
 
     def _location(self, side: str) -> str:
@@ -29967,13 +30086,13 @@ class FormModal(ModalScreen[dict | None]):
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
         f = next((f for f in self.fields if f.get("kind") == "select" and event.select.id == f"f-{f.get('id')}"), None)
-        if f and f.get("fill") and event.value != Select.BLANK:
+        if f and f.get("fill") and not sel_empty(event.value):
             for fid, val in (f["fill"].get(str(event.value)) or {}).items():
                 try:
                     self.query_one(f"#f-{fid}", Input).value = str(val)
                 except Exception:
                     pass
-        if event.select.id == "f-sched-preset" and event.value != Select.BLANK and str(event.value) != "CUSTOM":
+        if event.select.id == "f-sched-preset" and not sel_empty(event.value) and str(event.value) != "CUSTOM":
             try:
                 self.query_one("#f-sched-custom", Input).value = str(event.value)
             except Exception:
@@ -30054,7 +30173,7 @@ class FormModal(ModalScreen[dict | None]):
             if isinstance(w, Input):
                 values[f["id"]] = w.value if f.get("password") else w.value.strip()
             elif isinstance(w, Select):
-                values[f["id"]] = "" if w.value == Select.BLANK else str(w.value)
+                values[f["id"]] = "" if sel_empty(w.value) else str(w.value)
             elif isinstance(w, Checkbox):
                 values[f["id"]] = bool(w.value)
             elif isinstance(w, TextArea):
@@ -33633,6 +33752,9 @@ class BackupManagerApp(App):
     .modal-buttons Button {
         margin-left: 1;
     }
+    Screen.-narrow #btn-theme, Screen.-narrow #btn-about, Screen.-narrow #btn-fav-toggle {
+        display: none;
+    }
     #top-nav-bar {
         height: auto;
         background: $panel;
@@ -34173,13 +34295,19 @@ class BackupManagerApp(App):
     .ssh-tabs Button { margin-right: 1; min-width: 12; }
 """
 
+    # (a narrow terminal — 80 columns, a phone over SSH: the top bar's less-used buttons step aside; Theme and About
+    # stay one Ctrl+P search away)
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (110, "-wide")]
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("m", "open_menu", "Menu"),
         Binding("h", "go_home", "Home"),
         Binding("f1", "show_help", "Help"),
+        # (Textual's own "palette" hint means nothing to most people: it finds any page or action by typing)
+        Binding("ctrl+p", "command_palette", "Search actions", priority=True),
         Binding("f2", "toggle_tutor", "Lab guide", show=False),
         Binding("r", "refresh_all", "Refresh"),
+        Binding("slash", "find_in_table", "Find", show=False),
         Binding("p", "show_progress", "Progress", show=False),
         Binding("asterisk", "toggle_fav_page", "★ Favorite", show=False),
         # Work everywhere, even while typing in a text box or with a dialog open.
@@ -34285,6 +34413,46 @@ class BackupManagerApp(App):
 
         threading.Thread(target=watch, name="freeze-watchdog", daemon=True).start()
 
+    def _focus_firstrun(self) -> None:
+        try:   # (the app may be closing already, or another window is open: then not)
+            if len(self.screen_stack) == 1:
+                b = self.query_one("#btn-home-firstrun")
+                self._when_mounted(b, b.focus)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def action_find_in_table(self) -> None:
+        """/ in a table: jump to the next row with this text (rows are never hidden — Enter on a row must stay on the
+        item it shows)."""
+        t = self.focused if isinstance(self.focused, DataTable) else None
+        if t is None or not t.row_count:
+            self.set_status("Find (/): move to a table first (Tab).")
+            return
+
+        def go(v: dict | None) -> None:
+            q = str((v or {}).get("q") or "").strip().lower()
+            if not q:
+                return
+            self._find_q = q
+            self._find_next(t)
+        self.push_screen(FormModal("🔎 Find in this table", [
+            {"kind": "input", "id": "q", "label": "Text to find (the next match from the current row):",
+             "value": getattr(self, "_find_q", "")}], "Find", "primary"), go)
+
+    def _find_next(self, t) -> None:
+        q, n = getattr(self, "_find_q", ""), t.row_count
+        for step in range(1, n + 1):
+            i = (t.cursor_row + step) % n
+            try:
+                cells = t.get_row_at(i)
+            except Exception:  # noqa: BLE001
+                continue
+            if any(q in str(getattr(c, "plain", c)).lower() for c in cells):
+                t.move_cursor(row=i)
+                self.set_status(f"🔎 '{q}': row {i + 1} of {n} — / then Enter for the next one")
+                return
+        self.set_status(f"🔎 '{q}': not in this table")
+
     def action_refresh_all(self) -> None:
         # 'r' was bound to "refresh_all" but no action_refresh_all existed, so it did nothing.
         self.refresh_all()
@@ -34329,6 +34497,8 @@ class BackupManagerApp(App):
     def __init__(self):
         super().__init__()
         self.state = load_state()
+        if os.environ.get("SSH_CONNECTION") or os.environ.get("BM_LOW_BW") == "1":
+            self.animation_level = "none"   # (over SSH: no animations — every frame crosses the network)
         self.remotes_list: list[dict] = []
         self.active_jobs: list[dict] = []
         self.zfs_pools: list[dict] = []
@@ -35068,6 +35238,9 @@ class BackupManagerApp(App):
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
         self._startup_sync_and_mount_fixes()
+        if not LAB_MODE and not all_jobs(self.state):
+            # (no backups yet: the first thing to do has the focus — Enter starts it, no Tab needed)
+            self.set_timer(0.5, self._focus_firstrun)
         if not LAB_MODE:
             self.set_timer(2.5, self._settings_format_check)
             if not DEMO:
@@ -35136,7 +35309,12 @@ class BackupManagerApp(App):
         self.check_utility_dependencies(view_id, silent_if_ok=True)
 
     def set_status(self, msg: str) -> None:
-        self.query_one("#status-bar", Static).update(msg)
+        self.query_one("#status-bar", Static).update(safe_markup(msg))
+
+    def notify(self, message, *args, **kwargs):   # (toasts: names and paths in them show as typed)
+        if kwargs.get("markup", True) and isinstance(message, str):
+            message = safe_markup(message)
+        return super().notify(message, *args, **kwargs)   # (a toast's title is plain text in Textual: left as is)
 
     def _copy_text_with_feedback(self, text: str, label: str) -> None:
         if not text.strip():
@@ -35345,12 +35523,9 @@ class BackupManagerApp(App):
             btn = self.query_one("#btn-check-current-deps", Button)
         except Exception:      # the page is being built or torn down
             return
-        if btn.has_class("dep-flash-red"):
-            btn.remove_class("dep-flash-red")
-            btn.add_class("dep-flash-yellow")
-        else:
-            btn.remove_class("dep-flash-yellow")
-            btn.add_class("dep-flash-red")
+        # (steady, not blinking: blinking is hard on some eyes, and redraws the screen twice a second over SSH)
+        btn.remove_class("dep-flash-yellow")
+        btn.add_class("dep-flash-red")
 
     def show_dependency_report(self) -> None:
         """Indicator clicked: re-check everything for this page and show the details."""
@@ -37112,7 +37287,7 @@ class BackupManagerApp(App):
             await self._stop_all_log_procs()
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.value == Select.BLANK:
+        if sel_empty(event.value):
             return
         if event.select.id == "disc-remote":
             self._on_discovery_source_changed(str(event.value))
@@ -49420,7 +49595,7 @@ class BackupManagerApp(App):
         try:
             cfg["auto"] = self.query_one("#health-auto", Checkbox).value
             iv = self.query_one("#health-interval", Select).value
-            cfg["interval"] = int(iv) if iv != Select.BLANK else 10
+            cfg["interval"] = int(iv) if not sel_empty(iv) else 10
         except Exception:
             pass
         if cfg["auto"] and time.time() - self._health_last >= cfg["interval"]:
@@ -53285,14 +53460,14 @@ class BackupManagerApp(App):
             with self.prevent(Select.Changed):
                 cur = sel.value
                 sel.set_options(opts)
-                if cur != Select.BLANK and cur in [v for _, v in opts]:
+                if not sel_empty(cur) and cur in [v for _, v in opts]:
                     sel.value = cur
             self._update_discovery_target()
         self._when_mounted(sel, fill)      # (the Find Backups page may not be built yet)
 
     def _discovery_source(self) -> str:
         val = self.query_one("#disc-remote", Select).value
-        return "" if val == Select.BLANK else str(val)
+        return "" if sel_empty(val) else str(val)
 
     def _update_discovery_target(self) -> None:
         """Show the exact location that 'Scan' will use, next to the buttons."""
@@ -58147,6 +58322,7 @@ def run_self_test() -> int:
         real_save = save_state
         save_state = lambda *_a, **_k: None   # never write state during the test
         app = BackupManagerApp()
+        app._prime_sudo = lambda: False   # (never asks for sudo: a page that would, just doesn't get root here)
         try:
             async with app.run_test(size=(180, 55)) as pilot:
                 await pilot.pause(1.0)
@@ -58240,7 +58416,12 @@ if __name__ == "__main__":
     if _cli and _cli[0] in CLI_CMDS:
         sys.exit(run_cli(_cli))
     install_plain_symbols()
-    PLAIN_SYMBOLS = bool(load_state().get("plain_symbols")) or os.environ.get("BM_PLAIN") == "1"
+    # (the Linux text console can't draw emoji, and a terminal without UTF-8 shows them as garbage: plain symbols there
+    # on their own — 🎨 Theme still switches them for anyone)
+    _enc = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
+    _ps = load_state().get("plain_symbols")    # (None: not chosen — then automatic; a choice in 🎨 Theme always wins)
+    PLAIN_SYMBOLS = bool(_ps) if _ps is not None else (
+        os.environ.get("BM_PLAIN") == "1" or os.environ.get("TERM") == "linux" or (bool(_enc) and "utf8" not in _enc))
     if "--watch" in sys.argv[1:]:
         _rc = run_watch()
         if WATCH_HUNG:

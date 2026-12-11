@@ -4,6 +4,50 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.166
+
+Fixes and polish from researching Python and Textual, the toolkit the app is built on. App-only: no job files to
+rewrite.
+
+**Two bugs:**
+- **Text in brackets could crash the whole app.** A path like `[/srv/restic]`, a file "song [live].mp3" or a name in
+  brackets, shown in the status line, a message or a label, was read as styling. An unmatched one stopped the app; a
+  matched one silently disappeared. Now:
+  - The status line and messages keep only the app's own styling and show everything else as typed.
+  - Anywhere else, text that can't be read as styling is shown plainly, instead of stopping the app.
+- **"Nothing picked" in drop-down lists was checked wrongly.** Textual 8 renamed its "nothing picked" value, and the
+  old name quietly became `False`. Picking a discovery source or a remote could hand on the text "Select.NULL" as if it
+  were a real value. All 27 checks now recognise it on any Textual version.
+
+- **Start-up checks ran in the folder you started the app from.** Python looks there first, so a `json.py` or
+  `shutil.py` lying in, say, Downloads would have been imported and run as you. It could also make a working setup
+  look broken and get it rebuilt. Every start-up check and install now runs from `/`, and the app's own start sets
+  Python's module search to its own folder. Found while reviewing this release's faster start, which had the same
+  flaw.
+
+**Polish:**
+- **Ctrl+P "Search actions":** finds any page, button or job by typing a few letters. It's shown in the footer
+  (Textual's own hint just said "palette") and explained on the Home help.
+- **Tables keep your place** when they refresh (`r`, or after an action). The cursor goes back to the same item,
+  matched by its first column, instead of jumping to the top. The folder listings and the snapshot list are left out,
+  because their rows change meaning.
+- **`/` in a table finds the next row** containing your text. It never hides rows, because a row menu must always act
+  on the row you see.
+- **Small terminals** (80 columns, a phone over SSH): the less-used top-bar buttons (Theme, About, ☆) step aside. Ctrl+P
+  still finds them.
+- **No backups yet:** "🚀 Set Up My First Backup" has the focus, so Enter starts it.
+- **The Linux text console and terminals without UTF-8** get plain symbols automatically, since emoji show as boxes
+  there. A choice made in 🎨 Theme always wins.
+- **Over SSH:** no animations.
+- **The missing-tools button** stays red instead of blinking.
+- **`--help` and `-h`** print the commands at once, without starting the program or setting anything up.
+- **About half a second faster start:** Python now keeps its compiled copy of the app (1.7 s to 1.1 s measured here).
+- **Textual updates:** users get the newest Textual of the tested major version (8.x) only. A new major renames things
+  and has to be tested first. CI now runs the tests weekly against the newest Textual, and on Python 3.10 and 3.14 as
+  well as 3.12 (new in CI, not yet run).
+- **The self-test** (`--self-test`) no longer stops on a page that asks for sudo. It never asks for sudo now; it changes
+  nothing.
+
 ### 2026.12.10.165
 
 Fixes from researching every supported distro: Debian/Ubuntu (with Mint, Zorin and Pop!_OS), Fedora, Rocky/Alma/RHEL,

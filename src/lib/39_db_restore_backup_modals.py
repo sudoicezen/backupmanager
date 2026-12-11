@@ -1212,7 +1212,7 @@ class MountEditorModal(ModalScreen[dict | None]):
 
     def _remote_value(self) -> str:
         v = self.query_one("#m-remote", Select).value
-        return "" if v == Select.BLANK else str(v)
+        return "" if sel_empty(v) else str(v)
 
     def _autofill_from_remote(self) -> None:
         """New mounts: name the service and mount point after the remote until the user types their own."""
@@ -1252,7 +1252,7 @@ class MountEditorModal(ModalScreen[dict | None]):
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
         sid = event.select.id
-        if sid == "m-preset" and event.value != Select.BLANK:
+        if sid == "m-preset" and not sel_empty(event.value):
             pid = str(event.value)
             self.query_one("#m-preset-desc", Label).update(self._preset_desc(pid))
             if pid != MOUNT_CUSTOM and not self._matches_preset(pid):
@@ -1273,7 +1273,7 @@ class MountEditorModal(ModalScreen[dict | None]):
     def _maybe_mark_custom(self) -> None:
         """Typing your own value switches the preset dropdown to Custom so it never lies."""
         sel = self.query_one("#m-preset", Select)
-        pid = "" if sel.value == Select.BLANK else str(sel.value)
+        pid = "" if sel_empty(sel.value) else str(sel.value)
         if pid in MOUNT_PRESETS and not self._matches_preset(pid):
             with self.prevent(Select.Changed):
                 sel.value = MOUNT_CUSTOM
@@ -1334,7 +1334,7 @@ class MountEditorModal(ModalScreen[dict | None]):
                 for k, fid in self.FIELD_IDS.items()}
         vals["cache_size"] = vals["cache_size"] or "10G"
         vfs = self.query_one("#m-vfsmode", Select).value
-        vals["vfs_cache_mode"] = "full" if vfs == Select.BLANK else str(vfs)
+        vals["vfs_cache_mode"] = "full" if sel_empty(vfs) else str(vfs)
         if not vals["transfers"].isdigit():
             self.app.notify("Parallel uploads must be a number.", severity="error")
             return
@@ -1344,7 +1344,7 @@ class MountEditorModal(ModalScreen[dict | None]):
             "remote": remote_name + sub,
             "mount_point": path,
             **vals,
-            "preset": MOUNT_CUSTOM if preset_sel == Select.BLANK else str(preset_sel),
+            "preset": MOUNT_CUSTOM if sel_empty(preset_sel) else str(preset_sel),
             "fast_list": False,
             "unit_type": "notify",
             "has_lazy_unmount": True,

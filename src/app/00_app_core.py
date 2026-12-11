@@ -254,6 +254,9 @@ class BackupManagerApp(App):
     .modal-buttons Button {
         margin-left: 1;
     }
+    Screen.-narrow #btn-theme, Screen.-narrow #btn-about, Screen.-narrow #btn-fav-toggle {
+        display: none;
+    }
     #top-nav-bar {
         height: auto;
         background: $panel;
@@ -794,13 +797,19 @@ class BackupManagerApp(App):
     .ssh-tabs Button { margin-right: 1; min-width: 12; }
 """
 
+    # (a narrow terminal — 80 columns, a phone over SSH: the top bar's less-used buttons step aside; Theme and About
+    # stay one Ctrl+P search away)
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (110, "-wide")]
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("m", "open_menu", "Menu"),
         Binding("h", "go_home", "Home"),
         Binding("f1", "show_help", "Help"),
+        # (Textual's own "palette" hint means nothing to most people: it finds any page or action by typing)
+        Binding("ctrl+p", "command_palette", "Search actions", priority=True),
         Binding("f2", "toggle_tutor", "Lab guide", show=False),
         Binding("r", "refresh_all", "Refresh"),
+        Binding("slash", "find_in_table", "Find", show=False),
         Binding("p", "show_progress", "Progress", show=False),
         Binding("asterisk", "toggle_fav_page", "★ Favorite", show=False),
         # Work everywhere, even while typing in a text box or with a dialog open.
@@ -906,6 +915,46 @@ class BackupManagerApp(App):
 
         threading.Thread(target=watch, name="freeze-watchdog", daemon=True).start()
 
+    def _focus_firstrun(self) -> None:
+        try:   # (the app may be closing already, or another window is open: then not)
+            if len(self.screen_stack) == 1:
+                b = self.query_one("#btn-home-firstrun")
+                self._when_mounted(b, b.focus)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def action_find_in_table(self) -> None:
+        """/ in a table: jump to the next row with this text (rows are never hidden — Enter on a row must stay on the
+        item it shows)."""
+        t = self.focused if isinstance(self.focused, DataTable) else None
+        if t is None or not t.row_count:
+            self.set_status("Find (/): move to a table first (Tab).")
+            return
+
+        def go(v: dict | None) -> None:
+            q = str((v or {}).get("q") or "").strip().lower()
+            if not q:
+                return
+            self._find_q = q
+            self._find_next(t)
+        self.push_screen(FormModal("🔎 Find in this table", [
+            {"kind": "input", "id": "q", "label": "Text to find (the next match from the current row):",
+             "value": getattr(self, "_find_q", "")}], "Find", "primary"), go)
+
+    def _find_next(self, t) -> None:
+        q, n = getattr(self, "_find_q", ""), t.row_count
+        for step in range(1, n + 1):
+            i = (t.cursor_row + step) % n
+            try:
+                cells = t.get_row_at(i)
+            except Exception:  # noqa: BLE001
+                continue
+            if any(q in str(getattr(c, "plain", c)).lower() for c in cells):
+                t.move_cursor(row=i)
+                self.set_status(f"🔎 '{q}': row {i + 1} of {n} — / then Enter for the next one")
+                return
+        self.set_status(f"🔎 '{q}': not in this table")
+
     def action_refresh_all(self) -> None:
         # 'r' was bound to "refresh_all" but no action_refresh_all existed, so it did nothing.
         self.refresh_all()
@@ -950,6 +999,8 @@ class BackupManagerApp(App):
     def __init__(self):
         super().__init__()
         self.state = load_state()
+        if os.environ.get("SSH_CONNECTION") or os.environ.get("BM_LOW_BW") == "1":
+            self.animation_level = "none"   # (over SSH: no animations — every frame crosses the network)
         self.remotes_list: list[dict] = []
         self.active_jobs: list[dict] = []
         self.zfs_pools: list[dict] = []
@@ -1689,6 +1740,9 @@ class BackupManagerApp(App):
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
         self._startup_sync_and_mount_fixes()
+        if not LAB_MODE and not all_jobs(self.state):
+            # (no backups yet: the first thing to do has the focus — Enter starts it, no Tab needed)
+            self.set_timer(0.5, self._focus_firstrun)
         if not LAB_MODE:
             self.set_timer(2.5, self._settings_format_check)
             if not DEMO:
@@ -1757,7 +1811,12 @@ class BackupManagerApp(App):
         self.check_utility_dependencies(view_id, silent_if_ok=True)
 
     def set_status(self, msg: str) -> None:
-        self.query_one("#status-bar", Static).update(msg)
+        self.query_one("#status-bar", Static).update(safe_markup(msg))
+
+    def notify(self, message, *args, **kwargs):   # (toasts: names and paths in them show as typed)
+        if kwargs.get("markup", True) and isinstance(message, str):
+            message = safe_markup(message)
+        return super().notify(message, *args, **kwargs)   # (a toast's title is plain text in Textual: left as is)
 
     def _copy_text_with_feedback(self, text: str, label: str) -> None:
         if not text.strip():

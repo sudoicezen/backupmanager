@@ -151,7 +151,7 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def _kind(self, key: str) -> str:
         v = self.query_one(f"#s-{key}-kind", Select).value
-        return LOCAL_SOURCE if v == Select.BLANK else str(v)
+        return LOCAL_SOURCE if sel_empty(v) else str(v)
 
     def _update_side_hint(self, key: str) -> None:
         kind = self._kind(key)
@@ -203,7 +203,7 @@ class SyncJobModal(ModalScreen[dict | None]):
     def _watch_desc(self) -> str:
         """How each watched side is watched: local folders instantly, remotes on an interval."""
         wv = self.query_one("#s-watch", Select).value
-        sides = "path1" if wv == Select.BLANK else str(wv)
+        sides = "path1" if sel_empty(wv) else str(wv)
         poll = self._timing_value("bisync_poll_seconds")
         parts = []
         for key, label, want in (("src", "Path 1", sides != "path2"), ("dst", "Path 2", sides != "path1")):
@@ -221,7 +221,7 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def _update_trigger_ui(self) -> None:
         tv = self.query_one("#s-trigger", Select).value
-        trig = "manual" if tv == Select.BLANK else str(tv)
+        trig = "manual" if sel_empty(tv) else str(tv)
         row = self.query_one("#s-sched-row")
         if trig.startswith("cron-"):
             row.remove_class("hidden")
@@ -275,7 +275,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             for key in ("src", "dst"):
                 self._update_side_hint(key)
         elif sid in ("s-trigger", "s-sched", "s-watch"):
-            if sid == "s-sched" and event.value not in (Select.BLANK, CUSTOM_CHOICE):
+            if sid == "s-sched" and not sel_empty(event.value) and event.value != CUSTOM_CHOICE:
                 self.query_one("#s-cron", Input).value = str(event.value)
             self._update_trigger_ui()
 
@@ -330,7 +330,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             mv, tv = self.query_one("#s-mode", Select).value, self.query_one("#s-trigger", Select).value
             sv = self.query_one("#s-sched", Select).value
             src = self._location("src")
-            probe = {"mode": str(mv), "trigger": "manual" if tv == Select.BLANK else str(tv), "source": src,
+            probe = {"mode": str(mv), "trigger": "manual" if sel_empty(tv) else str(tv), "source": src,
                      "schedule": self.query_one("#s-cron", Input).value.strip() if sv == CUSTOM_CHOICE else str(sv)}
             why = sync_presteps_problem(probe)
             if why and not self.draft["pre_steps"]:
@@ -411,9 +411,9 @@ class SyncJobModal(ModalScreen[dict | None]):
                             "or use one-way / copy.", severity="error")
             return
         tv = self.query_one("#s-trigger", Select).value
-        trigger = "manual" if tv == Select.BLANK else str(tv)
+        trigger = "manual" if sel_empty(tv) else str(tv)
         wv = self.query_one("#s-watch", Select).value
-        watch = "path1" if wv == Select.BLANK else str(wv)
+        watch = "path1" if sel_empty(wv) else str(wv)
         timing: dict = {}
         for key, iid, label in (("settle_seconds", "s-settle", "Wait after the last change"),
                                 ("max_wait_seconds", "s-maxwait", "Sync anyway after"),
@@ -598,13 +598,13 @@ class NetworkScanModal(ModalScreen[dict | None]):
 
     def _selected_cidr(self) -> str:
         val = self.query_one("#ns-net", Select).value
-        if val == CUSTOM_CHOICE or val == Select.BLANK:
+        if val == CUSTOM_CHOICE or sel_empty(val):
             return self.query_one("#ns-cidr", Input).value.strip()
         return str(val)
 
     def _selected_ports(self) -> list[int]:
         val = self.query_one("#ns-port-choice", Select).value
-        if val == CUSTOM_CHOICE or val == Select.BLANK:
+        if val == CUSTOM_CHOICE or sel_empty(val):
             return parse_ports(self.query_one("#ns-ports", Input).value)
         return parse_ports(str(val))
 
@@ -805,7 +805,7 @@ class CopyModal(ModalScreen[dict | None]):
 
     def _side(self, side: str) -> tuple[str, str]:
         kind = self.query_one(f"#cp-{side}-kind", Select).value
-        kind = LOCAL_SOURCE if kind == Select.BLANK else str(kind)
+        kind = LOCAL_SOURCE if sel_empty(kind) else str(kind)
         return kind, self.query_one(f"#cp-{side}-path", Input).value.strip()
 
     def _location(self, side: str) -> str:
@@ -1429,13 +1429,13 @@ class FormModal(ModalScreen[dict | None]):
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
         f = next((f for f in self.fields if f.get("kind") == "select" and event.select.id == f"f-{f.get('id')}"), None)
-        if f and f.get("fill") and event.value != Select.BLANK:
+        if f and f.get("fill") and not sel_empty(event.value):
             for fid, val in (f["fill"].get(str(event.value)) or {}).items():
                 try:
                     self.query_one(f"#f-{fid}", Input).value = str(val)
                 except Exception:
                     pass
-        if event.select.id == "f-sched-preset" and event.value != Select.BLANK and str(event.value) != "CUSTOM":
+        if event.select.id == "f-sched-preset" and not sel_empty(event.value) and str(event.value) != "CUSTOM":
             try:
                 self.query_one("#f-sched-custom", Input).value = str(event.value)
             except Exception:
@@ -1516,7 +1516,7 @@ class FormModal(ModalScreen[dict | None]):
             if isinstance(w, Input):
                 values[f["id"]] = w.value if f.get("password") else w.value.strip()
             elif isinstance(w, Select):
-                values[f["id"]] = "" if w.value == Select.BLANK else str(w.value)
+                values[f["id"]] = "" if sel_empty(w.value) else str(w.value)
             elif isinstance(w, Checkbox):
                 values[f["id"]] = bool(w.value)
             elif isinstance(w, TextArea):

@@ -155,7 +155,7 @@
             await self._stop_all_log_procs()
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.value == Select.BLANK:
+        if sel_empty(event.value):
             return
         if event.select.id == "disc-remote":
             self._on_discovery_source_changed(str(event.value))

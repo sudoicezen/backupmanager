@@ -11,6 +11,7 @@ def run_self_test() -> int:
         real_save = save_state
         save_state = lambda *_a, **_k: None   # never write state during the test
         app = BackupManagerApp()
+        app._prime_sudo = lambda: False   # (never asks for sudo: a page that would, just doesn't get root here)
         try:
             async with app.run_test(size=(180, 55)) as pilot:
                 await pilot.pause(1.0)
@@ -104,7 +105,12 @@ if __name__ == "__main__":
     if _cli and _cli[0] in CLI_CMDS:
         sys.exit(run_cli(_cli))
     install_plain_symbols()
-    PLAIN_SYMBOLS = bool(load_state().get("plain_symbols")) or os.environ.get("BM_PLAIN") == "1"
+    # (the Linux text console can't draw emoji, and a terminal without UTF-8 shows them as garbage: plain symbols there
+    # on their own — 🎨 Theme still switches them for anyone)
+    _enc = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
+    _ps = load_state().get("plain_symbols")    # (None: not chosen — then automatic; a choice in 🎨 Theme always wins)
+    PLAIN_SYMBOLS = bool(_ps) if _ps is not None else (
+        os.environ.get("BM_PLAIN") == "1" or os.environ.get("TERM") == "linux" or (bool(_enc) and "utf8" not in _enc))
     if "--watch" in sys.argv[1:]:
         _rc = run_watch()
         if WATCH_HUNG:

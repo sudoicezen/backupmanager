@@ -42,7 +42,7 @@
         try:
             cfg["auto"] = self.query_one("#health-auto", Checkbox).value
             iv = self.query_one("#health-interval", Select).value
-            cfg["interval"] = int(iv) if iv != Select.BLANK else 10
+            cfg["interval"] = int(iv) if not sel_empty(iv) else 10
         except Exception:
             pass
         if cfg["auto"] and time.time() - self._health_last >= cfg["interval"]:

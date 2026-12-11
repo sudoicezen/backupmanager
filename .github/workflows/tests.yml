@@ -3,8 +3,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"   # weekly: the newest Textual (users get updates up to the tested major only)
 jobs:
   screens:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -24,6 +27,39 @@ jobs:
             sha256sum -c --quiet SHA256SUMS || echo "::warning::SHA256SUMS is out of date - run tools/sign-release.sh and commit SHA256SUMS + SHA256SUMS.sig, or computers that trust your key won't update"
           fi
       - name: Every page, button, row menu and dialog (headless)
+        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rfs -n auto
+  python-versions:
+    # the oldest and newest Python the app supports (3.10 is the minimum; distros ship 3.10 to 3.14)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r tests/requirements.txt
+      - run: python -m py_compile backupmanager.py modules/*.py
+      - name: Tests
+        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rfs -n auto
+  newest-textual:
+    # weekly (and by hand): the tests against the newest Textual — a new major that breaks something shows up here
+    # before the cap in TEXTUAL_SPEC is raised for users
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r tests/requirements.txt && pip install --upgrade textual
+      - run: python -c "import textual; print('Textual', textual.__version__)"
+      - name: Tests
         run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rfs -n auto
   screenshots:
     # 🎬 the demo mode's screenshots, refreshed on every push to main (kept on the 'screenshots' branch)

@@ -566,9 +566,13 @@ all from one place, without writing scripts or systemd units by hand.
 - **≡ Menu** (or `m`): pick a category, then a utility. The coloured box in the top bar shows
   where you are.
 - **❓ Help** (or `F1`): explains the page you're on.
-- **Dependency button** (top bar): green when every tool this page needs is installed; it flashes
-  red/yellow when something is missing — click it to see what and install it.
+- **Search actions** (`Ctrl+P`): type a few letters of anything — a page, a button, a job — and go straight there.
+- **Dependency button** (top bar): green when every tool this page needs is installed; red when
+  something is missing — click it to see what and install it.
 - `h` takes you back to this home page, `r` refreshes, `q` quits, `Esc` leaves a text box.
+- Long lists to pick from: start typing to jump to an entry.
+- Over SSH, or on a terminal that shows emoji as boxes: 🎨 Theme → plain symbols (on its own on the Linux console).
+- From scripts: `backupmanager.py --help` lists the commands (status, list, run, doctor) — no window needed.
 
 ## A typical first run
 1. **Sync & Cloud → Rclone: Remotes & Discovery**: press *Launch 'rclone config' Wizard* to add your cloud

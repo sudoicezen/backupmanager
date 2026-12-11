@@ -488,6 +488,50 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.166
+
+Fixes and polish from researching Python and Textual, the toolkit the app is built on. App-only: no job files to
+rewrite.
+
+**Two bugs:**
+- **Text in brackets could crash the whole app.** A path like `[/srv/restic]`, a file "song [live].mp3" or a name in
+  brackets, shown in the status line, a message or a label, was read as styling. An unmatched one stopped the app; a
+  matched one silently disappeared. Now:
+  - The status line and messages keep only the app's own styling and show everything else as typed.
+  - Anywhere else, text that can't be read as styling is shown plainly, instead of stopping the app.
+- **"Nothing picked" in drop-down lists was checked wrongly.** Textual 8 renamed its "nothing picked" value, and the
+  old name quietly became `False`. Picking a discovery source or a remote could hand on the text "Select.NULL" as if it
+  were a real value. All 27 checks now recognise it on any Textual version.
+
+- **Start-up checks ran in the folder you started the app from.** Python looks there first, so a `json.py` or
+  `shutil.py` lying in, say, Downloads would have been imported and run as you. It could also make a working setup
+  look broken and get it rebuilt. Every start-up check and install now runs from `/`, and the app's own start sets
+  Python's module search to its own folder. Found while reviewing this release's faster start, which had the same
+  flaw.
+
+**Polish:**
+- **Ctrl+P "Search actions":** finds any page, button or job by typing a few letters. It's shown in the footer
+  (Textual's own hint just said "palette") and explained on the Home help.
+- **Tables keep your place** when they refresh (`r`, or after an action). The cursor goes back to the same item,
+  matched by its first column, instead of jumping to the top. The folder listings and the snapshot list are left out,
+  because their rows change meaning.
+- **`/` in a table finds the next row** containing your text. It never hides rows, because a row menu must always act
+  on the row you see.
+- **Small terminals** (80 columns, a phone over SSH): the less-used top-bar buttons (Theme, About, ☆) step aside. Ctrl+P
+  still finds them.
+- **No backups yet:** "🚀 Set Up My First Backup" has the focus, so Enter starts it.
+- **The Linux text console and terminals without UTF-8** get plain symbols automatically, since emoji show as boxes
+  there. A choice made in 🎨 Theme always wins.
+- **Over SSH:** no animations.
+- **The missing-tools button** stays red instead of blinking.
+- **`--help` and `-h`** print the commands at once, without starting the program or setting anything up.
+- **About half a second faster start:** Python now keeps its compiled copy of the app (1.7 s to 1.1 s measured here).
+- **Textual updates:** users get the newest Textual of the tested major version (8.x) only. A new major renames things
+  and has to be tested first. CI now runs the tests weekly against the newest Textual, and on Python 3.10 and 3.14 as
+  well as 3.12 (new in CI, not yet run).
+- **The self-test** (`--self-test`) no longer stops on a page that asks for sudo. It never asks for sudo now; it changes
+  nothing.
+
 ### 2026.12.10.165
 
 Fixes from researching every supported distro: Debian/Ubuntu (with Mint, Zorin and Pop!_OS), Fedora, Rocky/Alma/RHEL,
@@ -692,99 +736,6 @@ sent. A popup isn't tried again later: it would pop up out of context.
 - `rclone backend features` was run for real.
 - The ZFS resume, bookmark and protected-history behaviour are new checks in `tools/root-checks.sh`. Run it again to
   verify them on real ZFS.
-
-### 2026.12.10.161
-
-Fixes from research into how the tools this app drives behave in real use: their docs, change logs, source code
-and bug reports. Each one was checked against the code here. This changes job scripts, so the app asks once to write
-your job files again: say yes.
-
-**Could lose data. Fixed:**
-- **VM backups (snapshot mode):** merging the backup snapshot back now goes only into the VM's own disk file. Before,
-  libvirt's default merged all the way down. When a VM's disk is built on a shared base image (linked clones,
-  cloud-image VMs), the merge went into that base and damaged every other VM built on it.
-- **VM backups, more:**
-  - A backup snapshot still in place (from a run that was killed, or another backup of the same VM still going) now
-    fails the step loudly, with the command to fix it. It is not merged back automatically: it may be another job's,
-    still being read.
-  - When the guest agent answers but can't freeze the file systems, the snapshot is taken without freezing, and the
-    log says so. Before, the backup failed or hung.
-  - In shutdown mode the VM is always started again afterwards. When it's still shutting down at that point, the
-    start waits for it to be off (up to 5 minutes).
-  - The saved VM definition is now the one to `define` from.
-  - The base-image check now also works for VMs that are switched off.
-- **restic, "keep all" (-1) on restic older than 0.16:** old versions took -1, then forgot snapshots they should have
-  kept. It's now a number no schedule reaches.
-- **restic, other computers' snapshots:** old snapshots are thinned only for this computer. Another computer backing up
-  into the same repository under the same job name keeps its own. Snapshots made under this computer's earlier name
-  (after a rename) are no longer thinned: thin them by hand if the repository grows.
-- **restic, missing source folder:** restic skips a source folder that's gone and backs up the rest. The run now says
-  "a source folder is missing" instead of looking fine.
-- **ZFS replication, snapshots taken on the copy:** receiving destroys every snapshot on the copy that's newer than the
-  common one, whatever its name. Only the app's own snapshots were checked. The copy's own snapshots (its own schedule,
-  or ones made by hand) were silently destroyed each run. Now the run stops and says why.
-- **ZFS replication, other changes:**
-  - Only the replication snapshots go across. Other snapshots piled up on the copy, never pruned.
-  - An encrypted dataset is sent raw: the copy stays encrypted, needs no key there, and replication no longer fails
-    after each reboot.
-  - Raw sends are used only for new copies, or copies that were already made that way. Switching an existing copy
-    would break its chain.
-- **Btrfs RAID1C3:** a new filesystem now keeps three copies of its own metadata too. With two copies, losing 2 disks
-  lost everything, the very case RAID1C3 is chosen for.
-- **tar archives:**
-  - A remote archive is written under a temporary name and renamed only when complete. A run that was cut off used to
-    leave a short archive that counted as a kept one and pushed out a good older one.
-  - Local archives are written to disk before the rename, so a power cut can't leave a short one either.
-- **rsync, deletion limit:** rsync's exit code keeps only one reason, so "files vanished" could hide "deletion limit
-  reached". The log is checked for it now.
-- **Two-way sync retries:** each retry is now judged by its own lines in the run log. An earlier try's "too many
-  deletes" could have decided the next step.
-- **Google Drive shortcuts:** a mirror into Google Drive leaves them out. A mirror deletes what isn't on your side, and
-  deleting a shortcut deletes the files in the folder it points to, wherever that folder is (rclone's own warning).
-  Two-way jobs and copies from Drive are unchanged: for them, leaving shortcuts out would look like deleted files.
-- **Wiping a disk:** each partition is wiped first, then the disk. Old pool and filesystem records inside partitions
-  came back when a new partition was made in the same place.
-- **Borg, other computers' locks:** a leftover lock is broken only when this computer made it (Borg's own name for the
-  computer). With a repository shared by several computers, another computer's running backup could lose its lock.
-
-**Could fail without telling you. Fixed:**
-- **Discord, long messages:** a message over Discord's limits (a long log tail, many folders) was refused whole, so the
-  alert never arrived. Messages are now cut to fit.
-- **Discord, many at once:** when Discord says "too many at once", the message is sent again after the wait it asks
-  for. This happens when several jobs fail together.
-- **Doctor, logged out:** it now warns when scheduled jobs that run as you won't run while nobody is logged in, and
-  shows the fix.
-- **Timer runs after start-up:** a missed run caught up at start-up waits up to 2 minutes for the network.
-- **Borg:**
-  - Exit codes are read the classic way whatever your settings say.
-  - Borg 2 is refused at save, with a clear reason: its commands and repositories differ.
-- **Kopia:**
-  - "Saved, but some files couldn't be read" is now a warning, not a failure.
-  - Its check no longer passes when Kopia found errors.
-- **Backrest import:**
-  - Options and environment settings that would make root run a program are refused, and so are options that read a
-    file in a home folder. Files elsewhere, such as /etc, are fine.
-  - Settings that Backrest fills in from its own environment (`${…}`) are flagged.
-  - Its repository-wide thinning rule is pointed out.
-- **Restore kit:** it warns when restic is too old to open the repository (older than 0.14).
-- **rclone remotes:** names with spaces and remotes with a description are read correctly.
-- **rclone version notes:** they now mention the SFTP and Seafile fixes in newer rclone.
-- **Daily disk check:**
-  - It no longer wakes sleeping disks.
-  - It warns when an SSD has used 90% of its rated writes.
-- **Two-way sync, kept copies:**
-  - A local side keeps them beside the folder (same disk) instead of in your home folder's cache. Copies already kept
-    in the cache are still cleared after 30 days.
-  - When the cloud side can't keep copies at all, the run carries on without them.
-- **Alert services:**
-  - The Gotify token is sent in a header, so it stays out of web server logs.
-  - ntfy titles keep their emoji.
-  - Long ntfy messages arrive as text, not an attachment.
-
-**Checked on real tools:** the VM snapshot flags (virsh help), the base-image chain (qemu-img), Borg's lock owner
-(Borg 1.2.8), rclone's remote list (1.76), and smartctl's sleep option (its manual). Kopia's "Created snapshot with root"
-line comes from its source and hasn't been seen in a real run yet. ZFS raw sends and the copy's-own-snapshots refusal are
-in `tools/root-checks.sh`: run it again to verify them on real ZFS.
 <!-- recent-changes:end -->
 
 ## License

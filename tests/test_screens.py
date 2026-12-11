@@ -7176,3 +7176,51 @@ def test_distro_support_165(tmp_path, monkeypatch):
     # SELinux sharing labels: semanage installed when it's missing (chcon's labels don't last)
     monkeypatch.setattr(BM.shutil, "which", lambda n: "/usr/bin/dnf" if n == "dnf" else None)
     assert BM.selinux_label_steps("/srv/share", "samba_share_t")[0][-1] == "policycoreutils-python-utils"
+
+
+def test_python_textual_polish_166(tmp_path):
+    """From the Python / Textual research (2026.12.10.166)."""
+    import asyncio
+    import subprocess
+    import sys
+    from textual.content import Content
+    from textual.widgets import DataTable, Select
+    # text with brackets never crashes the app, and shows as typed (the app's own style tags still work)
+    for s, want in (("path [/srv/restic] done", "path [/srv/restic] done"), ("song [live].mp3", "song [live].mp3"),
+                    ("ok [bold]x[/bold]", "ok x")):
+        assert Content.from_markup(BM.safe_markup(s)).plain == want
+    assert Content.from_markup("raw [/x] text").plain == "raw [/x] text"      # (anywhere else: plain, no crash)
+    # table cells too (the formatter patch is in place on this Textual)
+    import textual.widgets._data_table as _dt
+    assert "song [live].mp3" in _dt.default_cell_formatter("song [live].mp3").plain
+    # Textual 8 made Select.BLANK a plain False: "nothing picked" is checked by its type, everywhere
+    assert BM.sel_empty(Select.NULL) and not BM.sel_empty(False) and not BM.sel_empty("x")
+    src = (BM.Path(__file__).resolve().parents[1] / "src")
+    assert not [p for p in src.rglob("*.py") if "Select.BLANK" in p.read_text() and p.name != "00_header_bootstrap.py"]
+    # users get the newest Textual of the tested major only
+    assert BM.TEXTUAL_SPEC == "textual>=8,<9"
+    # --help answers at once (no window, no setup)
+    r = subprocess.run([sys.executable, str(BM.Path(__file__).resolve().parents[1] / "backupmanager.py"), "--help"],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and "backupmanager.py status" in r.stdout
+
+    # a refilled table keeps your place; a narrow terminal hides the less-used top-bar buttons
+    async def run():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert not app.query_one("#btn-about").display
+            app.set_status("[/x] crash?")
+            await pilot.pause()
+            t = app.query_one("#remotes-table", DataTable)
+            if not t.columns:
+                t.add_columns("a")
+            t.clear()
+            for i in range(8):
+                t.add_row(str(i), *[""] * (len(t.columns) - 1))
+            t.move_cursor(row=5)
+            t.clear()
+            for i in range(8):
+                t.add_row(str(i), *[""] * (len(t.columns) - 1))
+            assert t.cursor_row == 5
+    asyncio.run(run())

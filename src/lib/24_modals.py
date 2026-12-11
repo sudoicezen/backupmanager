@@ -51,11 +51,11 @@ class ZfsCreateModal(ModalScreen[dict | None]):
             return
         name = self.query_one("#zfs-c-name", Input).value.strip()
         kind_sel = self.query_one("#zfs-c-type", Select)
-        kind = str(kind_sel.value) if kind_sel.value != Select.BLANK else "filesystem"
+        kind = str(kind_sel.value) if not sel_empty(kind_sel.value) else "filesystem"
         size = self.query_one("#zfs-c-size", Input).value.strip()
         mp = self.query_one("#zfs-c-mp", Input).value.strip()
         comp_sel = self.query_one("#zfs-c-comp", Select)
-        comp = str(comp_sel.value) if comp_sel.value != Select.BLANK else "lz4"
+        comp = str(comp_sel.value) if not sel_empty(comp_sel.value) else "lz4"
         if name:
             self.dismiss({
                 "name": name,
@@ -113,7 +113,7 @@ class ZfsEditTuneModal(ModalScreen[dict | None]):
                 yield Button("Cancel", id="cancel")
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "zfs-preset" and event.value != Select.BLANK:
+        if event.select.id == "zfs-preset" and not sel_empty(event.value):
             preset = ZFS_TUNING_PRESETS.get(str(event.value))
             if preset:
                 pr = preset["props"]
@@ -233,7 +233,7 @@ class BtrfsEditTuneModal(ModalScreen[dict | None]):
                 yield Button("Cancel", id="cancel")
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "bt-preset" and event.value != Select.BLANK:
+        if event.select.id == "bt-preset" and not sel_empty(event.value):
             preset = BTRFS_TUNING_PRESETS.get(str(event.value))
             if preset:
                 self.query_one("#bt-mount-opts", Input).value = preset["mount_opts"]
@@ -409,7 +409,7 @@ class SshKeyWizardModal(ModalScreen[dict | None]):
         selected_pub = ""
         if self.existing_keys and not gen_new:
             sel = self.query_one("#ssh-key-select", Select)
-            if sel.value != Select.BLANK:
+            if not sel_empty(sel.value):
                 selected_pub = str(sel.value)
 
         self.dismiss({
@@ -552,7 +552,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 yield Button("Cancel", id="cancel")
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "r-sched-preset" and event.value != Select.BLANK:
+        if event.select.id == "r-sched-preset" and not sel_empty(event.value):
             val = str(event.value)
             if val != "CUSTOM":
                 self.query_one("#r-sched-custom", Input).value = val

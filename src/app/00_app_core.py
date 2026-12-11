@@ -1145,6 +1145,7 @@ class BackupManagerApp(App):
                     yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
+                    yield Button("🏠 Back Up Someone Else Here…", id="btn-home-guests")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
             with LazyPane(id="view-remotes", classes="view-pane"):

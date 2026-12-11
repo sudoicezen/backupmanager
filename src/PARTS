@@ -49,6 +49,7 @@ lib/47_lab_core.py	# --- 🧪 PRACTICE LAB (core part): lab mode, the lab passwo
 lib/48_uninstall_share_syncthing.py	# --- 🧹 CLEAN UNINSTALL: remove everything backupmanager set up — never your backups ---
 lib/49_virtual_machines.py	# --- 🖥 VIRTUAL MACHINES: which VMs there are, which job protects each, and how to get one back ---
 lib/50_first_backup_guide.py	# --- 🚀 FIRST-BACKUP GUIDE: what → where → set that place up → which engine → how often → password → summary ---
+lib/51_host_for_others.py	# --- 🏠 HOST BACKUPS FOR SOMEONE ELSE: a locked-down account here, and ONE script for their computer that pushes
 app/00_app_core.py	class BackupManagerApp(App):
 app/01_topbar_dependencies.py	    # --- dependency indicator (top bar) ---
 app/02_sync_jobs.py	    # --- SYNC JOBS (app side) ---
@@ -85,6 +86,7 @@ app/33_virtual_machines.py	    # ----- 🖥 virtual machines -----
 app/34_changed_files.py	    # ----- 🗂 changed files: originals & earlier versions -----
 app/35_locations_markers.py	    # ----- 📍 choose where a backup goes (point and click) -----
 app/36_first_backup_guide.py	    # ----- 🚀 first-backup guide: what → where → set that place up → which tool → how often → password → summary -----
+app/37_host_for_others.py	    # ----- 🏠 host backups for someone else: a locked-down account here + one script for their computer -----
 main.py	def run_self_test() -> int:
 
 # Built modules: the pieces after '@module <name> <what it is>' go into modules/<name>.py (lib/ pieces first,

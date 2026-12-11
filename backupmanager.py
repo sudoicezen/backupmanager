@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.175"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.176"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -34111,6 +34111,25 @@ Uses space in an account you already have. rclone signs in through your web brow
 access). The backup is stored as encrypted chunks — you won't see your files there, and the provider can't read
 them. These services limit how fast many small files can be uploaded, so the first backup can be slow.""",
 
+    "gdrive_id": """Your own Google client ID (when Google says "rate limit", Error 403)
+
+rclone signs in to Google Drive through one app that every rclone user shares — and Google limits how many new
+sign-ins that app may get. When it's used up, Google says "This app has reached its sign-in rate limit". Your own
+client ID is free, takes about 5 minutes, and is never shared:
+
+1. Open console.cloud.google.com and sign in with the Google account the backup goes to.
+2. Make a new project (any name, e.g. "my backups").
+3. APIs & Services › Library: search "Google Drive API" and press Enable.
+4. APIs & Services › OAuth consent screen (Google Auth Platform): User type "External", an app name, your e-mail
+   address. Then under Audience press "Publish app" — IMPORTANT: an app left "in testing" loses its sign-in after
+   7 days, and your backups would stop a week later. (Google then shows "unverified app" when you sign in: it's
+   your own app — choose Advanced › continue.)
+5. APIs & Services › Credentials › Create credentials › OAuth client ID: Application type "Desktop app".
+6. Copy the Client ID and the Client secret into this step, and go on — rclone signs in with your own app.
+
+The secret is written into your rclone settings (readable only by you), never on a command line.
+(This is rclone's own advice: rclone.org/drive/#making-your-own-client-id)""",
+
     "remote": """A place I already set up
 
 Any rclone remote from ☁️ Remotes: SFTP, WebDAV, a cloud account, an encrypted remote… The backup gets its own
@@ -34146,6 +34165,326 @@ Your backup is encrypted with it: without the password nobody can read it — in
   (~/.config/backupmanager). Restores on this computer find it on their own.
 • For a restore on ANOTHER computer (after this one is lost) you need it too: keep a copy somewhere else — a
   password manager, or the printed 🧾 Disaster-Recovery Sheet (Recovery page).""",
+}
+# --- 🏠 HOST BACKUPS FOR SOMEONE ELSE: a locked-down account here, and ONE script for their computer that pushes
+# their folders to it (borg append-only backups, or an rsync mirror) over SSH ---
+# The owner's choice (2026-12-11): the two people know each other, so the SSH key is made here and travels INSIDE the
+# script. What keeps that safe: the key can do one thing only on this server — `restrict` + a forced command (borg
+# serve --append-only --restrict-to-path, or rrsync into their folder): no shell, no forwarding, no other folder; the
+# script is written readable by you only; their backup password is made on THEIR computer (you can't read their
+# backups); and the guest can be revoked here (their key line goes).
+
+GUESTS_HOME = Path("/var/lib/backupmanager/guests")      # the guest accounts' homes (their authorized_keys)
+HFO_METHODS = {
+    "backup": "📦 Backup — versions, encrypted on their computer (borg; append-only: they can add, never delete)",
+    "sync": "🔁 Sync — a plain copy of their folders here (rsync; no versions, and you can read the files)",
+}
+
+
+def hfo_account(name: str) -> str:
+    return f"bm-{name}"
+
+
+def hfo_forced_command(method: str, path: str) -> str:
+    """What their key may run here — nothing else."""
+    if method == "backup":
+        return f"borg serve --append-only --restrict-to-path {path}"
+    return f"rrsync {path}"     # (rsync's own restricted mode: only inside that folder; found at setup)
+
+
+def hfo_key_line(method: str, path: str, pubkey: str, name: str) -> str:
+    cmd = hfo_forced_command(method, path).replace('"', '')
+    return f'restrict,command="{cmd}" {pubkey.strip()} backupmanager-guest-{name}'
+
+
+HFO_NAME_RE = re.compile(r"[a-z][a-z0-9-]{1,20}")
+HFO_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]+")
+HFO_ADDR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
+
+
+def hfo_check(g: dict) -> None:
+    """Everything a root script here is written from — checked again right before (the settings file is yours: a
+    hand-edited guest must never become a root command)."""
+    p = str(g.get("path", ""))
+    if not HFO_NAME_RE.fullmatch(str(g.get("name", ""))) or not HFO_PATH_RE.fullmatch(p) or \
+            any(x in (".", "..") for x in p.split("/")) or p.rstrip("/").startswith(str(GUESTS_HOME)) or \
+            ("address" in g and not HFO_ADDR_RE.fullmatch(str(g["address"]))) or \
+            ("port" in g and not (str(g["port"]).isascii() and str(g["port"]).isdigit() and 0 < int(g["port"]) < 65536)):
+        raise ValueError(f"guest settings not safe to use: {g.get('name')!r}")
+
+
+def hfo_key_write_bash(method: str, path: str, pubkey: str, name: str) -> str:
+    """The lines that write their ONE key line into "$KEYFILE" (a quoted heredoc: written exactly as made here; rrsync's
+    path, found on this computer, filled in after)."""
+    line = hfo_key_line(method, path, pubkey, name)
+    if method == "sync":
+        line = line.replace('command="rrsync ', 'command="@@RR@@ ')
+    out = f"cat > \"$KEYFILE\" <<'BM_KEYLINE'\n{line}\nBM_KEYLINE\n"
+    if method == "sync":
+        out += 'sed -i "s#@@RR@@#$RR#" "$KEYFILE"\n'
+    return out
+
+
+def hfo_server_setup_sh(g: dict, pubkey: str) -> str:
+    """Runs once here, as root: the guest's account (no password; their key runs one command only), their folder
+    (theirs only — an existing folder is used only when it's empty), the tool, and their one key line."""
+    hfo_check(g)
+    if not re.fullmatch(r"(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+( [^\n\"]*)?", pubkey.strip()):
+        raise ValueError("unexpected public key")
+    q = shlex.quote
+    acct, path, home = hfo_account(g["name"]), g["path"].rstrip("/"), GUESTS_HOME / g["name"]
+    tool = "borg" if g["method"] == "backup" else "rsync"
+    rrsync = ("" if g["method"] == "backup" else
+              'RR=$(command -v rrsync || ls /usr/share/doc/rsync/scripts/rrsync /usr/share/rsync/scripts/rrsync '
+              '2>/dev/null | head -n 1)\n'
+              '[ -n "$RR" ] || { echo "rrsync (rsync\'s restricted mode) wasn\'t found — update rsync, then run '
+              'again."; exit 1; }\n'
+              '[ -x "$RR" ] || chmod 755 "$RR"\n')
+    return f"""#!/usr/bin/env bash
+# backupmanager: let {q(g['name'])} push {'backups' if g['method'] == 'backup' else 'a copy of their folders'} to this computer
+set -euo pipefail
+ACCT={q(acct)}; DATA={q(path)}; HOMEDIR={q(str(home))}; GUESTS={q(str(GUESTS_HOME))}
+if ! command -v {tool} >/dev/null 2>&1; then
+    apt-get install -y {tool} >/dev/null 2>&1 || dnf install -y {tool} >/dev/null 2>&1 || \\
+        pacman -S --needed --noconfirm {tool} >/dev/null 2>&1 || zypper -n install {tool} >/dev/null 2>&1 || true
+fi
+command -v {tool} >/dev/null || {{ echo "{tool} is needed here — install it, then run this again."; exit 1; }}
+{rrsync}# their folder: a new one — or an existing EMPTY one (a folder with data in it is never handed to them)
+if [ -e "$DATA" ] || [ -L "$DATA" ]; then
+    if [ -L "$DATA" ] || [ ! -d "$DATA" ] || [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
+        echo "$DATA is there already and isn't an empty folder — choose a new folder for them (nothing was changed)."
+        exit 1
+    fi
+fi
+install -d -m 755 "$GUESTS"
+if id "$ACCT" >/dev/null 2>&1; then
+    # (again after a revoke: unlocked, its home put right)
+    usermod -U -e '' -d "$HOMEDIR" "$ACCT" 2>/dev/null || usermod -e '' -d "$HOMEDIR" "$ACCT"
+else
+    useradd -r -U -M -d "$HOMEDIR" -s /bin/sh -c "backupmanager guest" "$ACCT"
+fi
+usermod -p '*' "$ACCT"     # (no password — and not "locked": sshd without PAM refuses locked accounts, keys too)
+install -d -m 700 -o "$ACCT" -g "$ACCT" "$HOMEDIR" "$HOMEDIR/.ssh"
+install -d -m 700 -o "$ACCT" -g "$ACCT" "$DATA"
+# their ONE key: it can run only the command in it, inside $DATA — no shell, no forwarding, nothing else
+KEYFILE="$HOMEDIR/.ssh/authorized_keys"
+{hfo_key_write_bash(g['method'], path, pubkey, g['name'])}chown "$ACCT:$ACCT" "$KEYFILE"; chmod 600 "$KEYFILE"
+if command -v semanage >/dev/null 2>&1; then   # (SELinux: sshd reads keys only from files labelled for that)
+    semanage fcontext -a -t ssh_home_t "$GUESTS/[^/]+/\\.ssh(/.*)?" 2>/dev/null || \\
+        semanage fcontext -m -t ssh_home_t "$GUESTS/[^/]+/\\.ssh(/.*)?" 2>/dev/null || true
+fi
+command -v restorecon >/dev/null 2>&1 && restorecon -R "$HOMEDIR" 2>/dev/null || true
+if sshd -T 2>/dev/null | grep -qiE '^(allowusers|allowgroups) '; then
+    echo "⚠️ This computer's SSH lets in only some users (AllowUsers / AllowGroups): add $ACCT there, then reload sshd."
+fi
+if sshd -T 2>/dev/null | grep -qiE '^authorizedkeyscommand [^n]'; then
+    echo "⚠️ This computer's SSH takes keys from a command (AuthorizedKeysCommand) — check it reads $KEYFILE too."
+fi
+echo "✅ $ACCT can push to $DATA (their key can do that, and nothing else)."
+"""
+
+
+def hfo_revoke_sh(g: dict) -> str:
+    hfo_check(g)
+    q = shlex.quote
+    return f"""#!/usr/bin/env bash
+# backupmanager: stop a guest pushing here — their key goes, their account is locked, anything they run now ends.
+# Their data stays (remove it yourself when you're sure).
+set -uo pipefail
+ACCT={q(hfo_account(g['name']))}; DATA={q(g['path'])}; KEYFILE={q(str(GUESTS_HOME / g['name'] / '.ssh' / 'authorized_keys'))}
+rm -f "$KEYFILE" || {{ echo "Couldn't remove $KEYFILE"; exit 1; }}
+usermod -L -e 1 "$ACCT" 2>/dev/null || true
+pkill -KILL -u "$ACCT" 2>/dev/null || true
+[ ! -e "$KEYFILE" ] || exit 1
+echo "✅ $ACCT can't push here any more (data kept in $DATA)."
+"""
+
+
+def hfo_client_sh(g: dict, private_key: str, known_hosts_line: str) -> str:
+    """The script for THEIR computer: the key, this server pinned, the folders they pick, a daily timer, the first
+    push. Their backup password is made there (this computer never sees it)."""
+    q = shlex.quote
+    label = f"{g['name']}-to-{g['server_name']}"
+    target = f"ssh://{hfo_account(g['name'])}@{g['address']}:{g['port']}{g['path'].rstrip('/')}"
+    tool = "borg" if g["method"] == "backup" else "rsync"
+    return f"""#!/usr/bin/env bash
+# backupmanager: push your folders to {g['server_name']} ({g['address']}) — {'encrypted backups (borg)' if g['method'] == 'backup' else 'a copy of your folders (rsync)'}.
+# Made for '{g['name']}' by the person who runs that server. Run it once (as yourself, not root): it asks which
+# folders to send, sets everything up, makes a daily schedule, and sends them the first time.
+# KEEP THIS FILE PRIVATE: it holds the key that lets this computer push to that server (it can do nothing else
+# there). Delete it after running it — what it sets up keeps working.
+set -euo pipefail
+[ "$(id -u)" != 0 ] || {{ echo "Run this as yourself, not as root (it asks for sudo only to install {tool})."; exit 1; }}
+LABEL={q(label)}
+METHOD={q(g['method'])}
+TARGET={q(target)}
+HOST={q(g['address'])}; PORT={int(g['port'])}; ACCT={q(hfo_account(g['name']))}; DEST={q(g['path'].rstrip('/'))}
+DIR="${{XDG_CONFIG_HOME:-$HOME/.config}}/backupmanager-push/$LABEL"
+umask 077
+mkdir -p "$DIR"
+
+# 1. the tool
+if ! command -v {tool} >/dev/null 2>&1; then
+    echo "Installing {tool} (asks for your password)…"
+    if command -v apt-get >/dev/null; then sudo apt-get install -y {tool}
+    elif command -v dnf >/dev/null; then sudo dnf install -y {tool}
+    elif command -v pacman >/dev/null; then sudo pacman -S --needed --noconfirm {tool}
+    elif command -v zypper >/dev/null; then sudo zypper -n install {tool}
+    fi
+fi
+command -v {tool} >/dev/null || {{ echo "Please install {tool}, then run this again."; exit 1; }}
+
+# 2. the key, and the server pinned (it must be THAT computer — never a stand-in)
+cat > "$DIR/key" <<'BM_KEY'
+{private_key.strip()}
+BM_KEY
+chmod 600 "$DIR/key"
+printf '%s\\n' {q(known_hosts_line)} > "$DIR/known_hosts"
+SSH="ssh -i '$DIR/key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$DIR/known_hosts' -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 -p $PORT"
+
+# 3. which folders
+if [ "$#" -gt 0 ]; then FOLDERS=("$@")
+else
+    DEF=()
+    for f in Documents Pictures Desktop Music Videos; do [ -d "$HOME/$f" ] && DEF+=("$HOME/$f"); done
+    echo "Which folders should go to {g['server_name']}? One per line (Tab completes); an empty line ends."
+    echo "Just press Enter to send: ${{DEF[*]:-your home folder}}"
+    FOLDERS=()
+    while read -e -r -p "> " LINE && [ -n "$LINE" ]; do FOLDERS+=("$LINE"); done
+    [ "${{#FOLDERS[@]}}" -gt 0 ] || FOLDERS=("${{DEF[@]:-$HOME}}")
+fi
+REAL=()
+for f in "${{FOLDERS[@]}}"; do
+    f="${{f/#\\~/$HOME}}"
+    if [ -d "$f" ] && [ "$(cd "$f" && pwd)" != / ]; then REAL+=("$(cd "$f" && pwd)")
+    else echo "  (skipped: $f — not a folder, or the whole computer)"; fi
+done
+[ "${{#REAL[@]}}" -gt 0 ] || {{ echo "No folders to send."; exit 1; }}
+printf '%s\\n' "${{REAL[@]}}" > "$DIR/folders"
+echo "Sending: ${{REAL[*]}}"
+
+# 4. the push script (what the schedule runs)
+cat > "$DIR/push.sh" <<'BM_PUSH'
+#!/usr/bin/env bash
+# backupmanager-push: send the folders listed in "folders" (next to this file) to the backup server
+set -uo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$DIR/settings"
+mapfile -t FOLDERS < "$DIR/folders"
+SSH="ssh -i '$DIR/key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$DIR/known_hosts' -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 -p $PORT"
+if [ "$METHOD" = backup ]; then
+    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat $DIR/password" BORG_REPO="$TARGET"
+    borg create --stats --compression zstd --exclude-caches \\
+        --exclude '*/.cache' --exclude '*/.local/share/Trash' \\
+        "::{{hostname}}-{{now:%Y-%m-%dT%H:%M:%S}}" "${{FOLDERS[@]}}" || exit 1
+    # (the server keeps everything until its owner compacts: pruning here only marks old backups as gone)
+    borg prune --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --glob-archives '{{hostname}}-*' || true
+else
+    for f in "${{FOLDERS[@]}}"; do
+        # (named after its whole path — two folders called Documents never land in the same place there)
+        rel="${{f#$HOME/}}"; rel="${{rel#/}}"; name="${{rel//\//__}}"
+        rsync -a --delete --partial -e "$SSH" "$f/" "$ACCT@$HOST:$name/" || exit 1
+    done
+fi
+echo "$(date): sent ${{#FOLDERS[@]}} folder(s)"
+BM_PUSH
+chmod 700 "$DIR/push.sh"
+printf 'METHOD=%q\\nTARGET=%q\\nHOST=%q\\nPORT=%q\\nACCT=%q\\n' "$METHOD" "$TARGET" "$HOST" "$PORT" "$ACCT" > "$DIR/settings"
+
+# 5. the backup password — made HERE: the server's owner never sees it, and can't read your backups
+if [ "$METHOD" = backup ]; then
+    if [ ! -s "$DIR/password" ]; then
+        head -c 32 /dev/urandom | base64 | tr -d '\\n=+/' > "$DIR/password"
+    fi
+    chmod 600 "$DIR/password"
+    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat $DIR/password"
+    if ! borg info "$TARGET" >/dev/null 2>&1; then
+        echo "Making your encrypted backup store on {g['server_name']}…"
+        borg init --encryption=repokey-blake2 "$TARGET"
+    fi
+fi
+
+# 6. every day (and catching up after the computer was off)
+UNIT="backupmanager-push-$LABEL"
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/$UNIT.service" <<EOF
+[Unit]
+Description=backupmanager: push my folders to {g['server_name']}
+[Service]
+Type=oneshot
+ExecStart=/bin/bash "$DIR/push.sh"
+EOF
+cat > "$HOME/.config/systemd/user/$UNIT.timer" <<EOF
+[Unit]
+Description=backupmanager: push my folders to {g['server_name']} every day
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+RandomizedDelaySec=30min
+[Install]
+WantedBy=timers.target
+EOF
+if systemctl --user daemon-reload && systemctl --user enable --now "$UNIT.timer" >/dev/null; then
+    # (it runs while you're logged out too only with "linger" — allowed for yourself on most systems)
+    if loginctl enable-linger "$(id -un)" 2>/dev/null; then echo "✅ It runs every day, also while you're logged out."
+    else echo "✅ It runs every day while you're logged in (and catches up when you log in)."; fi
+else
+    echo "⚠️ Couldn't set up the daily run here — run $DIR/push.sh yourself, or from cron."
+fi
+
+# 7. the first push
+echo "Sending now (the first time sends everything)…"
+/bin/bash "$DIR/push.sh"
+echo
+echo "✅ Done. Settings, key and the list of folders: $DIR"
+echo "   Change the folders: edit $DIR/folders.  Send now: bash $DIR/push.sh"
+if [ "$METHOD" = backup ]; then
+    echo "⚠️ Your backup password is in $DIR/password — without it the backups can't be opened, not even by you."
+    echo "   Keep a copy somewhere else (a password manager, or printed)."
+fi
+echo "You can delete this script now."
+"""
+
+
+HFO_LEARN = {
+    "who": """Who is it for?
+
+A short name for the person or computer that will send its backups here — it names their account on this
+computer and their folder (letters, digits and - only).""",
+    "where": """Where their data goes
+
+A folder on this computer — theirs alone: their account can write only there, and nobody else can read it.
+Put it on a disk with room for their data, and its history (backups keep versions).
+
+Tip: a ZFS dataset or Btrfs subvolume of its own lets you give it a size limit and take snapshots of it.""",
+    "method": """Backup or sync?
+
+• Backup (recommended) — borg keeps versions, encrypted on THEIR computer with a password made there: you store
+  their backups but can't read them. Append-only: if their computer is taken over (ransomware), it can add backups
+  but never delete the ones here. Pruning on their side only marks old backups as gone; the space comes back when
+  the store here is compacted — which makes those deletions final, so look at `borg list` (as the guest's
+  account) first: deletions you don't expect may mean their computer was taken over.
+• Sync — rsync keeps a plain copy of their folders here (a mirror: what they delete goes here too, at the next run).
+  No versions, and the files are readable here (as root — the folder is the guest's own). Pair it with snapshots of
+  that folder here (ZFS/Btrfs snapshot schedules) so a deletion or ransomware there can be undone.""",
+    "reach": """How do they reach this computer?
+
+Their computer connects to this one with SSH. Type the name or address they will use:
+
+• On the same home network: this computer's name (name.local) or its address (192.168.…).
+• From elsewhere (over the internet): your home's public address or a dynamic-DNS name, with the SSH port
+  forwarded to this computer on your router — or both computers on a WireGuard tunnel (🔐 WireGuard). The key can do
+  nothing but push their backups, but an SSH port open to the internet still gets knocked on: use a non-standard
+  port and keep this computer updated.""",
+    "summary": """What happens now
+
+1. A terminal shows the steps that run here as root (read them): their account (no password), their folder, and
+   their one key line — it can only push into that folder.
+2. A script for their computer is written to your home folder, readable only by you. Give it to them privately
+   (in person, on a USB stick, or an encrypted message — not plain email): it holds the key.
+3. They run it as themselves: it asks which folders to send, sets up a daily push and sends the first one.
+
+You can stop them pushing at any time: 🏠 Guests › Revoke (their key goes; their data stays).""",
 }
 class BackupManagerApp(App):
 
@@ -35294,6 +35633,7 @@ class BackupManagerApp(App):
                     yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
+                    yield Button("🏠 Back Up Someone Else Here…", id="btn-home-guests")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
             with LazyPane(id="view-remotes", classes="view-pane"):
@@ -42384,6 +42724,9 @@ class BackupManagerApp(App):
             return True
         if bid == "btn-home-firstrun":
             self._firstrun_guide()
+            return True
+        if bid == "btn-home-guests":
+            self._hfo_menu()
             return True
         if bid == "btn-home-notify":
             self._switch_to_view("view-notify")
@@ -59185,11 +59528,26 @@ class BackupManagerApp(App):
 
     # 3. the place: Google Drive / OneDrive / Dropbox — rclone signs in through the browser
     def _fb_consumer(self) -> None:
-        fields = [{"kind": "select", "id": "svc", "label": "Which account?", "value": "drive",
+        prev = self._fb.get("consumer_prev") or {}
+        fields = [{"kind": "select", "id": "svc", "label": "Which account?", "value": prev.get("svc", "drive"),
                    "options": [("Google Drive", "drive"), ("Microsoft OneDrive", "onedrive"), ("Dropbox", "dropbox")]},
-                  {"kind": "input", "id": "path", "label": "Folder in it:", "value": "backups"},
+                  {"kind": "input", "id": "path", "label": "Folder in it:", "value": prev.get("path", "backups")},
+                  {"kind": "note", "value": "Google Drive only, optional — your own Google client ID (when Google says "
+                                            "\"rate limit\": the button below says how to make one):"},
+                  {"kind": "input", "id": "cid", "label": "   Client ID:", "value": prev.get("cid", ""),
+                   "placeholder": "123456789-abc….apps.googleusercontent.com"},
+                  {"kind": "input", "id": "csecret", "label": "   Client secret:", "value": "", "password": True},
+                  {"kind": "button", "id": "fb-gid", "label": "🔑 How to make my own Google client ID",
+                   "on_press": lambda m: self._show_text("🔑 Your own Google client ID", FB_LEARN["gdrive_id"])},
                   {"kind": "note", "value": "Next, rclone signs in: a page opens in your web browser — allow the "
                                             "access there, then come back here."}]
+
+        def validate(v: dict) -> str | None:
+            if v["svc"] == "drive" and bool(v["cid"].strip()) != bool(v["csecret"].strip()):
+                return "Give both the client ID and the client secret (or neither)."
+            if v["cid"].strip() and not re.fullmatch(r"[A-Za-z0-9._-]+\.apps\.googleusercontent\.com", v["cid"].strip()):
+                return "A Google client ID ends in .apps.googleusercontent.com."
+            return None
 
         def ok(v: dict) -> None:
             label = {"drive": "Google Drive", "onedrive": "OneDrive", "dropbox": "Dropbox"}[v["svc"]]
@@ -59204,11 +59562,24 @@ class BackupManagerApp(App):
                 self._fb["dest"] = {"kind": "consumer", "remote": name, "path": path, "label": f"{label} ({name}:{path})"}
                 self._fb_engine()
                 return
+            self._fb["consumer_prev"] = {k: v[k] for k in ("svc", "path", "cid")}
             name = self._fb_unique_remote(base)
             has_browser = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and \
                 not os.environ.get("SSH_CONNECTION")
-            cmd = ["rclone", "config", "create", name, v["svc"]] + ([] if has_browser else ["config_is_local=false"])
+            local = [] if has_browser else ["config_is_local=false"]
             fh_keep(rclone_config_path(), f"before adding the rclone remote {name}: (first-backup guide)")
+            if v["svc"] == "drive" and v["cid"].strip():
+                # your own client ID: written into rclone.conf first (the secret never on a command line), then
+                # rclone signs in with it (`config update` keeps what's in the file and still runs the sign-in)
+                ok_p, err = rclone_conf_put(name, {"client_id": (v["cid"].strip(), False),
+                                                   "client_secret": (v["csecret"].strip(), False),
+                                                   "scope": ("drive", False)}, rtype="drive")
+                if not ok_p:
+                    self._result(f"☁️ {label}", False, err)
+                    return
+                cmd = ["rclone", "config", "update", name, "scope=drive"] + local
+            else:
+                cmd = ["rclone", "config", "create", name, v["svc"]] + local
             with self.suspend():
                 print(f"\n>>> {shlex.join(cmd)}\n\nSign in to {label} in the page that opens, and allow rclone. "
                       "(No browser here? rclone shows what to run on a computer with one.)\n", flush=True)
@@ -59219,13 +59590,16 @@ class BackupManagerApp(App):
                     pass
             if rc != 0:
                 self._menu_fns(f"☁️ Signing in to {label} didn't finish (rclone exit {rc})", [
+                    *([("🔑 Google said \"rate limit\" (Error 403)? Use my own Google client ID — how, then try again",
+                        lambda: (self._show_text("🔑 Your own Google client ID", FB_LEARN["gdrive_id"]),
+                                 self._fb_consumer()))] if v["svc"] == "drive" else []),
                     ("🔄 Try again", self._fb_consumer), ("‹ Back", self._fb_where)])
                 return
             self._fb.setdefault("signed_in", {})[base] = True
             path = v["path"].strip().strip("/") or "backups"
             self._fb["dest"] = {"kind": "consumer", "remote": name, "path": path, "label": f"{label} ({name}:{path})"}
             self._fb_engine()
-        self._fb_form(3, "Which account?", fields, ok, "consumer", back=self._fb_where)
+        self._fb_form(3, "Which account?", fields, ok, "consumer", back=self._fb_where, validate=validate)
 
     # 3. the place: an rclone remote already set up
     def _fb_remote(self) -> None:
@@ -59496,6 +59870,193 @@ class BackupManagerApp(App):
         fn = getattr(self, "_recovery_sheet_make", None)
         if fn:
             fn()
+    # ----- 🏠 host backups for someone else: a locked-down account here + one script for their computer -----
+    def _hfo_menu(self) -> None:
+        guests = self.state.get("guests") or []
+        items = [("➕ Let someone back up to this computer (a short guide)", self._hfo_start)]
+        for g in guests:
+            items.append((f"🚫 Revoke '{g['name']}' — they can't push any more (their data stays in {g['path']})",
+                          lambda g=g: self._hfo_revoke(g)))
+        items.append(("❓ How this works", lambda: self._show_text("🏠 Backups from someone else", HFO_LEARN["summary"])))
+        self._menu_fns("🏠 Someone else's backups, kept here" + (f" — {len(guests)} guest(s)" if guests else ""), items)
+
+    def _hfo_start(self) -> None:
+        self._hfo = {"server_name": socket.gethostname().split(".")[0] or "server"}
+        self._hfo_who()
+
+    def _hfo_form(self, step: int, title: str, fields: list[dict], on_ok, learn: str, back=None,
+                  confirm: str = "Next ›", validate=None, variant: str = "primary") -> None:
+        tail = []
+        if back:
+            tail.append({"kind": "button", "id": "hfo-back", "label": "‹ Back", "footer": True,
+                         "on_press": lambda m: m.dismiss({"__back": True})})
+        tail.append({"kind": "button", "id": "hfo-learn", "label": "❓ Explain", "footer": True,
+                     "on_press": lambda m: self._show_text("❓ " + title, HFO_LEARN[learn])})
+
+        def done(v: dict | None) -> None:
+            if v is None:
+                self.set_status("🏠 Nothing was set up.")
+            elif v.get("__back"):
+                back()
+            else:
+                on_ok(v)
+        self.push_screen(FormModal(f"🏠 {title}", [{"kind": "note", "value": f"[dim]Step {step} of 5[/dim]"}] +
+                                   fields + tail, confirm, variant, validate), done)
+
+    def _hfo_who(self) -> None:
+        taken = {g["name"] for g in self.state.get("guests") or []}
+        fields = [{"kind": "input", "id": "name", "label": "A short name for them (their account here is bm-<name>):",
+                   "value": self._hfo.get("name", ""), "placeholder": "mum   or   alex-laptop"}]
+
+        def validate(v: dict) -> str | None:
+            n = v["name"].strip().lower()
+            if not re.fullmatch(r"[a-z][a-z0-9-]{1,20}", n):
+                return "2–21 lowercase letters, digits and -, starting with a letter."
+            if n in taken:
+                return f"'{n}' is already a guest here (revoke it first to start over)."
+            return None
+
+        def ok(v: dict) -> None:
+            self._hfo["name"] = v["name"].strip().lower()
+            self._hfo_where()
+        self._hfo_form(1, "Who will back up here?", fields, ok, "who", validate=validate)
+
+    def _hfo_where(self) -> None:
+        fields = [{"kind": "input", "browse": "folder", "id": "path", "label": "Their folder here (made if missing):",
+                   "value": self._hfo.get("path") or f"/srv/backups/{self._hfo['name']}"}]
+
+        def validate(v: dict) -> str | None:
+            p = os.path.expanduser(v["path"].strip()).rstrip("/")
+            if not re.fullmatch(r"/[A-Za-z0-9._/-]+", p) or any(x in (".", "..") for x in p.split("/")):
+                return "A full path, with letters, digits and . _ - / only (e.g. /srv/backups/mum)."
+            if p.startswith(str(GUESTS_HOME)):
+                return "Not inside backupmanager's guest accounts — choose a folder of its own."
+            try:
+                if os.path.lexists(p) and (not os.path.isdir(p) or os.path.islink(p) or os.listdir(p)):
+                    return f"{p} is there already and isn't empty — choose a new folder for them."
+            except OSError:
+                pass   # (not readable as you: the setup itself checks again, as root)
+            if p in ("/", "/home", "/srv", "/root", "/etc", "/var", "/usr", "/tmp") or \
+                    p == str(Path.home()) or str(Path.home()).startswith(p + "/"):
+                return "Give them a folder of their own (e.g. /srv/backups/" + self._hfo["name"] + ")."
+            return None
+
+        def ok(v: dict) -> None:
+            self._hfo["path"] = os.path.expanduser(v["path"].strip()).rstrip("/")
+            self._hfo_method()
+        self._hfo_form(2, "Where does their data go?", fields, ok, "where", back=self._hfo_who, validate=validate)
+
+    def _hfo_method(self) -> None:
+        fields = [{"kind": "select", "id": "method", "label": "Choose one:", "value": self._hfo.get("method", "backup"),
+                   "options": [(label, k) for k, label in HFO_METHODS.items()]}]
+
+        def ok(v: dict) -> None:
+            self._hfo["method"] = v["method"]
+            self._hfo_reach()
+        self._hfo_form(3, "Backup or sync?", fields, ok, "method", back=self._hfo_where)
+
+    def _hfo_reach(self) -> None:
+        addrs = [f"{self._hfo['server_name']}.local"]
+        rc, out = _run_quiet(["hostname", "-I"], timeout=5)
+        addrs += [a for a in out.split() if rc == 0 and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", a)]
+        fields = [{"kind": "input", "id": "address", "label": "The name or address their computer will use for this one:",
+                   "value": self._hfo.get("address") or addrs[0], "placeholder": "  ·  ".join(addrs[:4])},
+                  {"kind": "note", "value": "[dim]This computer: " + "  ·  ".join(addrs[:4]) + "[/dim]"},
+                  {"kind": "input", "id": "port", "label": "SSH port:", "value": self._hfo.get("port", "22")}]
+
+        def validate(v: dict) -> str | None:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", v["address"].strip()):
+                return "A name or IPv4 address (letters, digits, . and -)."
+            pt = v["port"].strip()
+            if not (pt.isascii() and pt.isdigit() and 0 < int(pt) < 65536):
+                return "The port is a number from 1 to 65535 (usually 22)."
+            return None
+
+        def ok(v: dict) -> None:
+            self._hfo["address"], self._hfo["port"] = v["address"].strip(), str(int(v["port"].strip()))
+            self._hfo_summary()
+        self._hfo_form(4, "How do they reach this computer?", fields, ok, "reach", back=self._hfo_method,
+                       validate=validate)
+
+    def _hfo_summary(self) -> None:
+        g = self._hfo
+        text = "\n".join([f"Who:      {g['name']}  (account here: {hfo_account(g['name'])}, no password)",
+                          f"Where:    {g['path']}", f"How:      {HFO_METHODS[g['method']]}",
+                          f"They use: ssh {hfo_account(g['name'])}@{g['address']} -p {g['port']}",
+                          f"Their key can only run: {hfo_forced_command(g['method'], g['path'])}",
+                          f"Script:   {Path.home() / ('backupmanager-for-' + g['name'] + '.sh')}  (readable by you only)"])
+        self._hfo_form(5, "Ready — set it up", [{"kind": "text", "value": text}], lambda v: self._hfo_create(),
+                       "summary", back=self._hfo_reach, confirm="Set it up", variant="success")
+
+    def _hfo_create(self) -> None:
+        g = dict(self._hfo)
+        hostkey = next((p for p in (Path("/etc/ssh/ssh_host_ed25519_key.pub"), Path("/etc/ssh/ssh_host_ecdsa_key.pub"))
+                        if p.is_file()), None)
+        if not hostkey:
+            self._result("🏠 Backups from someone else", False, "This computer has no SSH server yet (no host key in "
+                         "/etc/ssh). Install openssh-server (🔧 Tools), then run this again.")
+            return
+        hk = " ".join(hostkey.read_text().split()[:2])
+        known = (g["address"] if g["port"] == "22" else f"[{g['address']}]:{g['port']}") + " " + hk
+        with tempfile.TemporaryDirectory(prefix="bm-guest-") as td:
+            kp = Path(td) / "key"
+            r = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C",
+                                f"backupmanager-guest-{g['name']}", "-f", str(kp)], capture_output=True, text=True)
+            if r.returncode != 0:
+                self._result("🏠 Backups from someone else", False, f"ssh-keygen failed: {r.stderr.strip()[-300:]}")
+                return
+            priv, pub = kp.read_text(), (Path(td) / "key.pub").read_text()
+            setup = Path(td) / "setup.sh"
+            setup.write_text(hfo_server_setup_sh(g, pub))
+            ok = self._run_terminal_steps([["sudo", "bash", str(setup)]],
+                                          f"🏠 Setting up '{g['name']}' here (their account, their folder, their one key):")
+        if not ok:
+            self._result("🏠 Backups from someone else", False, "The setup here didn't finish — see the terminal output. "
+                         "Nothing was written for them.")
+            return
+        out = Path.home() / f"backupmanager-for-{g['name']}.sh"
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # (readable by you only: it holds the key)
+        with os.fdopen(fd, "w") as f:
+            f.write(hfo_client_sh(g, priv, known))
+        os.chmod(out, 0o600)
+        self.state.setdefault("guests", []).append({k: g[k] for k in ("name", "path", "method", "address", "port")} |
+                                                   {"created": int(time.time())})
+        save_state(self.state)
+        log_activity("Guest", f"'{g['name']}' can push {g['method']} to {g['path']} (script {out})")
+        self._show_text(f"✅ '{g['name']}' can back up here", "\n".join([
+            f"Their script: {out}",
+            "",
+            "Give it to them PRIVATELY — in person, on a USB stick, or in an encrypted message (not plain email): it",
+            "holds the key that lets their computer push here (it can do nothing else here).",
+            "",
+            "They run it as themselves:   bash backupmanager-for-" + g["name"] + ".sh",
+            "It asks which folders to send, sets up a daily push, and sends them the first time.",
+            "" if g["method"] == "sync" else
+            "Their backups are encrypted with a password made on their computer — you can't read them.",
+            "",
+            f"Stop them pushing any time: Home › 🏠 Back Up Someone Else Here… › Revoke '{g['name']}'.",
+            "Delete the script from here once they have it."]))
+
+    def _hfo_revoke(self, g: dict) -> None:
+        try:
+            hfo_check(g)
+        except ValueError as e:
+            self._result("🚫 Revoke", False, f"This guest's settings look changed by hand ({e}) — nothing was run.")
+            return
+
+        def go() -> None:
+            with tempfile.TemporaryDirectory(prefix="bm-guest-") as td:
+                p = Path(td) / "revoke.sh"
+                p.write_text(hfo_revoke_sh(g))
+                ok = self._run_terminal_steps([["sudo", "bash", str(p)]], f"🚫 Revoking '{g['name']}':")
+            if ok:
+                self.state["guests"] = [x for x in self.state.get("guests", []) if x["name"] != g["name"]]
+                save_state(self.state)
+                log_activity("Guest", f"'{g['name']}' revoked (data kept in {g['path']})")
+            self._result(f"🚫 '{g['name']}'", ok, f"They can't push here any more. Their data stays in {g['path']}."
+                         if ok else "Revoking didn't finish — see the terminal output.")
+        self._confirm(f"🚫 Revoke '{g['name']}'?", f"Their key stops working and their account here is locked. "
+                      f"Their data stays in {g['path']} — remove it yourself when you're sure.", "Revoke", go, "warning")
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
     Changes nothing: no job is run and nothing is saved."""

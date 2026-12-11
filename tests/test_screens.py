@@ -7821,6 +7821,87 @@ def test_tests_never_run_sudo_or_systemctl_for_real():
                 lambda: subprocess.run(["crontab", "-l"], capture_output=True, text=True)):
         r = how()
         assert r.returncode != 0 and "disabled in tests" in r.stderr, r
-    p = subprocess.Popen(["systemd-run", "--user", "true"], stderr=subprocess.PIPE, text=True)
-    assert p.wait() != 0 and "disabled in tests" in p.stderr.read()
+    with subprocess.Popen(["systemd-run", "--user", "true"], stderr=subprocess.PIPE, text=True) as p:
+        assert p.wait() != 0 and "disabled in tests" in p.stderr.read()
     assert subprocess.run(["bash", "-c", "echo ok"], capture_output=True, text=True).stdout == "ok\n"   # others run
+
+
+async def test_host_for_others_guide(bm, monkeypatch, tmp_path):
+    """🏠 Back up someone else here (2026.12.10.176): who → where → backup or sync → how they reach you → summary; the
+    root steps run in the terminal (faked here), the script for their computer is written readable by you only and
+    holds a key that's locked to one command; the guest is listed, and can be revoked."""
+    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    hk = tmp_path / "ssh_host_ed25519_key.pub"
+    hk.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyForTest root@homeserver\n")
+    real_path = bm.Path
+
+    monkeypatch.setattr(bm, "_run_quiet", lambda cmd, **k: (0, "192.168.1.20 ") if cmd[:1] == ["hostname"] else (1, ""))
+    ran = []
+    monkeypatch.setattr(bm.BackupManagerApp, "_run_terminal_steps",
+                        lambda self, steps, intro="": ran.append((steps, real_path(steps[0][2]).read_text())) or True)
+    real_is_file = bm.Path.is_file
+    monkeypatch.setattr(bm.Path, "is_file", lambda self: True if str(self).startswith("/etc/ssh/ssh_host_ed25519") else real_is_file(self))
+    real_read = bm.Path.read_text
+    monkeypatch.setattr(bm.Path, "read_text", lambda self, *a, **k: hk.read_text() if str(self).startswith("/etc/ssh/") else real_read(self, *a, **k))
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._hfo_start()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot, {"name": "mum"})
+        await _fb_step(app, pilot)                                    # /srv/backups/mum
+        await _fb_step(app, pilot, {"method": "backup"})
+        await _fb_step(app, pilot, {"address": "homeserver.local"})
+        summary = app.screen.fields[1]["value"]
+        assert "bm-mum" in summary and "borg serve --append-only --restrict-to-path /srv/backups/mum" in summary
+        await _fb_step(app, pilot)                                    # Set it up
+        steps, setup = ran[0]
+        assert steps[0][:2] == ["sudo", "bash"]
+        assert 'restrict,command="borg serve --append-only --restrict-to-path /srv/backups/mum"' in setup
+        out = bm.Path.home() / "backupmanager-for-mum.sh"
+        assert out.stat().st_mode & 0o777 == 0o600
+        script = out.read_text()
+        assert "BEGIN OPENSSH PRIVATE KEY" in script and "StrictHostKeyChecking=yes" in script
+        assert "homeserver.local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyForTest" in script
+        assert "ssh://bm-mum@homeserver.local:22/srv/backups/mum" in script
+        import subprocess
+        assert subprocess.run(["bash", "-n"], input=script, text=True).returncode == 0
+        assert [g["name"] for g in app.state["guests"]] == ["mum"]
+        await close_popups(app, pilot)
+        app._hfo_revoke(app.state["guests"][0])
+        await pilot.pause(0.3)
+        app.screen.dismiss(True)
+        await pilot.pause(0.3)
+        assert app.state["guests"] == [] and "authorized_keys" in ran[-1][1]
+
+
+async def test_first_backup_guide_own_google_client_id(bm, monkeypatch):
+    """Google's "sign-in rate limit" for rclone's shared app (owner's report, 2026.12.10.176): the guide's Google Drive
+    step takes your own client ID; its secret goes into rclone.conf (never on rclone's command line), and rclone signs
+    in with `config update`; a failed sign-in offers the client-ID steps."""
+    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: f"/usr/bin/{n}")
+    monkeypatch.setattr(bm, "get_rclone_remotes_detailed", lambda: [])
+    put, ran = {}, []
+    monkeypatch.setattr(bm, "rclone_conf_put", lambda name, values, rtype="": (put.update(name=name, values=values,
+                                                                                         rtype=rtype), (True, ""))[1])
+    real = bm.subprocess.run
+    monkeypatch.setattr(bm.subprocess, "run", lambda cmd, *a, **k: (ran.append(cmd), bm.subprocess.CompletedProcess(
+        cmd, 1, "", ""))[1] if cmd[:1] == ["rclone"] else real(cmd, *a, **k))
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot, {"kind": "consumer"})
+        await _fb_step(app, pilot, {"cid": "123-abc.apps.googleusercontent.com", "csecret": "GOCSPX-bmS3cr3tMark"})
+        await pilot.pause(0.4)
+        assert put["values"]["client_secret"][0] == "GOCSPX-bmS3cr3tMark" and put["rtype"] == "drive"
+        assert ran and ran[-1][:3] == ["rclone", "config", "update"]
+        assert not any("bmS3cr3tMark" in " ".join(c) for c in ran)
+        assert isinstance(app.screen, bm.ActionMenuModal)              # (rclone failed here: what next)
+        labels = [str(o) for o in app.screen.options] if hasattr(app.screen, "options") else []
+        assert not labels or any("client ID" in x for x in labels)

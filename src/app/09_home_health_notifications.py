@@ -832,6 +832,9 @@
         if bid == "btn-home-firstrun":
             self._firstrun_guide()
             return True
+        if bid == "btn-home-guests":
+            self._hfo_menu()
+            return True
         if bid == "btn-home-notify":
             self._switch_to_view("view-notify")
             return True

@@ -42,7 +42,7 @@ jobs:
       - name: Test environment (the root checks use it too)
         run: python -m venv .venv-tests && .venv-tests/bin/pip install -q -r tests/requirements.txt
       - name: Real tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq restic borgbackup rclone zstd btrfs-progs zfsutils-linux
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq restic borgbackup rclone zstd btrfs-progs zfsutils-linux openssh-server
       - name: Kopia (its own release, checked against the release's checksums)
         env:
           GH_TOKEN: ${{ github.token }}

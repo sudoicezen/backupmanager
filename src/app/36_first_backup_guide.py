@@ -345,11 +345,26 @@
 
     # 3. the place: Google Drive / OneDrive / Dropbox — rclone signs in through the browser
     def _fb_consumer(self) -> None:
-        fields = [{"kind": "select", "id": "svc", "label": "Which account?", "value": "drive",
+        prev = self._fb.get("consumer_prev") or {}
+        fields = [{"kind": "select", "id": "svc", "label": "Which account?", "value": prev.get("svc", "drive"),
                    "options": [("Google Drive", "drive"), ("Microsoft OneDrive", "onedrive"), ("Dropbox", "dropbox")]},
-                  {"kind": "input", "id": "path", "label": "Folder in it:", "value": "backups"},
+                  {"kind": "input", "id": "path", "label": "Folder in it:", "value": prev.get("path", "backups")},
+                  {"kind": "note", "value": "Google Drive only, optional — your own Google client ID (when Google says "
+                                            "\"rate limit\": the button below says how to make one):"},
+                  {"kind": "input", "id": "cid", "label": "   Client ID:", "value": prev.get("cid", ""),
+                   "placeholder": "123456789-abc….apps.googleusercontent.com"},
+                  {"kind": "input", "id": "csecret", "label": "   Client secret:", "value": "", "password": True},
+                  {"kind": "button", "id": "fb-gid", "label": "🔑 How to make my own Google client ID",
+                   "on_press": lambda m: self._show_text("🔑 Your own Google client ID", FB_LEARN["gdrive_id"])},
                   {"kind": "note", "value": "Next, rclone signs in: a page opens in your web browser — allow the "
                                             "access there, then come back here."}]
+
+        def validate(v: dict) -> str | None:
+            if v["svc"] == "drive" and bool(v["cid"].strip()) != bool(v["csecret"].strip()):
+                return "Give both the client ID and the client secret (or neither)."
+            if v["cid"].strip() and not re.fullmatch(r"[A-Za-z0-9._-]+\.apps\.googleusercontent\.com", v["cid"].strip()):
+                return "A Google client ID ends in .apps.googleusercontent.com."
+            return None
 
         def ok(v: dict) -> None:
             label = {"drive": "Google Drive", "onedrive": "OneDrive", "dropbox": "Dropbox"}[v["svc"]]
@@ -364,11 +379,24 @@
                 self._fb["dest"] = {"kind": "consumer", "remote": name, "path": path, "label": f"{label} ({name}:{path})"}
                 self._fb_engine()
                 return
+            self._fb["consumer_prev"] = {k: v[k] for k in ("svc", "path", "cid")}
             name = self._fb_unique_remote(base)
             has_browser = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and \
                 not os.environ.get("SSH_CONNECTION")
-            cmd = ["rclone", "config", "create", name, v["svc"]] + ([] if has_browser else ["config_is_local=false"])
+            local = [] if has_browser else ["config_is_local=false"]
             fh_keep(rclone_config_path(), f"before adding the rclone remote {name}: (first-backup guide)")
+            if v["svc"] == "drive" and v["cid"].strip():
+                # your own client ID: written into rclone.conf first (the secret never on a command line), then
+                # rclone signs in with it (`config update` keeps what's in the file and still runs the sign-in)
+                ok_p, err = rclone_conf_put(name, {"client_id": (v["cid"].strip(), False),
+                                                   "client_secret": (v["csecret"].strip(), False),
+                                                   "scope": ("drive", False)}, rtype="drive")
+                if not ok_p:
+                    self._result(f"☁️ {label}", False, err)
+                    return
+                cmd = ["rclone", "config", "update", name, "scope=drive"] + local
+            else:
+                cmd = ["rclone", "config", "create", name, v["svc"]] + local
             with self.suspend():
                 print(f"\n>>> {shlex.join(cmd)}\n\nSign in to {label} in the page that opens, and allow rclone. "
                       "(No browser here? rclone shows what to run on a computer with one.)\n", flush=True)
@@ -379,13 +407,16 @@
                     pass
             if rc != 0:
                 self._menu_fns(f"☁️ Signing in to {label} didn't finish (rclone exit {rc})", [
+                    *([("🔑 Google said \"rate limit\" (Error 403)? Use my own Google client ID — how, then try again",
+                        lambda: (self._show_text("🔑 Your own Google client ID", FB_LEARN["gdrive_id"]),
+                                 self._fb_consumer()))] if v["svc"] == "drive" else []),
                     ("🔄 Try again", self._fb_consumer), ("‹ Back", self._fb_where)])
                 return
             self._fb.setdefault("signed_in", {})[base] = True
             path = v["path"].strip().strip("/") or "backups"
             self._fb["dest"] = {"kind": "consumer", "remote": name, "path": path, "label": f"{label} ({name}:{path})"}
             self._fb_engine()
-        self._fb_form(3, "Which account?", fields, ok, "consumer", back=self._fb_where)
+        self._fb_form(3, "Which account?", fields, ok, "consumer", back=self._fb_where, validate=validate)
 
     # 3. the place: an rclone remote already set up
     def _fb_remote(self) -> None:

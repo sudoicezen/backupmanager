@@ -156,6 +156,25 @@ Uses space in an account you already have. rclone signs in through your web brow
 access). The backup is stored as encrypted chunks — you won't see your files there, and the provider can't read
 them. These services limit how fast many small files can be uploaded, so the first backup can be slow.""",
 
+    "gdrive_id": """Your own Google client ID (when Google says "rate limit", Error 403)
+
+rclone signs in to Google Drive through one app that every rclone user shares — and Google limits how many new
+sign-ins that app may get. When it's used up, Google says "This app has reached its sign-in rate limit". Your own
+client ID is free, takes about 5 minutes, and is never shared:
+
+1. Open console.cloud.google.com and sign in with the Google account the backup goes to.
+2. Make a new project (any name, e.g. "my backups").
+3. APIs & Services › Library: search "Google Drive API" and press Enable.
+4. APIs & Services › OAuth consent screen (Google Auth Platform): User type "External", an app name, your e-mail
+   address. Then under Audience press "Publish app" — IMPORTANT: an app left "in testing" loses its sign-in after
+   7 days, and your backups would stop a week later. (Google then shows "unverified app" when you sign in: it's
+   your own app — choose Advanced › continue.)
+5. APIs & Services › Credentials › Create credentials › OAuth client ID: Application type "Desktop app".
+6. Copy the Client ID and the Client secret into this step, and go on — rclone signs in with your own app.
+
+The secret is written into your rclone settings (readable only by you), never on a command line.
+(This is rclone's own advice: rclone.org/drive/#making-your-own-client-id)""",
+
     "remote": """A place I already set up
 
 Any rclone remote from ☁️ Remotes: SFTP, WebDAV, a cloud account, an encrypted remote… The backup gets its own

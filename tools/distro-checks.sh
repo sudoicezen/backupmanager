@@ -30,6 +30,8 @@ URL[arch]=https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudi
 URL[tumbleweed]=https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2; OSV[tumbleweed]=opensusetumbleweed
 URL[fedora]=""   # (found at run time: the newest release's Cloud Base image)
 OSV[fedora]=fedora-unknown
+# (these images start only with UEFI: with the default BIOS they sit in the boot loader, printing nothing)
+declare -A BOOT=([rocky9]=uefi [tumbleweed]=uefi)
 ALL=(ubuntu2404 ubuntu2204 debian12 fedora rocky9 arch tumbleweed)
 
 fedora_url() {   # the newest Fedora release's Generic Cloud image
@@ -60,7 +62,15 @@ id $U >/dev/null 2>&1 || useradd -m $U
 echo "$U ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/90-bmtest; chmod 440 /etc/sudoers.d/90-bmtest
 cp /root/backupmanager.py $H/ && chown $U: $H/backupmanager.py
 loginctl enable-linger $U 2>/dev/null
-asu() { su - $U -c "cd ~ && $*"; }
+# (where SELinux keeps cloud-init's su from starting the test user's shell (openSUSE) — a real user logs in through a
+# normal session and never meets this — the user checks run with SELinux permissive; the root-unit checks below
+# switch it back to enforcing, as SELinux matters there)
+RELAXED=
+if ! su - $U -c true >/dev/null 2>&1 && command -v setenforce >/dev/null; then
+    setenforce 0 && RELAXED=1 && out "INFO su from cloud-init is refused here: user checks run with SELinux permissive"
+fi
+runas() { su - $U -c "$1"; }
+asu() { runas "cd ~ && $*"; }
 # 2. the app starts (the bootstrap builds its venv and installs Textual) and its self-test opens every page
 asu "python3 backupmanager.py --version" >/dev/null 2>&1 && out "PASS --version" || out "FAIL --version"
 R=$(asu "timeout 900 python3 backupmanager.py --self-test" 2>&1 | tail -n 4 | tr '\n' ' ')
@@ -88,7 +98,7 @@ elif what == "kit":
     open("/tmp/kit.sh", "w").write(m.RESTORE_KIT_SH)
 PYX
 chmod 644 /tmp/bmload.py
-asu_py() { su - $U -c "BMCHK_DO=$1 $PY /tmp/bmload.py" 2>&1; }
+asu_py() { runas "BMCHK_DO=$1 $PY /tmp/bmload.py" 2>&1; }
 # 3. platform check + the install plan for restic / rclone, then run it as the app would (sudo)
 P=$(asu_py platform | tail -n 1)
 [ "$P" = None ] && out "PASS platform check: supported" || out "FAIL platform check: $P"
@@ -98,11 +108,12 @@ grep '^RC [^0]' /root/plan.txt | while read -r l; do out "INFO plan step failed:
 for t in restic rclone; do command -v $t >/dev/null && out "PASS installed by the plan: $t $($t version 2>/dev/null | head -n 1 | cut -c1-40)" || out "FAIL not installed by the plan: $t"; done
 # 4. a real restic backup + restore
 if command -v restic >/dev/null; then
-    su - $U -c 'mkdir -p ~/src && head -c 200000 /dev/urandom > ~/src/a.bin && echo hi > ~/src/b.txt && export RESTIC_PASSWORD=pw && restic init -q -r ~/repo && restic -q -r ~/repo backup ~/src && restic -q -r ~/repo restore latest --target ~/out && cmp ~/src/a.bin ~/out$HOME/src/a.bin' >/dev/null 2>&1 \
-        && out "PASS restic backup + restore" || out "FAIL restic backup + restore"
+    if RR=$(runas 'mkdir -p ~/src && head -c 200000 /dev/urandom > ~/src/a.bin && echo hi > ~/src/b.txt && export RESTIC_PASSWORD=pw && restic init -q -r ~/repo && restic -q -r ~/repo backup ~/src && restic -q -r ~/repo restore latest --target ~/out && [ "$(sha256sum < ~/src/a.bin)" = "$(sha256sum < ~/out$HOME/src/a.bin)" ]' 2>&1); then out "PASS restic backup + restore"
+    else out "FAIL restic backup + restore: $(echo "$RR" | tail -n 3 | tr '\n' ' ' | cut -c1-300)"; fi
 fi
 # 5. the restore kit parses
 asu_py kit >/dev/null && bash -n /tmp/kit.sh && out "PASS restore kit: bash -n" || out "FAIL restore kit"
+[ -n "$RELAXED" ] && { setenforce 1; out "INFO SELinux: $(getenforce) for the root-unit checks"; }
 # 6. SELinux: a root unit starting a script in /usr/local/lib — directly (the old units) and through /bin/bash (new)
 mkdir -p /usr/local/lib/backupmanager
 printf '#!/bin/bash\necho ran > /run/bmchk-$1\n' > /tmp/bmchk.sh
@@ -161,10 +172,10 @@ run_one() {
     virsh -c "$URI" destroy "bmchk-$d" >/dev/null 2>&1; virsh -c "$URI" undefine "bmchk-$d" --nvram >/dev/null 2>&1
     echo "== $d: starting the VM (2 CPUs, 2 GB) — up to $TIMEOUT_MIN minutes"
     virt-install --connect "$URI" --name "bmchk-$d" --memory 2048 --vcpus 2 --import \
-        --disk "path=$disk,format=qcow2" --disk "path=$seed,device=disk,bus=virtio" --cpu host-passthrough --os-variant "${OSV[$d]}" \
+        --disk "path=$disk,format=qcow2" --disk "path=$seed,device=disk,bus=virtio" --cpu host-passthrough ${BOOT[$d]:+--boot "${BOOT[$d]}"} --os-variant "${OSV[$d]}" \
         --network user --graphics none --serial "file,path=$log" --noautoconsole >/dev/null 2>"$WORK/run/$d-install.err" \
       || virt-install --connect "$URI" --name "bmchk-$d" --memory 2048 --vcpus 2 --import \
-        --disk "path=$disk,format=qcow2" --disk "path=$seed,device=disk,bus=virtio" --cpu host-passthrough --os-variant generic \
+        --disk "path=$disk,format=qcow2" --disk "path=$seed,device=disk,bus=virtio" --cpu host-passthrough ${BOOT[$d]:+--boot "${BOOT[$d]}"} --os-variant generic \
         --network user --graphics none --serial "file,path=$log" --noautoconsole >/dev/null 2>>"$WORK/run/$d-install.err" \
       || { echo "BMCHK $d FAIL couldn't start the VM: $(tail -n 2 "$WORK/run/$d-install.err" | tr '\n' ' ')"; return; }
     local end=$(( $(date +%s) + TIMEOUT_MIN * 60 ))

@@ -444,6 +444,14 @@ NROOT=$(H files 2>/dev/null | awk -F'\t' '$4 == 1 && $5 != "reference"' | wc -l)
 ask "Put back $(H files 2>/dev/null | awk -F'\t' '$5 != "reference"' | wc -l) file(s)$([ "$NROOT" -gt 0 ] && echo " ($NROOT of them as root)")?" y || { warn "Skipped: nothing was put back."; SKIP_FILES=1; }
 OLDHOME=$(H oldhome)
 NF=0; KEPT=0
+# same content? ($1: "" or the sudo command; cmp comes with diffutils, which some minimal systems leave out)
+same() {
+    if command -v cmp >/dev/null 2>&1; then $1 cmp -s -- "$2" "$3"
+    else   # (a hash that couldn't be made counts as "different": the old file is then kept, never lost)
+        local a b; a=$($1 sha256sum -- "$2" | cut -d' ' -f1); b=$($1 sha256sum -- "$3" | cut -d' ' -f1)
+        [ -n "$a" ] && [ "$a" = "$b" ]
+    fi
+}
 while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; do
     [ "$cat" = reference ] && continue             # /etc/fstab: only the missing lines are added (step 4)
     src="$X/$member"; [ -f "$src" ] || continue
@@ -460,12 +468,12 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
         sed -i "s#${VPY}#$(command -v python3 || echo /usr/bin/python3)#g" "$src"
     fi
     if [ "$root" = 1 ]; then
-        if $SUDO test -f "$dest" && ! $SUDO cmp -s "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
+        if $SUDO test -f "$dest" && ! same "$SUDO" "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
         # Backrest's passwords and settings: the folder itself must stay root-only too
         case "$dest" in /etc/backupmanager/backrest/*) asroot install -d -m 700 /etc/backupmanager/backrest ;; esac
         asroot install -D -m "$mode" "$src" "$dest"
     else
-        if [ -f "$dest" ] && ! cmp -s "$src" "$dest"; then run cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
+        if [ -f "$dest" ] && ! same "" "$src" "$dest"; then run cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
         run install -D -m "$mode" "$src" "$dest"
     fi
     NF=$((NF+1))

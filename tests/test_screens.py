@@ -7305,3 +7305,30 @@ def test_late_background_result_while_closing():
             assert got == 42
     asyncio.run(run())
     assert seen == ["ok"], seen
+
+
+def test_restore_kit_compares_without_cmp(tmp_path):
+    """The restore kit decides whether to keep a "before-restore" copy by comparing files; minimal systems (seen on
+    openSUSE Tumbleweed's minimal image) have no cmp (diffutils): it then compares SHA-256 sums, and a sum that
+    couldn't be made counts as "different", so the old file is kept (2026.12.10.170)."""
+    import re as _re
+    import shutil
+    import subprocess
+    kit = BM.RESTORE_KIT_SH
+    fn = _re.search(r"^same\(\) \{.*?^\}", kit, _re.S | _re.M).group(0)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for t in ("sha256sum", "cut"):
+        (bin_ / t).symlink_to(shutil.which(t))
+    (tmp_path / "a").write_text("x")
+    (tmp_path / "b").write_text("x")
+    (tmp_path / "c").write_text("y")
+    script = fn + '''
+command -v cmp >/dev/null && echo HAS-CMP
+same "" a b && echo same-ab
+same "" a c || echo diff-ac
+same "nosuchsudo" a b || echo failed-hash-is-different
+'''
+    r = subprocess.run([shutil.which("bash"), "-c", script], cwd=tmp_path, capture_output=True, text=True,
+                       env={"PATH": str(bin_)})
+    assert r.stdout.split() == ["same-ab", "diff-ac", "failed-hash-is-different"], r.stdout + r.stderr

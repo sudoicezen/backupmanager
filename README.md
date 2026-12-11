@@ -488,6 +488,30 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.170
+
+**Restore kit: putting back your settings works the same on minimal systems without `cmp`.**
+- **What it does:** before overwriting a file, the kit compares it with the saved copy. When they differ, it keeps the
+  current one as `….before-restore-<time>`.
+- **The problem:** that comparison used `cmp`, from diffutils, which some minimal installs leave out. openSUSE
+  Tumbleweed's minimal image is one. Without it, every file looked "different" and got an extra copy. Nothing was lost,
+  but it was noisy.
+- **Now:** where `cmp` is missing, the kit compares SHA-256 sums instead. A sum that can't be made counts as
+  "different", so the old file is always kept.
+
+**All seven distros checked in real throw-away VMs:** Ubuntu 24.04 and 22.04, Debian 12, Fedora 45, Rocky 9.9, Arch
+and openSUSE Tumbleweed.
+- **What was checked:** the app starts and its self-test opens every page; its install plan really installs restic and
+  rclone; a real backup and restore works; the restore kit parses; root jobs start.
+- **SELinux:** on Fedora, Rocky and openSUSE, with SELinux enforcing, a root job's script in /usr/local/lib also ran
+  when started directly. So the switch to starting them through `/bin/bash` (2026.12.10.165) wasn't required. It stays
+  as a harmless precaution.
+- **tools/distro-checks.sh:**
+  - Rocky 9 and openSUSE Tumbleweed boot with UEFI.
+  - On openSUSE, the user-side checks run with SELinux permissive, because there cloud-init itself may not switch user.
+    The root-unit checks still run with it enforcing.
+  - When the backup-and-restore check fails, it now shows restic's message.
+
 ### 2026.12.10.169
 
 **Closing the app while a background check is still running no longer ends in a crash message.**
@@ -569,76 +593,6 @@ rewrite.
   well as 3.12 (new in CI, not yet run).
 - **The self-test** (`--self-test`) no longer stops on a page that asks for sudo. It never asks for sudo now; it changes
   nothing.
-
-### 2026.12.10.165
-
-Fixes from researching every supported distro: Debian/Ubuntu (with Mint, Zorin and Pop!_OS), Fedora, Rocky/Alma/RHEL,
-Arch (with Manjaro and EndeavourOS) and openSUSE. This changes job files, so the app asks once to write them again:
-say yes. The compatibility table (README › Requirements) now states what's supported, what should work and what
-isn't supported.
-
-**Jobs that could fail without telling you:**
-- **Root jobs on SELinux systems** (Fedora, Rocky/Alma/RHEL, openSUSE Tumbleweed and Leap 16): Backrest plans, their
-  checks, replication, snapshot schedules and disk health. systemd started their scripts directly, and SELinux treats a
-  script in `/usr/local/lib` as a library that may not be run. The job never started, and no alert said so. They now
-  start through `/bin/bash`, which only reads them.
-  - This comes from reading the SELinux policy. It hasn't been seen on a real machine yet: a Rocky VM check is next.
-- **After a release upgrade** (Ubuntu 22.04→24.04, Mint 21→22, Debian 12→13), the app's private Python pointed at a
-  different Python version. Rebuilding it then failed, so every timer that runs the app stopped until you opened it,
-  including the uptime monitor. The rebuild now uses the system's own Python.
-- **Units now run the app with its own Python**, never a bare `python3`, which is 3.9 on Rocky/Alma 9 and too old.
-- **Alerts from root jobs on openSUSE Leap 15** (system Python 3.6) were lost. They now use a Python that can send them.
-- **Restored cron jobs** never ran on Arch, Fedora and openSUSE, because the restore kit didn't start the cron service.
-  It does now.
-- **SSH hardening on openSUSE Tumbleweed / Leap 16:** the distro's sshd settings live in `/usr/etc`, and
-  `/etc/ssh/sshd_config` may not exist. The app created one, so sshd lost every distro default, `Subsystem sftp`
-  included, and SFTP backups stopped. It now leaves that file alone there.
-
-**Getting started:**
-- **Rocky/Alma 9 (Python 3.9):** the app starts itself with a newer Python when one is installed, and otherwise
-  says to `dnf install python3.12`. The right pip package is installed for it.
-- **Debian installed with a root password** has no sudo. The app crashed on first start; it now says what to run as
-  root. Inside the app, an action that needs sudo says how to get it.
-- **Arch:** installing a tool also updates the system in the same step, because Arch doesn't support installing
-  against an old package list (failed downloads, mixed versions). pacman shows what it will do and asks.
-- **openSUSE:** the app installs the package that gives Python's venv its pip. Older installs ask for root's password
-  at sudo, and the app now says so.
-- **Systems without systemd** (Alpine, Void, Artix, Devuan) and **image-based ones** (Silverblue, Aeon, NixOS,
-  SteamOS) are told so at start and in the Doctor. The app no longer offers to install systemd.
-
-**Package notes, per distro:**
-- **ZFS:**
-  - Debian: needs contrib and kernel headers.
-  - Fedora: install kernel-devel first, and Secure Boot needs the module signed.
-  - Arch: installs the kernel headers zfs-dkms needs.
-  - Manjaro: uses its own linuxXY-zfs packages.
-  - Ubuntu: a newer HWE kernel's module is no longer reported as a problem.
-- **Rocky/Alma:** EPEL now covers apprise, ufw, qrencode and ntfs-3g, and CRB is turned on with it. Btrfs (not in
-  RHEL/Rocky kernels), Syncthing (not in EPEL 9) and Docker each get a note.
-- **Kopia** is in Tumbleweed's own repositories.
-- **A snap-installed rclone or restic** is flagged. It can't read its settings in your home folder, or root's
-  folders, and `rclone mount` doesn't work in it.
-- **The WireGuard `resolvconf` hint** names the right package for each distro.
-- **Desktop popups** say when notify-send isn't installed.
-- **The firewall module** is also detected by firewalld.
-- **Restic "copy to a second repository" jobs** warn when restic is older than 0.14 (Ubuntu 22.04's is 0.12).
-
-**Restore kit:**
-- installs `tar` when it's missing (Rocky/Alma minimal installs)
-- turns on EPEL and CRB on Rocky/Alma before installing restic, rclone or borg
-- starts the cron service
-- warns when the distro's rclone is too old for two-way syncs
-
-**Btrfs:**
-- A snapshot schedule warns about subvolumes mounted inside its folder (openSUSE's `/home` and `/var`, Arch's
-  `@home`). A Btrfs snapshot doesn't include them.
-- A folder's existing `.snapshots` (usually snapper's) is never used for this app's snapshots.
-
-**SELinux:**
-- Restore drills no longer fail just because restic can't set SELinux labels in the test folder (restic 0.17+;
-  not checked on a real system yet).
-- Sharing a folder installs `semanage` when it's missing. Labels set the fallback way are lost at the next full
-  relabel.
 <!-- recent-changes:end -->
 
 ## License

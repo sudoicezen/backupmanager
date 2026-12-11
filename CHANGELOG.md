@@ -4,6 +4,30 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.170
+
+**Restore kit: putting back your settings works the same on minimal systems without `cmp`.**
+- **What it does:** before overwriting a file, the kit compares it with the saved copy. When they differ, it keeps the
+  current one as `….before-restore-<time>`.
+- **The problem:** that comparison used `cmp`, from diffutils, which some minimal installs leave out. openSUSE
+  Tumbleweed's minimal image is one. Without it, every file looked "different" and got an extra copy. Nothing was lost,
+  but it was noisy.
+- **Now:** where `cmp` is missing, the kit compares SHA-256 sums instead. A sum that can't be made counts as
+  "different", so the old file is always kept.
+
+**All seven distros checked in real throw-away VMs:** Ubuntu 24.04 and 22.04, Debian 12, Fedora 45, Rocky 9.9, Arch
+and openSUSE Tumbleweed.
+- **What was checked:** the app starts and its self-test opens every page; its install plan really installs restic and
+  rclone; a real backup and restore works; the restore kit parses; root jobs start.
+- **SELinux:** on Fedora, Rocky and openSUSE, with SELinux enforcing, a root job's script in /usr/local/lib also ran
+  when started directly. So the switch to starting them through `/bin/bash` (2026.12.10.165) wasn't required. It stays
+  as a harmless precaution.
+- **tools/distro-checks.sh:**
+  - Rocky 9 and openSUSE Tumbleweed boot with UEFI.
+  - On openSUSE, the user-side checks run with SELinux permissive, because there cloud-init itself may not switch user.
+    The root-unit checks still run with it enforcing.
+  - When the backup-and-restore check fails, it now shows restic's message.
+
 ### 2026.12.10.169
 
 **Closing the app while a background check is still running no longer ends in a crash message.**

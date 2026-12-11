@@ -622,14 +622,19 @@ WantedBy=timers.target
         ok, out = run_systemctl_user("enable", "--now", timer_path.name)
         if not ok:
             return False, f"Saved script, but timer enable failed: {out}"
-        return True, f"Saved {script_path.name} & enabled timer ({schedule})"
+        return True, f"Saved {script_path.name} & enabled timer ({schedule})" + _restic_too_old_note(job)
     else:
         run_systemctl_user("disable", "--now", timer_path.name)
         if timer_path.exists():
             timer_path.unlink()
         run_systemctl_user("daemon-reload")
         why = "timer paused" if schedule.lower() != "manual" else "manual schedule"
-        return True, f"Saved {script_path.name} ({why} — timer disabled)"
+        return True, f"Saved {script_path.name} ({why} — timer disabled)" + _restic_too_old_note(job)
+
+
+def _restic_too_old_note(job: dict) -> str:
+    p = job_tool_problem("restic", job)
+    return f" ⚠️ {p}" if p else ""
 
 
 def remove_restic_job_files(slug: str, job: dict | None = None) -> None:

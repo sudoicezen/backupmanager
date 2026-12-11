@@ -1,4 +1,14 @@
 # --- speed limits & run conditions ---
+def restic_selinux_skip() -> list[str]:
+    """A test restore into a scratch folder under SELinux: restic can't set a file's SELinux label there, and fails
+    the whole restore over it (the files came back fine) — so a drill would say ❌ for nothing. Left out (restic 0.17+)."""
+    try:
+        on = Path("/sys/fs/selinux/enforce").read_text().strip() == "1"
+    except OSError:
+        on = False
+    return ["--exclude-xattr", "security.selinux"] if on and restic_version() >= (0, 17, 0) else []
+
+
 def limits_path(kind: str, job: dict) -> Path:
     return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".limits.sh")
 
@@ -334,7 +344,8 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
             tgt = os.path.join(td, f"f{ok + changed + bad}")
             os.makedirs(tgt, exist_ok=True)
             if ctx["kind"] == "restic":
-                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", restic_literal(p)), timeout=1800)
+                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", restic_literal(p),
+                                                    *restic_selinux_skip()), timeout=1800)
             else:
                 cmd, env = snap_restore_cmd(ctx, snap, p, tgt, False)
                 r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
@@ -382,6 +393,19 @@ CFG = json.loads(@@CFG@@)
 
 def log(s):
     print(s, flush=True)
+
+
+def restic_selinux_skip():
+    # (under SELinux, restic can't set a file's label in the test folder and fails the restore over it — the files
+    # came back fine: left out, restic 0.17+)
+    try:
+        on = open("/sys/fs/selinux/enforce").read().strip() == "1"
+        v = re.search(r"restic (\d+)\.(\d+)", subprocess.run(["restic", "version"], capture_output=True,
+                                                             text=True, timeout=30).stdout)
+        new = bool(v) and (int(v.group(1)), int(v.group(2))) >= (0, 17)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return ["--exclude-xattr", "security.selinux"] if on and new else []
 
 
 def run(cmd, timeout=3600):
@@ -449,7 +473,7 @@ def one(d):
             tgt = os.path.join(td, f"f{ok + changed + bad}")
             os.makedirs(tgt, exist_ok=True)
             lit = re.sub(r"([\[\]*?\\])", r"\\\1", p)   # a real name for --include: [ ] * ? \ match themselves
-            rc, out = run(cmd + ["restore", snap["id"], "--target", tgt, "--include", lit], 1800)
+            rc, out = run(cmd + ["restore", snap["id"], "--target", tgt, "--include", lit, *restic_selinux_skip()], 1800)
             h_rest = sha(os.path.join(tgt, p.lstrip("/")))
             if rc != 0 or h_rest is None:
                 bad += 1
@@ -566,7 +590,7 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
         ok, err = install_job_script_copy()
         if not ok:
             return False, err
-        py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+        py = app_python()
         cmd = f"/bin/sh -c 'mkdir -p {log_dir} && {py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} {out}"
     svc = f"[Unit]\nDescription=backupmanager: restore drill ({job['name']})\nAfter=network-online.target\n\n" \
           f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={cmd}\n"

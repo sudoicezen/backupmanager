@@ -1691,6 +1691,11 @@ class BackupManagerApp(App):
         self._startup_sync_and_mount_fixes()
         if not LAB_MODE:
             self.set_timer(2.5, self._settings_format_check)
+            if not DEMO:
+                _pi = platform_issue()
+                if _pi:   # (no systemd / an image-based system: said once at start, and in the Doctor)
+                    self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
+                                                             timeout=25))
         self._setup_themes()
         self._maybe_auto_check_updates()
         self._watch_script_file()

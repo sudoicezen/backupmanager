@@ -297,10 +297,17 @@ def firewall_review_text(fw: str, open_fw: bool, steps: list[list[str]], what: s
 
 
 def selinux_label_steps(path: str, setype: str) -> list[list[str]]:
-    if shutil.which("semanage"):
-        return [["sudo", "semanage", "fcontext", "-a", "-t", setype, f"{path}(/.*)?"],
-                ["sudo", "restorecon", "-R", path]]
-    return [["sudo", "chcon", "-R", "-t", setype, path]]
+    # (a label set with chcon is undone by the next full relabel — the share then stops being readable: the lasting
+    # way is semanage, which minimal Rocky / Alma / openSUSE installs lack: installed first)
+    pre = []
+    if not shutil.which("semanage"):
+        pm = "dnf" if shutil.which("dnf") else "zypper" if shutil.which("zypper") else ""
+        if pm:
+            pre = [["sudo", pm, "install", "-y", "policycoreutils-python-utils"]]
+        else:
+            return [["sudo", "chcon", "-R", "-t", setype, path]]
+    return pre + [["sudo", "semanage", "fcontext", "-a", "-t", setype, f"{path}(/.*)?"],
+                  ["sudo", "restorecon", "-R", path]]
 
 
 class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it when the module loads)

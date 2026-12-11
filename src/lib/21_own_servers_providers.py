@@ -71,7 +71,7 @@ def pbs_unit_base(job: dict) -> str:
 
 def pbs_script(job: dict) -> str:
     q = shlex.quote
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
+    py = app_python()
     archives = " ".join(q(f"{re.sub(r'[^A-Za-z0-9_-]', '_', Path(p).name or 'root')}.pxar:{p}") for p in job["sources"])
     k = job.get("keep", {})
     keep = " ".join(f"--keep-{n} {int(k[n])}" for n in ("daily", "weekly", "monthly") if k.get(n))

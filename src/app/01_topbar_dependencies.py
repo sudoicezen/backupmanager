@@ -111,12 +111,22 @@
 
         A plain `sudo` launched while Textual owns the terminal prompts invisibly and hangs.
         """
-        if os.geteuid() == 0 or not shutil.which("sudo"):
+        if os.geteuid() == 0:
             return True
+        if not shutil.which("sudo"):
+            # (Debian installed with a root password has no sudo: say how to get it — never pretend it worked)
+            self._show_text("🔐 sudo isn't installed",
+                            "This needs root, through sudo — and sudo isn't installed here (Debian does that when a "
+                            "root password was set during installation).\n\nAs root (su -), run:\n"
+                            "    apt install sudo\n    adduser YOUR-USER sudo\n\nthen log out and back in, and "
+                            "try again.")
+            return False
         if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
             return True
         with self.suspend():
             print("\n>>> Root privileges are needed for this operation.\n")
+            if distro_family() == "suse":   # (older openSUSE installs set sudo to ask for root's own password)
+                print("    (openSUSE may ask for the ROOT password here, not yours.)\n")
             ok = subprocess.run(["sudo", "-v"]).returncode == 0
         return ok
 

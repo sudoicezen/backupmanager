@@ -762,7 +762,7 @@
                 if not ok:
                     self.set_status(f"❌ {err}")
                     return
-                py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+                py = app_python()
                 inner = shlex.join([py, str(CFGBAK_JOB_BIN), "--restore-drill", kind, job["name"]])
             line = (f"mkdir -p {shlex.quote(str(log_dir))} && {inner} 2>&1 | tee "
                     f"{shlex.quote(str(log_dir))}/drill-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log; "

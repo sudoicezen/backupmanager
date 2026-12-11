@@ -342,7 +342,9 @@
                 ("Saturday", "Sat"), ("Sunday", "Sun")]
         fields = [
             {"kind": "checkbox", "id": "desktop", "value": bool(cfg.get("desktop")),
-             "label": "🖥 Desktop notification on this computer — nothing to set up (shows while you're logged in)"},
+             "label": "🖥 Desktop notification on this computer — nothing to set up (shows while you're logged in)"
+                      + ("" if shutil.which("notify-send") else " — ⚠️ needs notify-send: install libnotify-bin "
+                         "(Debian/Ubuntu) or libnotify")},
             {"kind": "note", "value": "[bold]ntfy[/bold] — e.g. https://ntfy.sh/my-secret-topic (pick a hard-to-guess "
                                       "topic), or your own server."},
             {"kind": "input", "id": "ntfy_url", "label": "ntfy topic URL:", "value": cfg["ntfy_url"]},

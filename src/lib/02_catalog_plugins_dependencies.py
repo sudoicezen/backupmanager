@@ -155,7 +155,7 @@ PLUGINS: dict[str, dict] = {
             "group": "🌐 Network & remote", "goal": "Other machines over SSH: keys, sessions, file copies, health"},
     "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"], "module": "wireguard",
                   "group": "🌐 Network & remote", "goal": "WireGuard VPN tunnels"},
-    "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"],
+    "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw", "firewall-cmd"], "views": ["view-firewall"],
                  "module": "firewall",
                  "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
     "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
@@ -697,7 +697,7 @@ DEPENDENCIES.extend([
 DEPENDENCY_BY_ID: dict[str, dict] = {d["id"]: d for d in DEPENDENCIES}
 
 # RHEL / Rocky / AlmaLinux / CentOS Stream / Oracle: these come from EPEL (Fedora has them itself).
-EPEL_DEPS = {"rclone", "restic", "borg", "inotifywait", "clipboard"}
+EPEL_DEPS = {"rclone", "restic", "borg", "inotifywait", "clipboard", "apprise", "ufw", "qrencode", "ntfs"}
 # Arch family: not in the official repos; the AUR package names.
 AUR_DEPS = {"kopia": "kopia-bin", "zfs": "zfs-dkms zfs-utils"}
 # Per-distro "can't be installed automatically" notes; shown instead of installing a package.
@@ -713,10 +713,24 @@ MANUAL_DEPS: dict[str, dict[str, str]] = {
     },
     "zfs": {
         "fedora": "ZFS isn't in Fedora's repos: add the OpenZFS repository (openzfs.github.io → "
-                  "Getting Started → Fedora), then install zfs.",
+                  "Getting Started → Fedora), install kernel-devel for the running kernel FIRST, then zfs (its module "
+                  "is built for your kernel — with Secure Boot on, it has to be signed / enrolled before it loads). "
+                  "A new kernel can arrive before ZFS supports it: keep the previous kernel until it does.",
         "rhel": "ZFS isn't in RHEL/EPEL: add the OpenZFS repository for EL (openzfs.github.io → "
                 "Getting Started → RHEL-based distro), then install zfs.",
         "suse": "openSUSE needs the filesystems OBS repository for ZFS (openzfs.github.io → Getting Started).",
+    },
+    "btrfs": {
+        "rhel": "RHEL and Rocky kernels don't support Btrfs at all (AlmaLinux 10.1+ does). Use ZFS, or XFS + "
+                "file-level backups, on these.",
+    },
+    "syncthing": {
+        "rhel": "Syncthing isn't in EPEL for EL9 (it is for EL10): install it from syncthing.net's release "
+                "(a single program), or use a two-way rclone sync instead.",
+    },
+    "docker": {
+        "rhel": "Docker isn't in RHEL-family repos: use Podman (installed the same way, mostly the same commands), "
+                "or add Docker's own repository (docs.docker.com → Install → RHEL / CentOS).",
     },
     "clonezilla": {
         "fedora": "Clonezilla isn't packaged for Fedora: boot the Clonezilla Live ISO (clonezilla.org). "

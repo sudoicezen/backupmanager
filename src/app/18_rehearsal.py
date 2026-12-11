@@ -273,7 +273,7 @@
 
         def write() -> None:
             d = Path(os.path.expanduser(v["dir"].strip()))
-            py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+            py = app_python()
             try:
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)

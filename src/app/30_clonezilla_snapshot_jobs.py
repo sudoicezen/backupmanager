@@ -419,12 +419,22 @@
                 "tiers": snapshot_tiers({"tiers": v.get("tiers", "")}) if v.get("rotation") == "tiers" else "",
             }
             if fs == "btrfs":
-                job["dest_dir"] = os.path.expanduser(v.get("dest") or str(Path(v["target"]) / ".snapshots"))
+                # (.snapshots already there is usually snapper's (openSUSE, many Arch setups): never mixed with it)
+                dflt = Path(v["target"]) / ".snapshots"
+                if dflt.exists():
+                    dflt = Path(v["target"]) / ".backupmanager-snapshots"
+                job["dest_dir"] = os.path.expanduser(v.get("dest") or str(dflt))
             ok, msg = generate_snapshot_job(job)
             if ok:
                 self.state.setdefault("snapshot_jobs", []).append(job)
                 save_state(self.state)
             self._refresh_snapshot_schedules(fs)
+            nested = btrfs_nested_mounts(v["target"]) if fs == "btrfs" and ok else []
+            if nested:   # (a Btrfs snapshot doesn't include the subvolumes inside it)
+                self._show_text("⚠️ Not in these snapshots",
+                                f"Snapshots of {v['target']} don't include the separate subvolumes inside it — "
+                                "these are mounted there and are NOT in them:\n  " + "\n  ".join(nested) +
+                                "\n\nMake a schedule for each one you want snapshots of (often /home).")
             self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
 
         self.push_screen(FormModal(f"⏱️ New Automatic {fs.upper() if fs == 'zfs' else 'Btrfs'} Snapshot Schedule",

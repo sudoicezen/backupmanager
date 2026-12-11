@@ -128,7 +128,7 @@ def write_os_alerts_script(state: dict) -> Path:
               .replace("@@IGNORE@@", _bash_dq(ignore))
               .replace("@@ALERT@@", alert_call_bash('"🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST"',
                                                      "BM_CHECKIN=0 "))
-              .replace("@@BMPY@@", _bash_dq(str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3")))
+              .replace("@@BMPY@@", _bash_dq(app_python())))
     install_job_script_copy()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -417,6 +417,10 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
         if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
             install_outbox()
             ok, _m = _sudo_install_file(disk_health_script(state), dh, "0700")
+            if ok:   # (its service too: an older one started the script directly — under SELinux it never ran)
+                ok, _m = _sudo_install_file(disk_health_units(dh)[0],
+                                            Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.service"), "0644")
+                subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")

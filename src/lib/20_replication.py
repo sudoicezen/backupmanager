@@ -290,7 +290,7 @@ def install_replication(job: dict) -> tuple[bool, str]:
     steps = [(rep_script(job), script, "0700"),
              (f"[Unit]\nDescription=backupmanager: replicate {job['source']} to {job['host']}\n"
               "After=network-online.target\nWants=network-online.target\n\n"
-              f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart={script}\n",
+              f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart=/bin/bash {script}\n",
               Path(f"/etc/systemd/system/{base}.service"), "0644")]
     if job.get("schedule") and job["schedule"] != "manual":
         steps.append((f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"

@@ -4,6 +4,76 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.165
+
+Fixes from researching every supported distro: Debian/Ubuntu (with Mint, Zorin and Pop!_OS), Fedora, Rocky/Alma/RHEL,
+Arch (with Manjaro and EndeavourOS) and openSUSE. This changes job files, so the app asks once to write them again:
+say yes. The compatibility table (README › Requirements) now states what's supported, what should work and what
+isn't supported.
+
+**Jobs that could fail without telling you:**
+- **Root jobs on SELinux systems** (Fedora, Rocky/Alma/RHEL, openSUSE Tumbleweed and Leap 16): Backrest plans, their
+  checks, replication, snapshot schedules and disk health. systemd started their scripts directly, and SELinux treats a
+  script in `/usr/local/lib` as a library that may not be run. The job never started, and no alert said so. They now
+  start through `/bin/bash`, which only reads them.
+  - This comes from reading the SELinux policy. It hasn't been seen on a real machine yet: a Rocky VM check is next.
+- **After a release upgrade** (Ubuntu 22.04→24.04, Mint 21→22, Debian 12→13), the app's private Python pointed at a
+  different Python version. Rebuilding it then failed, so every timer that runs the app stopped until you opened it,
+  including the uptime monitor. The rebuild now uses the system's own Python.
+- **Units now run the app with its own Python**, never a bare `python3`, which is 3.9 on Rocky/Alma 9 and too old.
+- **Alerts from root jobs on openSUSE Leap 15** (system Python 3.6) were lost. They now use a Python that can send them.
+- **Restored cron jobs** never ran on Arch, Fedora and openSUSE, because the restore kit didn't start the cron service.
+  It does now.
+- **SSH hardening on openSUSE Tumbleweed / Leap 16:** the distro's sshd settings live in `/usr/etc`, and
+  `/etc/ssh/sshd_config` may not exist. The app created one, so sshd lost every distro default, `Subsystem sftp`
+  included, and SFTP backups stopped. It now leaves that file alone there.
+
+**Getting started:**
+- **Rocky/Alma 9 (Python 3.9):** the app starts itself with a newer Python when one is installed, and otherwise
+  says to `dnf install python3.12`. The right pip package is installed for it.
+- **Debian installed with a root password** has no sudo. The app crashed on first start; it now says what to run as
+  root. Inside the app, an action that needs sudo says how to get it.
+- **Arch:** installing a tool also updates the system in the same step, because Arch doesn't support installing
+  against an old package list (failed downloads, mixed versions). pacman shows what it will do and asks.
+- **openSUSE:** the app installs the package that gives Python's venv its pip. Older installs ask for root's password
+  at sudo, and the app now says so.
+- **Systems without systemd** (Alpine, Void, Artix, Devuan) and **image-based ones** (Silverblue, Aeon, NixOS,
+  SteamOS) are told so at start and in the Doctor. The app no longer offers to install systemd.
+
+**Package notes, per distro:**
+- **ZFS:**
+  - Debian: needs contrib and kernel headers.
+  - Fedora: install kernel-devel first, and Secure Boot needs the module signed.
+  - Arch: installs the kernel headers zfs-dkms needs.
+  - Manjaro: uses its own linuxXY-zfs packages.
+  - Ubuntu: a newer HWE kernel's module is no longer reported as a problem.
+- **Rocky/Alma:** EPEL now covers apprise, ufw, qrencode and ntfs-3g, and CRB is turned on with it. Btrfs (not in
+  RHEL/Rocky kernels), Syncthing (not in EPEL 9) and Docker each get a note.
+- **Kopia** is in Tumbleweed's own repositories.
+- **A snap-installed rclone or restic** is flagged. It can't read its settings in your home folder, or root's
+  folders, and `rclone mount` doesn't work in it.
+- **The WireGuard `resolvconf` hint** names the right package for each distro.
+- **Desktop popups** say when notify-send isn't installed.
+- **The firewall module** is also detected by firewalld.
+- **Restic "copy to a second repository" jobs** warn when restic is older than 0.14 (Ubuntu 22.04's is 0.12).
+
+**Restore kit:**
+- installs `tar` when it's missing (Rocky/Alma minimal installs)
+- turns on EPEL and CRB on Rocky/Alma before installing restic, rclone or borg
+- starts the cron service
+- warns when the distro's rclone is too old for two-way syncs
+
+**Btrfs:**
+- A snapshot schedule warns about subvolumes mounted inside its folder (openSUSE's `/home` and `/var`, Arch's
+  `@home`). A Btrfs snapshot doesn't include them.
+- A folder's existing `.snapshots` (usually snapper's) is never used for this app's snapshots.
+
+**SELinux:**
+- Restore drills no longer fail just because restic can't set SELinux labels in the test folder (restic 0.17+;
+  not checked on a real system yet).
+- Sharing a folder installs `semanage` when it's missing. Labels set the fallback way are lost at the next full
+  relabel.
+
 ### 2026.12.10.164
 
 Two extra options, picked by the owner.

@@ -703,7 +703,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
         if not ok:
             return False, err, script
         svc = f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n" \
-              f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n"
+              f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart=/bin/bash {script}\n"
         tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n" \
               "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
         _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")

@@ -698,7 +698,7 @@ Wants=network-online.target
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
-ExecStart={script_dest}
+ExecStart=/bin/bash {script_dest}
 """, Path(f"/etc/systemd/system/{base}.service"), "0644")]
     if timer:
         steps.append((f"""[Unit]

@@ -49,7 +49,9 @@ def excl_text(items) -> str:
 # data, tar archives finished under a temporary name, rsync's hidden deletion limit, alerts that fit Discord.
 # Format 8 (2026.12.10.162): ZFS resume / bookmarks / protected history, restic weekly prune + lock waits, ssh
 # keep-alives, kept copies only where the storage can, outbox retries per service, rclone progress login.
-SETTINGS_FORMAT = 8
+# Format 9 (2026.12.10.165): root's units start their scripts through /bin/bash (SELinux), units run the app's
+# own Python (never a too-old python3), a stored rclone config password line.
+SETTINGS_FORMAT = 9
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

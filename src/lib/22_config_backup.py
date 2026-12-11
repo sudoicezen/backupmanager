@@ -130,20 +130,35 @@ pkg_install() {   # pkg_install name… (best effort, one at a time so one missi
             apt-get) asroot env DEBIAN_FRONTEND=noninteractive apt-get install -y "$p" ;;
             dnf) asroot dnf install -y "$p" ;;
             zypper) asroot zypper --non-interactive install "$p" ;;
-            pacman) asroot pacman -S --noconfirm --needed "$p" ;;
+            # (Arch: no installs against an old package list — the system is brought up to date once, first)
+            pacman) if [ -z "${PAC_SYNCED:-}" ]; then PAC_SYNCED=1; asroot pacman -Syu --noconfirm --needed "$p"
+                    else asroot pacman -S --noconfirm --needed "$p"; fi ;;
             apk) asroot apk add "$p" ;;
             *) warn "No known package manager — install $p yourself."; return 1 ;;
         esac || warn "Couldn't install $p."
     done
 }
+# (Rocky / Alma / RHEL: restic, rclone and borg come from EPEL, which needs CRB — turned on once, when needed)
+epel_once() {
+    [ "$PM" = dnf ] && [ -z "${EPEL_DONE:-}" ] || return 0
+    EPEL_DONE=1
+    grep -qiE '^ID(_LIKE)?=.*(rhel|centos|rocky|almalinux)' /etc/os-release 2>/dev/null || return 0
+    grep -qi '^ID=fedora' /etc/os-release 2>/dev/null && return 0
+    rpm -q epel-release >/dev/null 2>&1 && return 0
+    say "   restic, rclone and borg come from the EPEL repository here — turning it on (and CRB, which it needs)…"
+    asroot dnf config-manager --set-enabled crb >/dev/null 2>&1 || true
+    asroot dnf install -y epel-release || warn "Couldn't turn on EPEL — install restic / rclone / borg yourself."
+}
 need() {   # need COMMAND PACKAGE — install if missing
     command -v "$1" >/dev/null 2>&1 && return 0
     say "   $1 isn't installed — installing $2…"
+    case "$2" in restic|rclone|borgbackup|borg) epel_once ;; esac
     [ "$PM" = apt-get ] && [ -z "$APT_UPDATED" ] && { asroot apt-get update -qq || say "   ⚠️ refreshing the package lists failed (a broken package source?) — trying anyway"; APT_UPDATED=1; }
     pkg_install "$2"
     command -v "$1" >/dev/null 2>&1
 }
 need python3 python3 || die "python3 is needed to read the archive's list of files."
+need tar tar || die "tar is needed to unpack the archive."   # (not on Rocky / Alma minimal installs)
 
 # ---------- 1. find and unpack the archive ----------
 step "1. The config backup"
@@ -274,6 +289,8 @@ elif cmd == "tools":
     if st.get("mounts"): need.add("fuse")
     if any(s.get("tool") == "rsync" for s in st.get("syncs",[])): need.add("rsync")
     print(" ".join(sorted(need)))
+elif cmd == "twoway":   # any two-way sync (they need rclone 1.66+)
+    print("yes" if any(s.get("mode") == "bisync" for s in state().get("syncs", [])) else "")
 elif cmd == "mountpoints":
     for m in state().get("mounts", []):
         if m.get("mount_point"): print(real(m["mount_point"]) if m["mount_point"].startswith("~") else m["mount_point"])
@@ -393,7 +410,7 @@ ask "Rebuild this computer's backup setup from it?" y || exit 0
 step "2. Programs the jobs use"
 TOOLS=$(H tools)
 say "Needed: ${TOOLS:-nothing special}"
-if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)?" y; then
+if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)$([ "$PM" = pacman ] && echo " — on Arch this also updates the whole system first")?" y; then
     for t in $TOOLS; do
         case "$t" in
             rclone) need rclone rclone ;;
@@ -408,6 +425,12 @@ if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)?" y; 
 fi
 # (restic repositories made by restic 0.14 or newer (compressed, the default since) can't be opened by older ones —
 # an older rescue system's package can be too old; the program from restic's own site works anywhere)
+# (two-way syncs need rclone 1.66+; Debian's and Ubuntu's own packages are older — rclone's site has a current one)
+CV=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+read -r CV1 CV2 <<< "${CV:-9 99}"
+if [ "$CV1" -eq 1 ] && [ "$CV2" -lt 66 ] && [ -n "$(H twoway 2>/dev/null)" ]; then
+    warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2) — two-way syncs need 1.66 or newer. Get a current one from https://rclone.org/downloads/ (a .deb / .rpm, or: sudo -v && curl https://rclone.org/install.sh | sudo bash)"
+fi
 RV=$(restic version 2>/dev/null | sed -n 's/^restic \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 read -r RV1 RV2 <<< "${RV:-9 9}"
 if [ "$RV1" -eq 0 ] && [ "$RV2" -lt 14 ]; then
@@ -451,6 +474,19 @@ ok "$NF file(s) put back$([ $KEPT -gt 0 ] && echo " — $KEPT different file(s) 
 [ -d "$HOME/.ssh" ] && run chmod 700 "$HOME/.ssh"
 
 # ---------- 4. fstab and crontab ----------
+# (a restored crontab only runs with the cron service running — Debian starts it on its own; Arch, Fedora and
+# openSUSE don't)
+cron_on() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local s
+    for s in cron crond cronie; do
+        systemctl list-unit-files "$s.service" >/dev/null 2>&1 && systemctl cat "$s.service" >/dev/null 2>&1 && {
+            systemctl is-active --quiet "$s" || asroot systemctl enable --now "$s" >/dev/null 2>&1 || true
+            return 0
+        }
+    done
+    return 0
+}
 step "4. /etc/fstab and crontab (only lines that are missing)"
 FSTAB=$(find "$X/files/root/etc" -maxdepth 1 -name fstab 2>/dev/null | head -n 1)
 if [ -n "$FSTAB" ]; then
@@ -496,7 +532,7 @@ for who in user root; do
     if ask "Add them$([ "$who" = root ] && echo " to root's crontab")?" "$([ "$who" = root ] && echo n || echo y)"; then
         if [ "$who" = root ]; then { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | asroot crontab -
         else { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | run crontab -; fi \
-            && ok "$who crontab updated." || warn "Couldn't update the $who crontab."
+            && { ok "$who crontab updated."; cron_on; } || warn "Couldn't update the $who crontab."
     fi
 done
 
@@ -1265,7 +1301,7 @@ def write_cfgbak_job_units(job: dict) -> tuple[bool, str]:
     if not ok:
         return False, err
     base = cfgbak_unit_base(job)
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(f"""[Unit]
 Description=backupmanager: scheduled config backup '{job['name']}'

@@ -152,6 +152,14 @@ MAIN="$SSH_ETC/sshd_config"
 STAMP=$(date +%Y%m%d-%H%M%S)
 SSHD=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
 INCLUDE_RE='^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf'
+# openSUSE Tumbleweed / Leap 16 keep the distro's settings in /usr/etc/ssh/sshd_config (it includes sshd_config.d
+# itself) and may have no /etc/ssh/sshd_config at all: one must never be created then — sshd would read only it,
+# and lose every distro default (Subsystem sftp too: SFTP backups would stop)
+VENDOR_MAIN=/usr/etc/ssh/sshd_config
+has_include() {
+    grep -Eq "$INCLUDE_RE" "$MAIN" 2>/dev/null && return 0
+    [ ! -e "$MAIN" ] && grep -Eq "$INCLUDE_RE" "$VENDOR_MAIN" 2>/dev/null
+}
 
 die() { echo "ERROR: $*"; exit 1; }
 
@@ -190,7 +198,7 @@ status)
     echo "OPENSSH=$VER"
     echo "CLIENT_IP=${2:-}"
     if [ -f "$DROPIN" ]; then echo "DROPIN=present"; sed 's/^/DROPIN_LINE /' "$DROPIN"; else echo "DROPIN=absent"; fi
-    if grep -Eq "$INCLUDE_RE" "$MAIN" 2>/dev/null; then echo "INCLUDE=yes"; else echo "INCLUDE=no"; fi
+    if has_include; then echo "INCLUDE=yes"; else echo "INCLUDE=no"; fi
     show_effective
     ;;
 apply)
@@ -201,6 +209,7 @@ apply)
     mkdir -p "$DROPIN_DIR" "$STATE_DIR" || die "cannot create $DROPIN_DIR"
     cp "$0" "$STATE_DIR/sshd-helper.sh"
     RESTORE="$STATE_DIR/restore-$TOKEN.sh"
+    [ -f "$MAIN" ] || has_include || die "$MAIN doesn't exist and no Include of sshd_config.d was found — not changing it"
     ADDED=0
     {
         echo '#!/bin/sh'
@@ -210,7 +219,7 @@ apply)
         else
             echo "rm -f '$DROPIN'"
         fi
-        if ! grep -Eq "$INCLUDE_RE" "$MAIN"; then
+        if ! has_include; then
             cp -p "$MAIN" "$MAIN.bak-backupmanager-$STAMP"
             { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$MAIN.bak-backupmanager-$STAMP"; } > "$MAIN"
             echo "cp -p '$MAIN.bak-backupmanager-$STAMP' '$MAIN'"

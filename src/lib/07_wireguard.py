@@ -531,8 +531,8 @@ def wg_setup_notes(t: dict) -> list[str]:
     if t.get("dns") and t.get("role") != "server" and not shutil.which("resolvconf"):
         # (wg-quick sets DNS = … through a resolvconf command; without one the tunnel doesn't come up at all)
         notes.append("This tunnel sets DNS, which wg-quick does through a 'resolvconf' command — none is installed, "
-                     "so the tunnel won't come up. Install one (on systemd-resolved systems: the systemd-resolvconf "
-                     "or openresolv package), or remove the DNS setting.")
+                     "so the tunnel won't come up. Install one — Debian / Ubuntu: systemd-resolved (or openresolv); "
+                     "Fedora: systemd-resolvconf; Arch: openresolv — or remove the DNS setting.")
     r = t.get("routing") or {}
     for pr in t.get("peers") or []:
         host = str(pr.get("endpoint") or "").rsplit(":", 1)[0].strip("[]")

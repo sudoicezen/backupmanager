@@ -89,7 +89,7 @@ def scrub_targets() -> list[dict]:
 
 def disk_health_units(script: Path) -> tuple[str, str]:
     """The daily disk health check's service and timer (installed as root)."""
-    svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\nExecStart={script}\n"
+    svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\nExecStart=/bin/bash {script}\n"
     tmr = ("[Unit]\nDescription=Daily disk health check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\n"
            "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
     return svc, tmr

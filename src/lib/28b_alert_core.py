@@ -626,9 +626,28 @@ def install_alert_helper() -> bool:
         return False
 
 
+_SYS_PY: str | None = None
+
+
 def system_python() -> str:
-    """The computer's own python3 (bm-alert.py needs nothing else — not backupmanager's private one)."""
-    return shutil.which("python3") or "/usr/bin/python3"
+    """The computer's own Python for bm-alert.py (it needs nothing else — not backupmanager's private one), 3.7 or
+    newer: openSUSE Leap 15's python3 is 3.6, where it can't even start — then a newer one installed beside it
+    (python3.11 there), or the one running backupmanager."""
+    global _SYS_PY
+    if _SYS_PY:
+        return _SYS_PY
+    home = os.path.realpath(str(Path.home())) + os.sep
+    for cand in ["python3"] + [f"python3.{m}" for m in range(15, 6, -1)]:
+        p = next((d + "/" + cand for d in ("/usr/bin", "/usr/local/bin", "/bin") if os.access(d + "/" + cand, os.X_OK)),
+                 None) or shutil.which(cand)
+        if not p or os.path.realpath(p).startswith(home):   # (pyenv / conda: a home-folder program, not for root)
+            continue
+        rc, out = _run_quiet([p, "-c", "import sys; print(sys.version_info >= (3, 7))"], timeout=10)
+        if rc == 0 and out.strip() == "True":
+            _SYS_PY = p
+            return p
+    _SYS_PY = sys.executable
+    return _SYS_PY
 
 
 def alert_call_bash(args: str, env: str = "") -> str:

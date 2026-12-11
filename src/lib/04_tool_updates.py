@@ -270,6 +270,13 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
     inst, cand, up = _vt(row["installed"]), _vt(row["repo"]), _vt(row["upstream"])
     target = max([t for t in (cand, up) if t] or [inst or ()])
     notes: list[tuple[str, str]] = []
+    w = shutil.which(tool) or ""
+    if w.startswith("/snap/") or os.path.realpath(w) == "/usr/bin/snap":   # (/snap/bin/x → /usr/bin/snap)
+        # (a snap is closed off: it can't read hidden folders in your home (rclone's config), root's folders, or mount)
+        notes.append(("warn", f"This {tool} is a snap: it can't read hidden folders in your home folder (where its "
+                              "settings are) or root's folders, and rclone mount doesn't work in it — scheduled jobs "
+                              "fail. Remove the snap (sudo snap remove " + tool + ") and install the .deb "
+                              "from the project's site, or the distro's package."))
     if tool == "rclone":
         if inst and inst < (1, 66):
             notes.append(("warn", "backupmanager's two-way sync uses bisync options added in rclone 1.66 "
@@ -315,15 +322,19 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
                               "client that uses that repository and disconnect the others."))
     elif tool == "zfs":
         tools_v, kmod_v = ctx.get("zfs_tools", ""), ctx.get("zfs_kmod", "")
-        if tools_v and kmod_v and _vt(tools_v)[:3] != _vt(kmod_v)[:3]:
+        if tools_v and kmod_v and _vt(tools_v)[:3] != _vt(kmod_v)[:3] and not (
+                family == "debian" and os_release().get("ID") != "debian" and _vt(kmod_v) > _vt(tools_v)):
             notes.append(("warn", f"The ZFS tools ({tools_v}) and the loaded kernel module ({kmod_v}) don't match. "
                                   "After a ZFS update the new module only loads after a reboot; if they still differ "
                                   "after rebooting, the module wasn't rebuilt for your kernel."))
         notes.append(("warn", {
             "arch": "Arch: the ZFS module must be built for your kernel. Update the kernel and zfs-dkms (or zfs-linux) "
                     "together and make sure the DKMS build succeeded before rebooting, or the pools won't import.",
-            "debian": "Ubuntu ships the ZFS kernel module inside the kernel package and only the tools in zfsutils-linux, "
-                      "so the two can briefly differ until the next kernel update and reboot.",
+            "debian": ("Debian builds the ZFS module for your kernel (zfs-dkms, from contrib): update the kernel and "
+                       "zfs-dkms together and check the build before rebooting." if os_release().get("ID") == "debian"
+                       else "Ubuntu ships the ZFS kernel module inside the kernel package and only the tools in "
+                       "zfsutils-linux, so the two can differ — for good on a newer (HWE) kernel, where the module is "
+                       "newer than the tools: that's expected, not something a reboot fixes."),
             "fedora": "Fedora: new kernels often arrive before OpenZFS supports them. Check the DKMS/kmod build after "
                       "updating, before rebooting.",
             "rhel": "RHEL family: the OpenZFS kmod packages follow the EL kernel; update kernel and zfs together "

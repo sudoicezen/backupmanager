@@ -143,7 +143,7 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
     ok, err = install_job_script_copy()
     if not ok:
         return False, err
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.service").write_text(
         f"[Unit]\nDescription=backupmanager: overdue-backup alerts and weekly digest\n\n"

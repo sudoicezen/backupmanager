@@ -1281,6 +1281,10 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    pi = platform_issue()
+    if pi:
+        out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
+                    "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
     try:   # encrypted disks whose header has no copy (a damaged header: the disk can't be opened at all)
         saved = {p.name.rsplit("-", 3)[0] for p in LUKS_HEADER_DIR.glob("*.img")} if LUKS_HEADER_DIR.is_dir() else set()

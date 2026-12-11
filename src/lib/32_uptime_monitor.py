@@ -346,7 +346,7 @@ def run_watch() -> int:
             st = ws.get(m["id"], {})
             if st.get("status") == "down" and st.get("alerted") and not st.get("ai_done"):
                 st["ai_done"] = True
-                py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+                py = app_python()
                 cmd = [py, str(CFGBAK_JOB_BIN), "--ai-explain-monitor", m["id"]]
                 if shutil.which("systemd-run"):   # outlive this short check (the AI can take a minute)
                     cmd = ["systemd-run", "--user", "--collect", "--quiet", "--no-block", *cmd]
@@ -378,7 +378,7 @@ def install_watch_timer(state: dict) -> tuple[bool, str]:
     ok, err = install_job_script_copy()
     if not ok:
         return False, err
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service").write_text(
         "[Unit]\nDescription=backupmanager: uptime monitor (containers, VMs, services, hosts, web pages)\n\n"
@@ -663,7 +663,7 @@ def install_status_web(state: dict, wait: float = 1.5) -> tuple[bool, str]:
     if not ok:
         return False, err
     status_password()
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     svc.write_text("[Unit]\nDescription=backupmanager: status web page (read-only)\n\n"
                    f"[Service]\nExecStart={py} {CFGBAK_JOB_BIN} --status-web\nRestart=on-failure\nRestartSec=15\n"

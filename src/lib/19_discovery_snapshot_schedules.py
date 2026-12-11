@@ -464,6 +464,9 @@ def btrfs_snapshot_copy(snapshot: str, dest: str) -> tuple[bool, str]:
 # Snapshots need root, so these run as system units. The script is installed root-owned
 # under /usr/local/lib so a user-writable file is never executed as root.
 ROOT_LIB_DIR = Path("/usr/local/lib/backupmanager")
+# (root's units start these through /bin/bash, never directly: under SELinux (Fedora, RHEL-family, openSUSE) a script
+# here is labelled a library (lib_t), which systemd may not execute — the job would never start, and no alert would
+# say so. Run by bash, it's only read.)
 _LEGACY_ROOT_LIB_DIR = Path("/usr/local/lib/rclone-tui")
 
 
@@ -648,6 +651,16 @@ ROOT_DIR_GUARD_BASH = r"""bm_enter_root_dir() {   # bm_enter_root_dir DIR MODE: 
 }"""
 
 
+def btrfs_nested_mounts(target: str) -> list[str]:
+    """Btrfs subvolumes mounted inside a folder (openSUSE's @/home, @/var…, Arch / Manjaro's @home): a snapshot of
+    the folder doesn't include them."""
+    t = os.path.realpath(target).rstrip("/") or "/"
+    rc, out = _run_quiet(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET"], timeout=15)
+    mps = sorted({m.replace("\\x20", " ") for m in out.split()} if rc == 0 else set())
+    return [m for m in mps if m != t and (m.startswith(t + "/") or (t == "/" and m != "/"))
+            and "/.snapshots" not in m + "/"]
+
+
 def generate_snapshot_job(job: dict) -> tuple[bool, str]:
     bad = root_job_problem(job)   # (root's script that deletes snapshots is written from it)
     if bad:
@@ -677,7 +690,7 @@ Description=backupmanager: {what}
 
 [Service]
 Type=oneshot
-ExecStart={script_dest}
+ExecStart=/bin/bash {script_dest}
 """, Path(f"/etc/systemd/system/{base}.service"), "0644"),
         (f"""[Unit]
 Description=Schedule for backupmanager {what}

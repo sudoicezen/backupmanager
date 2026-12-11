@@ -275,7 +275,7 @@ Check for Updates to check now, install, skip a version or turn the check off). 
 previous file as `backupmanager.py.bak-<version>`.
 
 **Throughout:** each page checks the tools it needs. A flashing indicator in the top bar shows
-anything missing and installs it the right way for your distro (see Supported distributions).
+anything missing and installs it the right way for your distro (see Compatibility, under Requirements).
 
 </details>
 
@@ -331,18 +331,18 @@ Python 3.10 or newer · systemd (timers, user services, systemd-run) · util-lin
 
 | Distro | Releases | Status | Notes |
 |---|---|---|---|
-| Ubuntu | 22.04, 24.04, 26.04 LTS | tested on 24.04 | the packaged rclone is older than 1.66 on 22.04 and 24.04 (restic 0.12 on 22.04): the app offers the official newer builds |
-| Debian | 12 (bookworm), 13 (trixie) | supported | 12's rclone (1.60) and restic (0.14) are older: the app offers newer builds. ZFS from contrib (zfs-dkms) |
-| Linux Mint | 21.x, 22.x | supported | as its Ubuntu base (22.04 / 24.04) |
-| Fedora | the two current releases | supported | new kernels can arrive before OpenZFS supports them — wait before rebooting a ZFS machine |
-| RHEL / Rocky / AlmaLinux | 9, 10 | 9: extra step · 10: supported | 9 ships Python 3.9: `sudo dnf install python3.12`, then run the app with `python3.12`. EPEL is enabled for you |
-| Arch / Manjaro / EndeavourOS | rolling | supported | ZFS from the AUR (zfs-dkms); Kopia as kopia-bin |
-| openSUSE | Leap 15.6, Leap 16.0, Tumbleweed | 15.6: extra step · 16.0 / Tumbleweed: supported | 15.6 ships Python 3.6: `sudo zypper install python311`, run with `python3.11`. Package names are best-effort |
-| Pop!_OS | 22.04, 24.04 | supported | as its Ubuntu base |
-| Raspberry Pi OS (64-bit) | Debian 12 / 13 based | supported | Borg/Kopia compression is slower on a Pi; ZFS needs 4 GB+ RAM |
-| Zorin OS | 17, 18 | tested on 18.1 | as its Ubuntu base (22.04 / 24.04) |
+| Ubuntu | 22.04, 24.04 LTS | supported (tested on 24.04) | the packaged rclone is older than 1.66 (two-way sync) and 22.04's restic is 0.12: the app offers the official newer builds. A snap-installed rclone can't read its settings: use the .deb |
+| Linux Mint / Zorin OS / Pop!_OS | built on Ubuntu 22.04 / 24.04 | supported (tested on Zorin 18.1) | as their Ubuntu base |
+| Debian | 12 (bookworm), 13 (trixie) | supported | rclone is older than 1.66: the app offers a newer build. ZFS is in contrib (zfs-dkms + headers). Installed with a root password, Debian has no sudo: install it first (the app says how) |
+| Fedora | the two current releases | supported | SELinux enforcing: handled (not yet checked on a real machine). ZFS: install kernel-devel first; new kernels can arrive before OpenZFS supports them — wait before rebooting a ZFS machine |
+| Arch Linux | rolling | supported | installing a tool also updates the system (Arch has no partial upgrades). ZFS (zfs-dkms) and Kopia from the AUR; cron (cronie) isn't installed by default |
+| Manjaro / EndeavourOS | rolling | should work | as Arch; Manjaro's ZFS comes as linuxXY-zfs for its own kernels |
+| openSUSE | Tumbleweed, Leap 16 | should work | SELinux enforcing: handled (not yet checked on a real machine); sudo may ask for root's password. Leap 16 has no official restic / borg package: use the official builds. Leap 15.6 is past its end of life: not supported |
+| Rocky / AlmaLinux / RHEL | 9, 10 | should work | 9 ships Python 3.9: install python3.12 (the app then starts with it on its own). EPEL + CRB are turned on for you. No Btrfs in RHEL / Rocky kernels (AlmaLinux 10.1+ has it); Syncthing isn't in EPEL 9 |
+| Raspberry Pi OS (64-bit) | Debian 12 / 13 based | should work | Borg/Kopia compression is slower on a Pi; ZFS needs 4 GB+ RAM |
+| Fedora Silverblue / Kinoite, openSUSE Aeon | image-based | partly | jobs work; tools can't be installed from the app: rpm-ostree install / transactional-update pkg install |
 
-Not supported: distros without systemd (Alpine, Void, Gentoo with OpenRC, Devuan, antiX), WSL without systemd (WSL 2 with systemd turned on works), macOS and the BSDs.
+Not supported: distros without systemd (Alpine, Void, Artix, Devuan, Gentoo with OpenRC, antiX), NixOS and SteamOS, WSL without systemd (WSL 2 with systemd turned on works), macOS and the BSDs. The app says so when it starts on one.
 <!-- compat:end -->
 
 How missing tools are installed: `apt-get` (Debian family; Kopia needs its own apt repo), `dnf` (Fedora; RHEL family with **EPEL** enabled automatically), `pacman` (Arch; Kopia and ZFS through paru/yay from the AUR), `zypper` (openSUSE, best-effort package names). The detected distro is shown in
@@ -488,6 +488,76 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.165
+
+Fixes from researching every supported distro: Debian/Ubuntu (with Mint, Zorin and Pop!_OS), Fedora, Rocky/Alma/RHEL,
+Arch (with Manjaro and EndeavourOS) and openSUSE. This changes job files, so the app asks once to write them again:
+say yes. The compatibility table (README › Requirements) now states what's supported, what should work and what
+isn't supported.
+
+**Jobs that could fail without telling you:**
+- **Root jobs on SELinux systems** (Fedora, Rocky/Alma/RHEL, openSUSE Tumbleweed and Leap 16): Backrest plans, their
+  checks, replication, snapshot schedules and disk health. systemd started their scripts directly, and SELinux treats a
+  script in `/usr/local/lib` as a library that may not be run. The job never started, and no alert said so. They now
+  start through `/bin/bash`, which only reads them.
+  - This comes from reading the SELinux policy. It hasn't been seen on a real machine yet: a Rocky VM check is next.
+- **After a release upgrade** (Ubuntu 22.04→24.04, Mint 21→22, Debian 12→13), the app's private Python pointed at a
+  different Python version. Rebuilding it then failed, so every timer that runs the app stopped until you opened it,
+  including the uptime monitor. The rebuild now uses the system's own Python.
+- **Units now run the app with its own Python**, never a bare `python3`, which is 3.9 on Rocky/Alma 9 and too old.
+- **Alerts from root jobs on openSUSE Leap 15** (system Python 3.6) were lost. They now use a Python that can send them.
+- **Restored cron jobs** never ran on Arch, Fedora and openSUSE, because the restore kit didn't start the cron service.
+  It does now.
+- **SSH hardening on openSUSE Tumbleweed / Leap 16:** the distro's sshd settings live in `/usr/etc`, and
+  `/etc/ssh/sshd_config` may not exist. The app created one, so sshd lost every distro default, `Subsystem sftp`
+  included, and SFTP backups stopped. It now leaves that file alone there.
+
+**Getting started:**
+- **Rocky/Alma 9 (Python 3.9):** the app starts itself with a newer Python when one is installed, and otherwise
+  says to `dnf install python3.12`. The right pip package is installed for it.
+- **Debian installed with a root password** has no sudo. The app crashed on first start; it now says what to run as
+  root. Inside the app, an action that needs sudo says how to get it.
+- **Arch:** installing a tool also updates the system in the same step, because Arch doesn't support installing
+  against an old package list (failed downloads, mixed versions). pacman shows what it will do and asks.
+- **openSUSE:** the app installs the package that gives Python's venv its pip. Older installs ask for root's password
+  at sudo, and the app now says so.
+- **Systems without systemd** (Alpine, Void, Artix, Devuan) and **image-based ones** (Silverblue, Aeon, NixOS,
+  SteamOS) are told so at start and in the Doctor. The app no longer offers to install systemd.
+
+**Package notes, per distro:**
+- **ZFS:**
+  - Debian: needs contrib and kernel headers.
+  - Fedora: install kernel-devel first, and Secure Boot needs the module signed.
+  - Arch: installs the kernel headers zfs-dkms needs.
+  - Manjaro: uses its own linuxXY-zfs packages.
+  - Ubuntu: a newer HWE kernel's module is no longer reported as a problem.
+- **Rocky/Alma:** EPEL now covers apprise, ufw, qrencode and ntfs-3g, and CRB is turned on with it. Btrfs (not in
+  RHEL/Rocky kernels), Syncthing (not in EPEL 9) and Docker each get a note.
+- **Kopia** is in Tumbleweed's own repositories.
+- **A snap-installed rclone or restic** is flagged. It can't read its settings in your home folder, or root's
+  folders, and `rclone mount` doesn't work in it.
+- **The WireGuard `resolvconf` hint** names the right package for each distro.
+- **Desktop popups** say when notify-send isn't installed.
+- **The firewall module** is also detected by firewalld.
+- **Restic "copy to a second repository" jobs** warn when restic is older than 0.14 (Ubuntu 22.04's is 0.12).
+
+**Restore kit:**
+- installs `tar` when it's missing (Rocky/Alma minimal installs)
+- turns on EPEL and CRB on Rocky/Alma before installing restic, rclone or borg
+- starts the cron service
+- warns when the distro's rclone is too old for two-way syncs
+
+**Btrfs:**
+- A snapshot schedule warns about subvolumes mounted inside its folder (openSUSE's `/home` and `/var`, Arch's
+  `@home`). A Btrfs snapshot doesn't include them.
+- A folder's existing `.snapshots` (usually snapper's) is never used for this app's snapshots.
+
+**SELinux:**
+- Restore drills no longer fail just because restic can't set SELinux labels in the test folder (restic 0.17+;
+  not checked on a real system yet).
+- Sharing a folder installs `semanage` when it's missing. Labels set the fallback way are lost at the next full
+  relabel.
+
 ### 2026.12.10.164
 
 Two extra options, picked by the owner.
@@ -715,28 +785,6 @@ your job files again: say yes.
 (Borg 1.2.8), rclone's remote list (1.76), and smartctl's sleep option (its manual). Kopia's "Created snapshot with root"
 line comes from its source and hasn't been seen in a real run yet. ZFS raw sends and the copy's-own-snapshots refusal are
 in `tools/root-checks.sh`: run it again to verify them on real ZFS.
-
-### 2026.12.10.160
-
-**Fewer, better alerts — and backups that notice when something's off.** This version asks once to rewrite your job
-files (the changes are in the scripts) — say yes.
-
-- **The same failure no longer alerts again and again.** A sync to an offline NAS alerted every few minutes — and
-  Discord then blocks the channel, so other jobs' alerts were lost too. Now each job has **"When it keeps failing"**
-  (in its alert settings): once, then "still failing" every hour (the default) · once, then quiet · every time.
-  When it works again you get one **"✅ Recovered"** — even where success messages are off. Root's jobs (through the
-  📮 outbox) follow the same rule.
-- **A backup that reads no files, far fewer than usual (under half) or far more (3×) says so** — "⚠️ Unusual size".
-  It catches an emptied or unplugged source, a folder that became a link, a forgotten download folder or VM image.
-  Each job remembers its last 5 runs. (restic and Borg — they report how many files they read.)
-- **"Skipped — an earlier run is still going"** used to be silent. Started by hand it now says it didn't run, and
-  three skips in a row send a ⚠️ (one may be stuck).
-- **Two-way syncs keep what every run deletes or overwrites** on a side — not only the first run did: a dated folder
-  (🗂 Kept copies on the job), cleared after 30 days by its date. A deletion that reached both sides by mistake can
-  be fetched back.
-- **rsync: "some files vanished while copying"** (exit 24 — normal for a folder in use) no longer counts as a failed
-  sync.
-- A new test feeds hostile values ($( ), backticks, quotes, line breaks) into every root-script generator.
 <!-- recent-changes:end -->
 
 ## License

@@ -1030,30 +1030,37 @@ COMPAT_NEEDS = ("Python 3.10 or newer · systemd (timers, user services, systemd
                 "versions when the distro's are older). Kernel: no minimum of its own — any kernel these releases "
                 "ship. ZFS needs an OpenZFS build that matches your kernel (rolling distros can run ahead of it).")
 COMPAT_DISTROS: list[tuple[str, str, str, str]] = [
-    # (distro, releases, status, notes)
-    ("Ubuntu", "22.04, 24.04, 26.04 LTS", "tested on 24.04",
-     "the packaged rclone is older than 1.66 on 22.04 and 24.04 (restic 0.12 on 22.04): the app offers the "
-     "official newer builds"),
+    # (distro, releases, status, notes) — "supported" ones are checked for every release; "should work" now and then
+    ("Ubuntu", "22.04, 24.04 LTS", "supported (tested on 24.04)",
+     "the packaged rclone is older than 1.66 (two-way sync) and 22.04's restic is 0.12: the app offers the official "
+     "newer builds. A snap-installed rclone can't read its settings: use the .deb"),
+    ("Linux Mint / Zorin OS / Pop!_OS", "built on Ubuntu 22.04 / 24.04", "supported (tested on Zorin 18.1)",
+     "as their Ubuntu base"),
     ("Debian", "12 (bookworm), 13 (trixie)", "supported",
-     "12's rclone (1.60) and restic (0.14) are older: the app offers newer builds. ZFS from contrib (zfs-dkms)"),
-    ("Linux Mint", "21.x, 22.x", "supported", "as its Ubuntu base (22.04 / 24.04)"),
+     "rclone is older than 1.66: the app offers a newer build. ZFS is in contrib (zfs-dkms + headers). Installed "
+     "with a root password, Debian has no sudo: install it first (the app says how)"),
     ("Fedora", "the two current releases", "supported",
-     "new kernels can arrive before OpenZFS supports them — wait before rebooting a ZFS machine"),
-    ("RHEL / Rocky / AlmaLinux", "9, 10", "9: extra step · 10: supported",
-     "9 ships Python 3.9: `sudo dnf install python3.12`, then run the app with `python3.12`. EPEL is enabled "
-     "for you"),
-    ("Arch / Manjaro / EndeavourOS", "rolling", "supported",
-     "ZFS from the AUR (zfs-dkms); Kopia as kopia-bin"),
-    ("openSUSE", "Leap 15.6, Leap 16.0, Tumbleweed", "15.6: extra step · 16.0 / Tumbleweed: supported",
-     "15.6 ships Python 3.6: `sudo zypper install python311`, run with `python3.11`. Package names are "
-     "best-effort"),
-    ("Pop!_OS", "22.04, 24.04", "supported", "as its Ubuntu base"),
-    ("Raspberry Pi OS (64-bit)", "Debian 12 / 13 based", "supported",
+     "SELinux enforcing: handled (not yet checked on a real machine). ZFS: install kernel-devel first; new kernels can arrive before OpenZFS supports "
+     "them — wait before rebooting a ZFS machine"),
+    ("Arch Linux", "rolling", "supported",
+     "installing a tool also updates the system (Arch has no partial upgrades). ZFS (zfs-dkms) and Kopia from the "
+     "AUR; cron (cronie) isn't installed by default"),
+    ("Manjaro / EndeavourOS", "rolling", "should work",
+     "as Arch; Manjaro's ZFS comes as linuxXY-zfs for its own kernels"),
+    ("openSUSE", "Tumbleweed, Leap 16", "should work",
+     "SELinux enforcing: handled (not yet checked on a real machine); sudo may ask for root's password. Leap 16 has no official restic / borg "
+     "package: use the official builds. Leap 15.6 is past its end of life: not supported"),
+    ("Rocky / AlmaLinux / RHEL", "9, 10", "should work",
+     "9 ships Python 3.9: install python3.12 (the app then starts with it on its own). EPEL + CRB are turned on for "
+     "you. No Btrfs in RHEL / Rocky kernels (AlmaLinux 10.1+ has it); Syncthing isn't in EPEL 9"),
+    ("Raspberry Pi OS (64-bit)", "Debian 12 / 13 based", "should work",
      "Borg/Kopia compression is slower on a Pi; ZFS needs 4 GB+ RAM"),
-    ("Zorin OS", "17, 18", "tested on 18.1", "as its Ubuntu base (22.04 / 24.04)"),
+    ("Fedora Silverblue / Kinoite, openSUSE Aeon", "image-based", "partly",
+     "jobs work; tools can't be installed from the app: rpm-ostree install / transactional-update pkg install"),
 ]
-COMPAT_NOT = ("Not supported: distros without systemd (Alpine, Void, Gentoo with OpenRC, Devuan, antiX), WSL without "
-              "systemd (WSL 2 with systemd turned on works), macOS and the BSDs.")
+COMPAT_NOT = ("Not supported: distros without systemd (Alpine, Void, Artix, Devuan, Gentoo with OpenRC, antiX), "
+              "NixOS and SteamOS, WSL without systemd (WSL 2 with systemd turned on works), macOS and the BSDs. "
+              "The app says so when it starts on one.")
 
 
 def compat_markdown(here: bool = True) -> str:

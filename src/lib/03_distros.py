@@ -72,9 +72,32 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
     repo_pkgs: list[str] = []
     aur_pkgs: list[str] = []
     need_epel = False
+    info = os_release()
+    os_id = info.get("ID", "").lower()
+    plat = platform_issue()
+    if plat and plat[0] in ("nosystemd", "immutable"):
+        # (packages can't be installed from here the usual way — never offer to install systemd)
+        return [], [plat[1]]
     for m in missing:
         dep_id = m["id"]
         manual = MANUAL_DEPS.get(dep_id, {}).get(family)
+        if dep_id == "kopia" and family == "suse" and "tumbleweed" in os_id:
+            manual = None    # (in Tumbleweed's own repos)
+        if dep_id == "zfs" and os_id == "debian":
+            manual = ("ZFS on Debian is in the contrib section (off by default) and is built for your kernel: turn on "
+                      "contrib in /etc/apt/sources.list (or sources.list.d), then: sudo apt install "
+                      "linux-headers-amd64 zfs-dkms zfsutils-linux (OpenZFS suggests the backports version). With "
+                      "Secure Boot on, the module has to be enrolled (the installer asks) before it loads.")
+        if dep_id == "zfs" and family == "arch":
+            kpkg = _running_kernel_pkg()
+            if os_id == "manjaro":
+                # (Manjaro builds ZFS for its own kernels: linuxXY-zfs, from its repos — not the AUR)
+                if kpkg:
+                    repo_pkgs += ["zfs-utils", f"{kpkg}-zfs"]
+                    continue
+                manual = "Manjaro: install zfs-utils and the linuxXY-zfs package that matches your kernel (mhwd-kernel -li)."
+            elif kpkg:
+                repo_pkgs.append(f"{kpkg}-headers")   # (zfs-dkms builds against them)
         if manual:
             notes.append(manual)
             continue
@@ -87,21 +110,31 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
     repo_pkgs = list(dict.fromkeys(repo_pkgs))
 
     if need_epel and not _epel_enabled():
-        info = os_release()
         major = (info.get("VERSION_ID", "9").split(".") or ["9"])[0]
+        # (EPEL's packages need CRB (CodeReady Builder) — Fedora's EPEL guide: turn it on first)
+        # (never stops the install when it can't: some packages don't need it)
+        crb = (f"subscription-manager repos --enable codeready-builder-for-rhel-{major}-{os.uname().machine}-rpms"
+               if os_id == "rhel" else f"dnf config-manager --set-enabled ol{major}_codeready_builder"
+               if os_id == "ol" else "dnf config-manager --set-enabled crb")
+        steps.append(["sudo", "sh", "-c", crb + " || true"])
         if info.get("ID", "").lower() == "rhel":
             # Red Hat's own repos don't carry epel-release; Rocky/Alma/CentOS/Oracle do.
             steps.append(["sudo", "dnf", "install", "-y",
                           f"https://dl.fedoraproject.org/pub/epel/epel-release-latest-{major}.noarch.rpm"])
         else:
-            steps.append(["sudo", "dnf", "install", "-y", "epel-release"])
-        notes.insert(0, "rclone, restic, borg, inotify-tools and the clipboard tools come from EPEL "
-                     "(Extra Packages for Enterprise Linux), so it's enabled first.")
+            steps.append(["sudo", "dnf", "install", "-y", f"oracle-epel-release-el{major}" if os_id == "ol"
+                          else "epel-release"])
+        notes.insert(0, "Some of these come from EPEL (Extra Packages for Enterprise Linux), so it's turned on "
+                     "first — with CRB, which EPEL's packages need.")
     if repo_pkgs:
         if pm_name == "apt" and not apt_lists_fresh():   # refreshed in the last day: no need (and a broken
             steps.append(["sudo", "apt-get", "update"])   # source can't hold up the install: run_admin_steps)
         if pm_name == "pacman":
-            steps.append(["sudo", "pacman", "-S", "--needed", "--noconfirm", *repo_pkgs])
+            # (Arch supports no partial upgrades: installing against an old package list fails (404s) or mixes
+            # versions — so the system is brought up to date in the same step; it asks before it does)
+            steps.append(["sudo", "pacman", "-Syu", "--needed", *repo_pkgs])
+            notes.append("On Arch, installing also updates the whole system (Arch doesn't support installing "
+                         "against an old package list) — pacman shows what and asks first.")
         else:
             steps.append([*prefix, *repo_pkgs])
         if any(m["id"] == "cron" for m in missing) and shutil.which("systemctl"):
@@ -119,6 +152,56 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
             notes.append(f"{', '.join(aur_pkgs)} are in the AUR, not Arch's official repos. Install an "
                          "AUR helper such as paru or yay (or build them with makepkg), then try again.")
     return steps, notes
+
+
+def _running_kernel_pkg() -> str:
+    """Arch family: the package the running kernel comes from (linux, linux-lts, linux612…), or ""."""
+    try:   # (the kernel's own record of its package — exact; other packages own module files there too)
+        return Path(f"/usr/lib/modules/{os.uname().release}/pkgbase").read_text().strip()
+    except OSError:
+        return ""
+
+
+def platform_issue() -> tuple[str, str] | None:
+    """A system backupmanager can't fully work on, and what to tell you: ('nosystemd' | 'immutable', text)."""
+    info = os_release()
+    os_id = info.get("ID", "").lower()
+    try:
+        init = Path("/proc/1/comm").read_text().strip()
+    except OSError:
+        init = ""
+    if not Path("/run/systemd/system").is_dir() or (init and init != "systemd"):
+        return ("nosystemd",
+                "This computer doesn't run systemd (it uses OpenRC, runit or similar). You can browse, restore and "
+                "run jobs by hand here, but schedules, mounts and alerts are systemd timers and services — they "
+                "won't work. Not supported (don't install systemd for it).")
+    if os_id in ("nixos", "steamos") or Path("/etc/NIXOS").exists():
+        return ("immutable",
+                f"{info.get('NAME') or os_id}: the system is built from its own configuration (or rewritten by its "
+                "updates), so packages and system files can't be installed from here, and generated scripts expect "
+                "/bin/bash and /usr/bin tools. Not supported.")
+    if Path("/run/ostree-booted").exists():
+        return ("immutable",
+                "An image-based system (Fedora Silverblue / Kinoite / Atomic): packages can't be installed from "
+                "here — add them with: rpm-ostree install PACKAGES, then restart. Jobs themselves work (/etc and "
+                "/usr/local are writable). Partly supported.")
+    if shutil.which("transactional-update") and os_id.startswith("opensuse") and \
+            not os.access("/usr", os.W_OK) and _ro_root():
+        return ("immutable",
+                "A transactional system (openSUSE Aeon / MicroOS): packages can't be installed from here — add them "
+                "with: sudo transactional-update pkg install PACKAGES, then restart. Partly supported.")
+    return None
+
+
+def _ro_root() -> bool:
+    try:
+        for ln in Path("/proc/self/mounts").read_text().splitlines():
+            f = ln.split()
+            if len(f) >= 4 and f[1] == "/":
+                return "ro" in f[3].split(",")
+    except OSError:
+        pass
+    return False
 
 
 def describe_install_plan(steps: list[list[str]]) -> str:

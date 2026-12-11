@@ -2452,7 +2452,7 @@ def install_dr_timer(r: dict, on: bool) -> tuple[bool, str]:
     ok, err = install_job_script_copy()
     if not ok:
         return False, err
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(
         f"[Unit]\nDescription=backupmanager: monthly recovery rehearsal {r['name']}\n\n"
@@ -4007,7 +4007,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
 
         def write() -> None:
             d = Path(os.path.expanduser(v["dir"].strip()))
-            py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+            py = app_python()
             try:
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)

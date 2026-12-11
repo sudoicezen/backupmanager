@@ -52,12 +52,12 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "4b833d2e41a2700133eeffad74e6e0dffe688380da63780c6121fb6306851f95", "requires": [], "view": "",
+              "sha256": "dbd0de166bfe6a1e805db90f0d5d53a9429270154c8a6a31680fd823e4e8d836", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "d0772b444207103789eb23a4bd050d42002b1226ab4c762218a7ed6a3cf30ca7", "requires": [],
+                  "sha256": "e24953db5a1d4d923b7223f99acef4f034984ea785125166b8c136b055ba1f9e", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -69,7 +69,7 @@ MODULE_INDEX: dict[str, dict] = {
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "f50bb0eb49fd901e902fc593fa443565e17302394a9cb1b0454b42bbe20a819d", "requires": [],
+                "sha256": "c34ddb2bd9feaad393754b9f6415647bf68c7da21d331f940b59a33534f2ecec", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "

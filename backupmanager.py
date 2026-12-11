@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.164"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.165"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -16,9 +16,16 @@ if "--version" in sys.argv[1:]:
 # definition time, so anything older than 3.10 crashes with a TypeError after bootstrap.
 MIN_PYTHON = (3, 10)
 if sys.version_info < MIN_PYTHON:
+    # (an older system Python — Rocky / Alma 9 ship 3.9 — with a newer one installed next to it: use that one)
+    import shutil as _sh
+    for _v in ("3.15", "3.14", "3.13", "3.12", "3.11", "3.10"):
+        _p = _sh.which("python" + _v)
+        if _p and os.path.realpath(_p) != os.path.realpath(sys.executable):
+            os.execv(_p, [_p, *sys.argv])
     print(
         f"ERROR: backupmanager needs Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ "
-        f"(found {sys.version_info.major}.{sys.version_info.minor}).",
+        f"(found {sys.version_info.major}.{sys.version_info.minor}). Install a newer one next to it — "
+        "Rocky / Alma / RHEL 9: sudo dnf install python3.12 — then start backupmanager again.",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -36,6 +43,22 @@ if _LEGACY_CONFIG_DIR.is_dir() and not _LEGACY_CONFIG_DIR.is_symlink() and not A
         APP_CONFIG_DIR = _LEGACY_CONFIG_DIR  # couldn't move it: keep using the old folder
 VENV_DIR = APP_CONFIG_DIR / "venv"
 VENV_PYTHON = VENV_DIR / "bin" / "python3"
+
+
+def app_python() -> str:
+    """The Python a generated unit runs backupmanager with: its own venv's, or the one running it now (never just
+    "python3" — on Rocky / Alma 9 that's 3.9, too old)."""
+    return str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
+
+
+def _base_python() -> str:
+    """The system Python to build the venv with — never one inside the venv itself (after a release upgrade the
+    venv's own python points at a different version, and it's deleted while rebuilding)."""
+    for cand in (getattr(sys, "_base_executable", ""), sys.executable, shutil.which("python3") or ""):
+        if cand and not os.path.realpath(cand).startswith(os.path.realpath(str(VENV_DIR)) + os.sep) and \
+                not str(cand).startswith(str(VENV_DIR) + os.sep) and os.path.exists(cand):
+            return cand
+    return shutil.which("python3") or "/usr/bin/python3"
 
 
 def _confirm(prompt: str) -> bool:
@@ -108,10 +131,11 @@ def _try_build_venv() -> bool:
 
 
 def _build_venv() -> bool:
+    base = _base_python()
     shutil.rmtree(VENV_DIR, ignore_errors=True)
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
-        [sys.executable, "-m", "venv", str(VENV_DIR)],
+        [base, "-m", "venv", str(VENV_DIR)],
         capture_output=True,
         text=True,
     )
@@ -177,16 +201,29 @@ def _bootstrap_textual() -> None:
             ["sudo", "apt-get", "install", "-y", py_ver, "python3-venv"],
         ]
     elif shutil.which("dnf"):
-        # Fedora/RHEL ship venv in python3 itself; ensurepip needs the pip wheel package.
-        venv_install = [["sudo", "dnf", "install", "-y", "python3-pip"]]
+        # Fedora/RHEL ship venv in python3 itself; ensurepip needs the pip wheel package — the one of THIS Python
+        # (Rocky / Alma 9 running python3.12: python3.12-pip, not the 3.9 one)
+        _mm = f"{sys.version_info.major}.{sys.version_info.minor}"
+        _own = os.path.realpath(sys.executable) == os.path.realpath(shutil.which("python3") or "")
+        venv_install = [["sudo", "dnf", "install", "-y", "python3-pip" if _own else f"python{_mm}-pip"]]
     elif shutil.which("pacman"):
-        venv_install = [["sudo", "pacman", "-S", "--needed", "--noconfirm", "python-pip"]]
+        venv_install = [["sudo", "pacman", "-Syu", "--needed", "python-pip"]]   # (Arch: no partial upgrades)
     elif shutil.which("zypper"):
-        venv_install = [["sudo", "zypper", "install", "-y", "python3-virtualenv"]]
+        venv_install = [["sudo", "zypper", "install", "-y", "python3-pip"]]   # (gives venv its pip wheel)
     elif shutil.which("apk"):
-        venv_install = [["sudo", "apk", "add", "py3-virtualenv", "py3-pip"]]
+        venv_install = [["sudo", "apk", "add", "py3-pip"]]
 
-    if venv_install:
+    if venv_install and os.geteuid() == 0:
+        venv_install = [c[1:] if c[0] == "sudo" else c for c in venv_install]
+    if venv_install and venv_install[0][0] == "sudo" and not shutil.which("sudo"):
+        # (Debian installed with a root password has no sudo: say what to run as root, don't crash)
+        print("Python's venv module is missing, and sudo isn't installed. As root (su -), run:")
+        for cmd in venv_install:
+            print("  " + " ".join(cmd[1:]))
+        print("…then start backupmanager again. (To use sudo from now on: apt install sudo, then "
+              "adduser YOUR-USER sudo, and log in again.)")
+        venv_install = []
+    elif venv_install:
         print("Python's venv module is missing. The following will be run:")
         for cmd in venv_install:
             print("  " + " ".join(cmd))
@@ -206,8 +243,13 @@ def _bootstrap_textual() -> None:
         sys.exit(1)
     res = subprocess.run(pip_cmd, check=False)
     if res.returncode != 0:
-        # Newer distros mark the system Python as externally managed (PEP 668).
-        subprocess.run([*pip_cmd, "--break-system-packages"], check=False)
+        # (newer distros protect the system Python (PEP 668): never forced — that would put Textual into every
+        # script's Python; the venv is the way, and its package is named)
+        print(f"That didn't work. Install Python's venv support ({py_ver} on Debian/Ubuntu, python3-pip on "
+              "Fedora/RHEL, python-pip on Arch), then start backupmanager again.", file=sys.stderr)
+        if not old_ok:
+            sys.exit(1)
+        return
     os.execv(sys.executable, [sys.executable, sys.argv[0], "--bootstrapped", *sys.argv[1:]])
 
 
@@ -383,7 +425,9 @@ def excl_text(items) -> str:
 # data, tar archives finished under a temporary name, rsync's hidden deletion limit, alerts that fit Discord.
 # Format 8 (2026.12.10.162): ZFS resume / bookmarks / protected history, restic weekly prune + lock waits, ssh
 # keep-alives, kept copies only where the storage can, outbox retries per service, rclone progress login.
-SETTINGS_FORMAT = 8
+# Format 9 (2026.12.10.165): root's units start their scripts through /bin/bash (SELinux), units run the app's
+# own Python (never a too-old python3), a stored rclone config password line.
+SETTINGS_FORMAT = 9
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -575,7 +619,7 @@ PLUGINS: dict[str, dict] = {
             "group": "🌐 Network & remote", "goal": "Other machines over SSH: keys, sessions, file copies, health"},
     "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"], "module": "wireguard",
                   "group": "🌐 Network & remote", "goal": "WireGuard VPN tunnels"},
-    "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"],
+    "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw", "firewall-cmd"], "views": ["view-firewall"],
                  "module": "firewall",
                  "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
     "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
@@ -1117,7 +1161,7 @@ DEPENDENCIES.extend([
 DEPENDENCY_BY_ID: dict[str, dict] = {d["id"]: d for d in DEPENDENCIES}
 
 # RHEL / Rocky / AlmaLinux / CentOS Stream / Oracle: these come from EPEL (Fedora has them itself).
-EPEL_DEPS = {"rclone", "restic", "borg", "inotifywait", "clipboard"}
+EPEL_DEPS = {"rclone", "restic", "borg", "inotifywait", "clipboard", "apprise", "ufw", "qrencode", "ntfs"}
 # Arch family: not in the official repos; the AUR package names.
 AUR_DEPS = {"kopia": "kopia-bin", "zfs": "zfs-dkms zfs-utils"}
 # Per-distro "can't be installed automatically" notes; shown instead of installing a package.
@@ -1133,10 +1177,24 @@ MANUAL_DEPS: dict[str, dict[str, str]] = {
     },
     "zfs": {
         "fedora": "ZFS isn't in Fedora's repos: add the OpenZFS repository (openzfs.github.io → "
-                  "Getting Started → Fedora), then install zfs.",
+                  "Getting Started → Fedora), install kernel-devel for the running kernel FIRST, then zfs (its module "
+                  "is built for your kernel — with Secure Boot on, it has to be signed / enrolled before it loads). "
+                  "A new kernel can arrive before ZFS supports it: keep the previous kernel until it does.",
         "rhel": "ZFS isn't in RHEL/EPEL: add the OpenZFS repository for EL (openzfs.github.io → "
                 "Getting Started → RHEL-based distro), then install zfs.",
         "suse": "openSUSE needs the filesystems OBS repository for ZFS (openzfs.github.io → Getting Started).",
+    },
+    "btrfs": {
+        "rhel": "RHEL and Rocky kernels don't support Btrfs at all (AlmaLinux 10.1+ does). Use ZFS, or XFS + "
+                "file-level backups, on these.",
+    },
+    "syncthing": {
+        "rhel": "Syncthing isn't in EPEL for EL9 (it is for EL10): install it from syncthing.net's release "
+                "(a single program), or use a two-way rclone sync instead.",
+    },
+    "docker": {
+        "rhel": "Docker isn't in RHEL-family repos: use Podman (installed the same way, mostly the same commands), "
+                "or add Docker's own repository (docs.docker.com → Install → RHEL / CentOS).",
     },
     "clonezilla": {
         "fedora": "Clonezilla isn't packaged for Fedora: boot the Clonezilla Live ISO (clonezilla.org). "
@@ -1249,9 +1307,32 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
     repo_pkgs: list[str] = []
     aur_pkgs: list[str] = []
     need_epel = False
+    info = os_release()
+    os_id = info.get("ID", "").lower()
+    plat = platform_issue()
+    if plat and plat[0] in ("nosystemd", "immutable"):
+        # (packages can't be installed from here the usual way — never offer to install systemd)
+        return [], [plat[1]]
     for m in missing:
         dep_id = m["id"]
         manual = MANUAL_DEPS.get(dep_id, {}).get(family)
+        if dep_id == "kopia" and family == "suse" and "tumbleweed" in os_id:
+            manual = None    # (in Tumbleweed's own repos)
+        if dep_id == "zfs" and os_id == "debian":
+            manual = ("ZFS on Debian is in the contrib section (off by default) and is built for your kernel: turn on "
+                      "contrib in /etc/apt/sources.list (or sources.list.d), then: sudo apt install "
+                      "linux-headers-amd64 zfs-dkms zfsutils-linux (OpenZFS suggests the backports version). With "
+                      "Secure Boot on, the module has to be enrolled (the installer asks) before it loads.")
+        if dep_id == "zfs" and family == "arch":
+            kpkg = _running_kernel_pkg()
+            if os_id == "manjaro":
+                # (Manjaro builds ZFS for its own kernels: linuxXY-zfs, from its repos — not the AUR)
+                if kpkg:
+                    repo_pkgs += ["zfs-utils", f"{kpkg}-zfs"]
+                    continue
+                manual = "Manjaro: install zfs-utils and the linuxXY-zfs package that matches your kernel (mhwd-kernel -li)."
+            elif kpkg:
+                repo_pkgs.append(f"{kpkg}-headers")   # (zfs-dkms builds against them)
         if manual:
             notes.append(manual)
             continue
@@ -1264,21 +1345,31 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
     repo_pkgs = list(dict.fromkeys(repo_pkgs))
 
     if need_epel and not _epel_enabled():
-        info = os_release()
         major = (info.get("VERSION_ID", "9").split(".") or ["9"])[0]
+        # (EPEL's packages need CRB (CodeReady Builder) — Fedora's EPEL guide: turn it on first)
+        # (never stops the install when it can't: some packages don't need it)
+        crb = (f"subscription-manager repos --enable codeready-builder-for-rhel-{major}-{os.uname().machine}-rpms"
+               if os_id == "rhel" else f"dnf config-manager --set-enabled ol{major}_codeready_builder"
+               if os_id == "ol" else "dnf config-manager --set-enabled crb")
+        steps.append(["sudo", "sh", "-c", crb + " || true"])
         if info.get("ID", "").lower() == "rhel":
             # Red Hat's own repos don't carry epel-release; Rocky/Alma/CentOS/Oracle do.
             steps.append(["sudo", "dnf", "install", "-y",
                           f"https://dl.fedoraproject.org/pub/epel/epel-release-latest-{major}.noarch.rpm"])
         else:
-            steps.append(["sudo", "dnf", "install", "-y", "epel-release"])
-        notes.insert(0, "rclone, restic, borg, inotify-tools and the clipboard tools come from EPEL "
-                     "(Extra Packages for Enterprise Linux), so it's enabled first.")
+            steps.append(["sudo", "dnf", "install", "-y", f"oracle-epel-release-el{major}" if os_id == "ol"
+                          else "epel-release"])
+        notes.insert(0, "Some of these come from EPEL (Extra Packages for Enterprise Linux), so it's turned on "
+                     "first — with CRB, which EPEL's packages need.")
     if repo_pkgs:
         if pm_name == "apt" and not apt_lists_fresh():   # refreshed in the last day: no need (and a broken
             steps.append(["sudo", "apt-get", "update"])   # source can't hold up the install: run_admin_steps)
         if pm_name == "pacman":
-            steps.append(["sudo", "pacman", "-S", "--needed", "--noconfirm", *repo_pkgs])
+            # (Arch supports no partial upgrades: installing against an old package list fails (404s) or mixes
+            # versions — so the system is brought up to date in the same step; it asks before it does)
+            steps.append(["sudo", "pacman", "-Syu", "--needed", *repo_pkgs])
+            notes.append("On Arch, installing also updates the whole system (Arch doesn't support installing "
+                         "against an old package list) — pacman shows what and asks first.")
         else:
             steps.append([*prefix, *repo_pkgs])
         if any(m["id"] == "cron" for m in missing) and shutil.which("systemctl"):
@@ -1296,6 +1387,56 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
             notes.append(f"{', '.join(aur_pkgs)} are in the AUR, not Arch's official repos. Install an "
                          "AUR helper such as paru or yay (or build them with makepkg), then try again.")
     return steps, notes
+
+
+def _running_kernel_pkg() -> str:
+    """Arch family: the package the running kernel comes from (linux, linux-lts, linux612…), or ""."""
+    try:   # (the kernel's own record of its package — exact; other packages own module files there too)
+        return Path(f"/usr/lib/modules/{os.uname().release}/pkgbase").read_text().strip()
+    except OSError:
+        return ""
+
+
+def platform_issue() -> tuple[str, str] | None:
+    """A system backupmanager can't fully work on, and what to tell you: ('nosystemd' | 'immutable', text)."""
+    info = os_release()
+    os_id = info.get("ID", "").lower()
+    try:
+        init = Path("/proc/1/comm").read_text().strip()
+    except OSError:
+        init = ""
+    if not Path("/run/systemd/system").is_dir() or (init and init != "systemd"):
+        return ("nosystemd",
+                "This computer doesn't run systemd (it uses OpenRC, runit or similar). You can browse, restore and "
+                "run jobs by hand here, but schedules, mounts and alerts are systemd timers and services — they "
+                "won't work. Not supported (don't install systemd for it).")
+    if os_id in ("nixos", "steamos") or Path("/etc/NIXOS").exists():
+        return ("immutable",
+                f"{info.get('NAME') or os_id}: the system is built from its own configuration (or rewritten by its "
+                "updates), so packages and system files can't be installed from here, and generated scripts expect "
+                "/bin/bash and /usr/bin tools. Not supported.")
+    if Path("/run/ostree-booted").exists():
+        return ("immutable",
+                "An image-based system (Fedora Silverblue / Kinoite / Atomic): packages can't be installed from "
+                "here — add them with: rpm-ostree install PACKAGES, then restart. Jobs themselves work (/etc and "
+                "/usr/local are writable). Partly supported.")
+    if shutil.which("transactional-update") and os_id.startswith("opensuse") and \
+            not os.access("/usr", os.W_OK) and _ro_root():
+        return ("immutable",
+                "A transactional system (openSUSE Aeon / MicroOS): packages can't be installed from here — add them "
+                "with: sudo transactional-update pkg install PACKAGES, then restart. Partly supported.")
+    return None
+
+
+def _ro_root() -> bool:
+    try:
+        for ln in Path("/proc/self/mounts").read_text().splitlines():
+            f = ln.split()
+            if len(f) >= 4 and f[1] == "/":
+                return "ro" in f[3].split(",")
+    except OSError:
+        pass
+    return False
 
 
 def describe_install_plan(steps: list[list[str]]) -> str:
@@ -1748,6 +1889,13 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
     inst, cand, up = _vt(row["installed"]), _vt(row["repo"]), _vt(row["upstream"])
     target = max([t for t in (cand, up) if t] or [inst or ()])
     notes: list[tuple[str, str]] = []
+    w = shutil.which(tool) or ""
+    if w.startswith("/snap/") or os.path.realpath(w) == "/usr/bin/snap":   # (/snap/bin/x → /usr/bin/snap)
+        # (a snap is closed off: it can't read hidden folders in your home (rclone's config), root's folders, or mount)
+        notes.append(("warn", f"This {tool} is a snap: it can't read hidden folders in your home folder (where its "
+                              "settings are) or root's folders, and rclone mount doesn't work in it — scheduled jobs "
+                              "fail. Remove the snap (sudo snap remove " + tool + ") and install the .deb "
+                              "from the project's site, or the distro's package."))
     if tool == "rclone":
         if inst and inst < (1, 66):
             notes.append(("warn", "backupmanager's two-way sync uses bisync options added in rclone 1.66 "
@@ -1793,15 +1941,19 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
                               "client that uses that repository and disconnect the others."))
     elif tool == "zfs":
         tools_v, kmod_v = ctx.get("zfs_tools", ""), ctx.get("zfs_kmod", "")
-        if tools_v and kmod_v and _vt(tools_v)[:3] != _vt(kmod_v)[:3]:
+        if tools_v and kmod_v and _vt(tools_v)[:3] != _vt(kmod_v)[:3] and not (
+                family == "debian" and os_release().get("ID") != "debian" and _vt(kmod_v) > _vt(tools_v)):
             notes.append(("warn", f"The ZFS tools ({tools_v}) and the loaded kernel module ({kmod_v}) don't match. "
                                   "After a ZFS update the new module only loads after a reboot; if they still differ "
                                   "after rebooting, the module wasn't rebuilt for your kernel."))
         notes.append(("warn", {
             "arch": "Arch: the ZFS module must be built for your kernel. Update the kernel and zfs-dkms (or zfs-linux) "
                     "together and make sure the DKMS build succeeded before rebooting, or the pools won't import.",
-            "debian": "Ubuntu ships the ZFS kernel module inside the kernel package and only the tools in zfsutils-linux, "
-                      "so the two can briefly differ until the next kernel update and reboot.",
+            "debian": ("Debian builds the ZFS module for your kernel (zfs-dkms, from contrib): update the kernel and "
+                       "zfs-dkms together and check the build before rebooting." if os_release().get("ID") == "debian"
+                       else "Ubuntu ships the ZFS kernel module inside the kernel package and only the tools in "
+                       "zfsutils-linux, so the two can differ — for good on a newer (HWE) kernel, where the module is "
+                       "newer than the tools: that's expected, not something a reboot fixes."),
             "fedora": "Fedora: new kernels often arrive before OpenZFS supports them. Check the DKMS/kmod build after "
                       "updating, before rebooting.",
             "rhel": "RHEL family: the OpenZFS kmod packages follow the EL kernel; update kernel and zfs together "
@@ -3959,7 +4111,7 @@ Wants=network-online.target
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
-ExecStart={script_dest}
+ExecStart=/bin/bash {script_dest}
 """, Path(f"/etc/systemd/system/{base}.service"), "0644")]
     if timer:
         steps.append((f"""[Unit]
@@ -11283,14 +11435,19 @@ WantedBy=timers.target
         ok, out = run_systemctl_user("enable", "--now", timer_path.name)
         if not ok:
             return False, f"Saved script, but timer enable failed: {out}"
-        return True, f"Saved {script_path.name} & enabled timer ({schedule})"
+        return True, f"Saved {script_path.name} & enabled timer ({schedule})" + _restic_too_old_note(job)
     else:
         run_systemctl_user("disable", "--now", timer_path.name)
         if timer_path.exists():
             timer_path.unlink()
         run_systemctl_user("daemon-reload")
         why = "timer paused" if schedule.lower() != "manual" else "manual schedule"
-        return True, f"Saved {script_path.name} ({why} — timer disabled)"
+        return True, f"Saved {script_path.name} ({why} — timer disabled)" + _restic_too_old_note(job)
+
+
+def _restic_too_old_note(job: dict) -> str:
+    p = job_tool_problem("restic", job)
+    return f" ⚠️ {p}" if p else ""
 
 
 def remove_restic_job_files(slug: str, job: dict | None = None) -> None:
@@ -12610,6 +12767,14 @@ MAIN="$SSH_ETC/sshd_config"
 STAMP=$(date +%Y%m%d-%H%M%S)
 SSHD=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
 INCLUDE_RE='^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf'
+# openSUSE Tumbleweed / Leap 16 keep the distro's settings in /usr/etc/ssh/sshd_config (it includes sshd_config.d
+# itself) and may have no /etc/ssh/sshd_config at all: one must never be created then — sshd would read only it,
+# and lose every distro default (Subsystem sftp too: SFTP backups would stop)
+VENDOR_MAIN=/usr/etc/ssh/sshd_config
+has_include() {
+    grep -Eq "$INCLUDE_RE" "$MAIN" 2>/dev/null && return 0
+    [ ! -e "$MAIN" ] && grep -Eq "$INCLUDE_RE" "$VENDOR_MAIN" 2>/dev/null
+}
 
 die() { echo "ERROR: $*"; exit 1; }
 
@@ -12648,7 +12813,7 @@ status)
     echo "OPENSSH=$VER"
     echo "CLIENT_IP=${2:-}"
     if [ -f "$DROPIN" ]; then echo "DROPIN=present"; sed 's/^/DROPIN_LINE /' "$DROPIN"; else echo "DROPIN=absent"; fi
-    if grep -Eq "$INCLUDE_RE" "$MAIN" 2>/dev/null; then echo "INCLUDE=yes"; else echo "INCLUDE=no"; fi
+    if has_include; then echo "INCLUDE=yes"; else echo "INCLUDE=no"; fi
     show_effective
     ;;
 apply)
@@ -12659,6 +12824,7 @@ apply)
     mkdir -p "$DROPIN_DIR" "$STATE_DIR" || die "cannot create $DROPIN_DIR"
     cp "$0" "$STATE_DIR/sshd-helper.sh"
     RESTORE="$STATE_DIR/restore-$TOKEN.sh"
+    [ -f "$MAIN" ] || has_include || die "$MAIN doesn't exist and no Include of sshd_config.d was found — not changing it"
     ADDED=0
     {
         echo '#!/bin/sh'
@@ -12668,7 +12834,7 @@ apply)
         else
             echo "rm -f '$DROPIN'"
         fi
-        if ! grep -Eq "$INCLUDE_RE" "$MAIN"; then
+        if ! has_include; then
             cp -p "$MAIN" "$MAIN.bak-backupmanager-$STAMP"
             { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$MAIN.bak-backupmanager-$STAMP"; } > "$MAIN"
             echo "cp -p '$MAIN.bak-backupmanager-$STAMP' '$MAIN'"
@@ -13826,6 +13992,9 @@ def btrfs_snapshot_copy(snapshot: str, dest: str) -> tuple[bool, str]:
 # Snapshots need root, so these run as system units. The script is installed root-owned
 # under /usr/local/lib so a user-writable file is never executed as root.
 ROOT_LIB_DIR = Path("/usr/local/lib/backupmanager")
+# (root's units start these through /bin/bash, never directly: under SELinux (Fedora, RHEL-family, openSUSE) a script
+# here is labelled a library (lib_t), which systemd may not execute — the job would never start, and no alert would
+# say so. Run by bash, it's only read.)
 _LEGACY_ROOT_LIB_DIR = Path("/usr/local/lib/rclone-tui")
 
 
@@ -14010,6 +14179,16 @@ ROOT_DIR_GUARD_BASH = r"""bm_enter_root_dir() {   # bm_enter_root_dir DIR MODE: 
 }"""
 
 
+def btrfs_nested_mounts(target: str) -> list[str]:
+    """Btrfs subvolumes mounted inside a folder (openSUSE's @/home, @/var…, Arch / Manjaro's @home): a snapshot of
+    the folder doesn't include them."""
+    t = os.path.realpath(target).rstrip("/") or "/"
+    rc, out = _run_quiet(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET"], timeout=15)
+    mps = sorted({m.replace("\\x20", " ") for m in out.split()} if rc == 0 else set())
+    return [m for m in mps if m != t and (m.startswith(t + "/") or (t == "/" and m != "/"))
+            and "/.snapshots" not in m + "/"]
+
+
 def generate_snapshot_job(job: dict) -> tuple[bool, str]:
     bad = root_job_problem(job)   # (root's script that deletes snapshots is written from it)
     if bad:
@@ -14039,7 +14218,7 @@ Description=backupmanager: {what}
 
 [Service]
 Type=oneshot
-ExecStart={script_dest}
+ExecStart=/bin/bash {script_dest}
 """, Path(f"/etc/systemd/system/{base}.service"), "0644"),
         (f"""[Unit]
 Description=Schedule for backupmanager {what}
@@ -14357,7 +14536,7 @@ def install_replication(job: dict) -> tuple[bool, str]:
     steps = [(rep_script(job), script, "0700"),
              (f"[Unit]\nDescription=backupmanager: replicate {job['source']} to {job['host']}\n"
               "After=network-online.target\nWants=network-online.target\n\n"
-              f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart={script}\n",
+              f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart=/bin/bash {script}\n",
               Path(f"/etc/systemd/system/{base}.service"), "0644")]
     if job.get("schedule") and job["schedule"] != "manual":
         steps.append((f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"
@@ -14460,7 +14639,7 @@ def pbs_unit_base(job: dict) -> str:
 
 def pbs_script(job: dict) -> str:
     q = shlex.quote
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
+    py = app_python()
     archives = " ".join(q(f"{re.sub(r'[^A-Za-z0-9_-]', '_', Path(p).name or 'root')}.pxar:{p}") for p in job["sources"])
     k = job.get("keep", {})
     keep = " ".join(f"--keep-{n} {int(k[n])}" for n in ("daily", "weekly", "monthly") if k.get(n))
@@ -14687,20 +14866,35 @@ pkg_install() {   # pkg_install name… (best effort, one at a time so one missi
             apt-get) asroot env DEBIAN_FRONTEND=noninteractive apt-get install -y "$p" ;;
             dnf) asroot dnf install -y "$p" ;;
             zypper) asroot zypper --non-interactive install "$p" ;;
-            pacman) asroot pacman -S --noconfirm --needed "$p" ;;
+            # (Arch: no installs against an old package list — the system is brought up to date once, first)
+            pacman) if [ -z "${PAC_SYNCED:-}" ]; then PAC_SYNCED=1; asroot pacman -Syu --noconfirm --needed "$p"
+                    else asroot pacman -S --noconfirm --needed "$p"; fi ;;
             apk) asroot apk add "$p" ;;
             *) warn "No known package manager — install $p yourself."; return 1 ;;
         esac || warn "Couldn't install $p."
     done
 }
+# (Rocky / Alma / RHEL: restic, rclone and borg come from EPEL, which needs CRB — turned on once, when needed)
+epel_once() {
+    [ "$PM" = dnf ] && [ -z "${EPEL_DONE:-}" ] || return 0
+    EPEL_DONE=1
+    grep -qiE '^ID(_LIKE)?=.*(rhel|centos|rocky|almalinux)' /etc/os-release 2>/dev/null || return 0
+    grep -qi '^ID=fedora' /etc/os-release 2>/dev/null && return 0
+    rpm -q epel-release >/dev/null 2>&1 && return 0
+    say "   restic, rclone and borg come from the EPEL repository here — turning it on (and CRB, which it needs)…"
+    asroot dnf config-manager --set-enabled crb >/dev/null 2>&1 || true
+    asroot dnf install -y epel-release || warn "Couldn't turn on EPEL — install restic / rclone / borg yourself."
+}
 need() {   # need COMMAND PACKAGE — install if missing
     command -v "$1" >/dev/null 2>&1 && return 0
     say "   $1 isn't installed — installing $2…"
+    case "$2" in restic|rclone|borgbackup|borg) epel_once ;; esac
     [ "$PM" = apt-get ] && [ -z "$APT_UPDATED" ] && { asroot apt-get update -qq || say "   ⚠️ refreshing the package lists failed (a broken package source?) — trying anyway"; APT_UPDATED=1; }
     pkg_install "$2"
     command -v "$1" >/dev/null 2>&1
 }
 need python3 python3 || die "python3 is needed to read the archive's list of files."
+need tar tar || die "tar is needed to unpack the archive."   # (not on Rocky / Alma minimal installs)
 
 # ---------- 1. find and unpack the archive ----------
 step "1. The config backup"
@@ -14831,6 +15025,8 @@ elif cmd == "tools":
     if st.get("mounts"): need.add("fuse")
     if any(s.get("tool") == "rsync" for s in st.get("syncs",[])): need.add("rsync")
     print(" ".join(sorted(need)))
+elif cmd == "twoway":   # any two-way sync (they need rclone 1.66+)
+    print("yes" if any(s.get("mode") == "bisync" for s in state().get("syncs", [])) else "")
 elif cmd == "mountpoints":
     for m in state().get("mounts", []):
         if m.get("mount_point"): print(real(m["mount_point"]) if m["mount_point"].startswith("~") else m["mount_point"])
@@ -14950,7 +15146,7 @@ ask "Rebuild this computer's backup setup from it?" y || exit 0
 step "2. Programs the jobs use"
 TOOLS=$(H tools)
 say "Needed: ${TOOLS:-nothing special}"
-if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)?" y; then
+if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)$([ "$PM" = pacman ] && echo " — on Arch this also updates the whole system first")?" y; then
     for t in $TOOLS; do
         case "$t" in
             rclone) need rclone rclone ;;
@@ -14965,6 +15161,12 @@ if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)?" y; 
 fi
 # (restic repositories made by restic 0.14 or newer (compressed, the default since) can't be opened by older ones —
 # an older rescue system's package can be too old; the program from restic's own site works anywhere)
+# (two-way syncs need rclone 1.66+; Debian's and Ubuntu's own packages are older — rclone's site has a current one)
+CV=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+read -r CV1 CV2 <<< "${CV:-9 99}"
+if [ "$CV1" -eq 1 ] && [ "$CV2" -lt 66 ] && [ -n "$(H twoway 2>/dev/null)" ]; then
+    warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2) — two-way syncs need 1.66 or newer. Get a current one from https://rclone.org/downloads/ (a .deb / .rpm, or: sudo -v && curl https://rclone.org/install.sh | sudo bash)"
+fi
 RV=$(restic version 2>/dev/null | sed -n 's/^restic \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 read -r RV1 RV2 <<< "${RV:-9 9}"
 if [ "$RV1" -eq 0 ] && [ "$RV2" -lt 14 ]; then
@@ -15008,6 +15210,19 @@ ok "$NF file(s) put back$([ $KEPT -gt 0 ] && echo " — $KEPT different file(s) 
 [ -d "$HOME/.ssh" ] && run chmod 700 "$HOME/.ssh"
 
 # ---------- 4. fstab and crontab ----------
+# (a restored crontab only runs with the cron service running — Debian starts it on its own; Arch, Fedora and
+# openSUSE don't)
+cron_on() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local s
+    for s in cron crond cronie; do
+        systemctl list-unit-files "$s.service" >/dev/null 2>&1 && systemctl cat "$s.service" >/dev/null 2>&1 && {
+            systemctl is-active --quiet "$s" || asroot systemctl enable --now "$s" >/dev/null 2>&1 || true
+            return 0
+        }
+    done
+    return 0
+}
 step "4. /etc/fstab and crontab (only lines that are missing)"
 FSTAB=$(find "$X/files/root/etc" -maxdepth 1 -name fstab 2>/dev/null | head -n 1)
 if [ -n "$FSTAB" ]; then
@@ -15053,7 +15268,7 @@ for who in user root; do
     if ask "Add them$([ "$who" = root ] && echo " to root's crontab")?" "$([ "$who" = root ] && echo n || echo y)"; then
         if [ "$who" = root ]; then { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | asroot crontab -
         else { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | run crontab -; fi \
-            && ok "$who crontab updated." || warn "Couldn't update the $who crontab."
+            && { ok "$who crontab updated."; cron_on; } || warn "Couldn't update the $who crontab."
     fi
 done
 
@@ -15822,7 +16037,7 @@ def write_cfgbak_job_units(job: dict) -> tuple[bool, str]:
     if not ok:
         return False, err
     base = cfgbak_unit_base(job)
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(f"""[Unit]
 Description=backupmanager: scheduled config backup '{job['name']}'
@@ -16267,12 +16482,12 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "4b833d2e41a2700133eeffad74e6e0dffe688380da63780c6121fb6306851f95", "requires": [], "view": "",
+              "sha256": "dbd0de166bfe6a1e805db90f0d5d53a9429270154c8a6a31680fd823e4e8d836", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "d0772b444207103789eb23a4bd050d42002b1226ab4c762218a7ed6a3cf30ca7", "requires": [],
+                  "sha256": "e24953db5a1d4d923b7223f99acef4f034984ea785125166b8c136b055ba1f9e", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -16284,7 +16499,7 @@ MODULE_INDEX: dict[str, dict] = {
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "f50bb0eb49fd901e902fc593fa443565e17302394a9cb1b0454b42bbe20a819d", "requires": [],
+                "sha256": "c34ddb2bd9feaad393754b9f6415647bf68c7da21d331f940b59a33534f2ecec", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
@@ -18720,30 +18935,37 @@ COMPAT_NEEDS = ("Python 3.10 or newer · systemd (timers, user services, systemd
                 "versions when the distro's are older). Kernel: no minimum of its own — any kernel these releases "
                 "ship. ZFS needs an OpenZFS build that matches your kernel (rolling distros can run ahead of it).")
 COMPAT_DISTROS: list[tuple[str, str, str, str]] = [
-    # (distro, releases, status, notes)
-    ("Ubuntu", "22.04, 24.04, 26.04 LTS", "tested on 24.04",
-     "the packaged rclone is older than 1.66 on 22.04 and 24.04 (restic 0.12 on 22.04): the app offers the "
-     "official newer builds"),
+    # (distro, releases, status, notes) — "supported" ones are checked for every release; "should work" now and then
+    ("Ubuntu", "22.04, 24.04 LTS", "supported (tested on 24.04)",
+     "the packaged rclone is older than 1.66 (two-way sync) and 22.04's restic is 0.12: the app offers the official "
+     "newer builds. A snap-installed rclone can't read its settings: use the .deb"),
+    ("Linux Mint / Zorin OS / Pop!_OS", "built on Ubuntu 22.04 / 24.04", "supported (tested on Zorin 18.1)",
+     "as their Ubuntu base"),
     ("Debian", "12 (bookworm), 13 (trixie)", "supported",
-     "12's rclone (1.60) and restic (0.14) are older: the app offers newer builds. ZFS from contrib (zfs-dkms)"),
-    ("Linux Mint", "21.x, 22.x", "supported", "as its Ubuntu base (22.04 / 24.04)"),
+     "rclone is older than 1.66: the app offers a newer build. ZFS is in contrib (zfs-dkms + headers). Installed "
+     "with a root password, Debian has no sudo: install it first (the app says how)"),
     ("Fedora", "the two current releases", "supported",
-     "new kernels can arrive before OpenZFS supports them — wait before rebooting a ZFS machine"),
-    ("RHEL / Rocky / AlmaLinux", "9, 10", "9: extra step · 10: supported",
-     "9 ships Python 3.9: `sudo dnf install python3.12`, then run the app with `python3.12`. EPEL is enabled "
-     "for you"),
-    ("Arch / Manjaro / EndeavourOS", "rolling", "supported",
-     "ZFS from the AUR (zfs-dkms); Kopia as kopia-bin"),
-    ("openSUSE", "Leap 15.6, Leap 16.0, Tumbleweed", "15.6: extra step · 16.0 / Tumbleweed: supported",
-     "15.6 ships Python 3.6: `sudo zypper install python311`, run with `python3.11`. Package names are "
-     "best-effort"),
-    ("Pop!_OS", "22.04, 24.04", "supported", "as its Ubuntu base"),
-    ("Raspberry Pi OS (64-bit)", "Debian 12 / 13 based", "supported",
+     "SELinux enforcing: handled (not yet checked on a real machine). ZFS: install kernel-devel first; new kernels can arrive before OpenZFS supports "
+     "them — wait before rebooting a ZFS machine"),
+    ("Arch Linux", "rolling", "supported",
+     "installing a tool also updates the system (Arch has no partial upgrades). ZFS (zfs-dkms) and Kopia from the "
+     "AUR; cron (cronie) isn't installed by default"),
+    ("Manjaro / EndeavourOS", "rolling", "should work",
+     "as Arch; Manjaro's ZFS comes as linuxXY-zfs for its own kernels"),
+    ("openSUSE", "Tumbleweed, Leap 16", "should work",
+     "SELinux enforcing: handled (not yet checked on a real machine); sudo may ask for root's password. Leap 16 has no official restic / borg "
+     "package: use the official builds. Leap 15.6 is past its end of life: not supported"),
+    ("Rocky / AlmaLinux / RHEL", "9, 10", "should work",
+     "9 ships Python 3.9: install python3.12 (the app then starts with it on its own). EPEL + CRB are turned on for "
+     "you. No Btrfs in RHEL / Rocky kernels (AlmaLinux 10.1+ has it); Syncthing isn't in EPEL 9"),
+    ("Raspberry Pi OS (64-bit)", "Debian 12 / 13 based", "should work",
      "Borg/Kopia compression is slower on a Pi; ZFS needs 4 GB+ RAM"),
-    ("Zorin OS", "17, 18", "tested on 18.1", "as its Ubuntu base (22.04 / 24.04)"),
+    ("Fedora Silverblue / Kinoite, openSUSE Aeon", "image-based", "partly",
+     "jobs work; tools can't be installed from the app: rpm-ostree install / transactional-update pkg install"),
 ]
-COMPAT_NOT = ("Not supported: distros without systemd (Alpine, Void, Gentoo with OpenRC, Devuan, antiX), WSL without "
-              "systemd (WSL 2 with systemd turned on works), macOS and the BSDs.")
+COMPAT_NOT = ("Not supported: distros without systemd (Alpine, Void, Artix, Devuan, Gentoo with OpenRC, antiX), "
+              "NixOS and SteamOS, WSL without systemd (WSL 2 with systemd turned on works), macOS and the BSDs. "
+              "The app says so when it starts on one.")
 
 
 def compat_markdown(here: bool = True) -> str:
@@ -19939,7 +20161,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
         if not ok:
             return False, err, script
         svc = f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n" \
-              f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n"
+              f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart=/bin/bash {script}\n"
         tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n" \
               "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
         _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
@@ -21114,9 +21336,28 @@ def install_alert_helper() -> bool:
         return False
 
 
+_SYS_PY: str | None = None
+
+
 def system_python() -> str:
-    """The computer's own python3 (bm-alert.py needs nothing else — not backupmanager's private one)."""
-    return shutil.which("python3") or "/usr/bin/python3"
+    """The computer's own Python for bm-alert.py (it needs nothing else — not backupmanager's private one), 3.7 or
+    newer: openSUSE Leap 15's python3 is 3.6, where it can't even start — then a newer one installed beside it
+    (python3.11 there), or the one running backupmanager."""
+    global _SYS_PY
+    if _SYS_PY:
+        return _SYS_PY
+    home = os.path.realpath(str(Path.home())) + os.sep
+    for cand in ["python3"] + [f"python3.{m}" for m in range(15, 6, -1)]:
+        p = next((d + "/" + cand for d in ("/usr/bin", "/usr/local/bin", "/bin") if os.access(d + "/" + cand, os.X_OK)),
+                 None) or shutil.which(cand)
+        if not p or os.path.realpath(p).startswith(home):   # (pyenv / conda: a home-folder program, not for root)
+            continue
+        rc, out = _run_quiet([p, "-c", "import sys; print(sys.version_info >= (3, 7))"], timeout=10)
+        if rc == 0 and out.strip() == "True":
+            _SYS_PY = p
+            return p
+    _SYS_PY = sys.executable
+    return _SYS_PY
 
 
 def alert_call_bash(args: str, env: str = "") -> str:
@@ -21613,7 +21854,7 @@ def scrub_targets() -> list[dict]:
 
 def disk_health_units(script: Path) -> tuple[str, str]:
     """The daily disk health check's service and timer (installed as root)."""
-    svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\nExecStart={script}\n"
+    svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\nExecStart=/bin/bash {script}\n"
     tmr = ("[Unit]\nDescription=Daily disk health check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\n"
            "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
     return svc, tmr
@@ -22387,7 +22628,7 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
     ok, err = install_job_script_copy()
     if not ok:
         return False, err
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.service").write_text(
         f"[Unit]\nDescription=backupmanager: overdue-backup alerts and weekly digest\n\n"
@@ -22753,7 +22994,7 @@ def run_watch() -> int:
             st = ws.get(m["id"], {})
             if st.get("status") == "down" and st.get("alerted") and not st.get("ai_done"):
                 st["ai_done"] = True
-                py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+                py = app_python()
                 cmd = [py, str(CFGBAK_JOB_BIN), "--ai-explain-monitor", m["id"]]
                 if shutil.which("systemd-run"):   # outlive this short check (the AI can take a minute)
                     cmd = ["systemd-run", "--user", "--collect", "--quiet", "--no-block", *cmd]
@@ -22785,7 +23026,7 @@ def install_watch_timer(state: dict) -> tuple[bool, str]:
     ok, err = install_job_script_copy()
     if not ok:
         return False, err
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service").write_text(
         "[Unit]\nDescription=backupmanager: uptime monitor (containers, VMs, services, hosts, web pages)\n\n"
@@ -23070,7 +23311,7 @@ def install_status_web(state: dict, wait: float = 1.5) -> tuple[bool, str]:
     if not ok:
         return False, err
     status_password()
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     svc.write_text("[Unit]\nDescription=backupmanager: status web page (read-only)\n\n"
                    f"[Service]\nExecStart={py} {CFGBAK_JOB_BIN} --status-web\nRestart=on-failure\nRestartSec=15\n"
@@ -24269,6 +24510,16 @@ def run_health_alerts() -> int:
 
 
 # --- speed limits & run conditions ---
+def restic_selinux_skip() -> list[str]:
+    """A test restore into a scratch folder under SELinux: restic can't set a file's SELinux label there, and fails
+    the whole restore over it (the files came back fine) — so a drill would say ❌ for nothing. Left out (restic 0.17+)."""
+    try:
+        on = Path("/sys/fs/selinux/enforce").read_text().strip() == "1"
+    except OSError:
+        on = False
+    return ["--exclude-xattr", "security.selinux"] if on and restic_version() >= (0, 17, 0) else []
+
+
 def limits_path(kind: str, job: dict) -> Path:
     return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".limits.sh")
 
@@ -24604,7 +24855,8 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
             tgt = os.path.join(td, f"f{ok + changed + bad}")
             os.makedirs(tgt, exist_ok=True)
             if ctx["kind"] == "restic":
-                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", restic_literal(p)), timeout=1800)
+                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", restic_literal(p),
+                                                    *restic_selinux_skip()), timeout=1800)
             else:
                 cmd, env = snap_restore_cmd(ctx, snap, p, tgt, False)
                 r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
@@ -24652,6 +24904,19 @@ CFG = json.loads(@@CFG@@)
 
 def log(s):
     print(s, flush=True)
+
+
+def restic_selinux_skip():
+    # (under SELinux, restic can't set a file's label in the test folder and fails the restore over it — the files
+    # came back fine: left out, restic 0.17+)
+    try:
+        on = open("/sys/fs/selinux/enforce").read().strip() == "1"
+        v = re.search(r"restic (\d+)\.(\d+)", subprocess.run(["restic", "version"], capture_output=True,
+                                                             text=True, timeout=30).stdout)
+        new = bool(v) and (int(v.group(1)), int(v.group(2))) >= (0, 17)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return ["--exclude-xattr", "security.selinux"] if on and new else []
 
 
 def run(cmd, timeout=3600):
@@ -24719,7 +24984,7 @@ def one(d):
             tgt = os.path.join(td, f"f{ok + changed + bad}")
             os.makedirs(tgt, exist_ok=True)
             lit = re.sub(r"([\[\]*?\\])", r"\\\1", p)   # a real name for --include: [ ] * ? \ match themselves
-            rc, out = run(cmd + ["restore", snap["id"], "--target", tgt, "--include", lit], 1800)
+            rc, out = run(cmd + ["restore", snap["id"], "--target", tgt, "--include", lit, *restic_selinux_skip()], 1800)
             h_rest = sha(os.path.join(tgt, p.lstrip("/")))
             if rc != 0 or h_rest is None:
                 bad += 1
@@ -24836,7 +25101,7 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
         ok, err = install_job_script_copy()
         if not ok:
             return False, err
-        py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+        py = app_python()
         cmd = f"/bin/sh -c 'mkdir -p {log_dir} && {py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} {out}"
     svc = f"[Unit]\nDescription=backupmanager: restore drill ({job['name']})\nAfter=network-online.target\n\n" \
           f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={cmd}\n"
@@ -25155,7 +25420,7 @@ def write_os_alerts_script(state: dict) -> Path:
               .replace("@@IGNORE@@", _bash_dq(ignore))
               .replace("@@ALERT@@", alert_call_bash('"🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST"',
                                                      "BM_CHECKIN=0 "))
-              .replace("@@BMPY@@", _bash_dq(str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3")))
+              .replace("@@BMPY@@", _bash_dq(app_python())))
     install_job_script_copy()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -25444,6 +25709,10 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
         if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
             install_outbox()
             ok, _m = _sudo_install_file(disk_health_script(state), dh, "0700")
+            if ok:   # (its service too: an older one started the script directly — under SELinux it never ran)
+                ok, _m = _sudo_install_file(disk_health_units(dh)[0],
+                                            Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.service"), "0644")
+                subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
@@ -27091,6 +27360,9 @@ def tool_version(tool: str) -> tuple:
 TOOL_MINIMUMS = [
     ("sync", lambda j: j.get("mode") == "bisync" and j.get("tool", "rclone") == "rclone", "rclone", (1, 66),
      "two-way sync (bisync's --resync-mode, --conflict-resolve and --recover)"),
+    # (Ubuntu 22.04 ships restic 0.12: no copy --from-repo, and it can't open repositories newer restic makes)
+    ("restic", lambda j: any(r.get("mode") == "copy" for r in restic_repos(j)), "restic", (0, 14),
+     "copying snapshots to a second repository"),
 ]
 
 
@@ -32125,6 +32397,10 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    pi = platform_issue()
+    if pi:
+        out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
+                    "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
     try:   # encrypted disks whose header has no copy (a damaged header: the disk can't be opened at all)
         saved = {p.name.rsplit("-", 3)[0] for p in LUKS_HEADER_DIR.glob("*.img")} if LUKS_HEADER_DIR.is_dir() else set()
@@ -34794,6 +35070,11 @@ class BackupManagerApp(App):
         self._startup_sync_and_mount_fixes()
         if not LAB_MODE:
             self.set_timer(2.5, self._settings_format_check)
+            if not DEMO:
+                _pi = platform_issue()
+                if _pi:   # (no systemd / an image-based system: said once at start, and in the Doctor)
+                    self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
+                                                             timeout=25))
         self._setup_themes()
         self._maybe_auto_check_updates()
         self._watch_script_file()
@@ -35124,12 +35405,22 @@ class BackupManagerApp(App):
 
         A plain `sudo` launched while Textual owns the terminal prompts invisibly and hangs.
         """
-        if os.geteuid() == 0 or not shutil.which("sudo"):
+        if os.geteuid() == 0:
             return True
+        if not shutil.which("sudo"):
+            # (Debian installed with a root password has no sudo: say how to get it — never pretend it worked)
+            self._show_text("🔐 sudo isn't installed",
+                            "This needs root, through sudo — and sudo isn't installed here (Debian does that when a "
+                            "root password was set during installation).\n\nAs root (su -), run:\n"
+                            "    apt install sudo\n    adduser YOUR-USER sudo\n\nthen log out and back in, and "
+                            "try again.")
+            return False
         if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
             return True
         with self.suspend():
             print("\n>>> Root privileges are needed for this operation.\n")
+            if distro_family() == "suse":   # (older openSUSE installs set sudo to ask for root's own password)
+                print("    (openSUSE may ask for the ROOT password here, not yours.)\n")
             ok = subprocess.run(["sudo", "-v"]).returncode == 0
         return ok
 
@@ -40759,7 +41050,9 @@ class BackupManagerApp(App):
                 ("Saturday", "Sat"), ("Sunday", "Sun")]
         fields = [
             {"kind": "checkbox", "id": "desktop", "value": bool(cfg.get("desktop")),
-             "label": "🖥 Desktop notification on this computer — nothing to set up (shows while you're logged in)"},
+             "label": "🖥 Desktop notification on this computer — nothing to set up (shows while you're logged in)"
+                      + ("" if shutil.which("notify-send") else " — ⚠️ needs notify-send: install libnotify-bin "
+                         "(Debian/Ubuntu) or libnotify")},
             {"kind": "note", "value": "[bold]ntfy[/bold] — e.g. https://ntfy.sh/my-secret-topic (pick a hard-to-guess "
                                       "topic), or your own server."},
             {"kind": "input", "id": "ntfy_url", "label": "ntfy topic URL:", "value": cfg["ntfy_url"]},
@@ -48048,7 +48341,7 @@ class BackupManagerApp(App):
                 if not ok:
                     self.set_status(f"❌ {err}")
                     return
-                py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+                py = app_python()
                 inner = shlex.join([py, str(CFGBAK_JOB_BIN), "--restore-drill", kind, job["name"]])
             line = (f"mkdir -p {shlex.quote(str(log_dir))} && {inner} 2>&1 | tee "
                     f"{shlex.quote(str(log_dir))}/drill-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log; "
@@ -53719,12 +54012,22 @@ class BackupManagerApp(App):
                 "tiers": snapshot_tiers({"tiers": v.get("tiers", "")}) if v.get("rotation") == "tiers" else "",
             }
             if fs == "btrfs":
-                job["dest_dir"] = os.path.expanduser(v.get("dest") or str(Path(v["target"]) / ".snapshots"))
+                # (.snapshots already there is usually snapper's (openSUSE, many Arch setups): never mixed with it)
+                dflt = Path(v["target"]) / ".snapshots"
+                if dflt.exists():
+                    dflt = Path(v["target"]) / ".backupmanager-snapshots"
+                job["dest_dir"] = os.path.expanduser(v.get("dest") or str(dflt))
             ok, msg = generate_snapshot_job(job)
             if ok:
                 self.state.setdefault("snapshot_jobs", []).append(job)
                 save_state(self.state)
             self._refresh_snapshot_schedules(fs)
+            nested = btrfs_nested_mounts(v["target"]) if fs == "btrfs" and ok else []
+            if nested:   # (a Btrfs snapshot doesn't include the subvolumes inside it)
+                self._show_text("⚠️ Not in these snapshots",
+                                f"Snapshots of {v['target']} don't include the separate subvolumes inside it — "
+                                "these are mounted there and are NOT in them:\n  " + "\n  ".join(nested) +
+                                "\n\nMake a schedule for each one you want snapshots of (often /home).")
             self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
 
         self.push_screen(FormModal(f"⏱️ New Automatic {fs.upper() if fs == 'zfs' else 'Btrfs'} Snapshot Schedule",

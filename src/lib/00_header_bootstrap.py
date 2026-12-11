@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.164"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.165"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -16,9 +16,16 @@ if "--version" in sys.argv[1:]:
 # definition time, so anything older than 3.10 crashes with a TypeError after bootstrap.
 MIN_PYTHON = (3, 10)
 if sys.version_info < MIN_PYTHON:
+    # (an older system Python — Rocky / Alma 9 ship 3.9 — with a newer one installed next to it: use that one)
+    import shutil as _sh
+    for _v in ("3.15", "3.14", "3.13", "3.12", "3.11", "3.10"):
+        _p = _sh.which("python" + _v)
+        if _p and os.path.realpath(_p) != os.path.realpath(sys.executable):
+            os.execv(_p, [_p, *sys.argv])
     print(
         f"ERROR: backupmanager needs Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ "
-        f"(found {sys.version_info.major}.{sys.version_info.minor}).",
+        f"(found {sys.version_info.major}.{sys.version_info.minor}). Install a newer one next to it — "
+        "Rocky / Alma / RHEL 9: sudo dnf install python3.12 — then start backupmanager again.",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -36,6 +43,22 @@ if _LEGACY_CONFIG_DIR.is_dir() and not _LEGACY_CONFIG_DIR.is_symlink() and not A
         APP_CONFIG_DIR = _LEGACY_CONFIG_DIR  # couldn't move it: keep using the old folder
 VENV_DIR = APP_CONFIG_DIR / "venv"
 VENV_PYTHON = VENV_DIR / "bin" / "python3"
+
+
+def app_python() -> str:
+    """The Python a generated unit runs backupmanager with: its own venv's, or the one running it now (never just
+    "python3" — on Rocky / Alma 9 that's 3.9, too old)."""
+    return str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
+
+
+def _base_python() -> str:
+    """The system Python to build the venv with — never one inside the venv itself (after a release upgrade the
+    venv's own python points at a different version, and it's deleted while rebuilding)."""
+    for cand in (getattr(sys, "_base_executable", ""), sys.executable, shutil.which("python3") or ""):
+        if cand and not os.path.realpath(cand).startswith(os.path.realpath(str(VENV_DIR)) + os.sep) and \
+                not str(cand).startswith(str(VENV_DIR) + os.sep) and os.path.exists(cand):
+            return cand
+    return shutil.which("python3") or "/usr/bin/python3"
 
 
 def _confirm(prompt: str) -> bool:
@@ -108,10 +131,11 @@ def _try_build_venv() -> bool:
 
 
 def _build_venv() -> bool:
+    base = _base_python()
     shutil.rmtree(VENV_DIR, ignore_errors=True)
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
-        [sys.executable, "-m", "venv", str(VENV_DIR)],
+        [base, "-m", "venv", str(VENV_DIR)],
         capture_output=True,
         text=True,
     )
@@ -177,16 +201,29 @@ def _bootstrap_textual() -> None:
             ["sudo", "apt-get", "install", "-y", py_ver, "python3-venv"],
         ]
     elif shutil.which("dnf"):
-        # Fedora/RHEL ship venv in python3 itself; ensurepip needs the pip wheel package.
-        venv_install = [["sudo", "dnf", "install", "-y", "python3-pip"]]
+        # Fedora/RHEL ship venv in python3 itself; ensurepip needs the pip wheel package — the one of THIS Python
+        # (Rocky / Alma 9 running python3.12: python3.12-pip, not the 3.9 one)
+        _mm = f"{sys.version_info.major}.{sys.version_info.minor}"
+        _own = os.path.realpath(sys.executable) == os.path.realpath(shutil.which("python3") or "")
+        venv_install = [["sudo", "dnf", "install", "-y", "python3-pip" if _own else f"python{_mm}-pip"]]
     elif shutil.which("pacman"):
-        venv_install = [["sudo", "pacman", "-S", "--needed", "--noconfirm", "python-pip"]]
+        venv_install = [["sudo", "pacman", "-Syu", "--needed", "python-pip"]]   # (Arch: no partial upgrades)
     elif shutil.which("zypper"):
-        venv_install = [["sudo", "zypper", "install", "-y", "python3-virtualenv"]]
+        venv_install = [["sudo", "zypper", "install", "-y", "python3-pip"]]   # (gives venv its pip wheel)
     elif shutil.which("apk"):
-        venv_install = [["sudo", "apk", "add", "py3-virtualenv", "py3-pip"]]
+        venv_install = [["sudo", "apk", "add", "py3-pip"]]
 
-    if venv_install:
+    if venv_install and os.geteuid() == 0:
+        venv_install = [c[1:] if c[0] == "sudo" else c for c in venv_install]
+    if venv_install and venv_install[0][0] == "sudo" and not shutil.which("sudo"):
+        # (Debian installed with a root password has no sudo: say what to run as root, don't crash)
+        print("Python's venv module is missing, and sudo isn't installed. As root (su -), run:")
+        for cmd in venv_install:
+            print("  " + " ".join(cmd[1:]))
+        print("…then start backupmanager again. (To use sudo from now on: apt install sudo, then "
+              "adduser YOUR-USER sudo, and log in again.)")
+        venv_install = []
+    elif venv_install:
         print("Python's venv module is missing. The following will be run:")
         for cmd in venv_install:
             print("  " + " ".join(cmd))
@@ -206,8 +243,13 @@ def _bootstrap_textual() -> None:
         sys.exit(1)
     res = subprocess.run(pip_cmd, check=False)
     if res.returncode != 0:
-        # Newer distros mark the system Python as externally managed (PEP 668).
-        subprocess.run([*pip_cmd, "--break-system-packages"], check=False)
+        # (newer distros protect the system Python (PEP 668): never forced — that would put Textual into every
+        # script's Python; the venv is the way, and its package is named)
+        print(f"That didn't work. Install Python's venv support ({py_ver} on Debian/Ubuntu, python3-pip on "
+              "Fedora/RHEL, python-pip on Arch), then start backupmanager again.", file=sys.stderr)
+        if not old_ok:
+            sys.exit(1)
+        return
     os.execv(sys.executable, [sys.executable, sys.argv[0], "--bootstrapped", *sys.argv[1:]])
 
 

@@ -7140,3 +7140,39 @@ def test_luks_header_and_rclone_pass_164(tmp_path, monkeypatch):
     assert oct(BM.RCLONE_PASS_FILE.stat().st_mode & 0o777) == "0o600" and BM.os.environ.get("RCLONE_CONFIG_PASS") == "abc"
     BM.rclone_pass_save(None)
     assert not BM.RCLONE_PASS_FILE.exists() and "RCLONE_CONFIG_PASS" not in BM.os.environ
+
+
+def test_distro_support_165(tmp_path, monkeypatch):
+    """Findings from researching the supported distros (2026.12.10.165)."""
+    import subprocess
+    # SELinux: root's units start their scripts through bash (a script in /usr/local/lib is a "library" there)
+    svc, _t = BM.disk_health_units(BM.ROOT_LIB_DIR / "x.sh")
+    assert "ExecStart=/bin/bash " in svc
+    # units run the app's own Python, never a bare "python3"
+    assert BM.app_python() in (str(BM.VENV_PYTHON), BM.sys.executable)
+    # Arch installs bring the system up to date in the same step; no systemd: nothing offered
+    monkeypatch.setattr(BM, "detect_package_manager", lambda: ("pacman", ["sudo", "pacman", "-S"]))
+    monkeypatch.setattr(BM, "platform_issue", lambda: None)
+    monkeypatch.setattr(BM, "_running_kernel_pkg", lambda: "linux-lts")
+    steps, notes = BM.install_plan([{"id": "rsync", "package": "rsync"}, {"id": "zfs", "package": "zfs-utils"}],
+                                   family="arch")
+    assert any(s[:3] == ["sudo", "pacman", "-Syu"] and "linux-lts-headers" in s for s in steps)
+    monkeypatch.setattr(BM, "platform_issue", lambda: ("nosystemd", "no systemd here"))
+    assert BM.install_plan([{"id": "systemd", "package": "systemd"}], family="arch") == ([], ["no systemd here"])
+    # openSUSE without /etc/ssh/sshd_config: never created (sshd would lose the distro's settings, sftp too)
+    h = BM.SSHD_HELPER_SCRIPT
+    assert "VENDOR_MAIN=/usr/etc/ssh/sshd_config" in h and "has_include" in h
+    assert subprocess.run(["sh", "-n"], input=h, text=True).returncode == 0
+    # the restore kit: tar, EPEL + CRB, the cron service, too-old rclone
+    kit = BM.RESTORE_KIT_SH
+    assert "need tar tar" in kit and "epel-release" in kit and "cron_on" in kit and "two-way syncs need 1.66" in kit
+    # alerts from root jobs: a Python that can run bm-alert.py (3.7+), not a too-old python3
+    BM._SYS_PY = None
+    assert BM.system_python()
+    # Btrfs subvolumes mounted inside a snapshot target are named
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=60, **k: (0, "/\n/home\n/var\n/srv/data\n"))
+    assert BM.btrfs_nested_mounts("/") == ["/home", "/srv/data", "/var"]
+    assert BM.btrfs_nested_mounts("/srv") == ["/srv/data"]
+    # SELinux sharing labels: semanage installed when it's missing (chcon's labels don't last)
+    monkeypatch.setattr(BM.shutil, "which", lambda n: "/usr/bin/dnf" if n == "dnf" else None)
+    assert BM.selinux_label_steps("/srv/share", "samba_share_t")[0][-1] == "policycoreutils-python-utils"

@@ -234,6 +234,9 @@ def tool_version(tool: str) -> tuple:
 TOOL_MINIMUMS = [
     ("sync", lambda j: j.get("mode") == "bisync" and j.get("tool", "rclone") == "rclone", "rclone", (1, 66),
      "two-way sync (bisync's --resync-mode, --conflict-resolve and --recover)"),
+    # (Ubuntu 22.04 ships restic 0.12: no copy --from-repo, and it can't open repositories newer restic makes)
+    ("restic", lambda j: any(r.get("mode") == "copy" for r in restic_repos(j)), "restic", (0, 14),
+     "copying snapshots to a second repository"),
 ]
 
 

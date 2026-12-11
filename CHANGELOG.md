@@ -4,6 +4,54 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.175
+
+**🚀 Set Up My First Backup is now a guide, step by step.**
+- **Why:** it was one form with three questions, and restic only. A cloud account meant "go set one up first, then
+  come back".
+- **The order:** the one most guided backup tools have settled on. What to protect comes first, then where it goes,
+  since that decides which failures the backup survives. That place gets its own short setup, then come the tool,
+  the schedule and the password, and a summary before anything is made.
+
+The seven steps:
+1. **What:** your whole home folder (caches and the trash skipped; recommended), or the folders in it you tick, plus
+   any other folder.
+2. **Where:**
+   - a USB or external drive;
+   - another computer or a NAS over SSH (your own, or rsync.net or a Hetzner Storage Box; BorgBase is set up on the
+     Borg page, since it's borg-only and its keys are added on its website);
+   - Backblaze B2;
+   - Amazon S3 or another S3-compatible service;
+   - Google Drive, OneDrive or Dropbox;
+   - a remote you already set up;
+   - a folder on this computer;
+   - or "a backup I already have" (it opens the Find Existing Backups page).
+3. **That place, set up right there:**
+   - **A drive:** each one is listed with its free space.
+   - **SSH:** the guide checks that key login works over SFTP, as storage hosts allow, and if not it sets it up
+     (asking for your password there once). It also checks whether borg is installed there. A full path such as
+     `/volume1/backups` works.
+   - **B2 and S3:** the keys go straight into your rclone settings, never on a command line, and the guide checks
+     the bucket answers.
+   - **Google Drive, OneDrive, Dropbox:** rclone signs in through your browser.
+   - **Your own remotes:** 📂 Browse opens that remote's folders.
+4. **The tool:** only the ones that work with that place are offered, the recommended one first (restic). Borg isn't
+   offered for cloud storage, or for a server without borg.
+5. **How often and how far back:** three plain choices for how long versions are kept.
+6. **The password:** made for you (recommended) or your own, with a plain warning that it can't be recovered. Plain
+   archives are encrypted too unless they're on your own drive.
+7. **A summary:** then "Create it", the "who hears about a failure" question, and "run the first backup now".
+
+**Each backup gets a folder of its own** inside the place picked (`<computer>-<tool>`, plus the job's name after
+the first one). A name whose password file is still kept from a removed job is never reused, so its key can't be
+replaced. A tool that isn't installed is offered for install at step 4, without losing your answers.
+
+**Every step has ❓ Explain** (what the choice means, in plain words: 3-2-1, what each kind of place protects
+against, what each tool is good at, why the password matters) and **‹ Back**.
+
+**Not run against real cloud accounts here:** the SSH, B2 and S3 steps were checked against stand-ins. The Google
+Drive, OneDrive and Dropbox sign-in uses rclone's own `config create`.
+
 ### 2026.12.10.174
 
 Making the checks catch what the last review round found by hand: the generated scripts now run for real in CI.

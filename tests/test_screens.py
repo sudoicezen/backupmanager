@@ -1181,31 +1181,203 @@ async def test_browse_sources_and_destinations(bm, tmp_path, monkeypatch):
         app.push_screen = real
 
 
-async def test_first_backup_browse_follows_the_choice(bm, monkeypatch):
-    """2026.12.10.152 (owner's report): in 🚀 first backup, step 2's 📂 Browse opened this computer's folders even
-    with a cloud account (Seafile) picked above it. It now browses the place picked: the remote's folders (the backup
-    gets its own '<host>-restic' folder inside), a drive, or this computer; a folder filled in is what's used."""
-    monkeypatch.setattr(bm, "list_block_devices", lambda: ([], ""))
-    monkeypatch.setattr(bm, "get_rclone_remotes_detailed", lambda: [{"name": "seafile:", "type": "seafile"}])
+async def _fb_step(app, pilot, values: dict | None = None, press: str = "#form-ok") -> None:
+    """Fill the guide's current step (inputs, selects, checkboxes by field id) and press a button."""
+    form = app.screen
+    assert isinstance(form, BM.FormModal), type(form)
+    for fid, val in (values or {}).items():
+        w = form.query_one(f"#f-{fid}")
+        w.value = val
+    await pilot.pause(0.1)
+    form.query_one(press).press()
+    await pilot.pause(0.4)
+
+
+async def test_first_backup_guide_walks_to_a_job(bm, monkeypatch, tmp_path):
+    """The 🚀 first-backup guide (2026.12.10.175): what → where → that place → which tool → how often → password →
+    summary → the job is made (restic, and borg when it's there), with ‹ Back and ❓ Explain on every step."""
     monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    real_which = bm.shutil.which
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: real_which(n, *a, **k) or f"/usr/bin/{n}")
+    dest = tmp_path / "backup-disk"
     app = bm.BackupManagerApp()
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.3)
         await close_popups(app, pilot)
-        app._firstrun_dests()
-        await pilot.pause(0.5)
-        form = app.screen
-        assert isinstance(form, bm.FormModal)
-        assert form.collect()["where"] == "rclone:seafile:backups/homeserver-restic"     # (one colon: it had two)
-        await pilot.click("#f-where_path-browse")
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot, press="#f-fb-learn")              # ❓ Explain opens the explanation…
+        assert not isinstance(app.screen, bm.FormModal) or "Step 1" not in str(app.screen.fields[0])
+        app.pop_screen()
+        await pilot.pause(0.2)
+        await _fb_step(app, pilot)                                    # 1. the whole home folder (the default)
+        await _fb_step(app, pilot, press="#f-fb-back")                # ‹ Back from step 2 …
+        assert "Step 1" in app.screen.fields[0]["value"]              # … is step 1 again
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot, {"kind": "folder"})                # 2. a folder on this computer
+        await _fb_step(app, pilot, {"path": str(dest)})               # 3. which folder
+        await _fb_step(app, pilot, {"engine": "restic"})              # 4. restic
+        await _fb_step(app, pilot)                                    # 5. every night, standard keep
+        await _fb_step(app, pilot)                                    # 6. make a password
+        summary = app.screen.fields[1]["value"]
+        assert "homeserver-restic" in summary and "same computer" in summary
+        await _fb_step(app, pilot)                                    # 7. Create it
+        job = next(j for j in app.state["restic_jobs"] if j["name"] == "my-files")
+        assert job["repo"] == f"{dest}/homeserver-restic" and job["sources"] == [str(bm.Path.home())]
+        assert ".cache" in job["excludes"] and bm.Path(job["password_file"]).is_file()
+        await close_popups(app, pilot)
+        if real_which("borg"):                                        # borg, when it's installed
+            app._firstrun_guide()
+            await pilot.pause(0.4)
+            await _fb_step(app, pilot)
+            await _fb_step(app, pilot, {"kind": "folder"})
+            await _fb_step(app, pilot, {"path": str(tmp_path / "other")})
+            await _fb_step(app, pilot, {"engine": "borg"})
+            await _fb_step(app, pilot)
+            await _fb_step(app, pilot)
+            await _fb_step(app, pilot)
+            bj = next(j for j in app.state["backup_jobs"] if j.get("engine") == "borg")
+            # ("my-files" is the restic job's: this one is my-files-2, in a folder of its own)
+            assert bj["repo"] == f"{tmp_path / 'other'}/homeserver-borg-my-files-2" and bj["password_file"]
+
+
+async def test_first_backup_guide_cloud_and_remote(bm, monkeypatch, tmp_path):
+    """The guide's cloud steps: Backblaze B2's keys go into rclone's settings (never a command line), the backup goes
+    to its own folder in the bucket, and borg isn't offered there; an existing remote's 📂 Browse opens that remote."""
+    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: f"/usr/bin/{n}")
+    put = {}
+    monkeypatch.setattr(bm, "rclone_conf_put", lambda name, values, rtype="": (put.update(name=name, values=values,
+                                                                                         rtype=rtype), (True, ""))[1])
+    monkeypatch.setattr(bm, "get_rclone_remotes_detailed", lambda: [{"name": "seafile:", "type": "seafile"}])
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        monkeypatch.setattr(app, "_fb_remote_check", lambda name, top: app._fb_engine())
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot, {"kind": "b2"})
+        await _fb_step(app, pilot, {"account": "0012ab", "key": "K00bmS3cr3tMark", "bucket": "my-backups"})
+        assert put["rtype"] == "b2" and put["values"]["key"][0] == "K00bmS3cr3tMark"
+        opts = [o[1] for o in app.screen.fields[1]["options"]]
+        assert opts[0] == "restic" and "borg" not in opts                     # (borg can't go to cloud storage)
+        assert bm.fb_repo("restic", app._fb["dest"], "homeserver") == "rclone:b2-backup:my-backups/backups/homeserver-restic"
+        await close_popups(app, pilot)
+        # an rclone remote already set up: 📂 Browse opens its folders
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot, {"kind": "remote"})
+        await pilot.click("#f-path-browse")
         await pilot.pause(0.4)
         fb = app.screen
         assert isinstance(fb, bm.FolderBrowserModal) and not fb.local and fb.source == "seafile:"
-        fb.dismiss("My Library/backups")
+
+
+async def test_first_backup_guide_review_fixes(bm, monkeypatch, tmp_path):
+    """From the guide's review (2026.12.10.175): ‹ Back from the summary when the password step was skipped (plain
+    archives on a drive) goes to step 5, not the summary again; a name whose password file is still kept (a job
+    removed earlier) is never reused — a typed password would replace the only key to that job's backups; a tool
+    that isn't installed is offered for install, the answers kept."""
+    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    real_which = bm.shutil.which
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: None if n == "kopia" else
+                        (real_which(n, *a, **k) or f"/usr/bin/{n}"))
+    bm.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    kept = bm.RESTIC_SECRETS_DIR / "my-files.pass"
+    kept.write_text("the-only-key-to-an-old-backup\n")
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot, {"kind": "folder"})
+        await _fb_step(app, pilot, {"path": str(tmp_path / "t")})
+        await _fb_step(app, pilot, {"engine": "tar"})
+        await _fb_step(app, pilot)                                    # 5 → (no password: on a drive) → 7
+        assert "Step 7" in app.screen.fields[0]["value"] and "the last 7 archives" in app.screen.fields[1]["value"]
+        await _fb_step(app, pilot, press="#f-fb-back")
+        assert "Step 5" in app.screen.fields[0]["value"]             # (not the summary again)
+        await _fb_step(app, pilot, press="#f-fb-back")                # 5 → 4
+        await _fb_step(app, pilot, {"engine": "kopia"})               # not installed: offered, answers kept
+        assert isinstance(app.screen, bm.ActionMenuModal) and app._fb["engine"] == "kopia"
+        app.screen.dismiss("0")                                       # 📦 Install it now
+        await pilot.pause(0.4)
+        stack = [type(x).__name__ for x in app.screen_stack]
+        # (the installer on top of the guide's "go on" menu: closing it comes back to the guide)
+        assert stack[-2:] == ["ActionMenuModal", "DependencyModal"], stack
+        app.pop_screen()
         await pilot.pause(0.2)
-        assert form.query_one("#f-where_path", bm.Input).value == "rclone:seafile:My Library/backups/homeserver-restic"
-        v = form.collect()
-        assert form.validate(v) is None
+        app.pop_screen()
+        await pilot.pause(0.2)
+        app._fb_engine()
+        await pilot.pause(0.3)
+        await _fb_step(app, pilot, {"engine": "restic"})
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot, {"how": "own", "pw1": "correct horse battery", "pw2": "correct horse battery"})
+        await _fb_step(app, pilot)                                    # Create
+        job = next(j for j in app.state["restic_jobs"])
+        assert job["name"] == "my-files-2" and kept.read_text() == "the-only-key-to-an-old-backup\n"
+        assert job["repo"].endswith("/homeserver-restic-my-files-2")
+
+
+async def test_first_backup_guide_ssh_branch(bm, monkeypatch, tmp_path):
+    """The guide's SSH step: logged in over SFTP (storage hosts allow nothing else), borg only offered when the other
+    computer has it, the key ssh itself would use is the one recorded (for an rclone SFTP remote)."""
+    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: f"/usr/bin/{n}")
+    key = tmp_path / "id_custom"
+    key.write_text("k")
+    seen = []
+
+    def fake(cmd, timeout=60, env=None, input=None):
+        seen.append(cmd)
+        if cmd[0] == "sftp":
+            return 0, "Remote working directory: /home/alex"
+        if cmd[:2] == ["ssh", "-G"]:
+            return 0, f"user alex\nidentityfile {key}\n"
+        return 127, "borg: command not found"                        # (no borg there)
+    monkeypatch.setattr(bm, "_run_quiet", fake)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot, {"kind": "ssh"})
+        await _fb_step(app, pilot, {"host": "nas.local", "user": "alex", "path": "/volume1/backups"})
+        await pilot.pause(0.6)
+        assert any(c[0] == "sftp" for c in seen)
+        d = app._fb["dest"]
+        assert d["has_borg"] is False and d["key"] == str(key) and d["path"] == "/volume1/backups"
+        opts = [o[1] for o in app.screen.fields[1]["options"]]
+        assert opts[0] == "restic" and "borg" not in opts
+
+
+def test_first_backup_guide_engines_and_places():
+    """Which tools each kind of place gets (borg: not to cloud storage, nor to a server without borg), and where each
+    tool's backup goes (its own folder: two tools never share one)."""
+    assert BM.fb_engines("b2") == ["restic", "kopia", "tar"]
+    assert "borg" in BM.fb_engines("ssh", True) and "borg" not in BM.fb_engines("ssh", False)
+    ssh = {"kind": "ssh", "user": "alex", "host": "nas", "port": "22", "path": "backups", "remote": "sftp-nas"}
+    assert BM.fb_repo("restic", ssh, "pc") == "sftp:alex@nas:backups/pc-restic"
+    assert BM.fb_repo("restic", dict(ssh, port="23"), "pc") == "sftp://alex@nas:23/backups/pc-restic"
+    assert BM.fb_repo("borg", ssh, "pc") == "ssh://alex@nas:22/./backups/pc-borg"
+    assert BM.fb_repo("kopia", ssh, "pc") == "sftp-nas:backups/pc-kopia"
+    nas = dict(ssh, path="/volume1/backups")                           # a full path on a NAS stays a full path
+    assert BM.fb_repo("restic", nas, "pc") == "sftp:alex@nas:/volume1/backups/pc-restic"
+    assert BM.fb_repo("restic", dict(nas, port="2222"), "pc") == "sftp://alex@nas:2222//volume1/backups/pc-restic"
+    assert BM.fb_repo("borg", nas, "pc") == "ssh://alex@nas:22/volume1/backups/pc-borg"
+    assert BM.fb_repo("kopia", nas, "pc") == "sftp-nas:/volume1/backups/pc-kopia"
+    assert BM.fb_repo("restic", ssh, "pc", "my-files-2") == "sftp:alex@nas:backups/pc-restic-my-files-2"
+    assert BM.fb_repo("tar", {"kind": "drive", "path": "/media/u/USB/backups/"}, "pc") == "/media/u/USB/backups/pc-tar"
+    assert set(BM.FB_LEARN) >= {"what", "where", "drive", "folder", "ssh", "b2", "s3", "consumer", "remote", "engine",
+                                "when", "password"}
 
 
 def test_remote_names_without_their_colon(monkeypatch):

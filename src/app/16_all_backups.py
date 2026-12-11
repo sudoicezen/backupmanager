@@ -154,7 +154,7 @@
             ("💽 A whole disk / the whole system, bootable", lambda: where_step("system")),
             ("🧊 A ZFS / Btrfs pool (snapshots, replication)", lambda: where_step("pool")),
             ("📦 To my Proxmox Backup Server", lambda: where_step("pbs")),
-            ("🚀 Not sure — walk me through it (3 questions)", self._firstrun_guide)])
+            ("🚀 Not sure — walk me through it (a short guide)", self._firstrun_guide)])
 
     def _hub_add(self, kind: str) -> None:
         self._switch_to_view("view-restic" if kind == "restic" else f"view-{kind}")

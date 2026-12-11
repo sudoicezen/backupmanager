@@ -1348,7 +1348,8 @@ class FormModal(ModalScreen[dict | None]):
       checkbox: id, label, value
       note:     value (markup line)          text: value (read-only scrollable box)
       button:   id, label (button text), status (text beside it), on_press(modal) — opens something
-                without closing the form; modal.collect() gives the current values, set_status(id, text)
+                without closing the form; modal.collect() gives the current values, set_status(id, text);
+                "footer": True puts it in the bottom row, before OK (no status there)
       input "browse": "file" adds a 📂 Browse… button that picks a local file into it ("folder": a folder) (start: "browse_start",
                 else the folder of the value typed, else home).
       select "fill": {option value: {field id: text}} — choosing that option types those values into the
@@ -1418,11 +1419,14 @@ class FormModal(ModalScreen[dict | None]):
                     yield Checkbox(short, value=bool(f.get("value")), id=f"f-{f['id']}")
                     if rest:
                         yield Label(rest, classes="check-hint")
-                elif kind == "button":
+                elif kind == "button" and not f.get("footer"):
                     with Horizontal(classes="toolbar"):
                         yield Button(f["label"], variant="primary", id=f"f-{f['id']}")
                         yield Label(f.get("status", ""), id=f"f-{f['id']}-status", classes="inline-chk")
             with Horizontal(classes="modal-buttons"):
+                for f in self.fields:     # ("footer": in the bottom row, before OK — ‹ Back, ❓ Explain)
+                    if f.get("kind") == "button" and f.get("footer"):
+                        yield Button(f["label"], id=f"f-{f['id']}")
                 yield Button(self.confirm_label, variant=self.confirm_variant, id="form-ok")
                 yield Button("Cancel", id="form-cancel")
 

@@ -1,0 +1,658 @@
+    # ----- 🚀 first-backup guide: what → where → set that place up → which tool → how often → password → summary -----
+    # (each step: ❓ Explain opens a short explanation (FB_LEARN), ‹ Back goes one step back; nothing is made until
+    # the summary's "Create it")
+    def _firstrun_guide(self) -> None:
+        self._fb = {"host": socket.gethostname().split(".")[0] or "this-computer"}
+        self._fb_what()
+
+    def _fb_form(self, step: int, title: str, fields: list[dict], on_ok, learn: str, back=None,
+                 confirm: str = "Next ›", validate=None, variant: str = "primary") -> None:
+        """One step of the guide: its fields, then ❓ Explain and ‹ Back."""
+        head = [{"kind": "note", "value": f"[dim]Step {step} of 7[/dim]"}]
+        tail = []
+        if back:
+            tail.append({"kind": "button", "id": "fb-back", "label": "‹ Back", "footer": True,
+                         "on_press": lambda m: m.dismiss({"__back": True})})
+        tail.append({"kind": "button", "id": "fb-learn", "label": "❓ Explain", "footer": True,
+                     "on_press": lambda m: self._show_text("❓ " + title, FB_LEARN[learn])})
+
+        def done(v: dict | None) -> None:
+            if v is None:
+                have = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()}
+                made = sorted({m for m in (self._fb.get("made") or {}).values() if m in have})
+                self.set_status("🚀 First backup: stopped — no job was made." + (
+                    f" The remote(s) {', '.join(made)} it set up are kept in ☁️ Remotes (remove them there if you "
+                    "don't need them)." if made else ""))
+            elif v.get("__back"):
+                back()
+            else:
+                on_ok(v)
+        self.push_screen(FormModal(f"🚀 {title}", head + fields + tail, confirm, variant, validate), done)
+
+    # 1. what
+    def _fb_what(self) -> None:
+        home = Path.home()
+        named = [n for n in ("Documents", "Pictures", "Desktop", "Music", "Videos") if (home / n).is_dir()]
+        prev = self._fb.get("what") or {}
+        fields = [
+            {"kind": "checkbox", "id": "home_all", "label": f"🏠 My whole home folder ({home}) — caches and the "
+                                                             "trash are skipped (recommended)",
+             "value": prev.get("home_all", True)},
+            {"kind": "note", "value": "…or untick that and choose folders in it:"},
+            *[{"kind": "checkbox", "id": f"d_{n}", "label": f"   {n}", "value": prev.get(f"d_{n}", False)}
+              for n in named],
+            {"kind": "input", "browse": "folder", "id": "more", "label": "Another folder too (optional):",
+             "value": prev.get("more", "")},
+        ]
+
+        def validate(v: dict) -> str | None:
+            more = os.path.expanduser(v["more"].strip())
+            if more and (not more.startswith("/") or not Path(more).is_dir()):
+                return "That other folder doesn't exist (type its full path, or 📂 Browse)."
+            if not v["home_all"] and not more and not any(v.get(f"d_{n}") for n in named):
+                return "Choose at least one thing to back up."
+            return None
+
+        def ok(v: dict) -> None:
+            self._fb["what"] = v
+            more = os.path.expanduser(v["more"].strip()).rstrip("/")
+            if v["home_all"]:
+                srcs = [str(home)] + ([more] if more and not more.startswith(str(home) + "/") else [])
+            else:
+                srcs = [str(home / n) for n in named if v.get(f"d_{n}")] + ([more] if more else [])
+            self._fb["sources"] = list(dict.fromkeys(srcs))
+            self._fb["home_all"] = bool(v["home_all"])
+            self._fb_where()
+        self._fb_form(1, "What should be backed up?", fields, ok, "what", validate=validate)
+
+    # 2. where
+    def _fb_where(self) -> None:
+        opts = [(f"{label}", kid) for kid, label, _hint in FB_DESTS] + \
+            [("♻ A backup I already have (find it and use it again)", "reconnect")]
+        hints = "\n".join(f"{label}: {hint}" for _k, label, hint in FB_DESTS)
+        fields = [{"kind": "select", "id": "kind", "label": "Choose one:", "options": opts,
+                   "value": self._fb.get("dest_kind", "drive")},
+                  {"kind": "text", "value": hints}]
+
+        def ok(v: dict) -> None:
+            self._fb["dest_kind"] = v["kind"]
+            if v["kind"] == "reconnect":
+                self._switch_to_view("view-discover")
+                self._result("♻ A backup you already have", True, "Pick where it is here, then 🔎 Scan: backups "
+                             "found there can be imported as jobs (they carry on where they left off, with the same "
+                             "password).")
+                return
+            {"drive": self._fb_drive, "folder": self._fb_folder, "ssh": self._fb_ssh, "b2": self._fb_b2,
+             "s3": self._fb_s3, "consumer": self._fb_consumer, "remote": self._fb_remote}[v["kind"]]()
+        self._fb_form(2, "Where should the backup go?", fields, ok, "where", back=self._fb_what)
+
+    def _fb_inside_sources(self, path: str) -> bool:
+        p = os.path.realpath(os.path.expanduser(path))
+        return any(p == os.path.realpath(s) or p.startswith(os.path.realpath(s).rstrip("/") + "/")
+                   for s in self._fb.get("sources", []))
+
+    # 3. the place: a drive
+    @work(thread=True, exclusive=True, group="fb-drives")
+    def _fb_drive(self) -> None:
+        devs, _e = list_block_devices()
+        drives = []
+        for d in devs:
+            for mp in d.get("mounts") or []:
+                if mp.startswith(("/media/", "/run/media/", "/mnt/")) or \
+                        (d.get("removable") and mp not in ("/", "/boot", "/home", "[SWAP]")):
+                    free = fb_free_space(mp)
+                    drives.append((f"💾 {mp} — {human_size(free) + ' free' if free is not None else 'free space unknown'}"
+                                   f" ({human_size(int(d.get('size') or 0))} drive)", mp))
+        self.call_from_thread(self._fb_drive_form, list(dict.fromkeys(drives)))
+
+    def _fb_drive_form(self, drives: list[tuple[str, str]]) -> None:
+        if not drives:
+            self._menu_fns("💾 No USB or external drive found", [
+                ("🔄 I plugged it in — look again", self._fb_drive),
+                ("📂 Choose the folder myself", lambda: self._fb_folder(drive=True)),
+                ("‹ Back", self._fb_where)])
+            return
+        prev = self._fb.get("dest") if (self._fb.get("dest") or {}).get("kind") == "drive" else {}
+        fields = [{"kind": "select", "id": "mp", "label": "Which drive?", "options": drives,
+                   "value": prev.get("mp") or drives[0][1]},
+                  {"kind": "input", "browse": "folder", "id": "path",
+                   "label": "Folder on it (made if missing; the backup gets its own folder inside):",
+                   "value": prev.get("path", ""), "placeholder": "(the drive's 'backups' folder)"}]
+
+        def validate(v: dict) -> str | None:
+            path = os.path.expanduser(v["path"].strip()) or os.path.join(v["mp"], "backups")
+            if not path.startswith("/"):
+                return "Type a full path, or 📂 Browse."
+            if self._fb_inside_sources(path):
+                return "The backup can't go inside a folder it backs up — pick another place."
+            return None
+
+        def ok(v: dict) -> None:
+            path = os.path.expanduser(v["path"].strip()) or os.path.join(v["mp"], "backups")
+            on_it = path == v["mp"] or path.startswith(v["mp"].rstrip("/") + "/")
+            self._fb["dest"] = {"kind": "drive", "mp": v["mp"], "path": path,
+                                "label": f"the drive at {v['mp']}" if on_it else path}
+            self._fb_engine()
+        self._fb_form(3, "Which drive?", fields, ok, "drive", back=self._fb_where, validate=validate)
+
+    # 3. the place: a folder on this computer
+    def _fb_folder(self, drive: bool = False) -> None:
+        prev = self._fb.get("dest") if (self._fb.get("dest") or {}).get("kind") in ("folder", "drive") else {}
+        fields = ([] if drive else [{"kind": "note", "value": "[yellow]On this same computer: it protects against "
+                                                              "mistakes, not against this disk failing.[/yellow]"}]) + \
+            [{"kind": "input", "browse": "folder", "id": "path", "label": "Folder (made if missing):",
+              "value": prev.get("path", ""), "placeholder": "/mnt/backup"}]
+
+        def validate(v: dict) -> str | None:
+            p = os.path.expanduser(v["path"].strip())
+            if not p.startswith("/"):
+                return "Type a full path (e.g. /mnt/backup), or 📂 Browse."
+            if self._fb_inside_sources(p):
+                return "The backup can't go inside a folder it backs up — pick another place."
+            return None
+
+        def ok(v: dict) -> None:
+            p = os.path.expanduser(v["path"].strip()).rstrip("/")
+            self._fb["dest"] = {"kind": "drive" if drive else "folder", "path": p, "label": p}
+            self._fb_engine()
+        self._fb_form(3, "Which folder?", fields, ok, "drive" if drive else "folder", back=self._fb_where,
+                      validate=validate)
+
+    # 3. the place: another computer over SSH
+    def _fb_ssh(self) -> None:
+        prev = self._fb.get("dest") if (self._fb.get("dest") or {}).get("kind") == "ssh" else {}
+        # (BorgBase isn't here: borg only, and its keys are added on its web page — the Borg page sets it up)
+        provs = [("My own computer, server or NAS", "own")] + [(p["title"], pid) for pid, p in BACKUP_PROVIDERS.items()
+                                                                if pid != "borgbase"]
+        fill = {pid: {"port": str(p["port"])} for pid, p in BACKUP_PROVIDERS.items()}
+        fill["own"] = {"port": "22"}
+        fields = [
+            {"kind": "select", "id": "prov", "label": "Which?", "options": provs, "value": prev.get("prov", "own"),
+             **({} if prev else {"fill": fill})},
+            {"kind": "input", "id": "host", "label": "Its address (name or IP):", "value": prev.get("host", ""),
+             "placeholder": "nas.local   or   192.168.1.20   or   zh1234.rsync.net"},
+            {"kind": "input", "id": "user", "label": "Your user name there:", "value": prev.get("user", "")},
+            {"kind": "input", "id": "port", "label": "SSH port:", "value": prev.get("port", "22")},
+            {"kind": "input", "id": "path", "label": "Folder there (in that user's home, or a full path like "
+                                                     "/volume1/backups; made if missing):",
+             "value": prev.get("path", "backups")},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", v["host"].strip() or ""):
+                return "Type the other computer's name or IPv4 address (letters, digits, . and -)."
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", v["user"].strip() or ""):
+                return "Type your user name there (letters, digits, . _ -)."
+            if not v["port"].strip().isdigit():
+                return "The port is a number (usually 22)."
+            if not re.fullmatch(r"[A-Za-z0-9._/-]*", v["path"].strip()) or \
+                    any(p in (".", "..") for p in v["path"].strip().split("/")):
+                return "The folder can have letters, digits and . _ - / only."
+            return None
+
+        def ok(v: dict) -> None:
+            self._fb["dest"] = {"kind": "ssh", "prov": v["prov"], "host": v["host"].strip(), "user": v["user"].strip(),
+                                "port": v["port"].strip(),
+                                "path": ("/" if v["path"].strip().startswith("/") else "") +
+                                        (v["path"].strip().strip("/") or "backups"),
+                                "label": f"{v['user'].strip()}@{v['host'].strip()}"}
+            self.set_status(f"🔑 Checking that {self._fb['dest']['label']} lets you in with a key…")
+            self._fb_ssh_check()
+        self._fb_form(3, "Which computer?", fields, ok, "ssh", back=self._fb_where, validate=validate)
+
+    @work(thread=True, exclusive=True, group="fb-ssh")
+    def _fb_ssh_check(self) -> None:
+        d = self._fb["dest"]
+        base = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", d["port"], f"{d['user']}@{d['host']}"]
+        # (logged in over SFTP: what the backups use — storage hosts allow nothing else, not even `true`)
+        rc, out = _run_quiet(["sftp", "-b", "-", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-P", d["port"],
+                              f"{d['user']}@{d['host']}"], timeout=30, input="pwd\n")
+        if rc != 0:
+            self.call_from_thread(self._fb_ssh_no_key, out.strip().splitlines()[-1:] or [""])
+            return
+        rc_b, _o = _run_quiet(base + ["borg --version"], timeout=25)   # (the scripts run plain `borg` there)
+        d["has_borg"] = rc_b == 0
+        # the key ssh itself uses for that computer (its settings, ~/.ssh/config) — rclone's SFTP remote gets it
+        _rc, g = _run_quiet(["ssh", "-G", "-p", d["port"], f"{d['user']}@{d['host']}"], timeout=10)
+        d["key"] = next((os.path.expanduser(ln.split(None, 1)[1]) for ln in g.splitlines()
+                         if ln.startswith("identityfile ") and os.path.isfile(os.path.expanduser(ln.split(None, 1)[1]))),
+                        "")
+        self.call_from_thread(lambda: (self.set_status(f"✅ {d['label']} lets you in with a key."), self._fb_engine()))
+
+    def _fb_ssh_no_key(self, err: list[str]) -> None:
+        d = self._fb["dest"]
+
+        def setup() -> None:
+            def handle(cfg: dict | None) -> None:
+                if cfg:
+                    self._run_ssh_key_wizard(cfg)
+                    # (the key it just authorised — the same rule the wizard itself uses)
+                    pub = cfg.get("selected_pub", "")
+                    d["wizard_key"] = str(SSH_DIR / (cfg.get("key_name", "").strip() or "id_ed25519")) \
+                        if cfg.get("gen_new") or not pub else str(Path(pub).with_suffix(""))
+                    self._fb_ssh_check()
+                else:
+                    self._fb_ssh()
+            self.push_screen(SshKeyWizardModal(list_local_ssh_pubkeys(), target=d["label"], port=d["port"]), handle)
+        self._menu_fns(f"🔑 {d['label']} didn't let you in with a key ({(err[0] or 'no answer')[:120]})", [
+            ("🔑 Set up key login now (it asks for your password there, once)", setup),
+            *([("ℹ️ How to add the key at " + BACKUP_PROVIDERS[d["prov"]]["title"], lambda: (self._show_text(
+                f"🔑 {BACKUP_PROVIDERS[d['prov']]['title']}", BACKUP_PROVIDERS[d["prov"]]["key"].format(
+                    key="~/.ssh/id_ed25519", user=d["user"], host=d["host"]) + "\n\n" +
+                BACKUP_PROVIDERS[d["prov"]]["note"]), self._fb_ssh_no_key(err)))]
+              if d.get("prov") in BACKUP_PROVIDERS else []),
+            ("🔄 Try again (I fixed it myself)", self._fb_ssh_check),
+            ("‹ Back — change the address or user", self._fb_ssh),
+            ("❓ Why a key?", lambda: (self._show_text("❓ Another computer over SSH", FB_LEARN["ssh"]),
+                                      self._fb_ssh_no_key(err)))])
+
+    # 3. the place: Backblaze B2 / S3 — an rclone remote made for it (its keys into rclone's settings, never argv)
+    def _fb_unique_remote(self, base: str) -> str:
+        made = self._fb.setdefault("made", {})
+        if base in made:          # (made earlier in this run of the guide: used again, its settings replaced)
+            return made[base]
+        names = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()}
+        name, n = base, 2
+        while name in names:
+            name, n = f"{base}-{n}", n + 1
+        made[base] = name
+        return name
+
+    def _fb_b2(self) -> None:
+        fields = [
+            {"kind": "input", "id": "account", "label": "keyID (from Backblaze › App Keys):", "value": ""},
+            {"kind": "input", "id": "key", "label": "applicationKey:", "value": "", "password": True},
+            {"kind": "input", "id": "bucket", "label": "Bucket name:", "value": ""},
+            {"kind": "input", "id": "path", "label": "Folder in the bucket:", "value": "backups"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["account"].strip() or not v["key"].strip():
+                return "Paste the keyID and the applicationKey (❓ Explain says where they are)."
+            if not re.fullmatch(r"[a-z0-9-]{6,50}", v["bucket"].strip()):
+                return "Type the bucket's name (6–50 lowercase letters, digits and -)."
+            return None
+
+        def ok(v: dict) -> None:
+            name = self._fb_unique_remote("b2-backup")
+            self._fb_make_remote(name, "b2", {"account": (v["account"].strip(), False),
+                                              "key": (v["key"].strip(), False)},
+                                 f"{v['bucket'].strip()}/{v['path'].strip().strip('/') or 'backups'}", "Backblaze B2")
+        self._fb_form(3, "Your Backblaze B2 bucket", fields, ok, "b2", back=self._fb_where, validate=validate)
+
+    def _fb_s3(self) -> None:
+        provs = [("Amazon S3", "AWS"), ("Wasabi", "Wasabi"), ("Cloudflare R2", "Cloudflare"),
+                 ("Another S3-compatible service (MinIO, a NAS…)", "Other")]
+        fields = [
+            {"kind": "select", "id": "prov", "label": "Which service?", "options": provs, "value": "AWS"},
+            {"kind": "input", "id": "endpoint", "label": "Endpoint (not for Amazon S3):", "value": "",
+             "placeholder": "s3.eu-central-1.wasabisys.com   or   https://<account>.r2.cloudflarestorage.com"},
+            {"kind": "input", "id": "region", "label": "Region (Amazon S3 only):", "value": "us-east-1"},
+            {"kind": "input", "id": "akey", "label": "Access key ID:", "value": ""},
+            {"kind": "input", "id": "skey", "label": "Secret access key:", "value": "", "password": True},
+            {"kind": "input", "id": "bucket", "label": "Bucket name:", "value": ""},
+            {"kind": "input", "id": "path", "label": "Folder in the bucket:", "value": "backups"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["akey"].strip() or not v["skey"].strip():
+                return "Paste the access key ID and the secret access key."
+            if v["prov"] != "AWS" and not v["endpoint"].strip():
+                return "Type the service's endpoint (it's in the service's documentation or console)."
+            if not re.fullmatch(r"[a-z0-9.-]{3,63}", v["bucket"].strip()):
+                return "Type the bucket's name (lowercase letters, digits, . and -)."
+            return None
+
+        def ok(v: dict) -> None:
+            vals = {"provider": (v["prov"], False), "access_key_id": (v["akey"].strip(), False),
+                    "secret_access_key": (v["skey"].strip(), False)}
+            if v["prov"] == "AWS":
+                vals["region"] = (v["region"].strip() or "us-east-1", False)
+            else:
+                vals["endpoint"] = (v["endpoint"].strip(), False)
+            self._fb_make_remote(self._fb_unique_remote("s3-backup"), "s3", vals,
+                                 f"{v['bucket'].strip()}/{v['path'].strip().strip('/') or 'backups'}", provs[[p[1] for p in provs].index(v["prov"])][0])
+        self._fb_form(3, "Your S3 bucket", fields, ok, "s3", back=self._fb_where, validate=validate)
+
+    def _fb_make_remote(self, name: str, rtype: str, values: dict, path: str, label: str) -> None:
+        if not shutil.which("rclone"):
+            self._result("☁️ Cloud storage", False, "rclone is needed for this — install it (🔧 Tools), then run the "
+                         "guide again.")
+            return
+        fh_keep(rclone_config_path(), f"before adding the rclone remote {name}: (first-backup guide)")
+        ok, err = rclone_conf_put(name, values, rtype=rtype)
+        if not ok:
+            self._result("☁️ Cloud storage", False, err)
+            return
+        self._fb["dest"] = {"kind": rtype, "remote": name, "path": path, "label": f"{label} ({name}:{path})"}
+        self.set_status(f"☁️ Checking that {label} answers…")
+        self._fb_remote_check(name, path.split("/", 1)[0])
+
+    @work(thread=True, exclusive=True, group="fb-remote")
+    def _fb_remote_check(self, name: str, top: str) -> None:
+        rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", f"{name}:{top}"], timeout=60)
+        if rc == 0:
+            self.call_from_thread(lambda: (self.set_status(f"✅ {name}: answers."), self._fb_engine()))
+            return
+        last = (out.strip().splitlines() or ["no answer"])[-1][:300]
+
+        def failed() -> None:
+            self._menu_fns(f"☁️ It didn't answer: {last}", [
+                ("‹ Back — check the keys and the bucket name", self._fb_where),
+                ("🔄 Try again", lambda: self._fb_remote_check(name, top)),
+                (f"Go on anyway (the remote '{name}' is kept — ☁️ Remotes can change it)", self._fb_engine)])
+        self.call_from_thread(failed)
+
+    # 3. the place: Google Drive / OneDrive / Dropbox — rclone signs in through the browser
+    def _fb_consumer(self) -> None:
+        fields = [{"kind": "select", "id": "svc", "label": "Which account?", "value": "drive",
+                   "options": [("Google Drive", "drive"), ("Microsoft OneDrive", "onedrive"), ("Dropbox", "dropbox")]},
+                  {"kind": "input", "id": "path", "label": "Folder in it:", "value": "backups"},
+                  {"kind": "note", "value": "Next, rclone signs in: a page opens in your web browser — allow the "
+                                            "access there, then come back here."}]
+
+        def ok(v: dict) -> None:
+            label = {"drive": "Google Drive", "onedrive": "OneDrive", "dropbox": "Dropbox"}[v["svc"]]
+            if not shutil.which("rclone"):
+                self._result(f"☁️ {label}", False, "rclone is needed for this — install it (🔧 Tools), then run "
+                             "the guide again.")
+                return
+            base = v["svc"] if v["svc"] != "drive" else "gdrive"
+            if base in self._fb.get("made", {}) and self._fb.get("signed_in", {}).get(base):
+                path = v["path"].strip().strip("/") or "backups"          # (signed in already, in this run)
+                name = self._fb["made"][base]
+                self._fb["dest"] = {"kind": "consumer", "remote": name, "path": path, "label": f"{label} ({name}:{path})"}
+                self._fb_engine()
+                return
+            name = self._fb_unique_remote(base)
+            has_browser = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and \
+                not os.environ.get("SSH_CONNECTION")
+            cmd = ["rclone", "config", "create", name, v["svc"]] + ([] if has_browser else ["config_is_local=false"])
+            fh_keep(rclone_config_path(), f"before adding the rclone remote {name}: (first-backup guide)")
+            with self.suspend():
+                print(f"\n>>> {shlex.join(cmd)}\n\nSign in to {label} in the page that opens, and allow rclone. "
+                      "(No browser here? rclone shows what to run on a computer with one.)\n", flush=True)
+                rc = subprocess.run(cmd).returncode
+                try:
+                    input("\nPress Enter to go back to backupmanager… ")
+                except EOFError:
+                    pass
+            if rc != 0:
+                self._menu_fns(f"☁️ Signing in to {label} didn't finish (rclone exit {rc})", [
+                    ("🔄 Try again", self._fb_consumer), ("‹ Back", self._fb_where)])
+                return
+            self._fb.setdefault("signed_in", {})[base] = True
+            path = v["path"].strip().strip("/") or "backups"
+            self._fb["dest"] = {"kind": "consumer", "remote": name, "path": path, "label": f"{label} ({name}:{path})"}
+            self._fb_engine()
+        self._fb_form(3, "Which account?", fields, ok, "consumer", back=self._fb_where)
+
+    # 3. the place: an rclone remote already set up
+    def _fb_remote(self) -> None:
+        remotes = get_rclone_remotes_detailed()
+        if not remotes:
+            self._menu_fns("☁️ No remotes set up yet", [("‹ Back — choose another kind of place", self._fb_where)])
+            return
+        opts = [(f"{r['name'].rstrip(':')} ({r['type']})", r["name"].rstrip(":")) for r in remotes]
+        sub = f"{self._fb['host']}-…"
+
+        def browse(modal, inp) -> None:
+            remote = modal.collect().get("remote", "") + ":"
+
+            def chosen(path) -> None:
+                if path is not None:
+                    inp.value = path.strip("/")
+            self.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip("/"),
+                                                title=f"☁️ Choose a folder on {remote.rstrip(':')} — a '{sub}' folder "
+                                                      "is made inside it", show_files=True), chosen)
+        prev = self._fb.get("dest") if (self._fb.get("dest") or {}).get("kind") == "remote" else {}
+        fields = [{"kind": "select", "id": "remote", "label": "Which remote?", "options": opts,
+                   "value": prev.get("remote") if prev.get("remote") in [o[1] for o in opts] else opts[0][1]},
+                  {"kind": "input", "browse": browse, "id": "path", "label": "Folder on it (📂 Browse):",
+                   "value": prev.get("path", "backups")}]
+
+        def ok(v: dict) -> None:
+            path = v["path"].strip().strip("/") or "backups"
+            self._fb["dest"] = {"kind": "remote", "remote": v["remote"], "path": path,
+                                "label": f"{v['remote']}:{path}"}
+            self._fb_engine()
+        self._fb_form(3, "Which remote?", fields, ok, "remote", back=self._fb_where)
+
+    def _fb_back_to_place(self) -> None:
+        {"drive": self._fb_drive, "folder": self._fb_folder, "ssh": self._fb_ssh, "b2": self._fb_b2, "s3": self._fb_s3,
+         "consumer": self._fb_consumer, "remote": self._fb_remote}[self._fb["dest_kind"]]()
+
+    # 4. which tool
+    def _fb_engine(self) -> None:
+        d = self._fb["dest"]
+        engines = fb_engines(d["kind"], d.get("has_borg", True))
+        missing = [e for e in engines if self._fb_engine_missing(e)]
+        opts = [(FB_ENGINE_LABEL[e] + ("  — not installed yet (offered next)" if e in missing else ""), e)
+                for e in engines]
+        note = ("[dim]Borg isn't offered: it isn't installed on that computer (restic and Kopia need nothing "
+                "there).[/dim]" if d["kind"] == "ssh" and not d.get("has_borg", True) else "")
+        fields = [{"kind": "select", "id": "engine", "label": "Choose one:", "options": opts,
+                   "value": self._fb.get("engine") if self._fb.get("engine") in engines else engines[0]},
+                  {"kind": "text", "value": "\n".join(f"• {FB_ENGINE_LABEL[e]}" for e in engines) +
+                   "\n\nAll of them keep several versions, run on a schedule, and can be restored without this "
+                   "program. Not sure? Take the recommended one."}] + \
+            ([{"kind": "note", "value": note}] if note else [])
+
+        def ok(v: dict) -> None:
+            self._fb["engine"] = v["engine"]
+            gone = self._fb_engine_missing(v["engine"])
+            if not gone:
+                self._fb_when()
+                return
+
+            def again() -> None:
+                if self._fb_engine_missing(v["engine"]):
+                    self.notify(f"Still not installed: {', '.join(self._fb_engine_missing(v['engine']))}.", timeout=6)
+                    self._fb_engine()
+                else:
+                    self._fb_when()
+            def install() -> None:
+                # (this menu first, the installer on top of it: when the installer closes, you're back here)
+                self._menu_fns(f"📦 Installing {', '.join(gone)} — when it's done:", [
+                    ("▶ Go on — it's installed now", again), ("‹ Back — choose another tool", self._fb_engine)])
+                self.check_utility_dependencies(force_prompt=True, dep_ids_override=gone,
+                                                label_override=f"the first-backup guide ({v['engine']})")
+            self._menu_fns(f"📦 Needed for {v['engine']}: {', '.join(gone)} — install it, then go on (your answers "
+                           "are kept)", [
+                ("📦 Install it now", install),
+                ("▶ Go on — it's installed now", again),
+                ("‹ Back — choose another tool", self._fb_engine)])
+        self._fb_form(4, "Which tool should make it?", fields, ok, "engine", back=self._fb_back_to_place)
+
+    def _fb_engine_missing(self, engine: str) -> list[str]:
+        """Programs a tool's job needs that aren't installed (plain archives: tar, zstd, and gpg when encrypted)."""
+        need = {"restic": ["restic"], "borg": ["borg"], "kopia": ["kopia"],
+                "tar": ["tar", "zstd"] + ([] if self._fb["dest"]["kind"] in ("drive", "folder") else ["gpg"])}[engine]
+        if self._fb["dest"]["kind"] not in ("drive", "folder", "ssh") or (engine in ("kopia", "tar") and
+                                                                          self._fb["dest"]["kind"] == "ssh"):
+            need = need + ["rclone"]
+        return [n for n in need if not shutil.which(n)]
+
+    # 5. how often, how long
+    def _fb_when(self) -> None:
+        prev = self._fb.get("when") or {}
+        fields = [
+            {"kind": "select", "id": "sched", "label": "How often?", "value": prev.get("sched", "*-*-* 02:00:00"),
+             "options": [("Every night at 2:00", "*-*-* 02:00:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
+                         ("Every hour", "hourly"), ("Once a week (Sunday 3:00)", "Sun *-*-* 03:00:00")]},
+            {"kind": "select", "id": "keep", "label": "How far back can you go?", "value": prev.get("keep", "standard"),
+             "options": [(label, k) for k, (label, *_n) in FB_KEEP.items()]},
+        ]
+
+        def ok(v: dict) -> None:
+            self._fb["when"] = v
+            self._fb_password()
+        self._fb_form(5, "How often?", fields, ok, "when", back=self._fb_engine)
+
+    # 6. the password
+    def _fb_password(self) -> None:
+        if self._fb["engine"] == "tar" and self._fb["dest"]["kind"] in ("drive", "folder"):
+            # (plain archives on your own drive: not encrypted — anywhere else they are, with a password)
+            self._fb["pw"] = {"how": "none"}
+            self._fb_summary()
+            return
+        prev = self._fb.get("pw") or {}
+        fields = [
+            {"kind": "select", "id": "how", "label": "The backup's password:", "value": prev.get("how", "make"),
+             "options": [("Make one for me — long and random, saved where only I can read it (recommended)", "make"),
+                         ("I'll type my own", "own")]},
+            {"kind": "input", "id": "pw1", "label": "Your password (if you type your own; 12 characters or more):",
+             "value": "", "password": True},
+            {"kind": "input", "id": "pw2", "label": "The same again:", "value": "", "password": True},
+            {"kind": "note", "value": "[yellow]Without the password the backup can't be opened — not even by you. "
+                                      "Keep a copy away from this computer (the 🧾 Disaster-Recovery Sheet).[/yellow]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v["how"] == "own":
+                if len(v["pw1"]) < 12:
+                    return "Use 12 characters or more (a few words in a row is easy to remember)."
+                if v["pw1"] != v["pw2"]:
+                    return "The two passwords aren't the same."
+                if "\n" in v["pw1"]:
+                    return "The password can't have a line break."
+            return None
+
+        def ok(v: dict) -> None:
+            self._fb["pw"] = {"how": v["how"], "pw": v["pw1"] if v["how"] == "own" else ""}
+            self._fb_summary()
+        self._fb_form(6, "The backup's password", fields, ok, "password", back=self._fb_when, validate=validate)
+
+    # 7. the summary — nothing is made before this
+    def _fb_summary(self) -> None:
+        fb, d = self._fb, self._fb["dest"]
+        label, kd, kw, km = FB_KEEP[fb["when"]["keep"]]
+        sched = dict([("*-*-* 02:00:00", "every night at 2:00"), ("*-*-* 00/6:00:00", "every 6 hours"),
+                      ("hourly", "every hour"), ("Sun *-*-* 03:00:00", "every Sunday at 3:00")])[fb["when"]["sched"]]
+        repo = fb_repo(fb["engine"], d, fb["host"], self._fb_job_name(fb["engine"]))
+        lines = [f"What:      {', '.join(fb['sources'])}" + (" (caches and the trash skipped)" if fb.get("home_all") else ""),
+                 f"Where:     {d['label']}", f"           → {repo}",
+                 f"Tool:      {FB_ENGINE_LABEL[fb['engine']].split(' — ')[0]}",
+                 f"When:      {sched}",
+                 f"Keeps:     " + (f"the last {kd} archives (each one is a full copy)" if fb["engine"] == "tar" else
+                                   label.split(" — ")[1] if " — " in label else label),
+                 "Password:  " + ({"make": "made for you, saved in ~/.config/backupmanager (only you can read it)",
+                                   "own": "the one you typed (also saved, so scheduled backups can use it)",
+                                   "none": "none — plain archives on your own drive aren't encrypted"}[fb["pw"]["how"]])]
+        if d["kind"] == "folder":
+            lines.append("\n⚠️ This copy is on the same computer: add a second destination elsewhere later.")
+        fields = [{"kind": "text", "value": "\n".join(lines)},
+                  {"kind": "note", "value": "Everything it makes is a plain script and a timer you can read and run "
+                                            "without this program."}]
+        back = self._fb_when if fb["pw"]["how"] == "none" else self._fb_password   # (no password step: tar here)
+        self._fb_form(7, "Ready — here's your backup", fields, lambda v: self._fb_create(), "where",
+                      back=back, confirm="Create it", variant="success")
+
+    def _fb_create(self) -> None:
+        fb, d = self._fb, self._fb["dest"]
+        engine = fb["engine"]
+        if self._fb_engine_missing(engine):
+            self._fb_engine()
+            return
+        if d["kind"] in ("drive", "folder"):
+            try:
+                Path(d["path"]).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self._result("🚀 First backup", False, f"Couldn't make {d['path']}: {e.strerror or e}")
+                return
+        if d["kind"] == "ssh" and engine in ("kopia", "tar") and not d.get("remote"):
+            # (kopia and plain archives reach the other computer through an rclone SFTP remote, made now)
+            key = next((k for k in (d.get("wizard_key"), d.get("key")) if k and os.path.isfile(k)), "") or \
+                next((str(SSH_DIR / k) for k in ("id_ed25519", "id_ecdsa", "id_rsa") if (SSH_DIR / k).exists()), "")
+            name = self._fb_unique_remote(f"sftp-{re.sub(r'[^A-Za-z0-9-]', '-', d['host'])[:30]}")
+            ok, msg = rclone_create_sftp_remote(name, d["host"], d["user"], d["port"], key)
+            if not ok:
+                self._result("🚀 First backup", False, f"Couldn't make the SFTP remote for {d['label']}: {msg}")
+                return
+            d["remote"] = name
+        # (a name whose password file is still kept — from a job removed earlier — is never reused: a typed password
+        # would replace the only key to that job's backups)
+        name = self._fb_job_name(engine)
+        repo = fb_repo(engine, d, fb["host"], name)
+        if d["kind"] == "ssh" and engine == "borg":   # (borg makes only the last folder: the ones above it, now)
+            parent = repo.split("/./", 1)[-1].rsplit("/", 1)[0] if "/./" in repo else \
+                "/" + repo.split("/", 3)[-1].rsplit("/", 1)[0]
+            _run_quiet(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", d["port"],
+                        f"{d['user']}@{d['host']}", f"mkdir -p {shlex.quote(parent)}"], timeout=30)
+        excl = "*.tmp,*.part,*~"
+        if fb.get("home_all"):
+            excl += ",.cache,.local/share/Trash,node_modules,.var/app/*/cache,Downloads/*.iso"
+        _label, kd, kw, km = FB_KEEP[fb["when"]["keep"]]   # (plain archives: the last kd of them)
+        own = fb["pw"].get("pw", "") if fb["pw"]["how"] == "own" else ""
+        if engine == "restic":
+            self._commit_restic_entry({"name": name, "source": fb["sources"][0], "sources": fb["sources"], "repo": repo,
+                                       "schedule": fb["when"]["sched"], "keep_daily": kd, "keep_weekly": kw,
+                                       "keep_monthly": km, "excludes": excl, "custom_pass_file": "", "raw_pass": own,
+                                       "create_marker": True, "import_existing": False})
+            job = next((j for j in self.state.get("restic_jobs", []) if j["name"] == name), None)
+        else:
+            self._commit_backup_entry(engine, {"name": name, "source": fb["sources"], "repo": repo,
+                                               "sched-custom": fb["when"]["sched"], "keep_daily": kd, "keep_weekly": kw,
+                                               "keep_monthly": km, "keep_yearly": 0, "keep_last": kd,
+                                               "excludes": excl.replace(",", "\n"), "rawpass": own, "marker": True,
+                                               "compression": "zstd",
+                                               "encrypt": fb["pw"]["how"] != "none"}, None)
+            job = next((j for j in self.state.get("backup_jobs", []) if j["name"] == name and
+                        j.get("engine") == engine), None)
+        if not job:
+            self._result("🚀 First backup", False, "The job couldn't be created — see the status line.")
+            return
+        log_activity("Setup", f"First-backup guide made {name} ({engine}): {', '.join(fb['sources'])} → {repo}")
+        self._firstrun_after_create(job, name, engine)
+
+    def _fb_job_name(self, engine: str) -> str:
+        """my-files, or my-files-2… — never a name a job has, nor one whose password file is still kept (from a job
+        removed earlier: a typed password would replace the only key to its backups)."""
+        names = taken_job_names(self.state)
+        pw_of = lambda nm: RESTIC_SECRETS_DIR / (f"{nm}.pass" if engine == "restic" else f"{engine}-{nm}.pass")  # noqa: E731
+        name, n = "my-files", 2
+        while name in names or pw_of(name).exists():
+            name, n = f"my-files-{n}", n + 1
+        return name
+
+    def _firstrun_after_create(self, job: dict, name: str, engine: str) -> None:
+        """After the guide made the job: where its password is, who hears about failures, and the first run."""
+        if engine == "restic":
+            self._switch_to_view("view-restic")
+        if job.get("password_file"):
+            self.notify(f"⚠️ Your backup password is in {job['password_file']}. Without it the backup can't be "
+                        "opened — copy it somewhere safe (password manager or the 🧾 Disaster-Recovery Sheet).",
+                        severity="warning", timeout=20)
+        cfg = notify_cfg(self.state)
+        told = bool(discord_channels(self.state) or cfg.get("desktop") or cfg.get("ntfy_url") or
+                    cfg.get("gotify_url") or cfg.get("email_to"))
+
+        def desktop_on() -> None:
+            self.state.setdefault("notify", {})["desktop"] = True
+            save_state(self.state)
+            self.notify("🖥 Desktop notifications are on — a failed backup tells you (more choices: 🔔 Alerts).",
+                        timeout=8)
+            self._firstrun_next(job, name, engine)
+        if not told:      # (a backup that fails without anyone knowing is the commonest way to lose data)
+            self._menu_fns(f"✅ '{name}' is set up. 🔔 Who should hear about it when a backup fails?", [
+                ("🖥 A notification on this computer's desktop (recommended — nothing to set up)", desktop_on),
+                ("📱 My phone or email (ntfy, email, Discord…) — opens 🔔 Alerts", lambda: (
+                    self._switch_to_view("view-notify"), self._firstrun_next(job, name, engine))),
+                ("Nobody for now", lambda: self._firstrun_next(job, name, engine))])
+            return
+        self._firstrun_next(job, name, engine)
+
+    def _firstrun_next(self, job: dict, name: str, engine: str = "restic") -> None:
+        run = (lambda: self.run_restic_action_worker(job, mode="backup")) if engine == "restic" else \
+            (lambda: self.run_engine_script_worker(engine, job, "backup"))
+        self._menu_fns(f"✅ '{name}' is set up", [
+            ("▶ Run the first backup now (then it runs on its schedule)", run),
+            ("🛟 Show my Recovery Scorecard (what else to protect)", lambda: self._switch_to_view("view-recovery")),
+            ("🧾 Print the Disaster-Recovery Sheet (the password!)", self._firstrun_dr_sheet),
+            ("Later", lambda: None)])
+
+    def _firstrun_dr_sheet(self) -> None:
+        self._switch_to_view("view-recovery")
+        fn = getattr(self, "_recovery_sheet_make", None)
+        if fn:
+            fn()

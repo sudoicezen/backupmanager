@@ -2617,7 +2617,7 @@ LAB_EXERCISES: list[dict] = [
          "press Ctrl+L and type  sftp://lab@lab-nas/  — the NAS seen from a desktop (password  @@LABPW@@ ). "
          "Tick when you see its files.", "view-home", ""),
         ("On lab-desktop open a Terminal and run  ./backupmanager.py  (the normal version). @@MENU:view-remotes@@ › Remote Setup: "
-         "an SFTP remote 'lab-sftp' to lab-nas. Then Home › 🚀 Set Up My First Backup: Documents → ☁️ lab-sftp. "
+         "an SFTP remote 'lab-sftp' to lab-nas. Then Home › 🚀 Set Up My First Backup: Documents → ☁️ A place I already set up → lab-sftp. "
          "Run it — the lab-nas terminal shows it arrive in ~/backups.", "view-home", ""),
         ("Delete a file in ~/Documents on lab-desktop and get it back with 🔎 Find a File in Any Backup. Tick when "
          "it's back.", "view-home", "")]},

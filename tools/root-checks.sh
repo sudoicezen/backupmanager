@@ -97,6 +97,36 @@ if command -v zpool >/dev/null 2>&1; then
         bash "$WORK/rep.sh" > "$WORK/r7.log" 2>&1 && grep -q incremental "$WORK/r7.log" && ok "replication carries on after the copy's snapshot is removed" \
             || { bad "replication after removing the copy's snapshot"; tail -n 4 "$WORK/r7.log" | sed 's/^/      /'; }
         zfs list -H "$P2/rep/data@hourly-between" >/dev/null 2>&1 && bad "another snapshot went across (-I)" || ok "only replication snapshots go across"
+        # 2e. a transfer cut off midway: the next run resumes it (no full resend)
+        head -c 20000000 /dev/urandom > "$WORK/zsrc/big.bin"
+        BASE=$(zfs list -H -t snapshot -o name -s creation -d 1 "$P2/rep/data" | grep bmrep- | tail -n 1 | sed 's|.*@||')
+        zfs snapshot "$P1/data@bmrep-29990101-000000"
+        zfs send -c -i "$P1/data@$BASE" "$P1/data@bmrep-29990101-000000" 2>/dev/null | head -c 300000 | \
+            zfs receive -s -u "$P2/rep/data" >/dev/null 2>&1
+        T=$(zfs get -H -o value receive_resume_token "$P2/rep/data")
+        if [[ -n "$T" && "$T" != - ]]; then
+            sleep 1; bash "$WORK/rep.sh" > "$WORK/r8.log" 2>&1
+            grep -q "resumed and finished" "$WORK/r8.log" && ok "a transfer cut off midway is resumed" \
+                || { bad "resuming a cut-off transfer"; tail -n 5 "$WORK/r8.log" | sed 's/^/      /'; }
+            zfs list -H "$P2/rep/data@bmrep-29990101-000000" >/dev/null 2>&1 && ok "the resumed snapshot arrived whole" || bad "the resumed snapshot isn't there"
+        else
+            note "(couldn't make a cut-off transfer here: resume check skipped)"
+        fi
+        # 2f. the snapshots here deleted (by hand, another tool): the bookmark carries the copy on
+        for s in $(zfs list -H -t snapshot -o name -d 1 "$P1/data" | grep "@bmrep-"); do zfs destroy "$s"; done
+        zfs list -H -t bookmark -o name -d 1 "$P1/data" | grep -q "#bmrep-" && ok "bookmarks kept after each run" || bad "no bookmarks here"
+        sleep 1; echo four > "$WORK/zsrc/d.txt"
+        bash "$WORK/rep.sh" > "$WORK/r9.log" 2>&1 && grep -q "from the bookmark" "$WORK/r9.log" \
+            && ok "snapshots here deleted: carries on from the bookmark (no full resend)" \
+            || { bad "carrying on from a bookmark"; tail -n 5 "$WORK/r9.log" | sed 's/^/      /'; }
+        # 2g. protected history: every snapshot held there, nothing pruned there
+        REPP=$(gen rep "{\"name\": \"chkp\", \"fs\": \"zfs\", \"source\": \"$P1/data\", \"host\": \"localhost\", \"user\": \"root\", \"target\": \"$P2/rep/prot\", \"keep\": 2, \"schedule\": \"hourly\", \"protect\": true}" | local_remote)
+        printf '%s\n' "$REPP" > "$WORK/repp.sh"
+        for i in 1 2 3; do sleep 1.2; bash "$WORK/repp.sh" > "$WORK/p$i.log" 2>&1 || { bad "protected: run $i"; tail -n 4 "$WORK/p$i.log" | sed 's/^/      /'; }; done
+        NP=$(zfs list -H -t snapshot -o name -d 1 "$P2/rep/prot" 2>/dev/null | grep -c bmrep-)
+        NH=$(for s in $(zfs list -H -t snapshot -o name -d 1 "$P2/rep/prot" 2>/dev/null); do zfs holds -H "$s"; done | grep -c bm-keep)
+        [[ "$NP" == 3 && "$NH" == 3 ]] && ok "protected history: all 3 snapshots kept there, each held" || bad "protected history: $NP snapshot(s), $NH held (wanted 3 and 3)"
+        for s in $(zfs list -H -t snapshot -o name -d 1 "$P2/rep/prot" 2>/dev/null); do zfs release bm-keep "$s" 2>/dev/null; done
         # 2d. an encrypted dataset: sent raw — the copy stays encrypted, no key there
         head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WORK/key"
         if zfs create -o encryption=on -o keyformat=hex -o keylocation="file://$WORK/key" -o mountpoint="$WORK/zsec" "$P1/sec" 2>/dev/null; then

@@ -132,6 +132,10 @@
             if zfs:
                 cmd = ["sudo", "zpool", "create", "-f", "-o", "ashift=12", "-O", f"compression={v['comp']}",
                        "-O", "atime=off", "-O", "xattr=sa", "-O", "acltype=posixacl"]
+                # (only the features OpenZFS 2.1 knows: a rescue USB or an older system (Ubuntu 22.04, Debian 12's
+                # first releases) can still import the pool — the newest features stay off until you turn them on)
+                if Path("/usr/share/zfs/compatibility.d/openzfs-2.1-linux").exists():
+                    cmd += ["-o", "compatibility=openzfs-2.1-linux"]
                 if v["enc"]:
                     cmd += ["-O", "encryption=aes-256-gcm", "-O", "keyformat=passphrase", "-O", "keylocation=prompt"]
                 if v["mp"].strip():

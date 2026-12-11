@@ -74,7 +74,10 @@
             {"kind": "input", "id": "keep", "label": "Replication snapshots to keep on each side:", "value": "7"},
             {"kind": "checkbox", "id": "sudo", "value": fs == "btrfs",
              "label": "Use sudo on the other machine (Btrfs needs it; for ZFS, delegation is shown instead)"},
-        ]
+        ] + ([{"kind": "checkbox", "id": "protect", "value": False,
+               "label": "Protect the copy's history: this computer can only add to it — if this computer is ever "
+                        "hacked, it can't delete the backups there. The copy then keeps every snapshot: thin it on "
+                        "the other machine."}] if fs == "zfs" else [])
 
         def validate(v: dict) -> str | None:
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["name"].strip()):
@@ -87,6 +90,9 @@
                 return "Keep at least 2 (the last one is what the next run builds on)."
             if re.search(r"[\s'\"$`;|&]", v["source"] + v["target"]):
                 return "No spaces or quotes in the names, please."
+            if v.get("protect") and v.get("sudo"):
+                return ("Protecting the copy's history works through ZFS rights there — with sudo this computer would "
+                        "act as root there and could delete it after all. Untick one of them.")
             return None
 
         def go(v: dict | None) -> None:
@@ -96,7 +102,8 @@
             job = {"name": v["name"].strip(), "fs": fs, "source": v["source"].strip().rstrip("/"),
                    "user": h["user"], "host": h["host"], "port": int(h.get("port") or 22),
                    "key_file": os.path.expanduser(h["key_file"]), "target": v["target"].strip().rstrip("/"),
-                   "schedule": v["schedule"], "keep": int(v["keep"]), "remote_sudo": bool(v["sudo"])}
+                   "schedule": v["schedule"], "keep": int(v["keep"]), "remote_sudo": bool(v["sudo"]),
+                   **({"protect": True} if v.get("protect") else {})}
             if not self._prime_sudo():
                 return
 

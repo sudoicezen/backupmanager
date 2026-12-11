@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.161"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.162"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -381,7 +381,9 @@ def excl_text(items) -> str:
 # Format 7 (2026.12.10.161): from research into how these tools behave in real use — VM snapshot merges only
 # into the VM's own disk, restic 'keep all' on old versions, ZFS snapshots taken on the copy, raw sends of encrypted
 # data, tar archives finished under a temporary name, rsync's hidden deletion limit, alerts that fit Discord.
-SETTINGS_FORMAT = 7
+# Format 8 (2026.12.10.162): ZFS resume / bookmarks / protected history, restic weekly prune + lock waits, ssh
+# keep-alives, kept copies only where the storage can, outbox retries per service, rclone progress login.
+SETTINGS_FORMAT = 8
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -6747,11 +6749,25 @@ def _format_bytes(num_bytes: float) -> str:
     return f"{num_bytes:.2f}PB"
 
 
-def _query_rclone_rc_stats(rc_addr: str) -> dict | None:
+def _rc_login(pid_dir: Path) -> tuple[str, str] | None:
+    """The live-progress login a run made up for itself (in its environment — readable by its own user only)."""
+    try:
+        env = dict(x.split("=", 1) for x in (pid_dir / "environ").read_bytes().decode("utf-8", "replace").split("\0")
+                   if "=" in x)
+    except OSError:
+        return None
+    return (env["RCLONE_RC_USER"], env.get("RCLONE_RC_PASS", "")) if env.get("RCLONE_RC_USER") else None
+
+
+def _query_rclone_rc_stats(rc_addr: str, login: tuple[str, str] | None = None) -> dict | None:
     if not rc_addr:
         return None
     url = f"http://{rc_addr}/core/stats"
-    req = urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"})
+    hdr = {"Content-Type": "application/json"}
+    if login:
+        import base64
+        hdr["Authorization"] = "Basic " + base64.b64encode(f"{login[0]}:{login[1]}".encode()).decode()
+    req = urllib.request.Request(url, data=b"{}", headers=hdr)
     try:
         with urllib.request.urlopen(req, timeout=0.35) as resp:
             if resp.status == 200:
@@ -6858,7 +6874,7 @@ def get_active_sync_jobs() -> list[dict]:
         eta_str = "-"
         latest_activity = f"[{subcmd}] Checking files..."
 
-        rc_stats = _query_rclone_rc_stats(rc_addr)
+        rc_stats = _query_rclone_rc_stats(rc_addr, _rc_login(entry))
         if rc_stats:
             done_bytes = float(rc_stats.get("bytes") or 0)
             total_bytes = float(rc_stats.get("totalBytes") or 0)
@@ -7678,6 +7694,16 @@ bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole
     [[ "$P" == /* ]] && A="/"                  # (an absolute path on the remote stays absolute: nas:/srv/x)
     P="${P#/}"
     [[ -n "$P" && "$S" == *:* ]] || return 0
+    # (kept copies are moved there on the server — a kind of storage that can't move or copy on its own would fail
+    # every run instead: none kept there. Only when rclone said so — couldn't ask (a network blip): kept as always.
+    # The answer is remembered a week: asking connects to the server.)
+    local FC="$BISYNC_STATE_DIR/features-$(printf '%s' "$R" | md5sum | cut -c1-12)" FT
+    if [[ -f "$FC" && -n "$(find "$FC" -mmin -10080 2>/dev/null)" ]]; then FT=$(cat "$FC")
+    else
+        FT=$(rclone backend features "$R:" 2>/dev/null | grep -oE '"(Move|Copy)": *(true|false)' | tr -d ' ' | sort | paste -sd ' ')
+        [[ -n "$FT" ]] && printf '%s\n' "$FT" > "$FC" 2>/dev/null
+    fi
+    [[ "$FT" == '"Copy":false "Move":false' ]] && return 0
     D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
     printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
 }
@@ -7946,6 +7972,9 @@ sync_worker() {
         BISYNC_MARKER="$BISYNC_STATE_DIR/bisync_${PAIR_HASH}.init"
     fi
     RC_PORT=$((40000 + (16#${PAIR_HASH:0:6} % 20000)))
+    # (the live-progress port asks for a login made up for this run: other users of this computer can't read which
+    # files are being copied — backupmanager, running as you, reads it from the run's own environment)
+    export RCLONE_RC_USER=bm RCLONE_RC_PASS="$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
     local _n
     for _n in 1 2 3 4 5 6 7 8 9 10; do     # (something else on that port: rclone couldn't start - take the next free one)
         (exec 9<>"/dev/tcp/127.0.0.1/$RC_PORT") 2>/dev/null || break
@@ -7971,6 +8000,7 @@ sync_worker() {
             done < <(bm_net_mounts "$NS")
         done
         local OPTS=(
+            --ask-password=false     # (an encrypted rclone config: a clear "set RCLONE_CONFIG_PASS" error, not a hang)
             --transfers=4
             --checkers=16
             --timeout=1m
@@ -8014,14 +8044,18 @@ sync_worker() {
             # rsync: -a keeps permissions, times, links; "one-way" mirrors (--delete), "copy" never deletes.
             # The trailing slashes copy the folder's contents rather than the folder itself.
             # (--partial-dir: a transfer that's cut off never replaces the good copy with half a file)
-            local ROPTS=(-a --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
+            # (rsync before 3.2.4 splits a remote path with spaces in it unless told not to)
+            local RSV; RSV=$(rsync --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+            local ROPTS=(-a --timeout=600 --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
                          --exclude "*~" --exclude ".rsync-partial/" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+            # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
+            [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
             local NDEL=0
             if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
-                NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
+                NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
                 ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 ROPTS+=(--max-delete="$ALLOW_MAX")
@@ -8030,7 +8064,7 @@ sync_worker() {
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
-                rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
+                rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
                 # (rsync's exit code keeps only one reason: "files vanished" (24) hides "deletion limit reached" (25))
                 if [ $EXIT_CODE -eq 24 ] && grep -q "Deletions stopped due to --max-delete limit" "$RUN_LOG"; then
@@ -9147,6 +9181,11 @@ def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tupl
     if line is None and len(kept) == len(current.splitlines()):
         return True, "no cron entry"
     if line:
+        # (cron reads % in a command as "new line" — even inside quotes: a path with % in it would be cut there)
+        parts = line.split(None, 1 if line.startswith("@") else 5)
+        if len(parts) == (2 if line.startswith("@") else 6):
+            parts[-1] = re.sub(r"(?<!\\)%", r"\\%", parts[-1])
+            line = " ".join(parts)
         kept.append(f"{line} {tag}")
     text = "\n".join(kept).strip("\n")
     text = text + "\n" if text else ""
@@ -10951,9 +10990,13 @@ if [[ "$1" == "--prune-only" ]]; then
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+        RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
+        PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
+        PRC=0
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRC=1
         done
+        (( PRC )) && RC_ALL=1 || touch "$PF"     # (pruned now: the weekly one starts counting from here)
     done
     exit $RC_ALL
 fi
@@ -10989,6 +11032,13 @@ done
 OK_REPOS=()
 FAILED_REPOS=()
 WARN_NOTES=""
+# another restic working on the same repository (a check, another job's prune): waited for, up to 10 minutes,
+# instead of failing at once (restic 0.16+)
+RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
+# a folder or repository on a Samba / Windows share: restic's own advice for its "interrupted system call" errors
+for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
+    [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
+done
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     if [[ "${{ENABLED[$i]:-1}}" != 1 ]]; then
         log_line "Skipping ${{REPOS[$i]}} — switched off (backupmanager › ✏️ Edit)"
@@ -11030,7 +11080,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             log_line "Left out (a network / cloud mount, not this computer's files): $M"
             NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
-        restic backup "${{SOURCE_DIRS[@]}}" \\
+        restic "${{RL[@]}}" backup "${{SOURCE_DIRS[@]}}" \\
             --exclude ".sync" --exclude "{CRUMB_NAME}" --exclude-caches "${{NETX[@]}}" \\
 {exclude_flags}            --tag "backupmanager" \\
             --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
@@ -11063,15 +11113,22 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     PSEG=1
     PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
+    # which snapshots to keep: every run; freeing their space (prune — reads and rewrites the repository's packs:
+    # slow, and on cloud storage it costs downloads): once a week
+    PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
+    PRUNE=(--prune); [[ -f "$PF" && -n "$(find "$PF" -mmin -10080 2>/dev/null)" ]] && PRUNE=()
     for T in $PT; do
-        restic forget --prune \\
+        restic "${{RL[@]}}" forget "${{PRUNE[@]}}" \\
             --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags \\
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
             --keep-monthly "$(bm_k "$KM")" \\
             --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
-    if (( PRUNE_RC != 0 )) && tail -n +"$PSEG" "$RUN_LOG" | grep -qiE 'already locked|repository is locked'; then
+    # (only when no other restic runs on this computer: restic counts a lock as stale when it can't signal its
+    # process — another user's or root's restic, still working, would look stale too)
+    if (( PRUNE_RC != 0 )) && tail -n +"$PSEG" "$RUN_LOG" | grep -qiE 'already locked|repository is locked' && \\
+            ! pgrep -x restic >/dev/null; then
         # a lock left by a run that was killed blocks every prune from now on (the repository just grows): only when
         # it's in the way, restic unlock removes STALE locks (a run that's still going keeps its lock) - then once more
         log_line "A lock is in the way of removing old snapshots - removing stale locks and trying again"
@@ -11079,11 +11136,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         PRUNE_RC=0
         PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
         for T in $PT; do
-            restic forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
+            restic "${{RL[@]}}" forget "${{PRUNE[@]}}" --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
                 --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done
     fi
+    (( PRUNE_RC == 0 && ${{#PRUNE[@]}} )) && [[ -n "$PT" ]] && touch "$PF"
     if (( PRUNE_RC != 0 )); then
         log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: old snapshots weren't removed (retention failed: $(bm_why "$RUN_LOG" "$PSEG")) - it keeps growing until that's fixed"
@@ -11748,7 +11806,9 @@ PREFIXES=({_bash_array(prefixes)})   # archive names per repository: <prefix>-<d
 KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly, per repository
 N_REPOS=${{#REPOS[@]}}
 # Never block on interactive questions inside a timer.
-export BORG_RSH="ssh -o BatchMode=yes"
+# (a connection that dies mid-run is noticed within ~3 minutes — else the run hangs forever, holding its lock,
+# and every later run is skipped)
+export BORG_RSH="ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
 export BORG_RELOCATED_REPO_ACCESS_IS_OK=yes
 KEEP_DAILY={int(job.get('keep_daily', 7))}
 KEEP_WEEKLY={int(job.get('keep_weekly', 4))}
@@ -11789,7 +11849,9 @@ repo_ready() {{
 backup_current() {{
     local NETX=() M
     while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
-    borg create --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
+    # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
+    # after borg's default of one second)
+    borg create --lock-wait 600 --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
         --exclude "*/.sync" --exclude "*/{CRUMB_NAME}" \\
 {exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
@@ -11802,11 +11864,11 @@ backup_current() {{
 prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
     log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY, yearly=${{KEEP_YEARLY:-0}})..."
-    borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
+    borg prune --lock-wait 600 --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
         --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" \\
         --keep-yearly "${{KEEP_YEARLY:-0}}" >>"$RUN_LOG" 2>&1
     local RC=$?
-    borg compact "$BORG_REPO" >>"$RUN_LOG" 2>&1
+    borg compact --lock-wait 600 "$BORG_REPO" >>"$RUN_LOG" 2>&1
     return $RC
 }}
 
@@ -12007,16 +12069,19 @@ decompressor() {{
         *) echo "cat" ;;
     esac
 }}
+# (the password isn't kept in gpg's agent cache afterwards — a restore test right after must prove the password,
+# not the cache; gpg 2.2.7+)
+BM_GPG_NC=$(gpg --dump-options 2>/dev/null | grep -qx -- --no-symkey-cache && echo --no-symkey-cache)
 encrypt_stream() {{
     if [[ "$ENCRYPT" == "1" ]]; then
-        gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" --symmetric --cipher-algo AES256 -o -
+        gpg --batch $BM_GPG_NC --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" --symmetric --cipher-algo AES256 -o -
     else
         cat
     fi
 }}
 decrypt_stream() {{
     if [[ "$1" == *.gpg ]]; then
-        gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" -d
+        gpg --batch $BM_GPG_NC --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" -d
     else
         cat
     fi
@@ -13978,14 +14043,44 @@ fail() {{
 echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
 """
     if job["fs"] == "zfs":
-        body = f"""zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
+        protect = bool(job.get("protect"))
+        uh = (job.get('user') + '@' if job.get('user') else '') + job['host']
+        recv_f = "" if protect else " -F"
+        if protect:
+            keep_there = f"""# (history protected: every snapshot that arrives is held there — this computer may add holds but not release
+# them, so nothing from here (a hacked computer either) can delete the copy's history. Thinning it is done there.)
+"${{R[@]}}" "{rs}zfs hold bm-keep $DST@$NOW" || echo "(couldn't hold $DST@$NOW on {job['host']} — is 'hold' allowed there?)"
+"${{R[@]}}" "for s in \\$(zfs list -H -t snapshot -o name -d 1 $DST | grep '@{REP_PREFIX}-'); do zfs holds -H \\"\\$s\\" | grep -q bm-keep || {rs}zfs hold bm-keep \\"\\$s\\"; done" 2>/dev/null
+echo "(history protected: the copy on {job['host']} keeps every snapshot — thin it there when it grows)"
+"""
+        else:
+            keep_there = f"""# keep the newest $KEEP there too (never the one just sent)
+"${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
+    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || echo "(couldn't prune on {job['host']})"
+"""
+        body = f"""# a transfer cut off last time (a network drop): carried on from where it stopped instead of starting over (-s keeps
+# what arrived). Done before this run's snapshot: a resume that fails again ends the run, keeping what arrived (and
+# leaving no new snapshot behind); only a part that can't be resumed at all (its snapshot gone here) is thrown away.
+TOKEN=$("${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>/dev/null)
+if [ -n "$TOKEN" ] && [ "$TOKEN" != - ]; then
+    if zfs send -nt "$TOKEN" >/dev/null 2>&1; then
+        echo "resuming the transfer that was cut off last time"
+        zfs send -t "$TOKEN" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || fail "resuming the transfer failed again - what arrived is kept, the next run carries on"
+        echo "resumed and finished"
+    else
+        {('fail "a transfer cut off last time can no longer be resumed (its snapshot is gone here). The copy is protected, so it is not thrown away from here: on ' + job['host'] + ' run zfs receive -A $DST, then run again"') if protect else ('echo "(the transfer cut off last time can no longer be resumed — that part is thrown away and sent again)"; "${R[@]}" "' + rs + 'zfs receive -A $DST" >/dev/null 2>&1')}
+    fi
+fi
+zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
 SNAP_MADE="$SRC@$NOW"
 # the newest replication snapshot that is on BOTH machines (not just the newest there: a rollback here removes the
-# newer ones on this side, and that's no reason to give up — or to throw the copy there away)
-LAST=""
+# newer ones on this side, and that's no reason to give up — or to throw the copy there away). A snapshot here that
+# was deleted still counts through its bookmark (a tiny marker kept after each run): the copy carries on from it.
+LAST=""; FROM=""
 for S in $("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
            sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tac); do
-    zfs list -H "$SRC@$S" >/dev/null 2>&1 && {{ LAST="$S"; break; }}
+    if zfs list -H "$SRC@$S" >/dev/null 2>&1; then LAST="$S"; FROM="$SRC@$S"; break
+    elif zfs list -H -t bookmark "$SRC#$S" >/dev/null 2>&1; then LAST="$S"; FROM="$SRC#$S"; break; fi
 done
 NEWEST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
          sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
@@ -13999,30 +14094,35 @@ ENC=$(zfs get -H -o value encryption "$SRC" 2>/dev/null)
 if [ -n "$ENC" ] && [ "$ENC" != off ] && [ "$ENC" != - ]; then
     if [ -z "$LAST" ] || [ "$("${{R[@]}}" "zfs get -H -o value encryptionroot $DST" 2>/dev/null)" = "$DST" ]; then RAW=-w; fi
 fi
+# a send that failed but left a resumable part there: this run's snapshot stays (the next run resumes from it)
+keep_partial() {{ "${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>/dev/null | grep -qv '^-$' && SNAP_MADE=""; }}
 if [ -n "$OTHER" ]; then
-    fail "the copy on {job['host']} has snapshots taken there after the last replication ($OTHER). Replicating would delete them. The copy's history comes from this side: stop taking snapshots of $DST there (or keep them somewhere else), then remove them - ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - and run again"
+    fail "the copy on {job['host']} has snapshots taken there after the last replication ($OTHER). Replicating would delete them. The copy's history comes from this side: stop taking snapshots of $DST there (or keep them somewhere else), then remove them - ssh {uh} {rs}zfs rollback -r $DST@$LAST - and run again"
 elif [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
     # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
     # behind your back
-    fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - then run again"
+    fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {uh} {rs}zfs rollback -r $DST@$LAST - then run again"
 elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
+    [[ "$FROM" == *#* ]] && echo "(from the bookmark of $LAST — that snapshot was deleted here)"
     # (-i: only the replication snapshots go across — other snapshots here would pile up there, never pruned)
-    zfs send ${{RAW:--c}} -i "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
+    zfs send ${{RAW:--c}} -i "$FROM" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u{recv_f} $DST" || {{ keep_partial; fail "send/receive failed{' (history protected: was the copy changed there? set readonly=on on it)' if protect else ''}"; }}
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
     fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
 else
     echo "first run: full copy of $SRC@$NOW"
     [ -n "$RAW" ] && echo "(encrypted: sent as it is — the copy stays encrypted and needs no key there)"
-    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
+    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || {{ keep_partial; fail "the first full send failed"; }}
 fi
 SNAP_MADE=""   # it's there now: the base for the next run
-# keep the newest $KEEP on both sides (never the one just sent)
+# its bookmark: if this snapshot is deleted here later (by hand, another tool), the next run still carries on from it
+zfs bookmark "$SRC@$NOW" "$SRC#$NOW" 2>/dev/null || true
+# keep the newest $KEEP here (never the one just sent), and their bookmarks
 zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
     while read -r s; do zfs destroy "$s"; done
-"${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
-    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || echo "(couldn't prune on {job['host']})"
-"""
+zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{REP_PREFIX}-" | head -n -"$KEEP" | \\
+    while read -r s; do zfs destroy "$s"; done
+{keep_there}"""
     else:
         body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
 {ROOT_DIR_GUARD_BASH}
@@ -14051,6 +14151,8 @@ if [ -n "$PREV" ]; then
         echo "incremental failed - trying a full copy of $NOW instead"
         "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
         btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+        # (it worked — but a whole copy each time costs time and space there, and points at a problem there: said)
+        bm_outbox "⚠️ Replication {job['name']}: sent as a full copy" 15105570 "The incremental send to {job['host']} failed, so $NOW went across whole. If it keeps happening, the base there was changed or damaged (a received snapshot made writable?) - see the replication log."
     fi
 else
     echo "full copy of $NOW"
@@ -14075,6 +14177,13 @@ def rep_remote_prep(job: dict) -> str:
     u = job["user"]
     if job["fs"] == "zfs":
         parent = job["target"].rsplit("/", 1)[0] if "/" in job["target"] else job["target"]
+        if job.get("protect"):
+            # (no destroy / rollback / release: it can add snapshots and hold them, never remove one)
+            return (f"On {job['host']}, once — let {u} only ADD to {parent} (no deleting, no releasing holds):\n"
+                    f"    sudo zfs allow {u} create,mount,receive,hold {parent}\n"
+                    f"(The pool there must exist; {job['target']} itself is created by the first run. Every snapshot "
+                    "that arrives is held, so the copy keeps them all. To thin them there, as root on that machine: "
+                    f"zfs release bm-keep {job['target']}@SNAPSHOT, then zfs destroy {job['target']}@SNAPSHOT.)")
         return (f"On {job['host']}, once — let {u} receive into {parent} without sudo (ZFS delegation):\n"
                 f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release,rollback {parent}\n"
                 f"(The pool there must exist; {job['target']} itself is created by the first run.)")
@@ -19712,7 +19821,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
         elif kind == "borg":
             benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
-                    f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
+                    f"BORG_RSH='ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
             body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg", repo_expr=q(repo)))
             cmd = f"{benv} borg check" + (" --verify-data" if c.get("thorough") else "")
         elif kind == "kopia":
@@ -20420,7 +20529,7 @@ def checkin_send(mode: str, source: str, name: str) -> None:
 def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
                        is_success_event: bool = False, source: str = "", detail: str = "",
                        report: dict | None = None, webhook: str | None = None, color: int | None = None,
-                       extras: bool = True) -> list[str]:
+                       extras: bool = True, only: set | None = None) -> list[str]:
     """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
     backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived.
     webhook: the Discord channel to use (None = the default one); color: the Discord colour (else red / green);
@@ -20456,7 +20565,10 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             urllib.request.urlopen(req, timeout=20).read()
         report["sent"] += 1
 
-    if discord and hook and hook.startswith("https://"):
+    def want(ch: str) -> bool:   # (only: a note tried again — just the services it didn't reach before)
+        return only is None or ch in only
+
+    if want("Discord") and discord and hook and hook.startswith("https://"):
         try:
             post(hook, json.dumps(tag_payload(
                 {"embeds": [{"title": title, "description": text[:3800],
@@ -20466,7 +20578,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             errors.append(f"Discord: {e}")
     if not extras:
         return errors
-    if cfg.get("ntfy_url"):
+    if want("ntfy") and cfg.get("ntfy_url"):
         try:
             import base64     # (a title with emoji / accents: encoded, not stripped — RFC 2047, which ntfy reads)
             h = {"Title": "=?UTF-8?B?" + base64.b64encode(tagged.encode()).decode() + "?=",
@@ -20476,7 +20588,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             post(cfg["ntfy_url"], text.encode()[:3900].decode("utf-8", "ignore").encode(), h)   # (longer: an attachment)
         except Exception as e:
             errors.append(f"ntfy: {e}")
-    if cfg.get("gotify_url") and sec.get("gotify_token"):
+    if want("Gotify") and cfg.get("gotify_url") and sec.get("gotify_token"):
         try:
             # (the token in a header, not the address: addresses end up in web servers' access logs)
             post(cfg["gotify_url"].rstrip("/") + "/message",
@@ -20485,7 +20597,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                  {"Content-Type": "application/json", "X-Gotify-Key": sec["gotify_token"]})
         except Exception as e:
             errors.append(f"Gotify: {e}")
-    if cfg.get("email_to") and cfg.get("smtp_host"):
+    if want("email") and cfg.get("email_to") and cfg.get("smtp_host"):
         try:
             import smtplib
             from email.message import EmailMessage
@@ -20514,7 +20626,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 srv.close()
         except Exception as e:
             errors.append(f"email: {e}")
-    if sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
+    if want("Webhook") and sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
         try:
             post(sec["webhook_url"], json.dumps({
                 "title": title, "text": text, "ok": ok, "status": "ok" if ok else "problem", "source": source,
@@ -20522,7 +20634,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 "app": "backupmanager", "version": APP_VERSION}).encode(), {"Content-Type": "application/json"})
         except Exception as e:
             errors.append(f"Webhook: {e}")
-    if sec.get("apprise_urls"):
+    if want("Apprise") and sec.get("apprise_urls"):
         if not shutil.which("apprise"):
             errors.append("Apprise: not installed (pip install apprise, or your package manager)")
         else:
@@ -20544,7 +20656,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 if cf:
                     with contextlib.suppress(OSError):
                         os.unlink(cf)
-    if cfg.get("desktop") and shutil.which("notify-send"):
+    if want("desktop") and cfg.get("desktop") and shutil.which("notify-send"):
         # a desktop notification — nothing to set up. Sent from a timer or root's outbox (no desktop session of its
         # own): through your session's message bus, if you're logged in (if not, the other services still get it)
         env = dict(os.environ)
@@ -20617,9 +20729,12 @@ def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | N
     return "@@T@@"
 
 
-def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
+def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set | None = None,
+                        left: list | None = None, retry: dict | None = None) -> bool:
     """Send one note on. True = done with it (sent, or nothing to send to). checkin=False: its check-in was done on
-    an earlier try (a ping sent again a minute later could undo a newer one)."""
+    an earlier try (a ping sent again a minute later could undo a newer one). left: filled with the services it
+    didn't reach while others got it (tried again later, those only); only: send to just those (a retry).
+    retry: in — the title and kind the first try sent (a "✅ Recovered" stays one); out — filled for the next try."""
     job = _outbox_job(state, str(note.get("kind", "")), str(note.get("job", "")))
     host = socket.gethostname()
     if checkin and note.get("checkin") in ("ok", "fail"):
@@ -20641,13 +20756,17 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     # repeats (the same rule as your own jobs' scripts): a failure alerts once, then hourly "still failing" (or not
     # again, or every time — the job's setting); when it works again, one "✅ Recovered"
     # (a sync's script applied the rule already; a warning goes as it is)
-    ruled = str(note.get("kind")) != "sync" and color in (COLOR_OK, 15158332)
+    ruled = str(note.get("kind")) != "sync" and color in (COLOR_OK, 15158332) and only is None
     gate = _alert_gate(gkey, policy, ok, commit=False) if ruled else "@@T@@"
     if gate is None:
         _alert_gate(gkey, policy, ok)        # (counted as a repeat that wasn't sent)
         return True
     force = gate.startswith("✅ Recovered") or title.startswith("✅ Recovered")
     title = gate.replace("@@T@@", title)
+    if only is not None and retry and retry.get("title"):
+        title, force = str(retry["title"]), bool(retry.get("force"))
+    if retry is not None:
+        retry.update(title=title, force=force)
     hook = job_webhook(state, job) if job is not None else default_webhook(state)
     levels = notify_cfg(state).get("discord_levels")   # (an empty list: every kind switched off — none sent)
     if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels) and not force:
@@ -20656,7 +20775,10 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok and not force,
                                 source=str(note.get("source") or "backupmanager"),
                                 detail=f"{note.get('job') or host} on {host}", report=rep, webhook=hook or "",
-                                color=color, extras=job_extras(state, job) if job is not None else True)
+                                color=color, extras=job_extras(state, job) if job is not None else True, only=only)
+    if left is not None and rep.get("sent") and errors:
+        # (a popup that couldn't show — nobody logged in — isn't tried again later: it'd pop up out of the blue)
+        left.extend(sorted({e.split(":", 1)[0] for e in errors} - {"desktop"}))
     if ruled and (rep.get("sent") or not errors):
         _alert_gate(gkey, policy, ok)        # (it went out: now it counts)
     return bool(rep.get("sent")) or not errors
@@ -20685,13 +20807,14 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
         if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
             raw = {"done": raw, "ck": dict(raw)}
         done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
+        part = dict(raw.get("part") or {})   # note → the services it hasn't reached yet (others got it)
         started = time.monotonic()
 
         def save() -> None:   # after every note: a delivery stopped half-way never sends what it already sent
             try:
                 fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
                 with os.fdopen(fd, "w") as fh:
-                    json.dump({"done": done, "ck": ck}, fh)
+                    json.dump({"done": done, "ck": ck, "part": part}, fh)
                 os.replace(tmp, OUTBOX_SEEN)
             except OSError:
                 pass
@@ -20718,11 +20841,24 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                 if not isinstance(note, dict):
                     done[f.name] = now
                     continue
+                left: list = []
+                pv = part.get(f.name)
+                if isinstance(pv, list):          # (the first form of this: just the services)
+                    pv = {"svc": pv}
+                retry = dict(pv or {})
                 try:
-                    ok = deliver_outbox_note(state, note, checkin=f.name not in ck)
+                    ok = deliver_outbox_note(state, note, checkin=f.name not in ck,
+                                             only=set(pv["svc"]) if pv and pv.get("svc") else None, left=left,
+                                             retry=retry)
                 except Exception:  # noqa: BLE001
                     ok = False
                 ck[f.name] = now
+                if ok and left:      # (some services got it, some didn't: those are tried again, they alone —
+                    # with the title it went out with: a "✅ Recovered" stays one)
+                    part[f.name] = {"svc": left, "title": retry.get("title"), "force": retry.get("force")}
+                    ok = False
+                elif ok:
+                    part.pop(f.name, None)
                 if ok:
                     done[f.name] = now
                     n += 1
@@ -20744,6 +20880,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
             done.pop(k)
         for k in [k for k in ck if k not in names]:
             ck.pop(k)
+        for k in [k for k in part if k not in names or k in done]:
+            part.pop(k)
         save()
         return n
     finally:
@@ -21213,7 +21351,11 @@ Ways to get there, from simplest:
 4. An offline copy
    A USB disk you plug in now and then, back up to, and unplug (rotate two). Nothing on the network can touch it.
 
-5. Snapshots on the backup server
+5. ZFS replication with a protected history
+   Tick "Protect the copy's history" on a new replication: the other machine only lets this one add snapshots
+   (they're held there), never delete them. Thin them on that machine.
+
+6. Snapshots on the backup server
    ZFS or Btrfs snapshots taken by the backup server itself (not by this computer) protect even a repository
    this computer can write to.
 """
@@ -21267,6 +21409,15 @@ def ransom_report(state: dict) -> list[dict]:
                 rows.append({"grade": "❌" if g != "✅" else g, "job": j.get("label") or j["id"], "engine": "sync",
                              "kind": "sync", "repo": d, "why": why + " — and a mirror copies damage across",
                              "jobref": j})
+    for j in state.get("replications", []):
+        if j.get("fs") != "zfs":
+            continue
+        prot = bool(j.get("protect"))
+        rows.append({"grade": "✅" if prot else "🟡", "job": j["name"], "engine": "replication", "kind": "rep",
+                     "repo": f"{j['host']}:{j['target']}", "jobref": j,
+                     "why": ("history protected: this computer can add snapshots there, not delete them" if prot else
+                             "this computer may delete snapshots on the copy (to thin them) — a new replication with "
+                             "\"Protect the copy's history\" ticked can't")})
     return rows
 
 
@@ -21382,7 +21533,12 @@ def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, 
     """A monthly scrub of a ZFS pool / Btrfs filesystem (installed as root): (unit base name, service, timer).
     `esc` is the target as `systemd-escape -p` wrote it (Btrfs mount points) — the pool name for ZFS."""
     base = f"{DISK_HEALTH_UNIT}-scrub-{kind}-{esc}"
-    cmd = (f"{root_tool('zpool')} scrub {shlex.quote(target)}" if kind == "zfs" else
+    # (-w is OpenZFS 2.0+: an older one starts it without waiting)
+    # (ZFS: -w waits until it's done, so the unit shows it running and its low priority applies; one already running
+    # — another schedule's, or yours — is fine, not a failure)
+    zp = root_tool('zpool')
+    cmd = (f"/bin/sh -c {shlex.quote(f'{zp} scrub -w {shlex.quote(target)} || {zp} scrub {shlex.quote(target)} || {zp} status {shlex.quote(target)} | grep -q "scrub in progress"')}"
+           if kind == "zfs" else
            f"{root_tool('btrfs')} scrub start -B {shlex.quote(target)}")
     pct = lambda s: s.replace("%", "%%")       # systemd reads % as a placeholder
     svc = (f"[Unit]\nDescription=backupmanager: scrub {pct(name)}\n\n[Service]\nType=oneshot\nNice=19\n"
@@ -21426,6 +21582,10 @@ if command -v btrfs >/dev/null; then
     for m in $(findmnt -rn -t btrfs -o TARGET | sort -u); do
         E=$(btrfs device stats "$m" 2>/dev/null | awk '$2!=0')
         [ -n "$E" ] && MSG+=("⚠️ Btrfs $m has errors: $(head -n 4 <<< "$E")")
+        # data kept two ways at once (e.g. RAID1 and single): written while a disk was missing — those parts have
+        # one copy only until converted back
+        MIX=$(btrfs filesystem df "$m" 2>/dev/null | awk -F'[,:]' '/^(Data|Metadata)/ && $0 !~ /used=0\\.00/ {{print $1}}' | sort | uniq -d | paste -sd ' ')
+        [ -n "$MIX" ] && MSG+=("⚠️ Btrfs $m: some $MIX is stored with a different layout than the rest (written while a disk was missing?) - convert it back: btrfs balance start -dconvert=raid1,soft -mconvert=raid1,soft $m (use your layout)")
     done
 fi
 SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
@@ -44450,7 +44610,10 @@ class BackupManagerApp(App):
             {"kind": "input", "id": "keep", "label": "Replication snapshots to keep on each side:", "value": "7"},
             {"kind": "checkbox", "id": "sudo", "value": fs == "btrfs",
              "label": "Use sudo on the other machine (Btrfs needs it; for ZFS, delegation is shown instead)"},
-        ]
+        ] + ([{"kind": "checkbox", "id": "protect", "value": False,
+               "label": "Protect the copy's history: this computer can only add to it — if this computer is ever "
+                        "hacked, it can't delete the backups there. The copy then keeps every snapshot: thin it on "
+                        "the other machine."}] if fs == "zfs" else [])
 
         def validate(v: dict) -> str | None:
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["name"].strip()):
@@ -44463,6 +44626,9 @@ class BackupManagerApp(App):
                 return "Keep at least 2 (the last one is what the next run builds on)."
             if re.search(r"[\s'\"$`;|&]", v["source"] + v["target"]):
                 return "No spaces or quotes in the names, please."
+            if v.get("protect") and v.get("sudo"):
+                return ("Protecting the copy's history works through ZFS rights there — with sudo this computer would "
+                        "act as root there and could delete it after all. Untick one of them.")
             return None
 
         def go(v: dict | None) -> None:
@@ -44472,7 +44638,8 @@ class BackupManagerApp(App):
             job = {"name": v["name"].strip(), "fs": fs, "source": v["source"].strip().rstrip("/"),
                    "user": h["user"], "host": h["host"], "port": int(h.get("port") or 22),
                    "key_file": os.path.expanduser(h["key_file"]), "target": v["target"].strip().rstrip("/"),
-                   "schedule": v["schedule"], "keep": int(v["keep"]), "remote_sudo": bool(v["sudo"])}
+                   "schedule": v["schedule"], "keep": int(v["keep"]), "remote_sudo": bool(v["sudo"]),
+                   **({"protect": True} if v.get("protect") else {})}
             if not self._prime_sudo():
                 return
 
@@ -49843,6 +50010,10 @@ class BackupManagerApp(App):
             if zfs:
                 cmd = ["sudo", "zpool", "create", "-f", "-o", "ashift=12", "-O", f"compression={v['comp']}",
                        "-O", "atime=off", "-O", "xattr=sa", "-O", "acltype=posixacl"]
+                # (only the features OpenZFS 2.1 knows: a rescue USB or an older system (Ubuntu 22.04, Debian 12's
+                # first releases) can still import the pool — the newest features stay off until you turn them on)
+                if Path("/usr/share/zfs/compatibility.d/openzfs-2.1-linux").exists():
+                    cmd += ["-o", "compatibility=openzfs-2.1-linux"]
                 if v["enc"]:
                     cmd += ["-O", "encryption=aes-256-gcm", "-O", "keyformat=passphrase", "-O", "keylocation=prompt"]
                 if v["mp"].strip():
@@ -54538,7 +54709,8 @@ class BackupManagerApp(App):
         self.set_status(f"⏳ {what}: {src} ⇢ {dst} (see Active Running Sync Jobs below; log: {log_file})")
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, "RCLONE_RC_USER": "bm", "RCLONE_RC_PASS": secrets.token_hex(12)}
             )
             self.refresh_active_jobs_table()
             _, stderr = await proc.communicate()

@@ -112,7 +112,7 @@ def checkin_send(mode: str, source: str, name: str) -> None:
 def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
                        is_success_event: bool = False, source: str = "", detail: str = "",
                        report: dict | None = None, webhook: str | None = None, color: int | None = None,
-                       extras: bool = True) -> list[str]:
+                       extras: bool = True, only: set | None = None) -> list[str]:
     """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
     backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived.
     webhook: the Discord channel to use (None = the default one); color: the Discord colour (else red / green);
@@ -148,7 +148,10 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             urllib.request.urlopen(req, timeout=20).read()
         report["sent"] += 1
 
-    if discord and hook and hook.startswith("https://"):
+    def want(ch: str) -> bool:   # (only: a note tried again — just the services it didn't reach before)
+        return only is None or ch in only
+
+    if want("Discord") and discord and hook and hook.startswith("https://"):
         try:
             post(hook, json.dumps(tag_payload(
                 {"embeds": [{"title": title, "description": text[:3800],
@@ -158,7 +161,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             errors.append(f"Discord: {e}")
     if not extras:
         return errors
-    if cfg.get("ntfy_url"):
+    if want("ntfy") and cfg.get("ntfy_url"):
         try:
             import base64     # (a title with emoji / accents: encoded, not stripped — RFC 2047, which ntfy reads)
             h = {"Title": "=?UTF-8?B?" + base64.b64encode(tagged.encode()).decode() + "?=",
@@ -168,7 +171,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             post(cfg["ntfy_url"], text.encode()[:3900].decode("utf-8", "ignore").encode(), h)   # (longer: an attachment)
         except Exception as e:
             errors.append(f"ntfy: {e}")
-    if cfg.get("gotify_url") and sec.get("gotify_token"):
+    if want("Gotify") and cfg.get("gotify_url") and sec.get("gotify_token"):
         try:
             # (the token in a header, not the address: addresses end up in web servers' access logs)
             post(cfg["gotify_url"].rstrip("/") + "/message",
@@ -177,7 +180,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                  {"Content-Type": "application/json", "X-Gotify-Key": sec["gotify_token"]})
         except Exception as e:
             errors.append(f"Gotify: {e}")
-    if cfg.get("email_to") and cfg.get("smtp_host"):
+    if want("email") and cfg.get("email_to") and cfg.get("smtp_host"):
         try:
             import smtplib
             from email.message import EmailMessage
@@ -206,7 +209,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 srv.close()
         except Exception as e:
             errors.append(f"email: {e}")
-    if sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
+    if want("Webhook") and sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
         try:
             post(sec["webhook_url"], json.dumps({
                 "title": title, "text": text, "ok": ok, "status": "ok" if ok else "problem", "source": source,
@@ -214,7 +217,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 "app": "backupmanager", "version": APP_VERSION}).encode(), {"Content-Type": "application/json"})
         except Exception as e:
             errors.append(f"Webhook: {e}")
-    if sec.get("apprise_urls"):
+    if want("Apprise") and sec.get("apprise_urls"):
         if not shutil.which("apprise"):
             errors.append("Apprise: not installed (pip install apprise, or your package manager)")
         else:
@@ -236,7 +239,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 if cf:
                     with contextlib.suppress(OSError):
                         os.unlink(cf)
-    if cfg.get("desktop") and shutil.which("notify-send"):
+    if want("desktop") and cfg.get("desktop") and shutil.which("notify-send"):
         # a desktop notification — nothing to set up. Sent from a timer or root's outbox (no desktop session of its
         # own): through your session's message bus, if you're logged in (if not, the other services still get it)
         env = dict(os.environ)
@@ -309,9 +312,12 @@ def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | N
     return "@@T@@"
 
 
-def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
+def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set | None = None,
+                        left: list | None = None, retry: dict | None = None) -> bool:
     """Send one note on. True = done with it (sent, or nothing to send to). checkin=False: its check-in was done on
-    an earlier try (a ping sent again a minute later could undo a newer one)."""
+    an earlier try (a ping sent again a minute later could undo a newer one). left: filled with the services it
+    didn't reach while others got it (tried again later, those only); only: send to just those (a retry).
+    retry: in — the title and kind the first try sent (a "✅ Recovered" stays one); out — filled for the next try."""
     job = _outbox_job(state, str(note.get("kind", "")), str(note.get("job", "")))
     host = socket.gethostname()
     if checkin and note.get("checkin") in ("ok", "fail"):
@@ -333,13 +339,17 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     # repeats (the same rule as your own jobs' scripts): a failure alerts once, then hourly "still failing" (or not
     # again, or every time — the job's setting); when it works again, one "✅ Recovered"
     # (a sync's script applied the rule already; a warning goes as it is)
-    ruled = str(note.get("kind")) != "sync" and color in (COLOR_OK, 15158332)
+    ruled = str(note.get("kind")) != "sync" and color in (COLOR_OK, 15158332) and only is None
     gate = _alert_gate(gkey, policy, ok, commit=False) if ruled else "@@T@@"
     if gate is None:
         _alert_gate(gkey, policy, ok)        # (counted as a repeat that wasn't sent)
         return True
     force = gate.startswith("✅ Recovered") or title.startswith("✅ Recovered")
     title = gate.replace("@@T@@", title)
+    if only is not None and retry and retry.get("title"):
+        title, force = str(retry["title"]), bool(retry.get("force"))
+    if retry is not None:
+        retry.update(title=title, force=force)
     hook = job_webhook(state, job) if job is not None else default_webhook(state)
     levels = notify_cfg(state).get("discord_levels")   # (an empty list: every kind switched off — none sent)
     if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels) and not force:
@@ -348,7 +358,10 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok and not force,
                                 source=str(note.get("source") or "backupmanager"),
                                 detail=f"{note.get('job') or host} on {host}", report=rep, webhook=hook or "",
-                                color=color, extras=job_extras(state, job) if job is not None else True)
+                                color=color, extras=job_extras(state, job) if job is not None else True, only=only)
+    if left is not None and rep.get("sent") and errors:
+        # (a popup that couldn't show — nobody logged in — isn't tried again later: it'd pop up out of the blue)
+        left.extend(sorted({e.split(":", 1)[0] for e in errors} - {"desktop"}))
     if ruled and (rep.get("sent") or not errors):
         _alert_gate(gkey, policy, ok)        # (it went out: now it counts)
     return bool(rep.get("sent")) or not errors
@@ -377,13 +390,14 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
         if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
             raw = {"done": raw, "ck": dict(raw)}
         done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
+        part = dict(raw.get("part") or {})   # note → the services it hasn't reached yet (others got it)
         started = time.monotonic()
 
         def save() -> None:   # after every note: a delivery stopped half-way never sends what it already sent
             try:
                 fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
                 with os.fdopen(fd, "w") as fh:
-                    json.dump({"done": done, "ck": ck}, fh)
+                    json.dump({"done": done, "ck": ck, "part": part}, fh)
                 os.replace(tmp, OUTBOX_SEEN)
             except OSError:
                 pass
@@ -410,11 +424,24 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                 if not isinstance(note, dict):
                     done[f.name] = now
                     continue
+                left: list = []
+                pv = part.get(f.name)
+                if isinstance(pv, list):          # (the first form of this: just the services)
+                    pv = {"svc": pv}
+                retry = dict(pv or {})
                 try:
-                    ok = deliver_outbox_note(state, note, checkin=f.name not in ck)
+                    ok = deliver_outbox_note(state, note, checkin=f.name not in ck,
+                                             only=set(pv["svc"]) if pv and pv.get("svc") else None, left=left,
+                                             retry=retry)
                 except Exception:  # noqa: BLE001
                     ok = False
                 ck[f.name] = now
+                if ok and left:      # (some services got it, some didn't: those are tried again, they alone —
+                    # with the title it went out with: a "✅ Recovered" stays one)
+                    part[f.name] = {"svc": left, "title": retry.get("title"), "force": retry.get("force")}
+                    ok = False
+                elif ok:
+                    part.pop(f.name, None)
                 if ok:
                     done[f.name] = now
                     n += 1
@@ -436,6 +463,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
             done.pop(k)
         for k in [k for k in ck if k not in names]:
             ck.pop(k)
+        for k in [k for k in part if k not in names or k in done]:
+            part.pop(k)
         save()
         return n
     finally:

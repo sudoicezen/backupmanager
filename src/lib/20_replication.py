@@ -39,14 +39,44 @@ fail() {{
 echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
 """
     if job["fs"] == "zfs":
-        body = f"""zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
+        protect = bool(job.get("protect"))
+        uh = (job.get('user') + '@' if job.get('user') else '') + job['host']
+        recv_f = "" if protect else " -F"
+        if protect:
+            keep_there = f"""# (history protected: every snapshot that arrives is held there — this computer may add holds but not release
+# them, so nothing from here (a hacked computer either) can delete the copy's history. Thinning it is done there.)
+"${{R[@]}}" "{rs}zfs hold bm-keep $DST@$NOW" || echo "(couldn't hold $DST@$NOW on {job['host']} — is 'hold' allowed there?)"
+"${{R[@]}}" "for s in \\$(zfs list -H -t snapshot -o name -d 1 $DST | grep '@{REP_PREFIX}-'); do zfs holds -H \\"\\$s\\" | grep -q bm-keep || {rs}zfs hold bm-keep \\"\\$s\\"; done" 2>/dev/null
+echo "(history protected: the copy on {job['host']} keeps every snapshot — thin it there when it grows)"
+"""
+        else:
+            keep_there = f"""# keep the newest $KEEP there too (never the one just sent)
+"${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
+    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || echo "(couldn't prune on {job['host']})"
+"""
+        body = f"""# a transfer cut off last time (a network drop): carried on from where it stopped instead of starting over (-s keeps
+# what arrived). Done before this run's snapshot: a resume that fails again ends the run, keeping what arrived (and
+# leaving no new snapshot behind); only a part that can't be resumed at all (its snapshot gone here) is thrown away.
+TOKEN=$("${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>/dev/null)
+if [ -n "$TOKEN" ] && [ "$TOKEN" != - ]; then
+    if zfs send -nt "$TOKEN" >/dev/null 2>&1; then
+        echo "resuming the transfer that was cut off last time"
+        zfs send -t "$TOKEN" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || fail "resuming the transfer failed again - what arrived is kept, the next run carries on"
+        echo "resumed and finished"
+    else
+        {('fail "a transfer cut off last time can no longer be resumed (its snapshot is gone here). The copy is protected, so it is not thrown away from here: on ' + job['host'] + ' run zfs receive -A $DST, then run again"') if protect else ('echo "(the transfer cut off last time can no longer be resumed — that part is thrown away and sent again)"; "${R[@]}" "' + rs + 'zfs receive -A $DST" >/dev/null 2>&1')}
+    fi
+fi
+zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
 SNAP_MADE="$SRC@$NOW"
 # the newest replication snapshot that is on BOTH machines (not just the newest there: a rollback here removes the
-# newer ones on this side, and that's no reason to give up — or to throw the copy there away)
-LAST=""
+# newer ones on this side, and that's no reason to give up — or to throw the copy there away). A snapshot here that
+# was deleted still counts through its bookmark (a tiny marker kept after each run): the copy carries on from it.
+LAST=""; FROM=""
 for S in $("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
            sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tac); do
-    zfs list -H "$SRC@$S" >/dev/null 2>&1 && {{ LAST="$S"; break; }}
+    if zfs list -H "$SRC@$S" >/dev/null 2>&1; then LAST="$S"; FROM="$SRC@$S"; break
+    elif zfs list -H -t bookmark "$SRC#$S" >/dev/null 2>&1; then LAST="$S"; FROM="$SRC#$S"; break; fi
 done
 NEWEST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
          sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
@@ -60,30 +90,35 @@ ENC=$(zfs get -H -o value encryption "$SRC" 2>/dev/null)
 if [ -n "$ENC" ] && [ "$ENC" != off ] && [ "$ENC" != - ]; then
     if [ -z "$LAST" ] || [ "$("${{R[@]}}" "zfs get -H -o value encryptionroot $DST" 2>/dev/null)" = "$DST" ]; then RAW=-w; fi
 fi
+# a send that failed but left a resumable part there: this run's snapshot stays (the next run resumes from it)
+keep_partial() {{ "${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>/dev/null | grep -qv '^-$' && SNAP_MADE=""; }}
 if [ -n "$OTHER" ]; then
-    fail "the copy on {job['host']} has snapshots taken there after the last replication ($OTHER). Replicating would delete them. The copy's history comes from this side: stop taking snapshots of $DST there (or keep them somewhere else), then remove them - ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - and run again"
+    fail "the copy on {job['host']} has snapshots taken there after the last replication ($OTHER). Replicating would delete them. The copy's history comes from this side: stop taking snapshots of $DST there (or keep them somewhere else), then remove them - ssh {uh} {rs}zfs rollback -r $DST@$LAST - and run again"
 elif [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
     # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
     # behind your back
-    fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - then run again"
+    fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {uh} {rs}zfs rollback -r $DST@$LAST - then run again"
 elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
+    [[ "$FROM" == *#* ]] && echo "(from the bookmark of $LAST — that snapshot was deleted here)"
     # (-i: only the replication snapshots go across — other snapshots here would pile up there, never pruned)
-    zfs send ${{RAW:--c}} -i "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
+    zfs send ${{RAW:--c}} -i "$FROM" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u{recv_f} $DST" || {{ keep_partial; fail "send/receive failed{' (history protected: was the copy changed there? set readonly=on on it)' if protect else ''}"; }}
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
     fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
 else
     echo "first run: full copy of $SRC@$NOW"
     [ -n "$RAW" ] && echo "(encrypted: sent as it is — the copy stays encrypted and needs no key there)"
-    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
+    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || {{ keep_partial; fail "the first full send failed"; }}
 fi
 SNAP_MADE=""   # it's there now: the base for the next run
-# keep the newest $KEEP on both sides (never the one just sent)
+# its bookmark: if this snapshot is deleted here later (by hand, another tool), the next run still carries on from it
+zfs bookmark "$SRC@$NOW" "$SRC#$NOW" 2>/dev/null || true
+# keep the newest $KEEP here (never the one just sent), and their bookmarks
 zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
     while read -r s; do zfs destroy "$s"; done
-"${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
-    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || echo "(couldn't prune on {job['host']})"
-"""
+zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{REP_PREFIX}-" | head -n -"$KEEP" | \\
+    while read -r s; do zfs destroy "$s"; done
+{keep_there}"""
     else:
         body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
 {ROOT_DIR_GUARD_BASH}
@@ -112,6 +147,8 @@ if [ -n "$PREV" ]; then
         echo "incremental failed - trying a full copy of $NOW instead"
         "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
         btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+        # (it worked — but a whole copy each time costs time and space there, and points at a problem there: said)
+        bm_outbox "⚠️ Replication {job['name']}: sent as a full copy" 15105570 "The incremental send to {job['host']} failed, so $NOW went across whole. If it keeps happening, the base there was changed or damaged (a received snapshot made writable?) - see the replication log."
     fi
 else
     echo "full copy of $NOW"
@@ -136,6 +173,13 @@ def rep_remote_prep(job: dict) -> str:
     u = job["user"]
     if job["fs"] == "zfs":
         parent = job["target"].rsplit("/", 1)[0] if "/" in job["target"] else job["target"]
+        if job.get("protect"):
+            # (no destroy / rollback / release: it can add snapshots and hold them, never remove one)
+            return (f"On {job['host']}, once — let {u} only ADD to {parent} (no deleting, no releasing holds):\n"
+                    f"    sudo zfs allow {u} create,mount,receive,hold {parent}\n"
+                    f"(The pool there must exist; {job['target']} itself is created by the first run. Every snapshot "
+                    "that arrives is held, so the copy keeps them all. To thin them there, as root on that machine: "
+                    f"zfs release bm-keep {job['target']}@SNAPSHOT, then zfs destroy {job['target']}@SNAPSHOT.)")
         return (f"On {job['host']}, once — let {u} receive into {parent} without sudo (ZFS delegation):\n"
                 f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release,rollback {parent}\n"
                 f"(The pool there must exist; {job['target']} itself is created by the first run.)")

@@ -110,7 +110,12 @@ def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, 
     """A monthly scrub of a ZFS pool / Btrfs filesystem (installed as root): (unit base name, service, timer).
     `esc` is the target as `systemd-escape -p` wrote it (Btrfs mount points) — the pool name for ZFS."""
     base = f"{DISK_HEALTH_UNIT}-scrub-{kind}-{esc}"
-    cmd = (f"{root_tool('zpool')} scrub {shlex.quote(target)}" if kind == "zfs" else
+    # (-w is OpenZFS 2.0+: an older one starts it without waiting)
+    # (ZFS: -w waits until it's done, so the unit shows it running and its low priority applies; one already running
+    # — another schedule's, or yours — is fine, not a failure)
+    zp = root_tool('zpool')
+    cmd = (f"/bin/sh -c {shlex.quote(f'{zp} scrub -w {shlex.quote(target)} || {zp} scrub {shlex.quote(target)} || {zp} status {shlex.quote(target)} | grep -q "scrub in progress"')}"
+           if kind == "zfs" else
            f"{root_tool('btrfs')} scrub start -B {shlex.quote(target)}")
     pct = lambda s: s.replace("%", "%%")       # systemd reads % as a placeholder
     svc = (f"[Unit]\nDescription=backupmanager: scrub {pct(name)}\n\n[Service]\nType=oneshot\nNice=19\n"
@@ -154,6 +159,10 @@ if command -v btrfs >/dev/null; then
     for m in $(findmnt -rn -t btrfs -o TARGET | sort -u); do
         E=$(btrfs device stats "$m" 2>/dev/null | awk '$2!=0')
         [ -n "$E" ] && MSG+=("⚠️ Btrfs $m has errors: $(head -n 4 <<< "$E")")
+        # data kept two ways at once (e.g. RAID1 and single): written while a disk was missing — those parts have
+        # one copy only until converted back
+        MIX=$(btrfs filesystem df "$m" 2>/dev/null | awk -F'[,:]' '/^(Data|Metadata)/ && $0 !~ /used=0\\.00/ {{print $1}}' | sort | uniq -d | paste -sd ' ')
+        [ -n "$MIX" ] && MSG+=("⚠️ Btrfs $m: some $MIX is stored with a different layout than the rest (written while a disk was missing?) - convert it back: btrfs balance start -dconvert=raid1,soft -mconvert=raid1,soft $m (use your layout)")
     done
 fi
 SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)

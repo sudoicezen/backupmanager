@@ -75,6 +75,16 @@ bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole
     [[ "$P" == /* ]] && A="/"                  # (an absolute path on the remote stays absolute: nas:/srv/x)
     P="${P#/}"
     [[ -n "$P" && "$S" == *:* ]] || return 0
+    # (kept copies are moved there on the server — a kind of storage that can't move or copy on its own would fail
+    # every run instead: none kept there. Only when rclone said so — couldn't ask (a network blip): kept as always.
+    # The answer is remembered a week: asking connects to the server.)
+    local FC="$BISYNC_STATE_DIR/features-$(printf '%s' "$R" | md5sum | cut -c1-12)" FT
+    if [[ -f "$FC" && -n "$(find "$FC" -mmin -10080 2>/dev/null)" ]]; then FT=$(cat "$FC")
+    else
+        FT=$(rclone backend features "$R:" 2>/dev/null | grep -oE '"(Move|Copy)": *(true|false)' | tr -d ' ' | sort | paste -sd ' ')
+        [[ -n "$FT" ]] && printf '%s\n' "$FT" > "$FC" 2>/dev/null
+    fi
+    [[ "$FT" == '"Copy":false "Move":false' ]] && return 0
     D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
     printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
 }
@@ -343,6 +353,9 @@ sync_worker() {
         BISYNC_MARKER="$BISYNC_STATE_DIR/bisync_${PAIR_HASH}.init"
     fi
     RC_PORT=$((40000 + (16#${PAIR_HASH:0:6} % 20000)))
+    # (the live-progress port asks for a login made up for this run: other users of this computer can't read which
+    # files are being copied — backupmanager, running as you, reads it from the run's own environment)
+    export RCLONE_RC_USER=bm RCLONE_RC_PASS="$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
     local _n
     for _n in 1 2 3 4 5 6 7 8 9 10; do     # (something else on that port: rclone couldn't start - take the next free one)
         (exec 9<>"/dev/tcp/127.0.0.1/$RC_PORT") 2>/dev/null || break
@@ -368,6 +381,7 @@ sync_worker() {
             done < <(bm_net_mounts "$NS")
         done
         local OPTS=(
+            --ask-password=false     # (an encrypted rclone config: a clear "set RCLONE_CONFIG_PASS" error, not a hang)
             --transfers=4
             --checkers=16
             --timeout=1m
@@ -411,14 +425,18 @@ sync_worker() {
             # rsync: -a keeps permissions, times, links; "one-way" mirrors (--delete), "copy" never deletes.
             # The trailing slashes copy the folder's contents rather than the folder itself.
             # (--partial-dir: a transfer that's cut off never replaces the good copy with half a file)
-            local ROPTS=(-a --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
+            # (rsync before 3.2.4 splits a remote path with spaces in it unless told not to)
+            local RSV; RSV=$(rsync --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+            local ROPTS=(-a --timeout=600 --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
                          --exclude "*~" --exclude ".rsync-partial/" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+            # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
+            [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
             local NDEL=0
             if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
-                NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
+                NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
                 ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 ROPTS+=(--max-delete="$ALLOW_MAX")
@@ -427,7 +445,7 @@ sync_worker() {
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
-                rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
+                rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
                 # (rsync's exit code keeps only one reason: "files vanished" (24) hides "deletion limit reached" (25))
                 if [ $EXIT_CODE -eq 24 ] && grep -q "Deletions stopped due to --max-delete limit" "$RUN_LOG"; then
@@ -1544,6 +1562,11 @@ def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tupl
     if line is None and len(kept) == len(current.splitlines()):
         return True, "no cron entry"
     if line:
+        # (cron reads % in a command as "new line" — even inside quotes: a path with % in it would be cut there)
+        parts = line.split(None, 1 if line.startswith("@") else 5)
+        if len(parts) == (2 if line.startswith("@") else 6):
+            parts[-1] = re.sub(r"(?<!\\)%", r"\\%", parts[-1])
+            line = " ".join(parts)
         kept.append(f"{line} {tag}")
     text = "\n".join(kept).strip("\n")
     text = text + "\n" if text else ""

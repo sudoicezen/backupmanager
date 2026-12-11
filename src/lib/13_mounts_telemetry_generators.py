@@ -310,11 +310,25 @@ def _format_bytes(num_bytes: float) -> str:
     return f"{num_bytes:.2f}PB"
 
 
-def _query_rclone_rc_stats(rc_addr: str) -> dict | None:
+def _rc_login(pid_dir: Path) -> tuple[str, str] | None:
+    """The live-progress login a run made up for itself (in its environment — readable by its own user only)."""
+    try:
+        env = dict(x.split("=", 1) for x in (pid_dir / "environ").read_bytes().decode("utf-8", "replace").split("\0")
+                   if "=" in x)
+    except OSError:
+        return None
+    return (env["RCLONE_RC_USER"], env.get("RCLONE_RC_PASS", "")) if env.get("RCLONE_RC_USER") else None
+
+
+def _query_rclone_rc_stats(rc_addr: str, login: tuple[str, str] | None = None) -> dict | None:
     if not rc_addr:
         return None
     url = f"http://{rc_addr}/core/stats"
-    req = urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"})
+    hdr = {"Content-Type": "application/json"}
+    if login:
+        import base64
+        hdr["Authorization"] = "Basic " + base64.b64encode(f"{login[0]}:{login[1]}".encode()).decode()
+    req = urllib.request.Request(url, data=b"{}", headers=hdr)
     try:
         with urllib.request.urlopen(req, timeout=0.35) as resp:
             if resp.status == 200:
@@ -421,7 +435,7 @@ def get_active_sync_jobs() -> list[dict]:
         eta_str = "-"
         latest_activity = f"[{subcmd}] Checking files..."
 
-        rc_stats = _query_rclone_rc_stats(rc_addr)
+        rc_stats = _query_rclone_rc_stats(rc_addr, _rc_login(entry))
         if rc_stats:
             done_bytes = float(rc_stats.get("bytes") or 0)
             total_bytes = float(rc_stats.get("totalBytes") or 0)

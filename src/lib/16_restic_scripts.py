@@ -390,9 +390,13 @@ if [[ "$1" == "--prune-only" ]]; then
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+        RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
+        PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
+        PRC=0
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRC=1
         done
+        (( PRC )) && RC_ALL=1 || touch "$PF"     # (pruned now: the weekly one starts counting from here)
     done
     exit $RC_ALL
 fi
@@ -428,6 +432,13 @@ done
 OK_REPOS=()
 FAILED_REPOS=()
 WARN_NOTES=""
+# another restic working on the same repository (a check, another job's prune): waited for, up to 10 minutes,
+# instead of failing at once (restic 0.16+)
+RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
+# a folder or repository on a Samba / Windows share: restic's own advice for its "interrupted system call" errors
+for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
+    [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
+done
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     if [[ "${{ENABLED[$i]:-1}}" != 1 ]]; then
         log_line "Skipping ${{REPOS[$i]}} — switched off (backupmanager › ✏️ Edit)"
@@ -469,7 +480,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             log_line "Left out (a network / cloud mount, not this computer's files): $M"
             NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
-        restic backup "${{SOURCE_DIRS[@]}}" \\
+        restic "${{RL[@]}}" backup "${{SOURCE_DIRS[@]}}" \\
             --exclude ".sync" --exclude "{CRUMB_NAME}" --exclude-caches "${{NETX[@]}}" \\
 {exclude_flags}            --tag "backupmanager" \\
             --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
@@ -502,15 +513,22 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     PSEG=1
     PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
+    # which snapshots to keep: every run; freeing their space (prune — reads and rewrites the repository's packs:
+    # slow, and on cloud storage it costs downloads): once a week
+    PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
+    PRUNE=(--prune); [[ -f "$PF" && -n "$(find "$PF" -mmin -10080 2>/dev/null)" ]] && PRUNE=()
     for T in $PT; do
-        restic forget --prune \\
+        restic "${{RL[@]}}" forget "${{PRUNE[@]}}" \\
             --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags \\
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
             --keep-monthly "$(bm_k "$KM")" \\
             --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
-    if (( PRUNE_RC != 0 )) && tail -n +"$PSEG" "$RUN_LOG" | grep -qiE 'already locked|repository is locked'; then
+    # (only when no other restic runs on this computer: restic counts a lock as stale when it can't signal its
+    # process — another user's or root's restic, still working, would look stale too)
+    if (( PRUNE_RC != 0 )) && tail -n +"$PSEG" "$RUN_LOG" | grep -qiE 'already locked|repository is locked' && \\
+            ! pgrep -x restic >/dev/null; then
         # a lock left by a run that was killed blocks every prune from now on (the repository just grows): only when
         # it's in the way, restic unlock removes STALE locks (a run that's still going keeps its lock) - then once more
         log_line "A lock is in the way of removing old snapshots - removing stale locks and trying again"
@@ -518,11 +536,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         PRUNE_RC=0
         PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
         for T in $PT; do
-            restic forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
+            restic "${{RL[@]}}" forget "${{PRUNE[@]}}" --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
                 --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done
     fi
+    (( PRUNE_RC == 0 && ${{#PRUNE[@]}} )) && [[ -n "$PT" ]] && touch "$PF"
     if (( PRUNE_RC != 0 )); then
         log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: old snapshots weren't removed (retention failed: $(bm_why "$RUN_LOG" "$PSEG")) - it keeps growing until that's fixed"

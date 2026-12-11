@@ -552,7 +552,9 @@ PREFIXES=({_bash_array(prefixes)})   # archive names per repository: <prefix>-<d
 KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly, per repository
 N_REPOS=${{#REPOS[@]}}
 # Never block on interactive questions inside a timer.
-export BORG_RSH="ssh -o BatchMode=yes"
+# (a connection that dies mid-run is noticed within ~3 minutes — else the run hangs forever, holding its lock,
+# and every later run is skipped)
+export BORG_RSH="ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
 export BORG_RELOCATED_REPO_ACCESS_IS_OK=yes
 KEEP_DAILY={int(job.get('keep_daily', 7))}
 KEEP_WEEKLY={int(job.get('keep_weekly', 4))}
@@ -593,7 +595,9 @@ repo_ready() {{
 backup_current() {{
     local NETX=() M
     while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
-    borg create --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
+    # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
+    # after borg's default of one second)
+    borg create --lock-wait 600 --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
         --exclude "*/.sync" --exclude "*/{CRUMB_NAME}" \\
 {exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
@@ -606,11 +610,11 @@ backup_current() {{
 prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
     log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY, yearly=${{KEEP_YEARLY:-0}})..."
-    borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
+    borg prune --lock-wait 600 --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
         --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" \\
         --keep-yearly "${{KEEP_YEARLY:-0}}" >>"$RUN_LOG" 2>&1
     local RC=$?
-    borg compact "$BORG_REPO" >>"$RUN_LOG" 2>&1
+    borg compact --lock-wait 600 "$BORG_REPO" >>"$RUN_LOG" 2>&1
     return $RC
 }}
 
@@ -811,16 +815,19 @@ decompressor() {{
         *) echo "cat" ;;
     esac
 }}
+# (the password isn't kept in gpg's agent cache afterwards — a restore test right after must prove the password,
+# not the cache; gpg 2.2.7+)
+BM_GPG_NC=$(gpg --dump-options 2>/dev/null | grep -qx -- --no-symkey-cache && echo --no-symkey-cache)
 encrypt_stream() {{
     if [[ "$ENCRYPT" == "1" ]]; then
-        gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" --symmetric --cipher-algo AES256 -o -
+        gpg --batch $BM_GPG_NC --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" --symmetric --cipher-algo AES256 -o -
     else
         cat
     fi
 }}
 decrypt_stream() {{
     if [[ "$1" == *.gpg ]]; then
-        gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" -d
+        gpg --batch $BM_GPG_NC --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" -d
     else
         cat
     fi

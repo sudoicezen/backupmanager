@@ -5833,7 +5833,8 @@ def test_two_way_baseline_keeps_the_older_copy(tmp_path):
     import pytest
     sh = BM.SYNC_SCRIPT_TEMPLATE
     fn = sh[sh.index("bm_kept_dir() {"):sh.index("bm_glob_literal() {")]
-    run = lambda *a: subprocess.run(["bash", "-c", 'BISYNC_STATE_DIR=/state; PAIR_HASH=abcdef0123456789\n' + fn +
+    stub = """rclone() { [[ "$3" == nomove: ]] && echo '"Copy": false, "Move": false,' || echo '"Move": true,'; }\n"""
+    run = lambda *a: subprocess.run(["bash", "-c", stub + 'BISYNC_STATE_DIR=/state; PAIR_HASH=abcdef0123456789\n' + fn +
                                      '\nbm_kept_dir "$@"', "x", *a], capture_output=True, text=True).stdout
     assert run("/home/a/Documents", "1", "T") == "/state/kept/abcdef012345-path1/T"
     assert run("hub:my-folders/Documents", "2", "T") == "hub:my-folders/.backupmanager-kept/Documents/T"
@@ -5841,6 +5842,7 @@ def test_two_way_baseline_keeps_the_older_copy(tmp_path):
     assert run("gdrive:Documents", "2", "T") == "gdrive:.backupmanager-kept/Documents/T"   # (top folders keep theirs)
     assert "running the baseline without it" in sh                   # (a kept folder that can't be made: without)
     assert run("nas:/srv/x", "2", "T") == "nas:/srv/.backupmanager-kept/x/T"          # (review: stays absolute)
+    assert run("nomove:Docs/x", "2", "T") == ""        # (storage that can't move files on its own: none kept there)
     assert 'mkdir -p -m 700 "$BISYNC_STATE_DIR/kept"' in sh and '--exclude ".backupmanager-kept/**"' in sh
     rclone = shutil.which("rclone")
     if not rclone or "--backup-dir1" not in subprocess.run([rclone, "bisync", "--help"], capture_output=True,
@@ -7001,3 +7003,70 @@ def test_research_fixes_161(tmp_path, monkeypatch):
     monkeypatch.setattr(BM.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
         a[0], 0, _json.dumps([{"name": "my drive", "type": "drive", "description": "photos"}]), ""))
     assert real_remotes() == [{"name": "my drive:", "type": "drive"}]
+
+
+def test_recommended_and_polish_162(tmp_path, monkeypatch):
+    """The research follow-ups (2026.12.10.162)."""
+    import subprocess
+    # ZFS: resume a cut-off transfer, carry on from a bookmark, protected history (held there, nothing pruned there)
+    j = {"name": "z", "fs": "zfs", "source": "tank/d", "host": "nas", "user": "bk", "target": "bk/d", "keep": 5,
+         "schedule": "daily"}
+    t = BM.rep_script(j)
+    assert "receive_resume_token" in t and "zfs send -t" in t and "receive -s -u -F" in t
+    # (review: resumed before this run's snapshot; only an unresumable part is thrown away; protected: never from here)
+    assert t.index("zfs send -nt") < t.index('zfs snapshot "$SRC@$NOW"') and "zfs receive -A" in t
+    assert 'zfs bookmark "$SRC@$NOW" "$SRC#$NOW"' in t and 'FROM="$SRC#$S"' in t and "zfs destroy \\\"\\$s\\\"" in t
+    tp = BM.rep_script({**j, "protect": True})
+    assert "zfs hold bm-keep" in tp and "receive -s -u $DST" in tp and " -F " not in tp.split("first run")[0].split("incremental:")[1]
+    assert "zfs destroy \\\"\\$s\\\"" not in tp and "zfs receive -A" not in tp.split("fail \"a transfer")[0]
+    for x in (t, tp):
+        assert subprocess.run(["bash", "-n", "-c", x]).returncode == 0
+    assert "create,mount,receive,hold " in BM.rep_remote_prep({**j, "protect": True})
+    rows = BM.ransom_report({"replications": [j, {**j, "name": "p", "protect": True}]})
+    assert [r["grade"] for r in rows] == ["🟡", "✅"]
+    # restic: prune weekly, waits for a lock, unlock only with no other restic running
+    job = {"name": "rw", "repo": str(tmp_path / "repo"), "password_file": "", "sources": [str(tmp_path)]}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    s = BM.backup_script_path("restic", "rw").read_text()
+    assert "-mmin -10080" in s and 'forget "${PRUNE[@]}"' in s and "--retry-lock 10m" in s
+    assert "! pgrep -x restic" in s and "GODEBUG=asyncpreemptoff=1" in s
+    # hung connections noticed; Borg waits for another computer's lock
+    sync = BM.SYNC_SCRIPT_TEMPLATE
+    assert sync.count("ServerAliveInterval=30") == 2 and "--timeout=600" in sync and "ROPTS+=(-s)" in sync
+    assert "--ask-password=false" in sync and "RCLONE_RC_USER=bm" in sync
+    assert '"Copy":false "Move":false' in sync and "features-$(printf" in sync     # (only a real "can't" turns them off)
+    src = (BM.Path(__file__).resolve().parents[1] / "src" / "lib" / "17_snapshots_engines.py").read_text()
+    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 3 and "$BM_GPG_NC" in src
+    # the outbox: a note that reached some services is tried again on the others only
+    calls = []
+
+    def send(state, title, text, **k):
+        calls.append(k.get("only"))
+        k["report"]["sent"] = 1
+        return ["Discord: HTTP 500"] if len(calls) == 1 else []
+    monkeypatch.setattr(BM, "send_notifications", send)
+    monkeypatch.setattr(BM, "checkin_send", lambda *a: None)
+    monkeypatch.setattr(BM, "_alert_gate", lambda key, pol, ok, commit=True: "@@T@@")
+    monkeypatch.setattr(BM, "OUTBOX_BASE", tmp_path / "outbox")
+    monkeypatch.setattr(BM, "OUTBOX_SEEN", tmp_path / "seen.json")
+    d = BM.outbox_dir()
+    d.mkdir(parents=True)
+    (d / "n1.json").write_text('{"title": "T", "color": 15158332, "kind": "replication", "job": "x"}')
+    BM.deliver_outbox({})
+    BM.deliver_outbox({})
+    BM.deliver_outbox({})
+    assert calls == [None, {"Discord"}]       # (then done: not sent a third time)
+    seen_part = BM.json.loads((tmp_path / "seen.json").read_text())
+    assert seen_part.get("part") == {}
+    # cron: % in a command is escaped (cron reads it as a new line)
+    seen = {}
+    monkeypatch.setattr(BM, "crontab_read", lambda root=False: (True, ""))
+    monkeypatch.setattr(BM.subprocess, "run", lambda cmd, **k: seen.setdefault("in", k.get("input")) and
+                        subprocess.CompletedProcess(cmd, 0, "", ""))
+    BM.crontab_set_entry("j1", "*/5 * * * * /bin/x '/data/100%'")
+    assert "/data/100\\%" in seen["in"]
+    # the live-progress port: a login per run, read from the run's environment
+    assert BM._rc_login(BM.Path("/nonexistent")) is None
+    # ZFS scrubs wait, and an already running one isn't a failure; new pools stay readable by OpenZFS 2.1
+    base, svc, tmr = BM.scrub_units("zfs", "tank", "tank", "tank")
+    assert "scrub -w" in svc and "scrub in progress" in svc

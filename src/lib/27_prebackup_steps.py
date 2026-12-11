@@ -656,7 +656,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
         elif kind == "borg":
             benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
-                    f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
+                    f"BORG_RSH='ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
             body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg", repo_expr=q(repo)))
             cmd = f"{benv} borg check" + (" --verify-data" if c.get("thorough") else "")
         elif kind == "kopia":

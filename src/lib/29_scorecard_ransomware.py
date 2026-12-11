@@ -311,7 +311,11 @@ Ways to get there, from simplest:
 4. An offline copy
    A USB disk you plug in now and then, back up to, and unplug (rotate two). Nothing on the network can touch it.
 
-5. Snapshots on the backup server
+5. ZFS replication with a protected history
+   Tick "Protect the copy's history" on a new replication: the other machine only lets this one add snapshots
+   (they're held there), never delete them. Thin them on that machine.
+
+6. Snapshots on the backup server
    ZFS or Btrfs snapshots taken by the backup server itself (not by this computer) protect even a repository
    this computer can write to.
 """
@@ -365,6 +369,15 @@ def ransom_report(state: dict) -> list[dict]:
                 rows.append({"grade": "❌" if g != "✅" else g, "job": j.get("label") or j["id"], "engine": "sync",
                              "kind": "sync", "repo": d, "why": why + " — and a mirror copies damage across",
                              "jobref": j})
+    for j in state.get("replications", []):
+        if j.get("fs") != "zfs":
+            continue
+        prot = bool(j.get("protect"))
+        rows.append({"grade": "✅" if prot else "🟡", "job": j["name"], "engine": "replication", "kind": "rep",
+                     "repo": f"{j['host']}:{j['target']}", "jobref": j,
+                     "why": ("history protected: this computer can add snapshots there, not delete them" if prot else
+                             "this computer may delete snapshots on the copy (to thin them) — a new replication with "
+                             "\"Protect the copy's history\" ticked can't")})
     return rows
 
 

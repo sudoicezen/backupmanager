@@ -47,7 +47,9 @@ def excl_text(items) -> str:
 # Format 7 (2026.12.10.161): from research into how these tools behave in real use — VM snapshot merges only
 # into the VM's own disk, restic 'keep all' on old versions, ZFS snapshots taken on the copy, raw sends of encrypted
 # data, tar archives finished under a temporary name, rsync's hidden deletion limit, alerts that fit Discord.
-SETTINGS_FORMAT = 7
+# Format 8 (2026.12.10.162): ZFS resume / bookmarks / protected history, restic weekly prune + lock waits, ssh
+# keep-alives, kept copies only where the storage can, outbox retries per service, rclone progress login.
+SETTINGS_FORMAT = 8
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

@@ -958,3 +958,52 @@ def test_tar_restore_of_a_name_with_a_backslash(tmp_path):
         assert r.returncode == 0, r.stderr
     got = out / str(tmp_path / "src").lstrip("/") / "d"
     assert (got / "a\\nb").read_text() == "1" and (got / "Müller.jpg").read_text() == "2"
+
+
+def test_encrypted_tar_refuses_a_changed_password(home):
+    """Test campaign, 2026-12-11: an encrypted tar job took a changed password file without a word — archives under
+    two passwords, the older ones lost to whoever only has the new one. A check file in the destination (made with the
+    first password) must open, or nothing is backed up. Real tar + gpg."""
+    if not shutil.which("gpg"):
+        pytest.skip("gpg isn't installed")
+    tmp_path, src, pw = home
+    dest = tmp_path / "enc"
+    dest.mkdir()
+    BM.ensure_sync_marker(str(dest))
+    job = _job(tmp_path, src, pw, repo=str(dest), engine="tar", encrypt=True)
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    script = next(BM.SCRIPTS_DIR.glob("tar-backup-home*.sh"))
+    _run(script)
+    checks = list(dest.glob("*.pwcheck.gpg"))
+    assert len(checks) == 1, list(dest.iterdir())
+    before = sorted(p.name for p in dest.iterdir() if p.name.endswith(".tar.gz.gpg") or ".tar" in p.name)
+    old = pw.read_text()
+    pw.write_text("a-different-password\n")
+    import time
+    time.sleep(1.1)
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=300)
+    assert r.returncode != 0
+    after = sorted(p.name for p in dest.iterdir() if ".tar" in p.name)
+    assert after == before                                        # (nothing made under the new password)
+    # (review of .202: listing (and restoring) is never blocked by the check — gpg judges a restore)
+    r = subprocess.run(["bash", str(script), "--list"], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "pwcheck" not in r.stdout, r.stdout + r.stderr
+    pw.write_text(old)
+    time.sleep(1.1)
+    _run(script)                                                  # (the right one: works again)
+    # (a check file there that can't be read: no backup this time — and it's never replaced with a wrong password)
+    checks[0].chmod(0)
+    pw.write_text("a-different-password\n")
+    time.sleep(1.1)
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=300)
+    checks[0].chmod(0o600)
+    assert r.returncode != 0
+    pw.write_text(old)
+    # (changed on purpose in backupmanager: the old one is kept, and the next run takes the new one)
+    BM.keep_old_password(pw, "the-new-password")
+    pw.write_text("the-new-password\n")
+    kept = list(pw.parent.glob(pw.name + ".old-*"))
+    assert kept and kept[0].read_text().strip() == old.strip() and (kept[0].stat().st_mode & 0o077) == 0
+    time.sleep(1.1)
+    _run(script)
+    assert not pw.with_name(pw.name + ".changed").exists()       # (used: a later change is noticed again)

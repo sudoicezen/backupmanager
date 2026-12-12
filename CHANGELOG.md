@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.202
+
+- **An encrypted tar job notices a changed password.** If the password file changed, the job carried on with the
+  new one. The destination then held archives under two passwords, and the older ones were lost to anyone with
+  only the new password. Now a small check file in the destination is made with the first password, and each
+  backup must open it, or nothing is backed up. The alert says what to do.
+  - Listing and restoring are never blocked by it: gpg judges whether a password opens an archive.
+  - A check file that's there but can't be read (a network hiccup, permissions) means no backup this time. It's
+    never replaced with whatever password is current.
+  - It's written whole, under a temporary name first.
+- **Changing a password in the job editor keeps the old one.** It's kept beside the password file, dated and
+  readable by you only, because backups made before still need it. The activity log says where. An encrypted tar
+  job's next run then takes the new password for its check (once every destination has it, a later change is
+  noticed again).
+- Existing encrypted tar jobs get the check the next time they're saved. The settings format stays 19: until then
+  they run as before.
+
 ### 2026.12.10.201
 
 - **tar backups: files with accents or unusual characters are found and checked.** tar lists such names in an

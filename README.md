@@ -502,6 +502,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.202
+
+- **An encrypted tar job notices a changed password.** If the password file changed, the job carried on with the
+  new one. The destination then held archives under two passwords, and the older ones were lost to anyone with
+  only the new password. Now a small check file in the destination is made with the first password, and each
+  backup must open it, or nothing is backed up. The alert says what to do.
+  - Listing and restoring are never blocked by it: gpg judges whether a password opens an archive.
+  - A check file that's there but can't be read (a network hiccup, permissions) means no backup this time. It's
+    never replaced with whatever password is current.
+  - It's written whole, under a temporary name first.
+- **Changing a password in the job editor keeps the old one.** It's kept beside the password file, dated and
+  readable by you only, because backups made before still need it. The activity log says where. An encrypted tar
+  job's next run then takes the new password for its check (once every destination has it, a later change is
+  noticed again).
+- Existing encrypted tar jobs get the check the next time they're saved. The settings format stays 19: until then
+  they run as before.
+
 ### 2026.12.10.201
 
 - **tar backups: files with accents or unusual characters are found and checked.** tar lists such names in an
@@ -552,25 +569,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   with a mistyped option used to start the screen app, which waited forever for keys. It now names the option and
   exits (code 2). Over SSH, use `ssh -t`. The commands that work without a terminal are listed by
   `backupmanager help`. `backupmanager | tee log` still works.
-
-### 2026.12.10.197
-
-Root-job and disk fixes from the test campaign.
-- **Replication names can't run commands on the other computer.** "Where to" goes into commands the other
-  computer's shell runs. Only `$`, quotes, `\` and line breaks were refused, so a name like `pool/x;reboot` or
-  `pool/x(…)` got through. Now nothing the shell treats specially is accepted: no spaces, quotes or
-  `; & | < > ( ) * ? [ ] { } ! # $`. Btrfs's `@home` and letters like ü are still fine. Renaming a replication
-  checks the new name before anything is removed.
-- **Root's notes for you stay yours where your main group is shared.** Root's jobs leave their alerts in a folder
-  your group could read. On systems where every account shares one group (openSUSE's "users"), that let other
-  people read them. There, the folder and notes are opened to your account alone, with an ACL. Where no ACL can
-  be set (the `acl` package missing, or a file system without ACLs), it stays as before, so alerts keep arriving,
-  and 🩺 Setup Doctor says what to install. Computers where your group is yours alone are unchanged.
-- **Writing a boot USB or wiping a drive checks it's still the same drive.** The write went to `/dev/sdX`, so a
-  different drive plugged in while the SHA-256 check ran (it can take minutes) would have been written instead.
-  The drive's own name is checked right before writing, and `dd` writes by that name and never creates a file
-  when the drive is gone. That's only when the name comes from the hardware: one from an LVM or RAID label on the
-  drive is erased by the wipe itself.
 <!-- recent-changes:end -->
 
 ## License

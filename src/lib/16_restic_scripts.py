@@ -1,4 +1,24 @@
 # --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
+def keep_old_password(p: Path, new: str) -> None:
+    """A password file about to get a DIFFERENT password: the old one is kept beside it (dated, yours only) — backups
+    made before were made with it, and are opened only with it. A ".changed" flag tells an encrypted tar job the
+    change was on purpose (its next run takes the new password for its check file)."""
+    try:
+        old = p.read_text().rstrip("\n") if p.is_file() else ""
+    except OSError:
+        return
+    if not old or not new or old == new.rstrip("\n"):
+        return
+    with contextlib.suppress(OSError):
+        keep = p.with_name(p.name + ".old-" + time.strftime("%Y%m%d-%H%M%S"))
+        fd = os.open(keep, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(old + "\n")
+        p.with_name(p.name + ".changed").write_text(str(keep) + "\n")
+        log_activity("Passwords", f"Password for {p.name} changed — the old one kept as {keep.name} (backups made "
+                     "before still need it)")
+
+
 def ensure_restic_password_file(
     slug: str, custom_pass_file: str = "", raw_password: str = "", generate_if_missing: bool = True
 ) -> Path:
@@ -13,12 +33,14 @@ def ensure_restic_password_file(
         if raw_password or (not p.exists() and generate_if_missing):
             # A custom path that doesn't exist yet would make every restic call fail.
             p.parent.mkdir(parents=True, exist_ok=True)
+            keep_old_password(p, raw_password)
             p.write_text((raw_password or lab_or_random(32)) + "\n")
             p.chmod(0o600)
         return p
 
     pass_path = RESTIC_SECRETS_DIR / f"{slug}.pass"
     if raw_password:
+        keep_old_password(pass_path, raw_password)
         pass_path.write_text(raw_password + "\n")
         pass_path.chmod(0o600)
     elif not pass_path.exists() and generate_if_missing:

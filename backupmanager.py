@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.201"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.202"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -11477,6 +11477,26 @@ def opposing_sync_problem(res: dict, syncs: list[dict], mounts: list[dict], edit
                             "copied, and files get lost. Use one two-way sync instead, or Copy mode (never deletes).")
     return None
 # --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
+def keep_old_password(p: Path, new: str) -> None:
+    """A password file about to get a DIFFERENT password: the old one is kept beside it (dated, yours only) — backups
+    made before were made with it, and are opened only with it. A ".changed" flag tells an encrypted tar job the
+    change was on purpose (its next run takes the new password for its check file)."""
+    try:
+        old = p.read_text().rstrip("\n") if p.is_file() else ""
+    except OSError:
+        return
+    if not old or not new or old == new.rstrip("\n"):
+        return
+    with contextlib.suppress(OSError):
+        keep = p.with_name(p.name + ".old-" + time.strftime("%Y%m%d-%H%M%S"))
+        fd = os.open(keep, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(old + "\n")
+        p.with_name(p.name + ".changed").write_text(str(keep) + "\n")
+        log_activity("Passwords", f"Password for {p.name} changed — the old one kept as {keep.name} (backups made "
+                     "before still need it)")
+
+
 def ensure_restic_password_file(
     slug: str, custom_pass_file: str = "", raw_password: str = "", generate_if_missing: bool = True
 ) -> Path:
@@ -11491,12 +11511,14 @@ def ensure_restic_password_file(
         if raw_password or (not p.exists() and generate_if_missing):
             # A custom path that doesn't exist yet would make every restic call fail.
             p.parent.mkdir(parents=True, exist_ok=True)
+            keep_old_password(p, raw_password)
             p.write_text((raw_password or lab_or_random(32)) + "\n")
             p.chmod(0o600)
         return p
 
     pass_path = RESTIC_SECRETS_DIR / f"{slug}.pass"
     if raw_password:
+        keep_old_password(pass_path, raw_password)
         pass_path.write_text(raw_password + "\n")
         pass_path.chmod(0o600)
     elif not pass_path.exists() and generate_if_missing:
@@ -12757,6 +12779,9 @@ for (( i = 0; i < N_REPOS; i++ )); do
         && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     OK_REPOS+=("$TARGET_NAME")
 done
+# (a password changed on purpose: once every destination took it, the flag goes — a later change without it is
+# noticed again)
+(( ${{#FAILED_REPOS[@]}} == 0 )) && rm -f "${{PASS_FILE:-/nonexistent}}.changed" 2>/dev/null
 
 SUMMARY="Backed up to ${{#OK_REPOS[@]}} of $N_REPOS destination(s)."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
@@ -13094,6 +13119,54 @@ repo_ready() {{
         log_line "$DEST does not exist."
         return 1
     fi
+    # (before a backup only: listing and restoring are gpg's to judge — never blocked here)
+    [[ "$ENCRYPT" == 1 && "$1" == "create" ]] && ! pw_same && return 1
+    return 0
+}}
+# (encrypted archives: a small file in the destination, encrypted with the password the first time — a password file
+# changed later is noticed before any archive is made with it: archives under two passwords, and the older ones
+# lost to whoever only has the new one)
+pw_same() {{
+    local GOT T RC PWCHECK="$PREFIX.pwcheck.gpg" HAVE=0   # (this destination's prefix: set by use_repo)
+    # there or not — asked by listing (a failed read must never look like "none yet": it'd be replaced)
+    if is_remote; then
+        [[ -n "$(rclone lsf --files-only --max-depth 1 "$DEST" --include "/$PWCHECK" 2>/dev/null)" ]] && HAVE=1
+    else
+        [[ -e "$DEST/$PWCHECK" ]] && HAVE=1
+    fi
+    if (( HAVE )); then
+        if is_remote; then GOT=$(rclone cat "$(dest_path "$PWCHECK")" 2>/dev/null | base64 -w0); RC=${{PIPESTATUS[0]}}
+        else GOT=$(base64 -w0 < "$DEST/$PWCHECK" 2>/dev/null); RC=$?; fi
+        if (( RC != 0 )) || [[ -z "$GOT" ]]; then
+            log_line "ERROR: couldn't read $PWCHECK in $DEST (the password check) - not backed up this time; the next run tries again."
+            notify_discord "⚠️ Tar backup skipped" 15158332 "Couldn't read $PWCHECK in $DEST (it checks the archives' password) - nothing was backed up this time. Check the destination; the next run tries again."
+            return 1
+        fi
+        if [[ "$(printf '%s' "$GOT" | base64 -d | gpg --batch $BM_GPG_NC --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" -d 2>/dev/null)" == backupmanager-pwcheck ]]; then
+            return 0
+        fi
+        # (changed in backupmanager on purpose: the old one was kept, and the check now takes the new one)
+        if [[ -f "$PASS_FILE.changed" ]]; then
+            log_line "The password was changed in backupmanager - archives made before need the old one (kept as $(cat "$PASS_FILE.changed" 2>/dev/null)); the check now takes the new one."
+        else
+            log_line "ERROR: the password file is not the one this destination's archives were made with - not backed up (the archives there would need two passwords)."
+            notify_discord "⚠️ Archive password changed" 15158332 "The password in $PASS_FILE doesn't open this destination's archives - nothing was backed up, so the archives there don't end up under two passwords. Put the old password back. If you changed it on purpose: remove $PWCHECK from $DEST (archives made before keep needing the OLD password - keep it somewhere safe), then run again."
+            return 1
+        fi
+    fi
+    # (made now — the first encrypted run, a job from before this check, or a change made on purpose: written whole,
+    # under a temporary name first, so a cut-off write never leaves a damaged one that stops every backup)
+    T=$(mktemp) || return 0
+    printf 'backupmanager-pwcheck\n' | gpg --batch $BM_GPG_NC --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" --symmetric --cipher-algo AES256 -o - > "$T" 2>/dev/null
+    if [[ -s "$T" ]]; then
+        if is_remote; then
+            rclone copyto "$T" "$(dest_path "$PWCHECK.partial")" >/dev/null 2>&1 && \
+                rclone moveto "$(dest_path "$PWCHECK.partial")" "$(dest_path "$PWCHECK")" >/dev/null 2>&1
+        else
+            cp -- "$T" "$DEST/$PWCHECK.partial" 2>/dev/null && mv -f -- "$DEST/$PWCHECK.partial" "$DEST/$PWCHECK" 2>/dev/null
+        fi
+    fi
+    rm -f "$T"
     return 0
 }}
 list_archives() {{

@@ -9140,3 +9140,42 @@ def test_uptime_monitor_logins_in_addresses():
     assert "abc123" not in BM.ACTIVITY_LOG.read_text()
     hidden = BM.url_secrets_hidden("https://alex:S3cret@h/x?token=abc&y=1 is down")
     assert "S3cret" not in hidden and "abc" not in hidden and "y=1" in hidden
+
+
+def test_rootless_podman_trouble_never_switches_to_roots_containers(tmp_path, monkeypatch):
+    """Test campaign, 2026-12-11: rootless podman failing with "permission denied" was retried with sudo — root's
+    storage, another set of containers: the wrong ones listed, backed up and restored, without a word. Said instead."""
+    import types
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "podman").write_text('#!/bin/sh\necho "Error: open /run/user/1000/libpod: permission denied" >&2; exit 125\n')
+    (fake / "podman").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:{BM.os.environ['PATH']}")
+    sudo = []
+    real_run = cc.subprocess.run
+    monkeypatch.setattr(cc.subprocess, "run", lambda cmd, *a, **k: (sudo.append(cmd), real_run(["false"]))[1]
+                        if cmd and cmd[0] == "sudo" else real_run(cmd, *a, **k))
+    eng = cc.Engine("podman")
+    app = types.SimpleNamespace(call_from_thread=lambda fn, *a: fn(*a), _prime_sudo=lambda: True)
+    assert eng.detect(app) is False
+    assert sudo == [] and eng.base == ["podman"]
+    assert "permission denied" in eng.problem and "root's containers" in eng.problem
+
+
+def test_stack_names_one_rule_and_never_two_stacks_under_one(tmp_path):
+    """Review of .203: compose project names are cleaned one way everywhere (the switch-over saved "web" but ran
+    "web_"), and a cleaned name that's already a stack is refused (my.app next to my-app would take it over)."""
+    import types
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    assert [cc.stack_project_name(x) for x in ("my.app", "web_", "App-", "..")] == ["my-app", "web", "app", "stack"]
+    said = []
+    page = types.SimpleNamespace(stacks=[{"name": "my-app"}], _known=lambda: {},
+                                 app=types.SimpleNamespace(_result=lambda t, ok, m: said.append(m)))
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "_create_stack" in vars(v))
+    assert cls._create_stack(page, "my.app", str(tmp_path / "my.app"), "services: {}\n", "", False) == ""
+    assert said and "exists already" in said[0] and not (tmp_path / "my.app").exists()

@@ -502,6 +502,18 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.203
+
+- **Rootless Podman trouble is no longer "fixed" with sudo.** When `podman` (as you) failed with "permission
+  denied", the app retried with sudo. That switches to root's storage, which is a different set of containers, so
+  the wrong ones were listed, backed up and restored without a word. It now says what went wrong and how to check
+  it (`podman ps`; after a podman update, `podman system migrate`, which stops your running containers). Docker is
+  unchanged: there, sudo reaches the same containers.
+- **A new stack from a container whose name has a dot works.** Compose refused the project name (`my.app`). The
+  stack is now named `my-app`; the container keeps its own name. Checked with real compose. One naming rule is
+  used everywhere, so a stack is saved and run under the same name, and a name that would become an existing
+  stack's (`my.app` next to `my-app`) is refused instead of taking that stack over.
+
 ### 2026.12.10.202
 
 - **An encrypted tar job notices a changed password.** If the password file changed, the job carried on with the
@@ -554,21 +566,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   or markup. A full disk says how to get out (free space there; for ZFS, or throw away the half-finished part with
   `zfs receive -A`). What it said also appears at the end of the run's log. (The settings format stays 19: only what the alert says changed.
   Existing replications get it the next time they're saved.)
-
-### 2026.12.10.198
-
-- **Restoring a config backup never approves an add-on for you.** Your own add-ons came back together with their
-  approvals, so a changed archive (on a cloud drive, say) could slip in one that runs as you without asking.
-  They still come back, but each is shown and asked about again, in the app and in the standalone restore kit.
-  (A first version of this also left out the app's program files in `bin/`. The review showed that broke alerts and
-  check-ins after a restore on a new computer, while protecting nothing: the restored job scripts run as you
-  either way. So those come back as before.)
-  The restore kit changed, but the settings format stays 19: the kit is packed fresh into every config backup,
-  so the next one carries it.
-- **Started without a terminal, the app says so instead of hanging.** A timer or script that runs `backupmanager`
-  with a mistyped option used to start the screen app, which waited forever for keys. It now names the option and
-  exits (code 2). Over SSH, use `ssh -t`. The commands that work without a terminal are listed by
-  `backupmanager help`. `backupmanager | tee log` still works.
 <!-- recent-changes:end -->
 
 ## License

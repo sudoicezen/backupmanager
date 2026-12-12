@@ -4,6 +4,18 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.203
+
+- **Rootless Podman trouble is no longer "fixed" with sudo.** When `podman` (as you) failed with "permission
+  denied", the app retried with sudo. That switches to root's storage, which is a different set of containers, so
+  the wrong ones were listed, backed up and restored without a word. It now says what went wrong and how to check
+  it (`podman ps`; after a podman update, `podman system migrate`, which stops your running containers). Docker is
+  unchanged: there, sudo reaches the same containers.
+- **A new stack from a container whose name has a dot works.** Compose refused the project name (`my.app`). The
+  stack is now named `my-app`; the container keeps its own name. Checked with real compose. One naming rule is
+  used everywhere, so a stack is saved and run under the same name, and a name that would become an existing
+  stack's (`my.app` next to `my-app`) is refused instead of taking that stack over.
+
 ### 2026.12.10.202
 
 - **An encrypted tar job notices a changed password.** If the password file changed, the job carried on with the

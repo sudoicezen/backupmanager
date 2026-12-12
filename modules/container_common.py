@@ -41,6 +41,15 @@ class Engine:
             return False
         self.base = [self.name]
         rc, out = self.run("ps", "-q", timeout=20)
+        if rc != 0 and self.name == "podman":
+            # (rootless podman keeps YOUR containers in your own storage: sudo would switch to root's — another set
+            # altogether — and back up or restore the wrong ones without a word. The real problem is said instead)
+            last = out.strip().splitlines()[-1] if out.strip() else "podman ps failed"
+            self.problem = (f"Podman (as you) didn't answer: {last[:200]} — your containers live in your own "
+                            "storage, so it isn't retried as root (that would show root's containers, not yours). "
+                            "Try `podman ps` in a terminal. After a podman update, `podman system migrate` often fixes it (it stops "
+                            "your running containers).")
+            return False
         if rc != 0 and re.search(r"permission denied|connect to the docker daemon|Cannot connect", out, re.I):
             if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
                 ok = app.call_from_thread(app._prime_sudo)
@@ -283,6 +292,12 @@ def _labels_from_string(text: str) -> dict:
         elif last is not None:
             out[last] += "," + part
     return out
+
+
+def stack_project_name(name: str) -> str:
+    """A compose project's name: lowercase letters, digits, - and _ only (compose refuses "my.app"), no - or _ at
+    the ends — one rule everywhere, so a stack is always saved and run under the same name."""
+    return re.sub(r"[^a-z0-9_-]", "-", (name or "").lower()).strip("-_") or "stack"
 
 
 def _env_line(e: str) -> str:
@@ -1465,15 +1480,22 @@ class Page:
                                v["start"])
         self.app.push_screen(bm.FormModal("➕ Run a new container", fields, "Create", "success", validate), go)
 
-    def _create_stack(self, name: str, folder: str, compose: str, env: str, start: bool) -> bool:
-        """True = written. (Callers that remove a container afterwards must check: its settings live only in it.)"""
+    def _create_stack(self, name: str, folder: str, compose: str, env: str, start: bool) -> str:
+        """The stack's (project) name once written, "" if not. (Callers that remove a container afterwards must
+        check: its settings live only in it — and use the name returned: it's what the stack was saved under.)"""
+        # (the container and its service keep their own names; two names that come out the same here — my.app next
+        # to an existing my-app — would be one project: the second would take the first over)
+        name = stack_project_name(name)
+        if name in self._known() or any(x.get("name") == name for x in self.stacks):
+            self.app._result("➕ New", False, f"A stack called {name} exists already — choose another name.")
+            return ""
         if find_compose_file(folder):
             self.app._result("➕ New", False, f"{folder} already has a compose file — use 📂 Open instead.")
-            return False
+            return ""
         if env and os.path.exists(os.path.join(folder, ".env")):   # (someone's settings and passwords: never replaced)
             self.app._result("➕ New", False, f"{folder} already has a .env file — move it away first, or pick another "
                              "folder.")
-            return False
+            return ""
         try:
             os.makedirs(folder, exist_ok=True)
             cf = os.path.join(folder, self._compose_name())
@@ -1485,7 +1507,7 @@ class Page:
                     fh.write(env)
         except OSError as e:
             self.app._result("➕ New", False, f"Couldn't write {folder}: {e.strerror}")
-            return False
+            return ""
         self._remember(name, folder, cf)
         s = {"name": name, "dir": folder, "files": cf, "containers": [], "running": 0, "down": True}
         if start:
@@ -1493,7 +1515,7 @@ class Page:
         else:
             self.refresh(True)
             self.edit_stack(s)
-        return True
+        return name
 
     def to_compose(self, c: dict) -> None:
         def work() -> None:
@@ -1507,7 +1529,7 @@ class Page:
             self.app._result("🧩 To compose", False, f"Couldn't inspect {c['name']}.")
             return
         compose, env = compose_from_inspect(info, img)
-        name = re.sub(r"[^a-z0-9_-]", "", c["name"].lower()) or "stack"
+        name = stack_project_name(c["name"])
         root = self._stacks_root() or str(bm.HOME / "docker")
         fields = [
             {"kind": "note", "value": f"Built from {c['name']}'s current settings (its environment goes into .env). "
@@ -1531,7 +1553,8 @@ class Page:
                     return
                 # (the container is removed next: only once its stack was really written — its settings, passwords
                 # included, live only in it)
-                if not self._create_stack(name, folder, compose, env, False):
+                name = self._create_stack(name, folder, compose, env, False)
+                if not name:
                     return
                 s = {"name": name, "dir": folder, "files": os.path.join(folder, self._compose_name())}
                 up = self._compose(s, "up", "-d")

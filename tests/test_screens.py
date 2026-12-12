@@ -9452,3 +9452,137 @@ async def test_ssh_revoke_a_key_everywhere(bm, tmp_path, monkeypatch):
         await pilot.pause(0.3)
         assert [h["verified"] for h in app.state["ssh_hosts"]] == ["", "", "x"]
         await close_popups(app, pilot)
+
+
+def test_stacks_folder_and_moving_a_stack_in(tmp_path, monkeypatch):
+    """Owner's request, 2026-12-12: one folder for every compose stack (one subfolder each). A stack living elsewhere
+    is marked and can be moved in: stopped, renamed (same disk), started again under the SAME project name from the
+    new place; a compose file naming the old full path is refused first; a failed start moves it back."""
+    import sys
+    import types
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    calls = tmp_path / "calls"
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    # (a fake docker: records compose calls; "config" resolves bind mounts the way compose does — ./ and ../ from the
+    # project folder, ~ from HOME — and fails on a missing env_file; "ps" lists containers while tmp/ps-ids exists)
+    (fake / "docker").write_text(f"""#!{sys.executable}
+import json, os, sys
+a = sys.argv[1:]
+if "--help" in a:
+    print("  --project-directory string"); sys.exit(0)
+if a[:1] == ["ps"]:
+    p = "{tmp_path}/ps-ids"
+    if "--format" in a:          # (json: a line per container, labels as one string — as docker prints them)
+        if os.path.exists(p) and ("-a" in a or os.path.exists("{tmp_path}/running")):
+            print(json.dumps({{"Labels": "com.docker.compose.project=web,com.docker.compose.service=web"}}))
+        sys.exit(0)
+    print(open(p).read() if os.path.exists(p) else ""); sys.exit(0)
+if a[:1] == ["inspect"]:
+    print("[]"); sys.exit(0)
+if "config" in a:
+    proj = a[a.index("--project-directory") + 1]
+    comp = a[a.index("-f") + 1]
+    binds, envs = [], []
+    for ln in open(comp):
+        t = ln.strip()
+        if t.startswith("- ") and ":" in t:
+            x = t[2:].split(":")[0]
+            if x.startswith("."):
+                x = os.path.normpath(os.path.join(proj, x))
+            binds.append(os.path.expanduser(x))
+        if t.startswith("env_file:"):
+            e = os.path.normpath(os.path.join(proj, t.split(":", 1)[1].strip()))
+            if not os.path.exists(e):
+                print("env file " + e + " not found", file=sys.stderr); sys.exit(1)
+    print(json.dumps({{"services": {{"web": {{"volumes": [{{"type": "bind", "source": b}} for b in binds]}}}}}}))
+    sys.exit(0)
+open("{calls}", "a").write(" ".join(a) + "\\n")
+if " up -d" in " ".join(a) and os.path.exists("{tmp_path}/fail-up"):
+    sys.exit(1)
+""")
+    (fake / "docker").chmod(0o755)
+    root, old = tmp_path / "stacks", tmp_path / "elsewhere" / "web"
+    root.mkdir()
+    old.mkdir(parents=True)
+    (old / "compose.yaml").write_text("services:\n  web:\n    image: nginx\n    volumes:\n      - ./data:/data\n")
+    (old / "data").mkdir()
+    (old / "data" / "keep.txt").write_text("x")
+    said = []
+    st = {"stacks_root": {"docker": str(root)}, "compose_stacks": {"docker": {}}}
+    app = types.SimpleNamespace(
+        state=st, _result=lambda t, ok, m: said.append((ok, m)), call_from_thread=lambda fn, *a: fn(*a),
+        run_worker=lambda fn, **k: fn(), _confirm=lambda t, body, lab, yes, *a, **k: yes(), set_status=lambda m: None)
+    monkeypatch.setattr(BM, "save_state", lambda s: None)
+    monkeypatch.setattr(BM, "log_activity", lambda *a, **k: None)
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "move_stack" in vars(v))
+    pg = cls.__new__(cls)
+    pg.app, pg.p = app, "cm-docker"
+    pg.eng = types.SimpleNamespace(name="docker", compose=[str(fake / "docker"), "compose"], base=[str(fake / "docker")])
+    pg.refresh = lambda *a: None
+    (tmp_path / "ps-ids").write_text("abc123\n")
+    (tmp_path / "running").write_text("")
+    s = {"name": "web", "dir": str(old), "files": str(old / "compose.yaml"), "containers": [1], "running": 1}
+    pg.stacks = [s]
+    assert pg.outside_root() == [s]
+    pg.move_stack(s)
+    new = root / "web"
+    assert said[-1][0], said
+    assert (new / "data" / "keep.txt").exists() and not old.exists()
+    log = calls.read_text().splitlines()
+    assert "-p web" in log[0] and log[0].endswith("down")
+    assert "-p web" in log[1] and f"--project-directory {new}" in log[1] and f"-f {new}/compose.yaml" in log[1]
+    assert st["compose_stacks"]["docker"]["web"]["dir"] == str(new)
+    # (a failed start from the new place: moved back, started as before)
+    (tmp_path / "fail-up").write_text("")
+    s2 = {"name": "web", "dir": str(new), "files": str(new / "compose.yaml"), "containers": [1], "running": 1}
+    st["stacks_root"]["docker"] = str(tmp_path / "stacks2")
+    (tmp_path / "stacks2").mkdir()
+    pg.stacks = [s2]
+    pg.move_stack(s2)
+    assert not said[-1][0] and "moved back" in said[-1][1] and (new / "compose.yaml").exists()
+    # (a compose file naming the folder's full path: refused, nothing stopped or moved)
+    (new / "compose.yaml").write_text(f"services:\n  web:\n    volumes:\n      - {new}/data:/data\n")
+    n_calls = len(calls.read_text().splitlines())
+    pg.move_stack(s2)
+    assert not said[-1][0] and "full path" in said[-1][1] and (new / "compose.yaml").exists()
+    assert len(calls.read_text().splitlines()) == n_calls
+    # (review of .211) a STOPPED stack whose containers exist is taken down too (they'd point at the old folder), and
+    # stays down; a ../ path reaching out of the folder is refused; a linked folder is refused
+    (tmp_path / "fail-up").unlink()
+    (new / "compose.yaml").write_text("services:\n  web:\n    image: nginx\n")
+    (tmp_path / "ps-ids").write_text("abc123\n")                 # (stopped containers still exist)
+    (tmp_path / "running").unlink()
+    s3 = {"name": "web", "dir": str(new), "files": str(new / "compose.yaml"), "containers": [1], "running": 0}
+    pg.stacks = [s3]
+    pg.move_stack(s3)
+    moved = tmp_path / "stacks2" / "web"
+    assert said[-1][0] and moved.exists()
+    last = calls.read_text().splitlines()[n_calls:]
+    assert len(last) == 1 and last[0].endswith(" down"), last            # (down, and not started again)
+    st["stacks_root"]["docker"] = str(root)
+    (moved / "compose.yaml").write_text("services:\n  web:\n    volumes:\n      - ../web-db:/var/lib/db\n")
+    (tmp_path / "ps-ids").unlink()
+    s4 = {"name": "web", "dir": str(moved), "files": str(moved / "compose.yaml"), "containers": [], "running": 0}
+    pg.stacks = [s4]
+    pg.move_stack(s4)
+    assert not said[-1][0] and "would point somewhere else" in said[-1][1] and moved.exists()
+    # (review of .211: ~ and ./../ forms — compose resolves them; and an env_file reached with ../)
+    monkeypatch.setenv("HOME", str(tmp_path))                     # (so ~ is the test's folder, for the fake too)
+    for line in (f"- ~/{moved.relative_to(tmp_path)}/config:/c", "- ./../shared:/s"):
+        (moved / "compose.yaml").write_text(f"services:\n  web:\n    volumes:\n      {line}\n")
+        pg.move_stack(s4)
+        assert not said[-1][0] and "would point somewhere else" in said[-1][1] and moved.exists(), (line, said[-1])
+    (moved / "compose.yaml").write_text("services:\n  web:\n    env_file: ../common.env\n")
+    (moved.parent / "common.env").write_text("A=1\n")
+    pg.move_stack(s4)
+    assert not said[-1][0] and "couldn't read the stack" in said[-1][1] and moved.exists()
+    (moved / "compose.yaml").write_text("services:\n  web:\n    image: nginx\n")
+    link = tmp_path / "linked"
+    link.symlink_to(moved)
+    s5 = {"name": "web", "dir": str(link), "files": str(link / "compose.yaml"), "containers": [], "running": 0}
+    pg.stacks = [s5]
+    pg.move_stack(s5)
+    assert not said[-1][0] and "is a link" in said[-1][1] and moved.exists()

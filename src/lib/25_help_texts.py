@@ -298,6 +298,13 @@ Managed by the optional **docker** module (with **container_common**). Install i
 *Modules: Install, Update & Remove*. Then: containers (Enter on one for start / stop / restart / logs / shell /
 remove…), compose stacks (up / down / restart / update), images, volumes and networks, and a clean-up that shows
 what would go before anything is deleted.
+
+**One folder for all your stacks.** The first time, you're asked where your compose stacks live: one folder, one
+subfolder per stack (e.g. `/srv/stacks/jellyfin/compose.yaml` with its `.env` and `./data` next to it). Then one
+backup of that folder holds every stack, and a rebuilt computer gets them all back. New stacks go there; a stack
+living elsewhere is marked 📦 — Enter on it › 📦 Move it into the stacks folder (stopped, moved on the same disk,
+started again with the same project name and volumes; moved back if it doesn't start). Change the folder any time:
+☰ Actions › 🧩 Compose stacks › 📁.
 """,
     "view-podman": """
 # Podman

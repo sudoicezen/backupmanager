@@ -57,6 +57,9 @@ safer or easier; the aim is a tool that stays small enough to be safe.
 - **It's tested on the real tools.** Every change runs each engine's backup and restore for real, on real ZFS
   and Btrfs, plus every page and button — see [how it's tested](TESTING.md), including what a dedicated test
   campaign found and which release fixed each problem.
+- **Want the details?** [Backup options in depth](docs/BACKUP_OPTIONS.md) explains each one: backing up from a
+  ZFS / Btrfs snapshot, database dumps, the deletion hold, several destinations, hard-to-delete backups, sealed
+  root jobs, sync safety, Docker stacks and SSH keys.
 
 New here? See [Quick start](#quick-start) — one command to download, and a 🚀 Guided Setup that asks what your
 computer is for.
@@ -505,6 +508,40 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.211
+
+- **Docker and Podman: one folder for all your compose stacks.** The first time you open the page, it asks where your
+  stacks live: one folder, one subfolder per stack (e.g. `/srv/stacks/jellyfin/compose.yaml`, with its `.env` and
+  `./data` next to it). Why: one backup of that folder holds every stack's compose file, settings and data, and a
+  rebuilt computer gets them all back from one restore. It's remembered, and used for new stacks, "run a container
+  as a stack" and the backups. Right after choosing it, you're offered a backup of the whole folder. Change it any
+  time: ☰ Actions › 🧩 Compose stacks › 📁.
+- **Stacks living elsewhere are marked 📦, and can be moved in**: Enter on one › 📦 Move it into the stacks folder.
+  First, compose itself is asked where every path the stack uses would point from the new place (`compose config`,
+  run from the folder, once as it is and once as if moved, with the same `.env` and every profile): bind mounts,
+  build folders, secrets, and the settings env files give. Whatever would point somewhere else stops the move
+  before anything is touched, whether it's written as the folder's full path, `~/…`, `$HOME/…` or `../…` (after a
+  move those would start the stack on an empty folder; `${PWD}/…` and `./…` move with it). What the existing
+  containers really have mounted must match too (they may have been made with another `.env` or an override), and
+  leftover containers of services no longer in the compose file are named (remove them first). A
+  stack with containers (stopped ones too, checked again just before) is taken down, its folder moved (same disk: a
+  rename, nothing copied), and a running one started again from there under the same project name, so its named
+  volumes and networks stay its own. If it doesn't start from the new place, it's moved back and started as before.
+  Also refused up front: another disk (copying data, including files only root can read, is left to you, with the
+  commands), a folder you can't write in, a folder that's a link, a stack of that name already there, or a compose
+  that can't do this (Ubuntu 24.04's podman-compose). Moving a stack with containers asks for a typed "I agree" (an
+  outage). The services that were running are exactly the ones started again. Afterwards, backups of any kind
+  (restic, borg, kopia, tar, Backrest plans, syncs either way) that covered its old folder, or a folder in it, and
+  now miss it are named.
+- The stacks folder can't be a system folder (`/etc`, `/var/lib/docker`…), and the backup offers say how many of your
+  stacks the folder actually holds (until they're moved in, a backup of it doesn't cover them).
+- Tested for real: the path check with the real `docker compose` (here and in CI), and a running stack with a named
+  volume moved in CI (it's back up from the new folder with the same volume).
+- New: [docs/BACKUP_OPTIONS.md](docs/BACKUP_OPTIONS.md), linked from the README. It explains, in plain words, the
+  backup options that need more than a line: backing up from a ZFS / Btrfs snapshot (the next release), database
+  dumps, the deletion hold, one folder to several destinations, hard-to-delete backups, sealed root jobs, sync
+  safety, the Docker stacks folder and SSH keys.
+
 ### 2026.12.10.210
 
 - **Revoke an SSH key.** On 🔑 Hosts & Keys, Enter on a host › **🗝 Keys allowed on this host** lists the keys in
@@ -606,32 +643,6 @@ The first of the two-way sync fixes, from a dedicated test with real rclone and 
   - A root-run sync on a folder of yours doesn't use the lock: root never writes into your folders.
 - (The settings format stays 22: existing two-way syncs get this the next time they're saved. A fourth "write your
   job files again" in two days isn't worth it here. Syncs saved since .206's rewrite already carry it.)
-
-### 2026.12.10.206
-
-Fixes to merged restic jobs, found by a dedicated test of merging. Settings format 22: you're asked once to write
-your job files again. Why again so soon: a merged job that already has the first problem below is losing history
-right now.
-- **A repository can't be "merged" into itself.** The same repository written two ways (`/srv/repo` and
-  `local:/srv/repo`, `sftp:alex@nas:/r` and `sftp:nas:/r`, `s3:https://host/b` and `s3:host/b`) was offered as a
-  merge. In copy mode, the merged-in job's retention then thinned the first job's own history (a real run cut 6
-  daily snapshots to 1).
-  - Merging now compares the exact repository, however it's written.
-  - A job that already has it refuses the copy at run time (restic's own repository id tells), and touches
-    nothing. The same applies to two copy destinations that are one repository written two ways.
-- **Different repositories on one server are no longer called "the same repository — remove one".** That advice
-  could have led someone to delete their only job going to a second repository.
-- **The "many files disappeared" hold protects every destination,** not just the first. Each keeps its own
-  snapshot from before (its own backup, or its copy of the held one), with how to release it in the log. Before,
-  a merged-in destination thinned its own away on the next run, which is the copy that matters when the first one
-  is the disk that was hit. If marking a snapshot fails, the log says so instead of claiming it's kept. The release
-  command now works: it releases by the `bm-held` mark (`restic tag --tag bm-held --remove bm-held`). The old one
-  named a snapshot id that marking had already changed, so it quietly did nothing.
-- **Copy mode is no longer offered when it can't work.** When both jobs need a cloud login of the same kind (two
-  AWS logins, say), every run failed and the merged-in destination stopped getting backups. Every destination's
-  login is checked, including the merged-in job's extra ones. And copy mode now says
-  its cost where it's chosen: copying into a repository that already has backups can take up to twice the space
-  there, and its first run sends the whole history once.
 <!-- recent-changes:end -->
 
 ## License

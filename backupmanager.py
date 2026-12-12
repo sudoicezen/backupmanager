@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.210"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.211"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -18295,7 +18295,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "4ba7bd851be4fa9cffa51669312ac47f20cbf6407b33cddd743554b7de2ccde2", "requires": [], "view": "",
+                         "sha256": "08d227d8a04413c7f060725136b7fad0e73b553a6a2c1eea2ed4a2a046e6a334", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -20099,6 +20099,13 @@ Managed by the optional **docker** module (with **container_common**). Install i
 *Modules: Install, Update & Remove*. Then: containers (Enter on one for start / stop / restart / logs / shell /
 remove…), compose stacks (up / down / restart / update), images, volumes and networks, and a clean-up that shows
 what would go before anything is deleted.
+
+**One folder for all your stacks.** The first time, you're asked where your compose stacks live: one folder, one
+subfolder per stack (e.g. `/srv/stacks/jellyfin/compose.yaml` with its `.env` and `./data` next to it). Then one
+backup of that folder holds every stack, and a rebuilt computer gets them all back. New stacks go there; a stack
+living elsewhere is marked 📦 — Enter on it › 📦 Move it into the stacks folder (stopped, moved on the same disk,
+started again with the same project name and volumes; moved back if it doesn't start). Change the folder any time:
+☰ Actions › 🧩 Compose stacks › 📁.
 """,
     "view-podman": """
 # Podman

@@ -1142,13 +1142,25 @@ class Page:
             t.move_cursor(row=min(cur, t.row_count - 1))
         st = self.app.query_one(f"#{self.p}-st", D)
         st.clear()
+        out = {x["name"] for x in self.outside_root()}
         for s in self.stacks:
             n = len(s["containers"])
+            folder = s["dir"] + ("  📦 outside the stacks folder" if s["name"] in out else "")
             if s.get("down"):
-                st.add_row("⏹", s["name"], "down", s["dir"])
+                st.add_row("⏹", s["name"], "down", folder)
                 continue
             st.add_row("✅" if s["running"] == n else ("○" if not s["running"] else "⚠️"), s["name"],
-                       f"{s['running']} / {n}", s["dir"])
+                       f"{s['running']} / {n}", folder)
+        root = self._saved_root()
+        self.app.query_one(f"#{self.p}-st-label", bm.Label).update(
+            "🧩 Compose stacks" + (f" — in {root}" if root else " — ☰ Actions › 🧩 › 📁 choose one folder for them all")
+            + " — Enter on one to edit, back up, start or stop it")
+        if not root and not (self.app.state.get("stacks_root_asked") or {}).get(self.eng.name) and \
+                self.eng.compose and self.app.current_view == self.view and len(self.app.screen_stack) == 1 and \
+                not bm.DEMO:
+            self.app.state.setdefault("stacks_root_asked", {})[self.eng.name] = True   # (asked once; 📁 any time)
+            bm.save_state(self.app.state)
+            self.choose_root(first=True)
         used = {}
         for c in cs:
             used.setdefault(c["image"], []).append(c["name"])
@@ -1281,7 +1293,16 @@ class Page:
 
     def _m_stacks(self) -> None:
         running = [s for s in self.stacks if not s.get("down") and s["running"]]
+        root = self._saved_root()
+        out = self.outside_root()
         self._menu("🧩 Compose stacks", [
+            (f"📁 Stacks folder: {root} — change…" if root else "📁 Choose the folder for all your stacks…",
+             self.choose_root)] + ([(f"📦 {len(out)} stack(s) live outside it — move one in…",
+                                    lambda: self._pick("📦 Move which stack into the stacks folder?",
+                                                       [(x["name"], x["name"]) for x in out],
+                                                       lambda n: self.move_stack(next(x for x in out
+                                                                                      if x["name"] == n))))]
+                                  if out else []) + [
             ("➕ New stack…", self.new_stack), ("📂 Open a compose folder…", self.open_folder),
             ("💾 Back up compose files…", self.backup_all),
             ("🗑 Delete a stack…", lambda: self._pick("🗑 Delete which stack?", [(x["name"], x["name"])
@@ -1996,15 +2017,17 @@ echo ">>> ✅ Restored {name} — start its containers again."
         if not s:
             return []
         nm = s["name"]
+        mv = [(f"📦 Move it into the stacks folder ({self._saved_root()})…", lambda: self.move_stack(s))] \
+            if s in self.outside_root() else []
         if s.get("down"):
-            return [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
+            return mv + [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
                     ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                     ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
                     ("♻ Restore the whole stack from a backup…", lambda: self.app._stack_restore(
                         s, list(self.eng.base), self._compose(s) or [])),
                     ("✖ Forget (remove from this list — files aren't touched)", lambda: self._forget(s)),
                     ("🗑 Delete this stack…", lambda: self.delete_stack(s))]
-        return [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
+        return mv + [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
                 ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                 ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
                 ("♻ Restore the whole stack from a backup…", lambda: self.app._stack_restore(
@@ -2096,8 +2119,17 @@ echo ">>> ✅ Restored {name} — start its containers again."
         self.app.push_screen(bm.FolderBrowserModal(bm.LOCAL_SOURCE, "Local disk", self._stacks_root() or str(bm.HOME),
                                                    title="📂 The folder with the compose file"), chosen)
 
+    def _saved_root(self) -> str:
+        """The stacks folder you chose (one subfolder per stack), if you did."""
+        return (self.app.state.get("stacks_root") or {}).get(self.eng.name, "")
+
     def _stacks_root(self) -> str:
-        """The folder most of the stacks live in (e.g. ~/docker with one subfolder per stack), if there is one."""
+        """The stacks folder you chose — or, until you do, the folder most of the stacks live in (e.g. ~/docker with
+        one subfolder per stack), if there is one."""
+        return self._saved_root() or self._guessed_root()
+
+    def _guessed_root(self) -> str:
+        """The folder most of the stacks live in, if there is one."""
         dirs = [s["dir"] for s in self.stacks if s.get("dir")]
         parents: dict[str, int] = {}
         for d in dirs:
@@ -2114,6 +2146,417 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 if b in COMPOSE_NAMES:
                     counts[b] = counts.get(b, 0) + 1
         return max(counts.items(), key=lambda kv: kv[1])[0] if counts else "compose.yaml"
+
+    @staticmethod
+    def _inside(path: str, root: str) -> bool:
+        return bool(path and root) and (os.path.realpath(path).rstrip("/") + "/").startswith(
+            os.path.realpath(root).rstrip("/") + "/")
+
+    def outside_root(self) -> list[dict]:
+        """Stacks whose folder isn't directly in the stacks folder (root/<stack>)."""
+        root = self._saved_root()
+        if not root:
+            return []
+        rr = os.path.realpath(root).rstrip("/")
+        return [s for s in self.stacks if s.get("dir") and
+                os.path.dirname(os.path.realpath(s["dir"]).rstrip("/")) != rr]
+
+    def choose_root(self, first: bool = False) -> None:
+        """Ask for the stacks folder: one folder holding every compose stack, one subfolder each."""
+        guess = self._stacks_root() or str(bm.HOME / "stacks")
+        n_out = len([s for s in self.stacks if s.get("dir") and
+                     os.path.dirname(os.path.realpath(s["dir"]).rstrip("/")) != os.path.realpath(guess).rstrip("/")])
+
+        def validate(v) -> str | None:
+            r = os.path.expanduser((v.get("root") or "").strip())
+            if not os.path.isabs(r):
+                return "Use a full path, e.g. /srv/stacks or ~/stacks."
+            rr = os.path.realpath(r)
+            if rr in ("/", os.path.realpath(str(bm.HOME))):
+                return "Pick a folder of its own (e.g. ~/stacks), not / or your whole home folder."
+            if any(rr == x or rr.startswith(x + "/") for x in ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+                                                               "/boot", "/proc", "/sys", "/dev", "/run", "/tmp",
+                                                               "/var/lib/docker", "/var/lib/containers")):
+                return f"{rr} is a system folder: pick one of your own (e.g. /srv/stacks or ~/stacks)."
+            if os.path.exists(r) and not os.path.isdir(r):
+                return f"{r} is a file."
+            return None
+
+        def go(v) -> None:
+            st = self.app.state
+            if not v:
+                if first:
+                    st.setdefault("stacks_root_asked", {})[self.eng.name] = True
+                    bm.save_state(st)
+                    self.app.set_status("No stacks folder for now — ☰ Actions › 🧩 Compose stacks › 📁 sets one.")
+                return
+            r = os.path.realpath(os.path.expanduser(v["root"].strip()))
+            try:
+                os.makedirs(r, exist_ok=True)
+            except OSError as e:
+                self.app._result("📁 Stacks folder", False, f"Couldn't create {r}: {e.strerror}. Create it yourself "
+                                 f"(e.g. sudo mkdir -p {r} && sudo chown $USER: {r}) and choose it again.")
+                return
+            st.setdefault("stacks_root", {})[self.eng.name] = r
+            st.setdefault("stacks_root_asked", {})[self.eng.name] = True
+            bm.save_state(st)
+            self.refresh(True)
+            out = self.outside_root()
+            inside = len([x for x in self.stacks if x.get("dir")]) - len(out)
+            msg = (f"New stacks go into {r}/<name>/. " +
+                   (f"{len(out)} stack(s) live elsewhere — they're marked 📦 in the list; Enter on one › 📦 Move it "
+                    "into the stacks folder. Until then a backup of this folder doesn't hold them." if out
+                    else "Every stack you have already lives there."))
+            self.app._menu_fns(f"📁 Stacks folder: {r}", [
+                (f"💾 Protect it now: back up the whole stacks folder (it holds {inside} of your "
+                 f"{len([x for x in self.stacks if x.get('dir')])} stacks)…",
+                 lambda: self._backup_scan(f"{self.eng.name}-stacks",
+                                           [(f"The stacks folder: {r}", "root", [r])])),
+                (f"✅ Done — {msg}", lambda: None)])
+        self.app.push_screen(bm.FormModal("📁 Where do your compose stacks live?", [
+            {"kind": "note", "value":
+                "Keep every compose stack in ONE folder, one subfolder per stack:\n"
+                "  /srv/stacks/jellyfin/compose.yaml   (+ .env, ./data)\n"
+                "  /srv/stacks/immich/compose.yaml\n\n"
+                "Why: one folder to back up holds every stack's compose file, settings and data; one place to find "
+                "everything; and a rebuilt computer gets it all back from one restore (docker compose up -d in each "
+                "subfolder). Keep each stack's data next to its compose file (./data), not scattered around."
+                + (f"\n\n{n_out} of your stacks live somewhere else now: you can move each one in afterwards."
+                   if n_out else "")},
+            {"kind": "input", "id": "root", "label": "The stacks folder (created if it doesn't exist):",
+             "value": guess}], "Use this folder", "success", validate), go)
+
+    def _backup_sources(self) -> list[tuple[str, list[str]]]:
+        """Every backup's sources (restic, borg/kopia/tar, Backrest plans, syncs): (its name, its folders)."""
+        st = self.app.state
+        out = [(f"restic job {j['name']}", bm.job_sources(j)) for j in st.get("restic_jobs", [])]
+        out += [(f"{j.get('engine', 'borg')} job {j['name']}", bm.job_sources(j)) for j in st.get("backup_jobs", [])]
+        for j in st.get("backrest_jobs", []):
+            try:
+                paths = [p for d in bm.br_dests(j) for p in bm.br_live_paths(d)]
+            except Exception:
+                paths = list(j.get("paths") or [])
+            out.append((f"plan {j.get('name', '?')}", paths))
+        out += [(f"sync {j.get('label') or j.get('id')}",
+                 [j.get("source", "")] + [d for d in bm.sync_dests(j) if d.startswith("/")]) for j in st.get("syncs", [])]
+        return out
+
+    def _compose_env(self, d: str) -> dict:
+        """Run compose from the stack's folder (${PWD} in a compose file is the folder compose runs FROM)."""
+        return {**os.environ, "PWD": d}
+
+    def _resolved_paths(self, s: dict, proj: str, env: str) -> tuple[list[str] | None, str]:
+        """Every host path the stack uses, as compose itself resolves it (bind mounts, build contexts, secrets,
+        configs — ~, $HOME, ${PWD}, ../ and .env values included; every profile), run from proj as its folder, then
+        each service's settings ("env:" lines: what env files set). (None, why) if it can't."""
+        cmd = list(self.eng.compose) + ["-p", s["name"], "--project-directory", proj, "--profile", "*"]
+        for f in self._stack_files(s):
+            cmd += ["-f", f]
+        cmd += ["--env-file", env if os.path.exists(env) else "/dev/null", "config", "--format", "json"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=proj,
+                               env=self._compose_env(proj))
+            if r.returncode != 0:
+                return None, (r.stderr or r.stdout).strip()[-300:]
+            d = json.loads(r.stdout)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            return None, str(e)
+        out = []
+        for sv in (d.get("services") or {}).values():
+            for v in sv.get("volumes") or []:
+                if isinstance(v, dict) and v.get("type") == "bind" and v.get("source"):
+                    out.append(v["source"])
+            b = sv.get("build")
+            if isinstance(b, dict) and b.get("context") and "://" not in b["context"]:
+                out.append(b["context"])
+            for e in sv.get("env_file") or []:
+                out.append(e.get("path", "") if isinstance(e, dict) else e)
+        for top in ("secrets", "configs"):
+            for x in (d.get(top) or {}).values():
+                if isinstance(x, dict) and x.get("file"):
+                    out.append(x["file"])
+        for v in (d.get("volumes") or {}).values():      # (a "local" volume bound to a folder through driver_opts)
+            o = (v or {}).get("driver_opts") or {}
+            if isinstance(o, dict) and "bind" in str(o.get("o", "")) and o.get("device"):
+                out.append(o["device"])
+        out += [f"svc:{n}" for n in sorted(d.get("services") or {})]
+        for name, sv in sorted((d.get("services") or {}).items()):   # (env files are merged into "environment")
+            envd = sv.get("environment") or {}
+            for k, v in sorted(envd.items() if isinstance(envd, dict) else []):
+                out.append(f"env:{name}:{k}={v}")
+        return out, ""
+
+    def _mounted_now(self, name: str) -> list[str] | None:
+        """The host folders the stack's existing containers REALLY have mounted (whatever .env, override or shell
+        they were made with)."""
+        ids = self._project_containers(name)
+        if not ids:
+            return [] if ids is not None else None
+        try:
+            r = subprocess.run(list(self.eng.base) + ["inspect", *ids], capture_output=True, text=True, timeout=60)
+            info = json.loads(r.stdout) if r.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            info = None
+        if info is None:
+            return None
+        return [m["Source"] for c in info for m in (c.get("Mounts") or []) if m.get("Type") == "bind" and m.get("Source")]
+
+    def _services_of(self, name: str, all_: bool) -> list[str] | None:
+        """The compose services of the project's containers (running ones, or all with all_), as JSON — what docker
+        and podman both print. None if it can't be told."""
+        try:
+            r = subprocess.run(list(self.eng.base) + ["ps"] + (["-a"] if all_ else []) +
+                               ["--filter", f"label=com.docker.compose.project={name}", "--format", "json"],
+                               capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        txt = r.stdout.strip()
+        try:
+            rows = json.loads(txt) if txt.startswith("[") else [json.loads(x) for x in txt.splitlines() if x.strip()]
+        except ValueError:
+            return None
+        out = set()
+        for c in rows:
+            lab = c.get("Labels") or {}
+            if isinstance(lab, str):
+                lab = _labels_from_string(lab)
+            if lab.get("com.docker.compose.service"):
+                out.add(lab["com.docker.compose.service"])
+        return sorted(out)
+
+    def _running_services(self, name: str) -> list[str] | None:
+        return self._services_of(name, False)
+
+    def _project_containers(self, name: str) -> list[str] | None:
+        try:
+            r = subprocess.run(list(self.eng.base) + ["ps", "-a", "-q", "--filter",
+                                                      f"label=com.docker.compose.project={name}"],
+                               capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout.split() if r.returncode == 0 else None
+
+    def move_stack(self, s: dict) -> None:
+        """Move a stack's folder into the stacks folder: taken down, moved (same disk: a rename, nothing copied),
+        started again from there under the SAME project name (its named volumes and networks stay its own), and
+        checked. Compose itself says, first, where every path would point from the new place; anything that would
+        point somewhere else stops it before anything is touched. A failed start moves it back."""
+        root = self._saved_root()
+        src = os.path.realpath(s.get("dir") or "")
+        if not self.eng.compose:
+            self._compose(s)            # (says compose isn't installed)
+            return
+        if not root or not src or not os.path.isdir(src):
+            self.app._result("📦 Move", False, "Choose a stacks folder first, and the stack's folder must exist.")
+            return
+        dst = os.path.join(root, os.path.basename(src))
+        self.app.set_status(f"📦 Checking whether {s['name']} can be moved…")
+
+        def precheck() -> None:
+            why = []
+            if os.path.islink((s.get("dir") or "").rstrip("/")):
+                why.append(f"{s['dir']} is a link to {src}. Move the real folder by hand (and remove the link), then "
+                           "📂 Open it.")
+            if os.path.islink(dst) and os.path.realpath(dst) == src:
+                try:
+                    os.unlink(dst)          # (our own check's link, left by a crash: not "a stack already there")
+                except OSError:
+                    pass
+            if os.path.exists(dst) or os.path.islink(dst):
+                why.append(f"{dst} exists already.")
+            if self._inside(root, src):
+                why.append("The stacks folder is inside this stack's folder.")
+            try:
+                if os.stat(src).st_dev != os.stat(root).st_dev:
+                    why.append(f"{src} is on another disk than {root}. Moving would copy all its data (and files only "
+                               "root can read), which can't be checked from here. Do it by hand: stop it, sudo rsync "
+                               f"-aHAX {src}/ {dst}/, then 📂 Open {dst}, start it, and delete the old folder once it "
+                               "works.")
+            except OSError as e:
+                why.append(f"Can't look at it: {e.strerror}.")
+            for d in (src, os.path.dirname(src), root):
+                if not os.access(d, os.W_OK):
+                    why.append(f"You can't write in {d} (needed to move the folder): sudo chown it to you, or sudo "
+                               "mv it by hand, then 📂 Open it.")
+            try:
+                hlp = subprocess.run(list(self.eng.compose) + ["--help"], capture_output=True, text=True, timeout=30)
+                ok_flag = "--project-directory" in (hlp.stdout + hlp.stderr)
+            except (OSError, subprocess.TimeoutExpired):
+                ok_flag = False
+            if not ok_flag:
+                why.append(f"This {self.eng.name} compose ({' '.join(self.eng.compose)}) can't be told the folder to "
+                           "start a stack from (--project-directory), so it can't be started again from the new place. "
+                           "Move it by hand: down, mv the folder, then 📂 Open it there and ▶ Up.")
+            hits = []
+            if not why:
+                # (where would every path point from the new place? compose resolves them — ~, $HOME, ../, .env —
+                # once as it is, once as if moved: a link at the new place stands in for the folder meanwhile)
+                env = os.path.join(src, ".env")
+                before, err = self._resolved_paths(s, src, env)
+                after, err2 = None, ""
+                if before is not None:
+                    try:
+                        os.symlink(src, dst)
+                        after, err2 = self._resolved_paths(s, dst, env)
+                    except OSError as e:
+                        err2 = e.strerror
+                    finally:
+                        if os.path.islink(dst):
+                            os.unlink(dst)
+                if before is None:
+                    why.append(f"Compose couldn't read the stack, so where its paths point can't be checked: {err}")
+                elif after is None:
+                    why.append("From the new place, compose couldn't read the stack (a file it needs would be "
+                               f"missing there — e.g. one reached with ../): {err2}")
+                elif len(before) != len(after):
+                    why.append("Compose reads the stack differently from the new place.")
+                else:
+                    def moved(x: str) -> str:      # (a path as it should be after the move)
+                        return dst + x[len(src):] if self._inside(x, src) else x
+                    for a, b in zip(before, after):
+                        if a.startswith(("env:", "svc:")):
+                            # (settings from env files: the same after the move, but for the folder itself — the
+                            # folder's own path only, not /x/immich-data next to /x/immich)
+                            if b != re.sub(re.escape(src) + r"(?=/|$|[:;,\s\"'])", lambda _m: dst, a):
+                                hits.append(f"{a[4:]}  →  would be {b[4:]}")
+                            continue
+                        ra = os.path.realpath(a) if os.path.exists(a) else a
+                        if b.startswith(dst.rstrip("/") + "/") or b == dst:
+                            rb = moved(os.path.realpath(b)) if os.path.exists(b) else b   # (through the stand-in link)
+                        else:
+                            rb = os.path.realpath(b) if os.path.exists(b) else b
+                        if os.path.normpath(rb) != os.path.normpath(moved(ra)):
+                            hits.append(f"{a}  →  would be {b}")
+                    # (what the existing containers REALLY mount — made with another .env, an override, another
+                    # shell — must be what compose says too, or the restart from the new place would differ)
+                    cfg_svcs = {x[4:] for x in before if x.startswith("svc:")}
+                    have = self._services_of(s["name"], True) or []
+                    orphans = sorted(set(have) - cfg_svcs)
+                    if orphans:
+                        why.append(f"Containers of services that aren't in the compose file any more: "
+                                   f"{', '.join(orphans)}. Remove them first ({' '.join(self.eng.compose)} -p "
+                                   f"{s['name']} down --remove-orphans, or ⏹ Down and delete them), then move it.")
+                    real = self._mounted_now(s["name"])
+                    if real is None and s.get("containers"):
+                        why.append("Couldn't look at what the stack's containers have mounted.")
+                    known_paths = {os.path.normpath(os.path.realpath(x) if os.path.exists(x) else x)
+                                   for x in before if not x.startswith(("env:", "svc:"))}
+                    for m in real or []:
+                        rm_ = os.path.normpath(os.path.realpath(m) if os.path.exists(m) else m)
+                        if rm_ not in known_paths and self._inside(rm_, src):
+                            hits.append(f"{m}  (mounted by a container now, but not in what compose says from here)")
+                    if hits:
+                        why.append("These paths would point somewhere else after the move (the stack would start on "
+                                   "an empty folder there). Write them as ./… inside the stack's folder, or as full "
+                                   "paths outside it:\n  " + "\n  ".join(hits[:8]))
+            now = self._project_containers(s["name"])
+            self.app.call_from_thread(self._move_ask, s, src, dst, root, why, now)
+        self.app.run_worker(precheck, thread=True, group=f"{self.p}-move")
+
+    def _move_ask(self, s: dict, src: str, dst: str, root: str, why: list[str], now: list[str] | None) -> None:
+        self.app.set_status("")
+        if why:
+            self.app._result("📦 Can't move it safely", False, "\n\n".join(why))
+            return
+        exist = bool(now) if now is not None else bool(s.get("containers"))
+        body = (f"Move {s['name']} from\n  {src}\ninto\n  {dst}\n\n" +
+                ("Its containers are taken down (stopped and removed — volumes and files are kept), the folder is "
+                 "moved, and " + ("it's started again from there — a short outage. " if s.get("running") else
+                                  "it stays down until you ▶ Up. ") if exist else "It has no containers: it's only "
+                                                                                  "moved. ") +
+                "Same disk, so nothing is copied. It keeps its project name, so its named volumes and networks stay "
+                "its own. Compose checked that every path points to the same place from there. If it doesn't start "
+                "from the new place, it's moved back and started as before.")
+        def work() -> None:
+            try:
+                work_()
+            except Exception as e:       # (a compose that hangs, a binary gone…: said, with where things stand)
+                where = dst if os.path.isdir(dst) else src if os.path.isdir(src) else "?"
+                self.app.call_from_thread(self.app._result, "📦 Move", False,
+                                          f"The move stopped with an error ({e}). The stack's folder is now {where}; "
+                                          "check it with ▶ Up / 📜 Logs.")
+                self.app.call_from_thread(self.refresh, True)
+
+        def compose(d: str, fl: list[str], *a: str) -> tuple[int, str]:
+            cmd = list(self.eng.compose) + ["-p", s["name"], "--project-directory", d, "--profile", "*"]
+            for f in fl:
+                cmd += ["-f", f]
+            r = subprocess.run(cmd + list(a), capture_output=True, text=True, timeout=900, cwd=d,
+                               env=self._compose_env(d))
+            return r.returncode, (r.stdout + r.stderr).strip()[-600:]
+
+        def work_() -> None:
+            log = []
+            old = [src.rstrip("/") + "/", (s.get("dir") or "").rstrip("/") + "/"]
+            files = []
+            for f in self._stack_files(s):
+                hit = next((o for o in old if o != "/" and f.startswith(o)), "")
+                files.append(dst + "/" + f[len(hit):] if hit else f)
+            again = self._project_containers(s["name"])          # (started meanwhile? then it isn't "only moved")
+            if again and not exist:
+                self.app.call_from_thread(self.app._result, "📦 Move", False, f"{s['name']} has containers now (it "
+                                          "was started meanwhile) — nothing was changed. Try the move again.")
+                return
+            svcs = self._running_services(s["name"])     # (exactly what ran is started again — profiles too)
+            start = bool(svcs)                            # (what runs NOW — the list may be minutes old)
+            unknown = svcs is None and bool(s.get("running"))
+            svcs = svcs or []
+            if exist or again:
+                rc, out = compose(src, self._stack_files(s), "down")
+                if rc != 0:
+                    self.app.call_from_thread(self.app._result, "📦 Move", False,
+                                              f"Couldn't take it down — nothing was moved.\n{out}")
+                    return
+                log.append("taken down")
+            try:
+                os.rename(src, dst)
+            except OSError as e:
+                note = "."
+                if start:
+                    rc2, _o = compose(src, self._stack_files(s), "up", "-d", *svcs)
+                    note = " and started again." if rc2 == 0 else " — and it DIDN'T start again: ▶ Up it."
+                elif exist:
+                    note = " (down: ▶ Up brings it back)."
+                self.app.call_from_thread(self.app._result, "📦 Move", False,
+                                          f"Couldn't move the folder ({e.strerror}) — it's where it was{note}")
+                return
+            log.append(f"moved to {dst}")
+            if start:
+                rc, out = compose(dst, files, "up", "-d", *svcs)
+                if rc != 0:
+                    try:
+                        os.rename(dst, src)
+                        rc2, _o = compose(src, self._stack_files(s), "up", "-d", *svcs)
+                        back = ("moved back and started as before" if rc2 == 0 else
+                                "moved back — but it didn't start there either: ▶ Up it, and look at its logs")
+                    except OSError as e:
+                        back = f"COULDN'T move it back ({e.strerror}) — it's in {dst}; start it there by hand"
+                    self.app.call_from_thread(self.app._result, "📦 Move", False,
+                                              f"It didn't start from {dst}, so it was {back}.\n{out}")
+                    return
+                log.append("started")
+            if unknown:
+                log.append("left down (which of its services ran couldn't be read — ▶ Up starts it)")
+            known = self._known()
+            known.pop(s["name"], None)
+            self._remember(s["name"], dst, ",".join(files))
+            bm.log_activity("Docker", f"Stack {s['name']} moved into the stacks folder", f"{src} → {dst}")
+            lost = [n for n, srcs in self._backup_sources()
+                    if any(x and (self._inside(src, x) or self._inside(x, src)) for x in srcs)
+                    and not any(x and (self._inside(dst, x) or self._inside(x, dst)) for x in srcs)]
+            self.app.call_from_thread(self.app._result, "📦 Moved", True,
+                                      f"{s['name']}: " + ", ".join(log) + "." + (" Check it works (its web page, "
+                                      "its logs)." if start else "") +
+                                      (f"\n\n⚠️ These backups covered its old folder (or a folder in it) and now "
+                                       f"miss it: {', '.join(lost)}. Point them at {dst} (or add {root}); 💾 Back Up "
+                                       "Compose Files › the stacks folder › add it to an existing job." if lost else ""))
+            self.app.call_from_thread(self.refresh, True)
+        self.app._confirm(f"📦 Move {s['name']} into the stacks folder?", body, "Move it",
+                          lambda: self.app.run_worker(work, thread=True, group=f"{self.p}-move"),
+                          "error" if exist else "warning",
+                          footer="Its files are moved, not changed; a start that fails moves it back.")
 
     def new_stack(self) -> None:
         root = self._stacks_root() or str(bm.HOME / "docker")
@@ -2209,7 +2652,9 @@ echo ">>> ✅ Restored {name} — start its containers again."
                            "files", allf))
         root = self._stacks_root()
         if root:
-            scopes.append((f"The folder with all your stacks: {root}", "root", [root]))
+            have = len([x for x in self.stacks if x.get("dir") and self._inside(x["dir"], root)])
+            scopes.append((f"The stacks folder: {root} (holds {have} of your {len(self.stacks)} stacks)", "root",
+                           [root]))
         dirs = sorted({s["dir"] for s in self.stacks if s.get("dir")})
         if dirs and (not root or any(os.path.dirname(d.rstrip("/")) != root for d in dirs)):
             scopes.append((f"Every stack's whole folder ({len(dirs)} folders)", "dirs", dirs))
@@ -2509,7 +2954,7 @@ rm -f "$out"
             return f"{rp} is too close to the top of the disk"
         if rp == home or home.startswith(rp.rstrip("/") + "/"):
             return f"{rp} is (or holds) your home folder"
-        if rp == os.path.realpath(self._stacks_root() or "/nonexistent"):
+        if rp in {os.path.realpath(x) for x in (self._saved_root(), self._guessed_root()) if x}:
             return f"{rp} is the folder that holds all your stacks"
         if any(os.path.realpath(x.get("dir") or "") != rp and
                (os.path.realpath(x.get("dir") or "/x") + "/").startswith(rp.rstrip("/") + "/") for x in self.stacks):

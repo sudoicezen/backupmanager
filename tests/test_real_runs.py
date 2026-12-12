@@ -1558,3 +1558,115 @@ def test_sync_keeps_private_files_private(tmp_path):
     (b / "id_secret").chmod(0o644)
     subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
     assert mode(b / "id_secret") == 0o600
+
+
+def test_moving_a_real_running_stack_into_the_stacks_folder(tmp_path, monkeypatch):
+    """Owner's request, 2026-12-12 (the stacks folder): a RUNNING compose stack with a named volume is moved into the
+    stacks folder and comes back up from there under the same project — same named volume (its data kept), the
+    containers' working folder is the new one. Real Docker (CI); skipped where Docker can't be used."""
+    import types
+    if not shutil.which("docker") or subprocess.run(["docker", "info"], capture_output=True, timeout=30).returncode:
+        pytest.skip("Docker isn't usable here")
+    if subprocess.run(["docker", "compose", "version"], capture_output=True, timeout=30).returncode:
+        pytest.skip("docker compose isn't installed")
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    name = f"bmmove{os.getpid()}"
+    root, old = tmp_path / "stacks", tmp_path / "elsewhere" / name
+    root.mkdir()
+    old.mkdir(parents=True)
+    (old / "compose.yaml").write_text(
+        "services:\n  app:\n    image: busybox:1.36\n    command: sh -c 'echo kept > /v/mark; sleep 600'\n"
+        "    volumes:\n      - vol:/v\n      - ./data:/d\nvolumes:\n  vol: {}\n")
+    (old / "data").mkdir()
+    up = ["docker", "compose", "-p", name]
+    try:
+        r = subprocess.run(up + ["--project-directory", str(old), "-f", str(old / "compose.yaml"), "up", "-d"],
+                           capture_output=True, text=True, timeout=300)
+        assert r.returncode == 0, r.stderr
+        said = []
+        st = {"stacks_root": {"docker": str(root)}, "compose_stacks": {"docker": {}}}
+        app = types.SimpleNamespace(
+            state=st, _result=lambda t, ok, m: said.append((ok, m)), call_from_thread=lambda fn, *a: fn(*a),
+            run_worker=lambda fn, **k: fn(), _confirm=lambda t, b, lab, yes, *a, **k: yes(),
+            set_status=lambda m: None)
+        monkeypatch.setattr(BM, "save_state", lambda s: None)
+        cls = next(v for v in vars(cc).values() if isinstance(v, type) and "move_stack" in vars(v))
+        pg = cls.__new__(cls)
+        pg.app, pg.p, pg.refresh = app, "cm-docker", (lambda *a: None)
+        pg.eng = types.SimpleNamespace(name="docker", compose=["docker", "compose"], base=["docker"])
+        s = {"name": name, "dir": str(old), "files": str(old / "compose.yaml"), "containers": [1], "running": 1}
+        pg.stacks = [s]
+        pg.move_stack(s)
+        assert said and said[-1][0], said
+        new = root / name
+        assert (new / "compose.yaml").exists() and not old.exists()
+        ps = subprocess.run(["docker", "ps", "--filter", f"label=com.docker.compose.project={name}", "--format",
+                             '{{.State}} {{.Label "com.docker.compose.project.working_dir"}}'],
+                            capture_output=True, text=True, timeout=60).stdout.split()
+        assert ps[:2] == ["running", str(new)], ps
+        vols = subprocess.run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={name}"],
+                              capture_output=True, text=True, timeout=60).stdout.split()
+        assert vols == [f"{name}_vol"], vols                    # (the same named volume — not a new, empty one)
+    finally:
+        for d in (root / name, old):
+            if (d / "compose.yaml").exists():
+                subprocess.run(up + ["--project-directory", str(d), "-f", str(d / "compose.yaml"), "down", "-v"],
+                               capture_output=True, timeout=300)
+
+
+def test_stack_move_check_uses_composes_own_paths(tmp_path):
+    """Review of .211: whether a stack can move is decided by compose itself (`compose config`, once as it is, once
+    as if moved): ~, $HOME, ${HOME} and ./../ forms naming the stack's own folder, a ../ env_file and `build: ..` are
+    all refused before anything stops; ./data and full paths outside the folder are fine. Real docker compose (no
+    daemon needed for `config`)."""
+    import types
+    if not shutil.which("docker") or subprocess.run(["docker", "compose", "version"], capture_output=True,
+                                                    timeout=30).returncode:
+        pytest.skip("docker compose isn't installed")
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    home = BM.HOME
+    root = home / "stacks"
+    root.mkdir(parents=True, exist_ok=True)
+    said = []
+    app = types.SimpleNamespace(
+        state={"stacks_root": {"docker": str(root)}, "compose_stacks": {"docker": {}}},
+        _result=lambda t, ok, m: said.append((ok, m)), call_from_thread=lambda fn, *a: fn(*a),
+        run_worker=lambda fn, **k: fn(), _confirm=lambda t, b, lab, yes, *a, **k: said.append(("ASK", "")),
+        set_status=lambda m: None)
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "move_stack" in vars(v))
+    pg = cls.__new__(cls)
+    pg.app, pg.p, pg.refresh = app, "cm", (lambda *a: None)
+    pg.eng = types.SimpleNamespace(name="docker", compose=["docker", "compose"], base=["false"])
+    old = home / "docker" / "app"
+    old.mkdir(parents=True, exist_ok=True)
+    (old.parent / "common.env").write_text("A=1\n")
+    cases = {"    volumes:\n      - ./data:/d\n      - /srv/media:/m\n": "ASK",
+             "    volumes:\n      - ~/docker/app/config:/c\n": False,
+             "    volumes:\n      - $HOME/docker/app/config:/c\n": False,
+             "    volumes:\n      - ${HOME}/docker/app/config:/c\n": False,
+             "    volumes:\n      - ./../shared:/s\n": False,
+             "    env_file: ../common.env\n": False,
+             "    build: ..\n": False,
+             # (third review: ${PWD} is the folder compose runs FROM — run from the stack's folder, it moves with it)
+             "    volumes:\n      - ${PWD}/data:/d\n": "ASK",
+             # (a service under a profile is checked too)
+             "  extra:\n    image: busybox\n    profiles: [x]\n    volumes:\n      - ../only:/o\n": False}
+    for body, want in cases.items():
+        (old / "compose.yaml").write_text("services:\n  web:\n    image: busybox\n" + body)
+        s = {"name": "app", "dir": str(old), "files": str(old / "compose.yaml"), "containers": [], "running": 0}
+        pg.stacks = [s]
+        said.clear()
+        pg.move_stack(s)
+        assert said and said[-1][0] == want, (body, said)
+        assert old.exists() and not (root / "app").exists()       # (nothing moved by the check — the link is gone)
+    # (fourth review: a folder NEXT to the stack whose name starts the same — /x/app-data beside /x/app, like
+    # Immich's UPLOAD_LOCATION — isn't the stack's folder: no false refusal)
+    (old / "compose.yaml").write_text("services:\n  web:\n    image: busybox\n    env_file: .env\n")
+    (old / ".env").write_text(f"UPLOAD_LOCATION={old}-data\n")
+    said.clear()
+    pg.move_stack({"name": "app", "dir": str(old), "files": str(old / "compose.yaml"), "containers": [], "running": 0})
+    assert said[-1][0] == "ASK", said

@@ -1281,6 +1281,15 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    try:   # (root's notes for you readable by a group others share: no ACL could be set)
+        if outbox_dir().is_dir() and outbox_dir().stat().st_gid == os.getgid() and not outbox_group_private():
+            out.append({"sev": "⚠️", "job": "Alerts", "kind": "all", "ref": {}, "action": "",
+                        "problem": "your main group is shared with other accounts, and root's notes for you (job "
+                                   "failures) can be read by it — no ACL could be set here",
+                        "fix": "install the 'acl' package (on a ZFS /var: zfs set acltype=posix), then save any root "
+                               "job again"})
+    except OSError:
+        pass
     try:   # (alerts that couldn't be sent in the last week: said, with the newest reason)
         recent = [ln.split("\t", 1) for ln in ALERT_ERRORS_FILE.read_text(errors="replace").splitlines()
                   if "\t" in ln and ln.split("\t", 1)[0].isdigit() and time.time() - int(ln.split("\t", 1)[0]) < 7 * 86400]

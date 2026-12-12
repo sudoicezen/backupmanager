@@ -358,13 +358,13 @@
             if not self._prime_sudo():
                 return
             dev = d["path"]
-            steps = [*wipe_all_steps(dev)]
+            steps = [*same_disk_guard(d), *wipe_all_steps(dev)]
             if v["how"] == "head":
-                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=1M", f"count={min(10, max(1, mib))}",
-                              "conv=fsync", "status=progress"])
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={disk_target(d)}", "bs=1M", f"count={min(10, max(1, mib))}",
+                              "conv=fsync,nocreat", "status=progress"])
             elif v["how"] == "all":
-                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=4M", f"count={d['size']}",
-                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={disk_target(d)}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync,nocreat", "status=progress"])
             ok = self._run_terminal_steps(steps, f"Wiping {d['stable']} ({dev}).")
             self.set_status(f"✅ Wiped {d['stable']}." if ok else "⚠️ Wiping stopped — see the terminal output.")
             self.refresh_disks_page()
@@ -602,8 +602,10 @@
                 steps.append(["sh", "-c", f"echo '>>> Checking the SHA-256…'; echo {shlex.quote(v['sha'].strip().lower())}"
                                           f"'  '{shlex.quote(f)} | sha256sum -c - || {{ echo '❌ The image doesn't "
                                           "match the SHA-256 — download it again. Nothing was written.'; exit 1; }"])
-            steps += [*wipe_all_steps(dev),
-                      ["sudo", "dd", f"if={f}", f"of={dev}", "bs=4M", "conv=fsync", "oflag=direct", "status=progress"],
+            # (after the SHA-256 check, which can take minutes: still the same drive? — and written by its own name)
+            steps += [*same_disk_guard(d), *wipe_all_steps(dev),
+                      ["sudo", "dd", f"if={f}", f"of={disk_target(d)}", "bs=4M", "conv=fsync,nocreat", "oflag=direct",
+                       "status=progress"],
                       ["sync"]]
             if v.get("verify"):
                 steps.append(["sudo", "sh", "-c", f"echo '>>> Verifying…'; cmp -n {size} {shlex.quote(f)} "
@@ -662,13 +664,13 @@
             if not v or not self._disk_still_same(d):
                 return
             dev = d["path"]
-            steps = [*wipe_all_steps(dev)]
+            steps = [*same_disk_guard(d), *wipe_all_steps(dev)]
             if v["how"] == "rand":
-                steps.append(["sudo", "dd", "if=/dev/urandom", f"of={dev}", "bs=4M", f"count={d['size']}",
-                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+                steps.append(["sudo", "dd", "if=/dev/urandom", f"of={disk_target(d)}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync,nocreat", "status=progress"])
             if v["how"] in ("zero", "rand"):
-                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=4M", f"count={d['size']}",
-                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={disk_target(d)}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync,nocreat", "status=progress"])
             else:
                 steps.append(["sudo", "blkdiscard", "-f"] + (["--secure"] if v["how"] == "secure" else []) + [dev])
             if v.get("verify"):

@@ -11,6 +11,22 @@ OUTBOX_KEEP_DAYS = 14          # root removes notes older than this
 OUTBOX_GIVE_UP = 2 * 86400     # a note that can't be sent for this long is dropped (and said so in the activity log)
 
 
+def outbox_group_private() -> bool:
+    """Is your main group yours alone (named after you, nobody else in it — Debian, Ubuntu, Fedora)? Where it's shared
+    (openSUSE's "users"), the notes are opened to your account only, by an ACL: the group would let everyone in it
+    read what your root jobs report."""
+    import grp
+    import pwd
+    try:
+        me = pwd.getpwuid(os.getuid())
+        g = grp.getgrgid(os.getgid())
+    except KeyError:
+        return False
+    if g.gr_name != me.pw_name or any(m != me.pw_name for m in g.gr_mem):
+        return False
+    return not any(p.pw_gid == g.gr_gid and p.pw_uid != me.pw_uid for p in pwd.getpwall())
+
+
 def outbox_bash(kind: str, name: str, source: str, checkin_name: str = "") -> str:
     """Bash for a script root runs: bm_outbox TITLE COLOR DETAIL [ok|fail] leaves a note for your backupmanager
     (a check-in only: an empty TITLE). Written whole (a temporary name first), readable by your group only."""
@@ -31,7 +47,10 @@ bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail]
         printf '{{"title":"%s","color":"%s","checkin":"%s","time":"%s",{meta_fb}}}\\n' "$T" "${{2//[^0-9]/}}" \\
             "${{4//[^a-z]/}}" "$(date +%s)" > "$F.tmp" || return 1
     fi
-    chgrp {os.getgid()} "$F.tmp" 2>/dev/null; chmod 640 "$F.tmp" 2>/dev/null
+    {('chgrp ' + str(os.getgid()) + ' "$F.tmp" 2>/dev/null; chmod 640 "$F.tmp" 2>/dev/null') if outbox_group_private() else
+     ('chmod 640 "$F.tmp" 2>/dev/null; setfacl -m u:' + str(os.getuid()) + ':r "$F.tmp" 2>/dev/null || chgrp '
+      + str(os.getgid()) + ' "$F.tmp" 2>/dev/null'
+      '   # (your account only: your main group is shared — no ACLs here: your group, as before, never unread)')}
     mv -f "$F.tmp" "$F.json" || return 1
     find "$BM_OUTBOX" -maxdepth 1 -name '*.json' -type f -mtime +{OUTBOX_KEEP_DAYS} -delete 2>/dev/null
     return 0
@@ -71,8 +90,26 @@ def install_outbox(force: bool = False) -> tuple[bool, str]:
         return True, ""
     install_job_script_copy()
     install_alert_helper()   # the service runs bm-alert.py (backupmanager itself isn't needed for it)
-    for cmd in (["sudo", "-n", "install", "-d", "-m", "755", "-o", "root", "-g", "root", str(OUTBOX_BASE)],
-                ["sudo", "-n", "install", "-d", "-m", "750", "-o", "root", "-g", str(os.getgid()), str(outbox_dir())]):
+    cmds = [["sudo", "-n", "install", "-d", "-m", "755", "-o", "root", "-g", "root", str(OUTBOX_BASE)],
+            ["sudo", "-n", "install", "-d", "-m", "750", "-o", "root", "-g", str(os.getgid()), str(outbox_dir())]]
+    for cmd in cmds:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, f"Couldn't make {cmd[-1]}: {(r.stderr or r.stdout).strip()}"
+    # (a shared main group: the folder becomes root's, opened to your account alone by an ACL — only once that ACL is
+    # really there: without one (no 'acl' package, a file system without ACLs) it stays your group's, as before —
+    # alerts that nobody can read are worse; 🩺 Setup Doctor says so)
+    if not outbox_group_private() and shutil.which("setfacl") and subprocess.run(
+            ["sudo", "-n", "setfacl", "-m", f"u:{os.getuid()}:rx", str(outbox_dir())], capture_output=True).returncode == 0:
+        cmds = [["sudo", "-n", "chgrp", "root", str(outbox_dir())]]
+        # (notes already there, readable by the shared group: closed too)
+        cmds += [["sudo", "-n", "find", str(outbox_dir()), "-maxdepth", "1", "-type", "f", "-name", "*.json",
+                  "-exec", "setfacl", "-m", f"u:{os.getuid()}:r", "{}", "+"],
+                 ["sudo", "-n", "find", str(outbox_dir()), "-maxdepth", "1", "-type", "f", "-name", "*.json",
+                  "-exec", "chgrp", "root", "{}", "+"]]
+    else:
+        cmds = []
+    for cmd in cmds:
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             return False, f"Couldn't make {cmd[-1]}: {(r.stderr or r.stdout).strip()}"

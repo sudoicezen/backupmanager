@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.197
+
+Root-job and disk fixes from the test campaign.
+- **Replication names can't run commands on the other computer.** "Where to" goes into commands the other
+  computer's shell runs. Only `$`, quotes, `\` and line breaks were refused, so a name like `pool/x;reboot` or
+  `pool/x(…)` got through. Now nothing the shell treats specially is accepted: no spaces, quotes or
+  `; & | < > ( ) * ? [ ] { } ! # $`. Btrfs's `@home` and letters like ü are still fine. Renaming a replication
+  checks the new name before anything is removed.
+- **Root's notes for you stay yours where your main group is shared.** Root's jobs leave their alerts in a folder
+  your group could read. On systems where every account shares one group (openSUSE's "users"), that let other
+  people read them. There, the folder and notes are opened to your account alone, with an ACL. Where no ACL can
+  be set (the `acl` package missing, or a file system without ACLs), it stays as before, so alerts keep arriving,
+  and 🩺 Setup Doctor says what to install. Computers where your group is yours alone are unchanged.
+- **Writing a boot USB or wiping a drive checks it's still the same drive.** The write went to `/dev/sdX`, so a
+  different drive plugged in while the SHA-256 check ran (it can take minutes) would have been written instead.
+  The drive's own name is checked right before writing, and `dd` writes by that name and never creates a file
+  when the drive is gone. That's only when the name comes from the hardware: one from an LVM or RAID label on the
+  drive is erased by the wipe itself.
+
 ### 2026.12.10.196
 
 Add-on fixes from the test campaign.

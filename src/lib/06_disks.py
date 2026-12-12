@@ -235,6 +235,28 @@ def member_guard(dev: dict, family: list[str], by_path: dict) -> tuple[str | Non
     return None, None
 
 
+def disk_target(d: dict) -> str:
+    """The name to write to: the drive's own (by-id) name when it has one — /dev/sdX is only the slot it's in, and a
+    different drive plugged in meanwhile takes it."""
+    st = str(d.get("stable") or "")
+    # (only a name from the hardware: one from what's ON it — an LVM or RAID label — is gone once wipefs ran)
+    content = ("lvm-pv-uuid-", "md-uuid-", "md-name-", "dm-uuid-", "dm-name-")
+    if st.startswith("/dev/disk/by-id/") and not st[len("/dev/disk/by-id/"):].startswith(content):
+        return st
+    return d["path"]
+
+
+def same_disk_guard(d: dict) -> list[list[str]]:
+    """A first step before anything destructive: the drive's own name must still lead to the same /dev/sdX — after a
+    SHA-256 check that took minutes, or a drive swapped while the form was open, nothing is written."""
+    st = str(d.get("stable") or "")
+    if not st.startswith("/dev/disk/"):
+        return []
+    q = shlex.quote
+    msg = f"❌ {st} is no longer {d['path']} (the drive was unplugged or swapped) - nothing was written."
+    return [["sh", "-c", f'[ "$(readlink -f {q(st)})" = {q(d["path"])} ] || {{ echo {q(msg)}; exit 1; }}']]
+
+
 def wipe_all_steps(dev: str) -> list[list[str]]:
     """Erase the old signatures of a disk AND of the partitions on it (inside them first): wiping only the disk leaves
     old pool / file system / LUKS records inside the partitions — a new partition at the same place brings the old

@@ -206,6 +206,11 @@
                 job["name"] = new
                 ok, msg = install_pbs_job(job)
             elif kind == "replication":
+                # (checked BEFORE the old one is removed: a refused install left the replication gone)
+                why = rep_names_problem({**job, "name": new})
+                if why:
+                    self._result("✏️ Rename", False, f"Not renamed: {why}. It keeps running as it was.")
+                    return
                 if not self._prime_sudo():
                     return
                 remove_replication(job)

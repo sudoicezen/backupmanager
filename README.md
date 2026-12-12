@@ -502,6 +502,25 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.197
+
+Root-job and disk fixes from the test campaign.
+- **Replication names can't run commands on the other computer.** "Where to" goes into commands the other
+  computer's shell runs. Only `$`, quotes, `\` and line breaks were refused, so a name like `pool/x;reboot` or
+  `pool/x(…)` got through. Now nothing the shell treats specially is accepted: no spaces, quotes or
+  `; & | < > ( ) * ? [ ] { } ! # $`. Btrfs's `@home` and letters like ü are still fine. Renaming a replication
+  checks the new name before anything is removed.
+- **Root's notes for you stay yours where your main group is shared.** Root's jobs leave their alerts in a folder
+  your group could read. On systems where every account shares one group (openSUSE's "users"), that let other
+  people read them. There, the folder and notes are opened to your account alone, with an ACL. Where no ACL can
+  be set (the `acl` package missing, or a file system without ACLs), it stays as before, so alerts keep arriving,
+  and 🩺 Setup Doctor says what to install. Computers where your group is yours alone are unchanged.
+- **Writing a boot USB or wiping a drive checks it's still the same drive.** The write went to `/dev/sdX`, so a
+  different drive plugged in while the SHA-256 check ran (it can take minutes) would have been written instead.
+  The drive's own name is checked right before writing, and `dd` writes by that name and never creates a file
+  when the drive is gone. That's only when the name comes from the hardware: one from an LVM or RAID label on the
+  drive is erased by the wipe itself.
+
 ### 2026.12.10.196
 
 Add-on fixes from the test campaign.
@@ -596,22 +615,6 @@ disk health check and your jobs' alerts get the fixes below.
 - **A failed setup no longer leaves the app without its Python libraries.** The new copy is built beside the old
   one and swapped in only once it works. Before, the old copy was deleted first, and a rebuild that failed
   (offline, say) left nothing for the timers to use.
-
-### 2026.12.10.192
-
-Fixes to .191, found by its review.
-- **A stack restore whose database failed can't end in "running".** The new database load reused the name the
-  stack restore collects failures in, so a failure before it was wiped out. It now keeps its own names.
-- **Database loads show their progress, and the errors themselves.** psql's lines appear as they come (a big load
-  no longer looks hung), and if it didn't load cleanly, the errors are listed.
-- **sys.exit() in an add-on's menu action no longer closes the app.** .191 had covered every other place, but not
-  this one.
-- **Background commands are started without the keyboard one by one** (running a backup, loading its restore points,
-  a sync), instead of through one catch-all added in .190 that made Python 3.10 hang when the app closed.
-- **CI's Immich check waits for Postgres properly.** Its image runs a short-lived server while it sets itself up,
-  then restarts; the check now waits for the real one.
-- **Proven for real in CI:** the app's own database restore loads Immich's real dump (from Immich's own Postgres
-  image) into a fresh database, cleanly, and all the rows come back.
 <!-- recent-changes:end -->
 
 ## License

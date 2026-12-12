@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.196"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.197"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -2917,6 +2917,28 @@ def member_guard(dev: dict, family: list[str], by_path: dict) -> tuple[str | Non
         if fs == "crypto_LUKS" and x.get("children"):
             return None, f"{k} is an encrypted (LUKS) volume that is open right now"
     return None, None
+
+
+def disk_target(d: dict) -> str:
+    """The name to write to: the drive's own (by-id) name when it has one — /dev/sdX is only the slot it's in, and a
+    different drive plugged in meanwhile takes it."""
+    st = str(d.get("stable") or "")
+    # (only a name from the hardware: one from what's ON it — an LVM or RAID label — is gone once wipefs ran)
+    content = ("lvm-pv-uuid-", "md-uuid-", "md-name-", "dm-uuid-", "dm-name-")
+    if st.startswith("/dev/disk/by-id/") and not st[len("/dev/disk/by-id/"):].startswith(content):
+        return st
+    return d["path"]
+
+
+def same_disk_guard(d: dict) -> list[list[str]]:
+    """A first step before anything destructive: the drive's own name must still lead to the same /dev/sdX — after a
+    SHA-256 check that took minutes, or a drive swapped while the form was open, nothing is written."""
+    st = str(d.get("stable") or "")
+    if not st.startswith("/dev/disk/"):
+        return []
+    q = shlex.quote
+    msg = f"❌ {st} is no longer {d['path']} (the drive was unplugged or swapped) - nothing was written."
+    return [["sh", "-c", f'[ "$(readlink -f {q(st)})" = {q(d["path"])} ] || {{ echo {q(msg)}; exit 1; }}']]
 
 
 def wipe_all_steps(dev: str) -> list[list[str]]:
@@ -15362,6 +15384,17 @@ def root_text_problem(**fields) -> str | None:
     return None
 
 
+REP_SHELL_SPECIAL = re.compile(r"[\s;&|<>()*?\[\]{}!#'\"`$\\]")
+
+
+def rep_name_chars_problem(v: str) -> str | None:
+    if not v or REP_SHELL_SPECIAL.search(v):
+        return "can't have spaces, quotes or any of ; & | < > ( ) * ? [ ] { } ! # $ ` \\"
+    if v.startswith(("-", "~")):
+        return "can't start with - or ~"
+    return None
+
+
 def rep_names_problem(job: dict) -> str | None:
     """Everything root's replication script and unit are built from, checked before they're written."""
     if job.get("fs") not in ("zfs", "btrfs"):
@@ -15375,6 +15408,14 @@ def rep_names_problem(job: dict) -> str | None:
         return f"the user name {job.get('user')!r} can only have letters, digits and . _ -"
     if not SAFE_NAME_RE.fullmatch(str(job.get("name", ""))):
         return f"the name {job.get('name')!r} can only have letters, digits and . _ -"
+    # (both go into commands the OTHER computer's shell runs — zfs list … $DST: nothing that shell treats specially —
+    # ; & | < > ( ) * ? [ ] { } ! # ' spaces — could run commands there. Btrfs's @home and letters like ü are fine)
+    for what, v in (("what to replicate", job.get("source")), ("where to", job.get("target"))):
+        if v is None:
+            continue
+        why = rep_name_chars_problem(str(v))
+        if why:
+            return f"{what} {str(v)[:60]!r} {why}"
     return root_text_problem(source=job.get("source"), target=job.get("target"), schedule=job.get("schedule"))
 
 
@@ -21663,6 +21704,22 @@ OUTBOX_KEEP_DAYS = 14          # root removes notes older than this
 OUTBOX_GIVE_UP = 2 * 86400     # a note that can't be sent for this long is dropped (and said so in the activity log)
 
 
+def outbox_group_private() -> bool:
+    """Is your main group yours alone (named after you, nobody else in it — Debian, Ubuntu, Fedora)? Where it's shared
+    (openSUSE's "users"), the notes are opened to your account only, by an ACL: the group would let everyone in it
+    read what your root jobs report."""
+    import grp
+    import pwd
+    try:
+        me = pwd.getpwuid(os.getuid())
+        g = grp.getgrgid(os.getgid())
+    except KeyError:
+        return False
+    if g.gr_name != me.pw_name or any(m != me.pw_name for m in g.gr_mem):
+        return False
+    return not any(p.pw_gid == g.gr_gid and p.pw_uid != me.pw_uid for p in pwd.getpwall())
+
+
 def outbox_bash(kind: str, name: str, source: str, checkin_name: str = "") -> str:
     """Bash for a script root runs: bm_outbox TITLE COLOR DETAIL [ok|fail] leaves a note for your backupmanager
     (a check-in only: an empty TITLE). Written whole (a temporary name first), readable by your group only."""
@@ -21683,7 +21740,10 @@ bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail]
         printf '{{"title":"%s","color":"%s","checkin":"%s","time":"%s",{meta_fb}}}\\n' "$T" "${{2//[^0-9]/}}" \\
             "${{4//[^a-z]/}}" "$(date +%s)" > "$F.tmp" || return 1
     fi
-    chgrp {os.getgid()} "$F.tmp" 2>/dev/null; chmod 640 "$F.tmp" 2>/dev/null
+    {('chgrp ' + str(os.getgid()) + ' "$F.tmp" 2>/dev/null; chmod 640 "$F.tmp" 2>/dev/null') if outbox_group_private() else
+     ('chmod 640 "$F.tmp" 2>/dev/null; setfacl -m u:' + str(os.getuid()) + ':r "$F.tmp" 2>/dev/null || chgrp '
+      + str(os.getgid()) + ' "$F.tmp" 2>/dev/null'
+      '   # (your account only: your main group is shared — no ACLs here: your group, as before, never unread)')}
     mv -f "$F.tmp" "$F.json" || return 1
     find "$BM_OUTBOX" -maxdepth 1 -name '*.json' -type f -mtime +{OUTBOX_KEEP_DAYS} -delete 2>/dev/null
     return 0
@@ -21723,8 +21783,26 @@ def install_outbox(force: bool = False) -> tuple[bool, str]:
         return True, ""
     install_job_script_copy()
     install_alert_helper()   # the service runs bm-alert.py (backupmanager itself isn't needed for it)
-    for cmd in (["sudo", "-n", "install", "-d", "-m", "755", "-o", "root", "-g", "root", str(OUTBOX_BASE)],
-                ["sudo", "-n", "install", "-d", "-m", "750", "-o", "root", "-g", str(os.getgid()), str(outbox_dir())]):
+    cmds = [["sudo", "-n", "install", "-d", "-m", "755", "-o", "root", "-g", "root", str(OUTBOX_BASE)],
+            ["sudo", "-n", "install", "-d", "-m", "750", "-o", "root", "-g", str(os.getgid()), str(outbox_dir())]]
+    for cmd in cmds:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, f"Couldn't make {cmd[-1]}: {(r.stderr or r.stdout).strip()}"
+    # (a shared main group: the folder becomes root's, opened to your account alone by an ACL — only once that ACL is
+    # really there: without one (no 'acl' package, a file system without ACLs) it stays your group's, as before —
+    # alerts that nobody can read are worse; 🩺 Setup Doctor says so)
+    if not outbox_group_private() and shutil.which("setfacl") and subprocess.run(
+            ["sudo", "-n", "setfacl", "-m", f"u:{os.getuid()}:rx", str(outbox_dir())], capture_output=True).returncode == 0:
+        cmds = [["sudo", "-n", "chgrp", "root", str(outbox_dir())]]
+        # (notes already there, readable by the shared group: closed too)
+        cmds += [["sudo", "-n", "find", str(outbox_dir()), "-maxdepth", "1", "-type", "f", "-name", "*.json",
+                  "-exec", "setfacl", "-m", f"u:{os.getuid()}:r", "{}", "+"],
+                 ["sudo", "-n", "find", str(outbox_dir()), "-maxdepth", "1", "-type", "f", "-name", "*.json",
+                  "-exec", "chgrp", "root", "{}", "+"]]
+    else:
+        cmds = []
+    for cmd in cmds:
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             return False, f"Couldn't make {cmd[-1]}: {(r.stderr or r.stdout).strip()}"
@@ -33831,6 +33909,15 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    try:   # (root's notes for you readable by a group others share: no ACL could be set)
+        if outbox_dir().is_dir() and outbox_dir().stat().st_gid == os.getgid() and not outbox_group_private():
+            out.append({"sev": "⚠️", "job": "Alerts", "kind": "all", "ref": {}, "action": "",
+                        "problem": "your main group is shared with other accounts, and root's notes for you (job "
+                                   "failures) can be read by it — no ACL could be set here",
+                        "fix": "install the 'acl' package (on a ZFS /var: zfs set acltype=posix), then save any root "
+                               "job again"})
+    except OSError:
+        pass
     try:   # (alerts that couldn't be sent in the last week: said, with the newest reason)
         recent = [ln.split("\t", 1) for ln in ALERT_ERRORS_FILE.read_text(errors="replace").splitlines()
                   if "\t" in ln and ln.split("\t", 1)[0].isdigit() and time.time() - int(ln.split("\t", 1)[0]) < 7 * 86400]
@@ -47254,8 +47341,10 @@ class BackupManagerApp(App):
                 return "Fill in what to replicate and where."
             if not v["keep"].strip().isdigit() or int(v["keep"]) < 2:
                 return "Keep at least 2 (the last one is what the next run builds on)."
-            if re.search(r"[\s'\"$`;|&]", v["source"] + v["target"]):
-                return "No spaces or quotes in the names, please."
+            for what, x in (("What to replicate", v["source"].strip()), ("Where to", v["target"].strip())):
+                why = rep_name_chars_problem(x)
+                if why:
+                    return f"{what} {why}."
             if v.get("protect") and v.get("sudo"):
                 return ("Protecting the copy's history works through ZFS rights there — with sudo this computer would "
                         "act as root there and could delete it after all. Untick one of them.")
@@ -48190,6 +48279,11 @@ class BackupManagerApp(App):
                 job["name"] = new
                 ok, msg = install_pbs_job(job)
             elif kind == "replication":
+                # (checked BEFORE the old one is removed: a refused install left the replication gone)
+                why = rep_names_problem({**job, "name": new})
+                if why:
+                    self._result("✏️ Rename", False, f"Not renamed: {why}. It keeps running as it was.")
+                    return
                 if not self._prime_sudo():
                     return
                 remove_replication(job)
@@ -52270,13 +52364,13 @@ class BackupManagerApp(App):
             if not self._prime_sudo():
                 return
             dev = d["path"]
-            steps = [*wipe_all_steps(dev)]
+            steps = [*same_disk_guard(d), *wipe_all_steps(dev)]
             if v["how"] == "head":
-                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=1M", f"count={min(10, max(1, mib))}",
-                              "conv=fsync", "status=progress"])
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={disk_target(d)}", "bs=1M", f"count={min(10, max(1, mib))}",
+                              "conv=fsync,nocreat", "status=progress"])
             elif v["how"] == "all":
-                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=4M", f"count={d['size']}",
-                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={disk_target(d)}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync,nocreat", "status=progress"])
             ok = self._run_terminal_steps(steps, f"Wiping {d['stable']} ({dev}).")
             self.set_status(f"✅ Wiped {d['stable']}." if ok else "⚠️ Wiping stopped — see the terminal output.")
             self.refresh_disks_page()
@@ -52514,8 +52608,10 @@ class BackupManagerApp(App):
                 steps.append(["sh", "-c", f"echo '>>> Checking the SHA-256…'; echo {shlex.quote(v['sha'].strip().lower())}"
                                           f"'  '{shlex.quote(f)} | sha256sum -c - || {{ echo '❌ The image doesn't "
                                           "match the SHA-256 — download it again. Nothing was written.'; exit 1; }"])
-            steps += [*wipe_all_steps(dev),
-                      ["sudo", "dd", f"if={f}", f"of={dev}", "bs=4M", "conv=fsync", "oflag=direct", "status=progress"],
+            # (after the SHA-256 check, which can take minutes: still the same drive? — and written by its own name)
+            steps += [*same_disk_guard(d), *wipe_all_steps(dev),
+                      ["sudo", "dd", f"if={f}", f"of={disk_target(d)}", "bs=4M", "conv=fsync,nocreat", "oflag=direct",
+                       "status=progress"],
                       ["sync"]]
             if v.get("verify"):
                 steps.append(["sudo", "sh", "-c", f"echo '>>> Verifying…'; cmp -n {size} {shlex.quote(f)} "
@@ -52574,13 +52670,13 @@ class BackupManagerApp(App):
             if not v or not self._disk_still_same(d):
                 return
             dev = d["path"]
-            steps = [*wipe_all_steps(dev)]
+            steps = [*same_disk_guard(d), *wipe_all_steps(dev)]
             if v["how"] == "rand":
-                steps.append(["sudo", "dd", "if=/dev/urandom", f"of={dev}", "bs=4M", f"count={d['size']}",
-                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+                steps.append(["sudo", "dd", "if=/dev/urandom", f"of={disk_target(d)}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync,nocreat", "status=progress"])
             if v["how"] in ("zero", "rand"):
-                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=4M", f"count={d['size']}",
-                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={disk_target(d)}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync,nocreat", "status=progress"])
             else:
                 steps.append(["sudo", "blkdiscard", "-f"] + (["--secure"] if v["how"] == "secure" else []) + [dev])
             if v.get("verify"):

@@ -35,6 +35,10 @@ def render() -> dict[str, str]:
     fake = pwd.struct_passwd(("alex", "x", 1000, 1000, "", "/home/alex", "/bin/bash"))
     pwd.getpwuid = lambda uid: fake
     pwd.getpwnam = lambda name: fake
+    pwd.getpwall = lambda: [fake]
+    import grp    # (and alex's own group: whether it's shared changes root's outbox lines)
+    fake_g = grp.struct_group(("alex", "x", 1000, []))
+    grp.getgrgid = lambda gid: fake_g
     shutil.which = lambda name, *a, **k: f"/usr/bin/{name}"
     sys.argv = ["x", "--bootstrapped"]
     import importlib.util

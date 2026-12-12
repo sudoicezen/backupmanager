@@ -811,3 +811,51 @@ def test_restic_backup_after_a_killed_prune(home):
             info.append(f"lock host={j.get('hostname')} (here {socket.gethostname()}) pid={j.get('pid')} "
                         f"(killed {p.pid}, alive={alive}) exclusive={j.get('exclusive')}")
         pytest.xfail("the backup waited on the killed prune's lock: " + "; ".join(info) + f" | {str(e)[-300:]}")
+
+
+def test_outbox_notes_never_readable_by_a_shared_group(tmp_path, monkeypatch):
+    """Test campaign, 2026-12-11: root's notes for you were readable by your main group — on openSUSE that's "users",
+    shared by every account. A shared group: root's group, and your account alone through an ACL. Real bash."""
+    monkeypatch.setattr(BM, "outbox_group_private", lambda: True)
+    assert f'chgrp {os.getgid()} "$F.tmp"' in BM.outbox_bash("disk-health", "", "Disk health")
+    monkeypatch.setattr(BM, "outbox_group_private", lambda: False)
+    text = BM.outbox_bash("disk-health", "", "Disk health")
+    # (the ACL for your account; your group only where no ACL can be set — never a note nobody can read)
+    assert f"setfacl -m u:{os.getuid()}:r" in text and f'|| chgrp {os.getgid()}' in text
+    box = tmp_path / "outbox"
+    box.mkdir()
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "setfacl").write_text('#!/bin/sh\necho "$*" >> "$ACL_LOG"\n')
+    (fake / "setfacl").chmod(0o755)
+    text = text.replace(BM.shlex.quote(str(BM.outbox_dir())), BM.shlex.quote(str(box)))
+    r = subprocess.run(["bash", "-c", text + '\nbm_outbox "❌ failed" 15158332 "detail" fail'], capture_output=True,
+                       text=True, timeout=30, env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}",
+                                                   "ACL_LOG": str(tmp_path / "acl.log")})
+    notes = list(box.glob("*.json"))
+    assert r.returncode == 0 and len(notes) == 1, r.stderr
+    assert (notes[0].stat().st_mode & 0o777) == 0o640
+    assert f"-m u:{os.getuid()}:r" in (tmp_path / "acl.log").read_text()
+
+
+def test_disk_writes_check_the_drive_is_still_the_same(tmp_path):
+    """Test campaign, 2026-12-11: writing a boot image or wiping went to /dev/sdX — after a SHA-256 check that took
+    minutes, a drive swapped meanwhile was written instead. Its own name must still lead there (real sh), and dd
+    writes by that name, never creating a file when it's gone."""
+    target = tmp_path / "sdz"
+    target.write_text("")
+    link = tmp_path / "usb-Stick_123"
+    link.symlink_to(target)
+    d = {"path": str(target), "stable": "/dev/disk/by-id/usb-Stick_123"}
+    assert BM.disk_target(d) == "/dev/disk/by-id/usb-Stick_123"
+    assert BM.disk_target({"path": "/dev/sdz", "stable": "/dev/sdz"}) == "/dev/sdz"
+    # (a name from what's ON the drive — an LVM label — is gone once wipefs ran: the kernel name then)
+    assert BM.disk_target({"path": "/dev/vdb", "stable": "/dev/disk/by-id/lvm-pv-uuid-abc"}) == "/dev/vdb"
+    assert BM.same_disk_guard({"path": "/dev/sdz", "stable": "/dev/sdz"}) == []
+    step = BM.same_disk_guard({**d, "stable": str(link).replace(str(tmp_path), "/dev/disk/by-id")})[0]
+    cmd = step[2].replace("/dev/disk/by-id", str(tmp_path))
+    assert subprocess.run(["sh", "-c", cmd], capture_output=True, timeout=10).returncode == 0
+    link.unlink()
+    link.symlink_to(tmp_path / "sdy")                                    # (another drive took the name's place)
+    r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+    assert r.returncode == 1 and "nothing was written" in r.stdout

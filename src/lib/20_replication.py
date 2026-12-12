@@ -316,6 +316,17 @@ def root_text_problem(**fields) -> str | None:
     return None
 
 
+REP_SHELL_SPECIAL = re.compile(r"[\s;&|<>()*?\[\]{}!#'\"`$\\]")
+
+
+def rep_name_chars_problem(v: str) -> str | None:
+    if not v or REP_SHELL_SPECIAL.search(v):
+        return "can't have spaces, quotes or any of ; & | < > ( ) * ? [ ] { } ! # $ ` \\"
+    if v.startswith(("-", "~")):
+        return "can't start with - or ~"
+    return None
+
+
 def rep_names_problem(job: dict) -> str | None:
     """Everything root's replication script and unit are built from, checked before they're written."""
     if job.get("fs") not in ("zfs", "btrfs"):
@@ -329,6 +340,14 @@ def rep_names_problem(job: dict) -> str | None:
         return f"the user name {job.get('user')!r} can only have letters, digits and . _ -"
     if not SAFE_NAME_RE.fullmatch(str(job.get("name", ""))):
         return f"the name {job.get('name')!r} can only have letters, digits and . _ -"
+    # (both go into commands the OTHER computer's shell runs — zfs list … $DST: nothing that shell treats specially —
+    # ; & | < > ( ) * ? [ ] { } ! # ' spaces — could run commands there. Btrfs's @home and letters like ü are fine)
+    for what, v in (("what to replicate", job.get("source")), ("where to", job.get("target"))):
+        if v is None:
+            continue
+        why = rep_name_chars_problem(str(v))
+        if why:
+            return f"{what} {str(v)[:60]!r} {why}"
     return root_text_problem(source=job.get("source"), target=job.get("target"), schedule=job.get("schedule"))
 
 

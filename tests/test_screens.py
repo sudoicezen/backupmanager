@@ -9060,3 +9060,19 @@ async def test_immich_setup_form_still_validates(bm, tmp_path):
              "tz": "UTC", "reach": "local"}
         assert app.screen.validate(v) in (None, "") or "network share" in app.screen.validate(v)
         await close_popups(app, pilot)
+
+
+def test_replication_names_never_reach_the_other_shell_as_commands():
+    """Test campaign, 2026-12-11: the dataset there went unquoted into commands the other computer's shell runs, and
+    only $ ` " \\ and line breaks were refused — "pool/x;reboot" or "pool/x(reboot)" still got through."""
+    ok = {"fs": "zfs", "name": "r", "source": "tank/data", "target": "backup/homeserver-data", "host": "nas.local",
+          "user": "alex", "schedule": "hourly"}
+    assert BM.rep_names_problem(ok) is None, BM.rep_names_problem(ok)
+    # (review of .197: Btrfs's @home and letters like ü are fine)
+    assert BM.rep_names_problem({**ok, "fs": "btrfs", "source": "/mnt/btrfs-root/@home",
+                                 "target": "/srv/Fotos-Müller"}) is None
+    for k, bad in (("target", "pool/x;reboot"), ("target", "pool/x(reboot)"), ("target", "pool/{a,b}"),
+                   ("target", "-pool"), ("source", "tank/da>ta"), ("source", "tank/d*")):
+        assert BM.rep_names_problem({**ok, k: bad}), (k, bad)
+    ok, msg = BM.install_replication({**ok, "target": "pool/x;reboot"})
+    assert not ok and "not written" in msg

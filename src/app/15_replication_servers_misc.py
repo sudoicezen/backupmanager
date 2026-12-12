@@ -88,8 +88,10 @@
                 return "Fill in what to replicate and where."
             if not v["keep"].strip().isdigit() or int(v["keep"]) < 2:
                 return "Keep at least 2 (the last one is what the next run builds on)."
-            if re.search(r"[\s'\"$`;|&]", v["source"] + v["target"]):
-                return "No spaces or quotes in the names, please."
+            for what, x in (("What to replicate", v["source"].strip()), ("Where to", v["target"].strip())):
+                why = rep_name_chars_problem(x)
+                if why:
+                    return f"{what} {why}."
             if v.get("protect") and v.get("sudo"):
                 return ("Protecting the copy's history works through ZFS rights there — with sudo this computer would "
                         "act as root there and could delete it after all. Untick one of them.")

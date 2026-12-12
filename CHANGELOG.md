@@ -4,6 +4,24 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.214
+
+- **📸 Plans on two ZFS pools: a pause step is suggested.** ZFS freezes datasets at one moment only within a pool;
+  folders on two pools (for example an app's database on one and its files on the other) are snapshotted one right
+  after the other, a moment apart. If the app writes in between, the two can disagree slightly. When you save a 📸
+  plan like that, and in the Doctor, you're now told so, with the fix: a pre-backup step that pauses the app's
+  containers (🗄 Pre-backup Steps › ⏸ Stop containers while it runs › ⏸ Pause them). With 📸, the app is frozen only
+  while the snapshots are taken and runs again right after them, usually a second or two. Not suggested when the
+  folders are on one pool, when the plan already pauses or stops something, or when you tick "no app writes to both
+  pools" in ✏️ Edit. (If at some run a snapshot can't be taken, the live files are backed up and the app stays
+  paused until that backup ends, as without 📸: the copy stays consistent.)
+- **Fixed (from 2026.12.10.213):** with 📸 on, the pre-backup steps' *after* actions ran right after the snapshot,
+  together with starting paused containers again. One of them is "send the woken NAS / server back to sleep": a 📸
+  plan that wakes its backup server first could put it back to sleep before the backup was written. Only paused or
+  stopped containers and VMs are started early now; the after actions wait for the end, as always. (Plans pick this
+  up when their script is written again: the Doctor offers it for plans with 📸 on.)
+- docs/BACKUP_OPTIONS.md: databases on a snapshot (what a dump still adds) and two pools.
+
 ### 2026.12.10.213
 
 - **📸 Back up from a snapshot (ZFS), for Backrest plans.** A backup reads files one by one while they keep changing,

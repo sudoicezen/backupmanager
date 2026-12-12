@@ -1287,6 +1287,12 @@ def doctor_checks(state: dict) -> list[dict]:
             add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
                 "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
     for j in state.get("backrest_jobs", []):    # 💡 from a snapshot: offered where it would work (ZFS), never nagged
+        if j.get("snap_view") and not j.get("disabled"):
+            tip = snapview_pause_tip(j, list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d))))
+            if tip:
+                add("ℹ️", "backrest", j, "💡 " + tip.split(". Add a")[0] + ".",
+                    "Enter on the plan › ✏️ Edit › 🗄 Pre-backup Steps › ⏸ Stop containers while it runs › ⏸ Pause them",
+                    "")
         if j.get("snap_view") or j.get("disabled"):
             continue
         live = list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d)))

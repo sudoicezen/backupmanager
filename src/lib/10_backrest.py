@@ -411,10 +411,11 @@ def br_script(job: dict) -> str:
                       '        echo "📸 Backing up from a snapshot taken at $(date +%H:%M:%S) (every folder from that moment)$BM_VIEW_NOTE"\n'
                       # (what a pre-backup step paused for a consistent copy is started again NOW: the snapshot holds it —
                       # seconds of downtime instead of the whole backup)
-                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" || -s "${PRE_HOOK%.pre.sh}.after" ]]; then\n'
+                      # (only containers / VMs: the steps' "after" actions — like sending a woken NAS back to sleep —
+                      # wait for the end of the backup, as always)
+                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" ]]; then\n'
                       '            echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
                       '            bm_resume_containers "${PRE_HOOK%.pre.sh}.resume"\n'
-                      '            if [[ -s "${PRE_HOOK%.pre.sh}.after" ]]; then bash "${PRE_HOOK%.pre.sh}.after" >>"${RUN_LOG:-/dev/null}" 2>&1; rm -f "${PRE_HOOK%.pre.sh}.after"; fi\n'
                       '        fi\n'
                       '    else\n'
                       '        echo "⚠️ No snapshot this time ($BM_VIEW_WHY) - the live files are backed up instead"\n'

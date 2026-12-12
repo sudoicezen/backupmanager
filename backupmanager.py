@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.213"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.214"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -4119,10 +4119,11 @@ def br_script(job: dict) -> str:
                       '        echo "📸 Backing up from a snapshot taken at $(date +%H:%M:%S) (every folder from that moment)$BM_VIEW_NOTE"\n'
                       # (what a pre-backup step paused for a consistent copy is started again NOW: the snapshot holds it —
                       # seconds of downtime instead of the whole backup)
-                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" || -s "${PRE_HOOK%.pre.sh}.after" ]]; then\n'
+                      # (only containers / VMs: the steps' "after" actions — like sending a woken NAS back to sleep —
+                      # wait for the end of the backup, as always)
+                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" ]]; then\n'
                       '            echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
                       '            bm_resume_containers "${PRE_HOOK%.pre.sh}.resume"\n'
-                      '            if [[ -s "${PRE_HOOK%.pre.sh}.after" ]]; then bash "${PRE_HOOK%.pre.sh}.after" >>"${RUN_LOG:-/dev/null}" 2>&1; rm -f "${PRE_HOOK%.pre.sh}.after"; fi\n'
                       '        fi\n'
                       '    else\n'
                       '        echo "⚠️ No snapshot this time ($BM_VIEW_WHY) - the live files are backed up instead"\n'
@@ -14243,6 +14244,39 @@ def snapview_problem(paths: list[str], dest_paths: list[str] | None = None) -> s
                                      for p in paths):
             return f"the backup goes to {d}, inside a folder it backs up — in the snapshot that's read-only"
     return None
+
+
+def snapview_pools(paths: list[str]) -> list[str]:
+    """The ZFS pools these folders are on (a snapshot is one moment only within a pool; two pools are a moment apart)."""
+    pools = []
+    for p in paths:
+        try:
+            src = subprocess.run(["findmnt", "-n", "-o", "FSTYPE,SOURCE", "--target", p], capture_output=True,
+                                 text=True, timeout=10).stdout.split(None, 1)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if len(src) >= 2 and src[0] == "zfs":
+            pool = src[1].split("/")[0].split("@")[0]      # (the pool's name has no spaces; a dataset's may)
+            if pool not in pools:
+                pools.append(pool)
+    return pools
+
+
+def snapview_pause_tip(job: dict, live: list[str]) -> str:
+    """'' — or why a 📸 plan whose folders are on two (or more) pools would like a pause step: each pool is frozen at
+    its own moment, a moment apart; an app paused for those seconds writes to neither in between."""
+    pools = snapview_pools(live)
+    if len(pools) < 2:
+        return ""
+    if job.get("snap_no_pause_tip") or any(st.get("type") in ("quiesce", "vm") for st in job.get("pre_steps") or []):
+        return ""        # (paused or stopped while the snapshots are taken: one moment for that app, either way)
+    return (f"Its folders are on {len(pools)} ZFS pools ({', '.join(pools)}). Each pool is frozen at its own moment, "
+            "a moment apart, so an app that writes to both (a database on one, its files on the other) could change "
+            "in between. Add a pre-backup step that PAUSES that app's containers (🗄 Pre-backup Steps › ⏸ Stop containers "
+            "while it runs › ⏸ Pause them): with 📸 it's frozen only while the snapshots are taken and runs again right "
+            "after them, usually a second or two. (If a snapshot can't be taken at some run, the live files are backed "
+            "up and the app stays paused until that backup ends, as without 📸.) No app writes to both? Tick 'no app "
+            "writes to both pools' in ✏️ Edit.")
 # --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
 NETSCAN_MAX_HOSTS = 4096
 CUSTOM_CHOICE = "__custom__"
@@ -35107,6 +35141,12 @@ def doctor_checks(state: dict) -> list[dict]:
             add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
                 "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
     for j in state.get("backrest_jobs", []):    # 💡 from a snapshot: offered where it would work (ZFS), never nagged
+        if j.get("snap_view") and not j.get("disabled"):
+            tip = snapview_pause_tip(j, list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d))))
+            if tip:
+                add("ℹ️", "backrest", j, "💡 " + tip.split(". Add a")[0] + ".",
+                    "Enter on the plan › ✏️ Edit › 🗄 Pre-backup Steps › ⏸ Stop containers while it runs › ⏸ Pause them",
+                    "")
         if j.get("snap_view") or j.get("disabled"):
             continue
         live = list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d)))
@@ -52253,6 +52293,8 @@ class BackupManagerApp(App):
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
             {"kind": "checkbox", "id": "snap_view", "value": bool(job.get("snap_view")),
              "label": "📸 Back up from a snapshot (ZFS) — every file from one moment, apps keep running"},
+            {"kind": "checkbox", "id": "snap_no_pause_tip", "value": bool(job.get("snap_no_pause_tip")),
+             "label": "📸 Folders on two pools, but no app writes to both — don't suggest a pause step"},
             {"kind": "note", "value": "[dim]A snapshot of each folder (and every dataset inside it) is taken after the "
                                       "pre-backup steps, backed up at the usual paths, then removed. Database dumps "
                                       "stay the best copy of a database. If a snapshot can't be taken, the live files "
@@ -52304,7 +52346,9 @@ class BackupManagerApp(App):
             job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
             apply_alert_values(job, v)
             job["prune_weekly"] = bool(v["prune"])
+            was_snap = bool(job.get("snap_view"))
             job["snap_view"] = bool(v.get("snap_view"))
+            job["snap_no_pause_tip"] = bool(v.get("snap_no_pause_tip"))
             if len(br_dests(job)) > 1:
                 for i, d in enumerate(br_dests(job)):
                     d["disabled"] = not v.get(f"dest{i}")
@@ -52318,6 +52362,10 @@ class BackupManagerApp(App):
             save_state(self.state)
             self.refresh_backrest_page()
             self.set_status(("✅ " if ok else "❌ ") + msg)
+            if ok and job.get("snap_view") and not was_snap:   # (said once, when 📸 is switched on — the Doctor keeps it)
+                tip = snapview_pause_tip(job, list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d))))
+                if tip:
+                    self._result("📸 One more thing", True, tip)
 
         self.push_screen(FormModal(f"✏️ Edit '{job['plan_id']}'", fields, "Save", "success", validate), go)
 

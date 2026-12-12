@@ -268,8 +268,12 @@ PYEOF
         chmod 700 "$WORK/plan.sh"
         echo "v-$MODE" > "$WORK/plan/nested/inner.txt"
         # (a pre-backup step paused something: its "start it again" runs when the script ends — 📸 on or not)
-        rm -f "$WORK/resumed"; printf -- '-c bash touch %s/resumed\n' "$WORK" > "$WORK/etc/backrest/bmchk.resume"
+        rm -f "$WORK/resumed" "$WORK/aftered"; printf -- '-c bash touch %s/resumed\n' "$WORK" > "$WORK/etc/backrest/bmchk.resume"
+        # (and an "after" action — e.g. sending a woken NAS back to sleep — runs at the END, not right after the snapshot)
+        printf 'ls "%s/repo/config" >/dev/null 2>&1 && touch "%s/aftered"\n' "$WORK" "$WORK" > "$WORK/etc/backrest/bmchk.after"
         bash "$WORK/plan.sh" > "$WORK/plan.log" 2>&1
+        [[ -f "$WORK/aftered" ]] && ok "plan from a snapshot ($MODE): the steps' after action ran at the end" \
+            || bad "plan from a snapshot ($MODE): the after action didn't run"
         [[ -f "$WORK/resumed" ]] && grep -q "started again now - the snapshot holds it" "$WORK/plan.log" \
             && ok "plan from a snapshot ($MODE): what a pre-backup step paused is started again right after the snapshot" \
             || { bad "plan from a snapshot ($MODE): the pre-backup steps' 'start again' didn't run"; tail -n 8 "$WORK/plan.log" | sed 's/^/      /'; }

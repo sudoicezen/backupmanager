@@ -166,3 +166,36 @@ def snapview_problem(paths: list[str], dest_paths: list[str] | None = None) -> s
                                      for p in paths):
             return f"the backup goes to {d}, inside a folder it backs up — in the snapshot that's read-only"
     return None
+
+
+def snapview_pools(paths: list[str]) -> list[str]:
+    """The ZFS pools these folders are on (a snapshot is one moment only within a pool; two pools are a moment apart)."""
+    pools = []
+    for p in paths:
+        try:
+            src = subprocess.run(["findmnt", "-n", "-o", "FSTYPE,SOURCE", "--target", p], capture_output=True,
+                                 text=True, timeout=10).stdout.split(None, 1)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if len(src) >= 2 and src[0] == "zfs":
+            pool = src[1].split("/")[0].split("@")[0]      # (the pool's name has no spaces; a dataset's may)
+            if pool not in pools:
+                pools.append(pool)
+    return pools
+
+
+def snapview_pause_tip(job: dict, live: list[str]) -> str:
+    """'' — or why a 📸 plan whose folders are on two (or more) pools would like a pause step: each pool is frozen at
+    its own moment, a moment apart; an app paused for those seconds writes to neither in between."""
+    pools = snapview_pools(live)
+    if len(pools) < 2:
+        return ""
+    if job.get("snap_no_pause_tip") or any(st.get("type") in ("quiesce", "vm") for st in job.get("pre_steps") or []):
+        return ""        # (paused or stopped while the snapshots are taken: one moment for that app, either way)
+    return (f"Its folders are on {len(pools)} ZFS pools ({', '.join(pools)}). Each pool is frozen at its own moment, "
+            "a moment apart, so an app that writes to both (a database on one, its files on the other) could change "
+            "in between. Add a pre-backup step that PAUSES that app's containers (🗄 Pre-backup Steps › ⏸ Stop containers "
+            "while it runs › ⏸ Pause them): with 📸 it's frozen only while the snapshots are taken and runs again right "
+            "after them, usually a second or two. (If a snapshot can't be taken at some run, the live files are backed "
+            "up and the app stays paused until that backup ends, as without 📸.) No app writes to both? Tick 'no app "
+            "writes to both pools' in ✏️ Edit.")

@@ -47,9 +47,22 @@ is taken but can't be shown, nothing is backed up from it, never the live files 
   downtime instead of the whole backup.
 
 **What it doesn't replace.** A snapshot gives *crash-consistent* data: the state an app would find after a sudden
-power cut. Databases such as Postgres, MariaDB and SQLite are built to recover from that. For databases, a proper
-dump (see the next section) is still the best copy. Use both: the dump for the database, the snapshot for
-everything else.
+power cut. Databases such as Postgres, MariaDB and SQLite are built to recover from that, so the raw database folder
+in the snapshot is a good second copy. Keep the dump (see the next section) anyway:
+- a dump loads into a **newer** database version; a raw data folder only opens with the same major version (apps
+  like Immich move to newer Postgres over time);
+- a dump reads every row of every table, so damaged table data shows up as a failed dump instead of being backed up
+  silently (damaged indexes aren't caught this way; the dump rebuilds them anyway);
+- it's the restore path apps document, and it changes far less from night to night.
+
+With a snapshot you no longer need to *stop* an app for a consistent copy; the dump runs while it's up.
+
+**Two pools.** ZFS freezes datasets at one moment only within a pool. If a plan's folders are on two pools (say a
+database on a fast pool, its files on a big one), they're frozen one right after the other. For an app that writes
+to both, add a pre-backup step that pauses its containers: it's frozen while the snapshots are taken and runs
+again right after them, usually a second or two. The app tells you when a plan needs this. (If at some run a
+snapshot can't be taken, the live files are backed up and the app stays paused until that backup ends, as it would
+without 📸: that keeps the copy consistent.)
 
 **Limits.**
 - ZFS only for now. A plain ext4 disk can't take snapshots; Btrfs support comes later.

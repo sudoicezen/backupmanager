@@ -9614,6 +9614,9 @@ def test_backrest_plan_from_a_snapshot_script_and_doctor(monkeypatch):
         # (second review: what a pre-backup step paused is started again right after the snapshot, not after the upload)
         after = t.split("if bm_view_start", 1)[1]
         assert after.index("bm_resume_containers") < after.index("else") and 'kill -0 "${OLD##*-}"' in t
+        # (review of .214: only containers / VMs start early — the steps' "after" actions (a woken NAS sent back to
+        # sleep) wait for the end of the backup)
+        assert ".after" not in after[:after.index("else")]
         # (both ways are in every script: a plan's merged destinations may read real folders or container paths)
         assert "$VIEWRUN restic" in t and "bm_view_mounts || exit 97" in t
         # (the snapshot comes AFTER the pre-backup steps: a database dump is in it)
@@ -9626,3 +9629,27 @@ def test_backrest_plan_from_a_snapshot_script_and_doctor(monkeypatch):
                 if "from a snapshot" in r["problem"]]
     monkeypatch.setattr(BM, "snapview_problem", lambda live, dests: "not on ZFS")
     assert not [r for r in BM.doctor_checks({"backrest_jobs": [base]}) if "from a snapshot" in r["problem"]]
+
+
+def test_snapshot_plan_on_two_pools_suggests_a_pause_step(monkeypatch):
+    """Owner, 2026-12-12: Immich's database and photos on two ZFS pools — each pool is frozen at its own moment, a
+    moment apart. The plan editor (after saving) and the Doctor suggest pausing the app's containers: frozen only while
+    the snapshots are taken. Not suggested on one pool, or when a pause step is already there."""
+    job = {"name": "p", "plan_id": "p", "uri": "/srv/r", "paths": ["/immich/core", "/immich/upload"],
+           "maps": [{"host": "/nvme/immich", "snap": "/immich/core"}, {"host": "/data/immich", "snap": "/immich/upload"}],
+           "snap_view": True, "pre_steps": []}
+    monkeypatch.setattr(BM, "snapview_pools", lambda paths: ["nvme", "data"])
+    tip = BM.snapview_pause_tip(job, ["/nvme/immich", "/data/immich"])
+    assert "2 ZFS pools (nvme, data)" in tip and "Pause them" in tip
+    paused = {**job, "pre_steps": [{"type": "quiesce", "mode": "pause", "containers": ["immich_postgres"]}]}
+    assert BM.snapview_pause_tip(paused, ["/nvme/immich", "/data/immich"]) == ""
+    stopped = {**job, "pre_steps": [{"type": "quiesce", "mode": "stop", "containers": ["immich_postgres"]}]}
+    assert BM.snapview_pause_tip(stopped, ["/nvme/immich", "/data/immich"]) == ""   # (stopped: just as frozen)
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (1, ""))
+    monkeypatch.setattr(BM, "snapview_problem", lambda live, dests: None)
+    rows = [r for r in BM.doctor_checks({"backrest_jobs": [job]}) if "pools" in r["problem"]]
+    assert rows and "Pause them" in rows[0]["fix"]
+    monkeypatch.setattr(BM, "snapview_pools", lambda paths: ["nvme"])
+    assert BM.snapview_pause_tip(job, ["/nvme/immich"]) == ""
+    monkeypatch.setattr(BM, "snapview_pools", lambda paths: ["nvme", "data"])
+    assert BM.snapview_pause_tip({**job, "snap_no_pause_tip": True}, ["/nvme/immich", "/data/immich"]) == ""

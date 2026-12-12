@@ -1468,3 +1468,93 @@ def test_baseline_hold_without_a_shared_checksum(tmp_path):
     got = subprocess.run(["rclone", "cat", "vault:doc.txt"], env=env, capture_output=True, text=True, timeout=60).stdout
     assert got == "NEW2\n", got                                  # (not overwritten by the old copy)
     assert (BM.sync_hold(job) or {}).get("kind") == "join"
+
+
+def test_small_folder_keeps_syncing_and_every_file_changed_is_held(tmp_path):
+    """Sync test, 2026-12-12: rclone stops a two-way sync when EVERY file changed on a side. A folder holding just a
+    password database then never synced again after its first edit. Small (5 files or fewer): it goes ahead, what's
+    overwritten kept aside. Bigger: held (it can be ransomware) until approved. Real rclone (1.66+)."""
+    import re
+    import time
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    ver = re.search(r"v(\d+)\.(\d+)", subprocess.run(["rclone", "version"], capture_output=True, text=True,
+                                                    timeout=30).stdout or "")
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+")
+
+    def setup(name, n):
+        a, b = tmp_path / f"{name}-a", tmp_path / f"{name}-b"
+        for d in (a, b):
+            d.mkdir()
+            assert BM.ensure_sync_marker(str(d))[0]
+        for i in range(n):
+            (a / f"f{i}.txt").write_text(f"v1 {i}\n")
+        job = {"id": name, "label": name, "source": str(a), "dest": str(b), "mode": "bisync", "trigger": "manual"}
+        assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+        subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)   # (the baseline)
+        time.sleep(1.1)
+        for i in range(n):
+            (a / f"f{i}.txt").write_text(f"v2 {i}\n")
+        return a, b, job
+    a, b, job = setup("vault", 1)                                 # (one file: a password database alone)
+    r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0 and (b / "f0.txt").read_text() == "v2 0\n", r.stdout[-800:]
+    a, b, job = setup("many", 8)                                  # (8 files, every one rewritten)
+    r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    assert r.returncode != 0 and (b / "f0.txt").read_text() == "v1 0\n"
+    assert BM.sync_hold(job)["kind"] == "allchanged"
+    subprocess.run(["bash", job["script_path"], "--allow-deletes", "0", str(b)], capture_output=True, text=True,
+                   timeout=300)                                   # (approved)
+    assert (b / "f0.txt").read_text() == "v2 0\n"
+
+
+def test_sync_keeps_private_files_private(tmp_path):
+    """Sync test, 2026-12-12: a private file (600) or folder (700) arrived readable by everyone (644 / 755) on the
+    other side of a sync. Between two folders this computer reaches, what's private on one side is made private on
+    the other — only tightened, never the owner (review of .209: rclone's -M carried owners and xattrs, through crypt
+    too). Real rclone."""
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        assert BM.ensure_sync_marker(str(d))[0]
+    (a / "id_secret").write_text("key\n")
+    (a / "id_secret").chmod(0o600)
+    (a / "private").mkdir()
+    (a / "private").chmod(0o700)
+    (a / "private" / "note").write_text("x\n")
+    (a / "private" / "note").chmod(0o600)
+    (a / "public.txt").write_text("p\n")
+    (a / "public.txt").chmod(0o644)
+    job = {"id": "perm", "label": "perm", "source": str(a), "dest": str(b), "mode": "oneway", "trigger": "manual"}
+    assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+    r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    mode = lambda p: p.stat().st_mode & 0o777                    # noqa: E731
+    assert mode(b / "id_secret") == 0o600 and mode(b / "private") == 0o700 and mode(b / "private" / "note") == 0o600, \
+        (oct(mode(b / "id_secret")), r.stdout[-500:])
+    assert mode(b / "public.txt") == 0o644
+    # (second review: only what the sync carries — a private folder on the skip list doesn't make the other side's
+    # folder of that name private)
+    (a / "build").mkdir()
+    (a / "build").chmod(0o700)
+    (b / "build").mkdir()
+    (b / "build").chmod(0o755)
+    job["skip"] = ["build"]
+    assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+    subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    assert mode(b / "build") == 0o755
+    # (third review: a source you can only read is still the model — nothing is written into it to check)
+    (a / "late").write_text("x\n")
+    (a / "late").chmod(0o600)
+    a.chmod(0o555)
+    try:
+        subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    finally:
+        a.chmod(0o755)
+    assert mode(b / "late") == 0o600
+    # (a file synced before, still wide open on the other side: tightened by the next run too)
+    (b / "id_secret").chmod(0o644)
+    subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    assert mode(b / "id_secret") == 0o600

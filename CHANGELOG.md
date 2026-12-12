@@ -4,6 +4,32 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.209
+
+- **Private files stay private when synced between folders.** A file only you could read (like a key, permission
+  600) or a private folder (700) arrived on the other side readable by everyone on that computer. When both sides
+  are folders this computer reaches, on drives or shares with Linux permissions, what's private on one side is now
+  made private on the other after each sync, including files synced before this update. It only ever tightens,
+  never loosens, never changes the owner, and touches only what the sync carries (not skipped folders, never through
+  a link). (In a two-way sync, to make a file readable again, change it on both sides.) Not for root jobs: root
+  changing permissions in your folders could be tricked, through a link, into changing system files. Over SFTP,
+  WebDAV or a cloud, and on drives or shares without Linux permissions (exFAT, NTFS, most Windows shares),
+  permissions can't be carried: saving such a sync now warns when it holds private files, and the log says so. (A first version used rclone's own metadata copying. The review showed it also copied file
+  owners for root jobs and extended attributes, such as a download's web address, unencrypted through an
+  encrypted remote; it was dropped.)
+- **A small folder no longer stops syncing after one edit.** rclone's two-way sync stops when *every* file on a
+  side changed. In a folder holding just a password database, that was its first edit, and it never synced again.
+  Folders of 5 files or fewer now go ahead (what's overwritten is kept aside for 30 days, and you get an alert). In bigger folders
+  every file changing can mean ransomware, so it's held: you check, then approve it once in backupmanager.
+- **Saving a two-way sync warns about data it can damage**: a database in use (it's two files, the database and
+  its `-wal` journal, synced apart: rows lost or a database that won't open), a Git repository (its history
+  splits; use git push/pull), a virtual machine disk (copied while it's written). You can put them on the skip
+  list (patterns like `*.qcow2` count), or save anyway after a typed confirmation. The look is quick and bounded,
+  stays on one filesystem, and runs in the background, so a share that stopped answering can't freeze the app.
+- Settings format 23: existing syncs are offered a one-time rewrite so they get the first two fixes.
+- Test infrastructure: the Immich database check waits up to 3 minutes for its container (a slow CI machine
+  timed out at 90 seconds once; nothing in the app changed).
+
 ### 2026.12.10.208
 
 More two-way sync fixes.

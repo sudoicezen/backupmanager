@@ -18,10 +18,10 @@
   "scripts/tar-backup-fp-sample-tar.sh": "2dc04f17ce6e6a75",
   "snapshot-btrfs": "7f7541607fb4e56b",
   "snapshot-zfs": "57bbc831eef06e02",
-  "sync-cron-root": "8ffc6b300c7c825e",
-  "sync-cron-user": "ef95a7c856f7fb46",
-  "sync-manual": "c5d8f5c6f8ccb5be",
-  "sync-realtime": "317eed1cdf44bc25",
+  "sync-cron-root": "57d0a1a8da6324a6",
+  "sync-cron-user": "565ea3cfb4c7a138",
+  "sync-manual": "c86b118caf5efc5c",
+  "sync-realtime": "6c902d8d546ffe14",
   "user/borg-backup-fp-sample-borg.service": "1e4134dadccf6cad",
   "user/borg-backup-fp-sample-borg.timer": "5769d3df4ac00283",
   "user/kopia-backup-fp-sample-kopia.service": "7c3c1fbb3e0b4afb",
@@ -31,5 +31,5 @@
   "user/tar-backup-fp-sample-tar.service": "3a39908f0a14fd54",
   "user/tar-backup-fp-sample-tar.timer": "d174bf9621744a42"
  },
- "settings_format": 22
+ "settings_format": 23
 }

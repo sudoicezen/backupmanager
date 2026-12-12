@@ -9222,3 +9222,43 @@ def test_merge_never_offers_a_copy_that_cant_work(tmp_path):
     # (review of .206: the login sits on the merged-in job's EXTRA destination — the script checks every one)
     b2 = {"name": "b", "repo": "/srv/b", "extra_repos": [{"repo": "s3:h/b", "env_file": str(b_env)}]}
     assert BM.env_login_clash(a, b2) == ["AWS_ACCESS_KEY_ID"]
+
+
+def test_two_way_sync_warns_about_data_it_can_damage(tmp_path):
+    """Sync test, 2026-12-12: a live SQLite database (synced apart from its -wal file: rows lost, "malformed"), a Git
+    repository (branches split), a VM disk — a two-way sync damaged them without a word. Found before saving."""
+    a = tmp_path / "a"
+    (a / "notes" / ".git").mkdir(parents=True)
+    (a / "app").mkdir()
+    (a / "app" / "data.db").write_text("x")
+    (a / "app" / "data.db-wal").write_text("x")
+    (a / "vm.qcow2").write_text("x")
+    (a / "plain.txt").write_text("x")
+    (a / "plain.txt").chmod(0o644)
+    (a / "key").write_text("k")
+    (a / "key").chmod(0o600)
+    job = {"source": str(a), "dest": "remote:x", "mode": "bisync"}
+    r = BM.sync_unsafe_data(job)
+    found = "\n".join(r["damage"])
+    assert "Git repository" in found and "data.db" in found and "vm.qcow2" in found and "plain.txt" not in found
+    assert [p for p in r["private"] if p.endswith("/key")]          # (private, and the other side is a remote)
+    # (review of .209: the skip list as the script reads it — patterns, notes, paths)
+    for skip in (["notes", "app", "vm.qcow2"], ["notes  # git", "*.db", "*.qcow2"], ["/notes", "/app", "*.qcow2"]):
+        assert BM.sync_unsafe_data({**job, "skip": skip})["damage"] == [], skip
+    assert BM.sync_unsafe_data({**job, "skip": ["/other/app"]})["damage"]      # (another folder called app)
+    assert BM.sync_unsafe_data({**job, "mode": "oneway"})["damage"] == []      # (a mirror: one side only changes)
+    # (second review: * stays in one folder, as rclone reads it; "X/**" covers X; a .git that's a file)
+    (a / "VMs" / "old").mkdir(parents=True)
+    (a / "VMs" / "old" / "x.qcow2").write_text("x")
+    base = ["notes", "app", "/vm.qcow2"]
+    assert "VMs/old/x.qcow2" in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["/VMs/*.qcow2"]})["damage"])
+    assert BM.sync_unsafe_data({**job, "skip": base + ["VMs/**"]})["damage"] == []
+    (a / "cache" / "sub").mkdir(parents=True)                    # (third review: "cache/*" skips files in cache
+    (a / "cache" / "sub" / "b.db").write_text("x")                #  only — rclone still syncs cache/sub)
+    (a / "cache" / "sub" / "b.db-wal").write_text("x")
+    assert "b.db" in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["VMs", "cache/*"]})["damage"])
+    assert "b.db" not in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["VMs", "cache/**"]})["damage"])
+    (a / "wt").mkdir()
+    (a / "wt" / ".git").write_text("gitdir: /elsewhere\n")
+    assert "wt" in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["VMs", "cache"]})["damage"])
+    assert BM.sync_unsafe_data({**job, "dest": str(tmp_path)})["private"] == []   # (both local: kept private)

@@ -146,6 +146,37 @@
             if plain:
                 self._crypt_ask_new_sync(res, plain)
                 return
+        # (first, before any other question — nothing has been asked or changed yet, so going on asks each once)
+        if not res.get("_unsafe_ok"):   # (looked at off the screen's thread: a share can be slow; the flag is
+            # carried through the dry run's own return here, removed just before saving)
+            def looked(found: dict) -> None:
+                self.set_status("")
+                again = (lambda: self._save_sync_job({**res, "_unsafe_ok": True}, existing))
+                parts = []
+                if found["damage"]:
+                    parts.append(
+                        "A two-way sync can damage these:\n  • " + "\n  • ".join(found["damage"]) + "\n\n"
+                        "• A database in use is two files (the database and its -wal journal). They're synced apart, "
+                        "so the other computer can end up with rows missing, or a database that won't open.\n"
+                        "• A Git repository edited on two computers ends up with its history split. Use git push / "
+                        "pull for it instead.\n"
+                        "• A virtual machine disk that's running is copied in the middle of being written.\n"
+                        "Safer: put them on this sync's skip list, and protect them with a backup instead.")
+                if found["private"]:
+                    parts.append(
+                        "These are private (only you can read them):\n  • " + "\n  • ".join(found["private"]) +
+                        "\n\nThe other side of this sync is a remote or a drive without Unix permissions (exFAT, "
+                        "NTFS, a Windows share), so permissions don't travel there: on the other end they arrive "
+                        "readable by everyone on that computer. Safer: leave private files "
+                        "(keys, password databases, ~/.ssh) out of syncs, or sync them only between folders this "
+                        "computer reaches, where they're kept private.")
+                if not parts:
+                    again()
+                    return
+                self._confirm("⚠️ Check what this sync would carry", "\n\n".join(parts), "Save anyway", again,
+                              "error" if found["damage"] else "warning")
+            self._in_background(lambda: sync_unsafe_data(res), looked, "⏳ Looking at what this sync would carry…")
+            return
         # a mirror deletes on Path 2 whatever isn't in Path 1: a new one, or a two-way job switched to one — what it
         # would do is shown first (a dry run), before anything is saved or run (a real-time job starts at once)
         if res.get("tool", "rclone") == "rclone" and res.get("mode") == "oneway" and not res.get("_previewed") and \
@@ -195,6 +226,7 @@
                     lambda: self._save_sync_job({**res, "_root_ok": True, "create_marker": create_marker}, existing),
                     "warning")
                 return
+        res.pop("_unsafe_ok", None)
         res.pop("_root_ok", None)
         res.pop("_crypt_asked", None)
         if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":
@@ -424,6 +456,11 @@
                     "(more than the mirror's limit, or everything — its source is empty but for its .sync marker: "
                     "that's why it stopped). Check first that they vanished from "
                     f"{job['source']} on purpose: if not, put them back there and press ▶ Sync now instead.")
+        elif h["kind"] == "allchanged":
+            what = (f"Every file in one side of {job['source']} ⇄ {h['dest']} changed since the last run, so rclone "
+                    "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
+                    "— open a few files first. If the change is right, approving copies it across once; what's "
+                    "overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
         elif h["kind"] == "join":
             what = (f"A two-way baseline of {job['source']} and {h['dest']} (its first sync, or one rebuilt after its "
                     "saved state was lost) found files that differ on the two sides (their names are in the sync's log). Nobody can tell from here which copy is the right one — "
@@ -442,7 +479,8 @@
             log_activity("Sync", f"Approved the held deletions of {job.get('label') or job['id']}", h["kind"])
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
             self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""))
-        self._confirm("🔀 Approve the first two-way sync?" if h["kind"] == "join" else "🗑 Approve the deletions?", what,
+        self._confirm("🔀 Approve the two-way baseline?" if h["kind"] == "join" else
+                      "✏️ Approve copying every changed file?" if h["kind"] == "allchanged" else "🗑 Approve the deletions?", what,
                       "Approve — Run It Once", go, variant="error")
 
     def _sync_emptied_back(self, job: dict) -> None:

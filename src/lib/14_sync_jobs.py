@@ -498,6 +498,47 @@ bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own
     [[ ! -L "$1" ]]
 }
 
+# (rclone doesn't carry permissions: a private file (600) or folder (700) arrived readable by everyone on the other
+# side. Between two folders this computer reaches, what's private on one side (nobody but its owner may read it) is
+# made private on the other: only ever tightened, never widened, never the owner, only what this sync carries (its
+# filters and skip list), never through a link. Not as root — root changing modes inside a user's folder could be
+# pointed at system files. A side whose files have no real permissions (exFAT, NTFS, most Windows shares — every
+# file looks private there, or chmod does nothing) is never used as the model, and the log says so.)
+perm_real() {   # DIR — a filesystem with real permissions? (asked, nothing written: a source may be read-only)
+    case "$(findmnt -n -o FSTYPE --target "$1" 2>/dev/null)" in
+        vfat|exfat|msdos|ntfs|ntfs3|fuseblk|cifs|smb3) return 1 ;;
+    esac
+    return 0
+}
+keep_private() {
+    local A="$1" B="$2" C L LOPTS=() O
+    [[ -d "$A" && -d "$B" ]] || return 0
+    if ! perm_real "$A"; then log_msg "Permissions: $A has none of its own (a Windows-style drive or share) - private files aren't copied as private from it"; return 0; fi
+    if ! perm_real "$B"; then log_msg "Permissions: $B can't keep them (a Windows-style drive or share) - private files from $A are readable by others there"; return 0; fi
+    # private in A AND still readable by others in B (both listed without following links; NUL-separated throughout)
+    C=$(mktemp) || return 0
+    LC_ALL=C comm -z -12 \
+        <(cd -- "$A" && find . -xdev -path ./.backupmanager-kept -prune -o \( -type f -o -type d \) ! -perm /044 -printf '%P\0' 2>/dev/null | LC_ALL=C sort -z) \
+        <(cd -- "$B" && find . -xdev -path ./.backupmanager-kept -prune -o \( -type f -o -type d \) -perm /044 -printf '%P\0' 2>/dev/null | LC_ALL=C sort -z) > "$C"
+    if [[ -s "$C" ]]; then
+        # only what this sync carries (its filters and skip list): rclone's own list of A — without the run's
+        # control port and progress options (a port still busy would make the list fail)
+        for O in "${OPTS[@]}"; do
+            case "$O" in --rc|--rc-addr=*|--stats=*|--stats-one-line|--log-level=*) ;; *) LOPTS+=("$O") ;; esac
+        done
+        L=$(mktemp) || { rm -f "$C"; return 0; }
+        if rclone lsf -R "$A" "${LOPTS[@]}" > "$L" 2>/dev/null; then
+            LC_ALL=C comm -z -12 "$C" <(sed 's:/$::' "$L" | tr '\n' '\0' | LC_ALL=C sort -zu) \
+                | (cd -- "$B" && xargs -0 -r chmod go-rwx -- 2>/dev/null)
+        else
+            log_msg "Permissions: couldn't list $A - private files weren't checked this time"
+        fi
+        rm -f "$L"
+    fi
+    rm -f "$C"
+    return 0
+}
+
 sync_worker() {
     local DEST="$1" FORCE_RESYNC="${2:-0}"
     if ! bm_root_read_ok "$SOURCE" || { [[ "$SYNC_MODE" == bisync ]] && ! bm_root_read_ok "$DEST"; }; then
@@ -910,6 +951,26 @@ sync_worker() {
                         hold "toomany" "Many files were deleted (or a big folder renamed) on one side - rclone's two-way sync stops instead of copying that across. Nothing was changed. Decide in backupmanager: apply it once, or bring the files back."
                     fi
                 fi
+                if [ $EXIT_CODE -ne 0 ] && [ $EXIT_CODE -ne 7 ] && bm_lastrun | grep -qi "all files were changed"; then
+                    # rclone's other safety stop: EVERY file changed on a side. In a small folder that's one edit (a
+                    # password database alone in its folder stopped syncing for good after its first change); in a big
+                    # one it may be ransomware. Small (5 files or fewer) with kept copies: it goes ahead — what's
+                    # overwritten is kept aside. Otherwise held, and you decide.
+                    local KEEPA=() NF
+                    [[ -n "${KD1:-}" ]] && KEEPA+=(--backup-dir1 "$KD1")
+                    [[ -n "${KD2:-}" ]] && KEEPA+=(--backup-dir2 "$KD2")
+                    local LSA
+                    # (a listing that fails isn't "small")
+                    if LSA=$(rclone lsf -R --files-only "$SOURCE" "${OPTS[@]}" 2>/dev/null); then NF=$(grep -c . <<<"$LSA"); else NF=99; fi
+                    if (( ALLOWED == 1 )) || { (( NF <= 5 )) && (( ${#KEEPA[@]} )); }; then
+                        log_msg "Every file changed on one side ($( (( ALLOWED == 1 )) && echo "approved" || echo "a small folder - $NF file(s)")) - applying it (--force); what's overwritten is kept in ${KD1:-} ${KD2:-}"
+                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPA[@]}" --log-file="$RUN_LOG"
+                        EXIT_CODE=$?
+                        (( ALLOWED == 1 || EXIT_CODE != 0 )) || send_sync_warning "Every file changed in a small synced folder" "Every file changed on one side of $SOURCE <-> $DEST ($NF file(s)) and was copied across. If that wasn't you, the copies from before are in ${KD1:-}${KD2:+ $KD2} for 30 days."
+                    else
+                        hold "allchanged" "Every file changed on one side since the last run - rclone's two-way sync stops instead of copying that across (it can mean ransomware). Nothing was changed. Check the files; if the change is right, approve it once in backupmanager (what's overwritten is kept aside)."
+                    fi
+                fi
             fi
             if [ $EXIT_CODE -eq 0 ]; then
                 rm -f "${STATUS_FILE%.last}.emptied"
@@ -968,6 +1029,10 @@ sync_worker() {
             grep -iE "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
             [[ "${QUIET_ALERT:-0}" == 1 ]] || send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
         else
+            if [[ "$SYNC_TOOL" != rsync && $EUID -ne 0 && "$SOURCE" == /* && "$DEST" == /* ]]; then
+                keep_private "$SOURCE" "$DEST"
+                [[ "$SYNC_MODE" == bisync ]] && keep_private "$DEST" "$SOURCE"
+            fi
             log_msg "Finished syncing ($SYNC_MODE) $SOURCE <-> $DEST"
             send_discord_success "$SOURCE" "$DEST" "$SYNC_MODE" "$RUN_LOG"
             after_sync_notes "$RUN_LOG"
@@ -1719,6 +1784,129 @@ def suggest_skips(state: dict, job: dict) -> list[str]:
     return uniq
 
 
+SYNC_UNSAFE_VM = (".qcow2", ".vmdk", ".vdi", ".vhd", ".vhdx")
+
+
+def _sync_skipped(job: dict):
+    """rel path → is it on the job's skip list, read as rclone reads it: * and ? stay inside one folder, ** crosses
+    folders, a leading / means from the top, otherwise the end of the path; "name/**" covers the folder itself."""
+    rxs = []
+    for pat in skip_patterns(job, "fnmatch"):
+        top = pat.startswith("/")
+        body = pat.lstrip("/")
+        out, k = "", 0
+        while k < len(body):
+            c = body[k]
+            if body.startswith("**", k):
+                out, k = out + ".*", k + 2
+                continue
+            if c == "[":
+                e = body.find("]", k + 1)
+                if e > k:
+                    out, k = out + "[" + re.escape(body[k + 1:e]).replace("\\-", "-") + "]", e + 1
+                    continue
+            out += "[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c)
+            k += 1
+        kind = "deep" if body.endswith("**") else "glob" if re.search(r"(?<!\[)[*?](?!\])", body) else "lit"
+        rxs.append((re.compile(("^" if top else r"(^|/)") + out + "$"), kind))
+
+    def hit(rel: str, is_dir: bool = False) -> bool:   # (rclone sees a folder as "rel/": "cache/*" isn't its subfolders)
+        if not is_dir:
+            return any(r.search(rel) for r, _k in rxs)
+        # (a folder: by its name, or by a pattern that ends in ** — "cache/*" skips files in cache, not cache/sub)
+        return any((k == "lit" and r.search(rel)) or (k == "deep" and r.search(rel + "/")) for r, k in rxs)
+    return hit
+
+
+NO_UNIX_PERMS_FS = {"vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "cifs", "smb3", "msdos"}
+
+
+def no_unix_perms(path: str) -> bool:
+    """Is the folder on a filesystem without real Unix permissions (exFAT/NTFS/FAT, most Windows shares)?"""
+    best, fs = "", ""
+    try:
+        for ln in Path("/proc/mounts").read_text().splitlines():
+            parts = ln.split()
+            if len(parts) > 2:
+                mp = parts[1].replace("\\040", " ")
+                if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best):
+                    best, fs = mp, parts[2]
+    except OSError:
+        return False
+    return fs in NO_UNIX_PERMS_FS
+
+
+def _sync_scan(job: dict, limit: int, seconds: float) -> dict:
+    import time as _t
+    out = {"damage": [], "private": []}
+    start, n = _t.monotonic(), 0
+    skipped = _sync_skipped(job)
+    remote = any(not str(x).startswith("/") or no_unix_perms(str(x)) for x in [job.get("source", "")] + sync_dests(job))
+    for root in [job.get("source", "")] + sync_dests(job):
+        if not str(root).startswith("/") or not os.path.isdir(root):
+            continue
+        dev = os.stat(root).st_dev
+        mine = remote and not no_unix_perms(str(root))   # (on exFAT/NTFS every file can look private: not listed)
+        for d, dirs, files in os.walk(root):
+            rel_d = os.path.relpath(d, root)
+            rel = (lambda x: x if rel_d == "." else f"{rel_d}/{x}")
+            keep = []
+            for x in dirs:
+                full = os.path.join(d, x)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if x == ".backupmanager-kept" or skipped(rel(x), True) or st.st_dev != dev:   # (another filesystem:
+                    continue                                                              # a mount, left alone)
+                if x == ".git":
+                    out["damage"].append(f"a Git repository: {d}")
+                    continue
+                if mine and not st.st_mode & 0o044:
+                    out["private"].append(full + "/")
+                keep.append(x)
+            dirs[:] = keep
+            names = set(files)
+            for f in files:
+                if skipped(rel(f)):
+                    continue
+                if f == ".git":          # (a worktree's or a submodule's .git is a file)
+                    out["damage"].append(f"a Git repository: {d}")
+                    continue
+                if f.endswith("-wal") and f[:-4] in names and not skipped(rel(f[:-4])):
+                    out["damage"].append(f"a database in use (SQLite + its -wal file): {os.path.join(d, f[:-4])}")
+                elif f.lower().endswith(SYNC_UNSAFE_VM):
+                    out["damage"].append(f"a virtual machine disk: {os.path.join(d, f)}")
+                elif mine and len(out["private"]) < 6:
+                    try:
+                        if not os.lstat(os.path.join(d, f)).st_mode & 0o044:
+                            out["private"].append(os.path.join(d, f))
+                    except OSError:
+                        pass
+            n += len(files) + len(dirs)
+            if len(out["damage"]) >= 6 or n > limit or _t.monotonic() - start > seconds:
+                break
+    return {k: v[:6] for k, v in out.items()}
+
+
+def sync_unsafe_data(job: dict, limit: int = 20000, seconds: float = 3.0) -> dict:
+    """A quick, bounded look at the job's folders on this computer, before it's saved (one filesystem each, its
+    skip list honoured, at most ~seconds — a folder on a share that stopped answering can't freeze it: then
+    nothing is reported). "damage": what a TWO-WAY sync corrupts or splits — a database in use (SQLite with its -wal
+    file: synced apart, rows lost or "malformed"), a Git repository (history split between computers), a virtual
+    machine disk (copied mid-write). "private": files and folders only their owner may read, when a side is a
+    remote or a drive/share without Unix permissions — they arrive readable by everyone there. Up to 6 of each."""
+    import threading
+    box: dict = {}
+    t = threading.Thread(target=lambda: box.update(_sync_scan(job, limit, seconds)), daemon=True)
+    t.start()
+    t.join(seconds + 2)
+    out = {"damage": box.get("damage", []), "private": box.get("private", [])}
+    if job.get("mode") != "bisync":
+        out["damage"] = []
+    return out
+
+
 def watch_exclude_regex(job: dict) -> str:
     """What the real-time watcher ignores: the markers, and the job's own logs, status, locks and state (a job
     watching a folder that holds them — your home folder, say — would otherwise set itself off again and again)."""
@@ -2319,6 +2507,8 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "toomany", "dest": dest}
         if what[:1] == ["join"]:    # (a first two-way sync with files that differ on both sides)
             return {"kind": "join", "dest": dest}
+        if what[:1] == ["allchanged"]:   # (every file changed on one side: rclone's own stop)
+            return {"kind": "allchanged", "dest": dest}
     return None
 
 

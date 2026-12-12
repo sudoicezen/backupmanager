@@ -818,6 +818,8 @@
             held = [((f"🗑 Approve the {hold['n']} held deletions in Path 2 (typed confirm)…" if hold["kind"] == "deletes"
                       else "🔀 Files differ on the two sides (a two-way baseline) — check, then approve (newer copy kept)…"
                       if hold["kind"] == "join"
+                      else "✏️ Every file changed on one side — check, then approve copying it across…"
+                      if hold["kind"] == "allchanged"
                       else "🗑 Many files were deleted on one side — approve copying that across once…"),
                      "__sync:hold-apply")]
             if hold["kind"] == "toomany":

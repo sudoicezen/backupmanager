@@ -20,7 +20,7 @@ start_pg() {   # start_pg NAME
         -e POSTGRES_INITDB_ARGS=--data-checksums "$IMG" >/dev/null || return 1
     # (over TCP: while the image sets itself up it runs a temporary server on the socket only, then restarts —
     # a socket check could pass in between and the next command find no server)
-    for _ in $(seq 1 90); do docker exec "$1" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && return 0; sleep 1; done
+    for _ in $(seq 1 180); do docker exec "$1" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && return 0; sleep 1; done   # (a slow runner: up to 3 minutes)
     return 1
 }
 echo "=== Immich plugin: database dump + restore with $IMG ==="

@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.199
+
+- **Uptime monitor alerts never carry a login or token.** An address like `https://user:pw@host` or `…?token=…`
+  went out in full in every alert, to chat channels and phones. They're hidden now (`https://host`,
+  `?token=***`), and so are they in the activity log and on the status web page.
+- **The uptime monitor can check an address with a login in it.** It was always "down": Python doesn't send a
+  login written in the address. It now sends it the way sites expect, and never along a redirect to another
+  address.
+- **Replication to a full disk says so** (ZFS and Btrfs). Every run used to say just "send/receive failed".
+  What the other computer said now comes along, as plain text only, since it comes from another machine: no links
+  or markup. A full disk says how to get out (free space there; for ZFS, or throw away the half-finished part with
+  `zfs receive -A`). What it said also appears at the end of the run's log. (The settings format stays 19: only what the alert says changed.
+  Existing replications get it the next time they're saved.)
+
 ### 2026.12.10.198
 
 - **Restoring a config backup never approves an add-on for you.** Your own add-ons came back together with their

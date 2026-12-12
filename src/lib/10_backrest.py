@@ -881,10 +881,15 @@ _ACT_AREAS = {"mounts": "Mount", "syncs": "Sync job", "restic_jobs": "Restic job
               "backrest_jobs": "Backrest job", "ssh_hosts": "SSH host", "clonezilla_locations": "Clonezilla location"}
 
 
+URL_SECRET_KEYS = r"(?:token|access_token|api_?key|apikey|key|secret|password|passwd|pass|pwd|auth|sig|signature)"
+
+
 def _strip_logins(text: str) -> str:
-    """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…)."""
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/\s]{1,200}|[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1",
-                  text or "")   # (a password may hold spaces)
+    """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…); and an address's
+    ?token=… (key, secret, password…) → ?token=***."""
+    t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/\s]{1,200}|[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1",
+               text or "")   # (a password may hold spaces)
+    return re.sub(r"(?i)([?&;]" + URL_SECRET_KEYS + r"=)[^&;#\s]+", r"\1***", t)
 
 
 def log_activity(area: str, what: str, detail: str = "", links: list[dict] | None = None,

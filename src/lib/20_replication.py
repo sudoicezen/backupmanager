@@ -29,6 +29,22 @@ KEEP={int(job.get('keep', 7))}
 NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
 {outbox_bash("replication", job['name'], "Replication")}
 SNAP_MADE=""
+# what the receiving side said: kept for the alert, and shown in this run's log at the end (removed only when it
+# really was made: never /dev/null)
+if RXERR=$(mktemp 2>/dev/null); then
+    trap '[ -s "$RXERR" ] && {{ echo "--- {job['host']} said:"; cat "$RXERR"; }} >&2; rm -f "$RXERR"' EXIT
+else
+    RXERR=/dev/null
+fi
+rx_why() {{   # its last words — plain text only (it comes from the other computer: no links or markup), and what
+    # they mean: a full disk there has its own way out
+    local W; W=$(tail -n 4 "$RXERR" 2>/dev/null | tr '\n' ' ' | tr -cd '[:alnum:][:space:].,:;/=_+-' | cut -c1-300)
+    if grep -qiE "out of space|no space left|quota exceeded" "$RXERR" 2>/dev/null; then
+        echo " - the disk on {job['host']} is FULL: free space there (or remove old snapshots there), then run again{"; what arrived is kept and the next run carries on - to throw it away instead: zfs receive -A $DST there" if job.get('fs') == 'zfs' else ""}"
+    elif [ -n "$W" ]; then
+        echo " - {job['host']} said: $W"
+    fi
+}}
 fail() {{
     echo "REPLICATION FAILED: $*"
     # (ZFS) the snapshot this run made never got there: removed, so failed runs don't pile up and pin deleted data
@@ -81,7 +97,7 @@ fi
 if [ -n "$TOKEN" ] && [ "$TOKEN" != - ]; then
     if zfs send -nt "$TOKEN" >/dev/null 2>&1; then
         echo "resuming the transfer that was cut off last time"
-        zfs send -t "$TOKEN" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || fail "resuming the transfer failed again - what arrived is kept, the next run carries on"
+        zfs send -t "$TOKEN" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" 2>>"$RXERR" || fail "resuming the transfer failed again - what arrived is kept, the next run carries on$(rx_why)"
         echo "resumed and finished"
         "${{R[@]}}" "{rs}zfs set readonly=on $DST" >/dev/null 2>&1 || true
     else
@@ -131,7 +147,7 @@ elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
     [[ "$FROM" == *#* ]] && echo "(from the bookmark of $LAST — that snapshot was deleted here)"
     # (-i: only the replication snapshots go across — other snapshots here would pile up there, never pruned)
-    zfs send ${{RAW:--c}} -i "$FROM" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u{recv_f} $DST" || {{ keep_partial; fail "send/receive failed{' (history protected: was the copy changed there? set readonly=on on it)' if protect else ''}"; }}
+    zfs send ${{RAW:--c}} -i "$FROM" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u{recv_f} $DST" 2>>"$RXERR" || {{ keep_partial; fail "send/receive failed$(rx_why){' (history protected: was the copy changed there? set readonly=on on it)' if protect else ''}"; }}
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
     fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
 else
@@ -139,7 +155,7 @@ else
     [ -n "$RAW" ] && echo "(encrypted: sent as it is — the copy stays encrypted and needs no key there)"
     # (the copy is received read-only: nothing is written on it by accident — and a later run never has to throw
     # changes away)
-    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || {{ keep_partial; fail "the first full send failed"; }}
+    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" 2>>"$RXERR" || {{ keep_partial; fail "the first full send failed$(rx_why)"; }}
     "${{R[@]}}" "{rs}zfs set readonly=on $DST" >/dev/null 2>&1 || echo "(couldn't make the copy read-only there - nothing's lost; to stop changes there being thrown away, on {job['host']}: zfs set readonly=on $DST)"
 fi
 SNAP_MADE=""   # it's there now: the base for the next run
@@ -191,17 +207,17 @@ PREV=$(ls -1 . | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(p
        {{ if [ -f "$OKLIST" ]; then grep -Fxf "$OKLIST"; else cat; fi; }} | tail -1)
 if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
-    if ! btrfs send -q -p "./$PREV" "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST"; then
+    if ! btrfs send -q -p "./$PREV" "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR"; then
         # the base there may be damaged (a half-received copy from an older version): once more, as a full copy
         echo "incremental failed - trying a full copy of $NOW instead"
         "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
-        btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+        btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR" || {{ cleanup_failed; fail "send/receive failed$(rx_why)"; }}
         # (it worked — but a whole copy each time costs time and space there, and points at a problem there: said)
         bm_outbox "⚠️ Replication {job['name']}: sent as a full copy" 15105570 "The incremental send to {job['host']} failed, so $NOW went across whole. If it keeps happening, the base there was changed or damaged (a received snapshot made writable?) - see the replication log."
     fi
 else
     echo "full copy of $NOW"
-    btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+    btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR" || {{ cleanup_failed; fail "send/receive failed$(rx_why)"; }}
 fi
 echo "$NOW" >> "$OKLIST"
 # keep the newest $KEEP — and every replication's newest sent one (the base of its next run)

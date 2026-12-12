@@ -9095,3 +9095,48 @@ def test_config_restore_never_brings_back_code_that_runs_as_you():
     assert by["bm-alert.py"]["status"] != "refused"
     assert json.loads(by["state.json"]["data"])["local_plugins"] == {}
     assert "d.update(local_plugins={})" in BM.RESTORE_KIT_SH          # (the standalone restore kit too)
+
+
+def test_uptime_monitor_logins_in_addresses():
+    """Test campaign, 2026-12-11: an address with a login (https://user:pw@host) was always "down" (urllib doesn't
+    send it), and the alert text carried the login or ?token= along to every channel. Sent the way sites expect
+    (never along a redirect); hidden in alerts. A real local web server."""
+    import base64
+    import http.server
+    import threading
+    seen = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/r":
+                self.send_response(302)
+                self.send_header("Location", "/seen")
+                self.end_headers()
+                return
+            if self.path == "/seen":
+                seen["auth"] = self.headers.get("Authorization")
+            ok = self.path == "/seen" or self.headers.get("Authorization") == \
+                "Basic " + base64.b64encode(b"alex:p@ss w").decode()
+            self.send_response(200 if ok else 401)
+            self.end_headers()
+            self.wfile.write(b"ok")
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        ok, why, _ms = BM.watch_check({"type": "http", "target": f"http://alex:p%40ss%20w@127.0.0.1:{port}/a"})
+        assert ok, why
+        assert not BM.watch_check({"type": "http", "target": f"http://127.0.0.1:{port}/a"})[0]
+        BM.watch_check({"type": "http", "target": f"http://alex:p%40ss%20w@127.0.0.1:{port}/r"})
+        assert seen.get("auth") is None                                   # (not carried along the redirect)
+    finally:
+        srv.shutdown()
+    # (review of .199: the activity log and the status page hide them too; a password with @ in it as well)
+    assert "p@ss" not in BM.url_secrets_hidden("http://u:p@ss@host/x") and "ss@" not in BM.url_secrets_hidden("http://u:p@ss@host/x")
+    BM.log_activity("Uptime", "Monitor added: x (https://h/?token=abc123)")
+    assert "abc123" not in BM.ACTIVITY_LOG.read_text()
+    hidden = BM.url_secrets_hidden("https://alex:S3cret@h/x?token=abc&y=1 is down")
+    assert "S3cret" not in hidden and "abc" not in hidden and "y=1" in hidden

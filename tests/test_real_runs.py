@@ -859,3 +859,33 @@ def test_disk_writes_check_the_drive_is_still_the_same(tmp_path):
     link.symlink_to(tmp_path / "sdy")                                    # (another drive took the name's place)
     r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
     assert r.returncode == 1 and "nothing was written" in r.stdout
+
+
+def test_replication_says_when_the_other_pool_is_full(tmp_path):
+    """Test campaign, 2026-12-11: a full pool on the other computer — every run "send/receive failed", with nothing on
+    why or what to do. What the receiving side said comes along, and a full pool says how to get out. Real bash."""
+    job = {"name": "r1", "fs": "zfs", "source": "tank/data", "target": "back/data", "host": "nas", "user": "",
+           "keep": 7}
+    text = BM.rep_script(job)
+    i = text.index("rx_why() {")
+    fn = text[i:text.index("\n}\n", i) + 3]
+    err = tmp_path / "rx"
+
+    def why(said: str) -> str:
+        err.write_text(said)
+        r = subprocess.run(["bash", "-c", f"DST=back/data; RXERR={err}\n{fn}\nrx_why"], capture_output=True,
+                           text=True, timeout=20)
+        return r.stdout
+    assert "FULL" in why("cannot receive incremental stream: out of space\n") and "zfs receive -A back/data" in \
+        why("cannot receive: out of space\n")
+    assert "nas said: cannot open back/data: dataset does not exist" in why("cannot open 'back/data': dataset does not exist\n")
+    assert why("") == ""
+    # (review of .199: plain text only — the other computer can't put a link or markup into a trusted-looking alert)
+    w = why("[Fix it](https://evil.example/x) run: curl x | sudo sh \x1b[31m<b>\n")
+    assert "[" not in w and "(" not in w and "|" not in w and "\x1b" not in w and "<" not in w
+    # (no temporary file possible: never "rm -f /dev/null" as root at the end)
+    head = text[:text.index("rx_why() {")]
+    start = head.index("if RXERR=$(mktemp")
+    r = subprocess.run(["bash", "-c", head[start:] + '\necho "R=$RXERR"; trap -p EXIT'], capture_output=True,
+                       text=True, timeout=20, env={**os.environ, "TMPDIR": "/nonexistent-dir"})
+    assert "R=/dev/null" in r.stdout and "rm -f" not in r.stdout, r.stdout

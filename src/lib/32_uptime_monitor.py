@@ -9,6 +9,12 @@ WATCH_TYPES = {
 }
 
 
+def url_secrets_hidden(text: str) -> str:
+    """A monitored address's login or token never goes out in an alert (they're read on phones, in chat channels):
+    https://user:pw@host → https://host, ?token=abc → ?token=***."""
+    return _strip_logins(str(text or ""))
+
+
 def watch_check(m: dict) -> tuple[bool, str, float | None]:
     """One check: (up?, detail, response ms)."""
     t, target = m["type"], m["target"].strip()
@@ -52,7 +58,19 @@ def watch_check(m: dict) -> tuple[bool, str, float | None]:
             import urllib.error
             import urllib.request
             ctx = None if m.get("verify_tls", True) else ssl._create_unverified_context()   # noqa: SLF001
+            # (a login in the address — https://user:pw@host — sent the way the site expects; urllib doesn't, and the
+            # check said "down". Unredirected: never carried along to wherever a redirect points)
+            import base64
+            import urllib.parse
+            u = urllib.parse.urlsplit(target)
+            auth = ""
+            if u.username is not None:
+                cred = f"{urllib.parse.unquote(u.username)}:{urllib.parse.unquote(u.password or '')}"
+                auth = "Basic " + base64.b64encode(cred.encode()).decode()
+                target = urllib.parse.urlunsplit(u._replace(netloc=u.netloc.rsplit("@", 1)[1]))
             req = urllib.request.Request(target, headers={"User-Agent": "backupmanager-uptime"})
+            if auth:
+                req.add_unredirected_header("Authorization", auth)
             try:
                 with urllib.request.urlopen(req, timeout=float(m.get("timeout") or 15), context=ctx) as r:
                     code, body = r.status, r.read(512_000).decode("utf-8", "replace")
@@ -303,8 +321,8 @@ def run_watch() -> int:
         import concurrent.futures as cf
 
         def send(title: str, text: str, ok: bool, rep: dict) -> list:
-            return list(send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok,
-                                           source="Uptime Monitor", report=rep) or [])
+            return list(send_notifications(state, url_secrets_hidden(f"{title} ({socket.gethostname()})"),
+                                           url_secrets_hidden(text), ok=ok, source="Uptime Monitor", report=rep) or [])
         spool = cf.ThreadPoolExecutor(max_workers=min(8, len(alerts)))
         sfuts = []
         for mid, prev, a in alerts:
@@ -508,6 +526,10 @@ def status_data(state: dict, show_targets: bool | None = None) -> dict:
         for m in mons:
             m.pop("target", None)
             m["detail"] = "" if m["type"] in ("http", "tcp", "ping") else m["detail"]
+    for m in mons:     # (shown: never its login or token — the page may be open to your whole network)
+        if "target" in m:
+            m["target"] = url_secrets_hidden(m["target"])
+        m["detail"] = url_secrets_hidden(m.get("detail") or "")
     backups = [{"name": r["name"], "kind": r["kind"], "flag": health_flag(r), "schedule": r["schedule"],
                 "last_success": r["last_success"], "last_ok": r["last_ok"], "checked": not r.get("off"),
                 "overdue": r["stale"]} for r in backup_health(state)]

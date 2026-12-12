@@ -502,6 +502,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.199
+
+- **Uptime monitor alerts never carry a login or token.** An address like `https://user:pw@host` or `…?token=…`
+  went out in full in every alert, to chat channels and phones. They're hidden now (`https://host`,
+  `?token=***`), and so are they in the activity log and on the status web page.
+- **The uptime monitor can check an address with a login in it.** It was always "down": Python doesn't send a
+  login written in the address. It now sends it the way sites expect, and never along a redirect to another
+  address.
+- **Replication to a full disk says so** (ZFS and Btrfs). Every run used to say just "send/receive failed".
+  What the other computer said now comes along, as plain text only, since it comes from another machine: no links
+  or markup. A full disk says how to get out (free space there; for ZFS, or throw away the half-finished part with
+  `zfs receive -A`). What it said also appears at the end of the run's log. (The settings format stays 19: only what the alert says changed.
+  Existing replications get it the next time they're saved.)
+
 ### 2026.12.10.198
 
 - **Restoring a config backup never approves an add-on for you.** Your own add-ons came back together with their
@@ -586,20 +600,6 @@ protects your files.
 - **A tar archive that can't be written says why.** On a read-only or full destination, the error now lands in
   the job's log instead of vanishing. A disk that fills up at the last moment no longer reports "created" for
   an archive that isn't there.
-
-### 2026.12.10.194
-
-- **Closing the app always ends the Live Logs page's reading of the sync log.** On Python 3.10, a quirk in how
-  Python waits with a time limit could swallow the "stop" signal. The reader then kept going forever, and a
-  `tail` was left running after the app closed. This was the real cause of the test runs that hung on 3.10 in
-  .190 to .193; removing .190's catch-all in .192 wasn't the fix.
-- **A very long line in the sync log no longer closes the app** while Live Logs is open (a huge rclone error,
-  over 64 KB). It's skipped with a note.
-- **A form with a drop-down list can't close the app as it opens.** Now and then, Textual shows a drop-down's
-  value before the part that holds it is there, and that error stopped the whole app. The value is now shown a
-  moment later instead.
-- Tests: the Escape test waits until each dialog is really showing before pressing a key. On a slow machine, a
-  key sent too early went to the Home page behind it.
 <!-- recent-changes:end -->
 
 ## License

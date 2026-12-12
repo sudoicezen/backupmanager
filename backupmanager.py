@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.198"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.199"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -4580,10 +4580,15 @@ _ACT_AREAS = {"mounts": "Mount", "syncs": "Sync job", "restic_jobs": "Restic job
               "backrest_jobs": "Backrest job", "ssh_hosts": "SSH host", "clonezilla_locations": "Clonezilla location"}
 
 
+URL_SECRET_KEYS = r"(?:token|access_token|api_?key|apikey|key|secret|password|passwd|pass|pwd|auth|sig|signature)"
+
+
 def _strip_logins(text: str) -> str:
-    """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…)."""
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/\s]{1,200}|[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1",
-                  text or "")   # (a password may hold spaces)
+    """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…); and an address's
+    ?token=… (key, secret, password…) → ?token=***."""
+    t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/\s]{1,200}|[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1",
+               text or "")   # (a password may hold spaces)
+    return re.sub(r"(?i)([?&;]" + URL_SECRET_KEYS + r"=)[^&;#\s]+", r"\1***", t)
 
 
 def log_activity(area: str, what: str, detail: str = "", links: list[dict] | None = None,
@@ -15097,6 +15102,22 @@ KEEP={int(job.get('keep', 7))}
 NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
 {outbox_bash("replication", job['name'], "Replication")}
 SNAP_MADE=""
+# what the receiving side said: kept for the alert, and shown in this run's log at the end (removed only when it
+# really was made: never /dev/null)
+if RXERR=$(mktemp 2>/dev/null); then
+    trap '[ -s "$RXERR" ] && {{ echo "--- {job['host']} said:"; cat "$RXERR"; }} >&2; rm -f "$RXERR"' EXIT
+else
+    RXERR=/dev/null
+fi
+rx_why() {{   # its last words — plain text only (it comes from the other computer: no links or markup), and what
+    # they mean: a full disk there has its own way out
+    local W; W=$(tail -n 4 "$RXERR" 2>/dev/null | tr '\n' ' ' | tr -cd '[:alnum:][:space:].,:;/=_+-' | cut -c1-300)
+    if grep -qiE "out of space|no space left|quota exceeded" "$RXERR" 2>/dev/null; then
+        echo " - the disk on {job['host']} is FULL: free space there (or remove old snapshots there), then run again{"; what arrived is kept and the next run carries on - to throw it away instead: zfs receive -A $DST there" if job.get('fs') == 'zfs' else ""}"
+    elif [ -n "$W" ]; then
+        echo " - {job['host']} said: $W"
+    fi
+}}
 fail() {{
     echo "REPLICATION FAILED: $*"
     # (ZFS) the snapshot this run made never got there: removed, so failed runs don't pile up and pin deleted data
@@ -15149,7 +15170,7 @@ fi
 if [ -n "$TOKEN" ] && [ "$TOKEN" != - ]; then
     if zfs send -nt "$TOKEN" >/dev/null 2>&1; then
         echo "resuming the transfer that was cut off last time"
-        zfs send -t "$TOKEN" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || fail "resuming the transfer failed again - what arrived is kept, the next run carries on"
+        zfs send -t "$TOKEN" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" 2>>"$RXERR" || fail "resuming the transfer failed again - what arrived is kept, the next run carries on$(rx_why)"
         echo "resumed and finished"
         "${{R[@]}}" "{rs}zfs set readonly=on $DST" >/dev/null 2>&1 || true
     else
@@ -15199,7 +15220,7 @@ elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
     [[ "$FROM" == *#* ]] && echo "(from the bookmark of $LAST — that snapshot was deleted here)"
     # (-i: only the replication snapshots go across — other snapshots here would pile up there, never pruned)
-    zfs send ${{RAW:--c}} -i "$FROM" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u{recv_f} $DST" || {{ keep_partial; fail "send/receive failed{' (history protected: was the copy changed there? set readonly=on on it)' if protect else ''}"; }}
+    zfs send ${{RAW:--c}} -i "$FROM" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u{recv_f} $DST" 2>>"$RXERR" || {{ keep_partial; fail "send/receive failed$(rx_why){' (history protected: was the copy changed there? set readonly=on on it)' if protect else ''}"; }}
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
     fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
 else
@@ -15207,7 +15228,7 @@ else
     [ -n "$RAW" ] && echo "(encrypted: sent as it is — the copy stays encrypted and needs no key there)"
     # (the copy is received read-only: nothing is written on it by accident — and a later run never has to throw
     # changes away)
-    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || {{ keep_partial; fail "the first full send failed"; }}
+    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" 2>>"$RXERR" || {{ keep_partial; fail "the first full send failed$(rx_why)"; }}
     "${{R[@]}}" "{rs}zfs set readonly=on $DST" >/dev/null 2>&1 || echo "(couldn't make the copy read-only there - nothing's lost; to stop changes there being thrown away, on {job['host']}: zfs set readonly=on $DST)"
 fi
 SNAP_MADE=""   # it's there now: the base for the next run
@@ -15259,17 +15280,17 @@ PREV=$(ls -1 . | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(p
        {{ if [ -f "$OKLIST" ]; then grep -Fxf "$OKLIST"; else cat; fi; }} | tail -1)
 if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
-    if ! btrfs send -q -p "./$PREV" "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST"; then
+    if ! btrfs send -q -p "./$PREV" "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR"; then
         # the base there may be damaged (a half-received copy from an older version): once more, as a full copy
         echo "incremental failed - trying a full copy of $NOW instead"
         "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
-        btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+        btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR" || {{ cleanup_failed; fail "send/receive failed$(rx_why)"; }}
         # (it worked — but a whole copy each time costs time and space there, and points at a problem there: said)
         bm_outbox "⚠️ Replication {job['name']}: sent as a full copy" 15105570 "The incremental send to {job['host']} failed, so $NOW went across whole. If it keeps happening, the base there was changed or damaged (a received snapshot made writable?) - see the replication log."
     fi
 else
     echo "full copy of $NOW"
-    btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+    btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR" || {{ cleanup_failed; fail "send/receive failed$(rx_why)"; }}
 fi
 echo "$NOW" >> "$OKLIST"
 # keep the newest $KEEP — and every replication's newest sent one (the base of its next run)
@@ -23986,6 +24007,12 @@ WATCH_TYPES = {
 }
 
 
+def url_secrets_hidden(text: str) -> str:
+    """A monitored address's login or token never goes out in an alert (they're read on phones, in chat channels):
+    https://user:pw@host → https://host, ?token=abc → ?token=***."""
+    return _strip_logins(str(text or ""))
+
+
 def watch_check(m: dict) -> tuple[bool, str, float | None]:
     """One check: (up?, detail, response ms)."""
     t, target = m["type"], m["target"].strip()
@@ -24029,7 +24056,19 @@ def watch_check(m: dict) -> tuple[bool, str, float | None]:
             import urllib.error
             import urllib.request
             ctx = None if m.get("verify_tls", True) else ssl._create_unverified_context()   # noqa: SLF001
+            # (a login in the address — https://user:pw@host — sent the way the site expects; urllib doesn't, and the
+            # check said "down". Unredirected: never carried along to wherever a redirect points)
+            import base64
+            import urllib.parse
+            u = urllib.parse.urlsplit(target)
+            auth = ""
+            if u.username is not None:
+                cred = f"{urllib.parse.unquote(u.username)}:{urllib.parse.unquote(u.password or '')}"
+                auth = "Basic " + base64.b64encode(cred.encode()).decode()
+                target = urllib.parse.urlunsplit(u._replace(netloc=u.netloc.rsplit("@", 1)[1]))
             req = urllib.request.Request(target, headers={"User-Agent": "backupmanager-uptime"})
+            if auth:
+                req.add_unredirected_header("Authorization", auth)
             try:
                 with urllib.request.urlopen(req, timeout=float(m.get("timeout") or 15), context=ctx) as r:
                     code, body = r.status, r.read(512_000).decode("utf-8", "replace")
@@ -24280,8 +24319,8 @@ def run_watch() -> int:
         import concurrent.futures as cf
 
         def send(title: str, text: str, ok: bool, rep: dict) -> list:
-            return list(send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok,
-                                           source="Uptime Monitor", report=rep) or [])
+            return list(send_notifications(state, url_secrets_hidden(f"{title} ({socket.gethostname()})"),
+                                           url_secrets_hidden(text), ok=ok, source="Uptime Monitor", report=rep) or [])
         spool = cf.ThreadPoolExecutor(max_workers=min(8, len(alerts)))
         sfuts = []
         for mid, prev, a in alerts:
@@ -24485,6 +24524,10 @@ def status_data(state: dict, show_targets: bool | None = None) -> dict:
         for m in mons:
             m.pop("target", None)
             m["detail"] = "" if m["type"] in ("http", "tcp", "ping") else m["detail"]
+    for m in mons:     # (shown: never its login or token — the page may be open to your whole network)
+        if "target" in m:
+            m["target"] = url_secrets_hidden(m["target"])
+        m["detail"] = url_secrets_hidden(m.get("detail") or "")
     backups = [{"name": r["name"], "kind": r["kind"], "flag": health_flag(r), "schedule": r["schedule"],
                 "last_success": r["last_success"], "last_ok": r["last_ok"], "checked": not r.get("off"),
                 "overdue": r["stale"]} for r in backup_health(state)]

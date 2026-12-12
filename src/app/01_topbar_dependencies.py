@@ -369,9 +369,10 @@
             print(f"\n=== Guided SSH Key Setup — {len(targets)} host(s) ===\n")
             if gen_new or not pub_path.exists():
                 print(f">>> Generating Ed25519 SSH key pair at {priv_path}")
-                print("    (leave the passphrase empty if rclone/scheduled backups must use it unattended)\n")
+                print("    A passphrase means a stolen copy of the key is useless. Leave it empty only if rclone or\n"
+                      "    scheduled backups must use this key on their own (then keep it for backups only).\n")
                 gen_res = subprocess.run(
-                    ["ssh-keygen", "-t", "ed25519", "-f", str(priv_path), "-C", f"backupmanager@{os.uname().nodename}"]
+                    ["ssh-keygen", "-t", "ed25519", "-f", str(priv_path), "-C", ssh_key_label()]
                 )
                 if gen_res.returncode != 0 or not pub_path.exists():
                     print("\n❌ SSH key generation did not complete.")

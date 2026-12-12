@@ -505,6 +505,30 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.210
+
+- **Revoke an SSH key.** On 🔑 Hosts & Keys, Enter on a host › **🗝 Keys allowed on this host** lists the keys in
+  that user's `~/.ssh/authorized_keys` (and `authorized_keys2`, which sshd also reads by default), with each one's
+  label and fingerprint, marked when it's this computer's key or the one you log in with. Pick one to revoke it:
+  for a computer that's lost, stolen or retired, or a key you replaced. A dated copy of each file is kept next to it
+  first, only that key's line is removed, and you're warned when it's the key you log in with or the only key there.
+  Enter on one of this computer's keys › **🚫 Revoke this key on every host** retires it everywhere it's set up
+  here: each host is read first, so you get the same warnings, and a host only counts as done when it confirms the
+  removal. A server that keeps its keys elsewhere (its `AuthorizedKeysFile` setting, Dropbear on routers) is said
+  so: remove the key there by hand.
+- **🩺 Check My Keys**, and a new **Check** column: each key of this computer is checked for an old or short key
+  type (DSA, RSA under 3072 bits), a label naming another computer (maybe a copied key; e-mail labels aren't
+  counted), a private key file others can read, and no passphrase (not for hardware keys, which need the token). Then the best practices in plain words: one key per computer, made on that computer
+  and never copied, so a lost computer is one key to revoke; Ed25519; a label that says where the key lives; a
+  passphrase except for keys scheduled backups use, which should be limited on the server instead (`restrict`,
+  `from=`, `command=`); revoking what's no longer used; checking a server's fingerprint the first time.
+- New keys are labelled with who, which computer and the date (e.g. `alex@laptop 2026-12-12`) instead of
+  `backupmanager@…`, so a server's list of keys shows which computer each one belongs to. Key creation explains when
+  to use a passphrase.
+- Not added on purpose: a server-wide revocation list (sshd's `RevokedKeys`). A mistake there (an unreadable file)
+  locks every user out of key logins on that server, so it stays a tip for experienced users.
+- (No job files change: the settings format stays 23.)
+
 ### 2026.12.10.209
 
 - **Private files stay private when synced between folders.** A file only you could read (like a key, permission
@@ -608,31 +632,6 @@ right now.
   login is checked, including the merged-in job's extra ones. And copy mode now says
   its cost where it's chosen: copying into a repository that already has backups can take up to twice the space
   there, and its first run sends the whole history once.
-
-### 2026.12.10.205
-
-Fixes to migrated Backrest plans, found by a dedicated test of the Backrest import. Settings format 21: you're asked
-once to write your job files again, so plans you imported earlier get these fixes too. All of them are checked with
-plans saved by the first releases that had the import, as well as new ones.
-- **A migrated plan never thins another computer's snapshots.** Several computers' Backrest often share the
-  hostname "backrest" (its own example setup), and can share one repository. Retention picked snapshots by plan
-  and host alone, so one computer's job deleted the others' snapshots (seen in a real run: 4 of 5 gone). It now
-  also requires the plan's `created-by:` tag, the way Backrest itself does. That only ever selects fewer snapshots.
-  Very old snapshots without that tag (from older Backrest versions) are now kept rather than thinned. The restore
-  kit, restore drills, the snapshot browser, the retention preview and the import's own first look at a
-  repository pick snapshots the same way. Before, the restore kit could have restored another computer's newest
-  snapshot onto this one.
-- **A plan's saved settings can't make root read or write in a home folder.** Its environment settings came after
-  root's own password file, so a `RESTIC_PASSWORD_FILE` or cache folder there could point root at a home folder.
-  The script's own password, repository and cache folder now always win, and any setting pointing into a person's
-  home folder is left out (said in the log). This applies to backups, the scheduled check, drills and the browser.
-  System folders like `/var/backups` are fine. A plan with such a setting is still saved and updated: refusing it
-  would have kept its old script, without these fixes.
-- **Flags with a space work.** Backrest reads each flag entry the way a shell would (`--compression max` is two
-  words); the import passed it as one word, so restic refused it and every run failed. Applied everywhere the
-  flags are used (backups, drills, the restore kit, checks).
-- Decided: the Backrest *importer* becomes an add-on once its remaining fixes are in. Imported plans stay part of
-  the app, and won't depend on it.
 <!-- recent-changes:end -->
 
 ## License

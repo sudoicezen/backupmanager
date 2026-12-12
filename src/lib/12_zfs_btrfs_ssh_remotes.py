@@ -640,7 +640,7 @@ def list_local_ssh_pubkeys() -> list[dict]:
                 pub_line = pub.read_text(errors="replace").strip()
                 parts = pub_line.split()
                 key_type = parts[0] if parts else "ssh-key"
-                comment = parts[2] if len(parts) > 2 else ""
+                comment = " ".join(parts[2:])
             except Exception:
                 key_type = "ssh-key"
                 comment = ""

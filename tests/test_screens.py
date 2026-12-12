@@ -9262,3 +9262,193 @@ def test_two_way_sync_warns_about_data_it_can_damage(tmp_path):
     (a / "wt" / ".git").write_text("gitdir: /elsewhere\n")
     assert "wt" in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["VMs", "cache"]})["damage"])
     assert BM.sync_unsafe_data({**job, "dest": str(tmp_path)})["private"] == []   # (both local: kept private)
+
+
+def test_ssh_key_checks_and_revoke_command(tmp_path):
+    """2026-12-12 (owner: an SSH key revoke system, best practices): fingerprints as ssh-keygen prints them, weak or
+    copied keys flagged, a passphrase seen from the header only, and the revoke command removes exactly one key
+    from a real authorized_keys (a dated copy first; options and other keys untouched; a second run changes nothing)."""
+    import os
+    import shutil
+    import subprocess
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("ssh-keygen isn't installed")
+    k = tmp_path / "k"
+    k.mkdir()
+    me = os.uname().nodename
+    for name, args in (("a", ["-t", "ed25519", "-N", "", "-C", f"alex@{me} 2026-12-12"]),
+                       ("b", ["-t", "ed25519", "-N", "test-only-pw", "-C", "alex@otherpc"]),
+                       ("c", ["-t", "rsa", "-b", "2048", "-N", "", "-C", f"alex@{me}"])):
+        subprocess.run(["ssh-keygen", "-q", *args, "-f", str(k / name)], check=True, timeout=60)
+    keys = {n: {"pub_path": str(k / f"{n}.pub"), "priv_path": str(k / n), "name": n} for n in "abc"}
+    for n in "abc":
+        real = subprocess.run(["ssh-keygen", "-lf", str(k / f"{n}.pub")], capture_output=True, text=True).stdout
+        assert BM.ssh_key_fields((k / f"{n}.pub").read_text())["fp"] == real.split()[1]
+    assert BM.ssh_private_key_has_passphrase(str(k / "b")) is True
+    assert BM.ssh_private_key_has_passphrase(str(k / "a")) is False
+    adv = {n: " ".join(BM.ssh_key_advice(keys[n])) for n in "abc"}
+    assert "another computer" not in adv["a"] and "No passphrase" in adv["a"]
+    assert "another computer (otherpc)" in adv["b"] and "No passphrase" not in adv["b"]
+    assert "RSA 2048" in adv["c"]
+    home = tmp_path / "h"
+    (home / ".ssh").mkdir(parents=True)
+    ak = home / ".ssh" / "authorized_keys"
+    a_pub = (k / "a.pub").read_text().strip()
+    ak.write_text("# keys\n" + f'restrict,command="borg serve --append-only" {(k / "c.pub").read_text().strip()}\n'
+                  + a_pub + "\n" + (k / "b.pub").read_text())
+    ak.chmod(0o600)
+    ents = BM.authorized_keys_entries(ak.read_text())
+    assert [e["line"] for e in ents] == [2, 3, 4] and ents[0]["options"].startswith("restrict")
+    cmd = BM.remote_sh(BM.ssh_revoke_command(BM.ssh_key_fields(a_pub)["blob"]))   # (as it's sent to the host)
+    env = {**os.environ, "HOME": str(home)}
+    r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0 and r.stdout.startswith("REVOKED "), r.stdout + r.stderr
+    left = ak.read_text()
+    assert a_pub not in left and "borg serve" in left and "alex@otherpc" in left and left.startswith("# keys")
+    assert ak.stat().st_mode & 0o777 == 0o600
+    assert list((home / ".ssh").glob("authorized_keys.before-revoke-*"))
+    assert subprocess.run(["sh", "-c", cmd], capture_output=True, env=env, timeout=30).returncode == 4
+    with pytest.raises(ValueError):
+        BM.ssh_revoke_command("x'; rm -rf ~; '")
+    # (review of .210) authorized_keys2 too; a Windows line ending without a label; a linked file changed where it
+    # lives; the key's data inside ANOTHER key's options never removes that other line
+    b_pub = (k / "b.pub").read_text().split()
+    blob_b = b_pub[1]
+    real = tmp_path / "dotfiles_ak"
+    real.write_text(f"{b_pub[0]} {blob_b}\r\n" + f'command="echo {blob_b}" {(k / "c.pub").read_text().strip()}\n')
+    ak.unlink()
+    ak.symlink_to(real)
+    (home / ".ssh" / "authorized_keys2").write_text(f"{b_pub[0]} {blob_b} old\n")
+    r = subprocess.run(["sh", "-c", BM.remote_sh(BM.ssh_revoke_command(blob_b))], capture_output=True, text=True,
+                       env=env, timeout=30)
+    assert r.returncode == 0 and r.stdout.startswith("REVOKED "), r.stdout
+    assert ak.is_symlink() and not [ln for ln in real.read_text().splitlines() if ln.startswith(b_pub[0])]
+    assert f'command="echo {blob_b}"' in real.read_text()              # (the other key's line is still there)
+    assert blob_b not in (home / ".ssh" / "authorized_keys2").read_text()
+    # (labels that aren't another computer: an e-mail address, localhost; a hardware key needs no passphrase)
+    for lab in ("alex@example.com", "root@localhost"):
+        (k / "a.pub").write_text(f"ssh-ed25519 {BM.ssh_key_fields(a_pub)['blob']} {lab}\n")
+        assert "another computer" not in " ".join(BM.ssh_key_advice(keys["a"])), lab
+
+
+async def test_ssh_keys_allowed_on_a_host_and_revoke_one(bm, tmp_path, monkeypatch):
+    """2026-12-12: Enter on a host › 🗝 Keys allowed on this host lists each key the host accepts (marked when it's
+    the one this computer logs in with), and revoking one — after the typed "I agree", with a warning that it's the
+    login key — removes exactly that line on the host and marks the host's key login as unverified. The host is a
+    folder here: the commands go through sh, as they would over ssh."""
+    import os
+    import shutil
+    import subprocess
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("ssh-keygen isn't installed")
+    ssh = bm.SSH_DIR
+    ssh.mkdir(parents=True, exist_ok=True)
+    for x in ssh.glob("id_bm*"):
+        x.unlink()
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "me@thispc", "-f", str(ssh / "id_bm")],
+                   check=True, timeout=60)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "me@lostlaptop", "-f", str(tmp_path / "lost")],
+                   check=True, timeout=60)
+    host = tmp_path / "host"
+    (host / ".ssh").mkdir(parents=True)
+    ak = host / ".ssh" / "authorized_keys"
+    ak.write_text((ssh / "id_bm.pub").read_text() + (tmp_path / "lost.pub").read_text())
+    ran = []
+
+    def fake_ssh(self, h, cmd, timeout=30):
+        ran.append(cmd)
+        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "HOME": str(host)})
+        return r.returncode, r.stdout + r.stderr
+    monkeypatch.setattr(bm.BackupManagerApp, "_scp_ssh", fake_ssh)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        h = {"user": "me", "host": "nas", "port": "22", "key_file": str(ssh / "id_bm"), "verified": "2026-12-12"}
+        app.state["ssh_hosts"] = [dict(h)]
+        app._ssh_host_keys(h)
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if isinstance(app.screen, bm.ActionMenuModal):
+                break
+        assert isinstance(app.screen, bm.ActionMenuModal)
+        text = " ".join(lab for lab, _v in app.screen.items)
+        assert "me@thispc" in text and "you log in with it" in text and "me@lostlaptop" in text
+        app.screen.dismiss("1")                                        # (the lost laptop's key)
+        await pilot.pause(0.3)
+        body = " ".join(str(x.render()) for x in app.screen.query(bm.Static))
+        assert "me@lostlaptop" in body and "you log in with" not in body
+        app.screen.query_one("#agree-input", bm.Input).value = "I agree"
+        await pilot.pause(0.1)
+        app.screen.query_one("#agree-ok", bm.Button).press()
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if "lostlaptop" not in ak.read_text():
+                break
+        assert "lostlaptop" not in ak.read_text() and "me@thispc" in ak.read_text()
+        assert list((host / ".ssh").glob("authorized_keys.before-revoke-*"))
+        assert app.state["ssh_hosts"][0]["verified"] == "2026-12-12"   # (not the login key: still verified)
+        await close_popups(app, pilot)
+
+
+async def test_ssh_revoke_a_key_everywhere(bm, tmp_path, monkeypatch):
+    """Review of .210: 🚫 Revoke this key on every host reads each host first — the warning names the host where it's
+    the ONLY key and the one this computer logs in to with it (no key file set: ssh's default key), an unreachable
+    host is said and left alone, and only hosts that confirm the removal count as revoked."""
+    import os
+    import shutil
+    import subprocess
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("ssh-keygen isn't installed")
+    ssh = bm.SSH_DIR
+    ssh.mkdir(parents=True, exist_ok=True)
+    for x in ssh.glob("id_*"):                  # (a worker's HOME is shared by its tests: start from no keys)
+        x.unlink()
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "me@thispc", "-f", str(ssh / "id_ed25519")],
+                   check=True, timeout=60)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "me@desk", "-f", str(tmp_path / "other")],
+                   check=True, timeout=60)
+    mine = (ssh / "id_ed25519.pub").read_text()
+    homes = {}
+    limited = 'command="rrsync -ro /srv",restrict ' + (tmp_path / "other.pub").read_text()   # (a backup-only key)
+    for name, text in (("nas", mine + (tmp_path / "other.pub").read_text()), ("pi", mine + limited)):
+        (tmp_path / name / ".ssh").mkdir(parents=True)
+        (tmp_path / name / ".ssh" / "authorized_keys").write_text(text)
+        homes[name] = tmp_path / name
+
+    def fake_ssh(self, h, cmd, timeout=30):
+        if h["host"] == "gone":
+            return 255, "ssh: connect to host gone port 22: No route to host"
+        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "HOME": str(homes[h["host"]])})
+        return r.returncode, r.stdout + r.stderr
+    monkeypatch.setattr(bm.BackupManagerApp, "_scp_ssh", fake_ssh)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.ssh_hosts_view = [{"user": "me", "host": n, "port": "22", "key_file": "", "verified": "x"}
+                              for n in ("nas", "pi", "gone")]
+        app.state["ssh_hosts"] = [dict(h) for h in app.ssh_hosts_view]
+        k = {"name": "id_ed25519", "pub_path": str(ssh / "id_ed25519.pub"), "priv_path": str(ssh / "id_ed25519")}
+        app._ssh_key_revoke_everywhere(k)
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if app.screen.query("#agree-input"):
+                break
+        body = " ".join(str(x.render()) for x in app.screen.query(bm.Static))
+        assert "shell as that user afterwards on: me@pi" in body and "no key allowed on: me@nas, me@pi" in body
+        assert "me@gone" in body and "No route" in body
+        app.screen.query_one("#agree-input", bm.Input).value = "I agree"
+        await pilot.pause(0.1)
+        app.screen.query_one("#agree-ok", bm.Button).press()
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if "me@thispc" not in (homes["pi"] / ".ssh" / "authorized_keys").read_text():
+                break
+        assert "me@thispc" not in (homes["nas"] / ".ssh" / "authorized_keys").read_text()
+        assert "me@desk" in (homes["nas"] / ".ssh" / "authorized_keys").read_text()
+        await pilot.pause(0.3)
+        assert [h["verified"] for h in app.state["ssh_hosts"]] == ["", "", "x"]
+        await close_popups(app, pilot)

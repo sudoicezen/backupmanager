@@ -4,6 +4,30 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.210
+
+- **Revoke an SSH key.** On 🔑 Hosts & Keys, Enter on a host › **🗝 Keys allowed on this host** lists the keys in
+  that user's `~/.ssh/authorized_keys` (and `authorized_keys2`, which sshd also reads by default), with each one's
+  label and fingerprint, marked when it's this computer's key or the one you log in with. Pick one to revoke it:
+  for a computer that's lost, stolen or retired, or a key you replaced. A dated copy of each file is kept next to it
+  first, only that key's line is removed, and you're warned when it's the key you log in with or the only key there.
+  Enter on one of this computer's keys › **🚫 Revoke this key on every host** retires it everywhere it's set up
+  here: each host is read first, so you get the same warnings, and a host only counts as done when it confirms the
+  removal. A server that keeps its keys elsewhere (its `AuthorizedKeysFile` setting, Dropbear on routers) is said
+  so: remove the key there by hand.
+- **🩺 Check My Keys**, and a new **Check** column: each key of this computer is checked for an old or short key
+  type (DSA, RSA under 3072 bits), a label naming another computer (maybe a copied key; e-mail labels aren't
+  counted), a private key file others can read, and no passphrase (not for hardware keys, which need the token). Then the best practices in plain words: one key per computer, made on that computer
+  and never copied, so a lost computer is one key to revoke; Ed25519; a label that says where the key lives; a
+  passphrase except for keys scheduled backups use, which should be limited on the server instead (`restrict`,
+  `from=`, `command=`); revoking what's no longer used; checking a server's fingerprint the first time.
+- New keys are labelled with who, which computer and the date (e.g. `alex@laptop 2026-12-12`) instead of
+  `backupmanager@…`, so a server's list of keys shows which computer each one belongs to. Key creation explains when
+  to use a passphrase.
+- Not added on purpose: a server-wide revocation list (sshd's `RevokedKeys`). A mistake there (an unreadable file)
+  locks every user out of key logins on that server, so it stays a tip for experienced users.
+- (No job files change: the settings format stays 23.)
+
 ### 2026.12.10.209
 
 - **Private files stay private when synced between folders.** A file only you could read (like a key, permission

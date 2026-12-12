@@ -15,6 +15,7 @@
                 yield Button("➕ Add Host…", variant="success", id="btn-ssh-add")
                 yield Button("+ Generate New Key", variant="primary", id="btn-ssh-genkey")
                 yield Button("📋 Copy Public Key", id="btn-ssh-copykey")
+                yield Button("🩺 Check My Keys", id="btn-ssh-checkkeys")
                 yield Button("Refresh", id="btn-ssh-refresh")
             yield Label("Local SSH Keys (~/.ssh):", classes="section-header")
             yield DataTable(id="ssh-keys-table")
@@ -462,7 +463,7 @@
         self.ssh_keys: list[dict] = []
         self.ssh_hosts_view: list[dict] = []
         for tid, cols in (
-            ("ssh-keys-table", ("Key", "Type", "Comment", "Public Key File")),
+            ("ssh-keys-table", ("Key", "Type", "Comment", "Check", "Public Key File")),
             ("ssh-hosts-table", ("Host", "User", "Port", "Key File", "rclone Remote", "Last Verified", "Hardening")),
             ("sshc-table", ("Name", "Host", "User", "Port", "Key File", "From", "backupmanager")),
         ):
@@ -476,9 +477,11 @@
         kt = self.query_one("#ssh-keys-table", DataTable)
         kt.clear()
         for k in self.ssh_keys:
-            kt.add_row(k["name"], k["key_type"], k["comment"] or "-", k["pub_path"])
+            adv = ssh_key_advice(k)
+            kt.add_row(k["name"], k["key_type"], k["comment"] or "-",
+                       f"⚠️ {len(adv)} to look at" if adv else "✅", k["pub_path"])
         if not self.ssh_keys:
-            kt.add_row("No SSH keys yet", "-", "Use ➕ Add Host (it makes one) or + Generate New Key", "-")
+            kt.add_row("No SSH keys yet", "-", "Use ➕ Add Host (it makes one) or + Generate New Key", "-", "-")
 
         # Hosts set up here, plus any SFTP remotes already in rclone's config.
         rows: dict[tuple, dict] = {}
@@ -724,6 +727,8 @@
             self._ssh_add_scan()
         elif bid == "btn-ssh-setup":
             self._open_ssh_setup()
+        elif bid == "btn-ssh-checkkeys":
+            self._ssh_keys_check()
         elif bid == "btn-ssh-genkey":
             self._ssh_generate_key()
         elif bid == "btn-ssh-copykey":
@@ -781,12 +786,13 @@
                 self.set_status(f"❌ {priv} already exists — choose another name.")
                 return
             SSH_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-            cmd = ["ssh-keygen", "-t", v["type"], "-f", str(priv), "-C", v["comment"] or f"backupmanager@{os.uname().nodename}"]
+            cmd = ["ssh-keygen", "-t", v["type"], "-f", str(priv), "-C", v["comment"] or ssh_key_label()]
             if v["type"] == "rsa":
                 cmd[3:3] = ["-b", "4096"]
             with self.suspend():
                 print(f"\n>>> {' '.join(cmd)}\n")
-                print("Tip: leave the passphrase empty if rclone or scheduled backups must use this key unattended.\n")
+                print("A passphrase means a stolen copy of the key is useless. Leave it empty only for a key that\n"
+                      "rclone or scheduled backups must use on their own (then keep it for backups only).\n")
                 res = subprocess.run(cmd)
                 input("\nPress Enter to return to Backup Manager...")
             self.refresh_ssh_page()
@@ -796,8 +802,10 @@
             {"kind": "input", "id": "name", "label": "Key file name (inside ~/.ssh):", "value": "id_ed25519"},
             {"kind": "select", "id": "type", "label": "Key type:",
              "options": [("Ed25519 (recommended)", "ed25519"), ("RSA 4096 (for old servers)", "rsa")], "value": "ed25519"},
-            {"kind": "input", "id": "comment", "label": "Comment (shown on the server):",
-             "value": f"backupmanager@{os.uname().nodename}"},
+            {"kind": "note", "value": "One key per computer, made on that computer: never copy a private key to "
+                                      "another one. Then a lost computer is one key to revoke."},
+            {"kind": "input", "id": "comment", "label": "Label (shown on the server — say which computer it's on):",
+             "value": ssh_key_label()},
         ], "Generate", "success"), handle)
 
     @work(thread=True, group="ssh-test")

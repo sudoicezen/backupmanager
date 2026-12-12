@@ -17,6 +17,7 @@ lib/15_markers_breadcrumbs.py	# --- .sync MARKER IDENTITY ---
 lib/16_restic_scripts.py	# --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
 lib/17_snapshots_engines.py	# --- SNAPSHOTS, EXTRA BACKUP ENGINES (BORG / KOPIA / TAR), CLONEZILLA & DISCOVERY ---
 lib/18_ssh_remote_systems.py	# --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
+lib/18b_ssh_keys.py	# ── SSH keys: best practice checks and revoking a key on a host ───────────────────────────────────────────────
 lib/19_discovery_snapshot_schedules.py	# --- DISCOVERY OF EXISTING BACKUPS ON REMOTES / PATHS ---
 lib/20_replication.py	# --- 🔁 ZFS / BTRFS REPLICATION: incremental snapshots to another machine (root timer, plain script) ---
 lib/21_own_servers_providers.py	# --- 🏠 YOUR OWN BACKUP SERVER (rest-server), PROXMOX BACKUP SERVER, BACKUP PROVIDERS ---
@@ -82,6 +83,7 @@ app/28_self_update.py	    # --- UPDATES (APP SIDE) ---
 app/29_engine_jobs_restore_discovery.py	    # --- Borg / Kopia / Tar jobs ---
 app/30_clonezilla_snapshot_jobs.py	    # --- Clonezilla ---
 app/31_ssh_remote_systems.py	    # --- SSH: KEYS & REMOTE HOSTS PAGE ---
+app/31b_ssh_keys.py	    # --- SSH KEYS: CHECK, BEST PRACTICES, REVOKE ---
 app/32_copy_hardening_rest.py	    # --- One-off "Copy Files" (rclone copy) ---
 app/33_virtual_machines.py	    # ----- 🖥 virtual machines -----
 app/34_changed_files.py	    # ----- 🗂 changed files: originals & earlier versions -----

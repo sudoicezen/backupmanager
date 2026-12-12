@@ -683,6 +683,16 @@ Also here: generate or copy keys, **Test Connection**, **Open SSH Session**, **F
 **🛡️ Harden SSH on Selected Host** — key-only login (optionally with password exceptions for given
 addresses), root-login rules, allowed/blocked users and IP ranges. Changes are checked with
 `sshd -t`, rolled back automatically if a fresh login fails, and can be undone with one click.
+
+**Keys: one per computer, revoke what's no longer used.**
+* **🩺 Check My Keys** — each key of this computer: weak types (DSA, short RSA), a key whose label says another
+  computer made it (copied keys mean a lost computer costs every computer its key), a private key others can
+  read, no passphrase. Then the best practices, in plain words. The **Check** column shows the short answer.
+* **Enter on a host › 🗝 Keys allowed on this host** — every key the host accepts for that user, with its label
+  and fingerprint, marked when it's this computer's or the one you log in with. Pick one to revoke it (a lost or
+  retired computer, a replaced key): a dated copy of the host's file is kept first.
+* **Enter on a key › 🚫 Revoke this key on every host** — retire one of this computer's keys everywhere it's set
+  up. Replacing a key: set the new one up first, test it, then revoke the old one.
 """,
     "view-scp": """
 # SSH › Recent File Copies (scp)

@@ -223,7 +223,10 @@
         return [("📋 Copy the public key (to paste on a host or a website)",
                  lambda: self._handle_ssh_button("btn-ssh-copykey")),
                 ("👁 Show the public key", lambda: self._show_text(f"🔑 {k['name']}.pub", Path(k["pub_path"]).read_text(
-                    errors="replace")))]
+                    errors="replace"))),
+                ("🩺 Check this key (and SSH key best practices)", self._ssh_keys_check),
+                ("🚫 Revoke this key on every host set up here (retire it)…",
+                 lambda: self._ssh_key_revoke_everywhere(k))]
 
     def _ssh_hosts_row_menu(self) -> list:
         """Enter on a host (Hosts & Keys tab): everything for that host, scp included."""
@@ -240,6 +243,8 @@
                 ("✏️ Edit the connection (address, user, port, key)…", lambda: self._ssh_edit_host(h)),
                 ("☁️ Create an rclone remote for it…", lambda: act("btn-ssh-mkremote")),
                 ("🔑 Re-run the key setup", lambda: act("btn-ssh-resetup")),
+                ("🗝 Keys allowed on this host — see which computer each is, revoke one…",
+                 lambda: self._ssh_host_keys(h)),
                 ("🛡️ Harden its SSH server…", lambda: act("btn-ssh-harden")),
                 ("🔓 Undo the hardening", lambda: act("btn-ssh-unharden")),
                 ("📜 Recent file copies", lambda: self._switch_to_view("view-scp")),

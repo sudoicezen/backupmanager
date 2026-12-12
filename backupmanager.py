@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.209"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.210"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -6551,7 +6551,7 @@ def list_local_ssh_pubkeys() -> list[dict]:
                 pub_line = pub.read_text(errors="replace").strip()
                 parts = pub_line.split()
                 key_type = parts[0] if parts else "ssh-key"
-                comment = parts[2] if len(parts) > 2 else ""
+                comment = " ".join(parts[2:])
             except Exception:
                 key_type = "ssh-key"
                 comment = ""
@@ -14939,6 +14939,215 @@ def summarize_effective(st: dict) -> str:
             f"[/bold] · Max tries: {one('maxauthtries')}\nAllowed: {allow}\nBlocked: {deny}")
 
 
+# ── SSH keys: best practice checks and revoking a key on a host ───────────────────────────────────────────────
+# One key per computer, made on that computer, never copied: then a lost or retired computer is one key to revoke,
+# and nothing else has to change. Everything here reads PUBLIC keys and the private key's header only (to see
+# whether it has a passphrase) — never the secret part.
+
+SSH_KEY_RE = re.compile(r"(?:^|\s)((?:ssh|ecdsa|sk)-[A-Za-z0-9@._-]+)\s+([A-Za-z0-9+/]+=*)(?:\s+(.*))?$")
+SSH_BLOB_RE = re.compile(r"^[A-Za-z0-9+/]{16,}=*$")
+
+
+def ssh_key_fields(line: str) -> dict | None:
+    """A public key line (id_x.pub, or an authorized_keys line with options in front) → type, blob, comment,
+    options, SHA256 fingerprint (the same as ssh-keygen -l prints). None for blank, comment or unreadable lines."""
+    import base64
+    import hashlib
+    line = (line or "").strip()
+    if not line or line.startswith("#"):
+        return None
+    m = SSH_KEY_RE.search(line)
+    if not m:
+        return None
+    kind, blob, comment = m.group(1), m.group(2), (m.group(3) or "").strip()
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except Exception:
+        return None
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+    return {"type": kind, "blob": blob, "comment": comment, "options": line[:m.start(1)].strip(), "fp": fp,
+            "bits": ssh_rsa_bits(raw) if kind == "ssh-rsa" else 0}
+
+
+def ssh_rsa_bits(raw: bytes) -> int:
+    """The size of an RSA public key (its blob: string type, mpint e, mpint n)."""
+    try:
+        i, parts = 0, []
+        for _ in range(3):
+            n = int.from_bytes(raw[i:i + 4], "big")
+            parts.append(raw[i + 4:i + 4 + n])
+            i += 4 + n
+        return int.from_bytes(parts[2], "big").bit_length()
+    except Exception:
+        return 0
+
+
+def ssh_private_key_has_passphrase(priv: str) -> bool | None:
+    """Reads the private key's HEADER only (its cipher name), never the key: True / False / None (can't tell)."""
+    import base64
+    try:
+        with open(priv, "r", errors="replace") as fh:
+            text = fh.read(1024)          # (the header and the cipher's name: the first few hundred bytes)
+    except OSError:
+        return None
+    if "BEGIN OPENSSH PRIVATE KEY" in text:
+        body = "".join(x for x in text.splitlines() if x and not x.startswith("-----"))
+        try:
+            raw = base64.b64decode(body[:200] + "=" * (-len(body[:200]) % 4))
+        except Exception:
+            return None
+        magic = b"openssh-key-v1\x00"
+        if not raw.startswith(magic):
+            return None
+        n = int.from_bytes(raw[len(magic):len(magic) + 4], "big")
+        return raw[len(magic) + 4:len(magic) + 4 + n] != b"none"
+    if "PRIVATE KEY-----" in text:      # (older PEM files say so in their header)
+        return "ENCRYPTED" in text.split("\n\n")[0] or "BEGIN ENCRYPTED PRIVATE KEY" in text
+    return None
+
+
+def ssh_key_advice(k: dict) -> list[str]:
+    """What's worth changing about one of this computer's keys (k from list_local_ssh_pubkeys), plain words."""
+    out: list[str] = []
+    try:
+        f = ssh_key_fields(Path(k["pub_path"]).read_text(errors="replace"))
+    except OSError:
+        f = None
+    if not f:
+        return ["Its public key file can't be read."]
+    if f["type"] == "ssh-dss":
+        out.append("DSA: an old, weak kind of key that current SSH servers refuse. Make a new Ed25519 key.")
+    elif f["type"] == "ssh-rsa" and 0 < f["bits"] < 3072:
+        out.append(f"RSA {f['bits']} bits: weaker than recommended (3072+). Make a new Ed25519 key.")
+    label = f["comment"].strip('"\'')
+    host = label.rsplit("@", 1)[1].split()[0].strip('"\'') if "@" in label else ""
+    me = os.uname().nodename
+    # (an e-mail address as the label — many guides say to — or localhost isn't a computer's name)
+    if host and "." not in host and host.lower() not in ("localhost", me.split(".")[0].lower()):
+        out.append(f"Its label names another computer ({host}). If this key was copied from there (and not just "
+                   "made before this computer was renamed), give each computer its own key: then losing one means "
+                   "revoking one key, not replacing it everywhere.")
+    try:
+        if os.stat(k["priv_path"]).st_mode & 0o077:
+            out.append(f"Others on this computer can read the private key: chmod 600 {k['priv_path']}")
+    except OSError:
+        pass
+    if not f["type"].startswith("sk-") and ssh_private_key_has_passphrase(k["priv_path"]) is False:
+        # (a hardware key's file is useless without the token itself: no passphrase needed)
+        out.append("No passphrase: anyone who gets a copy of the file can use it. That's needed for a key that "
+                   "scheduled backups use on their own. Then keep that key for backups only, and limit it on the "
+                   "server (see SSH key best practices). For your own logins, add one: "
+                   f"ssh-keygen -p -f {k['priv_path']}")
+    return out
+
+
+def ssh_key_label() -> str:
+    """A new key's label: whose and which computer, and when — what a server's list of allowed keys shows."""
+    import getpass
+    try:
+        who = getpass.getuser()
+    except Exception:
+        who = "me"
+    return f"{who}@{os.uname().nodename} {time.strftime('%Y-%m-%d')}"
+
+
+def authorized_keys_entries(text: str) -> list[dict]:
+    """The keys in an authorized_keys file, in order (line number, type, comment, fingerprint, options)."""
+    out = []
+    for n, line in enumerate((text or "").splitlines(), start=1):
+        f = ssh_key_fields(line)
+        if f:
+            out.append({**f, "line": n})
+    return out
+
+
+SSH_AUTH_FILES = (".ssh/authorized_keys", ".ssh/authorized_keys2")   # (sshd's default: it reads both)
+
+# awk: does this line allow key k? (the key data right after its type — never text inside another key's options;
+# a Windows line ending ignored, as sshd does)
+_AK_HIT = (r'function hit(  l,n,a,i){ l=$0; sub(/\r$/,"",l); n=split(l,a,/[ \t]+/); '
+           r'for(i=1;i<n;i++) if(a[i] ~ /^(ssh|ecdsa|sk)-/ && a[i+1]==k) return 1; return 0 }')
+
+
+def ssh_revoke_command(blob: str) -> str:
+    """The shell (sh) script that removes ONE key from the files sshd reads by default on a host (~/.ssh/
+    authorized_keys and authorized_keys2): a dated copy is kept next to each first, the new file is written beside
+    it and moved into place (never half-written), a linked file is changed where it really lives, and it's checked
+    afterwards. Prints "REVOKED <copies>" and exits 0 when it removed it somewhere; exit 4 = in neither file."""
+    if not SSH_BLOB_RE.match(blob or ""):
+        raise ValueError("not an SSH key")
+    return (
+        "k='" + blob + "'; done=''; any=''\n"
+        "has() { awk -v k=\"$k\" '" + _AK_HIT + " hit() {f=1} END{exit !f}' \"$1\"; }\n"
+        "for f in \"$HOME/" + SSH_AUTH_FILES[0] + "\" \"$HOME/" + SSH_AUTH_FILES[1] + "\"; do\n"
+        "  [ -f \"$f\" ] || continue; any=1\n"
+        "  [ -L \"$f\" ] && f=$(readlink -f \"$f\")\n"
+        "  [ -r \"$f\" ] || { [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"Can't read $f (only root can?) - "
+        "nothing was changed there.\"; exit 5; }\n"
+        "  has \"$f\" || continue\n"
+        "  b=\"$f.before-revoke-$(date +%Y%m%d-%H%M%S)\"\n"
+        "  cp -p -- \"$f\" \"$b\" || { [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"Couldn't keep a copy of $f first - nothing was changed there.\"; exit 5; }\n"
+        "  t=$(mktemp \"$f.XXXXXX\") || { [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"Couldn't write next to $f - nothing was changed there.\"; exit 5; }\n"
+        "  awk -v k=\"$k\" '" + _AK_HIT + " !hit()' \"$f\" > \"$t\" && chmod 600 \"$t\" && mv -f -- \"$t\" \"$f\" || "
+        "{ rm -f \"$t\"; [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"Couldn't write $f - nothing was changed there.\"; exit 5; }\n"
+        "  ! has \"$f\" || { [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"The key is still in $f.\"; exit 6; }\n"
+        "  done=\"$done $b\"\n"
+        "done\n"
+        "[ -n \"$done\" ] && { echo \"REVOKED$done\"; exit 0; }\n"
+        "[ -n \"$any\" ] || { echo \"There's no ~/.ssh/authorized_keys there - this server keeps its keys elsewhere "
+        "(ask its admin, or see AuthorizedKeysFile in its sshd_config).\"; exit 3; }\n"
+        "echo \"That key isn't in ~/.ssh/authorized_keys or authorized_keys2 there (already removed, or kept elsewhere).\"; exit 4\n"
+    )
+
+
+SSH_READ_KEYS = ('for f in ~/.ssh/authorized_keys ~/.ssh/authorized_keys2; do [ -f "$f" ] || continue; '
+                 '{ [ -r "$f" ] && cat "$f" && echo; } || echo "BM-UNREADABLE $f"; done; echo BM-READ-OK')
+
+def remote_sh(script: str) -> str:
+    """A script for a host's shell, whatever that shell is (bash, zsh, fish…): handed to sh as base64 text."""
+    import base64
+    return "echo " + base64.b64encode(script.encode()).decode() + " | base64 -d | sh"
+
+
+SSH_KEY_BEST_PRACTICES = """\
+SSH KEYS: THE HABITS THAT KEEP A LOST COMPUTER FROM BECOMING A LOST SERVER
+
+1. One key per computer, made on that computer. Never copy a private key (id_ed25519, without .pub) to another
+computer. Make a fresh one there: ➕ Add Host on that computer makes one. If a laptop is lost, stolen or retired,
+you revoke just its key, and every other computer keeps working.
+
+2. Ed25519. Short, fast and strong. RSA only for old servers that can't do Ed25519, and then 3072 bits or more.
+DSA keys are refused by current SSH servers.
+
+3. A label that says where it lives. The comment at the end of a key (e.g. alex@laptop 2026-12) is what you
+see in a server's list of allowed keys. With one key per computer, that's how you know which line to remove.
+
+4. A passphrase, except for keys that work on their own. A passphrase means a stolen key file is useless.
+Scheduled backups can't type one, so a backup key usually has none: keep it for backups only, and limit what it
+can do on the server (point 6).
+
+5. Revoke what's no longer used. A lost or retired computer: on 🔑 Hosts & Keys, pick each host › 🗝 Keys
+allowed on this host › revoke that computer's key. Replacing a key: set the new one up on every host, test it,
+then revoke the old one. Every key a server allows is a way in; old ones are forgotten ways in.
+For experienced users: sshd's RevokedKeys file blocks a key on the whole server even if someone adds it back
+(ssh-keygen -k makes one). Careful: if sshd can't read that file, NOBODY can log in with a key there.
+
+6. Limit backup keys on the server. In the server's ~/.ssh/authorized_keys, options in front of a key limit it:
+  restrict  no shell tricks: no port, agent or X11 forwarding, no terminal
+  from="192.168.1.20"  only from this address
+  command="…"  only this one command (e.g. a restic or borg server in append-only mode: 🧰 Tools has the line)
+A backup key that's stolen then can't open a shell, and can't delete your backups.
+
+7. Keep private keys private. ~/.ssh is 700 and private keys 600 (ssh refuses keys others can read). Don't
+put ~/.ssh in a sync folder or a cloud drive.
+
+8. Check the server's fingerprint the first time. When ssh asks "Are you sure you want to continue
+connecting?", compare the fingerprint with the one the server shows (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+on the server). Afterwards ssh warns you if it ever changes.
+
+Sources: OpenSSH's manuals (sshd(8) "AUTHORIZED_KEYS FILE FORMAT", ssh-keygen(1)); NIST IR 7966 "Security of
+Interactive and Automated Access Management Using Secure Shell (SSH)".
+"""
 # --- DISCOVERY OF EXISTING BACKUPS ON REMOTES / PATHS ---
 DISCOVERY_INCLUDES = [
     "config", "keys/*", "README", "kopia.repository.f", "clonezilla-img",
@@ -20275,6 +20484,16 @@ Also here: generate or copy keys, **Test Connection**, **Open SSH Session**, **F
 **🛡️ Harden SSH on Selected Host** — key-only login (optionally with password exceptions for given
 addresses), root-login rules, allowed/blocked users and IP ranges. Changes are checked with
 `sshd -t`, rolled back automatically if a fresh login fails, and can be undone with one click.
+
+**Keys: one per computer, revoke what's no longer used.**
+* **🩺 Check My Keys** — each key of this computer: weak types (DSA, short RSA), a key whose label says another
+  computer made it (copied keys mean a lost computer costs every computer its key), a private key others can
+  read, no passphrase. Then the best practices, in plain words. The **Check** column shows the short answer.
+* **Enter on a host › 🗝 Keys allowed on this host** — every key the host accepts for that user, with its label
+  and fingerprint, marked when it's this computer's or the one you log in with. Pick one to revoke it (a lost or
+  retired computer, a replaced key): a dated copy of the host's file is kept first.
+* **Enter on a key › 🚫 Revoke this key on every host** — retire one of this computer's keys everywhere it's set
+  up. Replacing a key: set the new one up first, test it, then revoke the old one.
 """,
     "view-scp": """
 # SSH › Recent File Copies (scp)
@@ -38725,9 +38944,10 @@ class BackupManagerApp(App):
             print(f"\n=== Guided SSH Key Setup — {len(targets)} host(s) ===\n")
             if gen_new or not pub_path.exists():
                 print(f">>> Generating Ed25519 SSH key pair at {priv_path}")
-                print("    (leave the passphrase empty if rclone/scheduled backups must use it unattended)\n")
+                print("    A passphrase means a stolen copy of the key is useless. Leave it empty only if rclone or\n"
+                      "    scheduled backups must use this key on their own (then keep it for backups only).\n")
                 gen_res = subprocess.run(
-                    ["ssh-keygen", "-t", "ed25519", "-f", str(priv_path), "-C", f"backupmanager@{os.uname().nodename}"]
+                    ["ssh-keygen", "-t", "ed25519", "-f", str(priv_path), "-C", ssh_key_label()]
                 )
                 if gen_res.returncode != 0 or not pub_path.exists():
                     print("\n❌ SSH key generation did not complete.")
@@ -52274,7 +52494,10 @@ class BackupManagerApp(App):
         return [("📋 Copy the public key (to paste on a host or a website)",
                  lambda: self._handle_ssh_button("btn-ssh-copykey")),
                 ("👁 Show the public key", lambda: self._show_text(f"🔑 {k['name']}.pub", Path(k["pub_path"]).read_text(
-                    errors="replace")))]
+                    errors="replace"))),
+                ("🩺 Check this key (and SSH key best practices)", self._ssh_keys_check),
+                ("🚫 Revoke this key on every host set up here (retire it)…",
+                 lambda: self._ssh_key_revoke_everywhere(k))]
 
     def _ssh_hosts_row_menu(self) -> list:
         """Enter on a host (Hosts & Keys tab): everything for that host, scp included."""
@@ -52291,6 +52514,8 @@ class BackupManagerApp(App):
                 ("✏️ Edit the connection (address, user, port, key)…", lambda: self._ssh_edit_host(h)),
                 ("☁️ Create an rclone remote for it…", lambda: act("btn-ssh-mkremote")),
                 ("🔑 Re-run the key setup", lambda: act("btn-ssh-resetup")),
+                ("🗝 Keys allowed on this host — see which computer each is, revoke one…",
+                 lambda: self._ssh_host_keys(h)),
                 ("🛡️ Harden its SSH server…", lambda: act("btn-ssh-harden")),
                 ("🔓 Undo the hardening", lambda: act("btn-ssh-unharden")),
                 ("📜 Recent file copies", lambda: self._switch_to_view("view-scp")),
@@ -57639,6 +57864,7 @@ class BackupManagerApp(App):
                 yield Button("➕ Add Host…", variant="success", id="btn-ssh-add")
                 yield Button("+ Generate New Key", variant="primary", id="btn-ssh-genkey")
                 yield Button("📋 Copy Public Key", id="btn-ssh-copykey")
+                yield Button("🩺 Check My Keys", id="btn-ssh-checkkeys")
                 yield Button("Refresh", id="btn-ssh-refresh")
             yield Label("Local SSH Keys (~/.ssh):", classes="section-header")
             yield DataTable(id="ssh-keys-table")
@@ -58086,7 +58312,7 @@ class BackupManagerApp(App):
         self.ssh_keys: list[dict] = []
         self.ssh_hosts_view: list[dict] = []
         for tid, cols in (
-            ("ssh-keys-table", ("Key", "Type", "Comment", "Public Key File")),
+            ("ssh-keys-table", ("Key", "Type", "Comment", "Check", "Public Key File")),
             ("ssh-hosts-table", ("Host", "User", "Port", "Key File", "rclone Remote", "Last Verified", "Hardening")),
             ("sshc-table", ("Name", "Host", "User", "Port", "Key File", "From", "backupmanager")),
         ):
@@ -58100,9 +58326,11 @@ class BackupManagerApp(App):
         kt = self.query_one("#ssh-keys-table", DataTable)
         kt.clear()
         for k in self.ssh_keys:
-            kt.add_row(k["name"], k["key_type"], k["comment"] or "-", k["pub_path"])
+            adv = ssh_key_advice(k)
+            kt.add_row(k["name"], k["key_type"], k["comment"] or "-",
+                       f"⚠️ {len(adv)} to look at" if adv else "✅", k["pub_path"])
         if not self.ssh_keys:
-            kt.add_row("No SSH keys yet", "-", "Use ➕ Add Host (it makes one) or + Generate New Key", "-")
+            kt.add_row("No SSH keys yet", "-", "Use ➕ Add Host (it makes one) or + Generate New Key", "-", "-")
 
         # Hosts set up here, plus any SFTP remotes already in rclone's config.
         rows: dict[tuple, dict] = {}
@@ -58348,6 +58576,8 @@ class BackupManagerApp(App):
             self._ssh_add_scan()
         elif bid == "btn-ssh-setup":
             self._open_ssh_setup()
+        elif bid == "btn-ssh-checkkeys":
+            self._ssh_keys_check()
         elif bid == "btn-ssh-genkey":
             self._ssh_generate_key()
         elif bid == "btn-ssh-copykey":
@@ -58405,12 +58635,13 @@ class BackupManagerApp(App):
                 self.set_status(f"❌ {priv} already exists — choose another name.")
                 return
             SSH_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-            cmd = ["ssh-keygen", "-t", v["type"], "-f", str(priv), "-C", v["comment"] or f"backupmanager@{os.uname().nodename}"]
+            cmd = ["ssh-keygen", "-t", v["type"], "-f", str(priv), "-C", v["comment"] or ssh_key_label()]
             if v["type"] == "rsa":
                 cmd[3:3] = ["-b", "4096"]
             with self.suspend():
                 print(f"\n>>> {' '.join(cmd)}\n")
-                print("Tip: leave the passphrase empty if rclone or scheduled backups must use this key unattended.\n")
+                print("A passphrase means a stolen copy of the key is useless. Leave it empty only for a key that\n"
+                      "rclone or scheduled backups must use on their own (then keep it for backups only).\n")
                 res = subprocess.run(cmd)
                 input("\nPress Enter to return to Backup Manager...")
             self.refresh_ssh_page()
@@ -58420,8 +58651,10 @@ class BackupManagerApp(App):
             {"kind": "input", "id": "name", "label": "Key file name (inside ~/.ssh):", "value": "id_ed25519"},
             {"kind": "select", "id": "type", "label": "Key type:",
              "options": [("Ed25519 (recommended)", "ed25519"), ("RSA 4096 (for old servers)", "rsa")], "value": "ed25519"},
-            {"kind": "input", "id": "comment", "label": "Comment (shown on the server):",
-             "value": f"backupmanager@{os.uname().nodename}"},
+            {"kind": "note", "value": "One key per computer, made on that computer: never copy a private key to "
+                                      "another one. Then a lost computer is one key to revoke."},
+            {"kind": "input", "id": "comment", "label": "Label (shown on the server — say which computer it's on):",
+             "value": ssh_key_label()},
         ], "Generate", "success"), handle)
 
     @work(thread=True, group="ssh-test")
@@ -58542,6 +58775,247 @@ class BackupManagerApp(App):
         self.push_screen(FormModal("☁️ Create rclone remotes for these hosts?", fields,
                                    "Create Selected Remotes", "success", validate), handle)
 
+    # --- SSH KEYS: CHECK, BEST PRACTICES, REVOKE ---
+    def _ssh_keys_check(self) -> None:
+        """Every key of this computer, what's worth changing about each, then the habits behind it."""
+        keys = list_local_ssh_pubkeys()
+        lines = ["THIS COMPUTER'S KEYS", ""]
+        for k in keys:
+            adv = ssh_key_advice(k)
+            lines.append(f"{'⚠️' if adv else '✅'} {k['name']}  ({k['comment'] or 'no label'})")
+            lines += [f"     • {a}" for a in adv] or ["     Nothing to change."]
+            lines.append("")
+        if not keys:
+            lines += ["No keys yet: ➕ Add Host makes one for this computer.", ""]
+        self._show_text("🩺 SSH keys: a check and the best practices", "\n".join(lines) + "\n" + SSH_KEY_BEST_PRACTICES)
+
+    @staticmethod
+    def _ssh_login_key_path(h: dict) -> str:
+        """The private key this computer logs in to h with: its key file, or — none set — the first of ssh's default
+        keys that exists (what ssh itself tries)."""
+        if h.get("key_file"):
+            return os.path.expanduser(h["key_file"])
+        for n in ("id_ed25519", "id_ecdsa", "id_ed25519_sk", "id_ecdsa_sk", "id_rsa"):
+            if (SSH_DIR / n).exists():
+                return str(SSH_DIR / n)
+        return ""
+
+    def _ssh_read_host_keys(self, h: dict) -> tuple[list[dict] | None, str]:
+        """(the keys h allows — both files sshd reads by default —, or None and why). Off the screen's thread."""
+        rc, out = self._scp_ssh(h, remote_sh(SSH_READ_KEYS))
+        if rc != 0 or "BM-READ-OK" not in out:
+            return None, (out.strip()[-300:] or "no answer")
+        bad = [ln.split(" ", 1)[1] for ln in out.splitlines() if ln.startswith("BM-UNREADABLE ")]
+        if bad:
+            return None, f"{', '.join(bad)} can't be read by this user (only root can?)"
+        seen, ents = set(), []
+        for e in authorized_keys_entries(out.replace("BM-READ-OK", "")):
+            if (e["blob"], e["options"]) not in seen:      # (authorized_keys2 linked to authorized_keys: once)
+                seen.add((e["blob"], e["options"]))
+                ents.append(e)
+        return ents, ""
+
+    @staticmethod
+    def _ssh_mine_blobs() -> dict:
+        mine = {}
+        for k in list_local_ssh_pubkeys():
+            try:
+                f = ssh_key_fields(Path(k["pub_path"]).read_text(errors="replace"))
+            except OSError:
+                f = None
+            if f:
+                mine[f["blob"]] = k["name"]
+        return mine
+
+    @staticmethod
+    def _ssh_after_revoke(entries: list[dict], blob: str, mine: dict) -> tuple[bool, bool, list[str]]:
+        """What's left on a host once blob is gone: (one of this computer's keys still logs in, any plain key still
+        logs in, the limited keys left — for a command, an address…: no shell login with those)."""
+        left = [x for x in entries if x["blob"] != blob]
+        plain = [x for x in left if not x["options"]]
+        return (any(x["blob"] in mine for x in plain), bool(plain),
+                [x["comment"] or x["fp"][:19] for x in left if x["options"]])
+
+    def _ssh_host_keys(self, h: dict) -> None:
+        """The keys a host allows for that user (~/.ssh/authorized_keys and authorized_keys2): which computer each
+        belongs to, and revoke one."""
+        target = self._scp_target(h)
+
+        def got(res: tuple) -> None:
+            entries, why = res
+            self.set_status("")
+            if entries is None:
+                self._result("🗝 Keys allowed on this host", False, f"Couldn't read the allowed keys on {target}: {why}")
+                return
+            if not entries:
+                self._result("🗝 Keys allowed on this host", True, f"There are no keys in ~/.ssh/authorized_keys on "
+                             f"{target}. If you log in there with a key anyway, that server keeps its keys elsewhere "
+                             "(its sshd_config's AuthorizedKeysFile, or Dropbear on routers): remove one there by hand.")
+                return
+            mine = self._ssh_mine_blobs()
+            login = ""
+            lk = self._ssh_login_key_path(h)
+            try:
+                lf = ssh_key_fields(Path(lk + ".pub").read_text(errors="replace")) if lk else None
+                login = lf["blob"] if lf else ""
+            except OSError:
+                pass
+            items = []
+            for e in entries:
+                tags = []
+                if e["blob"] in mine:
+                    tags.append(f"this computer's key {mine[e['blob']]}")
+                if e["blob"] == login:
+                    tags.append("you log in with it")
+                if e["options"]:
+                    tags.append("limited")
+                label = (f"🚫 {e['comment'] or '(no label)'} · {e['type'].replace('ssh-', '')} · {e['fp'][:19]}…"
+                         + (f"  [{', '.join(tags)}]" if tags else ""))
+                items.append((label, lambda e=e: self._ssh_revoke_ask(h, e, entries, mine)))
+            items.append(("📘 Which one is which? (SSH key best practices)", self._ssh_keys_check))
+            self._menu_fns(f"🗝 Keys {target} allows — pick one to revoke", items)
+        self._in_background(lambda: self._ssh_read_host_keys(h), got, f"⏳ Reading the allowed keys on {target}…")
+
+    def _ssh_revoke_ask(self, h: dict, e: dict, entries: list[dict], mine: dict) -> None:
+        target = self._scp_target(h)
+        warn = []
+        mine_left, plain_left, limited = self._ssh_after_revoke(entries, e["blob"], mine)
+        lose = e["blob"] in mine and not mine_left
+        if lose:
+            warn.append("⚠️ Afterwards none of this computer's keys is allowed there: this computer can't log in "
+                        "there with a key any more (scheduled backups to this host stop). Replacing it? Set the new "
+                        "key up first (🔑 Re-run Key Setup with a new key), test it, then revoke this one.")
+        if not plain_left:
+            warn.append("⚠️ No other key can log in to a shell there as this user afterwards"
+                        + (f" (left: {', '.join(limited)} — limited to a command or an address)" if limited else "") +
+                        ". If the server only accepts keys (hardened), only its own console is left.")
+        body = (f"Remove this key from ~/.ssh/authorized_keys (and authorized_keys2) on {target}:\n\n"
+                f"  {e['comment'] or '(no label)'}\n  {e['type']}  {e['fp']}\n" +
+                (f"  limited by: {e['options'][:200]}\n" if e["options"] else "") +
+                "\nWhoever holds its private key can't log in there with it any more — for a computer that's lost, "
+                "stolen or retired, or a key you replaced. A dated copy of the file is kept next to it on the host "
+                "(authorized_keys.before-revoke-…).\n" + ("\n" + "\n\n".join(warn) if warn else ""))
+        self._confirm("🚫 Revoke this SSH key?", body, "Revoke it",
+                      lambda: self._ssh_revoke_run(h, e, lose), "error",
+                      footer="Undo: put the line back from the dated copy on the host.")
+
+    def _ssh_unverify(self, h: dict) -> None:
+        for x in self.state.get("ssh_hosts", []):
+            if (x.get("user"), x.get("host"), str(x.get("port"))) == (h.get("user"), h.get("host"), str(h.get("port"))):
+                x["verified"] = ""
+        save_state(self.state)
+
+    def _ssh_revoke_run(self, h: dict, e: dict, was_login: bool) -> None:
+        target = self._scp_target(h)
+
+        def done(res: tuple[int, str]) -> None:
+            rc, out = res
+            self.set_status("")
+            lines = out.strip().splitlines() or ["no answer"]
+            last = lines[-1]
+            part = next((x for x in lines if x.startswith("PARTLY ")), "")
+            if part:
+                if was_login:
+                    self._ssh_unverify(h)
+                self._result("🚫 Revoke: partly done", False, f"{target}: the key was removed from one file, then: "
+                             f"{last[:300]}\nThe file(s) before the change, on the host:{part[len('PARTLY'):]}")
+                log_activity("SSH", f"SSH key partly revoked on {target}", f"{e['comment'] or '(no label)'} {e['fp']}")
+                return
+            if rc == 0 and last.startswith("REVOKED "):
+                if was_login:
+                    self._ssh_unverify(h)
+                self._result("🚫 Key revoked", True, f"{e['comment'] or e['fp']} was removed from {target}'s list of "
+                             f"allowed keys.\nThe file(s) before the change, on the host:{last[len('REVOKED'):]}"
+                             + ("\n\nThis computer used that key there: set up a new one (🔑 Re-run Key Setup)."
+                                if was_login else ""))
+                log_activity("SSH", f"SSH key revoked on {target}", f"{e['comment'] or '(no label)'} {e['fp']}")
+                self.refresh_ssh_page()
+            else:
+                self._result("🚫 Revoke", False, f"{target}: {last[:300]}")
+        try:
+            cmd = remote_sh(ssh_revoke_command(e["blob"]))
+        except ValueError as err:
+            self._result("🚫 Revoke", False, str(err))
+            return
+        self._in_background(lambda: self._scp_ssh(h, cmd), done, f"⏳ Revoking the key on {target}…")
+
+    def _ssh_key_revoke_everywhere(self, k: dict) -> None:
+        """Retire one of THIS computer's keys: remove it from every host set up here. Each host's keys are read
+        first, so the warnings (the only key there, the one this computer logs in with) are the same as for one host."""
+        try:
+            f = ssh_key_fields(Path(k["pub_path"]).read_text(errors="replace"))
+        except OSError:
+            f = None
+        if not f:
+            self._result("🚫 Revoke", False, f"Can't read {k['pub_path']}.")
+            return
+        allh = getattr(self, "ssh_hosts_view", None) or []
+        hosts = [h for h in allh if not h.get("alias")]
+        aliases = [h["alias"] for h in allh if h.get("alias")]
+        if not hosts:
+            self._result("🚫 Revoke", False, "No hosts are set up here. To revoke it on a host by hand, remove the "
+                         f"line ending in '{f['comment']}' from that host's ~/.ssh/authorized_keys.")
+            return
+
+        def read_all() -> list[tuple[dict, list[dict] | None, str]]:
+            return [(h, *self._ssh_read_host_keys(h)) for h in hosts]
+
+        def ask(found: list) -> None:
+            self.set_status("")
+            there = [(h, ents) for h, ents, _w in found if ents is not None and any(x["blob"] == f["blob"] for x in ents)]
+            unread = [f"{self._scp_target(h)} ({w[:80]})" for h, ents, w in found if ents is None]
+            if not there:
+                self._result("🚫 Revoke", True, f"{k['name']} isn't allowed on any host set up here that could be read."
+                             + ("\n\nCouldn't read: " + "; ".join(unread) if unread else ""))
+                return
+            mine = self._ssh_mine_blobs()
+            after = {self._scp_target(h): self._ssh_after_revoke(ents, f["blob"], mine) for h, ents in there}
+            only = [t for t, (_m, plain, _l) in after.items() if not plain]
+            uses = [t for t, (m, _p, _l) in after.items() if not m]
+            body = (f"Remove {k['name']} ({f['comment'] or 'no label'}, {f['fp']}) from ~/.ssh/authorized_keys (and "
+                    "authorized_keys2) on:\n  "
+                    + "\n  ".join(self._scp_target(h) for h, _e in there) +
+                    "\n\nA dated copy of the file is kept on each host first." +
+                    (f"\n\n⚠️ Afterwards this computer has no key allowed on: {', '.join(uses)} — it can't log in "
+                     "there with a key (scheduled backups there stop). Replacing it? Set up the new key on them first, "
+                     "then revoke this one." if uses else "")
+                    + (f"\n\n⚠️ No other key can log in to a shell as that user afterwards on: {', '.join(only)} (keys "
+                       "limited to a command or an address don't count). If those servers only accept keys (hardened), "
+                       "only their own console is left." if only else "")
+                    + ("\n\nCouldn't be read (not changed): " + "; ".join(unread) if unread else "")
+                    + (f"\n\nNot included (set up in ~/.ssh/config, use 🗝 on each): {', '.join(aliases)}" if aliases
+                       else "")
+                    + "\n\nThe key files stay on this computer; delete them yourself when you no longer need them.")
+
+            def go() -> None:
+                def work_() -> list[tuple[dict, bool, str]]:
+                    out = []
+                    for h, _e in there:
+                        rc, txt = self._scp_ssh(h, remote_sh(ssh_revoke_command(f["blob"])))
+                        last = (txt.strip().splitlines() or ["no answer"])[-1]
+                        part = next((x for x in txt.splitlines() if x.startswith("PARTLY ")), "")
+                        out.append((h, rc == 0 and last.startswith("REVOKED "),
+                                    ("partly done (one file changed), then: " if part else "") + last[:200]))
+                    return out
+
+                def shown(out: list) -> None:
+                    self.set_status("")
+                    good = [h for h, ok, _l in out if ok]
+                    for h, ok, last in out:
+                        if (ok or last.startswith("partly")) and self._scp_target(h) in uses:
+                            self._ssh_unverify(h)
+                    if good:
+                        log_activity("SSH", f"SSH key {k['name']} revoked on {len(good)} host(s)",
+                                     f"{f['fp']} — " + ", ".join(self._scp_target(h) for h in good))
+                    lines = [f"{'✅' if ok else '❌'} {self._scp_target(h)}: " + ("revoked" if ok else last)
+                             for h, ok, last in out]
+                    allok = len(good) == len(out)
+                    self._result("🚫 Key revoked" if allok else "🚫 Revoke: not everywhere", allok, "\n".join(lines))
+                    self.refresh_ssh_page()
+                self._in_background(work_, shown, f"⏳ Revoking {k['name']} on {len(there)} host(s)…")
+            self._confirm(f"🚫 Revoke {k['name']} on every host?", body, "Revoke it everywhere", go, "error",
+                          footer="Undo: put the line back from the dated copy on each host.")
+        self._in_background(read_all, ask, f"⏳ Reading the allowed keys on {len(hosts)} host(s)…")
     # --- One-off "Copy Files" (rclone copy) ---
     def _open_copy_dialog(self) -> None:
         def handle(v: dict | None) -> None:

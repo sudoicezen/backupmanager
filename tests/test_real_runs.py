@@ -1280,6 +1280,11 @@ def test_two_way_syncs_at_the_same_moment_lose_no_edit(home, tmp_path):
     the second sees both changes and keeps both (one as a conflict copy). Real rclone (CI's real-tools job)."""
     if not shutil.which("rclone"):
         pytest.skip("rclone isn't installed")
+    import re
+    ver = re.search(r"v(\d+)\.(\d+)", subprocess.run(["rclone", "version"], capture_output=True, text=True,
+                                                     timeout=30).stdout or "")
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+ (the app says so too)")
     tmp, _src, _pw = home
     hub = tmp_path / "hub"
     hub.mkdir()

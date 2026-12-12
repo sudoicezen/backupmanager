@@ -53,6 +53,15 @@ jobs:
           grep -- '-linux-x64.tar.gz$' checksums.txt | sha256sum -c -
           tar xzf kopia-*-linux-x64.tar.gz && sudo install -m 755 kopia-*/kopia /usr/local/bin/kopia
           kopia --version
+      - name: rclone (its own release, checked against the release's checksums — two-way sync needs 1.66+; the distro's is older)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/rclone && cd /tmp/rclone
+          gh release download -R rclone/rclone -p 'rclone-*-linux-amd64.zip' -p SHA256SUMS
+          grep -- '-linux-amd64.zip$' SHA256SUMS | sha256sum -c -
+          unzip -q rclone-*-linux-amd64.zip && sudo install -m 755 rclone-*-linux-amd64/rclone /usr/local/bin/rclone
+          hash -r; rclone version | head -n 1
       - name: ZFS module
         run: |
           if sudo modprobe zfs; then echo "ZFS $(cat /sys/module/zfs/version)"

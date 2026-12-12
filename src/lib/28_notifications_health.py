@@ -223,6 +223,7 @@ bm_gate() {{   # bm_gate TITLE COLOR
     NOW=$(date +%s)
     [[ -f "$F" ]] && read -r S L N < "$F"
     S=${{S:-ok}}; [[ "$L" =~ ^[0-9]+$ ]] || L=0; [[ "$N" =~ ^[0-9]+$ ]] || N=0
+    (( L > $(date +%s) )) && L=0   # (written while the clock was ahead: never "too soon" for hours)
     mkdir -p "$D" 2>/dev/null
     BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
     # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the

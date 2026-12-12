@@ -623,6 +623,10 @@ class ResticJobModal(ModalScreen[dict | None]):
         if ":" not in repo:
             repo = os.path.expanduser(repo)
         schedule = self.query_one("#r-sched-custom", Input).value.strip() or "manual"
+        why = oncalendar_problem(schedule)
+        if why:
+            self.app.notify(why, severity="error", timeout=12)
+            return
         excludes = excl_text(self.query_one("#r-excludes", TextArea).text.splitlines())
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value

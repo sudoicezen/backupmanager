@@ -115,7 +115,31 @@ def checkin_send(mode: str, source: str, name: str) -> None:
         pass
 
 
-def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
+ALERT_ERRORS_FILE = Path.home() / ".config" / "backupmanager" / "alert-errors.log"
+
+
+def send_notifications(*a, **k) -> list[str]:
+    """Send to every configured channel (see _send_notifications) — and what couldn't be sent is written down: a
+    wrong mail password or a revoked token used to lose every alert without a trace. 🩺 Setup Doctor shows it."""
+    errors = _send_notifications(*a, **k)
+    bad = [e for e in errors if not e.startswith("desktop:")]   # (no desktop session for a timer: not a problem)
+    if bad:
+        with contextlib.suppress(Exception):
+            ALERT_ERRORS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            old = ALERT_ERRORS_FILE.read_text(errors="replace").splitlines()[-49:] if ALERT_ERRORS_FILE.exists() else []
+            # (no address, login or quoted part kept: a URL with a password in it ends up in an error's text —
+            # "nonnumeric port: 'PASSWORD@host'")
+            def _clean(e: str) -> str:
+                e = re.sub(r"\w+://\S+", "<address>", e)
+                e = re.sub(r"'[^']*'|\"[^\"]*\"", "<…>", e)
+                return re.sub(r"\S*@\S+", "<…>", e)
+            new = [f"{int(time.time())}\t" + _clean(e)[:300].replace("\n", " ") for e in bad]
+            ALERT_ERRORS_FILE.write_text("\n".join((old + new)[-50:]) + "\n")
+            os.chmod(ALERT_ERRORS_FILE, 0o600)
+    return errors
+
+
+def _send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
                        is_success_event: bool = False, source: str = "", detail: str = "",
                        report: dict | None = None, webhook: str | None = None, color: int | None = None,
                        extras: bool = True, only: set | None = None) -> list[str]:
@@ -362,6 +386,8 @@ def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | N
     except (OSError, ValueError):
         s, last, n = "ok", 0, 0
     now = int(time.time())
+    if last > now:      # (the clock was ahead when it was written — a dual-boot PC, a bad clock: never "too soon")
+        last = 0
 
     def put(*v) -> None:
         if not commit:
@@ -399,7 +425,17 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
     gkey = f"{note.get('kind') or note.get('source')}-{note.get('job') or ''}"
     policy = (job or {}).get("alert_repeat", "hourly")
     if not title and note.get("checkin") == "ok":
-        _alert_gate(gkey, policy, True)      # (a success that only checks in: the repeat rule starts over)
+        # (a success that only checks in: the repeat rule starts over — and after a failure, it's said once:
+        # "✅ Recovered", as your own jobs say it; a root job used to go quiet, so you never learnt it was fixed)
+        # (decided only: the rule below records it once it really went out — a send that failed is tried again
+        # as "Recovered", not dropped)
+        g = _alert_gate(gkey, policy, True, commit=False)
+        if (g or "").startswith("✅ Recovered") and (job or {}).get("alert") != "off":
+            what = f"{note.get('source') or note.get('kind') or 'job'} {note.get('job') or ''}".strip()
+            title = f"{what} on {host}"       # (the rule below puts "✅ Recovered: " in front)
+            note = {**note, "title": title, "color": COLOR_OK, "detail": "It ran fine again after failing."}
+        else:
+            _alert_gate(gkey, policy, True)
     if not title or (job or {}).get("alert") == "off":
         return True
     try:
@@ -710,4 +746,6 @@ def alert_send_bash(env: str = "") -> str:
     Sent in the FOREGROUND (each channel has its own time limit): a job run by a systemd timer is a oneshot unit, and
     systemd stops everything still running in it when the script ends — an alert sent in the background was cut off
     before it went out. 200>&-: the alert never holds the job's run lock (fd 200), so the next run isn't skipped."""
-    return "{ " + alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + "; } 200>&-"
+    # (the text capped: one huge log line made it "Argument list too long" — the alert lost on every channel)
+    return ("{ DETAIL=$(printf '%s' \"${DETAIL:-}\" | tail -c 6000); " +
+            alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + "; } 200>&-")

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.192"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.193"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -156,25 +156,40 @@ def _try_build_venv() -> bool:
 
 
 def _build_venv() -> bool:
+    """Built beside the old one and swapped in only once it works: a rebuild that failed (offline, no pip) used to
+    leave NO copy — the one it deleted first may still have worked for the timers."""
     base = _base_python()
-    shutil.rmtree(VENV_DIR, ignore_errors=True)
+    new = VENV_DIR.with_name(VENV_DIR.name + ".new")
+    old = VENV_DIR.with_name(VENV_DIR.name + ".old")
+    shutil.rmtree(new, ignore_errors=True)
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
-    res = _bsrun(
-        [base, "-m", "venv", str(VENV_DIR)],
-        capture_output=True,
-        text=True,
-    )
+    res = _bsrun([base, "-m", "venv", str(new)], capture_output=True, text=True)
+    new_py = new / "bin" / "python"
     if res.returncode != 0:
-        shutil.rmtree(VENV_DIR, ignore_errors=True)
+        shutil.rmtree(new, ignore_errors=True)
         return False
-    pip_res = _bsrun(
-        [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC],
-    )
+    pip_res = _bsrun([str(new_py), "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC])
     # (checked directly: _has_modern_textual would wait for the lock this start already holds)
-    if pip_res.returncode != 0 or _bsrun([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
-                                                 capture_output=True).returncode not in (0, 3):
-        shutil.rmtree(VENV_DIR, ignore_errors=True)
+    if pip_res.returncode != 0 or _bsrun([str(new_py), "-c", _TEXTUAL_CHECK],
+                                         capture_output=True).returncode not in (0, 3):
+        shutil.rmtree(new, ignore_errors=True)
         return False
+    def _drop(p: Path) -> None:      # (a symlinked venv folder: the link is removed — rmtree won't, quietly)
+        if p.is_symlink():
+            p.unlink()
+        else:
+            shutil.rmtree(p, ignore_errors=True)
+    _drop(old)
+    try:
+        if VENV_DIR.exists() or VENV_DIR.is_symlink():
+            os.rename(VENV_DIR, old)
+        os.rename(new, VENV_DIR)
+    except OSError:
+        if not VENV_DIR.exists() and old.exists():
+            os.rename(old, VENV_DIR)      # (put back as it was)
+        shutil.rmtree(new, ignore_errors=True)
+        return False
+    _drop(old)
     return True
 
 
@@ -578,7 +593,7 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 17
+SETTINGS_FORMAT = 18
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -8332,9 +8347,9 @@ append_log_file() {
 
 json_escape() {
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
-        printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//'
+        printf '%s' "$1" | tail -c 6000 | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//'
     fi
 }
 
@@ -11609,9 +11624,9 @@ log_line() {{
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
-        printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
+        printf '%s' "$1" | tail -c 6000 | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi
 }}
 
@@ -12377,9 +12392,9 @@ net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, 
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
-        printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
+        printf '%s' "$1" | tail -c 6000 | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi
 }}
 
@@ -18580,6 +18595,10 @@ class ResticJobModal(ModalScreen[dict | None]):
         if ":" not in repo:
             repo = os.path.expanduser(repo)
         schedule = self.query_one("#r-sched-custom", Input).value.strip() or "manual"
+        why = oncalendar_problem(schedule)
+        if why:
+            self.app.notify(why, severity="error", timeout=12)
+            return
         excludes = excl_text(self.query_one("#r-excludes", TextArea).text.splitlines())
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value
@@ -21375,6 +21394,7 @@ bm_gate() {{   # bm_gate TITLE COLOR
     NOW=$(date +%s)
     [[ -f "$F" ]] && read -r S L N < "$F"
     S=${{S:-ok}}; [[ "$L" =~ ^[0-9]+$ ]] || L=0; [[ "$N" =~ ^[0-9]+$ ]] || N=0
+    (( L > $(date +%s) )) && L=0   # (written while the clock was ahead: never "too soon" for hours)
     mkdir -p "$D" 2>/dev/null
     BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
     # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
@@ -21758,7 +21778,31 @@ def checkin_send(mode: str, source: str, name: str) -> None:
         pass
 
 
-def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
+ALERT_ERRORS_FILE = Path.home() / ".config" / "backupmanager" / "alert-errors.log"
+
+
+def send_notifications(*a, **k) -> list[str]:
+    """Send to every configured channel (see _send_notifications) — and what couldn't be sent is written down: a
+    wrong mail password or a revoked token used to lose every alert without a trace. 🩺 Setup Doctor shows it."""
+    errors = _send_notifications(*a, **k)
+    bad = [e for e in errors if not e.startswith("desktop:")]   # (no desktop session for a timer: not a problem)
+    if bad:
+        with contextlib.suppress(Exception):
+            ALERT_ERRORS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            old = ALERT_ERRORS_FILE.read_text(errors="replace").splitlines()[-49:] if ALERT_ERRORS_FILE.exists() else []
+            # (no address, login or quoted part kept: a URL with a password in it ends up in an error's text —
+            # "nonnumeric port: 'PASSWORD@host'")
+            def _clean(e: str) -> str:
+                e = re.sub(r"\w+://\S+", "<address>", e)
+                e = re.sub(r"'[^']*'|\"[^\"]*\"", "<…>", e)
+                return re.sub(r"\S*@\S+", "<…>", e)
+            new = [f"{int(time.time())}\t" + _clean(e)[:300].replace("\n", " ") for e in bad]
+            ALERT_ERRORS_FILE.write_text("\n".join((old + new)[-50:]) + "\n")
+            os.chmod(ALERT_ERRORS_FILE, 0o600)
+    return errors
+
+
+def _send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
                        is_success_event: bool = False, source: str = "", detail: str = "",
                        report: dict | None = None, webhook: str | None = None, color: int | None = None,
                        extras: bool = True, only: set | None = None) -> list[str]:
@@ -22005,6 +22049,8 @@ def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | N
     except (OSError, ValueError):
         s, last, n = "ok", 0, 0
     now = int(time.time())
+    if last > now:      # (the clock was ahead when it was written — a dual-boot PC, a bad clock: never "too soon")
+        last = 0
 
     def put(*v) -> None:
         if not commit:
@@ -22042,7 +22088,17 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
     gkey = f"{note.get('kind') or note.get('source')}-{note.get('job') or ''}"
     policy = (job or {}).get("alert_repeat", "hourly")
     if not title and note.get("checkin") == "ok":
-        _alert_gate(gkey, policy, True)      # (a success that only checks in: the repeat rule starts over)
+        # (a success that only checks in: the repeat rule starts over — and after a failure, it's said once:
+        # "✅ Recovered", as your own jobs say it; a root job used to go quiet, so you never learnt it was fixed)
+        # (decided only: the rule below records it once it really went out — a send that failed is tried again
+        # as "Recovered", not dropped)
+        g = _alert_gate(gkey, policy, True, commit=False)
+        if (g or "").startswith("✅ Recovered") and (job or {}).get("alert") != "off":
+            what = f"{note.get('source') or note.get('kind') or 'job'} {note.get('job') or ''}".strip()
+            title = f"{what} on {host}"       # (the rule below puts "✅ Recovered: " in front)
+            note = {**note, "title": title, "color": COLOR_OK, "detail": "It ran fine again after failing."}
+        else:
+            _alert_gate(gkey, policy, True)
     if not title or (job or {}).get("alert") == "off":
         return True
     try:
@@ -22353,7 +22409,9 @@ def alert_send_bash(env: str = "") -> str:
     Sent in the FOREGROUND (each channel has its own time limit): a job run by a systemd timer is a oneshot unit, and
     systemd stops everything still running in it when the script ends — an alert sent in the background was cut off
     before it went out. 200>&-: the alert never holds the job's run lock (fd 200), so the next run isn't skipped."""
-    return "{ " + alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + "; } 200>&-"
+    # (the text capped: one huge log line made it "Argument list too long" — the alert lost on every channel)
+    return ("{ DETAIL=$(printf '%s' \"${DETAIL:-}\" | tail -c 6000); " +
+            alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + "; } 200>&-")
 # =========================================================================================
 # --- 🛟 RECOVERY SCORECARD (3-2-1) & UNPROTECTED-DATA FINDER ---
 # =========================================================================================
@@ -22877,17 +22935,47 @@ for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     command -v smartctl >/dev/null || break
     # (one question, and none to a disk that's asleep: asking would spin it up — it's checked on a day it's awake;
     # -n standby,7: exit status 7 = it was asleep, left alone)
-    A=$(smartctl -n standby,7 -H -A "$d" 2>/dev/null); HRC=$?
+    # (-l error / -l selftest: only when the logs are read does smartctl's exit status report errors in them and a
+    # failed self-test)
+    A=$(smartctl -n standby,7 -H -A -l error -l selftest "$d" 2>/dev/null); HRC=$?
     K="$STATE/disk-checked-$(basename "$d")"
     if (( HRC == 7 )); then
         # (asleep at every daily check for a week — a backup disk that spins down early: woken once, so it's never
         # left unchecked for good)
         [ -n "$(find "$K" -mtime -7 2>/dev/null)" ] && continue
-        A=$(smartctl -H -A "$d" 2>/dev/null); HRC=$?
+        A=$(smartctl -H -A -l error -l selftest "$d" 2>/dev/null); HRC=$?
     fi
+    # (a USB enclosure or adapter that doesn't pass SMART through by itself — external backup disks, the very ones
+    # to watch: asked again the ways smartmontools lists for them)
+    # ("Unknown USB bridge" exits 1, a device that can't be opened 2; 7 = asleep — it answered, the usual rule follows)
+    if (( HRC != 7 && (HRC & 3) )); then
+        for T in sat sntjmicron sntasmedia sntrealtek; do
+            B=$(smartctl -d "$T" -n standby,7 -H -A -l error -l selftest "$d" 2>/dev/null); BRC=$?
+            if (( BRC == 7 )); then
+                [ -n "$(find "$K" -mtime -7 2>/dev/null)" ] && {{ HRC=7; break; }}
+                B=$(smartctl -d "$T" -H -A -l error -l selftest "$d" 2>/dev/null); BRC=$?
+            fi
+            if (( ! (BRC & 3) )); then A="$B"; HRC=$BRC; break; fi
+        done
+        (( HRC == 7 )) && continue      # (asleep, and checked within the week: left alone)
+    fi
+    # (the marker follows the disk, not its name: a USB disk is sdb today and sdc tomorrow)
+    ID=$(lsblk -dno SERIAL "$d" 2>/dev/null | tr -cd 'A-Za-z0-9_.-'); ID=${{ID:-$(basename "$d")}}
+    U="$STATE/disk-unreadable-$ID"
+    if (( HRC & 3 )); then
+        # (still unreadable: said once it's been so for a week — never left out without a word)
+        [ -e "$U" ] || touch "$U" 2>/dev/null
+        [ -z "$(find "$U" -mtime -7 2>/dev/null)" ] && MSG+=("⚠️ $d: its health (SMART) can't be read here for a week now — a USB enclosure that doesn't pass it through? It isn't being watched.")
+        continue
+    fi
+    rm -f "$U"
     (( HRC & 7 )) || touch "$K" 2>/dev/null     # (only when it really answered: a disk that couldn't be asked is tried again)
     # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
     (( HRC & 8 )) && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
+    # (the other warnings smartctl's exit status carries — smartctl(8) RETURN VALUES)
+    (( HRC & 16 )) && MSG+=("❌ $d: a SMART value that predicts failure is past its limit NOW — back it up and replace it")
+    (( HRC & 64 )) && MSG+=("⚠️ $d: errors in its SMART error log — keep an eye on it (smartctl -l error $d)")
+    (( HRC & 128 )) && MSG+=("❌ $d: its last self-test FAILED — back it up and replace it (smartctl -l selftest $d)")
     for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
         id=${{pair%%:*}}; what=${{pair#*:}}
         v=$(awk -v id="$id" '$1==id{{print $10}}' <<< "$A" | head -1)
@@ -22905,14 +22993,18 @@ if command -v zpool >/dev/null; then
     [ -n "$Z" ] && ! grep -q "all pools are healthy\\|no pools available" <<< "$Z" && MSG+=("❌ ZFS: $(head -n 6 <<< "$Z")")
 fi
 if command -v btrfs >/dev/null; then
-    for m in $(findmnt -rn -t btrfs -o TARGET | sort -u); do
+    # (one line per filesystem — once, even mounted at / and /home — and a mount path with a space in it decoded:
+    # findmnt writes it as \x20, which btrfs couldn't open, so that disk was never checked)
+    while read -r mraw; do
+        m=$(printf '%b' "$mraw")
         E=$(btrfs device stats "$m" 2>/dev/null | awk '$2!=0')
         [ -n "$E" ] && MSG+=("⚠️ Btrfs $m has errors: $(head -n 4 <<< "$E")")
         # data kept two ways at once (e.g. RAID1 and single): written while a disk was missing — those parts have
         # one copy only until converted back
         MIX=$(btrfs filesystem df "$m" 2>/dev/null | awk -F'[,:]' '/^(Data|Metadata)/ && $0 !~ /used=0\\.00/ {{print $1}}' | sort | uniq -d | paste -sd ' ')
         [ -n "$MIX" ] && MSG+=("⚠️ Btrfs $m: some $MIX is stored with a different layout than the rest (written while a disk was missing?) - convert it back: btrfs balance start -dconvert=raid1,soft -mconvert=raid1,soft $m (use your layout)")
-    done
+    done < <(findmnt -rn -t btrfs -o TARGET,UUID | awk '{{k = ($2 == "" ? $1 : $2)}} !seen[k]++ {{print $1}}')
+    # (one per filesystem: by its UUID — or by its path, when findmnt has no UUID for it)
 fi
 SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 [ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(hostname).") && SIG=test
@@ -22942,6 +23034,20 @@ def _systemctl_show(unit: str, scope: str, props: list[str]) -> dict:
     cmd = ["systemctl"] + (["--user"] if scope == "user" else []) + ["show", unit] + [f"-p{p}" for p in props]
     rc, out = _run_quiet(cmd, timeout=10)
     return dict(l.split("=", 1) for l in out.splitlines() if "=" in l) if rc == 0 else {}
+
+
+def oncalendar_problem(expr: str) -> str | None:
+    """A schedule the timer can't run (a typo, 25:99): asked of systemd itself, before it's written — a bad one was
+    saved, and the job then never ran on its schedule. 'manual' / empty / no systemd-analyze here: nothing to check."""
+    e = (expr or "").strip()
+    if not e or e.lower() == "manual" or not shutil.which("systemd-analyze"):
+        return None
+    rc, out = _run_quiet(["systemd-analyze", "calendar", e], timeout=10)
+    # (only systemd's own "can't parse it" — a slow or busy computer (timeout) never refuses a good schedule)
+    if rc != 0 and "Failed to parse" in out:
+        return (f"'{e}' isn't a schedule systemd understands (e.g. daily, Mon *-*-* 02:00, *-*-* 01:30:00) — "
+                "check it with: systemd-analyze calendar '…'")
+    return None
 
 
 def _calendar_runs(expr: str, days: int = 7) -> list[float]:
@@ -30991,6 +31097,7 @@ class AgreeModal(ModalScreen[bool]):
                  background: $surface; padding: 1 2; }
     #agree-head { color: $error; text-style: bold; margin-bottom: 1; }
     #agree-body { height: auto; max-height: 20; margin-bottom: 1; }
+    #agree-body Label { width: 100%; }   /* (wrapped to the box: a long warning was cut off at its right edge) */
     #agree-buttons { height: auto; margin-top: 1; }
     #agree-buttons Button { margin-right: 2; }
     """
@@ -33601,6 +33708,15 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    try:   # (alerts that couldn't be sent in the last week: said, with the newest reason)
+        recent = [ln.split("\t", 1) for ln in ALERT_ERRORS_FILE.read_text(errors="replace").splitlines()
+                  if "\t" in ln and ln.split("\t", 1)[0].isdigit() and time.time() - int(ln.split("\t", 1)[0]) < 7 * 86400]
+    except OSError:
+        recent = []
+    if recent:
+        out.append({"sev": "⚠️", "job": "Alerts", "kind": "all", "ref": {}, "action": "",
+                    "problem": f"{len(recent)} alert(s) couldn't be sent this week — the newest: {recent[-1][1][:160]}",
+                    "fix": "🔔 Alerts › Notifications: check that service's settings, then 🧪 send a test"})
     nc = notify_cfg(state)
     if nc.get("email_to") and nc.get("smtp_user") and nc.get("smtp_security") not in ("ssl", "starttls") and \
             nc.get("smtp_host") and not smtp_host_is_local(nc["smtp_host"]):
@@ -54968,8 +55084,17 @@ class BackupManagerApp(App):
                 for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last"):
                     if k in v and int(v[k]) < 0:
                         return "Retention values can't be negative."
+                    if k in v and int(v[k]) > 100000:
+                        return "Retention values: 100000 at most."
+                # (borg needs at least one to keep: all 0 made its prune fail — and so the job — at every run)
+                if engine == "borg" and all(int(v.get(k) or 0) == 0 for k in
+                                             ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly")):
+                    return "Keep at least one backup (daily, weekly, monthly or yearly) — borg needs one to prune by."
             except ValueError:
                 return "Retention values must be whole numbers."
+            why = oncalendar_problem(v.get("sched-custom") or "")
+            if why:
+                return why
             if engine == "borg" and (is_rclone_remote(v["repo"]) or v["repo"].startswith("rclone:")):
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")

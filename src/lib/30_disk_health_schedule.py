@@ -138,17 +138,47 @@ for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     command -v smartctl >/dev/null || break
     # (one question, and none to a disk that's asleep: asking would spin it up — it's checked on a day it's awake;
     # -n standby,7: exit status 7 = it was asleep, left alone)
-    A=$(smartctl -n standby,7 -H -A "$d" 2>/dev/null); HRC=$?
+    # (-l error / -l selftest: only when the logs are read does smartctl's exit status report errors in them and a
+    # failed self-test)
+    A=$(smartctl -n standby,7 -H -A -l error -l selftest "$d" 2>/dev/null); HRC=$?
     K="$STATE/disk-checked-$(basename "$d")"
     if (( HRC == 7 )); then
         # (asleep at every daily check for a week — a backup disk that spins down early: woken once, so it's never
         # left unchecked for good)
         [ -n "$(find "$K" -mtime -7 2>/dev/null)" ] && continue
-        A=$(smartctl -H -A "$d" 2>/dev/null); HRC=$?
+        A=$(smartctl -H -A -l error -l selftest "$d" 2>/dev/null); HRC=$?
     fi
+    # (a USB enclosure or adapter that doesn't pass SMART through by itself — external backup disks, the very ones
+    # to watch: asked again the ways smartmontools lists for them)
+    # ("Unknown USB bridge" exits 1, a device that can't be opened 2; 7 = asleep — it answered, the usual rule follows)
+    if (( HRC != 7 && (HRC & 3) )); then
+        for T in sat sntjmicron sntasmedia sntrealtek; do
+            B=$(smartctl -d "$T" -n standby,7 -H -A -l error -l selftest "$d" 2>/dev/null); BRC=$?
+            if (( BRC == 7 )); then
+                [ -n "$(find "$K" -mtime -7 2>/dev/null)" ] && {{ HRC=7; break; }}
+                B=$(smartctl -d "$T" -H -A -l error -l selftest "$d" 2>/dev/null); BRC=$?
+            fi
+            if (( ! (BRC & 3) )); then A="$B"; HRC=$BRC; break; fi
+        done
+        (( HRC == 7 )) && continue      # (asleep, and checked within the week: left alone)
+    fi
+    # (the marker follows the disk, not its name: a USB disk is sdb today and sdc tomorrow)
+    ID=$(lsblk -dno SERIAL "$d" 2>/dev/null | tr -cd 'A-Za-z0-9_.-'); ID=${{ID:-$(basename "$d")}}
+    U="$STATE/disk-unreadable-$ID"
+    if (( HRC & 3 )); then
+        # (still unreadable: said once it's been so for a week — never left out without a word)
+        [ -e "$U" ] || touch "$U" 2>/dev/null
+        [ -z "$(find "$U" -mtime -7 2>/dev/null)" ] && MSG+=("⚠️ $d: its health (SMART) can't be read here for a week now — a USB enclosure that doesn't pass it through? It isn't being watched.")
+        continue
+    fi
+    rm -f "$U"
     (( HRC & 7 )) || touch "$K" 2>/dev/null     # (only when it really answered: a disk that couldn't be asked is tried again)
     # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
     (( HRC & 8 )) && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
+    # (the other warnings smartctl's exit status carries — smartctl(8) RETURN VALUES)
+    (( HRC & 16 )) && MSG+=("❌ $d: a SMART value that predicts failure is past its limit NOW — back it up and replace it")
+    (( HRC & 64 )) && MSG+=("⚠️ $d: errors in its SMART error log — keep an eye on it (smartctl -l error $d)")
+    (( HRC & 128 )) && MSG+=("❌ $d: its last self-test FAILED — back it up and replace it (smartctl -l selftest $d)")
     for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
         id=${{pair%%:*}}; what=${{pair#*:}}
         v=$(awk -v id="$id" '$1==id{{print $10}}' <<< "$A" | head -1)
@@ -166,14 +196,18 @@ if command -v zpool >/dev/null; then
     [ -n "$Z" ] && ! grep -q "all pools are healthy\\|no pools available" <<< "$Z" && MSG+=("❌ ZFS: $(head -n 6 <<< "$Z")")
 fi
 if command -v btrfs >/dev/null; then
-    for m in $(findmnt -rn -t btrfs -o TARGET | sort -u); do
+    # (one line per filesystem — once, even mounted at / and /home — and a mount path with a space in it decoded:
+    # findmnt writes it as \x20, which btrfs couldn't open, so that disk was never checked)
+    while read -r mraw; do
+        m=$(printf '%b' "$mraw")
         E=$(btrfs device stats "$m" 2>/dev/null | awk '$2!=0')
         [ -n "$E" ] && MSG+=("⚠️ Btrfs $m has errors: $(head -n 4 <<< "$E")")
         # data kept two ways at once (e.g. RAID1 and single): written while a disk was missing — those parts have
         # one copy only until converted back
         MIX=$(btrfs filesystem df "$m" 2>/dev/null | awk -F'[,:]' '/^(Data|Metadata)/ && $0 !~ /used=0\\.00/ {{print $1}}' | sort | uniq -d | paste -sd ' ')
         [ -n "$MIX" ] && MSG+=("⚠️ Btrfs $m: some $MIX is stored with a different layout than the rest (written while a disk was missing?) - convert it back: btrfs balance start -dconvert=raid1,soft -mconvert=raid1,soft $m (use your layout)")
-    done
+    done < <(findmnt -rn -t btrfs -o TARGET,UUID | awk '{{k = ($2 == "" ? $1 : $2)}} !seen[k]++ {{print $1}}')
+    # (one per filesystem: by its UUID — or by its path, when findmnt has no UUID for it)
 fi
 SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 [ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(hostname).") && SIG=test
@@ -203,6 +237,20 @@ def _systemctl_show(unit: str, scope: str, props: list[str]) -> dict:
     cmd = ["systemctl"] + (["--user"] if scope == "user" else []) + ["show", unit] + [f"-p{p}" for p in props]
     rc, out = _run_quiet(cmd, timeout=10)
     return dict(l.split("=", 1) for l in out.splitlines() if "=" in l) if rc == 0 else {}
+
+
+def oncalendar_problem(expr: str) -> str | None:
+    """A schedule the timer can't run (a typo, 25:99): asked of systemd itself, before it's written — a bad one was
+    saved, and the job then never ran on its schedule. 'manual' / empty / no systemd-analyze here: nothing to check."""
+    e = (expr or "").strip()
+    if not e or e.lower() == "manual" or not shutil.which("systemd-analyze"):
+        return None
+    rc, out = _run_quiet(["systemd-analyze", "calendar", e], timeout=10)
+    # (only systemd's own "can't parse it" — a slow or busy computer (timeout) never refuses a good schedule)
+    if rc != 0 and "Failed to parse" in out:
+        return (f"'{e}' isn't a schedule systemd understands (e.g. daily, Mon *-*-* 02:00, *-*-* 01:30:00) — "
+                "check it with: systemd-analyze calendar '…'")
+    return None
 
 
 def _calendar_runs(expr: str, days: int = 7) -> list[float]:

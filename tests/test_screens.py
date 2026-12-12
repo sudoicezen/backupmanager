@@ -8883,3 +8883,99 @@ async def test_sys_exit_in_an_addon_action_never_closes_the_app(bm, monkeypatch)
         await pilot.pause(0.3)
         assert app.is_running
         await close_popups(app, pilot)
+
+
+async def test_agree_dialog_warning_wraps(bm):
+    """Test campaign, 2026-12-11: the typed-"I agree" dialog cut its own warning off at the box's edge (a 300-column
+    line in a 78-column box) — at 80x24 and 120x40 alike. It wraps now."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.push_screen(bm.AgreeModal("Remove it?", "The backups already in the repository stay where they are. " * 6))
+        await pilot.pause(0.4)
+        box = app.screen.query_one("#agree-body")
+        lab = box.query("Label").first()
+        assert lab.size.width <= box.size.width, (lab.size, box.size)
+        await close_popups(app, pilot)
+
+
+def test_root_job_recovery_is_said_and_clock_ahead_never_mutes(monkeypatch, tmp_path):
+    """Test campaign, 2026-12-11: root jobs that only check in on success (snapshots, replication, disk health) reset
+    the repeat rule silently — you never learned it was fixed; your own jobs say "✅ Recovered". And a "last alerted"
+    time in the future (the clock was ahead) muted "still failing" for as long."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(BM, "checkin_send", lambda *a, **k: None)
+    sent = []
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, text, **k: (sent.append(title), [])[1])
+    st = {"notify": {}}
+    fail = {"kind": "snapshot", "job": "tank-hourly", "title": "❌ Snapshot schedule tank-hourly failed",
+            "color": 15158332, "detail": "x", "source": "Snapshot schedule"}
+    ok = {"kind": "snapshot", "job": "tank-hourly", "title": "", "checkin": "ok", "source": "Snapshot schedule"}
+    BM.deliver_outbox_note(st, fail)
+    # (the first try can't send it — the network still down: tried again as "Recovered", never dropped)
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, text, **k: ["ntfy: down"])
+    assert BM.deliver_outbox_note(st, ok) is False
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, text, **k: (sent.append(title), [])[1])
+    BM.deliver_outbox_note(st, ok)
+    assert [t for t in sent if t.startswith("✅ Recovered")] == ["✅ Recovered: Snapshot schedule tank-hourly on "
+                                                                 + BM.socket.gethostname()], sent
+    n = len(sent)
+    BM.deliver_outbox_note(st, ok)                                   # (already fine: nothing more)
+    assert len(sent) == n
+    # a "last" in the future: treated as long ago — the failure is said, not muted
+    gate = tmp_path / "backupmanager" / "alert-gate"
+    for f in gate.iterdir():
+        f.write_text(f"fail {int(BM.time.time()) + 365 * 86400} 1")
+    sent.clear()
+    BM.deliver_outbox_note(st, fail)
+    assert sent and "still failing" in sent[0]
+
+
+def test_failed_alerts_are_written_down_and_shown(monkeypatch):
+    """Test campaign, 2026-12-11: a wrong mail password, a revoked token, an ntfy 500 — every alert lost, with no trace
+    anywhere. Now what couldn't be sent is written down (addresses blanked out) and 🩺 Setup Doctor shows it."""
+    BM.ALERT_ERRORS_FILE.unlink(missing_ok=True)
+    monkeypatch.setattr(BM, "_send_notifications",
+                        lambda *a, **k: ["ntfy: refused by https://ntfy.example.invalid/topic?token=SECRET", "desktop: none",
+                                         "gotify: nonnumeric port: 'PASSWORD2@ntfy.example.invalid'",
+                                         "email: login alex:PASSWORD3@mail.example.invalid refused"])
+    BM.send_notifications({}, "t", "x")
+    text = BM.ALERT_ERRORS_FILE.read_text()
+    assert "ntfy: refused by <address>" in text and "desktop" not in text
+    assert "SECRET" not in text and "PASSWORD" not in text, text
+    rows = [r for r in BM.doctor_checks({}) if r.get("job") == "Alerts"]
+    assert rows and "couldn't be sent" in rows[0]["problem"]
+    BM.ALERT_ERRORS_FILE.unlink(missing_ok=True)
+
+
+def test_a_failed_rebuild_keeps_the_old_python_environment(monkeypatch, tmp_path):
+    """Test campaign, 2026-12-11: setting up the app's Python environment again deleted the old one first — offline,
+    the rebuild failed and left none (every timer that starts the app then broke). Built beside it, swapped in only
+    when it works."""
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "keep").write_text("old")
+    monkeypatch.setattr(BM, "VENV_DIR", venv)
+    monkeypatch.setattr(BM, "_base_python", lambda: "python3")
+
+    def fake(cmd, **k):          # "python -m venv" works, pip fails (offline)
+        if "venv" in cmd:
+            (BM.Path(cmd[-1]) / "bin").mkdir(parents=True, exist_ok=True)
+            return BM.subprocess.CompletedProcess(cmd, 0, "", "")
+        return BM.subprocess.CompletedProcess(cmd, 1, "", "")
+    monkeypatch.setattr(BM, "_bsrun", fake)
+    assert BM._build_venv() is False
+    assert (venv / "keep").read_text() == "old" and not (tmp_path / "venv.new").exists()
+    monkeypatch.setattr(BM, "_bsrun", lambda cmd, **k: (fake(cmd) if "venv" in cmd else
+                                                         BM.subprocess.CompletedProcess(cmd, 0, "", "")))
+    assert BM._build_venv() is True
+    assert not (venv / "keep").exists() and not (tmp_path / "venv.old").exists()
+    # a venv folder that's a symlink (elsewhere on a bigger disk): replaced, and the next rebuild works too
+    real = tmp_path / "elsewhere"
+    BM.shutil.rmtree(venv)
+    (real / "bin").mkdir(parents=True)
+    venv.symlink_to(real)
+    assert BM._build_venv() is True and not venv.is_symlink()
+    assert not (tmp_path / "venv.old").exists() and not BM.os.path.lexists(tmp_path / "venv.old")
+    assert BM._build_venv() is True

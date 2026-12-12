@@ -1281,6 +1281,15 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    try:   # (alerts that couldn't be sent in the last week: said, with the newest reason)
+        recent = [ln.split("\t", 1) for ln in ALERT_ERRORS_FILE.read_text(errors="replace").splitlines()
+                  if "\t" in ln and ln.split("\t", 1)[0].isdigit() and time.time() - int(ln.split("\t", 1)[0]) < 7 * 86400]
+    except OSError:
+        recent = []
+    if recent:
+        out.append({"sev": "⚠️", "job": "Alerts", "kind": "all", "ref": {}, "action": "",
+                    "problem": f"{len(recent)} alert(s) couldn't be sent this week — the newest: {recent[-1][1][:160]}",
+                    "fix": "🔔 Alerts › Notifications: check that service's settings, then 🧪 send a test"})
     nc = notify_cfg(state)
     if nc.get("email_to") and nc.get("smtp_user") and nc.get("smtp_security") not in ("ssl", "starttls") and \
             nc.get("smtp_host") and not smtp_host_is_local(nc["smtp_host"]):

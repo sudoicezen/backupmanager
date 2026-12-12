@@ -570,3 +570,50 @@ def test_tar_emptied_source_never_pushes_out_the_good_archives(home):
     now = sorted(p.name for p in dest.iterdir() if ".tar" in p.name)
     assert all(g in now for g in good), (good, now)
     assert "EMPTY" in r.stdout or "kept" in (r.stdout + r.stderr), r.stdout[-600:]
+
+
+def test_disk_health_reads_usb_disks_failed_self_tests_and_spaced_mounts(tmp_path):
+    """Test campaign, 2026-12-11: disk health said "all healthy" for a disk whose last self-test FAILED (smartctl's
+    exit bits 4/6/7 were ignored), never read a USB disk (needs -d sat), and skipped a Btrfs filesystem mounted at a
+    path with a space (findmnt writes \\x20). Real bash, with stand-in smartctl / lsblk / findmnt / btrfs."""
+    text = BM.disk_health_script({})
+    st = tmp_path / "state"
+    st.mkdir()
+    text = text.replace("STATE=/var/lib/backupmanager", f"STATE={st}")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "lsblk").write_text('#!/bin/sh\ncase "$*" in *SERIAL*) echo "SER-${3##*/}";; '
+                                '*) printf "/dev/sda disk\\n/dev/sdb disk\\n/dev/sdc disk\\n/dev/sdd disk\\n";; esac\n')
+    (fake / "smartctl").write_text(
+        '#!/bin/bash\n'
+        'case "$*" in\n'
+        '  *"-d sat"*/dev/sdb*) echo "SMART overall-health self-assessment test result: PASSED"; exit 0 ;;\n'
+        '  */dev/sdb*) echo "Unknown USB bridge - specify device type with -d"; exit 2 ;;\n'
+        '  */dev/sda*) echo "ok"; exit 128 ;;\n'
+        '  *"-d sat -n standby"*/dev/sdc*) exit 7 ;;\n'           # (a USB disk, asleep)
+        '  *"-d sat"*/dev/sdc*) echo woken >> "$WOKE"; exit 0 ;;\n'
+        '  */dev/sdc*) exit 2 ;;\n'
+        '  *"-d sat"*/dev/sdd*) exit 0 ;;\n'                       # ("Unknown USB bridge": exit 1)
+        '  */dev/sdd*) echo "Unknown USB bridge"; exit 1 ;;\n'
+        'esac\n')
+    (fake / "findmnt").write_text("#!/bin/sh\nprintf '/mnt/backup\\\\x20disk u-1\\n/mnt/backup\\\\x20disk u-1\\n/mnt/nouuid\\n'\n")
+    (fake / "btrfs").write_text('#!/bin/sh\n[ "$1 $2" = "device stats" ] && [ "$3" = "/mnt/backup disk" ] && '
+                                'echo "[/dev/sdc].write_io_errs 3"\n[ "$1 $2" = "device stats" ] && [ "$3" = "/mnt/nouuid" ] && '
+                                'echo "[/dev/sde].read_io_errs 1"\nexit 0\n')
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    script = tmp_path / "dh.sh"
+    script.write_text(text)
+    woke = tmp_path / "woke"
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "WOKE": str(woke)}
+    r = subprocess.run(["bash", str(script), "--dry-run"], capture_output=True, text=True, timeout=60, env=env)
+    out = r.stdout
+    assert "can't be read" not in out, out              # (asleep USB disk, unknown bridge: both read the -d way)
+    assert woke.exists()                                 # (asleep and never checked: woken once)
+    woke.unlink()
+    subprocess.run(["bash", str(script), "--dry-run"], capture_output=True, text=True, timeout=60, env=env)
+    assert not woke.exists()                             # (checked this week: left asleep)
+    assert "Btrfs /mnt/nouuid has errors" in out, out    # (no UUID: still checked)
+    assert "/dev/sda: its last self-test FAILED" in out, out
+    assert "/dev/sdb" not in out or "can't be read" not in out                  # (read the USB way: no complaint)
+    assert out.count("Btrfs /mnt/backup disk has errors") == 1, out           # (decoded, and once)

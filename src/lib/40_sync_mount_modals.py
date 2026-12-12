@@ -1300,6 +1300,7 @@ class AgreeModal(ModalScreen[bool]):
                  background: $surface; padding: 1 2; }
     #agree-head { color: $error; text-style: bold; margin-bottom: 1; }
     #agree-body { height: auto; max-height: 20; margin-bottom: 1; }
+    #agree-body Label { width: 100%; }   /* (wrapped to the box: a long warning was cut off at its right edge) */
     #agree-buttons { height: auto; margin-top: 1; }
     #agree-buttons Button { margin-right: 2; }
     """

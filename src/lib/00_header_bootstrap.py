@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.192"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.193"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -156,25 +156,40 @@ def _try_build_venv() -> bool:
 
 
 def _build_venv() -> bool:
+    """Built beside the old one and swapped in only once it works: a rebuild that failed (offline, no pip) used to
+    leave NO copy — the one it deleted first may still have worked for the timers."""
     base = _base_python()
-    shutil.rmtree(VENV_DIR, ignore_errors=True)
+    new = VENV_DIR.with_name(VENV_DIR.name + ".new")
+    old = VENV_DIR.with_name(VENV_DIR.name + ".old")
+    shutil.rmtree(new, ignore_errors=True)
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
-    res = _bsrun(
-        [base, "-m", "venv", str(VENV_DIR)],
-        capture_output=True,
-        text=True,
-    )
+    res = _bsrun([base, "-m", "venv", str(new)], capture_output=True, text=True)
+    new_py = new / "bin" / "python"
     if res.returncode != 0:
-        shutil.rmtree(VENV_DIR, ignore_errors=True)
+        shutil.rmtree(new, ignore_errors=True)
         return False
-    pip_res = _bsrun(
-        [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC],
-    )
+    pip_res = _bsrun([str(new_py), "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC])
     # (checked directly: _has_modern_textual would wait for the lock this start already holds)
-    if pip_res.returncode != 0 or _bsrun([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
-                                                 capture_output=True).returncode not in (0, 3):
-        shutil.rmtree(VENV_DIR, ignore_errors=True)
+    if pip_res.returncode != 0 or _bsrun([str(new_py), "-c", _TEXTUAL_CHECK],
+                                         capture_output=True).returncode not in (0, 3):
+        shutil.rmtree(new, ignore_errors=True)
         return False
+    def _drop(p: Path) -> None:      # (a symlinked venv folder: the link is removed — rmtree won't, quietly)
+        if p.is_symlink():
+            p.unlink()
+        else:
+            shutil.rmtree(p, ignore_errors=True)
+    _drop(old)
+    try:
+        if VENV_DIR.exists() or VENV_DIR.is_symlink():
+            os.rename(VENV_DIR, old)
+        os.rename(new, VENV_DIR)
+    except OSError:
+        if not VENV_DIR.exists() and old.exists():
+            os.rename(old, VENV_DIR)      # (put back as it was)
+        shutil.rmtree(new, ignore_errors=True)
+        return False
+    _drop(old)
     return True
 
 

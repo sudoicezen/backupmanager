@@ -12,6 +12,17 @@ VIEWS = sorted(BM.VIEW_TO_CATEGORY)
 SKIP_BUTTONS = {"btn-quit", "btn-restart"}
 
 
+async def on_top(app, pilot, kind, wait: float = 10) -> None:
+    """Wait until a dialog of that kind is the one showing (a slow CI runner: a key sent before it was there went
+    to the page behind it)."""
+    for _ in range(int(wait / 0.05)):
+        if isinstance(app.screen, kind) and app.screen.is_mounted:
+            await pilot.pause(0.1)
+            return
+        await pilot.pause(0.05)
+    raise AssertionError(f"{kind.__name__} never showed: {app.screen_stack}")
+
+
 async def close_popups(app, pilot) -> None:
     for _ in range(12):
         if len(app.screen_stack) <= 1:
@@ -8540,12 +8551,12 @@ async def test_escape_closes_dialogs_but_never_loses_typing(bm):
         await close_popups(app, pilot)
         got = []
         app.push_screen(bm.FormModal("t", [{"kind": "input", "id": "a", "label": "A", "value": ""}]), got.append)
-        await pilot.pause(0.3)
+        await on_top(app, pilot, bm.FormModal)
         await pilot.press("escape")                                   # (untouched: closes at once)
         await pilot.pause(0.2)
         assert got == [None] and len(app.screen_stack) == 1
         app.push_screen(bm.FormModal("t", [{"kind": "input", "id": "a", "label": "A", "value": ""}]), got.append)
-        await pilot.pause(0.3)
+        await on_top(app, pilot, bm.FormModal)
         app.screen.query_one("#f-a").value = "typed"
         await pilot.press("escape")                                   # (typed: asks first)
         await pilot.pause(0.2)
@@ -8554,19 +8565,19 @@ async def test_escape_closes_dialogs_but_never_loses_typing(bm):
         await pilot.pause(0.2)
         assert got == [None, None]
         app.push_screen(bm.FormModal("t", [{"kind": "input", "id": "a", "label": "A", "value": "x"}]), got.append)
-        await pilot.pause(0.3)
+        await on_top(app, pilot, bm.FormModal)
         app.screen.query_one("#f-a").focus()
         await pilot.press("enter")                                    # (Enter in a text box: OK)
         await pilot.pause(0.3)
         assert got[-1] == {"a": "x"}
         app.push_screen(bm.FormModal("t", [{"kind": "checkbox", "id": "c", "label": "C", "value": True}]), got.append)
-        await pilot.pause(0.4)
+        await on_top(app, pilot, bm.FormModal)
         assert not isinstance(app.screen.focused, bm.Checkbox)        # (Enter never unticks the default)
         await pilot.press("enter")
         await pilot.pause(0.3)
         assert got[-1] == {"c": True}
         app._show_text("📦 x", "text")
-        await pilot.pause(0.3)
+        await on_top(app, pilot, bm.ResticSnapshotsModal)
         await pilot.press("escape")
         await pilot.pause(0.2)
         assert len(app.screen_stack) == 1

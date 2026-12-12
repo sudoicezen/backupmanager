@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.193"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.194"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -432,6 +432,26 @@ def _bm_safe_content():
     Content.from_markup = classmethod(from_markup)
 
 
+def _bm_select_label():
+    """A drop-down list whose label part isn't there yet when it first shows its value (a Textual race: now and then,
+    as a form opens) — Textual's own lookup raised NoMatches, which stops the whole app. The label is written a moment
+    later instead."""
+    try:
+        from textual.css.query import NoMatches
+        from textual.widgets._select import SelectCurrent
+    except Exception:  # noqa: BLE001
+        return
+    orig = SelectCurrent.update
+
+    def update(self, label):
+        try:
+            return orig(self, label)
+        except NoMatches:
+            self.label = label
+            self.call_after_refresh(lambda: self.is_attached and orig(self, self.label))
+    SelectCurrent.update = update
+
+
 def _bm_cell_markup():
     """Table cells: Textual reads every text cell as Rich markup — a file called "song [live].mp3" lost "[live]",
     a remote "gdrive:Notes:" became an emoji, and "[/x]" in a name crashed the table. The app's own styling tags
@@ -517,6 +537,7 @@ def _bm_keep_cursor():
 
 _bm_cell_markup()
 _bm_safe_content()
+_bm_select_label()
 _bm_keep_cursor()
 
 # Debian/Ubuntu give non-root users a PATH without the sbin dirs, where zfs, zpool and

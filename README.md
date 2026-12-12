@@ -502,6 +502,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.194
+
+- **Closing the app always ends the Live Logs page's reading of the sync log.** On Python 3.10, a quirk in how
+  Python waits with a time limit could swallow the "stop" signal. The reader then kept going forever, and a
+  `tail` was left running after the app closed. This was the real cause of the test runs that hung on 3.10 in
+  .190 to .193; removing .190's catch-all in .192 wasn't the fix.
+- **A very long line in the sync log no longer closes the app** while Live Logs is open (a huge rclone error,
+  over 64 KB). It's skipped with a note.
+- **A form with a drop-down list can't close the app as it opens.** Now and then, Textual shows a drop-down's
+  value before the part that holds it is there, and that error stopped the whole app. The value is now shown a
+  moment later instead.
+- Tests: the Escape test waits until each dialog is really showing before pressing a key. On a slow machine, a
+  key sent too early went to the Home page behind it.
+
 ### 2026.12.10.193
 
 More fixes from the test campaign. Settings format 18: you're asked once to write your job files again, so your
@@ -649,23 +663,6 @@ rclone mounts' units, are written again once: 🩺 Setup Doctor asks at start-up
   characters; existing jobs keep theirs.
 - **Esc closes a text window at once.** When the text inside had the focus, the first Esc only left the text and a
   second one was needed. Found by CI on a slower machine.
-
-### 2026.12.10.189
-
-**🏠 Back Up Someone Else Here is retired.** Hosting other people's backups on your computer is a security risk this
-tool shouldn't carry: the last review found a way for a guest to become root. It was the owner's call.
-- **Nothing new can be set up:** the guide and its Home button are gone.
-- **No guest's access is left behind:** any guest still set up here shows as ⚠️ in 🩺 Setup Doctor, whether it's in
-  your settings or only left as an account folder. Enter on the row › 🚫 Revoke it: its key is removed, its account is
-  locked, and anything it's running is stopped. Their data stays, for you to remove when you're sure.
-  - It can't tell a guest you already revoked with an older version from one that's still active, so those show too.
-    Revoking again does no harm.
-  - The revoke now locks the account and stops it first, and never deletes through a link the guest may have planted
-    in its own folder. That's checked for real in CI, on a throw-away account.
-- **The app's direction is written down** in CLAUDE.md (the project's own notes):
-  - a feature freeze: nothing new outside backups, restores, syncs, snapshots and alerts unless asked for;
-  - which areas become optional add-ons in the next releases;
-  - which retire: the practice lab and the AI assistant.
 <!-- recent-changes:end -->
 
 ## License

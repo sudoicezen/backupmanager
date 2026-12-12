@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.194
+
+- **Closing the app always ends the Live Logs page's reading of the sync log.** On Python 3.10, a quirk in how
+  Python waits with a time limit could swallow the "stop" signal. The reader then kept going forever, and a
+  `tail` was left running after the app closed. This was the real cause of the test runs that hung on 3.10 in
+  .190 to .193; removing .190's catch-all in .192 wasn't the fix.
+- **A very long line in the sync log no longer closes the app** while Live Logs is open (a huge rclone error,
+  over 64 KB). It's skipped with a note.
+- **A form with a drop-down list can't close the app as it opens.** Now and then, Textual shows a drop-down's
+  value before the part that holds it is there, and that error stopped the whole app. The value is now shown a
+  moment later instead.
+- Tests: the Escape test waits until each dialog is really showing before pressing a key. On a slow machine, a
+  key sent too early went to the Home page behind it.
+
 ### 2026.12.10.193
 
 More fixes from the test campaign. Settings format 18: you're asked once to write your job files again, so your

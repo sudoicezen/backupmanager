@@ -81,12 +81,18 @@
     async def _stream_sync_file_task(self) -> None:
         SYNC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
         current_date = ""
+        # (asyncio.wait, not wait_for: on Python 3.10 wait_for could swallow the cancel when the app closed — this
+        # loop then never ended and a tail kept running; the read is kept across the 5 s waits, never cut mid-line)
+        reading: asyncio.Future | None = None
 
         while self.log_streaming and self.tail_sync_files:
             today_str = datetime.now().strftime("%Y-%m-%d")
             target_file = SYNC_LOGS_DIR / f"sync-{today_str}.log"
 
             if today_str != current_date:
+                if reading is not None:
+                    reading.cancel()
+                    reading = None
                 await self._terminate_proc(self.file_proc)
                 current_date = today_str
                 self._append_log_entry(
@@ -114,9 +120,18 @@
 
             assert self.file_proc is not None and self.file_proc.stdout is not None
             try:
-                line_bytes = await asyncio.wait_for(
-                    self.file_proc.stdout.readline(), timeout=5.0
-                )
+                if reading is None:
+                    reading = asyncio.ensure_future(self.file_proc.stdout.readline())
+                done, _ = await asyncio.wait({reading}, timeout=5.0)
+                if not done:
+                    continue          # (no new line yet: the date is looked at again)
+                reading, fut = None, reading
+                try:
+                    line_bytes = fut.result()
+                except ValueError:     # (one line over 64 KiB — a huge rclone error: skipped, not the app closed)
+                    self._append_log_entry("[sync.log] (a very long line was skipped)",
+                                           "[dim][sync.log] (a very long line was skipped)[/dim]")
+                    continue
                 if line_bytes:
                     line = line_bytes.decode("utf-8", errors="replace").rstrip()
                     self._append_log_entry(
@@ -129,9 +144,9 @@
                     # exit status could never be collected, so it never broke out).
                     await asyncio.sleep(1.0)
                     current_date = ""
-            except asyncio.TimeoutError:
-                continue
             except asyncio.CancelledError:
+                if reading is not None:
+                    reading.cancel()
                 await self._terminate_proc(self.file_proc)
                 break
 

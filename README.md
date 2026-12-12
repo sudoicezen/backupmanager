@@ -54,6 +54,9 @@ safer or easier; the aim is a tool that stays small enough to be safe.
   or in the list of running programs.
 - **It checks itself.** Restore drills, a recovery scorecard ("am I protected?") and a ransomware check ("can my
   backups be deleted?") tell you whether your backups would actually save you.
+- **It's tested on the real tools.** Every change runs each engine's backup and restore for real, on real ZFS
+  and Btrfs, plus every page and button — see [how it's tested](TESTING.md), including what a dedicated test
+  campaign found and which release fixed each problem.
 
 New here? See [Quick start](#quick-start) — one command to download, and a 🚀 Guided Setup that asks what your
 computer is for.
@@ -502,6 +505,29 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.204
+
+Settings format 20: you're asked once to write your job files again, so existing borg and tar jobs get the fix
+below. Why ask again: if two of your computers already share a destination this way, they're deleting each
+other's backups right now.
+- **Two computers with the same job name never delete each other's backups.** Two computers with a borg or tar
+  job called "home", backing up to one NAS folder, used the same archive names, and each one's retention removed
+  the other's archives.
+  - tar: each computer now removes only archives it made itself (it keeps its own list). Archives from before this
+    update, or another computer's, are never removed automatically. You're told once; delete them by hand when you
+    no longer need them.
+  - borg: borg records which computer made each archive, and it's asked before pruning (exactly the archives
+    retention would remove). If another computer's archives carry the same names, or borg can't be asked, nothing
+    old is removed. That comes as its own warning, not inside the green "completed" alert, with how to check whose
+    archives they are. If they're this computer's under an earlier name (renamed, reinstalled), you can mark that
+    name as its own.
+  - (The first design, an owner file, protected only one side. The review caught it before release.)
+  - Kopia keeps each computer's snapshots apart by itself, so it's unchanged.
+- **New: [TESTING.md](TESTING.md)**, which says how the app is tested: what runs on every change and how long it
+  takes (measured), what the December test campaign found, and which release fixed each problem. The README links
+  to it, and a test makes sure it's updated with every release.
+- Tests: a timing-dependent test of the recovery gateway's read-only proxy waits for its count (it failed once in CI).
+
 ### 2026.12.10.203
 
 - **Rootless Podman trouble is no longer "fixed" with sudo.** When `podman` (as you) failed with "permission
@@ -552,20 +578,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   a moment later, the retry raised the same error. It now tries again a few times and never stops the app.
 - (The settings format stays 19: these are new notices only. Existing syncs get them the next time they're
   saved.)
-
-### 2026.12.10.199
-
-- **Uptime monitor alerts never carry a login or token.** An address like `https://user:pw@host` or `…?token=…`
-  went out in full in every alert, to chat channels and phones. They're hidden now (`https://host`,
-  `?token=***`), and so are they in the activity log and on the status web page.
-- **The uptime monitor can check an address with a login in it.** It was always "down": Python doesn't send a
-  login written in the address. It now sends it the way sites expect, and never along a redirect to another
-  address.
-- **Replication to a full disk says so** (ZFS and Btrfs). Every run used to say just "send/receive failed".
-  What the other computer said now comes along, as plain text only, since it comes from another machine: no links
-  or markup. A full disk says how to get out (free space there; for ZFS, or throw away the half-finished part with
-  `zfs receive -A`). What it said also appears at the end of the run's log. (The settings format stays 19: only what the alert says changed.
-  Existing replications get it the next time they're saved.)
 <!-- recent-changes:end -->
 
 ## License

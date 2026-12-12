@@ -911,7 +911,7 @@ def test_merge_borg_tar_sync_and_notes():
         sh = BM.backup_script_path(job["engine"], job["name"]).read_text()
         assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
     borg = BM.backup_script_path("borg", "b1").read_text()
-    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"' in borg and '"30 4 6 0"' in borg
+    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX$BORG_GLOB_SUFFIX"' in borg and '"30 4 6 0"' in borg
     tar = BM.backup_script_path("tar", "t1").read_text()
     assert "BUILT_TARGET" in tar and 'KEEP_LASTS=(5 9)' in tar
     BM.merge_syncs(st["syncs"][0], st["syncs"][1], st["syncs"][0])
@@ -3338,7 +3338,12 @@ def test_restore_from_scratch_gateway(tmp_path):
                 raise AssertionError("a change got through")
             except urllib.error.HTTPError as e:
                 assert e.code == 403
-        assert st["refused"] == 3 and st["bytes"] == 6
+        import time
+        for _ in range(100):      # (the proxy counts just after the answer went out: a moment later on a busy runner)
+            if st.get("bytes") == 6 and st.get("refused") == 3:
+                break
+            time.sleep(0.02)
+        assert st.get("refused") == 3 and st.get("bytes") == 6, st
     finally:
         px.shutdown()
         up.shutdown()
@@ -5457,7 +5462,8 @@ def test_review11_borg_prune_keeps_other_jobs(tmp_path):
                  "home-2024-2026-01-01T10:00:00", "home-2024-2026-01-02T10:00:00"):
         assert run("create", f"::{name}", ".").returncode == 0, name
     body = BM._borg_script_body({"name": "home", "source": str(src), "repo": str(repo)})
-    assert '--glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"' in body
+    assert '--glob-archives "$PREFIX$BORG_GLOB_SUFFIX"' in body
+    assert "BORG_GLOB_SUFFIX='-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'" in body   # (only this job's dated ones)
     glob = "home-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"   # (what $PREFIX-… becomes for job 'home')
     assert run("prune", "--keep-last", "1", "--glob-archives", glob).returncode == 0
     left = set(run("list", "--short").stdout.split())
@@ -7233,7 +7239,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     assert "--ask-password=false" in sync and "RCLONE_RC_USER=bm" in sync
     assert '"Copy":false "Move":false' in sync and "features-$(printf" in sync     # (only a real "can't" turns them off)
     src = (BM.Path(__file__).resolve().parents[1] / "src" / "lib" / "17_snapshots_engines.py").read_text()
-    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 4 and "$BM_GPG_NC" in src
+    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 5 and "$BM_GPG_NC" in src
     # the outbox: a note that reached some services is tried again on the others only
     calls = []
 
@@ -9179,3 +9185,11 @@ def test_stack_names_one_rule_and_never_two_stacks_under_one(tmp_path):
     cls = next(v for v in vars(cc).values() if isinstance(v, type) and "_create_stack" in vars(v))
     assert cls._create_stack(page, "my.app", str(tmp_path / "my.app"), "services: {}\n", "", False) == ""
     assert said and "exists already" in said[0] and not (tmp_path / "my.app").exists()
+
+
+
+def test_testing_report_is_for_this_version():
+    """TESTING.md (how the app is tested, what the test campaign found and which release fixed it) is kept current:
+    it names the version it was last updated for — this one."""
+    text = (BM.Path(__file__).resolve().parents[1] / "TESTING.md").read_text()
+    assert f"Last updated for version {BM.APP_VERSION}." in text, "update TESTING.md for this release"

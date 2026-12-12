@@ -1007,3 +1007,58 @@ def test_encrypted_tar_refuses_a_changed_password(home):
     time.sleep(1.1)
     _run(script)
     assert not pw.with_name(pw.name + ".changed").exists()       # (used: a later change is noticed again)
+
+
+def test_two_computers_with_the_same_job_name_never_prune_each_other(home, tmp_path):
+    """Test campaign, 2026-12-11: two computers with a job called "home" backing up to one NAS — each one's retention
+    deleted the other's archives (tar and borg prune by name). tar: each computer removes only archives it made itself
+    (its own list); borg: another host's archives under the same names hold retention (asked of borg, failing
+    closed), said in its own warning. Review of .204: an owner file protected only one side. Real tar; borg's check
+    with a stand-in."""
+    tmp, src, pw = home
+    dest = tmp / "shared"
+    dest.mkdir()
+    BM.ensure_sync_marker(str(dest))
+    job = _job(tmp, src, pw, repo=str(dest), engine="tar", keep_last=1)
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    script = next(BM.SCRIPTS_DIR.glob("tar-backup-home*.sh"))
+    import time
+    _run(script)
+    mine = sorted(p.name for p in dest.iterdir() if ".tar" in p.name)
+    # another computer's archive, same job name (a valid name this computer never made)
+    other = mine[0].replace(mine[0][5:15], "2020-01-01")
+    (dest / other).write_text("the other computer's")
+    for _ in range(2):
+        time.sleep(1.1)
+        _run(script)
+    now = sorted(p.name for p in dest.iterdir() if ".tar" in p.name)
+    assert other in now, now                                               # (never removed by this computer)
+    assert len([n for n in now if n != other]) == 1, now                   # (its own: pruned to keep_last=1)
+    log = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("home-*.log"))
+    assert "weren't made by this computer's job" in log
+    # borg records each archive's host: the check asks borg (a stand-in); this computer's name sorting LAST
+    borg_job = _job(tmp, src, pw, repo=str(tmp / "b"), engine="borg")
+    BM.generate_engine_backup_files(borg_job, {"restic_jobs": [], "backup_jobs": [borg_job], "backrest_jobs": [],
+                                              "syncs": []})
+    btext = next(BM.SCRIPTS_DIR.glob("borg-backup-home*.sh")).read_text()
+    i = btext.index("others_here() {")
+    fn = btext[i:btext.index("\n}\n", i) + 3]
+    fake = tmp_path / "fb"
+    fake.mkdir()
+    (fake / "borg").write_text('#!/bin/sh\n[ -n "$FAIL" ] && exit 2\nprintf "aaa-other.lan\\nzzzz-this\\n"\n')
+    (fake / "borg").chmod(0o755)
+
+    gi = btext.index("BORG_GLOB_SUFFIX=")
+    glob_line = btext[gi:btext.index("\n", gi)]
+
+    def ask(fail=""):
+        return subprocess.run(["bash", "-c", f"set -o pipefail; hostname() {{ echo zzzz-this; }}; PREFIX=home; "
+                                             f"LOG_DIR={tmp_path}; BORG_REPO=/x\n{glob_line}\n{fn}\n"
+                                             "OTHERS=$(others_here) && echo \"GOT=$OTHERS\""],
+                              capture_output=True, text=True, timeout=20,
+                              env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "FAIL": fail}).stdout
+    assert "GOT=aaa-other.lan" in ask()                                    # (named, and the check doesn't fail)
+    assert "GOT=unknown" in ask("1")                                       # (couldn't ask: nothing removed)
+    # (review of .204: a name this computer had before, marked as its own, counts as this computer)
+    (tmp_path / ".home.own-hosts").write_text("aaa-other\n")
+    assert "GOT=\n" in ask() or ask().strip() == "GOT="

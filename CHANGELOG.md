@@ -4,6 +4,29 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.204
+
+Settings format 20: you're asked once to write your job files again, so existing borg and tar jobs get the fix
+below. Why ask again: if two of your computers already share a destination this way, they're deleting each
+other's backups right now.
+- **Two computers with the same job name never delete each other's backups.** Two computers with a borg or tar
+  job called "home", backing up to one NAS folder, used the same archive names, and each one's retention removed
+  the other's archives.
+  - tar: each computer now removes only archives it made itself (it keeps its own list). Archives from before this
+    update, or another computer's, are never removed automatically. You're told once; delete them by hand when you
+    no longer need them.
+  - borg: borg records which computer made each archive, and it's asked before pruning (exactly the archives
+    retention would remove). If another computer's archives carry the same names, or borg can't be asked, nothing
+    old is removed. That comes as its own warning, not inside the green "completed" alert, with how to check whose
+    archives they are. If they're this computer's under an earlier name (renamed, reinstalled), you can mark that
+    name as its own.
+  - (The first design, an owner file, protected only one side. The review caught it before release.)
+  - Kopia keeps each computer's snapshots apart by itself, so it's unchanged.
+- **New: [TESTING.md](TESTING.md)**, which says how the app is tested: what runs on every change and how long it
+  takes (measured), what the December test campaign found, and which release fixed each problem. The README links
+  to it, and a test makes sure it's updated with every release.
+- Tests: a timing-dependent test of the recovery gateway's read-only proxy waits for its count (it failed once in CI).
+
 ### 2026.12.10.203
 
 - **Rootless Podman trouble is no longer "fixed" with sudo.** When `podman` (as you) failed with "permission

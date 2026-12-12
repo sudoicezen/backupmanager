@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.203"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.204"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -623,7 +623,7 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 19
+SETTINGS_FORMAT = 20
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -12718,6 +12718,12 @@ case "$1" in
             [[ -n "${{BORG_REPO:-}}" ]] && {{
 {borg_unlock_bash('"' + _bash_dq(str(HOOKS_DIR)) + '/borg-backup-$JOB_SLUG.unlock"', "borg", "            ", raw=True)}
             }}
+            OTHERS=$(others_here)
+            if [[ -n "$OTHERS" ]]; then
+                log_line "NOT pruned: another computer ($OTHERS) also keeps archives named $PREFIX-… on $TARGET_NAME - $(others_fix)"
+                RC_ALL=1
+                continue
+            fi
             log_line "Running manual prune for '$JOB_SLUG' on $TARGET_NAME..."
             prune_current || RC_ALL=1
         done
@@ -12771,6 +12777,13 @@ for (( i = 0; i < N_REPOS; i++ )); do
     if [[ "$SRC_EMPTY" == 1 ]]; then
         log_line "WARNING: the source has no files left (only its .sync marker) - old {kind_word} on $TARGET_NAME were kept, not thinned"
         NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old {kind_word} were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
+    elif OTHERS=$(others_here) && [[ -n "$OTHERS" ]]; then
+        # (another computer keeps {kind_word} under the same names here — two computers with a job called "home"
+        # on one NAS: each one's retention deleted the other's)
+        log_line "WARNING: another computer ($OTHERS) also keeps {kind_word} named $PREFIX-… on $TARGET_NAME - old ones weren't removed, so neither deletes the other's."
+        # (its own warning — not inside the green "completed" one, which those who chose warnings only never see:
+        # retention stopped, the destination keeps growing)
+        notify_discord "⚠️ {label}: old {kind_word} not removed on $TARGET_NAME" 15105570 "Another computer ($OTHERS) also keeps {kind_word} named $PREFIX-… here, so none were removed (its retention and this one's would delete each other's). The backup itself ran. Give one of the jobs another name - or, if $OTHERS is this computer (renamed or reinstalled): $(others_fix)"
     elif ! prune_current; then
         log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
         NOTES+=$'\n'"⚠️ $TARGET_NAME: old {kind_word} weren't removed (retention failed) - it keeps growing until that's fixed"
@@ -12893,7 +12906,7 @@ backup_current() {{
 prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
     log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY, yearly=${{KEEP_YEARLY:-0}})..."
-    borg prune --lock-wait 600 --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
+    borg prune --lock-wait 600 --list --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" \\
         --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" \\
         --keep-yearly "${{KEEP_YEARLY:-0}}" >>"$RUN_LOG" 2>&1
     local RC=$?
@@ -12901,6 +12914,20 @@ prune_current() {{
     return $RC
 }}
 
+BORG_GLOB_SUFFIX='-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'   # (exactly what retention prunes)
+others_here() {{   # the other computers whose archives carry this job's names (borg records each archive's host)
+    local H ME OUT OWN; ME=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null); ME=${{ME%%.*}}
+    # (names this computer had before — renamed, reinstalled: marked as its own, see others_fix)
+    OWN="$LOG_DIR/.$PREFIX.own-hosts"
+    # (couldn't ask: nothing removed — the safe side)
+    OUT=$(borg list --lock-wait 600 --format '{{hostname}}{{NL}}' --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" "$BORG_REPO" 2>/dev/null) || \
+        {{ echo "unknown (couldn't list the archives)"; return 0; }}
+    printf '%s\n' "$OUT" | sort -u | while read -r H; do
+        if [[ -n "$H" && -n "$ME" && "${{H%%.*}}" != "$ME" ]] && ! grep -qxF -- "${{H%%.*}}" "$OWN" 2>/dev/null; then echo "$H"; fi
+    done | head -n 3 | paste -sd ' '
+    return 0
+}}
+others_fix() {{ echo "see which archives are whose: borg list --format '{{archive}} {{hostname}}{{NL}}' --glob-archives '$PREFIX$BORG_GLOB_SUFFIX' $BORG_REPO - and if those really are this computer's (it had another name), mark that name as its own: echo NAME >> $LOG_DIR/.$PREFIX.own-hosts"; }}
 list_current() {{ borg list "$BORG_REPO"; }}
 restore_current() {{ cd "$2" && borg extract --list "$BORG_REPO::$1"; }}
 """ + _engine_driver("Borg", "archives")
@@ -13046,6 +13073,8 @@ backup_current() {{
     return $KRC
 }}
 
+others_here() {{ :; }}   # (kopia keeps each computer's snapshots apart by itself: user@host)
+others_fix() {{ :; }}
 prune_current() {{
     local S RC=0
     for S in "${{SOURCE_DIRS[@]}}"; do
@@ -13206,19 +13235,40 @@ fetch_archive() {{
     if is_remote; then rclone cat "$(dest_path "$1")"; else cat "$(dest_path "$1")"; fi
 }}
 prune_current() {{
-    local ALL N A BAD=0
-    mapfile -t ALL < <(list_archives)
+    local ALL N A BAD=0 ML NOTMINE STAMP DEL=()
+    ML=$(made_list)
+    # (only archives this computer made: two computers with a job of the same name in one place used to delete each
+    # other's; archives from before this list existed are left alone too — said once)
+    mapfile -t ALL < <(list_archives | grep -Fxf "$ML" 2>/dev/null)
+    NOTMINE=$(list_archives | grep -cvFxf "$ML" 2>/dev/null)
+    [[ -s "$ML" ]] || NOTMINE=$(list_archives | grep -c .)
+    STAMP="$ML.said"
+    if (( ${{NOTMINE:-0}} > 0 )) && [[ ! -e "$STAMP" ]]; then
+        touch "$STAMP"
+        log_line "NOTE: $NOTMINE archive(s) in $DEST weren't made by this computer's job (made before 2026.12.10.204, or by another computer with a job of the same name) - retention leaves them alone; delete them by hand once you don't need them."
+        NOTES+=$'\n'"ℹ️ $TARGET_NAME: $NOTMINE older archive(s) there weren't made by this computer's job (made before this update, or by another computer using the same name) - they're never removed automatically; delete them by hand when you no longer need them."
+    fi
     N=${{#ALL[@]}}
     if (( N > KEEP_LAST )); then
         for A in "${{ALL[@]:0:N-KEEP_LAST}}"; do
             log_line "Removing old archive $A from $DEST"
             # (a delete that fails — an expired login, a bucket that refuses deletes — is said, not hidden: the
             # destination would otherwise grow unnoticed until it's full)
-            if is_remote; then rclone deletefile "$(dest_path "$A")" >>"$RUN_LOG" 2>&1 || BAD=1
-            else rm -f "$(dest_path "$A")" || BAD=1; fi
+            if is_remote; then rclone deletefile "$(dest_path "$A")" >>"$RUN_LOG" 2>&1 && DEL+=("$A") || BAD=1
+            else rm -f "$(dest_path "$A")" && DEL+=("$A") || BAD=1; fi
         done
+        # (only what was really deleted leaves the list — a listing that failed here must never empty it)
+        if (( ${{#DEL[@]}} )); then
+            grep -vFxf <(printf '%s\n' "${{DEL[@]}}") "$ML" > "$ML.new" 2>/dev/null; mv -f "$ML.new" "$ML" 2>/dev/null
+        fi
     fi
     return $BAD
+}}
+others_here() {{ :; }}   # (tar: retention only ever removes what THIS computer made — see made_list)
+others_fix() {{ :; }}
+made_list() {{   # this computer's own list of the archives it made in this destination (tar names don't say who)
+    # (by the archives' name prefix: a renamed job keeps its old prefix — and with it, its list)
+    echo "$LOG_DIR/.$PREFIX.made.$(printf '%s' "$DEST" | md5sum | cut -c1-12)"
 }}
 list_current() {{ list_archives; }}
 restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -p -C "$2"; }}
@@ -13259,10 +13309,10 @@ backup_current() {{
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
-            cp -- "$BUILT_TARGET" "$TARGET.partial" && bm_flush "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
+            cp -- "$BUILT_TARGET" "$TARGET.partial" && bm_flush "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
         elif command -v rclone >/dev/null 2>&1; then
             rclone copyto "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
-                rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
+                rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
         fi
         log_line "Copying failed — making the archive for $DEST from the folders instead."
     fi
@@ -13297,6 +13347,7 @@ backup_current() {{
         mv -- "$TARGET.partial" "$TARGET" 2>>"$RUN_LOG" || {{ log_line "ERROR: couldn't rename $TARGET.partial"; rm -f -- "$TARGET.partial"; return 1; }}
     fi
     [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
+    echo "$NAME" >> "$(made_list)"   # (one this computer made: the only kind its retention removes)
     BACKUP_NOTE="created $NAME"
     (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE (some files changed while archiving)"
     return 0

@@ -4,6 +4,22 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.216
+
+- **Doctor: "its root-only files weren't checked" explained, with a button.** A root job (a Backrest plan, say) keeps
+  its repository password and its script in folders only root may open: that's what keeps them safe from anything
+  running as you. The Doctor runs as you, so it can only look there with sudo, and it never asks for your password
+  by itself; it said "weren't checked" in words that read like a warning. Now the note starts with "not a problem",
+  and Enter on it › 🔧 Check now (sudo) asks for your sudo password once and checks every root job's files: the note
+  goes away for that check, or becomes a real finding (❌) if something is missing. It comes back on a later check
+  once sudo has forgotten your password (usually after 15 minutes), still marked "not a problem".
+- **📸 in the plan editor, clearer.** The option now sits right above the 🗄️ Pre-backup Steps button, where a pause
+  step is added. The two-pool note appears only when the plan's folders really are on two pools: it names them,
+  says why a pause helps, and gives the exact clicks (🗄️ Pre-backup Steps › ⏸ Stop containers while it runs › tick
+  the app's containers › ⏸ Pause them). Its box reads "I'm sure no app writes to both, so don't remind me".
+- **Doctor: read any finding in full.** The table cuts long findings off. Enter on any row › 📖 Read the whole finding
+  shows all of it: what's wrong, what to do, and which job it's about.
+
 ### 2026.12.10.215
 
 - **📸 for plans whose folders aren't all on ZFS.** A plan backing up, say, an app's data on ZFS and a few config

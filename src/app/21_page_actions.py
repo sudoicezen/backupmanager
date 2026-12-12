@@ -19,14 +19,6 @@
              "value": ", ".join(job.get("excludes", []))},
             *alert_fields(self.state, job, "this plan"),
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
-            {"kind": "checkbox", "id": "snap_view", "value": bool(job.get("snap_view")),
-             "label": "📸 Back up from a snapshot (ZFS) — every file from one moment, apps keep running"},
-            {"kind": "checkbox", "id": "snap_no_pause_tip", "value": bool(job.get("snap_no_pause_tip")),
-             "label": "📸 Folders on two pools, but no app writes to both — don't suggest a pause step"},
-            {"kind": "note", "value": "[dim]A snapshot of each folder (and every dataset inside it) is taken after the "
-                                      "pre-backup steps, backed up at the usual paths, then removed. Database dumps "
-                                      "stay the best copy of a database. If a snapshot can't be taken, the live files "
-                                      "are backed up and the alert says why.[/dim]"},
             {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
              "label": "🔓 Always remove stale locks before each backup and prune — on every destination"},
         ]
@@ -36,6 +28,23 @@
                                                     "makes one its own plan again."})
             fields += [{"kind": "checkbox", "id": f"dest{i}", "value": not d.get("disabled"),
                         "label": f"{i + 1}. {d['uri']}   ({d['plan_id']})"} for i, d in enumerate(br_dests(job))]
+        # 📸 — next to the pre-backup steps: a pause step is added right below
+        live_paths = list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d)))
+        pools = snapview_pools(live_paths) if shutil.which("zfs") else []
+        fields.append({"kind": "note", "value": "[bold]📸 Back up from a snapshot[/bold] (ZFS) — every file from one "
+                                                "moment; the snapshot is removed afterwards. If one can't be taken, the "
+                                                "live files are backed up and the alert says why."})
+        fields.append({"kind": "checkbox", "id": "snap_view", "value": bool(job.get("snap_view")),
+                       "label": "📸 Back up from a snapshot"})
+        if len(pools) > 1:
+            fields.append({"kind": "note", "value": f"Its folders are on {len(pools)} pools ({', '.join(pools)}), "
+                                                    "snapshotted one right after the other. If one app writes to both "
+                                                    "(a database on one, its files on the other), pause it while they're "
+                                                    "taken: [bold]🗄️ Pre-backup Steps[/bold] (just below) › ⏸ Stop "
+                                                    "containers while it runs › tick the app's containers › ⏸ Pause "
+                                                    "them. It's paused for a second or two, then runs again."})
+            fields.append({"kind": "checkbox", "id": "snap_no_pause_tip", "value": bool(job.get("snap_no_pause_tip")),
+                           "label": "I'm sure no app writes to both, so don't remind me"})
         draft = {"pre_steps": [dict(x) for x in job.get("pre_steps") or []], "pre_strict": bool(job.get("pre_strict"))}
         fields.append(self._presteps_field("backrest", draft, lambda m: {
             **job, "maps": [{"host": x["host"], "snap": x["container"]} for x in parse_mappings(m.collect()["maps"])[0]]}))
@@ -76,7 +85,8 @@
             job["prune_weekly"] = bool(v["prune"])
             was_snap = bool(job.get("snap_view"))
             job["snap_view"] = bool(v.get("snap_view"))
-            job["snap_no_pause_tip"] = bool(v.get("snap_no_pause_tip"))
+            if "snap_no_pause_tip" in v:
+                job["snap_no_pause_tip"] = bool(v.get("snap_no_pause_tip"))
             if len(br_dests(job)) > 1:
                 for i, d in enumerate(br_dests(job)):
                     d["disabled"] = not v.get(f"dest{i}")

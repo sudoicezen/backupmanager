@@ -1402,9 +1402,9 @@ def doctor_checks(state: dict) -> list[dict]:
     for kind, job in unchecked:
         if id(job) not in seen:
             seen.add(id(job))
-            add("🔒", kind, job, "its root-only files (password, script) weren't checked: only root may look in their "
-                "folder, and sudo would need your password", "Fine if its runs succeed — to check them too, open the "
-                "Doctor after a sudo action (or run sudo -v first)", "")
+            add("🔒", kind, job, "not a problem: its root-only files weren't checked (looking needs sudo). They're kept "
+                "where only root may open them (password, script) — that's what keeps them safe", "Check now (sudo)",
+                "sudocheck")
     return out
 
 

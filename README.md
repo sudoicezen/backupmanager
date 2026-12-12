@@ -508,6 +508,22 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.216
+
+- **Doctor: "its root-only files weren't checked" explained, with a button.** A root job (a Backrest plan, say) keeps
+  its repository password and its script in folders only root may open: that's what keeps them safe from anything
+  running as you. The Doctor runs as you, so it can only look there with sudo, and it never asks for your password
+  by itself; it said "weren't checked" in words that read like a warning. Now the note starts with "not a problem",
+  and Enter on it › 🔧 Check now (sudo) asks for your sudo password once and checks every root job's files: the note
+  goes away for that check, or becomes a real finding (❌) if something is missing. It comes back on a later check
+  once sudo has forgotten your password (usually after 15 minutes), still marked "not a problem".
+- **📸 in the plan editor, clearer.** The option now sits right above the 🗄️ Pre-backup Steps button, where a pause
+  step is added. The two-pool note appears only when the plan's folders really are on two pools: it names them,
+  says why a pause helps, and gives the exact clicks (🗄️ Pre-backup Steps › ⏸ Stop containers while it runs › tick
+  the app's containers › ⏸ Pause them). Its box reads "I'm sure no app writes to both, so don't remind me".
+- **Doctor: read any finding in full.** The table cuts long findings off. Enter on any row › 📖 Read the whole finding
+  shows all of it: what's wrong, what to do, and which job it's about.
+
 ### 2026.12.10.215
 
 - **📸 for plans whose folders aren't all on ZFS.** A plan backing up, say, an app's data on ZFS and a few config
@@ -600,40 +616,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
 - Settings format 24: plan scripts are written again once (needs sudo, as always for root jobs).
 - Tested for real in CI on a throw-away ZFS pool: a plan with a nested dataset backs up its files at the container
   path, and nothing stays mounted afterwards.
-
-### 2026.12.10.211
-
-- **Docker and Podman: one folder for all your compose stacks.** The first time you open the page, it asks where your
-  stacks live: one folder, one subfolder per stack (e.g. `/srv/stacks/jellyfin/compose.yaml`, with its `.env` and
-  `./data` next to it). Why: one backup of that folder holds every stack's compose file, settings and data, and a
-  rebuilt computer gets them all back from one restore. It's remembered, and used for new stacks, "run a container
-  as a stack" and the backups. Right after choosing it, you're offered a backup of the whole folder. Change it any
-  time: ☰ Actions › 🧩 Compose stacks › 📁.
-- **Stacks living elsewhere are marked 📦, and can be moved in**: Enter on one › 📦 Move it into the stacks folder.
-  First, compose itself is asked where every path the stack uses would point from the new place (`compose config`,
-  run from the folder, once as it is and once as if moved, with the same `.env` and every profile): bind mounts,
-  build folders, secrets, and the settings env files give. Whatever would point somewhere else stops the move
-  before anything is touched, whether it's written as the folder's full path, `~/…`, `$HOME/…` or `../…` (after a
-  move those would start the stack on an empty folder; `${PWD}/…` and `./…` move with it). What the existing
-  containers really have mounted must match too (they may have been made with another `.env` or an override), and
-  leftover containers of services no longer in the compose file are named (remove them first). A
-  stack with containers (stopped ones too, checked again just before) is taken down, its folder moved (same disk: a
-  rename, nothing copied), and a running one started again from there under the same project name, so its named
-  volumes and networks stay its own. If it doesn't start from the new place, it's moved back and started as before.
-  Also refused up front: another disk (copying data, including files only root can read, is left to you, with the
-  commands), a folder you can't write in, a folder that's a link, a stack of that name already there, or a compose
-  that can't do this (Ubuntu 24.04's podman-compose). Moving a stack with containers asks for a typed "I agree" (an
-  outage). The services that were running are exactly the ones started again. Afterwards, backups of any kind
-  (restic, borg, kopia, tar, Backrest plans, syncs either way) that covered its old folder, or a folder in it, and
-  now miss it are named.
-- The stacks folder can't be a system folder (`/etc`, `/var/lib/docker`…), and the backup offers say how many of your
-  stacks the folder actually holds (until they're moved in, a backup of it doesn't cover them).
-- Tested for real: the path check with the real `docker compose` (here and in CI), and a running stack with a named
-  volume moved in CI (it's back up from the new folder with the same volume).
-- New: [docs/BACKUP_OPTIONS.md](docs/BACKUP_OPTIONS.md), linked from the README. It explains, in plain words, the
-  backup options that need more than a line: backing up from a ZFS / Btrfs snapshot (the next release), database
-  dumps, the deletion hold, one folder to several destinations, hard-to-delete backups, sealed root jobs, sync
-  safety, the Docker stacks folder and SSH keys.
 <!-- recent-changes:end -->
 
 ## License

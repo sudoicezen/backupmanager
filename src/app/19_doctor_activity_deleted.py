@@ -124,14 +124,21 @@
 
     def _doctor_row_menu(self) -> list:
         r = self._table_row("doctor-table", getattr(self, "_doctor_rows", []) or [])
-        if not r or not r.get("kind"):
+        if not r:
             return []
+        # (owner, 2026-12-12: the table cuts a finding off — the whole of it, first, on every row)
+        full = [("📖 Read the whole finding", lambda: self._show_text(
+            f"{r.get('sev', '')} {r.get('job', '')}",
+            f"{r.get('sev', '')} {r.get('job', '')}\n\nWhat's wrong:\n{r.get('problem', '')}\n\n"
+            f"What to do:\n{r.get('fix', '') or '-'}"))]
+        if not r.get("kind"):
+            return full
         kind, job, act = r["kind"], r["ref"], r["action"]
-        items = []
+        items = list(full)
         if act.startswith("guest:"):          # (a guest of the retired Back Up Someone Else Here)
             g = next((x for x in hfo_leftover_guests(self.state) if x["name"] == act[6:]), None)
-            return [("🚫 Revoke it — its key goes, its account is locked (data kept)", lambda: self._hfo_revoke(g))] \
-                if g else []
+            return full + ([("🚫 Revoke it — its key goes, its account is locked (data kept)",
+                             lambda: self._hfo_revoke(g))] if g else [])
         if act.startswith("pwsaved:"):        # (the guide's password, not saved elsewhere yet)
             name = act[8:]
             jb = next((j for j in self.state.get("restic_jobs", []) + self.state.get("backup_jobs", [])
@@ -215,6 +222,12 @@
             return
         if act == "rewrite-all":
             self._settings_format_rewrite()
+            return
+        if act == "sudocheck":     # (sudo asked once: the Doctor can then look at root's files of every root job)
+            if self._prime_sudo():
+                self._doctor_refresh_safe()
+                self.set_status("🔍 Root's files of every root job checked — a missing one shows as ❌. (A later check "
+                                "needs sudo again once it has forgotten your password, usually after 15 minutes.)")
             return
         if act == "markers":
             self._job_markers(kind, job)

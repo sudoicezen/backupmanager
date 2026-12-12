@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.215"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.216"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -35287,9 +35287,9 @@ def doctor_checks(state: dict) -> list[dict]:
     for kind, job in unchecked:
         if id(job) not in seen:
             seen.add(id(job))
-            add("🔒", kind, job, "its root-only files (password, script) weren't checked: only root may look in their "
-                "folder, and sudo would need your password", "Fine if its runs succeed — to check them too, open the "
-                "Doctor after a sudo action (or run sudo -v first)", "")
+            add("🔒", kind, job, "not a problem: its root-only files weren't checked (looking needs sudo). They're kept "
+                "where only root may open them (password, script) — that's what keeps them safe", "Check now (sudo)",
+                "sudocheck")
     return out
 
 
@@ -50449,14 +50449,21 @@ class BackupManagerApp(App):
 
     def _doctor_row_menu(self) -> list:
         r = self._table_row("doctor-table", getattr(self, "_doctor_rows", []) or [])
-        if not r or not r.get("kind"):
+        if not r:
             return []
+        # (owner, 2026-12-12: the table cuts a finding off — the whole of it, first, on every row)
+        full = [("📖 Read the whole finding", lambda: self._show_text(
+            f"{r.get('sev', '')} {r.get('job', '')}",
+            f"{r.get('sev', '')} {r.get('job', '')}\n\nWhat's wrong:\n{r.get('problem', '')}\n\n"
+            f"What to do:\n{r.get('fix', '') or '-'}"))]
+        if not r.get("kind"):
+            return full
         kind, job, act = r["kind"], r["ref"], r["action"]
-        items = []
+        items = list(full)
         if act.startswith("guest:"):          # (a guest of the retired Back Up Someone Else Here)
             g = next((x for x in hfo_leftover_guests(self.state) if x["name"] == act[6:]), None)
-            return [("🚫 Revoke it — its key goes, its account is locked (data kept)", lambda: self._hfo_revoke(g))] \
-                if g else []
+            return full + ([("🚫 Revoke it — its key goes, its account is locked (data kept)",
+                             lambda: self._hfo_revoke(g))] if g else [])
         if act.startswith("pwsaved:"):        # (the guide's password, not saved elsewhere yet)
             name = act[8:]
             jb = next((j for j in self.state.get("restic_jobs", []) + self.state.get("backup_jobs", [])
@@ -50540,6 +50547,12 @@ class BackupManagerApp(App):
             return
         if act == "rewrite-all":
             self._settings_format_rewrite()
+            return
+        if act == "sudocheck":     # (sudo asked once: the Doctor can then look at root's files of every root job)
+            if self._prime_sudo():
+                self._doctor_refresh_safe()
+                self.set_status("🔍 Root's files of every root job checked — a missing one shows as ❌. (A later check "
+                                "needs sudo again once it has forgotten your password, usually after 15 minutes.)")
             return
         if act == "markers":
             self._job_markers(kind, job)
@@ -52326,14 +52339,6 @@ class BackupManagerApp(App):
              "value": ", ".join(job.get("excludes", []))},
             *alert_fields(self.state, job, "this plan"),
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
-            {"kind": "checkbox", "id": "snap_view", "value": bool(job.get("snap_view")),
-             "label": "📸 Back up from a snapshot (ZFS) — every file from one moment, apps keep running"},
-            {"kind": "checkbox", "id": "snap_no_pause_tip", "value": bool(job.get("snap_no_pause_tip")),
-             "label": "📸 Folders on two pools, but no app writes to both — don't suggest a pause step"},
-            {"kind": "note", "value": "[dim]A snapshot of each folder (and every dataset inside it) is taken after the "
-                                      "pre-backup steps, backed up at the usual paths, then removed. Database dumps "
-                                      "stay the best copy of a database. If a snapshot can't be taken, the live files "
-                                      "are backed up and the alert says why.[/dim]"},
             {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
              "label": "🔓 Always remove stale locks before each backup and prune — on every destination"},
         ]
@@ -52343,6 +52348,23 @@ class BackupManagerApp(App):
                                                     "makes one its own plan again."})
             fields += [{"kind": "checkbox", "id": f"dest{i}", "value": not d.get("disabled"),
                         "label": f"{i + 1}. {d['uri']}   ({d['plan_id']})"} for i, d in enumerate(br_dests(job))]
+        # 📸 — next to the pre-backup steps: a pause step is added right below
+        live_paths = list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d)))
+        pools = snapview_pools(live_paths) if shutil.which("zfs") else []
+        fields.append({"kind": "note", "value": "[bold]📸 Back up from a snapshot[/bold] (ZFS) — every file from one "
+                                                "moment; the snapshot is removed afterwards. If one can't be taken, the "
+                                                "live files are backed up and the alert says why."})
+        fields.append({"kind": "checkbox", "id": "snap_view", "value": bool(job.get("snap_view")),
+                       "label": "📸 Back up from a snapshot"})
+        if len(pools) > 1:
+            fields.append({"kind": "note", "value": f"Its folders are on {len(pools)} pools ({', '.join(pools)}), "
+                                                    "snapshotted one right after the other. If one app writes to both "
+                                                    "(a database on one, its files on the other), pause it while they're "
+                                                    "taken: [bold]🗄️ Pre-backup Steps[/bold] (just below) › ⏸ Stop "
+                                                    "containers while it runs › tick the app's containers › ⏸ Pause "
+                                                    "them. It's paused for a second or two, then runs again."})
+            fields.append({"kind": "checkbox", "id": "snap_no_pause_tip", "value": bool(job.get("snap_no_pause_tip")),
+                           "label": "I'm sure no app writes to both, so don't remind me"})
         draft = {"pre_steps": [dict(x) for x in job.get("pre_steps") or []], "pre_strict": bool(job.get("pre_strict"))}
         fields.append(self._presteps_field("backrest", draft, lambda m: {
             **job, "maps": [{"host": x["host"], "snap": x["container"]} for x in parse_mappings(m.collect()["maps"])[0]]}))
@@ -52383,7 +52405,8 @@ class BackupManagerApp(App):
             job["prune_weekly"] = bool(v["prune"])
             was_snap = bool(job.get("snap_view"))
             job["snap_view"] = bool(v.get("snap_view"))
-            job["snap_no_pause_tip"] = bool(v.get("snap_no_pause_tip"))
+            if "snap_no_pause_tip" in v:
+                job["snap_no_pause_tip"] = bool(v.get("snap_no_pause_tip"))
             if len(br_dests(job)) > 1:
                 for i, d in enumerate(br_dests(job)):
                     d["disabled"] = not v.get(f"dest{i}")

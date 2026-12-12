@@ -6018,6 +6018,9 @@ def test_doctor_root_only_files_not_called_missing(tmp_path, monkeypatch):
         mine = [r for r in rows if r["kind"] == "backrest"]
         assert not any("backblaze.pass" in r["problem"] or ".sh is missing" in r["problem"] for r in mine), mine
         assert any(r["sev"] == "🔒" and "weren't checked" in r["problem"] for r in mine), mine
+        # (owner, 2026-12-12: what does it mean? — said plainly, with a 🔍 check-now action that asks sudo once)
+        assert any(r["sev"] == "🔒" and r["action"] == "sudocheck" and r["problem"][:90].startswith("not a problem")
+                   for r in mine)                               # (what the table shows: the first 90 characters)
         text = BM.artifacts_text({"backrest_jobs": [plan]}, "backrest", plan)
         assert "root only, not checked" in text and not any("❌ missing" in ln and ".pass" in ln
                                                             for ln in text.splitlines())
@@ -7009,7 +7012,18 @@ async def test_zfs_unlock_dialog_with_nested_names(bm, monkeypatch):
                              "kind": "zfs", "ref": {}, "action": "zfsunlock"}]
         monkeypatch.setattr(app, "_table_row", lambda *a, **k: app._doctor_rows[0])
         items = app._doctor_row_menu()
-        assert [lbl for lbl, _fn in items] == ["🔧 ZFS page › 🔓 Unlock"]
+        assert [lbl for lbl, _fn in items] == ["📖 Read the whole finding", "🔧 ZFS page › 🔓 Unlock"]
+        # (owner, 2026-12-12: the table cuts a finding off — the whole of it is one Enter away, on every row)
+        long = "x" * 150 + " THE END"
+        app._doctor_rows = [{"sev": "🔒", "job": "plan p", "problem": long, "fix": "do this", "kind": "backrest",
+                             "ref": {"name": "p"}, "action": "sudocheck"}]
+        items = app._doctor_row_menu()
+        assert items[0][0] == "📖 Read the whole finding"
+        items[0][1]()
+        await pilot.pause(0.3)
+        shown = " ".join(x.text for x in app.screen.query(bm.TextArea))
+        assert "THE END" in shown and "do this" in shown
+        await close_popups(app, pilot)
 
 def test_data_safety_backrest_net_mounts_and_borg_names():
     """.113 review: Backrest plans backing up real folders leave network mounts out too; borg's bare-name
@@ -9673,3 +9687,34 @@ def test_snapshot_plan_with_folders_on_zfs_and_elsewhere(monkeypatch):
     rows = [r for r in BM.doctor_checks({"backrest_jobs": [base]}) if "from a snapshot" in r["problem"]]
     assert rows and "1 of its 2 folders is on ZFS (/home/a/immich)" in rows[0]["problem"] \
         and "/home/a/dockerconfig/sonarr) would be read live" in rows[0]["problem"]
+
+
+async def test_plan_editor_snapshot_section_sits_by_the_prebackup_steps(bm, monkeypatch):
+    """Owner, 2026-12-12 (screenshot: "this is confusing, how do I add the pause step from here?"): 📸 sits right above
+    the 🗄️ Pre-backup Steps button; the two-pool note (which pools, why, the exact clicks) and its "don't remind me"
+    box appear only when the plan's folders really are on two pools."""
+    job = {"name": "p", "plan_id": "p", "uri": "/srv/r", "paths": ["/immich"], "tags": ["plan:p"],
+           "maps": [{"host": "/nvme/immich", "snap": "/immich/core"}, {"host": "/data/immich", "snap": "/immich/upload"}]}
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: "/usr/sbin/" + n)
+    for pools in (["nvme", "data"], ["nvme"]):
+        monkeypatch.setattr(bm, "snapview_pools", lambda paths, pools=pools: pools)
+        app = bm.BackupManagerApp()
+        async with app.run_test(size=(200, 60)) as pilot:
+            await pilot.pause(0.3)
+            await close_popups(app, pilot)
+            app._br_edit(dict(job))
+            await pilot.pause(0.4)
+            m = app.screen
+            ids = [f["id"] for f in m.fields if f.get("id")]
+            text = " ".join(str(f.get("value", "")) + " " + str(f.get("label", "")) for f in m.fields)
+            assert "snap_view" in ids
+            if len(pools) > 1:
+                assert "on 2 pools (nvme, data)" in text and "⏸ Pause" in text and "snap_no_pause_tip" in ids
+                assert "—" not in next(f["label"] for f in m.fields if f.get("id") == "snap_no_pause_tip")
+            else:
+                assert "snap_no_pause_tip" not in ids and "pools (" not in text
+            # (📸 is right before the pre-backup steps button)
+            kinds = [f.get("id") or f.get("kind") for f in m.fields]
+            i = kinds.index("snap_view")
+            assert any(str(f.get("kind")) not in ("note", "checkbox") for f in m.fields[i + 1:i + 4]), kinds[i:i + 4]
+            await close_popups(app, pilot)

@@ -1,0 +1,13 @@
+<!DOCTYPE html><html lang=en><head><meta charset=utf-8><meta http-equiv=refresh content=30>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>homeserver — status</title><style>
+body{font:15px system-ui,sans-serif;margin:2rem auto;max-width:60rem;padding:0 1rem;color:#222;background:#fafafa}
+@media(prefers-color-scheme:dark){body{color:#ddd;background:#16181c}td,th{border-color:#333!important}}
+table{border-collapse:collapse;width:100%;margin:.5rem 0 2rem}td,th{text-align:left;padding:.4rem .6rem;
+border-bottom:1px solid #ddd}th{font-size:.8rem;text-transform:uppercase;opacity:.6}.dim{opacity:.6}
+.dot{display:inline-block;width:.7rem;height:.7rem;border-radius:50%;margin-right:.4rem}h1{margin-bottom:.2rem}
+</style></head><body><h1>homeserver</h1><p>⚠️ 1 down · 0 backup(s) need attention <span class=dim>· updated
+06:06:20 · refreshes every 30 s · read-only</span></p>
+<h2>🚦 Monitors</h2><table><tr><th>Status</th><th>Name</th><th>Type</th><th>Uptime</th><th>For</th><th>Response</th>
+<th>Detail</th></tr><tr><td><span class=dot style='background:#2e9e5b'></span>up</td><td>immich_server</td><td>Container</td><td>99.79%</td><td>3 days</td><td></td><td class=dim>running</td></tr><tr><td><span class=dot style='background:#2e9e5b'></span>up</td><td>nextcloud</td><td>Container</td><td>99.79%</td><td>3 days</td><td></td><td class=dim>running</td></tr><tr><td><span class=dot style='background:#d64545'></span>down</td><td>jellyfin</td><td>Container</td><td>98.93%</td><td>15 min</td><td></td><td class=dim>exited (137)</td></tr><tr><td><span class=dot style='background:#2e9e5b'></span>up</td><td>win11</td><td>Virtual machine</td><td>99.79%</td><td>3 days</td><td></td><td class=dim>running</td></tr><tr><td><span class=dot style='background:#2e9e5b'></span>up</td><td>cloud.example.com</td><td>Web page (URL)</td><td>99.79%</td><td>3 days</td><td>84 ms</td><td class=dim></td></tr><tr><td><span class=dot style='background:#2e9e5b'></span>up</td><td>router</td><td>Ping (IP / host)</td><td>99.79%</td><td>3 days</td><td>1 ms</td><td class=dim></td></tr></table><h2>🛟 Backups</h2><table><tr><th></th><th>Job</th><th>Tool</th><th>Schedule</th>
+<th>Last success</th></tr><tr><td>✅</td><td>documents</td><td>restic</td><td>*-*-* 01:30:00</td><td>5h ago</td></tr><tr><td>✅</td><td>photos</td><td>restic</td><td>*-*-* 02:00:00</td><td>5h ago</td></tr><tr><td>✅</td><td>vms</td><td>restic</td><td>Sun *-*-* 03:00:00</td><td>5h ago</td></tr><tr><td>✅</td><td>home-to-nas</td><td>borg</td><td>*-*-* 03:00:00</td><td>3h ago</td></tr><tr><td>✅</td><td>server-apps</td><td>restic (Backrest)</td><td>*-*-* 02:30:00</td><td>4h ago</td></tr></table><p class=dim>backupmanager 2026.12.10.202 · JSON: /api/status</p>
+</body></html>

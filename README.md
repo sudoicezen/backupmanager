@@ -502,6 +502,22 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.192
+
+Fixes to .191, found by its review.
+- **A stack restore whose database failed can't end in "running".** The new database load reused the name the
+  stack restore collects failures in, so a failure before it was wiped out. It now keeps its own names.
+- **Database loads show their progress, and the errors themselves.** psql's lines appear as they come (a big load
+  no longer looks hung), and if it didn't load cleanly, the errors are listed.
+- **sys.exit() in an add-on's menu action no longer closes the app.** .191 had covered every other place, but not
+  this one.
+- **Background commands are started without the keyboard one by one** (running a backup, loading its restore points,
+  a sync), instead of through one catch-all added in .190 that made Python 3.10 hang when the app closed.
+- **CI's Immich check waits for Postgres properly.** Its image runs a short-lived server while it sets itself up,
+  then restarts; the check now waits for the real one.
+- **Proven for real in CI:** the app's own database restore loads Immich's real dump (from Immich's own Postgres
+  image) into a fresh database, cleanly, and all the rows come back.
+
 ### 2026.12.10.191
 
 **More fixes from the test campaign.** Existing jobs' files are written again once (🩺 Setup Doctor asks at
@@ -642,24 +658,6 @@ tool shouldn't carry: the last review found a way for a guest to become root. It
   removed again once it's become the launcher.
 - **When the command can't be written** (a read-only folder, a full disk), that's what you're told, not "a
   different file is in the way".
-
-### 2026.12.10.187
-
-**The last safety findings of the review.** Existing jobs' files are written again once (🩺 Setup Doctor asks at
-start-up): sync and tar scripts, and disk health, changed.
-- **Restic "copy" destinations with cloud logins:** restic reads the first repository's login (AWS_*, B2_*…) from the
-  same settings as the copy's destination; restic's own help has no "--from-" option for them. So "1 = S3, 2 = copy
-  to a USB disk" failed at every run, and its login is now loaded for the copy. Two logins of the same kind can't
-  work in restic: refused, with what to do (make that destination its own backup).
-- **Two-way sync:** a start-over that failed when both sides were empty was marked ✅. Now it says it failed.
-- **Plain archives on a remote:** old archives that couldn't be deleted (an expired login, a bucket that refuses
-  deletes) are now said ("retention failed"). The destination used to grow unnoticed.
-- **Restore drills of your own jobs** alert where the job's alerts go (its channel, its services), and not at all
-  when its alerts are off.
-- **Disk health:** a disk that's asleep at every daily check (a backup disk that spins down early) is woken once a
-  week. It used to never be checked, without a word.
-- **📸 Immich, "only this computer":** if Immich's compose file ever gives its port a different way, the setup
-  stops ("nothing was written") rather than starting Immich open to the network.
 <!-- recent-changes:end -->
 
 ## License

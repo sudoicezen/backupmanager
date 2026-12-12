@@ -19,7 +19,7 @@
                 return
             try:
                 fn()
-            except Exception as e:  # noqa: BLE001
+            except (Exception, SystemExit) as e:  # noqa: BLE001 — sys.exit() in an add-on never closes the app
                 log_activity("Plugin", f"{key}: an action failed: {type(e).__name__}: {e}")
                 self._result("🧩 " + self._addon_title(key), False, f"That didn't work: {type(e).__name__}: {e}\n"
                              "(the add-on's mistake — 📜 Activity has it)")

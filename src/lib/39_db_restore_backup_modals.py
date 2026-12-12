@@ -43,12 +43,17 @@ def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: s
     q = shlex.quote
     c = " ".join(q(x) for x in cli)
     if dbtype == "postgres":
-        return (f"OUT=$(gunzip -c {q(dump)} | sed {q(PG_SEARCH_PATH_FIX)} | {c} exec -i {q(container)} psql "
-                f"--username={q(user or 'postgres')} --dbname=postgres --quiet --set ON_ERROR_STOP=0 2>&1); RC=$?; "
-                "printf '%s\n' \"$OUT\" | tail -n 30; "
-                "NE=$(printf '%s\n' \"$OUT\" | grep 'ERROR:' | grep -cvE 'role .* already exists|current user cannot be dropped'); "
-                "if [ \"$RC\" -ne 0 ] || [ \"$NE\" -gt 0 ]; then echo \"!!! the database wasn't loaded cleanly ($NE error(s)) - "
-                "see the lines above\"; false; fi")
+        # (in a subshell of its own: its names never touch the caller's — a stack restore collects failures in RC;
+        # psql's lines are shown as they come (a big load never looks hung) and kept, to count the errors after)
+        return ("( L=$(mktemp) || exit 1; "
+                f"{{ gunzip -c {q(dump)} | sed {q(PG_SEARCH_PATH_FIX)} | {c} exec -i {q(container)} psql "
+                f"--username={q(user or 'postgres')} --dbname=postgres --quiet --set ON_ERROR_STOP=0 2>&1; "
+                'echo "$?" > "$L.rc"; } | tee "$L"; '
+                'R=$(cat "$L.rc" 2>/dev/null || echo 1); '
+                "E=$(grep 'ERROR:' \"$L\" | grep -vE 'role .* already exists|current user cannot be dropped'); "
+                'rm -f "$L" "$L.rc"; '
+                'if [ "$R" != 0 ] || [ -n "$E" ]; then '
+                'echo "!!! the database was not loaded cleanly:"; printf "%s\\n" "$E" | head -n 20; exit 1; fi )')
     if (user or "root") == "root":
         inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot'
     else:

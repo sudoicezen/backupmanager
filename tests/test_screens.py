@@ -8848,6 +8848,10 @@ def test_db_restore_applies_the_search_path_fix_and_counts_errors(tmp_path):
     assert run('ERROR:  role "postgres" already exists') == 0                  # (a whole-server dump: fine)
     assert "'public, pg_catalog', true" in seen.read_text()                   # (the fix went in)
     assert run("ERROR:  type \"earth\" does not exist") != 0                   # (a real error: never "restored")
+    # (its own names: an earlier failure the stack restore collected in RC stays failed after a clean load)
+    r = subprocess.run(["bash", "-c", "RC=1\n" + cmd + " || RC=$?\necho FINAL=$RC"], capture_output=True, text=True,
+                       timeout=30, env={**BM.os.environ, "PATH": f"{fake}:{BM.os.environ['PATH']}", "FAKE_OUT": ""})
+    assert "FINAL=1" in r.stdout, r.stdout
 
 
 def test_plugin_mistakes_never_stop_the_app_and_safe_mode(monkeypatch):
@@ -8862,3 +8866,20 @@ def test_plugin_mistakes_never_stop_the_app_and_safe_mode(monkeypatch):
     assert BM.plugin_call(m, "f", default="caught") == "caught"
     monkeypatch.setenv("BM_NO_PLUGINS", "1")
     assert "off for this start" in " ".join(BM.load_local_plugins({}))
+
+
+
+async def test_sys_exit_in_an_addon_action_never_closes_the_app(bm, monkeypatch):
+    """Review of .191: the guard around an add-on's menu actions caught Exception only — sys.exit() in one closed the
+    app."""
+    import types
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        monkeypatch.setattr(bm, "LOCAL_PLUGINS", {"x.py": types.SimpleNamespace(PLUGIN={"title": "X"})})
+        items = app._addon_items("x.py", [("bye", lambda: (_ for _ in ()).throw(SystemExit(0)))])
+        items[0][1]()
+        await pilot.pause(0.3)
+        assert app.is_running
+        await close_popups(app, pilot)

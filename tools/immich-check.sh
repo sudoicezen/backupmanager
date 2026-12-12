@@ -13,12 +13,14 @@ command -v docker >/dev/null && docker info >/dev/null 2>&1 || { echo "docker is
 W=$(mktemp -d); PASS=0; FAIL=0
 ok() { echo "PASS  $*"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL  $*"; FAIL=$((FAIL + 1)); }
-cleanup() { docker rm -f bmchk_immich_pg bmchk_immich_pg2 >/dev/null 2>&1; rm -rf "$W"; }
+cleanup() { docker rm -f bmchk_immich_pg bmchk_immich_pg2 bmchk_immich_pg3 >/dev/null 2>&1; rm -rf "$W"; }
 trap cleanup EXIT
 start_pg() {   # start_pg NAME
     docker run -d --name "$1" -e POSTGRES_PASSWORD=pw -e POSTGRES_USER=postgres -e POSTGRES_DB=immich \
         -e POSTGRES_INITDB_ARGS=--data-checksums "$IMG" >/dev/null || return 1
-    for _ in $(seq 1 60); do docker exec "$1" pg_isready -U postgres >/dev/null 2>&1 && return 0; sleep 1; done
+    # (over TCP: while the image sets itself up it runs a temporary server on the socket only, then restarts —
+    # a socket check could pass in between and the next command find no server)
+    for _ in $(seq 1 90); do docker exec "$1" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && return 0; sleep 1; done
     return 1
 }
 echo "=== Immich plugin: database dump + restore with $IMG ==="
@@ -65,5 +67,20 @@ gunzip --stdout "$F" | sed "$SEDX" | docker exec -i bmchk_immich_pg2 psql --dbna
     || { bad "restore"; tail -n 5 "$W/restore.log"; }
 N=$(docker exec bmchk_immich_pg2 psql -U postgres -d immich -tAc "SELECT count(*) FROM assets" 2>/dev/null)
 [[ "$N" == 500 ]] && ok "all 500 rows are back" || bad "rows after restore: ${N:-none}"
+# the app's OWN database restore (🗄 database restore, a stack's restore, the recovery kit): the same dump into a third
+# fresh Postgres — it must finish clean (its error count proven against a real pg_dumpall dump) and bring the rows back
+start_pg bmchk_immich_pg3 && ok "a third, empty Postgres" || bad "third Postgres"
+HOME="$W/home" "$PY" - "$REPO" "$F" > "$W/appload.sh" <<'PYEOF'
+import importlib.util, os, sys
+repo, dump = sys.argv[1], sys.argv[2]
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", f"{repo}/backupmanager.py"); bm = importlib.util.module_from_spec(spec)
+sys.argv = ["x", "--bootstrapped"]; spec.loader.exec_module(bm)
+print(bm.db_load_bash(["docker"], "bmchk_immich_pg3", "postgres", "postgres", dump))
+PYEOF
+bash "$W/appload.sh" > "$W/appload.log" 2>&1 && ok "the app's own database restore finished clean" \
+    || { bad "the app's own database restore"; tail -n 8 "$W/appload.log"; }
+N3=$(docker exec bmchk_immich_pg3 psql -U postgres -d immich -tAc "SELECT count(*) FROM assets" 2>/dev/null)
+[[ "$N3" == 500 ]] && ok "all 500 rows are back (the app's restore)" || bad "rows after the app's restore: ${N3:-none}"
 echo "=== $PASS passed, $FAIL failed ==="
 exit $(( FAIL > 0 ))

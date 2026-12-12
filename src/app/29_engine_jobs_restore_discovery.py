@@ -331,7 +331,7 @@
             return
         try:
             proc = await asyncio.create_subprocess_exec(
-                str(script), *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                str(script), *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
             )
             stdout, _ = await proc.communicate()
@@ -428,7 +428,7 @@
         self.set_status(f"⏳ Loading restore points for '{job['name']}'...")
         try:
             proc = await asyncio.create_subprocess_exec(
-                str(script), *list_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                str(script), *list_args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
             )
             stdout, _ = await proc.communicate()

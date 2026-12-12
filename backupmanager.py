@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.191"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.192"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -1868,17 +1868,6 @@ def _run_without_terminal(*args, **kw):
 
 subprocess.run = _run_without_terminal
 
-_ASYNC_EXEC = asyncio.create_subprocess_exec
-
-
-async def _async_exec_without_terminal(*args, **kw):
-    """The same for commands started in the background whose output the app reads (sync now, restores, checks)."""
-    if "stdin" not in kw and kw.get("stdout") is not None:
-        kw["stdin"] = asyncio.subprocess.DEVNULL
-    return await _ASYNC_EXEC(*args, **kw)
-
-
-asyncio.create_subprocess_exec = _async_exec_without_terminal
 
 
 def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
@@ -28288,12 +28277,17 @@ def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: s
     q = shlex.quote
     c = " ".join(q(x) for x in cli)
     if dbtype == "postgres":
-        return (f"OUT=$(gunzip -c {q(dump)} | sed {q(PG_SEARCH_PATH_FIX)} | {c} exec -i {q(container)} psql "
-                f"--username={q(user or 'postgres')} --dbname=postgres --quiet --set ON_ERROR_STOP=0 2>&1); RC=$?; "
-                "printf '%s\n' \"$OUT\" | tail -n 30; "
-                "NE=$(printf '%s\n' \"$OUT\" | grep 'ERROR:' | grep -cvE 'role .* already exists|current user cannot be dropped'); "
-                "if [ \"$RC\" -ne 0 ] || [ \"$NE\" -gt 0 ]; then echo \"!!! the database wasn't loaded cleanly ($NE error(s)) - "
-                "see the lines above\"; false; fi")
+        # (in a subshell of its own: its names never touch the caller's — a stack restore collects failures in RC;
+        # psql's lines are shown as they come (a big load never looks hung) and kept, to count the errors after)
+        return ("( L=$(mktemp) || exit 1; "
+                f"{{ gunzip -c {q(dump)} | sed {q(PG_SEARCH_PATH_FIX)} | {c} exec -i {q(container)} psql "
+                f"--username={q(user or 'postgres')} --dbname=postgres --quiet --set ON_ERROR_STOP=0 2>&1; "
+                'echo "$?" > "$L.rc"; } | tee "$L"; '
+                'R=$(cat "$L.rc" 2>/dev/null || echo 1); '
+                "E=$(grep 'ERROR:' \"$L\" | grep -vE 'role .* already exists|current user cannot be dropped'); "
+                'rm -f "$L" "$L.rc"; '
+                'if [ "$R" != 0 ] || [ -n "$E" ]; then '
+                'echo "!!! the database was not loaded cleanly:"; printf "%s\\n" "$E" | head -n 20; exit 1; fi )')
     if (user or "root") == "root":
         inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot'
     else:
@@ -55197,7 +55191,7 @@ class BackupManagerApp(App):
             return
         try:
             proc = await asyncio.create_subprocess_exec(
-                str(script), *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                str(script), *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
             )
             stdout, _ = await proc.communicate()
@@ -55294,7 +55288,7 @@ class BackupManagerApp(App):
         self.set_status(f"⏳ Loading restore points for '{job['name']}'...")
         try:
             proc = await asyncio.create_subprocess_exec(
-                str(script), *list_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                str(script), *list_args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
             )
             stdout, _ = await proc.communicate()
@@ -57380,7 +57374,7 @@ class BackupManagerApp(App):
         self.set_status(f"⏳ {what}: {src} ⇢ {dst} (see Active Running Sync Jobs below; log: {log_file})")
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
                 env={**os.environ, "RCLONE_RC_USER": "bm", "RCLONE_RC_PASS": secrets.token_hex(12)}
             )
             self.refresh_active_jobs_table()
@@ -61202,7 +61196,7 @@ class BackupManagerApp(App):
                 return
             try:
                 fn()
-            except Exception as e:  # noqa: BLE001
+            except (Exception, SystemExit) as e:  # noqa: BLE001 — sys.exit() in an add-on never closes the app
                 log_activity("Plugin", f"{key}: an action failed: {type(e).__name__}: {e}")
                 self._result("🧩 " + self._addon_title(key), False, f"That didn't work: {type(e).__name__}: {e}\n"
                              "(the add-on's mistake — 📜 Activity has it)")

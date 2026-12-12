@@ -4,6 +4,22 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.192
+
+Fixes to .191, found by its review.
+- **A stack restore whose database failed can't end in "running".** The new database load reused the name the
+  stack restore collects failures in, so a failure before it was wiped out. It now keeps its own names.
+- **Database loads show their progress, and the errors themselves.** psql's lines appear as they come (a big load
+  no longer looks hung), and if it didn't load cleanly, the errors are listed.
+- **sys.exit() in an add-on's menu action no longer closes the app.** .191 had covered every other place, but not
+  this one.
+- **Background commands are started without the keyboard one by one** (running a backup, loading its restore points,
+  a sync), instead of through one catch-all added in .190 that made Python 3.10 hang when the app closed.
+- **CI's Immich check waits for Postgres properly.** Its image runs a short-lived server while it sets itself up,
+  then restarts; the check now waits for the real one.
+- **Proven for real in CI:** the app's own database restore loads Immich's real dump (from Immich's own Postgres
+  image) into a fresh database, cleanly, and all the rows come back.
+
 ### 2026.12.10.191
 
 **More fixes from the test campaign.** Existing jobs' files are written again once (🩺 Setup Doctor asks at

@@ -508,6 +508,41 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.213
+
+- **📸 Back up from a snapshot (ZFS), for Backrest plans.** A backup reads files one by one while they keep changing,
+  so a big one can capture a folder half-reorganised, or an app's database and the files it points to from
+  different moments. With this on (✏️ Edit the plan › 📸), the plan first takes a ZFS snapshot of each folder: an
+  instant, read-only copy of every file at one moment. That includes every dataset nested inside, frozen in the
+  same atomic `zfs snapshot` (per pool: folders on two pools are taken one right after the other, and the log says
+  so). The plan backs up from it, then removes it. Apps keep running.
+  - The backup sees the snapshot at the usual paths (in a private view only the backup sees), so restic records
+    `/home/alex/data/...` as always: the same retention series, the same parent snapshot, the same restores.
+  - The snapshot is taken after the pre-backup steps, so a database dump is in it. A dump is still the best copy of
+    a database; the snapshot gives everything else one moment.
+  - **Shorter downtime:** what a pre-backup step paused or stopped for a consistent copy (a container, a VM) is
+    started again right after the snapshot, not after the whole backup. The snapshot already holds it, so the app is
+    down for seconds instead of the length of the upload.
+  - Only each folder itself is shown from the snapshot, never its whole dataset: a repository or cache next to the
+    folder on the same dataset stays writable. `/` itself can't be shown from a snapshot and is refused, as is a
+    folder holding restic's cache or temporary files. Two runs of one plan at once (a manual one next to the
+    timer's) leave each other's snapshots alone.
+  - When a snapshot can't be taken at a run (a folder not on ZFS, another kind of disk mounted inside), the live
+    files are backed up as before and the alert says why. If a snapshot is taken but can't be shown, nothing is
+    backed up from it: never the live files under a "from a snapshot" label.
+  - A run that's killed halfway leaves its snapshot; the plan's next run removes it first.
+  - The Doctor suggests it (💡) for plans whose folders are all on ZFS. It's off by default, and a plan without it
+    gets exactly the script it had (nothing to rewrite).
+  - ZFS only for now; root one-way syncs come next, Btrfs after that. Your own restic, Borg, Kopia and tar jobs run as
+    you, and snapshots need root.
+- Tested for real in CI on throw-away ZFS datasets three levels deep: a change made during the backup isn't in it,
+  nested datasets' files are backed up at their usual paths, restores give the snapshot's content, nothing is left
+  behind (also after a `kill -9`), and a folder not on ZFS or an ext4 disk inside is refused. A plan's own script
+  backs up from a snapshot both at its container path and at its real folders, and starts what a pre-backup step
+  paused right after the snapshot. A repository next to the folder on the same dataset stays writable, and two
+  folders of one dataset come from its one snapshot. Two reviews found six problems first, all fixed.
+- docs/BACKUP_OPTIONS.md describes it as released.
+
 ### 2026.12.10.212
 
 - **Imported Backrest plans now back up nested filesystems inside their folders.** A plan that backs up a folder at
@@ -615,33 +650,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
 - Settings format 23: existing syncs are offered a one-time rewrite so they get the first two fixes.
 - Test infrastructure: the Immich database check waits up to 3 minutes for its container (a slow CI machine
   timed out at 90 seconds once; nothing in the app changed).
-
-### 2026.12.10.208
-
-More two-way sync fixes.
-- **A first two-way sync never overwrites newer files with an old copy.** It kept the "newer" file by time, and an
-  old copy brought over from a USB stick gets a fresh time, so it could replace the newest version on every
-  computer, with no warning. Now, when both sides already hold files that differ, a two-way baseline is held:
-  nothing is changed, the differing files are listed in its log, and you decide in backupmanager. That covers the
-  first sync and the rebuilds the script starts by itself after its saved state was lost. A rebuild only because you
-  changed how files are compared or what's left out works as before. Content is compared
-  by checksum, or by size and time where the two sides share no checksum. A comparison that fails changes nothing. Approving keeps the newer
-  copy of each and puts the other aside in `.backupmanager-kept` (30 days). Sides that match go through as before.
-  (A first version made "the destination" win. The review showed either side can be the old copy, so nothing is
-  guessed now.)
-- **Editors' lock and swap files aren't synced:** `~$report.docx`, `.~lock.report.odt#`, `.notes.txt.swp`, Emacs's
-  `.#file`, `*.crdownload`, `*.partial`. Synced, they made the document look "locked by someone else" on the other
-  computer. They no longer start a live sync's run either. (A real file named like that, e.g. `~$notes.txt`, isn't
-  synced any more either: rename it.) On an existing sync, the first run after this update may find those files
-  "deleted"; if that trips rclone's "too many deletes" stop, the baseline is rebuilt once, which deletes nothing.
-- **Conflict copies keep their type:** `report.conflict1.docx` instead of `report.docx.conflict1`, so they still
-  open in the right app.
-- **No more false "changed on both sides" alerts.** The newest rclone describes identical files a second way, and
-  that wasn't recognised.
-- **Closing the app can't raise an error from a late background result,** anywhere. When the app is already closing
-  there's simply nothing to show it in. Seen once more in CI.
-- (The settings format stays 22: the first-sync hold matters for a sync's first run, which always uses a freshly
-  written script. Existing syncs get the rest the next time they're saved.)
 <!-- recent-changes:end -->
 
 ## License

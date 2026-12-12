@@ -16,6 +16,7 @@ lib/14_sync_jobs.py	# --- SYNC JOBS: one script per job, run manually, in real t
 lib/15_markers_breadcrumbs.py	# --- .sync MARKER IDENTITY ---
 lib/16_restic_scripts.py	# --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
 lib/17_snapshots_engines.py	# --- SNAPSHOTS, EXTRA BACKUP ENGINES (BORG / KOPIA / TAR), CLONEZILLA & DISCOVERY ---
+lib/17b_snapshot_view.py	# ── Backing up from a snapshot (ZFS): every file from the same moment ───────────────────────────────────────────
 lib/18_ssh_remote_systems.py	# --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
 lib/18b_ssh_keys.py	# ── SSH keys: best practice checks and revoking a key on a host ───────────────────────────────────────────────
 lib/19_discovery_snapshot_schedules.py	# --- DISCOVERY OF EXISTING BACKUPS ON REMOTES / PATHS ---

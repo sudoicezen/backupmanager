@@ -1286,6 +1286,14 @@ def doctor_checks(state: dict) -> list[dict]:
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
             add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
                 "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
+    for j in state.get("backrest_jobs", []):    # 💡 from a snapshot: offered where it would work (ZFS), never nagged
+        if j.get("snap_view") or j.get("disabled"):
+            continue
+        live = list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d)))
+        if live and not snapview_problem(live, [d.get("uri", "") for d in br_dests(j)]):
+            add("ℹ️", "backrest", j, "💡 its folders are on ZFS: it could back up from a snapshot — every file from one "
+                "moment (a database and the files it points to always match), apps keep running",
+                "Enter on the plan › ✏️ Edit › tick 📸 Back up from a snapshot", "")
     if has_job_files(state) and int(state.get("settings_format") or 0) < SETTINGS_FORMAT:
         out.append({"sev": "⚠️", "job": "Everything", "problem": "job files written by an older backupmanager — fixes "
                     "since then don't reach them", "fix": "Rewrite All Job Files (your jobs and backups stay as they "

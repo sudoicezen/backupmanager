@@ -19,6 +19,12 @@
              "value": ", ".join(job.get("excludes", []))},
             *alert_fields(self.state, job, "this plan"),
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
+            {"kind": "checkbox", "id": "snap_view", "value": bool(job.get("snap_view")),
+             "label": "📸 Back up from a snapshot (ZFS) — every file from one moment, apps keep running"},
+            {"kind": "note", "value": "[dim]A snapshot of each folder (and every dataset inside it) is taken after the "
+                                      "pre-backup steps, backed up at the usual paths, then removed. Database dumps "
+                                      "stay the best copy of a database. If a snapshot can't be taken, the live files "
+                                      "are backed up and the alert says why.[/dim]"},
             {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
              "label": "🔓 Always remove stale locks before each backup and prune — on every destination"},
         ]
@@ -45,6 +51,12 @@
                 g = path_guard(m["container"])
                 if g and m["container"] not in ("/mnt", "/srv", "/media", "/opt"):
                     return f"{m['container']}: {g}."
+            if v.get("snap_view") and not job.get("snap_view"):
+                live = list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(
+                    {**d, "maps": [{"host": x["host"], "snap": x["container"]} for x in maps]} if d is job else d)))
+                why = snapview_problem(live, [d.get("uri", "") for d in br_dests(job)])
+                if why:
+                    return f"📸 Not from a snapshot: {why}."
             return None
 
         def go(v: dict | None) -> None:
@@ -60,6 +72,7 @@
             job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
             apply_alert_values(job, v)
             job["prune_weekly"] = bool(v["prune"])
+            job["snap_view"] = bool(v.get("snap_view"))
             if len(br_dests(job)) > 1:
                 for i, d in enumerate(br_dests(job)):
                     d["disabled"] = not v.get(f"dest{i}")

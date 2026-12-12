@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.212"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.213"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -4099,12 +4099,41 @@ def br_script(job: dict) -> str:
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
                   'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
-                  '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
+                  '        ' + ('$VIEWRUN ' if job.get("snap_view") else '') + 'restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
                   '    fi')
     where = ", ".join(br_live_paths(job) if real else (job.get("paths") or []))
+    view_start = view_end = ""
+    if job.get("snap_view"):
+        # (📸 from a snapshot: after the pre-backup steps — a database dump is IN the snapshot — every folder of every
+        # destination frozen at one moment; when it can't be, the live files are backed up and the alert says why)
+        live = list(dict.fromkeys(p for d in dests for p in br_live_paths(d)))
+        view_start = ('\nVIEWRUN=""\nif [ -z "$DRY" ]; then\n'
+                      '    if bm_view_start ' + q(snapview_tag("backrest", job["name"])) + ' ' + " ".join(q(x) for x in live) + '; then\n'
+                      # (chained: the pre-backup steps' own EXIT trap — what starts paused containers again — still runs)
+                      '        _bm_view_prev() { _BM_VIEW_PREV=$1; }; _BM_VIEW_PREV=""; _BM_T="$(trap -p EXIT)"\n'
+                      '        [[ -n "$_BM_T" ]] && eval "_bm_view_prev ${_BM_T#trap -- }"\n'
+                      '        trap \'bm_view_end; [[ -n "$_BM_VIEW_PREV" ]] && eval "$_BM_VIEW_PREV"\' EXIT; VIEWRUN=bm_view_run\n'
+                      '        echo "📸 Backing up from a snapshot taken at $(date +%H:%M:%S) (every folder from that moment)$BM_VIEW_NOTE"\n'
+                      # (what a pre-backup step paused for a consistent copy is started again NOW: the snapshot holds it —
+                      # seconds of downtime instead of the whole backup)
+                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" || -s "${PRE_HOOK%.pre.sh}.after" ]]; then\n'
+                      '            echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
+                      '            bm_resume_containers "${PRE_HOOK%.pre.sh}.resume"\n'
+                      '            if [[ -s "${PRE_HOOK%.pre.sh}.after" ]]; then bash "${PRE_HOOK%.pre.sh}.after" >>"${RUN_LOG:-/dev/null}" 2>&1; rm -f "${PRE_HOOK%.pre.sh}.after"; fi\n'
+                      '        fi\n'
+                      '    else\n'
+                      '        echo "⚠️ No snapshot this time ($BM_VIEW_WHY) - the live files are backed up instead"\n'
+                      '        echo "⚠️ not from a snapshot this time: $BM_VIEW_WHY (the live files were backed up)" >> "$RES"\n'
+                      '        WARNED=1\n'
+                      '    fi\n'
+                      'fi')
+        view_end = ('\nif [[ -n "${BM_VIEW_TAG:-}" ]]; then bm_view_end\n'
+                    '    if [[ -n "${_BM_VIEW_PREV:-}" ]]; then trap -- "$_BM_VIEW_PREV" EXIT; else trap - EXIT; fi\nfi')
+    view_inner = ('    if [ -n "${BM_VIEW_TAG:-}" ]; then bm_view_mounts || exit 97; fi   # (from a snapshot: shown before '
+                  'the folders)\n') if job.get("snap_view") else ""
     return f"""#!/usr/bin/env bash
 # backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
 # Same repository, password, host name and tags as Backrest, and the same snapshot paths: the real
@@ -4115,7 +4144,7 @@ def br_script(job: dict) -> str:
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
 {NET_MOUNTS_BASH}
-{WHY_BASH}
+{WHY_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}
 # a login in a repository address (rest:https://user:PASSWORD@host/…) never goes into a result line or an alert
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
@@ -4156,7 +4185,7 @@ bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / 
 }}
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
-{mounts}
+{view_inner}{mounts}
     use_dest "${{3:-0}}"
     NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this computer's files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${{PATHS[@]}}")
     while IFS= read -r M; do echo "    left out (a system / temporary filesystem, an automount point or someone's own FUSE mount): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_inner_skip "${{PATHS[@]}}")
@@ -4191,7 +4220,7 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
-RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert
+RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$D"
@@ -4246,7 +4275,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     exit $RES_RC
   )
   case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; esac
-done
+done{view_end}
 ALL=$(cat "$RES"); rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0
 if [ $FAILED -gt 0 ]; then
@@ -14046,6 +14075,174 @@ def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool =
     return "skipped", ""
 
 
+# ── Backing up from a snapshot (ZFS): every file from the same moment ───────────────────────────────────────────
+# A backup reads files one by one while they change; a big one takes minutes or hours, so a folder reorganised or a
+# database written meanwhile ends up half before, half after. With this, a root job first takes ONE atomic ZFS
+# snapshot of the dataset holding each folder AND every dataset nested inside it (a snapshot of the outer one shows
+# the inner ones as empty folders), then runs only the backup command in a private mount namespace where each
+# snapshot is mounted read-only at its dataset's usual path — so restic sees /home/alex/data as always (same paths:
+# same retention series, same parent snapshot, same restores). The snapshots are destroyed afterwards; a run killed
+# half-way leaves its snapshot, which the job's next run removes first. Anything that can't be covered (another kind
+# of disk mounted inside, a folder not on ZFS, a destination inside the folder) is refused with the reason — never a
+# backup of empty folders. Pre-backup steps (database dumps) run BEFORE the snapshot, on the live files, so the dump
+# is in it. Only for jobs root runs: making and mounting snapshots needs root.
+
+SNAPVIEW_BASH = r"""
+# bm_view_start TAG FOLDER… — snapshot every ZFS dataset the folders need, at one moment. Sets BM_VIEW_LIST (a file:
+# "dataset<TAB>where to show it<TAB>the folder inside the snapshot" per line, parents first: a folder is shown as ITS
+# part of its dataset's snapshot — never the whole dataset, which may hold the repository or a cache) and BM_VIEW_TAG; returns 1 with the reason in BM_VIEW_WHY when it
+# can't. Call it directly — NOT in $( ): what it sets must reach the backup and the clean-up.
+_bm_view_start() {
+    local TAG="$1"; shift
+    BM_VIEW_WHY=""; BM_VIEW_TAG=""
+    local S FS DS MP L C N M T SNAPS=() OLD
+    command -v zfs >/dev/null 2>&1 || { BM_VIEW_WHY="zfs isn't installed"; return 1; }
+    BM_VIEW_LIST=$(mktemp) || { BM_VIEW_WHY="no temporary file"; return 1; }
+    chmod 600 "$BM_VIEW_LIST"
+    for S in "$@"; do
+        S=$(realpath -m -- "$S"); S="${S%/}"
+        [[ -d "$S" ]] || { BM_VIEW_WHY="$S isn't there"; return 1; }
+        FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null)
+        MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null)
+        [[ "$FS" == zfs ]] || { BM_VIEW_WHY="$S isn't on ZFS (it's on ${FS:-?})"; return 1; }
+        [[ "$S" != / ]] || { BM_VIEW_WHY="the whole computer (/) can't be shown from a snapshot"; return 1; }
+        L="${S#"${MP%/}"}"; L="${L#/}"
+        printf '%s\t%s\t%s\n' "$DS" "$S" "$L" >> "$BM_VIEW_LIST"
+        # every dataset mounted inside the folder: snapshotted too (else it'd be an empty folder in the view)
+        while IFS=$'\t' read -r N M T; do
+            [[ "$T" == yes && "$M" == "$S"/* ]] && printf '%s\t%s\t\n' "$N" "$M" >> "$BM_VIEW_LIST"
+        done < <(zfs list -H -r -o name,mountpoint,mounted "$DS" 2>/dev/null)
+        # anything ELSE mounted inside (another disk, a Btrfs volume): can't be frozen with it — refused, not skipped.
+        # (network / system / temporary mounts are no files of yours: the backup leaves those out anyway)
+        while read -r M T; do
+            M=$(printf '%b' "$M")
+            [[ "$M" == "$S"/* ]] || continue
+            case "$T" in
+                zfs) grep -qxF "$M" < <(cut -f2 "$BM_VIEW_LIST") || { BM_VIEW_WHY="the ZFS dataset at $M isn't part of $DS's pool tree - can't be frozen with it"; return 1; } ;;
+                ext2|ext3|ext4|xfs|btrfs|f2fs|vfat|exfat|ntfs|ntfs3|fuseblk|jfs|reiserfs|bcachefs)
+                    BM_VIEW_WHY="$M ($T) is mounted inside $S and isn't ZFS - it can't be frozen at the same moment"; return 1 ;;
+            esac
+        done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
+    done
+    sort -u -t $'\t' -k2,2 "$BM_VIEW_LIST" | awk -F'\t' '{ print length($2) "\t" $0 }' | sort -n -k1,1 | cut -f2- > "$BM_VIEW_LIST.s" \
+        && mv -f "$BM_VIEW_LIST.s" "$BM_VIEW_LIST"
+    # this job's leftovers (a run killed half-way): removed first — its own snapshots only, by their name
+    while IFS= read -r OLD; do
+        # (a run of this job that's still going — a manual run next to the timer's — keeps its snapshot: the name
+        # ends in its process number)
+        kill -0 "${OLD##*-}" 2>/dev/null && continue
+        zfs destroy "$OLD" 2>/dev/null && echo "    removed a leftover snapshot: $OLD" >&2
+    done < <(zfs list -H -t snapshot -o name 2>/dev/null | grep -F "@$TAG-")
+    BM_VIEW_TAG="$TAG-$(date +%Y%m%d-%H%M%S)-$BASHPID"   # (this very process: a run still going keeps its snapshot)
+    BM_VIEW_STAGE=$(mktemp -d) || { BM_VIEW_WHY="no staging folder"; return 1; }
+    # one command per pool: every dataset of a pool frozen at the SAME moment (zfs snapshot of several datasets is
+    # atomic within a pool; two pools are taken one right after the other — said in the log)
+    local P POOLS=()
+    while IFS=$'\t' read -r N M L; do
+        [[ " ${SNAPS[*]} " == *" $N@$BM_VIEW_TAG "* ]] || SNAPS+=("$N@$BM_VIEW_TAG")
+    done < "$BM_VIEW_LIST"
+    mapfile -t POOLS < <(printf '%s\n' "${SNAPS[@]}" | cut -d/ -f1 | cut -d@ -f1 | sort -u)
+    BM_VIEW_NOTE=""; (( ${#POOLS[@]} > 1 )) && BM_VIEW_NOTE=" - ${#POOLS[@]} pools, each frozen at its own moment, a moment apart"
+    local PS
+    for P in "${POOLS[@]}"; do
+        mapfile -t PS < <(printf '%s\n' "${SNAPS[@]}" | awk -v p="$P" 'index($0, p "/") == 1 || index($0, p "@") == 1')
+        C=$(zfs snapshot "${PS[@]}" 2>&1) || {
+            BM_VIEW_WHY="zfs snapshot failed: $C"
+            printf '%s\n' "${SNAPS[@]}" | while read -r X; do zfs destroy "$X" 2>/dev/null; done
+            BM_VIEW_TAG=""; return 1; }
+    done
+    export BM_VIEW_TAG BM_VIEW_LIST BM_VIEW_STAGE BM_VIEW_NOTE
+    return 0
+}
+
+# bm_view_run CMD… — CMD in a private mount namespace where every snapshot is shown (read-only) at its dataset's
+# usual path, parents first. Not one mount fails quietly: then nothing runs (never a backup of the live or of
+# half-shown folders).
+bm_view_start() {
+    _bm_view_start "$@" && return 0
+    rm -f "${BM_VIEW_LIST:-}"; BM_VIEW_LIST=""; BM_VIEW_TAG=""
+    [[ -d "${BM_VIEW_STAGE:-}" ]] && rm -rf --one-file-system -- "$BM_VIEW_STAGE"; BM_VIEW_STAGE=""
+    return 1
+}
+
+bm_view_mounts() {   # inside a private mount namespace: every snapshot at its dataset's usual path, parents first
+    # (nothing is shown unless EVERY snapshot is: never a "from a snapshot" backup of the live files)
+    [ -n "${BM_VIEW_TAG:-}" ] && [ -s "${BM_VIEW_LIST:-}" ] || { echo "The snapshot view wasn't set up - nothing was backed up." >&2; return 97; }
+    [ -d "${BM_VIEW_STAGE:-}" ] || { echo "The snapshot view has no staging folder - nothing was backed up." >&2; return 97; }
+    local N M L NM=0 D
+    declare -A SEEN=()
+    while IFS=$'\t' read -r N M L; do
+        # (ZFS won't mount over a folder that isn't empty: the snapshot goes on an empty staging folder, then its part
+        # for this folder is laid over the folder with a bind mount — both only in this private view)
+        # (two folders of one dataset: its snapshot is mounted once, each folder bound from it)
+        D="${SEEN[$N]:-}"
+        if [ -z "$D" ]; then
+            NM=$((NM + 1)); D="$BM_VIEW_STAGE/$NM"; mkdir -p "$D"
+            mount -t zfs -o ro "$N@$BM_VIEW_TAG" "$D" || { echo "Couldn't show the snapshot of $N - nothing was backed up." >&2; return 97; }
+            SEEN[$N]="$D"
+        fi
+        [ -d "$D/$L" ] && mount --bind "$D/$L" "$M" \
+            || { echo "Couldn't show the snapshot of $N at $M - nothing was backed up." >&2; return 97; }
+    done < "$BM_VIEW_LIST" || { echo "The snapshot list couldn't be read - nothing was backed up." >&2; return 97; }
+    [ "$NM" -gt 0 ] || { echo "No snapshot was shown - nothing was backed up." >&2; return 97; }
+    return 0
+}
+BM_VIEW_INNER="$(declare -f bm_view_mounts)
+bm_view_mounts || exit 97
+exec \"\$@\""
+bm_view_run() {
+    unshare --mount --propagation private -- bash -c "$BM_VIEW_INNER" bm-view "$@"
+}
+
+# bm_view_end — the snapshots are destroyed (this run's only)
+bm_view_end() {
+    local N M
+    [[ -n "${BM_VIEW_TAG:-}" && -f "${BM_VIEW_LIST:-}" ]] || return 0
+    while IFS=$'\t' read -r N M L; do
+        zfs list -H -o name "$N@$BM_VIEW_TAG" >/dev/null 2>&1 || continue      # (two folders of one dataset: once)
+        zfs destroy "$N@$BM_VIEW_TAG" 2>/dev/null || echo "    ⚠️ couldn't remove the snapshot $N@$BM_VIEW_TAG (the next run removes it)" >&2
+    done < "$BM_VIEW_LIST"
+    rm -f "$BM_VIEW_LIST"; BM_VIEW_TAG=""
+    # (the staging folders were mounted only inside the view, which is gone: here they're empty folders)
+    [[ -d "${BM_VIEW_STAGE:-}" ]] && find "$BM_VIEW_STAGE" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null
+    rmdir "${BM_VIEW_STAGE:-/nonexistent}" 2>/dev/null; BM_VIEW_STAGE=""
+}
+"""
+
+
+def snapview_tag(kind: str, name: str) -> str:
+    """The snapshots' name for one job: bm-view-<kind>-<a short hash> (its leftovers are found by it)."""
+    import hashlib
+    return f"bm-view-{kind}-{hashlib.sha256(name.encode()).hexdigest()[:10]}"
+
+
+def snapview_problem(paths: list[str], dest_paths: list[str] | None = None) -> str | None:
+    """Why these folders can't be backed up from a snapshot (None: they can) — checked when it's switched on; the
+    script checks again at each run (and then backs up the live files, saying why)."""
+    if not shutil.which("zfs"):
+        return "ZFS isn't installed here (only ZFS for now — Btrfs comes later)"
+    if not paths:
+        return "the plan has no folders"
+    for p in paths:
+        try:
+            fs = subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "--target", p], capture_output=True, text=True,
+                                timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            fs = ""
+        if fs != "zfs":
+            return f"{p} isn't on ZFS (it's on {fs or '?'}) — only ZFS for now (Btrfs comes later)"
+    for p in paths:
+        rp = os.path.realpath(p)
+        if rp == "/":
+            return "the whole computer (/) can't be shown from a snapshot"
+        for inside in ("/var/cache/backupmanager", os.environ.get("TMPDIR") or "/tmp"):
+            if (inside.rstrip("/") + "/").startswith(rp.rstrip("/") + "/"):
+                return f"{inside} (restic's cache or temporary files) is inside {p} — in the snapshot it's read-only"
+    for d in dest_paths or []:
+        if d.startswith("/") and any((os.path.realpath(d) + "/").startswith(os.path.realpath(p).rstrip("/") + "/")
+                                     for p in paths):
+            return f"the backup goes to {d}, inside a folder it backs up — in the snapshot that's read-only"
+    return None
 # --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
 NETSCAN_MAX_HOSTS = 4096
 CUSTOM_CHOICE = "__custom__"
@@ -20613,12 +20810,17 @@ uploading anything again** and without losing history.
 
 **Why the same paths matter:** Backrest ran inside a container, so its snapshots contain paths like
 `/sonarr`. The job shows your real folders at exactly those paths (read-only bind mounts in a private
-mount namespace that only the backup sees and that disappears when it ends). restic then finds Backrest's
+mount namespace that only the backup sees and that disappears when it ends; recursive, so datasets or disks mounted
+inside a folder come along). restic then finds Backrest's
 last snapshot as the parent and only reads and uploads what changed; retention keeps treating old and new
 snapshots as one series. The empty mount-point folders (e.g. `/sonarr`) stay behind on your system.
 
 - Secrets are stored root-only in `/etc/backupmanager/backrest/`; logs in `/var/log/backupmanager/`.
 - Retention runs after each backup (`forget` for the plan's tag), and `prune` once a week (Sunday).
+- **📸 Back up from a snapshot (ZFS)** — ✏️ Edit the plan and tick it: each folder (and every dataset nested inside)
+  is snapshotted at one moment (per pool) after the pre-backup steps, backed up at its usual paths, then removed;
+  apps keep running, and what a step paused is started again right after the snapshot. If a snapshot can't be taken, the live files are backed up and the alert says why. More in
+  docs/BACKUP_OPTIONS.md.
 - **Turn the plans off in Backrest** (or stop its container) once you've migrated, or both will back up.
 - **♻️ Restore…** restores a snapshot into a folder you choose (paths inside keep Backrest's names, e.g.
   `<folder>/sonarr/…`).
@@ -34904,6 +35106,14 @@ def doctor_checks(state: dict) -> list[dict]:
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
             add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
                 "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
+    for j in state.get("backrest_jobs", []):    # 💡 from a snapshot: offered where it would work (ZFS), never nagged
+        if j.get("snap_view") or j.get("disabled"):
+            continue
+        live = list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d)))
+        if live and not snapview_problem(live, [d.get("uri", "") for d in br_dests(j)]):
+            add("ℹ️", "backrest", j, "💡 its folders are on ZFS: it could back up from a snapshot — every file from one "
+                "moment (a database and the files it points to always match), apps keep running",
+                "Enter on the plan › ✏️ Edit › tick 📸 Back up from a snapshot", "")
     if has_job_files(state) and int(state.get("settings_format") or 0) < SETTINGS_FORMAT:
         out.append({"sev": "⚠️", "job": "Everything", "problem": "job files written by an older backupmanager — fixes "
                     "since then don't reach them", "fix": "Rewrite All Job Files (your jobs and backups stay as they "
@@ -52041,6 +52251,12 @@ class BackupManagerApp(App):
              "value": ", ".join(job.get("excludes", []))},
             *alert_fields(self.state, job, "this plan"),
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
+            {"kind": "checkbox", "id": "snap_view", "value": bool(job.get("snap_view")),
+             "label": "📸 Back up from a snapshot (ZFS) — every file from one moment, apps keep running"},
+            {"kind": "note", "value": "[dim]A snapshot of each folder (and every dataset inside it) is taken after the "
+                                      "pre-backup steps, backed up at the usual paths, then removed. Database dumps "
+                                      "stay the best copy of a database. If a snapshot can't be taken, the live files "
+                                      "are backed up and the alert says why.[/dim]"},
             {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
              "label": "🔓 Always remove stale locks before each backup and prune — on every destination"},
         ]
@@ -52067,6 +52283,12 @@ class BackupManagerApp(App):
                 g = path_guard(m["container"])
                 if g and m["container"] not in ("/mnt", "/srv", "/media", "/opt"):
                     return f"{m['container']}: {g}."
+            if v.get("snap_view") and not job.get("snap_view"):
+                live = list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(
+                    {**d, "maps": [{"host": x["host"], "snap": x["container"]} for x in maps]} if d is job else d)))
+                why = snapview_problem(live, [d.get("uri", "") for d in br_dests(job)])
+                if why:
+                    return f"📸 Not from a snapshot: {why}."
             return None
 
         def go(v: dict | None) -> None:
@@ -52082,6 +52304,7 @@ class BackupManagerApp(App):
             job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
             apply_alert_values(job, v)
             job["prune_weekly"] = bool(v["prune"])
+            job["snap_view"] = bool(v.get("snap_view"))
             if len(br_dests(job)) > 1:
                 for i, d in enumerate(br_dests(job)):
                     d["disabled"] = not v.get(f"dest{i}")

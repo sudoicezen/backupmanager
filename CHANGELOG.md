@@ -4,6 +4,41 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.213
+
+- **📸 Back up from a snapshot (ZFS), for Backrest plans.** A backup reads files one by one while they keep changing,
+  so a big one can capture a folder half-reorganised, or an app's database and the files it points to from
+  different moments. With this on (✏️ Edit the plan › 📸), the plan first takes a ZFS snapshot of each folder: an
+  instant, read-only copy of every file at one moment. That includes every dataset nested inside, frozen in the
+  same atomic `zfs snapshot` (per pool: folders on two pools are taken one right after the other, and the log says
+  so). The plan backs up from it, then removes it. Apps keep running.
+  - The backup sees the snapshot at the usual paths (in a private view only the backup sees), so restic records
+    `/home/alex/data/...` as always: the same retention series, the same parent snapshot, the same restores.
+  - The snapshot is taken after the pre-backup steps, so a database dump is in it. A dump is still the best copy of
+    a database; the snapshot gives everything else one moment.
+  - **Shorter downtime:** what a pre-backup step paused or stopped for a consistent copy (a container, a VM) is
+    started again right after the snapshot, not after the whole backup. The snapshot already holds it, so the app is
+    down for seconds instead of the length of the upload.
+  - Only each folder itself is shown from the snapshot, never its whole dataset: a repository or cache next to the
+    folder on the same dataset stays writable. `/` itself can't be shown from a snapshot and is refused, as is a
+    folder holding restic's cache or temporary files. Two runs of one plan at once (a manual one next to the
+    timer's) leave each other's snapshots alone.
+  - When a snapshot can't be taken at a run (a folder not on ZFS, another kind of disk mounted inside), the live
+    files are backed up as before and the alert says why. If a snapshot is taken but can't be shown, nothing is
+    backed up from it: never the live files under a "from a snapshot" label.
+  - A run that's killed halfway leaves its snapshot; the plan's next run removes it first.
+  - The Doctor suggests it (💡) for plans whose folders are all on ZFS. It's off by default, and a plan without it
+    gets exactly the script it had (nothing to rewrite).
+  - ZFS only for now; root one-way syncs come next, Btrfs after that. Your own restic, Borg, Kopia and tar jobs run as
+    you, and snapshots need root.
+- Tested for real in CI on throw-away ZFS datasets three levels deep: a change made during the backup isn't in it,
+  nested datasets' files are backed up at their usual paths, restores give the snapshot's content, nothing is left
+  behind (also after a `kill -9`), and a folder not on ZFS or an ext4 disk inside is refused. A plan's own script
+  backs up from a snapshot both at its container path and at its real folders, and starts what a pre-backup step
+  paused right after the snapshot. A repository next to the folder on the same dataset stays writable, and two
+  folders of one dataset come from its one snapshot. Two reviews found six problems first, all fixed.
+- docs/BACKUP_OPTIONS.md describes it as released.
+
 ### 2026.12.10.212
 
 - **Imported Backrest plans now back up nested filesystems inside their folders.** A plan that backs up a folder at

@@ -249,10 +249,131 @@ PYEOF
         || { bad "plan: the nested dataset was backed up empty"; sed 's/^/      /' "$WORK/plan.log" | tail -n 15; }
     [[ ! -e /bmchk-plan ]] || [[ -z "$(ls -A /bmchk-plan 2>/dev/null)" ]] && ok "plan: nothing shows at the container path outside the backup" \
         || bad "plan: the container path is still mounted outside the backup"
+    # 📸 the same plan from a snapshot (2026.12.10.213) — at its container path, and switched to its real folders
+    for MODE in maps real; do
+        HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$WORK" "$MODE" <<'PYEOF'
+import importlib.util, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
+work, mode = sys.argv[2], sys.argv[3]
+sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
+job = {"name": "bmchk", "plan_id": "bmchk", "uri": f"{work}/repo", "env": {}, "rclone_conf": "",
+       "paths": ["/bmchk-plan"], "maps": [{"host": f"{work}/plan", "snap": "/bmchk-plan"}], "tags": ["plan:bmchk"],
+       "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [], "retention": {}, "host": "bmchk", "webhook": "",
+       "snap_view": True, "real_paths": mode == "real"}
+open(f"{work}/plan.sh", "w").write(bm.br_script(job))
+PYEOF
+        sed -i -e "s|/etc/backupmanager|$WORK/etc|g" -e "s|/var/log/backupmanager|$WORK/log|g" \
+               -e "s|/var/cache/backupmanager|$WORK/cache|g" -e "s|/var/lib/backupmanager|$WORK/varlib|g" "$WORK/plan.sh"
+        chmod 700 "$WORK/plan.sh"
+        echo "v-$MODE" > "$WORK/plan/nested/inner.txt"
+        # (a pre-backup step paused something: its "start it again" runs when the script ends — 📸 on or not)
+        rm -f "$WORK/resumed"; printf -- '-c bash touch %s/resumed\n' "$WORK" > "$WORK/etc/backrest/bmchk.resume"
+        bash "$WORK/plan.sh" > "$WORK/plan.log" 2>&1
+        [[ -f "$WORK/resumed" ]] && grep -q "started again now - the snapshot holds it" "$WORK/plan.log" \
+            && ok "plan from a snapshot ($MODE): what a pre-backup step paused is started again right after the snapshot" \
+            || { bad "plan from a snapshot ($MODE): the pre-backup steps' 'start again' didn't run"; tail -n 8 "$WORK/plan.log" | sed 's/^/      /'; }
+        WANT=$([[ $MODE == maps ]] && echo /bmchk-plan || echo "$WORK/plan")
+        grep -q "📸 Backing up from a snapshot" "$WORK/plan.log" && \
+            [[ "$(RESTIC_PASSWORD_FILE="$WORK/etc/backrest/bmchk.pass" restic -r "$WORK/repo" dump latest "$WANT/nested/inner.txt" 2>/dev/null)" == "v-$MODE" ]] \
+            && ok "plan from a snapshot ($MODE): nested dataset's file backed up at $WANT" \
+            || { bad "plan from a snapshot ($MODE)"; sed 's/^/      /' "$WORK/plan.log" | tail -n 15; }
+        [[ -z "$(zfs list -H -t snapshot -o name | grep -F '@bm-view-backrest-')" ]] && ok "plan from a snapshot ($MODE): no snapshot left" \
+            || bad "plan from a snapshot ($MODE): snapshots left"
+    done
     rmdir /bmchk-plan 2>/dev/null || true
     zfs destroy -r "$P1/plan"
 else
     echo; echo "--- Backrest plan, nested dataset: skipped (needs zfs, restic and the test pool) ---"
+fi
+
+# --- Backing up from a snapshot (2026.12.10.213): every file from one moment, nested datasets included, the usual
+# paths, nothing left behind — the app's own bash, on throw-away datasets three levels deep ---
+if command -v zfs >/dev/null 2>&1 && zpool list -H "$P1" >/dev/null 2>&1; then
+    echo; echo "--- Backing up from a snapshot (ZFS) ---"
+    HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$WORK" <<'PYEOF'
+import importlib.util, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
+work = sys.argv[2]
+sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
+open(f"{work}/view.sh", "w").write(bm.SNAPVIEW_BASH)
+PYEOF
+    zfs create -o mountpoint="$WORK/sv" "$P1/sv" && zfs create "$P1/sv/a" && zfs create "$P1/sv/a/b"
+    echo before > "$WORK/sv/top.txt"; echo before > "$WORK/sv/a/mid.txt"; echo before > "$WORK/sv/a/b/deep.txt"
+    VT=bm-view-chk
+    (   . "$WORK/view.sh"
+        bm_view_start "$VT" "$WORK/sv" || { echo "START-FAILED: $BM_VIEW_WHY" > "$WORK/view.out"; exit 1; }
+        echo after > "$WORK/sv/top.txt"; echo after > "$WORK/sv/a/b/deep.txt"     # (changed while the backup runs)
+        bm_view_run bash -c 'cat "$1/top.txt" "$1/a/mid.txt" "$1/a/b/deep.txt"' _ "$WORK/sv" > "$WORK/view.out" 2>&1
+        echo "rc=$?" >> "$WORK/view.out"
+        if command -v restic >/dev/null 2>&1; then
+            echo test-only-pw > "$WORK/vpw"; RESTIC_PASSWORD_FILE="$WORK/vpw" restic init -r "$WORK/vrepo" >/dev/null 2>&1
+            RESTIC_PASSWORD_FILE="$WORK/vpw" bm_view_run restic -r "$WORK/vrepo" backup "$WORK/sv" >/dev/null 2>&1
+            RESTIC_PASSWORD_FILE="$WORK/vpw" restic -r "$WORK/vrepo" ls latest > "$WORK/vls" 2>/dev/null
+            RESTIC_PASSWORD_FILE="$WORK/vpw" restic -r "$WORK/vrepo" dump latest "$WORK/sv/a/b/deep.txt" > "$WORK/vdeep" 2>/dev/null
+        fi
+        bm_view_end
+    )
+    grep -q "START-FAILED" "$WORK/view.out" 2>/dev/null && { bad "snapshot view: couldn't start"; sed 's/^/      /' "$WORK/view.out"; }
+    [[ "$(head -n 3 "$WORK/view.out")" == $'before\nbefore\nbefore' ]] && ok "the backup sees every file as it was at the snapshot (changes made meanwhile aren't in it)" \
+        || { bad "snapshot view: wrong content"; sed 's/^/      /' "$WORK/view.out"; }
+    if [[ -f "$WORK/vls" ]]; then
+        grep -qx "$WORK/sv/a/b/deep.txt" "$WORK/vls" && ok "restic records the usual paths, the nested datasets' files included" \
+            || { bad "restic paths / nested files"; sed 's/^/      /' "$WORK/vls" | head; }
+        [[ "$(cat "$WORK/vdeep")" == before ]] && ok "restored content is the snapshot's" || bad "restored content: $(cat "$WORK/vdeep")"
+    fi
+    [[ "$(cat "$WORK/sv/a/b/deep.txt")" == after ]] && ok "the live files are untouched" || bad "live files changed"
+    [[ -z "$(zfs list -H -t snapshot -o name 2>/dev/null | grep -F "@$VT-")" ]] && ok "no snapshot is left behind" \
+        || bad "snapshots left: $(zfs list -H -t snapshot -o name | grep -F "@$VT-" | tr '\n' ' ')"
+    # the guard: a view that wasn't set up (no snapshot list) never runs the backup on the live files
+    R=$( . "$WORK/view.sh"; BM_VIEW_TAG=""; BM_VIEW_LIST=""; bm_view_run echo RAN-ON-LIVE 2>&1; echo "rc=$?" )
+    [[ "$R" != *RAN-ON-LIVE* && "$R" == *rc=97* ]] && ok "a view that wasn't set up runs nothing (exit 97)" || bad "ran without a view: $R"
+    # a run killed half-way leaves its snapshot: the next run removes it first
+    (   . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/sv" >/dev/null; kill -9 $BASHPID )
+    [[ -n "$(zfs list -H -t snapshot -o name | grep -F "@$VT-")" ]] && note "(a killed run left its snapshot, as expected)"
+    (   . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/sv" >/dev/null 2>&1; N=$(zfs list -H -t snapshot -o name | grep -cF "@$VT-"); bm_view_end; echo "$N" > "$WORK/vn" )
+    [[ "$(cat "$WORK/vn")" == 3 ]] && ok "a killed run's leftover is removed by the next run (only its own 3 snapshots then)" \
+        || bad "leftovers: $(cat "$WORK/vn") snapshots during the next run (want 3)"
+    [[ -z "$(zfs list -H -t snapshot -o name | grep -F "@$VT-")" ]] || bad "snapshots left after the second run"
+    # (review of .213) a folder INSIDE a dataset mounted above it, with the repository on that same dataset next to
+    # the folder: only the folder is shown from the snapshot — the repository stays writable, the backup works
+    if command -v restic >/dev/null 2>&1; then
+        zfs create -o mountpoint="$WORK/up" "$P1/up"; mkdir -p "$WORK/up/folder"; echo one > "$WORK/up/folder/f.txt"
+        echo test-only-pw > "$WORK/upw"; RESTIC_PASSWORD_FILE="$WORK/upw" restic init -r "$WORK/up/repo" >/dev/null 2>&1
+        (   . "$WORK/view.sh"
+            bm_view_start "$VT" "$WORK/up/folder" || { echo "START-FAILED $BM_VIEW_WHY"; exit 1; }
+            echo two > "$WORK/up/folder/f.txt"
+            RESTIC_PASSWORD_FILE="$WORK/upw" bm_view_run restic -r "$WORK/up/repo" backup "$WORK/up/folder" >/dev/null 2>&1
+            echo "rc=$?"; bm_view_end ) > "$WORK/up.out" 2>&1
+        [[ "$(RESTIC_PASSWORD_FILE="$WORK/upw" restic -r "$WORK/up/repo" dump latest "$WORK/up/folder/f.txt" 2>/dev/null)" == one ]] \
+            && ok "a folder inside a bigger dataset: only the folder is from the snapshot, the repository next to it stays writable" \
+            || { bad "folder inside a bigger dataset"; sed 's/^/      /' "$WORK/up.out"; }
+        # (two folders of ONE dataset: its snapshot is mounted once, each folder shown from it)
+        mkdir -p "$WORK/up/other"; echo uno > "$WORK/up/other/g.txt"
+        (   . "$WORK/view.sh"
+            bm_view_start "$VT" "$WORK/up/folder" "$WORK/up/other" || { echo "START-FAILED $BM_VIEW_WHY"; exit 1; }
+            echo dos > "$WORK/up/other/g.txt"
+            RESTIC_PASSWORD_FILE="$WORK/upw" bm_view_run restic -r "$WORK/up/repo" backup "$WORK/up/folder" "$WORK/up/other" >/dev/null 2>&1
+            echo "rc=$?"; bm_view_end ) > "$WORK/up2.out" 2>&1
+        [[ "$(RESTIC_PASSWORD_FILE="$WORK/upw" restic -r "$WORK/up/repo" dump latest "$WORK/up/other/g.txt" 2>/dev/null)" == uno ]] \
+            && ok "two folders of one dataset: both shown from its one snapshot" \
+            || { bad "two folders of one dataset"; sed 's/^/      /' "$WORK/up2.out"; }
+        [[ -z "$(zfs list -H -t snapshot -o name | grep -F "@$VT-")" ]] || bad "two folders of one dataset: snapshot left"
+        zfs destroy -r "$P1/up"
+    fi
+    # refused, never half-done: a folder not on ZFS, and another kind of disk mounted inside
+    mkdir -p "$WORK/plainfs"
+    R=$( . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/plainfs" && echo ACCEPTED; echo "$BM_VIEW_WHY" )
+    [[ "$R" != *ACCEPTED* && -n "$R" ]] && ok "refused: $R" || bad "a folder not on ZFS was accepted"
+    truncate -s 64M "$WORK/e4.img" && mkfs.ext4 -q -F "$WORK/e4.img" && mkdir -p "$WORK/sv/disk" && mount -o loop "$WORK/e4.img" "$WORK/sv/disk" && {
+        R=$( . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/sv" && echo ACCEPTED; echo "$BM_VIEW_WHY" )
+        [[ "$R" != *ACCEPTED* && -n "$R" ]] && ok "refused: $R" || bad "an ext4 disk inside was accepted"
+        umount "$WORK/sv/disk"; }
+    [[ -z "$(zfs list -H -t snapshot -o name | grep -F "@$VT-")" ]] || bad "a refused start left a snapshot"
+    zfs destroy -r "$P1/sv"
+else
+    echo; echo "--- Backing up from a snapshot: skipped (needs zfs and the test pool) ---"
 fi
 
 # --- 🏠 Back Up Someone Else Here is retired (.189): a guest left from .176–.188 can still be revoked — for real, on a

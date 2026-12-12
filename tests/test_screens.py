@@ -9589,3 +9589,40 @@ if " up -d" in " ".join(a) and os.path.exists("{tmp_path}/fail-up"):
     pg.stacks = [s5]
     pg.move_stack(s5)
     assert not said[-1][0] and "is a link" in said[-1][1] and moved.exists()
+
+
+def test_backrest_plan_from_a_snapshot_script_and_doctor(monkeypatch):
+    """Owner, 2026-12-12 (📸 back up from a ZFS snapshot): a plan with it on takes the snapshot after its pre-backup
+    steps, backs up inside the view (real folders) or shows the snapshots before its container-path mounts, removes
+    them after; when a snapshot can't be taken, the live files are backed up and the alert says why. A plan with it
+    off gets exactly the script it had (its old saved shape has no snap_view). The Doctor offers it where it works."""
+    import subprocess
+    base = {"name": "p", "plan_id": "p", "uri": "/srv/r", "env": {}, "rclone_conf": "", "paths": ["/data"],
+            "maps": [{"host": "/tank/data", "snap": "/data"}], "tags": ["plan:p"], "excludes": [], "iexcludes": [],
+            "flags": [], "repo_flags": [], "retention": {}, "host": "h", "webhook": ""}
+    off = BM.br_script(base)
+    assert "bm_view" not in off and "VIEWRUN" not in off
+    for real in (False, True):
+        t = BM.br_script({**base, "snap_view": True, "real_paths": real})
+        assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+        call = next(ln for ln in t.splitlines() if "if bm_view_start bm-view-backrest-" in ln)
+        assert "/tank/data" in call                                   # (the real folder is what's snapshotted)
+        assert "the live files are backed up instead" in t and "bm_view_end" in t
+        # (review of .213: the pre-backup steps' EXIT trap — what starts paused containers again — is chained, and put
+        # back afterwards; never replaced)
+        assert '_BM_T="$(trap -p EXIT)"' in t.split("if bm_view_start", 1)[1] and 'trap -- "$_BM_VIEW_PREV" EXIT' in t
+        # (second review: what a pre-backup step paused is started again right after the snapshot, not after the upload)
+        after = t.split("if bm_view_start", 1)[1]
+        assert after.index("bm_resume_containers") < after.index("else") and 'kill -0 "${OLD##*-}"' in t
+        # (both ways are in every script: a plan's merged destinations may read real folders or container paths)
+        assert "$VIEWRUN restic" in t and "bm_view_mounts || exit 97" in t
+        # (the snapshot comes AFTER the pre-backup steps: a database dump is in it)
+        assert t.index("bm_view_start bm-view") > t.index(".pre.sh")
+    monkeypatch.setattr(BM, "snapview_problem", lambda live, dests: None)
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (1, ""))
+    rows = [r for r in BM.doctor_checks({"backrest_jobs": [base]}) if "from a snapshot" in r["problem"]]
+    assert rows and "📸" in rows[0]["fix"]
+    assert not [r for r in BM.doctor_checks({"backrest_jobs": [{**base, "snap_view": True}]})
+                if "from a snapshot" in r["problem"]]
+    monkeypatch.setattr(BM, "snapview_problem", lambda live, dests: "not on ZFS")
+    assert not [r for r in BM.doctor_checks({"backrest_jobs": [base]}) if "from a snapshot" in r["problem"]]

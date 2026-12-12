@@ -391,12 +391,41 @@ def br_script(job: dict) -> str:
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
                   'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
-                  '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
+                  '        ' + ('$VIEWRUN ' if job.get("snap_view") else '') + 'restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
                   '    fi')
     where = ", ".join(br_live_paths(job) if real else (job.get("paths") or []))
+    view_start = view_end = ""
+    if job.get("snap_view"):
+        # (📸 from a snapshot: after the pre-backup steps — a database dump is IN the snapshot — every folder of every
+        # destination frozen at one moment; when it can't be, the live files are backed up and the alert says why)
+        live = list(dict.fromkeys(p for d in dests for p in br_live_paths(d)))
+        view_start = ('\nVIEWRUN=""\nif [ -z "$DRY" ]; then\n'
+                      '    if bm_view_start ' + q(snapview_tag("backrest", job["name"])) + ' ' + " ".join(q(x) for x in live) + '; then\n'
+                      # (chained: the pre-backup steps' own EXIT trap — what starts paused containers again — still runs)
+                      '        _bm_view_prev() { _BM_VIEW_PREV=$1; }; _BM_VIEW_PREV=""; _BM_T="$(trap -p EXIT)"\n'
+                      '        [[ -n "$_BM_T" ]] && eval "_bm_view_prev ${_BM_T#trap -- }"\n'
+                      '        trap \'bm_view_end; [[ -n "$_BM_VIEW_PREV" ]] && eval "$_BM_VIEW_PREV"\' EXIT; VIEWRUN=bm_view_run\n'
+                      '        echo "📸 Backing up from a snapshot taken at $(date +%H:%M:%S) (every folder from that moment)$BM_VIEW_NOTE"\n'
+                      # (what a pre-backup step paused for a consistent copy is started again NOW: the snapshot holds it —
+                      # seconds of downtime instead of the whole backup)
+                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" || -s "${PRE_HOOK%.pre.sh}.after" ]]; then\n'
+                      '            echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
+                      '            bm_resume_containers "${PRE_HOOK%.pre.sh}.resume"\n'
+                      '            if [[ -s "${PRE_HOOK%.pre.sh}.after" ]]; then bash "${PRE_HOOK%.pre.sh}.after" >>"${RUN_LOG:-/dev/null}" 2>&1; rm -f "${PRE_HOOK%.pre.sh}.after"; fi\n'
+                      '        fi\n'
+                      '    else\n'
+                      '        echo "⚠️ No snapshot this time ($BM_VIEW_WHY) - the live files are backed up instead"\n'
+                      '        echo "⚠️ not from a snapshot this time: $BM_VIEW_WHY (the live files were backed up)" >> "$RES"\n'
+                      '        WARNED=1\n'
+                      '    fi\n'
+                      'fi')
+        view_end = ('\nif [[ -n "${BM_VIEW_TAG:-}" ]]; then bm_view_end\n'
+                    '    if [[ -n "${_BM_VIEW_PREV:-}" ]]; then trap -- "$_BM_VIEW_PREV" EXIT; else trap - EXIT; fi\nfi')
+    view_inner = ('    if [ -n "${BM_VIEW_TAG:-}" ]; then bm_view_mounts || exit 97; fi   # (from a snapshot: shown before '
+                  'the folders)\n') if job.get("snap_view") else ""
     return f"""#!/usr/bin/env bash
 # backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
 # Same repository, password, host name and tags as Backrest, and the same snapshot paths: the real
@@ -407,7 +436,7 @@ def br_script(job: dict) -> str:
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
 {NET_MOUNTS_BASH}
-{WHY_BASH}
+{WHY_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}
 # a login in a repository address (rest:https://user:PASSWORD@host/…) never goes into a result line or an alert
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
@@ -448,7 +477,7 @@ bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / 
 }}
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
-{mounts}
+{view_inner}{mounts}
     use_dest "${{3:-0}}"
     NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this computer's files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${{PATHS[@]}}")
     while IFS= read -r M; do echo "    left out (a system / temporary filesystem, an automount point or someone's own FUSE mount): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_inner_skip "${{PATHS[@]}}")
@@ -483,7 +512,7 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
-RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert
+RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$D"
@@ -538,7 +567,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     exit $RES_RC
   )
   case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; esac
-done
+done{view_end}
 ALL=$(cat "$RES"); rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0
 if [ $FAILED -gt 0 ]; then

@@ -790,12 +790,17 @@ uploading anything again** and without losing history.
 
 **Why the same paths matter:** Backrest ran inside a container, so its snapshots contain paths like
 `/sonarr`. The job shows your real folders at exactly those paths (read-only bind mounts in a private
-mount namespace that only the backup sees and that disappears when it ends). restic then finds Backrest's
+mount namespace that only the backup sees and that disappears when it ends; recursive, so datasets or disks mounted
+inside a folder come along). restic then finds Backrest's
 last snapshot as the parent and only reads and uploads what changed; retention keeps treating old and new
 snapshots as one series. The empty mount-point folders (e.g. `/sonarr`) stay behind on your system.
 
 - Secrets are stored root-only in `/etc/backupmanager/backrest/`; logs in `/var/log/backupmanager/`.
 - Retention runs after each backup (`forget` for the plan's tag), and `prune` once a week (Sunday).
+- **📸 Back up from a snapshot (ZFS)** — ✏️ Edit the plan and tick it: each folder (and every dataset nested inside)
+  is snapshotted at one moment (per pool) after the pre-backup steps, backed up at its usual paths, then removed;
+  apps keep running, and what a step paused is started again right after the snapshot. If a snapshot can't be taken, the live files are backed up and the alert says why. More in
+  docs/BACKUP_OPTIONS.md.
 - **Turn the plans off in Backrest** (or stop its container) once you've migrated, or both will back up.
 - **♻️ Restore…** restores a snapshot into a folder you choose (paths inside keep Backrest's names, e.g.
   `<folder>/sonarr/…`).

@@ -8,34 +8,43 @@ Each section says what the option does, when you'd want it, and what it costs.
 
 ---
 
-## Backing up from a snapshot (ZFS and Btrfs)
+## Backing up from a snapshot (ZFS)
 
-> **Coming in 2026.12.10.212.** This section describes it ahead of the release; it will be updated when it ships.
+> **Since 2026.12.10.213**, for Backrest plans whose folders are on ZFS (✏️ Edit › 📸 Back up from a snapshot). Root
+> one-way syncs come next; Btrfs after that.
 
 **The problem.** A backup reads your files one by one while they keep changing. A big backup can take minutes
 or hours. Anything that changes during that time goes into the backup as a mix of before and after: a photo
 folder you reorganise halfway through, an app's database being written, a mail folder in use.
 
-**What it does.** On a ZFS or Btrfs disk, the backup first takes a *snapshot*: an instant, read-only copy of every
+**What it does.** On a ZFS disk, the backup first takes a *snapshot*: an instant, read-only copy of every
 file as it is at that moment. A snapshot uses no extra space at the start. The backup reads from the snapshot, and
 afterwards the snapshot is deleted. Your apps keep running the whole time, and every file in the backup is from
 the same moment, say 02:00:00.
 
 **How it keeps your backups looking the same.** The snapshot is shown to the backup at your folders' usual paths,
-in a private view only the backup can see. So restic, Borg and Kopia record `/tank/photos` as always, not a
-snapshot path. That matters for more than looks:
+in a private view only the backup can see. So restic records `/tank/photos` as always, not a snapshot path. That matters for more than looks:
 - **Retention:** restic keeps snapshots per host and path, so a changed path would start a new, separate series.
 - **Speed:** restic finds the previous backup by path, so a changed path would mean re-reading every file.
 - **Restoring:** restores should show the paths you know.
 
-**Folders inside folders.** ZFS datasets and Btrfs subvolumes are separate filesystems, even when they sit inside
-your backup folder. A snapshot of the outer one shows the inner ones as *empty folders*. So the snapshot is taken
-of every dataset or subvolume inside the source at the same instant, each one shown at its own path. If that isn't
-possible, the option is refused for that job with the reason. It never quietly backs up empty folders.
+**Folders inside folders.** ZFS datasets are separate filesystems, even when they sit inside your backup folder. A
+snapshot of the outer one shows the inner ones as *empty folders*. So every dataset inside the folder is
+snapshotted at the same instant (one atomic `zfs snapshot` per pool; folders on two pools are taken one right after
+the other), each shown at its own path. Only each folder itself is shown from the snapshot, so a repository or
+cache next to it on the same dataset stays writable. Another kind of disk
+mounted inside the folder can't be frozen with it: then the backup isn't taken from a snapshot, and the alert
+says why. It never quietly backs up empty folders.
+
+**When it can't.** If a snapshot can't be taken at a run (a folder moved off ZFS, another disk mounted inside), the
+plan backs up the live files as before, and the alert says why: an ordinary backup beats no backup. If a snapshot
+is taken but can't be shown, nothing is backed up from it, never the live files under a "from a snapshot" label.
 
 **When to use it.**
-- Folders on ZFS or Btrfs that change while backups run: app data, Docker stacks, photo libraries you work on.
-- Docker stacks especially: the stacks keep running and the backup still gets one consistent moment.
+- Folders on ZFS that change while backups run: app data, Docker stacks, photo libraries you work on.
+- Docker stacks especially: the stacks keep running and the backup still gets one consistent moment. If a
+  pre-backup step pauses a container for a clean copy, it's started again right after the snapshot: seconds of
+  downtime instead of the whole backup.
 
 **What it doesn't replace.** A snapshot gives *crash-consistent* data: the state an app would find after a sudden
 power cut. Databases such as Postgres, MariaDB and SQLite are built to recover from that. For databases, a proper
@@ -43,11 +52,12 @@ dump (see the next section) is still the best copy. Use both: the dump for the d
 everything else.
 
 **Limits.**
-- Only on ZFS or Btrfs. A plain ext4 disk can't take snapshots.
-- Only for jobs that run as root, such as Backrest plans and root-scheduled jobs, because making a snapshot needs
-  root.
-- Off by default. The Doctor suggests it for root jobs whose folders are on ZFS or Btrfs.
-- If a backup is interrupted, its snapshot is still removed. A sweep also clears any leftover `bm-` snapshots.
+- ZFS only for now. A plain ext4 disk can't take snapshots; Btrfs support comes later.
+- Only for jobs that run as root (today: Backrest plans), because making and mounting snapshots needs root. Your own
+  restic, Borg, Kopia and tar jobs run as you.
+- Off by default. The Doctor suggests it (💡) for plans whose folders are all on ZFS.
+- The snapshots are named `bm-view-…` and removed after the backup. A run that's killed halfway leaves its
+  snapshot, and the plan's next run removes it first.
 
 ---
 

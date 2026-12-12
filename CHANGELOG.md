@@ -4,6 +4,21 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.198
+
+- **Restoring a config backup never approves an add-on for you.** Your own add-ons came back together with their
+  approvals, so a changed archive (on a cloud drive, say) could slip in one that runs as you without asking.
+  They still come back, but each is shown and asked about again, in the app and in the standalone restore kit.
+  (A first version of this also left out the app's program files in `bin/`. The review showed that broke alerts and
+  check-ins after a restore on a new computer, while protecting nothing: the restored job scripts run as you
+  either way. So those come back as before.)
+  The restore kit changed, but the settings format stays 19: the kit is packed fresh into every config backup,
+  so the next one carries it.
+- **Started without a terminal, the app says so instead of hanging.** A timer or script that runs `backupmanager`
+  with a mistyped option used to start the screen app, which waited forever for keys. It now names the option and
+  exits (code 2). Over SSH, use `ssh -t`. The commands that work without a terminal are listed by
+  `backupmanager help`. `backupmanager | tee log` still works.
+
 ### 2026.12.10.197
 
 Root-job and disk fixes from the test campaign.

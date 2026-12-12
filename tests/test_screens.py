@@ -9076,3 +9076,22 @@ def test_replication_names_never_reach_the_other_shell_as_commands():
         assert BM.rep_names_problem({**ok, k: bad}), (k, bad)
     ok, msg = BM.install_replication({**ok, "target": "pool/x;reboot"})
     assert not ok and "not written" in msg
+
+
+def test_config_restore_never_brings_back_code_that_runs_as_you():
+    """Test campaign, 2026-12-11: restoring a config backup brought your add-ons back WITH their approvals — a changed
+    archive could slip in one that runs as you, approved without asking. Add-ons come back, approvals don't (all of
+    them: "official:evil.py" is a legal file name). The program files in bin/ do come back — the timers need them,
+    and the restored job scripts run as you all the same (review of .198)."""
+    import json
+    home = str(BM.HOME)
+    st = {"local_plugins": {"mine.py": "a" * 64, "official:evil.py": "b" * 64}, "restic_jobs": []}
+    files = [{"cat": "app", "path": str(BM.CONFIG_DIR / "bin" / "bm-alert.py"), "member": "m1", "mode": 0o755},
+             {"cat": "app", "path": str(BM.CONFIG_DIR / "plugins" / "official:evil.py"), "member": "m3", "mode": 0o644},
+             {"cat": "app", "path": str(BM.STATE_FILE), "member": "m4", "mode": 0o600}]
+    plan = BM.plan_config_restore({"home": home, "files": files},
+                                  {"m1": b"x", "m3": b"PLUGIN = {}", "m4": json.dumps(st).encode()})
+    by = {p["path"].rsplit("/", 1)[-1]: p for p in plan}
+    assert by["bm-alert.py"]["status"] != "refused"
+    assert json.loads(by["state.json"]["data"])["local_plugins"] == {}
+    assert "d.update(local_plugins={})" in BM.RESTORE_KIT_SH          # (the standalone restore kit too)

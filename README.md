@@ -502,6 +502,21 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.198
+
+- **Restoring a config backup never approves an add-on for you.** Your own add-ons came back together with their
+  approvals, so a changed archive (on a cloud drive, say) could slip in one that runs as you without asking.
+  They still come back, but each is shown and asked about again, in the app and in the standalone restore kit.
+  (A first version of this also left out the app's program files in `bin/`. The review showed that broke alerts and
+  check-ins after a restore on a new computer, while protecting nothing: the restored job scripts run as you
+  either way. So those come back as before.)
+  The restore kit changed, but the settings format stays 19: the kit is packed fresh into every config backup,
+  so the next one carries it.
+- **Started without a terminal, the app says so instead of hanging.** A timer or script that runs `backupmanager`
+  with a mistyped option used to start the screen app, which waited forever for keys. It now names the option and
+  exits (code 2). Over SSH, use `ssh -t`. The commands that work without a terminal are listed by
+  `backupmanager help`. `backupmanager | tee log` still works.
+
 ### 2026.12.10.197
 
 Root-job and disk fixes from the test campaign.
@@ -585,36 +600,6 @@ protects your files.
   moment later instead.
 - Tests: the Escape test waits until each dialog is really showing before pressing a key. On a slow machine, a
   key sent too early went to the Home page behind it.
-
-### 2026.12.10.193
-
-More fixes from the test campaign. Settings format 18: you're asked once to write your job files again, so your
-disk health check and your jobs' alerts get the fixes below.
-- **Disk health tells you about a failed self-test.** smartctl's exit code also reports "a value is past its
-  failure limit", "errors in its error log" and "the last self-test failed". These were ignored, and the logs were
-  never read, so a disk that had failed its self-test still showed as healthy. Both logs are read now.
-- **USB disks are checked too.** Many USB enclosures only pass SMART through when asked a particular way. It's now
-  tried the ways smartmontools lists, and a USB disk that's asleep is left asleep, as other disks are. If a disk
-  still can't be read for a week, you're told it isn't being watched (the week follows the disk, not its sdX name).
-  External backup disks are the ones that most need watching.
-- **A Btrfs disk mounted at a path with a space in it is checked**, once, even if it's mounted in two places.
-- **Root jobs say "✅ Recovered"** after a failure, as your own jobs already did. Before, they went quiet, so you
-  never learned the problem was fixed.
-- **Alerts that couldn't be sent are written down.** A wrong mail password or a revoked token used to lose every
-  alert without a trace. 🩺 Setup Doctor now shows it, with the reason. Addresses, logins and quoted parts are
-  blanked out, so a password in a service's address never lands in the file.
-- **A clock that was ahead can't mute alerts.** A "last alerted" time in the future (a dual-boot PC, a wrong
-  clock) held back "still failing" alerts for as long as the clock had been ahead.
-- **A huge log line can't stop an alert from being sent.** Its text is capped. Before, "Argument list too long"
-  lost the alert on every channel.
-- **Schedules are checked when you save them.** systemd itself is asked. A typo like 25:99 used to be saved, and
-  the job then never ran.
-- **Borg refuses "keep nothing".** With all retention numbers at 0, its prune failed, and so did the job, on every
-  run.
-- **"I agree" warnings wrap** instead of being cut off at the edge of the box.
-- **A failed setup no longer leaves the app without its Python libraries.** The new copy is built beside the old
-  one and swapped in only once it works. Before, the old copy was deleted first, and a rebuild that failed
-  (offline, say) left nothing for the timers to use.
 <!-- recent-changes:end -->
 
 ## License

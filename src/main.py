@@ -194,6 +194,15 @@ if __name__ == "__main__":
         # (an encrypted rclone config with its password stored: this app's own rclone calls can open it too)
         with contextlib.suppress(OSError):
             os.environ["RCLONE_CONFIG_PASS"] = RCLONE_PASS_FILE.read_text()
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        # (no terminal — a timer, a script, a mistyped option in one: the screen app would wait forever for keys.
+        # Textual draws on stderr: `backupmanager | tee log` still works)
+        _odd = [a for a in sys.argv[1:] if a.startswith("-") and a not in
+                ("--bootstrapped", "--demo", "--no-plugins", "--lab")]
+        print("backupmanager: " + (f"unknown option {_odd[0]} — " if _odd else "") +
+              "the app itself needs a terminal (over SSH: ssh -t). Commands that run without one: backupmanager help",
+              file=sys.stderr)
+        sys.exit(2)
     app = BackupManagerApp()
     app.run()
     if getattr(app, "restart_after_exit", False):

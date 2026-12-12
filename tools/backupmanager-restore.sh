@@ -409,6 +409,12 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
     if [[ "$cat" != secrets && "$cat" != sshkeys ]] && [ ! -x "$VPY" ] && grep -qF "$VPY" "$src" 2>/dev/null; then
         sed -i "s#${VPY}#$(command -v python3 || echo /usr/bin/python3)#g" "$src"
     fi
+    # your own add-ons come back, but not their approvals: each is shown and asked about again in the app (a changed
+    # archive could otherwise bring one that runs as you, approved without asking)
+    if [ "$dest" = "$HOME/.config/backupmanager/state.json" ]; then
+        python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.get("local_plugins") and d.update(local_plugins={}); json.dump(d, open(p, "w"), indent=2)' "$src" 2>/dev/null \
+            || { warn "Couldn't read the saved settings to clear the add-on approvals - state.json left out; set it up again in the app."; continue; }
+    fi
     if [ "$root" = 1 ]; then
         if $SUDO test -f "$dest" && ! same "$SUDO" "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
         # Backrest's passwords and settings: the folder itself must stay root-only too

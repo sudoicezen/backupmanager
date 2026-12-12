@@ -474,6 +474,12 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
     if [[ "$cat" != secrets && "$cat" != sshkeys ]] && [ ! -x "$VPY" ] && grep -qF "$VPY" "$src" 2>/dev/null; then
         sed -i "s#${VPY}#$(command -v python3 || echo /usr/bin/python3)#g" "$src"
     fi
+    # your own add-ons come back, but not their approvals: each is shown and asked about again in the app (a changed
+    # archive could otherwise bring one that runs as you, approved without asking)
+    if [ "$dest" = "$HOME/.config/backupmanager/state.json" ]; then
+        python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.get("local_plugins") and d.update(local_plugins={}); json.dump(d, open(p, "w"), indent=2)' "$src" 2>/dev/null \
+            || { warn "Couldn't read the saved settings to clear the add-on approvals - state.json left out; set it up again in the app."; continue; }
+    fi
     if [ "$root" = 1 ]; then
         if $SUDO test -f "$dest" && ! same "$SUDO" "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
         # Backrest's passwords and settings: the folder itself must stay root-only too
@@ -1584,6 +1590,19 @@ def remap_home(data: bytes, old_home: str, new_home: str) -> bytes:
     return re.sub(re.escape(old_home.encode()) + rb"(?=[/\"'\s:]|$)", new_home.encode(), data)
 
 
+def _drop_plugin_approvals(data: bytes) -> bytes:
+    """Your own add-ons come back from a backup, but not their approvals: each is asked about again (and shown) —
+    an archive that was changed could otherwise bring an add-on that runs as you, approved without asking."""
+    try:
+        st = json.loads(data)
+    except ValueError:
+        return data
+    if not isinstance(st, dict) or not st.get("local_plugins"):
+        return data
+    st["local_plugins"] = {}       # (every one: official add-ons are pinned by their SHA-256, never approved here)
+    return json.dumps(st, indent=2).encode()
+
+
 def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
     """Per file: what restoring it would do (new / same / changed / refused)."""
     plan = []
@@ -1593,6 +1612,8 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
         data = blobs.get(f["member"], b"")
         if f["cat"] in CFGBAK_REMAP_CATS or (f["cat"] == "secrets" and f["path"].endswith(".json")):
             data = remap_home(data, old_home, str(HOME))
+        if dest == STATE_FILE:
+            data = _drop_plugin_approvals(data)
         item = {**f, "dest": str(dest), "data": data}
         if f["cat"] == "reference":
             item["dest"] = str(CFGBAK_REFERENCE_DIR / (dest.name + ".from-backup"))

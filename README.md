@@ -505,6 +505,31 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.207
+
+The first of the two-way sync fixes, from a dedicated test with real rclone and three simulated computers.
+- **Two computers syncing with one shared folder take turns, and no edit is lost.** When both ran at the same
+  moment (the offered schedules start every computer at the same minute), one computer's edit ended up only in the
+  kept folder, with no conflict copy and no warning.
+  - Each two-way sync now holds a lock on the shared folder while it runs, so the next one sees both changes and
+    keeps both (one as a conflict copy).
+  - The lock names the computer by its machine id (two computers can share a name, like "raspberrypi") and the run
+    by a random token. A run waits up to 2 minutes for another to finish, then skips with its own message ("another
+    computer was syncing") and tries again next time. A live sync retries every minute.
+  - A lock that can't be read is never taken as "no lock". A lock older than 15 minutes, or left by a run of this
+    computer that crashed, is stale.
+  - When systemd stops a sync, rclone is let finish before the lock goes.
+  - It lowers the risk rather than ruling it out: cloud storage has no atomic lock, so two computers writing within
+    moments of each other are caught by reading the lock back after twice the write's own time.
+    The lock's age is judged by each computer's own clock, so keep clocks in sync: a clock wrong by more than 15
+    minutes can misjudge it.
+  - The lock lives in `.backupmanager-kept/`, which every version leaves out of syncing. rsync mirrors now leave
+    that folder alone too.
+  - Scheduled two-way syncs start up to 90 seconds apart. "Sync Now" never waits for that.
+  - A root-run sync on a folder of yours doesn't use the lock: root never writes into your folders.
+- (The settings format stays 22: existing two-way syncs get this the next time they're saved. A fourth "write your
+  job files again" in two days isn't worth it here. Syncs saved since .206's rewrite already carry it.)
+
 ### 2026.12.10.206
 
 Fixes to merged restic jobs, found by a dedicated test of merging. Settings format 22: you're asked once to write
@@ -590,23 +615,6 @@ other's backups right now.
   stack is now named `my-app`; the container keeps its own name. Checked with real compose. One naming rule is
   used everywhere, so a stack is saved and run under the same name, and a name that would become an existing
   stack's (`my.app` next to `my-app`) is refused instead of taking that stack over.
-
-### 2026.12.10.202
-
-- **An encrypted tar job notices a changed password.** If the password file changed, the job carried on with the
-  new one. The destination then held archives under two passwords, and the older ones were lost to anyone with
-  only the new password. Now a small check file in the destination is made with the first password, and each
-  backup must open it, or nothing is backed up. The alert says what to do.
-  - Listing and restoring are never blocked by it: gpg judges whether a password opens an archive.
-  - A check file that's there but can't be read (a network hiccup, permissions) means no backup this time. It's
-    never replaced with whatever password is current.
-  - It's written whole, under a temporary name first.
-- **Changing a password in the job editor keeps the old one.** It's kept beside the password file, dated and
-  readable by you only, because backups made before still need it. The activity log says where. An encrypted tar
-  job's next run then takes the new password for its check (once every destination has it, a later change is
-  noticed again).
-- Existing encrypted tar jobs get the check the next time they're saved. The settings format stays 19: until then
-  they run as before.
 <!-- recent-changes:end -->
 
 ## License

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.206"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.207"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -8473,6 +8473,74 @@ json_escape() {
 }
 
 @@BMTAG@@
+# --- one two-way sync at a time per hub: several computers syncing with one shared folder at the same moment each
+# copied its own version over the other's — the other edit was only in the kept folder, nobody told. A lock file ON
+# the hub (in .backupmanager-kept/, which every version leaves out of the sync): this computer's name, process, time.
+HUB_LOCK_ME=""
+hub_lock_path() { if [[ "$1" == *: ]]; then echo "$1.backupmanager-kept/sync.lock"; else echo "${1%/}/.backupmanager-kept/sync.lock"; fi; }
+hub_machine() {   # this computer, by its machine id (two computers can share a name: raspberrypi, a cloned VM)
+    { cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || cat /proc/sys/kernel/hostname; } | sha256sum | cut -c1-12
+}
+hub_lock_read() {   # PATH — prints the lock line; exit 0 read, 1 there is none, 2 couldn't read it (never "none")
+    local C RC
+    C=$(rclone cat "$1" 2>/dev/null); RC=$?
+    (( RC == 0 )) && { printf '%s\n' "${C%%$'\n'*}"; return 0; }
+    (( RC == 3 || RC == 4 )) && return 1   # (rclone: directory / file not found)
+    return 2
+}
+hub_lock() {   # DEST — 0: ours (or the hub can't hold a lock: as before); 1: another run is syncing with it now
+    # (a lowered risk, not a guarantee: cloud storage has no atomic "create if missing" — two writes a moment apart
+    # are caught by reading back after twice our own write's time)
+    local L C RC M T P N=0 T0 DUR
+    L=$(hub_lock_path "$1")
+    HUB_LOCK_ME="$(hub_machine) $(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$RANDOM$RANDOM") $BASHPID $(date +%s)"
+    while (( N < ${HUB_LOCK_TRIES:-12} )); do      # (up to 2 minutes for a run elsewhere to finish)
+        C=$(hub_lock_read "$L"); RC=$?
+        if (( RC == 2 )); then N=$((N + 1)); sleep "${HUB_LOCK_WAIT:-10}"; continue; fi   # (couldn't read: wait)
+        if (( RC == 0 )); then
+            read -r M _ P T <<<"$C"
+            # (fresh and someone else's: wait — a run of this computer whose process is gone (a crash) is stale)
+            if [[ "$T" =~ ^[0-9]+$ ]] && (( $(date +%s) - T < 900 )) && \
+               ! { [[ "$M" == "${HUB_LOCK_ME%% *}" && "$P" =~ ^[0-9]+$ ]] && [[ ! -d /proc/$P ]]; }; then
+                N=$((N + 1)); sleep "${HUB_LOCK_WAIT:-10}"; continue
+            fi
+        fi
+        T0=$(date +%s%N)
+        printf '%s\n' "$HUB_LOCK_ME" | rclone rcat "$L" 2>/dev/null || { HUB_LOCK_ME=""; return 0; }
+        DUR=$(( ($(date +%s%N) - T0) / 1000000000 ))
+        sleep "${HUB_LOCK_SETTLE:-$((DUR * 2 + 2))}"
+        if [[ "$(hub_lock_read "$L")" == "$HUB_LOCK_ME" ]]; then
+            sleep "${HUB_LOCK_SETTLE:-1}"
+            [[ "$(hub_lock_read "$L")" == "$HUB_LOCK_ME" ]] && return 0   # (still ours, once more)
+        fi
+        N=$((N + 1)); sleep "${HUB_LOCK_WAIT:-$((RANDOM % 5 + 1))}"
+    done
+    HUB_LOCK_ME=""
+    return 1
+}
+hub_lock_refresh() {   # DEST RUN_PID — while that run goes on, its lock's time moves on every 5 minutes (stale after
+    # 15); it lets go of the output at once and ends itself within seconds of the run (never holding anything open)
+    exec >/dev/null 2>&1 </dev/null 200>&- 201>&-   # (and never the run's own lock: the next run would wait for it)
+    [[ -n "${SLOT_FD:-}" ]] && eval "exec ${SLOT_FD}>&-"   # (nor its share of the concurrent-run slots)
+    trap 'exit 0' TERM   # (stopped mid-write: the write finishes first — it never lands after the release)
+    local L C RC N=0; L=$(hub_lock_path "$1")
+    while [[ -d /proc/$2 ]]; do
+        sleep 5; N=$((N + 5))
+        (( N >= 300 )) || continue
+        C=$(hub_lock_read "$L"); RC=$?
+        (( RC == 2 )) && { N=270; continue; }        # (couldn't read it: tried again in half a minute)
+        [[ "${C% *}" == "${HUB_LOCK_ME% *}" ]] || return 0   # (not ours any more)
+        HUB_LOCK_ME="${HUB_LOCK_ME% *} $(date +%s)"
+        if printf '%s\n' "$HUB_LOCK_ME" | rclone rcat "$L" 2>/dev/null; then N=0; else N=270; fi
+    done
+}
+hub_unlock() {   # DEST — only our own (the whole token)
+    [[ -n "$HUB_LOCK_ME" ]] || return 0
+    local L C; L=$(hub_lock_path "$1")
+    C=$(hub_lock_read "$L") && [[ "${C% *}" == "${HUB_LOCK_ME% *}" ]] && rclone deletefile "$L" >/dev/null 2>&1
+    HUB_LOCK_ME=""
+}
+
 send_sync_warning() {   # TITLE TEXT [NAMES] — something worth knowing after a run that worked (Discord + the others)
     local HOST PAYLOAD D
     HOST=$(hostname)
@@ -8703,6 +8771,24 @@ sync_worker() {
             exit 4
         }
         acquire_slot
+        if [[ "$SYNC_MODE" == bisync && "$SYNC_TOOL" != rsync ]]; then
+            if [[ $EUID -eq 0 && "$DEST" == /* && "$(stat -c %u "$DEST" 2>/dev/null)" != 0 ]] && \
+               ! findmnt -no FSTYPE --target "$DEST" 2>/dev/null | grep -qE '^(nfs|nfs4|cifs|smb3|fuse\.)'; then
+                # (root never writes into a person's folder: no shared-folder lock for this run)
+                log_msg "(running as root on a folder of yours: the lock that makes computers take turns isn't used here)"
+            elif ! hub_lock "$DEST"; then
+                log_msg "SKIPPED $SOURCE <-> $DEST: another computer (or another sync) is syncing with $DEST right now - tried again next time"
+                echo "Skipped: another computer is syncing with $DEST right now - tried again next time" >&2
+                exit 12
+            fi
+            if [[ -n "$HUB_LOCK_ME" ]]; then
+                local RUNPID=$BASHPID   # (this run's own: $BASHPID inside the "&" would be the helper itself)
+                hub_lock_refresh "$DEST" "$RUNPID" & HUB_REFRESH=$!
+                # (stopped by systemd / a reboot: rclone is let finish first — the lock goes only after it)
+                trap 'exit 143' TERM INT
+                trap 'kill "$HUB_REFRESH" 2>/dev/null; wait "$HUB_REFRESH" 2>/dev/null; hub_unlock "$DEST"' EXIT
+            fi
+        fi
         # network / cloud drives mounted inside a local side are left out (a mirror would delete what's on them, a
         # two-way sync would copy a whole cloud drive) — found at every run, so a drive mounted later counts too
         local NETX=() NM NS
@@ -8767,7 +8853,8 @@ sync_worker() {
             local RSV; RSV=$(rsync --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
             local ROPTS=(-a --timeout=600 --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
-                         --exclude "*~" --exclude ".rsync-partial/" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+                         --exclude "*~" --exclude ".rsync-partial/" --exclude ".backupmanager-kept/" \
+                         "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")   # (kept copies + the shared-folder lock: never mirrored away)
             # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
             [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
@@ -9071,8 +9158,8 @@ sync_worker() {
 }
 
 # rclone / rsync exit 3 and 4 (directory or file not found, …) are failures — not this script's own 3 (skipped:
-# no .sync marker) and 4 (busy): moved out of their way
-tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 ]]; then c=$((c + 100)); fi; exit "$c"; }
+# no .sync marker), 4 (busy) and 12 (another computer syncing with the shared folder): moved out of their way
+tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 || $c -eq 12 ]]; then c=$((c + 100)); fi; exit "$c"; }
 
 COUNT_FILE=""
 run_job() {
@@ -9107,7 +9194,11 @@ run_job() {
         PIDS+=($!)
     done
     for P in "${PIDS[@]}"; do
-        wait "$P" || RC=$?
+        # ("another computer was syncing" never hides an error or a skip of another destination)
+        wait "$P"; PRC=$?
+        (( PRC == 0 )) && continue
+        (( PRC == 12 && RC != 0 )) && continue
+        RC=$PRC
     done
     N=$(awk '{s += $1} END {print s + 0}' "$COUNT_FILE" 2>/dev/null)
     local SIDES
@@ -9118,6 +9209,7 @@ run_job() {
         0) set_status ok "${N:-0}" "$([[ "$SYNC_MODE" == "bisync" ]] && echo "sides=$SIDES")" ;;
         3) set_status skipped "${N:-0}" "${SKIP_WHY:-no .sync marker in Path 2}" ;;
         4) set_status busy 0 "an earlier run was still going" ;;
+        12) set_status busy 0 "another computer was syncing with the shared folder - tried again next time" ;;
         *) set_status error "${N:-0}" "exit code $RC" ;;
     esac
     return $RC
@@ -9171,6 +9263,8 @@ case "$1" in
         ;;
     *)
         log_msg "Run started (${1:-manual})"
+        # (two-way syncs on a schedule: computers on the same schedule start at the same minute — a moment apart)
+        [[ "${1:-}" == --cron && "$SYNC_MODE" == bisync && -z "${BM_NO_JITTER:-}" ]] && sleep $((RANDOM % 90))
         # Steps before the sync (database dumps…) — backupmanager: the job's Edit form → Pre-sync Steps.
         PRE_HOOK="@@PRE_HOOK@@"
         if [[ -x "$PRE_HOOK" ]]; then
@@ -9279,6 +9373,10 @@ while read -r -u 3 FIRST_CHANGED; do
         fi
     done
     run_job 0
+    # (another computer was syncing with the shared folder: tried again in a minute — the change that started this
+    # run was already read, and nothing else may come along soon)
+    RJ=$?; RT=0
+    while (( RJ == 12 && RT < 10 )); do sleep 60; RT=$((RT + 1)); run_job 0; RJ=$?; done
 done
 kill "$WATCHDOG_PID" 2>/dev/null
 if ! grep -q "Watches established" "$INW_ERR" 2>/dev/null; then
@@ -39249,6 +39347,9 @@ class BackupManagerApp(App):
                 self.set_status("⏳ Not started: an earlier run of this job is still going (maybe one you stopped "
                                 "the app during). Check ⚡ Active Running Sync Jobs below — stop it there if it's "
                                 "stuck or syncing the wrong folder — then run it again.")
+            elif proc.returncode == 12:
+                self.set_status("⏳ Not started: another computer (or another sync) is syncing with the shared folder "
+                                "right now — they take turns. Try again in a few minutes.")
             elif proc.returncode == 3:   # (3 is only ever the script's own "skipped": a tool's 3 becomes 103)
                 why = (err.splitlines() or ["a .sync marker problem"])[0]
                 if re.search(r"LOST|REPLACED|isn't the one recorded|is gone", err):

@@ -819,6 +819,9 @@
                 self.set_status("⏳ Not started: an earlier run of this job is still going (maybe one you stopped "
                                 "the app during). Check ⚡ Active Running Sync Jobs below — stop it there if it's "
                                 "stuck or syncing the wrong folder — then run it again.")
+            elif proc.returncode == 12:
+                self.set_status("⏳ Not started: another computer (or another sync) is syncing with the shared folder "
+                                "right now — they take turns. Try again in a few minutes.")
             elif proc.returncode == 3:   # (3 is only ever the script's own "skipped": a tool's 3 becomes 103)
                 why = (err.splitlines() or ["a .sync marker problem"])[0]
                 if re.search(r"LOST|REPLACED|isn't the one recorded|is gone", err):

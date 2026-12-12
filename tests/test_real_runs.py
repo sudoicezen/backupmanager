@@ -1217,3 +1217,102 @@ def test_two_copy_destinations_that_are_one_repository(home):
     subprocess.run(["bash", str(BM.SCRIPTS_DIR / "restic-backup-home.sh")], capture_output=True, text=True, timeout=300)
     log = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("home-*.log"))
     assert "is the same repository as another destination" in log, log[-2000:]
+
+
+def test_two_way_sync_takes_turns_on_a_shared_hub(tmp_path):
+    """Sync test, 2026-12-12: two computers two-way syncing with one shared folder at the same moment each copied its
+    own version over the other's. A lock on the hub (machine id, a random token, process, time). Review of .207: a
+    failed read never counts as "no lock"; two computers with the same NAME are still two; a process of another user
+    isn't "gone"; only our own token is removed. Real bash, a stand-in rclone working on plain files."""
+    src = BM.Path(BM.__file__).read_text()
+    i = src.index('HUB_LOCK_ME=""\nhub_lock_path()')
+    j = src.index("send_sync_warning() {", i)
+    fn = src[i:j]
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "rclone").write_text('#!/bin/bash\n[ -e "$FAILREAD" ] && [ "$1" = cat ] && exit 5\ncase "$1" in\n'
+                                 '  cat) [ -e "$2" ] || exit 3; cat "$2" ;;\n'
+                                 '  rcat) mkdir -p "$(dirname "$2")"; cat > "$2" ;;\n  deletefile) rm -f "$2" ;;\nesac\n')
+    (fake / "rclone").chmod(0o755)
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    lock = hub / ".backupmanager-kept" / "sync.lock"
+    fail = tmp_path / "fail-read"
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "HUB_LOCK_TRIES": "2", "HUB_LOCK_WAIT": "0",
+           "HUB_LOCK_SETTLE": "0", "FAILREAD": str(fail)}
+
+    def run(body):
+        return subprocess.run(["bash", "-c", fn + "\n" + body], capture_output=True, text=True, timeout=30, env=env)
+    me = run("hub_machine").stdout.strip()
+    r = run(f'hub_lock {hub} && echo GOT; cat {lock}; hub_unlock {hub}; [ -e {lock} ] && echo LEFT || echo GONE')
+    assert "GOT" in r.stdout and "GONE" in r.stdout, r.stdout + r.stderr
+    import time
+    now = int(time.time())
+    lock.parent.mkdir(exist_ok=True)
+    for line, want in ((f"0123456789ab tok-other 4242 {now}", "BUSY"),          # (another computer, syncing now)
+                       (f"0123456789ab tok-other 4242 {now - 3600}", "GOT"),    # (stale: an hour old)
+                       (f"{me} tok-crashed 999999 {now}", "GOT"),               # (this computer's; its run crashed)
+                       (f"{me} tok-running {os.getpid()} {now}", "BUSY"),       # (this computer's other sync, running)
+                       (f"{me} tok-root 1 {now}", "BUSY")):                     # (root's process: not "gone")
+        lock.write_text(line + "\n")
+        r = run(f'hub_lock {hub} && echo GOT || echo BUSY')
+        assert want in r.stdout, (line, r.stdout, r.stderr)
+    # a read that fails (network, rate limit) is never "no lock": wait, then skip — the other's lock untouched
+    lock.write_text(f"0123456789ab tok-other 4242 {now}\n")
+    fail.write_text("x")
+    r = run(f'hub_lock {hub} && echo GOT || echo BUSY')
+    fail.unlink()
+    assert "BUSY" in r.stdout and "tok-other" in lock.read_text(), r.stdout
+    # (review of .207: the refresher watched ITSELF and outlived a killed run, keeping the lock alive for good — it
+    # ends within seconds once the run it watches is gone)
+    r = run(f'sleep 1 & RUN=$!; ( hub_lock_refresh {hub} "$RUN" ) & H=$!; sleep 9; '
+            'kill -0 "$H" 2>/dev/null && echo STILL || echo ENDED')
+    assert "ENDED" in r.stdout, r.stdout + r.stderr
+    # hub_unlock removes only our own token
+    r = run(f'hub_lock {hub} >/dev/null || true; HUB_LOCK_ME="{me} tok-not-ours 1 {now}"; hub_unlock {hub}; cat {lock}')
+    assert "tok-other" in r.stdout
+
+
+
+def test_two_way_syncs_at_the_same_moment_lose_no_edit(home, tmp_path):
+    """Sync test, 2026-12-12: two two-way syncs with one shared folder, started together, each edited the same file —
+    one edit ended up only in the kept folder, with no conflict copy and no word. With the hub lock they take turns:
+    the second sees both changes and keeps both (one as a conflict copy). Real rclone (CI's real-tools job)."""
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    tmp, _src, _pw = home
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    assert BM.ensure_sync_marker(str(hub))[0]
+    jobs = []
+    for who in ("a", "b"):
+        side = tmp_path / who
+        if who == "a":
+            side.mkdir()
+            (side / "notes.txt").write_text("first\n")
+            for n in range(6):                                   # (more than one file: rclone stops when ALL changed)
+                (side / f"other{n}.txt").write_text(f"{n}\n")
+        else:                                                    # (joins with a copy of the hub, times kept)
+            shutil.copytree(hub, side, copy_function=shutil.copy2,
+                            ignore=shutil.ignore_patterns(".sync", ".backupmanager*"))
+        assert BM.ensure_sync_marker(str(side))[0]
+        job = {"id": f"hub-{who}", "label": f"hub-{who}", "source": str(side), "dest": str(hub), "mode": "bisync",
+               "trigger": "manual"}
+        st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+        ok, msg = BM.apply_sync_job(st, job)
+        assert ok, msg
+        jobs.append((side, job))
+        subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)   # (its baseline)
+    import time
+    time.sleep(1.1)
+    for side, job in jobs:
+        (side / "notes.txt").write_text(f"edited on {side.name}\n")
+    env = {**os.environ, "RCLONE_BWLIMIT": "1k", "HUB_LOCK_WAIT": "2"}
+    ps = [subprocess.Popen(["bash", job["script_path"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+          for _side, job in jobs]
+    for p in ps:
+        p.wait(timeout=300)
+    for side, job in jobs:                                       # (once more each: everything settles)
+        subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    seen = {f.read_text() for f in hub.rglob("notes*") if ".backupmanager-kept" not in str(f)}
+    assert {"edited on a\n", "edited on b\n"} <= seen, seen      # (both edits kept — not one only in kept/)

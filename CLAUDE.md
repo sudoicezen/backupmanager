@@ -31,6 +31,13 @@ to run or restore their backups.
 - `modules/docker.py`, `modules/podman.py`, `modules/container_common.py` are hand-written downloadable modules;
   each is pinned by SHA-256 in `MODULE_INDEX` — `tools/build.py` updates those hashes for you.
 
+## Linux tools reference (owner, 2026-12-12)
+
+- `docs/LINUX_TOOLS.md`: the standard Linux command-line tools that matter for the generated scripts (coreutils,
+  util-linux, findutils, systemd tools, archive/compression, bash itself…): how each helps, how it can hurt, per-distro
+  availability, safe flags, the top traps. **Before building something, check whether a tool already does it** (e.g.
+  `diff -u` for the Conflicts view) and read its traps there; claims marked [m] are unverified — check before relying.
+
 ## Tests and CI
 
 - **Test environment:** the system python has no pytest. Use the project's git-ignored venv `.venv-tests/`

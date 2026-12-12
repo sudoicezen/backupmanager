@@ -505,6 +505,33 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.208
+
+More two-way sync fixes.
+- **A first two-way sync never overwrites newer files with an old copy.** It kept the "newer" file by time, and an
+  old copy brought over from a USB stick gets a fresh time, so it could replace the newest version on every
+  computer, with no warning. Now, when both sides already hold files that differ, a two-way baseline is held:
+  nothing is changed, the differing files are listed in its log, and you decide in backupmanager. That covers the
+  first sync and the rebuilds the script starts by itself after its saved state was lost. A rebuild only because you
+  changed how files are compared or what's left out works as before. Content is compared
+  by checksum, or by size and time where the two sides share no checksum. A comparison that fails changes nothing. Approving keeps the newer
+  copy of each and puts the other aside in `.backupmanager-kept` (30 days). Sides that match go through as before.
+  (A first version made "the destination" win. The review showed either side can be the old copy, so nothing is
+  guessed now.)
+- **Editors' lock and swap files aren't synced:** `~$report.docx`, `.~lock.report.odt#`, `.notes.txt.swp`, Emacs's
+  `.#file`, `*.crdownload`, `*.partial`. Synced, they made the document look "locked by someone else" on the other
+  computer. They no longer start a live sync's run either. (A real file named like that, e.g. `~$notes.txt`, isn't
+  synced any more either: rename it.) On an existing sync, the first run after this update may find those files
+  "deleted"; if that trips rclone's "too many deletes" stop, the baseline is rebuilt once, which deletes nothing.
+- **Conflict copies keep their type:** `report.conflict1.docx` instead of `report.docx.conflict1`, so they still
+  open in the right app.
+- **No more false "changed on both sides" alerts.** The newest rclone describes identical files a second way, and
+  that wasn't recognised.
+- **Closing the app can't raise an error from a late background result,** anywhere. When the app is already closing
+  there's simply nothing to show it in. Seen once more in CI.
+- (The settings format stays 22: the first-sync hold matters for a sync's first run, which always uses a freshly
+  written script. Existing syncs get the rest the next time they're saved.)
+
 ### 2026.12.10.207
 
 The first of the two-way sync fixes, from a dedicated test with real rclone and three simulated computers.
@@ -603,18 +630,6 @@ other's backups right now.
   takes (measured), what the December test campaign found, and which release fixed each problem. The README links
   to it, and a test makes sure it's updated with every release.
 - Tests: a timing-dependent test of the recovery gateway's read-only proxy waits for its count (it failed once in CI).
-
-### 2026.12.10.203
-
-- **Rootless Podman trouble is no longer "fixed" with sudo.** When `podman` (as you) failed with "permission
-  denied", the app retried with sudo. That switches to root's storage, which is a different set of containers, so
-  the wrong ones were listed, backed up and restored without a word. It now says what went wrong and how to check
-  it (`podman ps`; after a podman update, `podman system migrate`, which stops your running containers). Docker is
-  unchanged: there, sudo reaches the same containers.
-- **A new stack from a container whose name has a dot works.** Compose refused the project name (`my.app`). The
-  stack is now named `my-app`; the container keeps its own name. Checked with real compose. One naming rule is
-  used everywhere, so a stack is saved and run under the same name, and a name that would become an existing
-  stack's (`my.app` next to `my-app`) is refused instead of taking that stack over.
 <!-- recent-changes:end -->
 
 ## License

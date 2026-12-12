@@ -905,6 +905,8 @@ def test_sync_says_about_conflicts_and_links_left_out(tmp_path):
     log.write_text("NOTICE: - WARNING  New or changed in both paths        - notes/todo.txt\n"
                    "NOTICE: - WARNING  New or changed in both paths        - same.jpg\n"
                    "INFO  : Files are equal! Skipping: same.jpg\n"
+                   "NOTICE: - WARNING  New or changed in both paths        - same2.jpg\n"
+                   "INFO  : same2.jpg: Files are equal but will copy anyway to update modtime (will not rename)\n"
                    "NOTICE: photos/latest: Can't follow symlink without -L/--copy-links\n"
                    "NOTICE: photos/latest: Can't follow symlink without -L/--copy-links\n")
     stub = ('log_msg() { echo "LOG: $*"; }\nsend_extras() { echo "EXTRA: $1"; }\n'
@@ -1321,3 +1323,148 @@ def test_two_way_syncs_at_the_same_moment_lose_no_edit(home, tmp_path):
         subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
     seen = {f.read_text() for f in hub.rglob("notes*") if ".backupmanager-kept" not in str(f)}
     assert {"edited on a\n", "edited on b\n"} <= seen, seen      # (both edits kept — not one only in kept/)
+
+
+def test_joining_a_shared_folder_never_overwrites_it_with_an_old_copy(tmp_path):
+    """Sync test, 2026-12-12: a computer joining a shared folder with an old copy (copied from a USB stick: a fresh
+    file time) won the first sync's "newer" rule — the newest version was replaced everywhere. Review of .208: which
+    side is "the shared folder" can't be known (either can be the USB copy), so a first sync whose two sides have
+    DIFFERENT files is held: nothing changed, the files listed, approved in backupmanager. Identical sides go through.
+    Real rclone (1.66+)."""
+    import re
+    import time
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    ver = re.search(r"v(\d+)\.(\d+)", subprocess.run(["rclone", "version"], capture_output=True, text=True,
+                                                     timeout=30).stdout or "")
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+")
+    hub, side = tmp_path / "hub", tmp_path / "joiner"
+    hub.mkdir()
+    side.mkdir()
+    for d in (hub, side):
+        assert BM.ensure_sync_marker(str(d))[0]
+        for n in range(4):
+            (d / f"same{n}.txt").write_text(f"{n}\n")
+    (hub / "notes.txt").write_text("NEW v2\n")
+    old = time.time() - 86400
+    os.utime(hub / "notes.txt", (old, old))                       # (edited yesterday, on another computer)
+    (side / "notes.txt").write_text("old v1\n")                    # (an old copy, brought over today: newer time)
+    job = {"id": "joiner", "label": "joiner", "source": str(side), "dest": str(hub), "mode": "bisync",
+           "trigger": "manual"}
+    ok, msg = BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)
+    assert ok, msg
+    r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    assert r.returncode != 0
+    assert (hub / "notes.txt").read_text() == "NEW v2\n" and (side / "notes.txt").read_text() == "old v1\n"   # (untouched)
+    assert BM.sync_hold(job)["kind"] == "join"
+    log = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("*.log"))
+    assert "notes.txt" in log and "differ" in log
+    # approved: the newer copy is kept, the other set aside — both still there
+    subprocess.run(["bash", job["script_path"], "--allow-deletes", "-1", str(hub)], capture_output=True, text=True,
+                   timeout=300)
+    kept = [p.read_text() for p in tmp_path.rglob("notes.txt") if ".backupmanager-kept" in str(p)]
+    assert (hub / "notes.txt").read_text() == "old v1\n" and "NEW v2\n" in kept, kept
+    # (review of .208: a REBUILD the script starts by itself — set up on empty folders, then files appear on both
+    # sides, and rclone asks for --resync — is held the same way: the newest copy was overwritten, exit 0)
+    ea, eb = tmp_path / "ea", tmp_path / "eb"
+    for d in (ea, eb):
+        d.mkdir()
+        assert BM.ensure_sync_marker(str(d))[0]
+    job3 = {"id": "empty1st", "label": "empty1st", "source": str(ea), "dest": str(eb), "mode": "bisync",
+            "trigger": "manual"}
+    assert BM.apply_sync_job({"syncs": [job3], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job3)[0]
+    subprocess.run(["bash", job3["script_path"]], capture_output=True, text=True, timeout=300)
+    for n in range(3):
+        (ea / f"s{n}.txt").write_text(f"{n}\n")
+        (eb / f"s{n}.txt").write_text(f"{n}\n")
+    (eb / "doc.txt").write_text("NEW v2\n")
+    os.utime(eb / "doc.txt", (old, old))
+    (ea / "doc.txt").write_text("old v1\n")
+    subprocess.run(["bash", job3["script_path"]], capture_output=True, text=True, timeout=300)
+    assert (eb / "doc.txt").read_text() == "NEW v2\n", "the rebuild overwrote the newest copy"
+    assert BM.sync_hold(job3)["kind"] == "join"
+    # identical sides: no hold
+    same_a, same_b = tmp_path / "sa", tmp_path / "sb"
+    for d in (same_a, same_b):
+        d.mkdir()
+        assert BM.ensure_sync_marker(str(d))[0]
+        for n in range(3):
+            (d / f"x{n}.txt").write_text(f"{n}\n")
+    job2 = {"id": "same", "label": "same", "source": str(same_a), "dest": str(same_b), "mode": "bisync",
+            "trigger": "manual"}
+    assert BM.apply_sync_job({"syncs": [job2], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job2)[0]
+    assert subprocess.run(["bash", job2["script_path"]], capture_output=True, text=True, timeout=300).returncode == 0
+
+
+
+def test_two_way_sync_leaves_editor_junk_alone_and_conflict_copies_still_open(tmp_path):
+    """Sync test, 2026-12-12: editors' lock and swap files (~$x.docx, .~lock.x.odt#, .x.swp) were synced — the other
+    computer then saw the document "locked by someone else"; and a conflict copy was named report.docx.conflict1,
+    which no longer opens as a document. Real rclone (1.66+)."""
+    import re
+    import time
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    ver = re.search(r"v(\d+)\.(\d+)", subprocess.run(["rclone", "version"], capture_output=True, text=True,
+                                                     timeout=30).stdout or "")
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+")
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        assert BM.ensure_sync_marker(str(d))[0]
+    for n in range(4):
+        (a / f"f{n}.txt").write_text(f"{n}\n")
+    (a / "report.docx").write_text("base\n")
+    job = {"id": "junk", "label": "junk", "source": str(a), "dest": str(b), "mode": "bisync", "trigger": "manual"}
+    assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+    subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    time.sleep(1.1)
+    for junk in ("~$report.docx", ".~lock.report.odt#", ".notes.txt.swp", "big.iso.crdownload", "x.partial"):
+        (a / junk).write_text("junk\n")
+    (a / "report.docx").write_text("A\n")
+    time.sleep(1.1)
+    (b / "report.docx").write_text("B is longer\n")
+    subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+    names = {p.name for p in b.iterdir()}
+    assert not names & {"~$report.docx", ".~lock.report.odt#", ".notes.txt.swp", "big.iso.crdownload", "x.partial"}, names
+    assert any(re.fullmatch(r"report\.conflict\d+\.docx", n) for n in names), names     # (still a .docx)
+
+
+def test_baseline_hold_without_a_shared_checksum(tmp_path):
+    """Review of .208: a side with no checksum both share (an encrypted remote, SFTP without md5sum) — rclone check
+    compared sizes only, a same-size edit looked identical, and the old copy won the baseline. By size AND time then.
+    Real rclone with a crypt remote over a local folder."""
+    import re
+    import time
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    ver = re.search(r"v(\d+)\.(\d+)", subprocess.run(["rclone", "version"], capture_output=True, text=True,
+                                                    timeout=30).stdout or "")
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+")
+    store, side = tmp_path / "store", tmp_path / "local"
+    store.mkdir()
+    side.mkdir()
+    pw = subprocess.run(["rclone", "obscure", "test-only-pw"], capture_output=True, text=True, timeout=30).stdout.strip()
+    conf = BM.rclone_config_path()
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text(f"[vault]\ntype = crypt\nremote = {store}\npassword = {pw}\n")
+    env = {**os.environ, "RCLONE_CONFIG": str(conf)}
+    (side / "doc.txt").write_text("NEW2\n")                      # (four letters on both sides: same size)
+    for n in range(3):
+        (side / f"s{n}.txt").write_text(f"{n}\n")
+    subprocess.run(["rclone", "copy", str(side), "vault:"], env=env, check=True, capture_output=True, timeout=60)
+    old = time.time() - 86400
+    subprocess.run(["rclone", "touch", "vault:doc.txt", "-t", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(old))],
+                   env=env, capture_output=True, timeout=60)
+    (side / "doc.txt").write_text("old1\n")                      # (the old copy: same size, fresh time)
+    assert BM.ensure_sync_marker(str(side))[0]
+    subprocess.run(["rclone", "copyto", str(side / ".sync"), "vault:.sync"], env=env, capture_output=True, timeout=60)
+    job = {"id": "vault", "label": "vault", "source": str(side), "dest": "vault:", "mode": "bisync", "trigger": "manual"}
+    assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+    subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300, env=env)
+    got = subprocess.run(["rclone", "cat", "vault:doc.txt"], env=env, capture_output=True, text=True, timeout=60).stdout
+    assert got == "NEW2\n", got                                  # (not overwritten by the old copy)
+    assert (BM.sync_hold(job) or {}).get("kind") == "join"

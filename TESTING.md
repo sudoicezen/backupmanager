@@ -1,6 +1,6 @@
 # How backupmanager is tested
 
-Last updated for version 2026.12.10.207.
+Last updated for version 2026.12.10.208.
 
 A backup tool is only worth something if restores work, so most of the testing runs the real tools on real data.
 This page says what's tested, how often, what a dedicated test campaign found, and which release fixed each
@@ -69,7 +69,8 @@ worked through. The table lists what broke and the release that fixed it (detail
 | Merged restic jobs (a second campaign, Dec 12) | One repository written two ways merged into itself (history thinned); the deletion hold protected only the first destination; copy mode offered where it can't work; different repositories on one server called "the same" | Data loss | .206 |
 | Merged restic jobs | Copy into a repository with backups can double its space; old snapshots of a merged-in job never thinned; rename after a merge | Storage, annoyance | in progress |
 | Two-way sync (a third campaign, Dec 12: real rclone, three simulated computers, a real Seafile server) | Two computers syncing at the same moment lost an edit | Data loss | .207 |
-| Two-way sync | A computer joining with old files overwrote newer ones; databases corrupted; one-file folders stuck; deletes and overwrites under 50% not held; permissions lost; same-size edits lost on servers without file times (Seafile, plain WebDAV) | Data loss, privacy | in progress |
+| Two-way sync | A computer joining with old files overwrote newer ones; editor lock files synced; conflict copies lost their file type; false "both changed" alerts | Data loss, annoyance | .208 |
+| Two-way sync | Databases corrupted; one-file folders stuck; deletes and overwrites under 50% not held; permissions lost; same-size edits lost on servers without file times (Seafile, plain WebDAV) | Data loss, privacy | in progress |
 | Backrest import | Re-import duplicates; schedules systemd refuses; a repository-level retention policy ignored; merging onto a faster schedule shortens "keep last" history; crashes on odd configs | Data loss, broken jobs | in progress |
 
 ### Known gaps

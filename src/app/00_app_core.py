@@ -849,7 +849,11 @@ class BackupManagerApp(App):
         their widgets and raised NoMatches, which crashes a Textual app.
         """
         stack = self.screen_stack
-        base = stack[0] if stack else self.screen
+        if not stack:
+            # (the app is closing: a late result has nothing left to show in — "not there", which every caller
+            # already handles, instead of a ScreenStackError that nobody expects)
+            raise NoMatches(f"No nodes match {selector!r}: the app is closing")
+        base = stack[0]
         try:
             if expect_type is None:
                 return base.query_one(selector)

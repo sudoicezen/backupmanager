@@ -316,13 +316,14 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
     local L="$1" N NAMES SAME
     # (rclone's two-way sync: a file changed on BOTH sides keeps both copies, renamed — it said "success" and
     # nobody knew there were two versions now. The same file on both sides ("Files are equal") isn't one)
-    SAME=$(sed -nE 's/.*Files are equal! Skipping: //p' "$L" 2>/dev/null | sort -u)
+    # (rclone says it two ways: "Files are equal! Skipping: x" and "x: Files are equal but will copy anyway…")
+    SAME=$( { sed -nE 's/.*Files are equal! Skipping: //p' "$L"; sed -nE 's/.*INFO +: (.+): Files are equal but will copy anyway.*/\1/p' "$L"; } 2>/dev/null | sort -u)
     NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u | grep -vxF -- "$SAME" 2>/dev/null)
     [[ -z "$SAME" ]] && NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u)
     N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
     if (( ${N:-0} > 0 )); then
-        log_msg "WARNING: $N file(s) were changed on both sides - both copies are kept (the other one renamed, e.g. .conflict1): $(printf '%s' "$NAMES" | head -n 10 | paste -sd ',' | cut -c1-300)"
-        send_sync_warning "Sync $JOB_ID: $N file(s) changed on both sides" "Both copies are kept: one has a new name (e.g. name.conflict1). Compare them and keep the right one." "$(printf '%s' "$NAMES" | head -n 10)"
+        log_msg "WARNING: $N file(s) were changed on both sides - both copies are kept (the other one renamed, e.g. name.conflict1.ext): $(printf '%s' "$NAMES" | head -n 10 | paste -sd ',' | cut -c1-300)"
+        send_sync_warning "Sync $JOB_ID: $N file(s) changed on both sides" "Both copies are kept: one has a new name (e.g. report.conflict1.docx). Compare them and keep the right one." "$(printf '%s' "$NAMES" | head -n 10)"
     fi
     # (links rclone doesn't follow are left out, every run, without a word: said once a week — for each destination)
     NAMES=$(grep "Can't follow symlink" "$L" 2>/dev/null | sed -E 's/^.*NOTICE: +([^:]+):.*/\1/' | sort -u)
@@ -574,7 +575,14 @@ sync_worker() {
             --low-level-retries=10
             --exclude "*.tmp"
             --exclude "*.part"
+            --exclude "*.partial"
             --exclude "*~"
+            --exclude "~\$*"
+            --exclude ".~lock.*#"
+            --exclude ".*.sw[po]"
+            --exclude ".#*"
+            --exclude "*.crdownload"
+            --exclude ".goutputstream-*"
             --exclude ".sync"
             --exclude ".backupmanager-crumb.json"
             --exclude ".backupmanager-kept/**"
@@ -614,6 +622,8 @@ sync_worker() {
             local ROPTS=(-a --timeout=600 --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
                          --exclude "*~" --exclude ".rsync-partial/" --exclude ".backupmanager-kept/" \
+                         --exclude "*.partial" --exclude "~\$*" --exclude ".~lock.*#" --exclude ".*.sw[po]" \
+                         --exclude ".#*" --exclude "*.crdownload" --exclude ".goutputstream-*" \
                          "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")   # (kept copies + the shared-folder lock: never mirrored away)
             # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
             [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
@@ -668,10 +678,57 @@ sync_worker() {
             # --max-lock: rclone renews its lock while running, so a lock left by a run that was
             # killed part-way expires after 2 minutes instead of blocking this pair forever.
             local KEEPRUN=()
-            local BOPTS=(--conflict-resolve newer --conflict-loser num --resilient --recover --max-lock 2m "${BISYNC_EXTRA[@]}")
+            # (--suffix-keep-extension: a conflict copy is report.conflict1.docx — it still opens as a document)
+            local BOPTS=(--conflict-resolve newer --conflict-loser num --suffix-keep-extension --resilient --recover --max-lock 2m "${BISYNC_EXTRA[@]}")
             # A baseline (--resync) never deletes anything; "newer" keeps the newest copy of files
             # that differ instead of letting Path 1 always win.
             local RESYNC_OPTS=(--resync --resync-mode newer)
+            # (a baseline — the first one, or a rebuild the script starts by itself — with files on BOTH sides that
+            # DIFFER: nobody can tell from here which copy is the one to keep — an old copy brought over from a USB
+            # stick has a fresh file time, and either side may be the old one. Held: nothing is changed, the differing
+            # files are listed, you decide in backupmanager. Approved or asked-for baselines go ahead.)
+            join_check() {   # 0 go ahead · 7 held (they differ) · 1 couldn't compare (nothing changed, next run tries)
+                [[ "$FORCE_RESYNC" == 1 || "$ALLOW_DELETES" == 1 ]] && return 0
+                [[ -n "$(rclone lsf -R --files-only "$SOURCE" "${OPTS[@]}" 2>/dev/null | head -n 1)" && \
+                   -n "$(rclone lsf -R --files-only "$DEST" "${OPTS[@]}" 2>/dev/null | head -n 1)" ]] || return 0
+                local D E OUT RCC CHK="$HOLD.checked"
+                # (still waiting for you: the full comparison at most once an hour — hashing a big tree on every change)
+                if [[ "$WAS_HELD" == join* && -n "$(find "$CHK" -mmin -60 2>/dev/null)" ]]; then
+                    hold "join" "Still waiting: files differ between $SOURCE and $DEST - nothing was changed. Decide in backupmanager."
+                    return 7
+                fi
+                D=$(mktemp); E=$(mktemp)
+                OUT=$(rclone check "$SOURCE" "$DEST" "${OPTS[@]}" --differ "$D" --error "$E" 2>&1); RCC=$?
+                touch "$CHK" 2>/dev/null; give_back "$CHK"
+                if [[ -s "$E" ]] || (( RCC != 0 && RCC != 1 )); then
+                    log_msg "Couldn't compare $SOURCE and $DEST before a two-way baseline ($(head -n 3 "$E" | paste -sd ',' | cut -c1-200)) - nothing was changed; the next run tries again."
+                    rm -f "$D" "$E"; return 1
+                fi
+                if grep -qiE "no common hash|could not be checked" <<<"$OUT"; then
+                    # (no checksum both sides know: by size AND time then — files whose size or time differs)
+                    local A B
+                    A=$(mktemp); B=$(mktemp)
+                    rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" 2>/dev/null | sort > "$A"
+                    rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}" 2>/dev/null | sort > "$B"
+                    join -t $'\t' "$A" "$B" | awk -F'\t' '$2 != $4 || substr($3, 1, 19) != substr($5, 1, 19) {print $1}' >> "$D"
+                    rm -f "$A" "$B"
+                fi
+                if [[ -s "$D" ]]; then
+                    log_msg "These differ between $SOURCE and $DEST: $(sort -u "$D" | head -n 10 | paste -sd ',' | cut -c1-400)"
+                    hold "join" "$(sort -u "$D" | grep -c .) file(s) differ between $SOURCE and $DEST, and a two-way baseline would keep only one copy of each - nothing was changed. Check which copy is the right one; approving it in backupmanager keeps the newer copy of each, and puts the other aside in the kept-copies folder."
+                    rm -f "$D" "$E"; return 7
+                fi
+                rm -f "$D" "$E"; return 0
+            }
+            bm_rebuild() {   # a two-way baseline (rclone's --resync), after join_check — "known": rebuilt only because
+                # YOU changed how files are compared or what's left out, on a pair whose saved state was sound a moment
+                # ago (no unknown copy can come in there: as before, the newer copy wins and the other is kept)
+                if [[ "${1:-}" != known ]]; then
+                    local JC; join_check; JC=$?
+                    (( JC != 0 )) && return "$JC"
+                fi
+                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+            }
             # a baseline settles files that differ on the two sides by keeping the newer one — the other one is kept
             # in a dated folder beside its side, never just overwritten (rclone 1.66+; older ones can't)
             if rclone bisync --help 2>/dev/null | grep -q -- "--backup-dir1"; then
@@ -713,8 +770,9 @@ sync_worker() {
             # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
             local FILTER_SIG="" SIG_CHANGED=0
             # (drives mounted inside count too: one appearing over a folder the baseline knew lets the safe rebuild run)
-            (( ${#OWN_EXCL[@]} + ${#SKIP_EXCL[@]} + ${#NETX[@]} > 0 )) && \
-                FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
+            # ("excl-2": the built-in list of what's never synced — editors' lock files… — counts too: files the
+            # baseline knew and that list now leaves out look deleted, and the safe rebuild may take care of it)
+            FILTER_SIG=$(printf '%s\n' excl-2 "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
             # how files are compared (checksums on / off): kept apart, so only a change of THAT may rebuild the baseline
             # when rclone then sees every file as changed
@@ -726,9 +784,9 @@ sync_worker() {
                 else
                     log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy (this rclone can't keep the other one: 1.66+ can)"
                 fi
-                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                bm_rebuild
                 EXIT_CODE=$?
-                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
+                if [ $EXIT_CODE -ne 0 ] && [ $EXIT_CODE -ne 7 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                     # the folder for kept copies can't be made there (a read-only parent, a bucket…): without it, as
                     # before — said in the log, so it's known that differing files keep only the newer copy
                     log_msg "Couldn't make the folder for kept copies (${KD1:-} ${KD2:-}) - running the baseline without it: files that differ keep only the newer copy"
@@ -762,17 +820,17 @@ sync_worker() {
                 fi
                 if [ $EXIT_CODE -ne 0 ] && [[ $CMP_CHANGED == 1 ]] && bm_lastrun | grep -qi "all files were changed"; then
                     log_msg "How files are compared changed (checksums on / off) - rebuilding the two-way baseline once (nothing is deleted; where a file differs, one copy stays and the other is kept aside)"
-                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_rebuild known
                     EXIT_CODE=$?
                 fi
                 if [ $EXIT_CODE -ne 0 ] && [[ $SIG_CHANGED == 1 ]] && bm_lastrun | grep -qi "too many deletes"; then
                     log_msg "The folders this job leaves out changed - rebuilding the two-way baseline once (nothing is deleted; files deleted since the last run come back - delete them again)"
-                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_rebuild known
                     EXIT_CODE=$?
                 fi
                 if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qiE "must run --resync|cannot find prior|listing.*(missing|corrupt)"; then
                     log_msg "Bisync's saved state is unusable (an interrupted or failed run) - rebuilding the baseline with --resync (nothing is deleted; files deleted since the last good run come back - delete them again)"
-                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_rebuild
                     EXIT_CODE=$?
                 fi
                 if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qiE "empty (prior|current) path[12] listing"; then
@@ -782,7 +840,9 @@ sync_worker() {
                     # baseline (never deletes). A side that HAD files and has none now - everything was deleted there:
                     # held, and you decide in backupmanager (apply it on the other side too - those files are moved
                     # aside, not destroyed - or bring them back). A side that can't be read: left alone.
-                    local FILT=(--exclude "*.tmp" --exclude "*.part" --exclude "*~" --exclude ".sync"
+                    local FILT=(--exclude "*.tmp" --exclude "*.part" --exclude "*.partial" --exclude "*~"
+                                --exclude "~\$*" --exclude ".~lock.*#" --exclude ".*.sw[po]" --exclude ".#*"
+                                --exclude "*.crdownload" --exclude ".goutputstream-*" --exclude ".sync"
                                 --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**"
                                 "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
                     local F1="" F2=""
@@ -799,7 +859,7 @@ sync_worker() {
                             log_msg "Nothing to sync yet - both sides are empty (two-way sync starts by itself once either side has a file)"
                             # (the saved listings may still name files both sides no longer have: start them over
                             # empty, so the next file on either side is simply copied across)
-                            bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                            bm_rebuild
                             EXIT_CODE=$?     # (a start-over that failed isn't a success: its listings could be wrong)
                         else
                             local GONE=""
@@ -822,9 +882,9 @@ sync_worker() {
                                 else
                                     log_msg "The last baseline had no files and both sides have some now - a fresh baseline (nothing is deleted; where a file differs, one copy stays and the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)})"
                                 fi
-                                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                                bm_rebuild
                                 EXIT_CODE=$?
-                                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
+                                if [ $EXIT_CODE -ne 0 ] && [ $EXIT_CODE -ne 7 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                                     log_msg "Couldn't make the folder for kept copies - running the baseline without it"
                                     bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
                                     EXIT_CODE=$?
@@ -1686,7 +1746,9 @@ def watch_exclude_regex(job: dict) -> str:
             skips += [f"^{ere(r)}{rx}(/|$)" for r in roots]
         else:
             skips.append(f"/{rx}(/|$)")
-    tmp = r"\.(tmp|part|partial)$|~$|/\.rsync-partial(/|$)|/\.backupmanager-kept(/|$)"
+    # (and editors' lock / swap files and half-downloads: they're written and removed with every save)
+    tmp = (r"\.(tmp|part|partial|crdownload)$|~$|/\.rsync-partial(/|$)|/\.backupmanager-kept(/|$)|"
+           r"/~\$[^/]*$|/\.~lock\.[^/]*#$|/\.[^/]*\.sw[po]$|/\.#[^/]*$|/\.goutputstream-[^/]*$")
     return "|".join([f"/\\.(sync|backupmanager-crumb\\.json)$|^({dirs})(/|$)", tmp] + list(dict.fromkeys(skips)))
 
 
@@ -2255,6 +2317,8 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "deletes", "n": int(what[1]), "dest": dest}
         if what[:1] == ["toomany"]:
             return {"kind": "toomany", "dest": dest}
+        if what[:1] == ["join"]:    # (a first two-way sync with files that differ on both sides)
+            return {"kind": "join", "dest": dest}
     return None
 
 

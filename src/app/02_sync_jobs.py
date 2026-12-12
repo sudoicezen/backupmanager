@@ -424,6 +424,13 @@
                     "(more than the mirror's limit, or everything — its source is empty but for its .sync marker: "
                     "that's why it stopped). Check first that they vanished from "
                     f"{job['source']} on purpose: if not, put them back there and press ▶ Sync now instead.")
+        elif h["kind"] == "join":
+            what = (f"A two-way baseline of {job['source']} and {h['dest']} (its first sync, or one rebuilt after its "
+                    "saved state was lost) found files that differ on the two sides (their names are in the sync's log). Nobody can tell from here which copy is the right one — "
+                    "an old copy brought over from a USB stick has a fresh file time. Approving keeps the NEWER copy of "
+                    "each (by file time) and puts the other aside in a dated .backupmanager-kept folder beside it, kept "
+                    "30 days. Check the listed files first; not sure? copy the right versions into one side by hand, "
+                    "then approve.")
         else:
             what = ("Many files were deleted (or a big folder renamed) on one side. Approving copies that to the other "
                     "side once. Where this rclone can, the files deleted there are kept in a dated folder "
@@ -435,7 +442,8 @@
             log_activity("Sync", f"Approved the held deletions of {job.get('label') or job['id']}", h["kind"])
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
             self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""))
-        self._confirm("🗑 Approve the deletions?", what, "Approve — Run It Once", go, variant="error")
+        self._confirm("🔀 Approve the first two-way sync?" if h["kind"] == "join" else "🗑 Approve the deletions?", what,
+                      "Approve — Run It Once", go, variant="error")
 
     def _sync_emptied_back(self, job: dict) -> None:
         if job.get("trigger") == "cron-root" and not self._prime_sudo():

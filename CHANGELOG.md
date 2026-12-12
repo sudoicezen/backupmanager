@@ -4,6 +4,30 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.212
+
+- **Imported Backrest plans now back up nested filesystems inside their folders.** A plan that backs up a folder at
+  Backrest's container path (e.g. `/immich`) shows the real folder there with a mount that exists only for the
+  backup. That mount was a plain bind, which doesn't carry along anything mounted *inside* the folder. So a ZFS
+  dataset nested in it (say `~/data/media/movies` inside `~/data`), or a Btrfs subvolume or another disk *mounted*
+  inside it, appeared as an empty folder and was backed up empty, without a word. Backrest itself didn't have this
+  problem, because Docker's mounts include what's nested. The mount is now recursive (`--rbind`). What isn't your
+  files is still left out, and the log says which: network and cloud mounts, system and temporary filesystems,
+  automount points, and FUSE mounts someone mounted as themselves (a locked vault, which even root can't read).
+  If your plans' folders have nothing mounted inside them, nothing changes for you. If they do, the next backup
+  includes those files: it may take longer and add data, once.
+- How to tell whether it affected you: take the folder *on this computer* that a plan's container path points to
+  (backupmanager shows it next to the plan, e.g. `/home/alex/data` for `/data`), and on the computer that runs the
+  plans run `findmnt -rn -o TARGET,FSTYPE | grep -F '/home/alex/data/'` (with your folder, ending in `/`; a space in a
+  name shows as `\x20`). Each line is something mounted inside it: local ones (zfs, btrfs, ext4, xfs…) are what was
+  missing. Its files are missing from the
+  backups the plan made since it was imported into backupmanager, and are included from this version on.
+  (Snapshots Backrest itself made earlier have them. Plans switched to their real folders with 🔁 were never
+  affected.)
+- Settings format 24: plan scripts are written again once (needs sudo, as always for root jobs).
+- Tested for real in CI on a throw-away ZFS pool: a plan with a nested dataset backs up its files at the container
+  path, and nothing stays mounted afterwards.
+
 ### 2026.12.10.211
 
 - **Docker and Podman: one folder for all your compose stacks.** The first time you open the page, it asks where your

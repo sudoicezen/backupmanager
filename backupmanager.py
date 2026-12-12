@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.211"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.212"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -623,7 +623,7 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 23
+SETTINGS_FORMAT = 24
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -4048,8 +4048,14 @@ def br_script(job: dict) -> str:
     inner_cases, snapdirs = [], []
     for i, d in enumerate(dests):
         if not d.get("real_paths"):
+            # (--rbind: the folder WITH what's mounted inside it — a nested ZFS dataset, or a Btrfs subvolume or another
+            # disk MOUNTED inside, is its own filesystem, and a plain bind showed it as an empty folder: backed up
+            # empty, without a word. Docker's own mounts are recursive, so Backrest itself saw them. What isn't your
+            # files — network / cloud mounts, system and temporary filesystems, automount points, someone's own FUSE
+            # mounts (a locked vault) — is left out below. Read-only on top: restic only reads.)
             inner_cases.append(f"      {i})\n" + "\n".join(
-                f"        mount -o bind,ro {q(m['host'])} {q(m['snap'])} || exit 21" for m in d.get("maps") or []) +
+                f"        mount --rbind {q(m['host'])} {q(m['snap'])} || exit 21\n"
+                f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true" for m in d.get("maps") or []) +
                 " ;;")
             snapdirs += [m["snap"] for m in d.get("maps") or [] if m["snap"] not in snapdirs]
     mounts = ("    case \"${3:-0}\" in\n" + "\n".join(inner_cases) + "\n    esac") if inner_cases else ""
@@ -4090,8 +4096,7 @@ def br_script(job: dict) -> str:
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
-                  # (network / cloud mounts inside the real folders are left out — the namespace's plain bind
-                  # mounts never carry them along)
+                  # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
                   'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
                   '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
@@ -4134,11 +4139,28 @@ repo_show() {{   # the repository without a password in it (rest:https://user:pw
                                  *) echo "$RESTIC_REPOSITORY" ;; esac
 }}
 
+bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / temporary filesystems, automount points, and
+    # FUSE mounts someone mounted as themselves (root can't read a locked vault either). Real disks stay in.
+    command -v findmnt >/dev/null 2>&1 || return 0
+    findmnt -rn -o TARGET,FSTYPE,OPTIONS 2>/dev/null | while read -r M T O; do
+        M=$(printf '%b' "$M")
+        case "$T" in
+            proc|sysfs|devtmpfs|devpts|cgroup|cgroup2|debugfs|tracefs|bpf|nsfs|binfmt_misc|securityfs|pstore|\
+            efivarfs|configfs|fusectl|mqueue|hugetlbfs|autofs|tmpfs|ramfs|overlay|squashfs) ;;
+            fuse|fuse.*|fuseblk) [[ ",$O," == *,user_id=0,* ]] && continue ;;
+            *) continue ;;
+        esac
+        local S
+        for S in "$@"; do S="${{S%/}}"; [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"; done
+    done | sort -u
+}}
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
 {mounts}
     use_dest "${{3:-0}}"
-    exec restic "${{FLAGS[@]}}" $BM_RESTIC_FLAGS backup $2 --host "$HOST" "${{TAGS[@]}}" "${{EXCL[@]}}" "${{BFLAGS[@]}}" "${{PATHS[@]}}"
+    NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this computer's files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${{PATHS[@]}}")
+    while IFS= read -r M; do echo "    left out (a system / temporary filesystem, an automount point or someone's own FUSE mount): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_inner_skip "${{PATHS[@]}}")
+    exec restic "${{FLAGS[@]}}" $BM_RESTIC_FLAGS backup $2 --host "$HOST" "${{TAGS[@]}}" "${{EXCL[@]}}" "${{NETX[@]}}" "${{BFLAGS[@]}}" "${{PATHS[@]}}"
 fi
 
 use_dest "${{BM_DEST:-0}}"

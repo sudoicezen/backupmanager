@@ -508,6 +508,30 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.212
+
+- **Imported Backrest plans now back up nested filesystems inside their folders.** A plan that backs up a folder at
+  Backrest's container path (e.g. `/immich`) shows the real folder there with a mount that exists only for the
+  backup. That mount was a plain bind, which doesn't carry along anything mounted *inside* the folder. So a ZFS
+  dataset nested in it (say `~/data/media/movies` inside `~/data`), or a Btrfs subvolume or another disk *mounted*
+  inside it, appeared as an empty folder and was backed up empty, without a word. Backrest itself didn't have this
+  problem, because Docker's mounts include what's nested. The mount is now recursive (`--rbind`). What isn't your
+  files is still left out, and the log says which: network and cloud mounts, system and temporary filesystems,
+  automount points, and FUSE mounts someone mounted as themselves (a locked vault, which even root can't read).
+  If your plans' folders have nothing mounted inside them, nothing changes for you. If they do, the next backup
+  includes those files: it may take longer and add data, once.
+- How to tell whether it affected you: take the folder *on this computer* that a plan's container path points to
+  (backupmanager shows it next to the plan, e.g. `/home/alex/data` for `/data`), and on the computer that runs the
+  plans run `findmnt -rn -o TARGET,FSTYPE | grep -F '/home/alex/data/'` (with your folder, ending in `/`; a space in a
+  name shows as `\x20`). Each line is something mounted inside it: local ones (zfs, btrfs, ext4, xfs…) are what was
+  missing. Its files are missing from the
+  backups the plan made since it was imported into backupmanager, and are included from this version on.
+  (Snapshots Backrest itself made earlier have them. Plans switched to their real folders with 🔁 were never
+  affected.)
+- Settings format 24: plan scripts are written again once (needs sudo, as always for root jobs).
+- Tested for real in CI on a throw-away ZFS pool: a plan with a nested dataset backs up its files at the container
+  path, and nothing stays mounted afterwards.
+
 ### 2026.12.10.211
 
 - **Docker and Podman: one folder for all your compose stacks.** The first time you open the page, it asks where your
@@ -618,31 +642,6 @@ More two-way sync fixes.
   there's simply nothing to show it in. Seen once more in CI.
 - (The settings format stays 22: the first-sync hold matters for a sync's first run, which always uses a freshly
   written script. Existing syncs get the rest the next time they're saved.)
-
-### 2026.12.10.207
-
-The first of the two-way sync fixes, from a dedicated test with real rclone and three simulated computers.
-- **Two computers syncing with one shared folder take turns, and no edit is lost.** When both ran at the same
-  moment (the offered schedules start every computer at the same minute), one computer's edit ended up only in the
-  kept folder, with no conflict copy and no warning.
-  - Each two-way sync now holds a lock on the shared folder while it runs, so the next one sees both changes and
-    keeps both (one as a conflict copy).
-  - The lock names the computer by its machine id (two computers can share a name, like "raspberrypi") and the run
-    by a random token. A run waits up to 2 minutes for another to finish, then skips with its own message ("another
-    computer was syncing") and tries again next time. A live sync retries every minute.
-  - A lock that can't be read is never taken as "no lock". A lock older than 15 minutes, or left by a run of this
-    computer that crashed, is stale.
-  - When systemd stops a sync, rclone is let finish before the lock goes.
-  - It lowers the risk rather than ruling it out: cloud storage has no atomic lock, so two computers writing within
-    moments of each other are caught by reading the lock back after twice the write's own time.
-    The lock's age is judged by each computer's own clock, so keep clocks in sync: a clock wrong by more than 15
-    minutes can misjudge it.
-  - The lock lives in `.backupmanager-kept/`, which every version leaves out of syncing. rsync mirrors now leave
-    that folder alone too.
-  - Scheduled two-way syncs start up to 90 seconds apart. "Sync Now" never waits for that.
-  - A root-run sync on a folder of yours doesn't use the lock: root never writes into your folders.
-- (The settings format stays 22: existing two-way syncs get this the next time they're saved. A fourth "write your
-  job files again" in two days isn't worth it here. Syncs saved since .206's rewrite already carry it.)
 <!-- recent-changes:end -->
 
 ## License

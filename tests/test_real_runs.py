@@ -151,7 +151,16 @@ def test_tar_job_script_writes_a_complete_archive(home):
         before = set(os.listdir("/tmp"))
         r = _run(chk)
         assert "ok:" in r.stdout and "all repositories OK" in r.stdout, r.stdout[-1500:]
-        assert not {x for x in set(os.listdir("/tmp")) - before if x.startswith("tmp")}   # (nothing unpacked there)
+        # (nothing of THIS backup unpacked there — other tests running at the same time make their own tmp.* folders
+        # in /tmp, so a plain "nothing new in /tmp" failed now and then on CI for nothing)
+        ours = {p.name for p in src.rglob("*") if p.is_file()}
+        leaked = []
+        for x in set(os.listdir("/tmp")) - before:
+            try:
+                leaked += [str(f) for f in Path("/tmp", x).rglob("*") if f.name in ours]
+            except OSError:
+                pass
+        assert not leaked, leaked[:5]
 
 
 def test_kopia_job_script_backs_up_and_restores(home):

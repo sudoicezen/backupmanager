@@ -2738,7 +2738,10 @@ def test_backrest_merge_with_different_container_paths_and_switches():
     b["disabled"] = True
     t = BM.br_script(a)
     assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
-    assert "mount -o bind,ro /srv/data /data" in t and "mount -o bind,ro /srv/data /backup/data" in t
+    # (2026.12.10.212: --rbind — a dataset nested in the folder came out empty with a plain bind)
+    assert "mount --rbind /srv/data /data" in t and "mount --rbind /srv/data /backup/data" in t
+    assert "mount -o bind,ro" not in t and t.count('NETX+=(--exclude "$(bm_literal "$M")")') >= 3
+    assert "bm_inner_skip()" in t and "fuse|fuse.*|fuseblk)" in t       # (review: what isn't your files stays out)
     assert "PATHS=(/data)" in t and "PATHS=(/backup/data)" in t and "ON=0" in t and "switched off" in t
     st2 = {"restic_jobs": [], "backup_jobs": [], "syncs": [], "backrest_jobs": [_br_plan("x", "/r/1"),
                                                                                 _br_plan("y", "/r/1")]}

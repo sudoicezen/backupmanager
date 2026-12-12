@@ -21,6 +21,7 @@ cleanup() {
     for p in "$P1" "$P2"; do zpool list -H "$p" >/dev/null 2>&1 && zpool destroy -f "$p"; done
     for m in "$WORK/b1" "$WORK/b2"; do mountpoint -q "$m" 2>/dev/null && umount "$m"; done
     for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null; done
+    rmdir /bmchk-plan 2>/dev/null || true   # (the plan check's empty container-path folder)
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -215,6 +216,43 @@ if command -v mkfs.btrfs >/dev/null 2>&1; then
     fi
 else
     echo; echo "--- Btrfs: not installed — skipped ---"
+fi
+
+# --- Backrest plans at their container paths: a dataset NESTED in the folder is backed up with its files (a plain bind
+# mount showed it as an empty folder — 2026.12.10.212) — the app's own plan script, a throw-away restic repository ---
+if command -v zfs >/dev/null 2>&1 && command -v restic >/dev/null 2>&1 && zpool list -H "$P1" >/dev/null 2>&1; then
+    echo; echo "--- Backrest plan: nested dataset inside a mapped folder ---"
+    zfs create -o mountpoint="$WORK/plan" "$P1/plan" && zfs create "$P1/plan/nested"
+    echo top > "$WORK/plan/top.txt"; echo inner > "$WORK/plan/nested/inner.txt"
+    mkdir -p "$WORK/etc/backrest" "$WORK/repo"
+    echo "test-only-pw" > "$WORK/etc/backrest/bmchk.pass"; chmod 600 "$WORK/etc/backrest/bmchk.pass"
+    RESTIC_PASSWORD_FILE="$WORK/etc/backrest/bmchk.pass" restic init -r "$WORK/repo" >/dev/null 2>&1
+    HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$WORK" <<'PYEOF'
+import importlib.util, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
+work = sys.argv[2]
+sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
+job = {"name": "bmchk", "plan_id": "bmchk", "uri": f"{work}/repo", "env": {}, "rclone_conf": "",
+       "paths": ["/bmchk-plan"], "maps": [{"host": f"{work}/plan", "snap": "/bmchk-plan"}], "tags": ["plan:bmchk"],
+       "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [], "retention": {}, "host": "bmchk", "webhook": ""}
+open(f"{work}/plan.sh", "w").write(bm.br_script(job))
+PYEOF
+    sed -i -e "s|/etc/backupmanager|$WORK/etc|g" -e "s|/var/log/backupmanager|$WORK/log|g" \
+           -e "s|/var/cache/backupmanager|$WORK/cache|g" -e "s|/var/lib/backupmanager|$WORK/varlib|g" "$WORK/plan.sh"
+    chmod 700 "$WORK/plan.sh"   # (it starts itself again inside the private namespace — as installed, executable)
+    bash "$WORK/plan.sh" > "$WORK/plan.log" 2>&1
+    LS=$(RESTIC_PASSWORD_FILE="$WORK/etc/backrest/bmchk.pass" restic -r "$WORK/repo" ls latest 2>/dev/null)
+    grep -qx "/bmchk-plan/top.txt" <<<"$LS" && ok "plan: the folder's own file is backed up (at the container path)" \
+        || { bad "plan: top.txt missing"; sed 's/^/      /' "$WORK/plan.log" | tail -n 15; }
+    grep -qx "/bmchk-plan/nested/inner.txt" <<<"$LS" && ok "plan: the NESTED dataset's file is backed up too" \
+        || { bad "plan: the nested dataset was backed up empty"; sed 's/^/      /' "$WORK/plan.log" | tail -n 15; }
+    [[ ! -e /bmchk-plan ]] || [[ -z "$(ls -A /bmchk-plan 2>/dev/null)" ]] && ok "plan: nothing shows at the container path outside the backup" \
+        || bad "plan: the container path is still mounted outside the backup"
+    rmdir /bmchk-plan 2>/dev/null || true
+    zfs destroy -r "$P1/plan"
+else
+    echo; echo "--- Backrest plan, nested dataset: skipped (needs zfs, restic and the test pool) ---"
 fi
 
 # --- 🏠 Back Up Someone Else Here is retired (.189): a guest left from .176–.188 can still be revoked — for real, on a

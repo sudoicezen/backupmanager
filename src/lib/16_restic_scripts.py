@@ -306,8 +306,16 @@ bm_locks_ours_and_old() {{
 import datetime, json, re, socket, sys
 j = json.load(sys.stdin)
 t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00"))
+import os
 old = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() > 1800
-sys.exit(0 if old and j.get("hostname") == socket.gethostname() else 1)' || return 1
+try:
+    os.kill(int(j.get("pid") or 0), 0)
+    gone = False
+except ProcessLookupError:
+    gone = True
+except (PermissionError, ValueError, OverflowError):
+    gone = False
+sys.exit(0 if (old or gone) and j.get("hostname") == socket.gethostname() else 1)' || return 1
     done
     return 0
 }}
@@ -486,8 +494,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # a lock left by a run that was killed (power cut, reboot): older restic let it block every backup from then on.
     # restic unlock removes STALE locks only (a run still going anywhere refreshes its lock) — and only when no
     # restic runs on this computer at all (another user's or root's would look stale to it)
-    # (only when EVERY lock there was made by this computer and is over 30 minutes old — a run still going refreshes
-    # its lock every 5: never another computer's, even one with the same name, and never a live one)
+    # (only when EVERY lock there was made by this computer, and its process is gone or it's over 30 minutes old — a
+    # run still going refreshes its lock every 5 — restic's own rule for a stale lock: never another computer's)
     if [[ -n "$(restic --no-lock list locks 2>/dev/null | head -n 1)" ]] && ! pgrep -x restic >/dev/null && bm_locks_ours_and_old; then
         UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi

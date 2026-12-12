@@ -36,6 +36,46 @@ PG_SEARCH_PATH_FIX = ("s/SELECT pg_catalog.set_config('search_path', '', false);
                       "SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true);/g")
 
 
+def compose_layout(compose: list[str]) -> tuple[dict, list[str]]:
+    """What a compose project's files say, running or not: {container name: service} and the bind-mounted folders.
+    ({}, []) when it can't be read (podman-compose has no JSON output: only what's running is known then)."""
+    if not compose:
+        return {}, []
+    rc, out = _run_quiet(list(compose) + ["config", "--format", "json"], timeout=30)
+    try:
+        data = json.loads(out) if rc == 0 else {}
+    except ValueError:
+        return {}, []
+    project = str(data.get("name") or "")
+    names: dict = {}
+    binds: list[str] = []
+    for svc, d in (data.get("services") or {}).items():
+        if not isinstance(d, dict):
+            continue
+        names[str(d.get("container_name") or f"{project}-{svc}-1")] = str(svc)
+        for v in d.get("volumes") or []:
+            if isinstance(v, dict) and v.get("type") == "bind" and str(v.get("source") or "").startswith("/") \
+                    and not v.get("read_only"):          # (read-only: the container's input, not its data)
+                binds.append(str(v["source"]))
+    return names, binds
+
+
+STACK_RESTORE_NEVER = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot", "/etc", "/run", "/var/run",
+                       "/sys", "/proc", "/dev", "/root", "/var/lib/docker", "/var/lib/containers", "/snap", "/tmp")
+
+
+def stack_restore_folder_ok(path: str, stack_dir: str) -> bool:
+    """May a stack restore put this bind-mounted folder back? Restoring overwrites what's there: never "/", your home
+    folder or a folder holding it, a folder above the stack's own (all the other stacks), system trees or the
+    container engines' own storage — a container that mounts those (a file browser, a monitor) only borrows them."""
+    p = os.path.realpath(os.path.expanduser(path)).rstrip("/") or "/"
+    home = os.path.realpath(str(Path.home())).rstrip("/")
+    sd = os.path.realpath(os.path.expanduser(stack_dir)).rstrip("/")
+    if p == "/" or p == home or home.startswith(p + "/") or (sd and sd.startswith(p + "/")):
+        return False
+    return not any(p == x or p.startswith(x + "/") for x in STACK_RESTORE_NEVER)
+
+
 def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: str) -> str:
     """Bash that loads a .sql.gz dump into a running database container. Postgres: the search_path fix first; it
     runs on past errors (a whole-server dump re-creates roles that exist — those are fine) but every OTHER error is

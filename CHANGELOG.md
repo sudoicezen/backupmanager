@@ -4,6 +4,33 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.196
+
+Add-on fixes from the test campaign.
+- **Restoring a stack that's stopped or removed brings its database back too.** The restore used to match
+  database dumps and folders to the stack's running containers only. With the stack down, the dump wasn't loaded,
+  so the app started with an empty database, and folders outside the stack's own weren't restored. Both are now
+  read from its compose files (this needs Docker Compose; podman-compose still goes by what's running).
+- **A new container's settings keep a `$` as typed.** "Run a new container" as a stack wrote its .env file
+  unquoted, so compose changed a password with `$` in it before the container saw it. Checked with real compose.
+- **A new stack never replaces an existing .env file** in the folder you pick.
+- **A stack restore never puts back `/`, your home folder, a folder above the stack's own, or system folders**,
+  even when a container mounts one (a file browser, a monitor). Restoring overwrites what's there, and those
+  folders are only borrowed. Read-only mounts are left out too. A folder it uses that's missing (a rebuilt
+  computer) is restored, not skipped. If its compose files can't be read, the confirmation says so: restore its
+  folder first, then run the restore again.
+- **A stopped database is given time to start** before its dump is loaded. Postgres is asked until it answers,
+  instead of a fixed 15 seconds that loaded nothing on a slow computer.
+- **"Switch over to compose" only removes the container once its stack was really written.** A container's
+  settings, passwords included, live only in it.
+- **Restic: a lock from this computer whose run is gone no longer holds up the next backup.** This is restic's
+  own rule for a stale lock: before, the backup could wait 10 minutes and fail. Another computer's lock is still
+  never touched.
+  (The settings format stays 19: existing restic jobs get this the next time they're saved. A third "write your
+  job files again" in a row isn't worth it for this, because without it a stale lock still clears after 30 minutes.)
+- **No more freezes from the Immich add-on.** "Set up a new Immich" and "How to put Immich back" looked for
+  Immich on the screen's thread, which could freeze the app while docker answered.
+
 ### 2026.12.10.195
 
 Backup engine fixes from the test campaign. Settings format 19: you're asked once to write your job files again,

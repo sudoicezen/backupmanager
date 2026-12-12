@@ -159,16 +159,26 @@
         if not sdir or not compose:
             self._result("♻ Restore the stack", False, "This stack's folder isn't known, so it can't be restored here.")
             return
-        names = [c["name"] for c in s.get("containers") or []]
-        binds: list[str] = []
+        # (a stack that's down or was removed has no containers to look at: its compose files still say which
+        # containers it has and which folders they use — without that, its database dump wasn't loaded (it started
+        # empty) and folders outside the stack's own weren't restored)
+        cnames, cbinds = compose_layout(compose)
+        have = {c["name"] for c in s.get("containers") or []}
+        s = {**s, "containers": list(s.get("containers") or []) + [
+            {"name": n, "labels": {"com.docker.compose.service": svc}} for n, svc in cnames.items() if n not in have]}
+        names = [c["name"] for c in s.get("containers") or [] if c["name"] in have]
+        # (folders it mounts that don't exist (yet) are kept: on a rebuilt computer they're exactly what's missing)
+        binds: list[str] = [os.path.realpath(b) for b in cbinds if stack_restore_folder_ok(b, sdir)]
+        if not cnames:
+            s["layout_unread"] = True
         if names:
             rc, out = _run_quiet(cli + ["inspect"] + names, timeout=30)
             try:
                 for info in json.loads(out) if rc == 0 else []:
                     for m in info.get("Mounts") or []:
                         src = m.get("Source") or ""
-                        if m.get("Type") == "bind" and os.path.isdir(src) and \
-                                not src.startswith(("/var/run", "/run", "/etc", "/sys", "/proc", "/dev")):
+                        if m.get("Type") == "bind" and m.get("RW", True) and os.path.isdir(src) and \
+                                stack_restore_folder_ok(src, sdir):
                             binds.append(os.path.realpath(src))
             except ValueError:
                 pass
@@ -261,8 +271,12 @@
             # only a dump that came out whole is loaded (a cut-off one would drop the databases, then load part)
             lines += [f"if {get} && gzip -t {q(tmp)} 2>/dev/null; then"]
             if svc:
+                # (until it answers: a database starting on a fresh, empty folder takes a while — a fixed wait
+                # loaded nothing on a slow computer)
+                wait = (f"for _ in $(seq 1 60); do {cl} exec {q(st['container'])} pg_isready -q 2>/dev/null && break; "
+                        "sleep 2; done" if st["type"] == "postgres" else "sleep 15")
                 lines += [f"    echo 'Starting only the database ({svc}) to load its dump'",
-                          f"    {cmp} up -d {q(svc)} || RC=$?", "    sleep 15"]
+                          f"    {cmp} up -d {q(svc)} || RC=$?", "    " + wait]
             lines += ["    " + db_load_bash(cli, st["container"], st["type"], st.get("user") or "", tmp) + " || RC=$?",
                       "else",
                       "    echo " + q(f"❌ Couldn't get {st['container']}'s dump out of the backup whole — its database "
@@ -277,6 +291,9 @@
                  + " from the same backup" if dbs else "\n3. (no database dump of this stack in that backup)") +
                 "\n4. starts it again" +
                 (f"\n\nNot in that job's backups (left as they are): {', '.join(missing)}" if missing else "") +
+                ("\n\n⚠️ Its compose files couldn't be read (gone, or a setting missing from its .env), so only "
+                 "what's running is known: if its folder was lost, restore the folder first, then run this again "
+                 "to load its database." if s.get("layout_unread") else "") +
                 "\n\nFiles added since then are kept; files that existed then are overwritten. Named Docker volumes "
                 "are only restored if their folder is in the backup.")
 

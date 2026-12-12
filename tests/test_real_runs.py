@@ -32,8 +32,17 @@ def home(tmp_path, monkeypatch):
 
 
 def _run(script: Path, timeout: int = 300) -> subprocess.CompletedProcess:
-    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=timeout,
-                       env={**os.environ, "HOME": os.environ["HOME"]})
+    # (its own process group, ended whole on a timeout: a hung script kept its job's lock, and every later test of
+    # the same job in this worker then found it "already running" and backed up nothing)
+    p = subprocess.Popen(["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env={**os.environ, "HOME": os.environ["HOME"]}, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, 9)
+        out, err = p.communicate()
+        raise AssertionError(f"{script.name} hung:\n{out[-2000:]}\n{err[-2000:]}") from None
+    r = subprocess.CompletedProcess(p.args, p.returncode, out, err)
     assert r.returncode == 0, f"{script.name} failed ({r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
     return r
 
@@ -66,12 +75,13 @@ def test_restic_job_script_backs_up_and_restores(home):
     env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
     # a prune killed halfway (a power cut): its lock is left behind — the next backup clears it (stale only) and runs
     import time
-    p = subprocess.Popen(["restic", "prune"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(["restic", "prune"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
     for _ in range(500):
         if any((repo / "locks").iterdir()):
             break
         time.sleep(0.01)
-    p.kill()
+    os.killpg(p.pid, 9)          # (the whole group: where restic is a wrapper, the real one is killed too)
     p.wait()
     _run(script)                                                   # second run: a new snapshot (despite the lock)
     snaps = subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True, timeout=120)
@@ -760,14 +770,15 @@ def test_restic_unlocks_only_its_own_old_locks(tmp_path):
     (fake / "restic").write_text('#!/bin/sh\ncase "$*" in *"list locks"*) echo abc123;; *"cat lock"*) cat "$LOCKJSON";; esac\n')
     (fake / "restic").chmod(0o755)
 
-    def ok(host, minutes):
+    def ok(host, minutes, pid=999999):
         t = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes)).astimezone()
         (tmp_path / "l.json").write_text(f'{{"time": "{t.isoformat()[:19]}.123456789{t.isoformat()[-6:]}", '
-                                         f'"hostname": "{host}", "pid": 99999}}')
+                                         f'"hostname": "{host}", "pid": {pid}}}')
         r = subprocess.run(["bash", "-c", fn + "\nbm_locks_ours_and_old"], timeout=30,
                            env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "LOCKJSON": str(tmp_path / "l.json")})
         return r.returncode == 0
     me = socket.gethostname()
     assert ok(me, 45)                       # (this computer's, 45 minutes old: stale for sure)
-    assert not ok(me, 5)                    # (fresh: maybe a run that's still going)
+    assert ok(me, 5)                        # (fresh, but its process is gone: stale — restic's own rule)
+    assert not ok(me, 5, pid=os.getpid())   # (fresh and its process still runs: a live lock — never)
     assert not ok("other-computer", 45)     # (another computer's: never)

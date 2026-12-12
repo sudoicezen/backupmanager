@@ -8993,3 +8993,70 @@ def test_a_failed_rebuild_keeps_the_old_python_environment(monkeypatch, tmp_path
     assert BM._build_venv() is True and not venv.is_symlink()
     assert not (tmp_path / "venv.old").exists() and not BM.os.path.lexists(tmp_path / "venv.old")
     assert BM._build_venv() is True
+
+
+async def test_stack_restore_of_a_stopped_stack_knows_its_containers_and_folders(bm, monkeypatch, tmp_path):
+    """Test campaign, 2026-12-11: restoring a stack that was down (or removed) matched database dumps and folders to
+    RUNNING containers only — the dump wasn't loaded (the app started empty) and folders outside the stack's own
+    weren't restored. Its compose files say both, running or not."""
+    import json
+    sdir, media = tmp_path / "stacks" / "photos", tmp_path / "media"
+    sdir.mkdir(parents=True)
+    media.mkdir()
+    layout = {"name": "photos", "services": {
+        "db": {"container_name": "photos_pg", "volumes": [{"type": "bind", "source": str(sdir / "pg")}]},
+        "app": {"volumes": [{"type": "bind", "source": str(media)}, {"type": "volume", "source": "cache"}]}}}
+    # (the test's folders live under /tmp — never restored for real)
+    monkeypatch.setattr(bm, "STACK_RESTORE_NEVER", tuple(x for x in bm.STACK_RESTORE_NEVER if x != "/tmp"))
+    # review of .196: never "/", the home folder, a folder above the stack, system trees; read-only mounts left out
+    home = str(bm.Path.home())
+    assert not bm.stack_restore_folder_ok("/", str(sdir)) and not bm.stack_restore_folder_ok(home, str(sdir))
+    assert not bm.stack_restore_folder_ok(str(tmp_path / "stacks"), str(sdir))
+    assert not bm.stack_restore_folder_ok("/var/lib/docker/volumes/x", str(sdir))
+    assert bm.stack_restore_folder_ok(str(media), str(sdir)) and bm.stack_restore_folder_ok(str(tmp_path / "gone"), str(sdir))
+    layout["services"]["app"]["volumes"] += [{"type": "bind", "source": "/", "read_only": False},
+                                             {"type": "bind", "source": str(tmp_path / "ro"), "read_only": True},
+                                             {"type": "bind", "source": str(tmp_path / "gone")}]
+    real = bm._run_quiet
+    monkeypatch.setattr(bm, "_run_quiet", lambda cmd, *a, **k: (0, json.dumps(layout)) if "config" in cmd
+                        and "--format" in cmd else real(cmd, *a, **k))
+    names, binds = bm.compose_layout(["docker", "compose", "-f", str(sdir / "compose.yaml")])
+    assert names == {"photos_pg": "db", "photos-app-1": "app"} and str(media) in binds
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state["restic_jobs"] = [{"name": "stacks", "source": str(tmp_path), "sources": [str(tmp_path)],
+                                     "repo": str(tmp_path / "r"), "password_file": str(tmp_path / "p")}]
+        got = []
+        monkeypatch.setattr(app, "_pick_restic_repo", lambda j, t, fn: got.append(fn))
+        app._stack_restore({"name": "photos", "dir": str(sdir), "containers": []},
+                           ["docker"], ["docker", "compose", "-f", str(sdir / "compose.yaml")])
+        await pilot.pause(0.2)
+        seen = []
+        monkeypatch.setattr(app, "_stack_restore_snaps", lambda *a: seen.append(a))
+        got[0](0)
+        s, _cli, _compose, folders = seen[0][:4]
+        assert {c["name"] for c in s["containers"]} == {"photos_pg", "photos-app-1"}
+        assert str(media) in folders and str(sdir) in folders and str(tmp_path / "gone") in folders
+        assert "/" not in folders and str(tmp_path / "ro") not in folders
+
+
+async def test_immich_setup_form_still_validates(bm, tmp_path):
+    """Review of .196: moving the Immich lookup off the screen's thread left the setup form without the Docker plugin
+    it checks against — "Set it up" raised NameError every time. The form is opened and its check run."""
+    import types
+    mod = types.ModuleType("p")
+    mod.bm = bm
+    exec((bm.Path(__file__).resolve().parents[1] / "modules" / "plugin_immich.py").read_text(), mod.__dict__)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        mod._deploy_form(app, None, None)
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.FormModal)
+        v = {"dir": str(tmp_path / "immich-app"), "upload": str(tmp_path / "lib"), "db": str(tmp_path / "pg"),
+             "tz": "UTC", "reach": "local"}
+        assert app.screen.validate(v) in (None, "") or "network share" in app.screen.validate(v)
+        await close_popups(app, pilot)

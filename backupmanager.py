@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.195"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.196"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -11713,8 +11713,16 @@ bm_locks_ours_and_old() {{
 import datetime, json, re, socket, sys
 j = json.load(sys.stdin)
 t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00"))
+import os
 old = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() > 1800
-sys.exit(0 if old and j.get("hostname") == socket.gethostname() else 1)' || return 1
+try:
+    os.kill(int(j.get("pid") or 0), 0)
+    gone = False
+except ProcessLookupError:
+    gone = True
+except (PermissionError, ValueError, OverflowError):
+    gone = False
+sys.exit(0 if (old or gone) and j.get("hostname") == socket.gethostname() else 1)' || return 1
     done
     return 0
 }}
@@ -11893,8 +11901,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # a lock left by a run that was killed (power cut, reboot): older restic let it block every backup from then on.
     # restic unlock removes STALE locks only (a run still going anywhere refreshes its lock) — and only when no
     # restic runs on this computer at all (another user's or root's would look stale to it)
-    # (only when EVERY lock there was made by this computer and is over 30 minutes old — a run still going refreshes
-    # its lock every 5: never another computer's, even one with the same name, and never a live one)
+    # (only when EVERY lock there was made by this computer, and its process is gone or it's over 30 minutes old — a
+    # run still going refreshes its lock every 5 — restic's own rule for a stale lock: never another computer's)
     if [[ -n "$(restic --no-lock list locks 2>/dev/null | head -n 1)" ]] && ! pgrep -x restic >/dev/null && bm_locks_ours_and_old; then
         UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi
@@ -17360,7 +17368,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "5f6bafd5ce76555bd8f3297cb18ec273641d68782faf3edae74520db3e303f43", "requires": [], "view": "",
+                         "sha256": "37631cda8aba4f50ef368decdd442c311181a693398dbc77150bec02e7ec2493", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -28451,6 +28459,46 @@ PG_SEARCH_PATH_FIX = ("s/SELECT pg_catalog.set_config('search_path', '', false);
                       "SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true);/g")
 
 
+def compose_layout(compose: list[str]) -> tuple[dict, list[str]]:
+    """What a compose project's files say, running or not: {container name: service} and the bind-mounted folders.
+    ({}, []) when it can't be read (podman-compose has no JSON output: only what's running is known then)."""
+    if not compose:
+        return {}, []
+    rc, out = _run_quiet(list(compose) + ["config", "--format", "json"], timeout=30)
+    try:
+        data = json.loads(out) if rc == 0 else {}
+    except ValueError:
+        return {}, []
+    project = str(data.get("name") or "")
+    names: dict = {}
+    binds: list[str] = []
+    for svc, d in (data.get("services") or {}).items():
+        if not isinstance(d, dict):
+            continue
+        names[str(d.get("container_name") or f"{project}-{svc}-1")] = str(svc)
+        for v in d.get("volumes") or []:
+            if isinstance(v, dict) and v.get("type") == "bind" and str(v.get("source") or "").startswith("/") \
+                    and not v.get("read_only"):          # (read-only: the container's input, not its data)
+                binds.append(str(v["source"]))
+    return names, binds
+
+
+STACK_RESTORE_NEVER = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot", "/etc", "/run", "/var/run",
+                       "/sys", "/proc", "/dev", "/root", "/var/lib/docker", "/var/lib/containers", "/snap", "/tmp")
+
+
+def stack_restore_folder_ok(path: str, stack_dir: str) -> bool:
+    """May a stack restore put this bind-mounted folder back? Restoring overwrites what's there: never "/", your home
+    folder or a folder holding it, a folder above the stack's own (all the other stacks), system trees or the
+    container engines' own storage — a container that mounts those (a file browser, a monitor) only borrows them."""
+    p = os.path.realpath(os.path.expanduser(path)).rstrip("/") or "/"
+    home = os.path.realpath(str(Path.home())).rstrip("/")
+    sd = os.path.realpath(os.path.expanduser(stack_dir)).rstrip("/")
+    if p == "/" or p == home or home.startswith(p + "/") or (sd and sd.startswith(p + "/")):
+        return False
+    return not any(p == x or p.startswith(x + "/") for x in STACK_RESTORE_NEVER)
+
+
 def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: str) -> str:
     """Bash that loads a .sql.gz dump into a running database container. Postgres: the search_path fix first; it
     runs on past errors (a whole-server dump re-creates roles that exist — those are fine) but every OTHER error is
@@ -35152,7 +35200,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "e01ab3958080aba559021a58778e8ad6b69282b2d886202bced21c31bba03496",
+               "sha256": "10258ee45221e9b0130ba264a5c107db840bdcfbd6a3509d3ed89d694965ae6b",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -46462,16 +46510,26 @@ class BackupManagerApp(App):
         if not sdir or not compose:
             self._result("♻ Restore the stack", False, "This stack's folder isn't known, so it can't be restored here.")
             return
-        names = [c["name"] for c in s.get("containers") or []]
-        binds: list[str] = []
+        # (a stack that's down or was removed has no containers to look at: its compose files still say which
+        # containers it has and which folders they use — without that, its database dump wasn't loaded (it started
+        # empty) and folders outside the stack's own weren't restored)
+        cnames, cbinds = compose_layout(compose)
+        have = {c["name"] for c in s.get("containers") or []}
+        s = {**s, "containers": list(s.get("containers") or []) + [
+            {"name": n, "labels": {"com.docker.compose.service": svc}} for n, svc in cnames.items() if n not in have]}
+        names = [c["name"] for c in s.get("containers") or [] if c["name"] in have]
+        # (folders it mounts that don't exist (yet) are kept: on a rebuilt computer they're exactly what's missing)
+        binds: list[str] = [os.path.realpath(b) for b in cbinds if stack_restore_folder_ok(b, sdir)]
+        if not cnames:
+            s["layout_unread"] = True
         if names:
             rc, out = _run_quiet(cli + ["inspect"] + names, timeout=30)
             try:
                 for info in json.loads(out) if rc == 0 else []:
                     for m in info.get("Mounts") or []:
                         src = m.get("Source") or ""
-                        if m.get("Type") == "bind" and os.path.isdir(src) and \
-                                not src.startswith(("/var/run", "/run", "/etc", "/sys", "/proc", "/dev")):
+                        if m.get("Type") == "bind" and m.get("RW", True) and os.path.isdir(src) and \
+                                stack_restore_folder_ok(src, sdir):
                             binds.append(os.path.realpath(src))
             except ValueError:
                 pass
@@ -46564,8 +46622,12 @@ class BackupManagerApp(App):
             # only a dump that came out whole is loaded (a cut-off one would drop the databases, then load part)
             lines += [f"if {get} && gzip -t {q(tmp)} 2>/dev/null; then"]
             if svc:
+                # (until it answers: a database starting on a fresh, empty folder takes a while — a fixed wait
+                # loaded nothing on a slow computer)
+                wait = (f"for _ in $(seq 1 60); do {cl} exec {q(st['container'])} pg_isready -q 2>/dev/null && break; "
+                        "sleep 2; done" if st["type"] == "postgres" else "sleep 15")
                 lines += [f"    echo 'Starting only the database ({svc}) to load its dump'",
-                          f"    {cmp} up -d {q(svc)} || RC=$?", "    sleep 15"]
+                          f"    {cmp} up -d {q(svc)} || RC=$?", "    " + wait]
             lines += ["    " + db_load_bash(cli, st["container"], st["type"], st.get("user") or "", tmp) + " || RC=$?",
                       "else",
                       "    echo " + q(f"❌ Couldn't get {st['container']}'s dump out of the backup whole — its database "
@@ -46580,6 +46642,9 @@ class BackupManagerApp(App):
                  + " from the same backup" if dbs else "\n3. (no database dump of this stack in that backup)") +
                 "\n4. starts it again" +
                 (f"\n\nNot in that job's backups (left as they are): {', '.join(missing)}" if missing else "") +
+                ("\n\n⚠️ Its compose files couldn't be read (gone, or a setting missing from its .env), so only "
+                 "what's running is known: if its folder was lost, restore the folder first, then run this again "
+                 "to load its database." if s.get("layout_unread") else "") +
                 "\n\nFiles added since then are kept; files that existed then are overwritten. Named Docker volumes "
                 "are only restored if their folder is in the backup.")
 

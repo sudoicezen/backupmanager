@@ -267,7 +267,22 @@ def _deploy(app):
         app.check_utility_dependencies(force_prompt=True, dep_ids_override=["docker-compose"],
                                        label_override="setting up Immich (it's a compose stack)")
         return
-    if find_immich(BM):
+    # (looked for off the screen's thread: docker can take a while to answer — the app froze meanwhile)
+    app.set_status("📸 Looking for Immich…")
+
+    def look():
+        try:
+            im = find_immich(BM)
+        except Exception:  # noqa: BLE001 — (never left on "Looking for Immich…")
+            im = None
+        app.call_from_thread(_deploy_form, app, cc, im)
+    BM.threading.Thread(target=look, daemon=True).start()
+
+
+def _deploy_form(app, cc, im):
+    import os
+    bm = BM
+    if im:
         app._result("🚀 Set up Immich", False, "Immich already runs here — use 📸 Protect my Immich to back it up.")
         return
     home = str(bm.Path.home())
@@ -402,8 +417,7 @@ def actions(app) -> list:
     return [("📸 Protect my Immich — its database and photos, backed up together", lambda: _protect(app)),
             ("🔧 Repair my Immich backup (one made before 2026.12.10.184 can't work)", lambda: _repair(app)),
             ("🚀 Set up a new Immich here (through the Docker plugin)", lambda: _deploy(app)),
-            ("♻️ How to put Immich back from a backup", lambda: app._show_text("♻️ Putting Immich back",
-                                                                                 restore_text(find_immich(BM)))),
+            ("♻️ How to put Immich back from a backup", lambda: _restore_help(app)),
             ("❓ What gets backed up, and why", lambda: app._show_text("📸 Immich", __doc__))]
 
 
@@ -427,6 +441,20 @@ def _broken_jobs(state: dict, im: dict) -> list:
         if any(os.path.isfile(x) for x in srcs):
             out.append(j)
     return out
+
+
+def _restore_help(app):
+    """The restore steps, for the Immich found here (looked for off the screen's thread)."""
+    app.set_status("📸 Looking for Immich…")
+
+    def look():
+        try:
+            im = find_immich(BM)
+        except Exception:  # noqa: BLE001
+            im = None
+        text = restore_text(im)
+        app.call_from_thread(app._show_text, "♻️ Putting Immich back", text)
+    BM.threading.Thread(target=look, daemon=True).start()
 
 
 def _repair(app):

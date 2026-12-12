@@ -1459,14 +1459,21 @@ class Page:
                 y.append(f"    networks:\n      - {q(v['net'])}\nnetworks:\n  {q(v['net'])}:\n    external: true")
             if named:
                 y.append("volumes:\n" + "\n".join(f"  {q(n)}: {{}}" for n in named))
-            self._create_stack(name.lower(), folder, "\n".join(y) + "\n", "\n".join(env) + ("\n" if env else ""),
+            # (quoted the way compose reads them as typed: a password with $ in it was changed by compose's
+            # ${VAR} substitution — the container got a different password than the one you typed)
+            self._create_stack(name.lower(), folder, "\n".join(y) + "\n", "".join(_env_line(e) + "\n" for e in env),
                                v["start"])
         self.app.push_screen(bm.FormModal("➕ Run a new container", fields, "Create", "success", validate), go)
 
-    def _create_stack(self, name: str, folder: str, compose: str, env: str, start: bool) -> None:
+    def _create_stack(self, name: str, folder: str, compose: str, env: str, start: bool) -> bool:
+        """True = written. (Callers that remove a container afterwards must check: its settings live only in it.)"""
         if find_compose_file(folder):
             self.app._result("➕ New", False, f"{folder} already has a compose file — use 📂 Open instead.")
-            return
+            return False
+        if env and os.path.exists(os.path.join(folder, ".env")):   # (someone's settings and passwords: never replaced)
+            self.app._result("➕ New", False, f"{folder} already has a .env file — move it away first, or pick another "
+                             "folder.")
+            return False
         try:
             os.makedirs(folder, exist_ok=True)
             cf = os.path.join(folder, self._compose_name())
@@ -1478,7 +1485,7 @@ class Page:
                     fh.write(env)
         except OSError as e:
             self.app._result("➕ New", False, f"Couldn't write {folder}: {e.strerror}")
-            return
+            return False
         self._remember(name, folder, cf)
         s = {"name": name, "dir": folder, "files": cf, "containers": [], "running": 0, "down": True}
         if start:
@@ -1486,6 +1493,7 @@ class Page:
         else:
             self.refresh(True)
             self.edit_stack(s)
+        return True
 
     def to_compose(self, c: dict) -> None:
         def work() -> None:
@@ -1521,7 +1529,10 @@ class Page:
                 if find_compose_file(folder):
                     self.app._result("🧩 To compose", False, f"{folder} already has a compose file.")
                     return
-                self._create_stack(name, folder, compose, env, False)
+                # (the container is removed next: only once its stack was really written — its settings, passwords
+                # included, live only in it)
+                if not self._create_stack(name, folder, compose, env, False):
+                    return
                 s = {"name": name, "dir": folder, "files": os.path.join(folder, self._compose_name())}
                 up = self._compose(s, "up", "-d")
                 if up:

@@ -1009,11 +1009,20 @@
                          (f"'{b['name']}' (takes over '{a['name']}'s destination)", b["name"])]},
         ]
         if kind == "restic":
+            clash = env_login_clash(a, b)
+            opts = [("Its own backup from the folders (independent; files read once per destination)", "backup")]
+            if not clash:
+                # (the cost, said where it's chosen: restic copy can't reuse what the other repository already holds
+                # — up to twice the space there — and its first run sends the whole history once)
+                opts.append(("A copy of the first destination's new snapshots (files read once; restic 0.14+). "
+                             "Into a repository that already has backups it can take up to twice the space there, "
+                             "and its first run sends the whole history once", "copy"))
             fields.append({"kind": "select", "id": "mode", "label": "The other destination gets:", "value": "backup",
-                           "options": [("Its own backup from the folders (independent; files read once per "
-                                        "destination)", "backup"),
-                                       ("A copy of the first destination's new snapshots (files read once; needs "
-                                        "restic 0.14+)", "copy")]})
+                           "options": opts})
+            if clash:
+                fields.append({"kind": "note", "value": "[dim]A copy isn't offered: both jobs need a login of the same "
+                                                        f"kind ({', '.join(clash[:4])}) and restic can only use one "
+                                                        "for both repositories.[/dim]"})
         elif kind == "tar":
             fields.append({"kind": "note", "value": "[dim]The archive is packed and compressed once, then copied to "
                                                     "the other destination.[/dim]"})
@@ -1092,6 +1101,8 @@
             return True, ""
         pool = self._jobs_of(kind)
         before = json.loads(json.dumps(keep))
+        if kind == "restic" and mode == "copy" and env_login_clash(keep, other):
+            mode = "backup"    # (both need a login of the same kind: a copy could never run — its own backup instead)
         merge_jobs(keep, other, schedule, excl, mode, kind)
         keep["timer_enabled"] = bool(before.get("timer_enabled", True) or other.get("timer_enabled", True))
         ok, msg = self._regenerate_job(kind, keep)
@@ -1147,7 +1158,9 @@
         if has_restic:
             fields.append({"kind": "select", "id": "mode", "label": "Extra restic destinations get:", "value": "backup",
                            "options": [("Their own backup from the folders (independent)", "backup"),
-                                       ("A copy of the first destination's new snapshots (files read once)", "copy")]})
+                                       ("A copy of the first destination's new snapshots (files read once; into a "
+                                        "repository that already has backups it can take up to twice the space; "
+                                        "not where both need the same kind of login)", "copy")]})
 
         def go(v: dict | None) -> None:
             if v is None:
@@ -1195,8 +1208,8 @@
                             res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
                                        + ("" if ok else f": {msg}"))
                             continue
-                        dk = {_dest_key(u) for u in job_dest_uris(g["kind"], keep)}
-                        if dk & {_dest_key(u) for u in job_dest_uris(g["kind"], o)}:
+                        dk = {repo_key(u) for u in job_dest_uris(g["kind"], keep)}
+                        if dk & {repo_key(u) for u in job_dest_uris(g["kind"], o)}:
                             res.append(f"⏭ '{o['name']}' skipped: it shares a destination with '{keep['name']}'")
                             continue
                         ok, msg = self._merge_apply(g["kind"], keep, o, sched, excl, mode)

@@ -1135,3 +1135,85 @@ def test_your_rest_server_login_file_still_gives_the_address(tmp_path):
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=20,
                        env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"})
     assert "REPO=rest:http://alex:pw@homeserver:8000/alex/" in r.stdout, r.stdout + r.stderr
+
+
+def test_merge_never_copies_a_repository_into_itself(home):
+    """Merge test, 2026-12-12: the same repository written two ways (/x and local:/x, sftp:user@host vs sftp:host,
+    s3:https://h vs s3:h) was offered as a merge — in copy mode the merged-in rules then thinned the first job's own
+    history (6 daily snapshots cut to 1, real run). The merge refuses it; and a job that already has it refuses the
+    copy at run time (restic's repository id), touching nothing. Real restic."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    assert BM.repo_key("local:/srv/r") == BM.repo_key("/srv/r")
+    assert BM.repo_key("sftp:alex@nas:/r") == BM.repo_key("sftp:nas:/r")
+    assert BM.repo_key("s3:https://h.example/b/r") == BM.repo_key("s3:h.example/b/r")
+    assert BM.repo_key("sftp:nas:/backups/a") != BM.repo_key("sftp:nas:/backups/b")   # (one server, two repositories)
+    tmp, src, pw = home
+    repo = tmp / "repo"
+    a = _job(tmp, src, pw, repo=str(repo), keep_daily=7, append_only=True)   # (its own retention off: what's removed comes from the copy's rules)
+    b = {**_job(tmp, src, pw, repo=f"local:{repo}", keep_daily=1), "name": "other"}
+    assert not BM.merge_candidates({"restic_jobs": [a, b]})                 # (refused: the same repository)
+    # a job that already has it (merged by an older version): the copy is refused at run time
+    a["extra_repos"] = [{"repo": f"local:{repo}", "password_file": str(pw), "mode": "copy", "tag": "other",
+                         "prune_tags": ["other"], "keep_daily": 1}]
+    BM.generate_restic_backup_files(a, {"restic_jobs": [a], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    script = BM.SCRIPTS_DIR / "restic-backup-home.sh"
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    import time
+    for _ in range(3):
+        subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=300)
+        time.sleep(1.1)
+    snaps = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
+                                      timeout=60).stdout)
+    assert len(snaps) == 3, len(snaps)                                     # (A's own history: all kept)
+    log = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("home-*.log"))
+    assert "is the same repository as" in log
+
+
+def test_deletion_hold_protects_every_destination(home):
+    """Merge test, 2026-12-12: after many files disappeared, only the FIRST repository kept the snapshot from before
+    (bm-held); a merged-in destination's next run thinned its own away — the one that matters when the first is the
+    local disk the damage also hit. Every destination keeps its own. Real restic."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    import time
+    tmp, src, pw = home
+    for n in range(12):
+        (src / f"n{n}.txt").write_text(f"work {n}\n")
+    r1, r2 = tmp / "r1", tmp / "r2"
+    job = _job(tmp, src, pw, repo=str(r1), delete_alert=10, keep_daily=1, keep_weekly=0, keep_monthly=0,
+               extra_repos=[{"repo": str(r2), "password_file": str(pw), "mode": "backup", "tag": "home",
+                             "keep_daily": 1}])
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    script = BM.SCRIPTS_DIR / "restic-backup-home.sh"
+    _run(script)
+    for n in range(12):
+        (src / f"n{n}.txt").unlink()
+    time.sleep(1.1)
+    _run(script)
+    for repo in (r1, r2):
+        snaps = json.loads(subprocess.run(["restic", "-r", str(repo), "snapshots", "--json"], capture_output=True,
+                                          text=True, timeout=60,
+                                          env={**os.environ, "RESTIC_PASSWORD_FILE": str(pw)}).stdout)
+        held = [x for x in snaps if "bm-held" in (x.get("tags") or [])]
+        assert len(held) == 1, (repo.name, snaps)
+
+
+def test_two_copy_destinations_that_are_one_repository(home):
+    """Review of .206: two copy destinations that are the same repository written two ways (r2 and local:r2) — each
+    one's retention would thin the copies the other kept. The second is refused at run time (restic's repository id).
+    Real restic."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    tmp, src, pw = home
+    r1, r2 = tmp / "r1", tmp / "r2"
+    job = _job(tmp, src, pw, repo=str(r1), extra_repos=[
+        {"repo": str(r2), "password_file": str(pw), "mode": "copy", "tag": "b", "prune_tags": ["b"], "keep_daily": 7},
+        {"repo": f"local:{r2}", "password_file": str(pw), "mode": "copy", "tag": "c", "prune_tags": ["c"],
+         "keep_daily": 1}])
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    subprocess.run(["bash", str(BM.SCRIPTS_DIR / "restic-backup-home.sh")], capture_output=True, text=True, timeout=300)
+    log = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("home-*.log"))
+    assert "is the same repository as another destination" in log, log[-2000:]

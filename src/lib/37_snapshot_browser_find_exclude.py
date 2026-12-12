@@ -548,9 +548,13 @@ def repo_key(d: str) -> str:
     """The exact repository a destination names (login left out, trailing / ignored, local paths resolved) —
     unlike _dest_key, two repositories in one bucket / on one server stay apart."""
     d = (d or "").strip()
+    if d.lower().startswith("local:"):          # (restic's "local:/x" is the folder /x)
+        d = d[6:]
     if d.startswith(("/", "~")):
         return os.path.realpath(os.path.expanduser(d)).rstrip("/") or "/"
     d = re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s]+@", r"\1", d, flags=re.I)
+    d = re.sub(r"^(sftp:)[^/@:\s]+@", r"\1", d, flags=re.I)              # (sftp:user@host:/x — the login left out)
+    d = re.sub(r"^(s3:)https?://", r"\1", d, flags=re.I)                   # (s3:https://host/b is s3:host/b)
     return d.rstrip("/")
 
 

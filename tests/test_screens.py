@@ -9207,3 +9207,18 @@ def test_backrest_flags_split_like_backrest_does():
     text = BM.br_script(job)
     assert "FLAGS=(--compression max)" in text and "BFLAGS=(--exclude-larger-than 1G)" in text
     assert BM.br_flags_problem([{**job, "flags": ["--files-from /home/alex/list"]}])
+
+
+def test_merge_never_offers_a_copy_that_cant_work(tmp_path):
+    """Merge test, 2026-12-12: both jobs needing a cloud login of the same kind (AWS_*) — copy mode was offered, and
+    then every run failed ("a copy can't use two logins of the same kind"): the merged-in destination stopped getting
+    backups. Found and never offered; a copy chosen in "merge all" becomes its own backup."""
+    a_env, b_env = tmp_path / "a.env", tmp_path / "b.env"
+    a_env.write_text("AWS_ACCESS_KEY_ID=x\\nAWS_SECRET_ACCESS_KEY=y\\n")
+    b_env.write_text("export AWS_ACCESS_KEY_ID=z\\nB2_ACCOUNT_ID=q\\n")
+    a = {"name": "a", "repo": "s3:h/a", "env_file": str(a_env)}
+    assert BM.env_login_clash(a, {"name": "b", "repo": "s3:h/b", "env_file": str(b_env)}) == ["AWS_ACCESS_KEY_ID"]
+    assert BM.env_login_clash(a, {"name": "b", "repo": "/srv/b"}) == []
+    # (review of .206: the login sits on the merged-in job's EXTRA destination — the script checks every one)
+    b2 = {"name": "b", "repo": "/srv/b", "extra_repos": [{"repo": "s3:h/b", "env_file": str(b_env)}]}
+    assert BM.env_login_clash(a, b2) == ["AWS_ACCESS_KEY_ID"]

@@ -343,6 +343,11 @@ sys.exit(0 if (old or gone) and j.get("hostname") == socket.gethostname() else 1
 }}
 
 
+bm_repo_id() {{   # the repository's own id (restic cat config): the same however its address is written
+    restic --no-lock cat config 2>/dev/null | grep -oE '"id": *"[0-9a-f]+"' | head -n 1 | grep -oE '[0-9a-f]{{16,}}'
+}}
+
+
 ensure_repo() {{
     local MODE="$1" CHECK RC
     CHECK=$(restic --no-lock cat config 2>&1 >/dev/null)   # (only looking: a leftover lock never says "can't open")
@@ -521,6 +526,18 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     if [[ -n "$(restic --no-lock list locks 2>/dev/null | head -n 1)" ]] && ! pgrep -x restic >/dev/null && bm_locks_ours_and_old; then
         UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi
+    # (a copy into the SAME repository — one written two ways, /x and local:/x: its retention would then thin the first
+    # one's own history with the copy's rules; restic's repository id tells, however the address is written)
+    # (…or the same as another copy destination of this run: their rules would thin each other's copies)
+    if [[ "${{MODES[$i]}}" == copy && -n "${{ID0:-}}" ]]; then
+        IDI=$(bm_repo_id)
+        if [[ -n "$IDI" && "${{SEEN_IDS:-}}" == *" $IDI "* ]]; then
+            log_line "ERROR: ${{REPOS[$i]}} is the same repository as another destination of this job (written another way) - not copied, and nothing removed there. Remove this destination from the job."
+            FAILED_REPOS+=("${{REPOS[$i]}} (it's the same repository as another destination - remove it)")
+            continue
+        fi
+        SEEN_IDS+="$IDI "
+    fi
     if [[ "${{MODES[$i]}}" == copy ]]; then
         if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
             FAILED_REPOS+=("${{REPOS[$i]}} (nothing to copy: the backup to ${{REPOS[0]}} failed)")
@@ -595,6 +612,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     # (the first destination's new snapshot: what the copies take — see the copy step)
     (( i == 0 )) && SNAP0=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'snapshot [0-9a-f]{{8,}} saved' | tail -n 1 | awk '{{print $2}}')
+    if (( i == 0 )); then
+        ID0=$(bm_repo_id); SEEN_IDS=" $ID0 "
+        [[ -n "$ID0" ]] || log_line "(couldn't read the repository's id - a copy into the same repository written another way isn't caught this run)"
+    fi
     # (the expected size: how many files it read, against the last runs — once per run, from the first destination)
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
 {size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
@@ -610,11 +631,30 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
                 # (the backup from before it is kept for good — tagged bm-held, which every retention here keeps — until
                 # you release it: the next run would otherwise compare with today's (without the files), see nothing
                 # missing, and remove it)
-                restic tag --add bm-held "${{_S[0]}}" >>"$RUN_LOG" 2>&1
-                log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and snapshot ${{_S[0]}} (from before) is kept until you release it: restic tag --remove bm-held ${{_S[0]}}"
-                HOLD_PRUNE=1
-                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}}). That snapshot is kept until you release it (restic tag --remove bm-held ${{_S[0]}})."
+                HOLD_PRUNE=1; HELD0="${{_S[0]}}"
+                # (a held snapshot that's itself a copy: its copies elsewhere carry ITS original)
+                HELD0_ORIG=$(restic --no-lock snapshots --json "$HELD0" 2>/dev/null | grep -oE '"original": *"[0-9a-f]+"' | head -n 1 | grep -oE '[0-9a-f]{{16,}}')
+                if restic "${{RL[@]}}" tag --add bm-held "${{_S[0]}}" >>"$RUN_LOG" 2>&1; then
+                    log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and the snapshot from before them is kept (marked bm-held; marking gives it a new id) until you release it: restic tag --tag bm-held --remove bm-held"
+                else
+                    log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run; snapshot ${{_S[0]}} (from before) couldn't be marked to keep, so later runs may thin it: restore what you need now, or run: restic tag --add bm-held ${{_S[0]}}"
+                fi
+                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}}). That snapshot is kept until you release it (restic tag --tag bm-held --remove bm-held)."
             fi
+        fi
+    fi
+    # (the hold fired on the first destination: this one's backup from before the deletion is kept too — a merged-in
+    # destination's own snapshot, or its copy of the held one — or its next runs would thin it away)
+    if (( HOLD_PRUNE )) && [[ -n "${{HELD0:-}}" ]] && (( ${{#OK_REPOS[@]}} > 0 )); then
+        if [[ "${{MODES[$i]}}" == copy ]]; then
+            HID=$(restic --no-lock snapshots --json 2>/dev/null | python3 -c 'import json,sys; o=[a for a in sys.argv[1:] if a]; print(next((x.get("short_id") or x["id"][:8] for x in json.load(sys.stdin) if any(str(x.get("original") or "").startswith(a) for a in o)), ""))' "$HELD0" "${{HELD0_ORIG:-}}" 2>/dev/null)
+        else
+            HID=$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --latest 2 --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}' | head -n 1)
+        fi
+        if [[ -n "$HID" ]] && restic "${{RL[@]}}" tag --add bm-held "$HID" >>"$RUN_LOG" 2>&1; then
+            log_line "Kept in ${{REPOS[$i]}} too: the snapshot from before the files disappeared (marked bm-held) - release it with: restic -r ${{REPOS[$i]}} tag --tag bm-held --remove bm-held"
+        else
+            log_line "WARNING: couldn't mark the snapshot from before the files disappeared in ${{REPOS[$i]}} - nothing is removed this run, but later runs may thin it there: restore what you need now"
         fi
     fi
     read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"

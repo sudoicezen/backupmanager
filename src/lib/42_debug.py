@@ -594,7 +594,7 @@ def merge_blockers(state: dict) -> list[str]:
                 why = ("a migrated Backrest plan runs as root and a restic job as you, so they can't share one "
                        "script — they keep running side by side" if "backrest" in (ka, kb) else
                        f"different tools ({ka} and {kb})")
-            elif {_dest_key(u) for u in job_dest_uris(ka, a)} & {_dest_key(u) for u in job_dest_uris(kb, b)}:
+            elif {repo_key(u) for u in job_dest_uris(ka, a)} & {repo_key(u) for u in job_dest_uris(kb, b)}:
                 why = "they back up to the same repository — that's the same backup twice; remove one of them"
             elif ka == "tar":
                 why = "one is encrypted and the other isn't (or they use different passphrases)"
@@ -656,6 +656,23 @@ def _keeps_text(kind: str, j: dict) -> str:
         return f"keeps the last {j.get('keep_last', 5)} archives"
     return f"keeps {j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m" + (
         f" / {j['keep_yearly']}y" if j.get("keep_yearly") else "")
+
+
+def env_login_clash(a: dict, b: dict) -> list[str]:
+    """Login settings of the same kind in both jobs' login files (AWS_*, B2_*…): a copy between their repositories
+    can't work — restic reads both repositories' logins from the same settings — so copy mode isn't offered."""
+    def names(f: str) -> set[str]:
+        f = os.path.expanduser(str(f or ""))
+        try:
+            text = Path(f).read_text(errors="replace") if f else ""
+        except OSError:
+            return set()
+        return {m.group(2) for m in re.finditer(r"^[ \t]*(export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=", text, re.M)} - \
+            {"RESTIC_REPOSITORY", "RESTIC_PASSWORD_FILE", "PATH", "HOME"}
+    # (as the script checks it: the FIRST destination's login against every destination the other job brings in)
+    first = (restic_repos(a) or [{}])[0].get("env_file") or a.get("env_file")
+    theirs = set().union(*[names(r.get("env_file") or "") for r in restic_repos(b)] or [set()])
+    return sorted(names(first) & theirs)
 
 
 def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> str:

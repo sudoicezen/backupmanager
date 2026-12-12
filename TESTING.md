@@ -1,6 +1,6 @@
 # How backupmanager is tested
 
-Last updated for version 2026.12.10.205.
+Last updated for version 2026.12.10.206.
 
 A backup tool is only worth something if restores work, so most of the testing runs the real tools on real data.
 This page says what's tested, how often, what a dedicated test campaign found, and which release fixed each
@@ -66,6 +66,8 @@ worked through. The table lists what broke and the release that fixed it (detail
 | Config backup | A restore could bring an add-on back already approved | Security | .198 |
 | App | Clickable markup in file names; several crashes | Security, crash | .190, .193, .194 |
 | Backrest import (a second campaign, Dec 12) | A migrated plan could delete another computer's snapshots in a shared repository; its saved settings could point root into a home folder; flags with a space failed every run | Data loss, security | .205 |
+| Merged restic jobs (a second campaign, Dec 12) | One repository written two ways merged into itself (history thinned); the deletion hold protected only the first destination; copy mode offered where it can't work; different repositories on one server called "the same" | Data loss | .206 |
+| Merged restic jobs | Copy into a repository with backups can double its space; old snapshots of a merged-in job never thinned; rename after a merge | Storage, annoyance | in progress |
 | Backrest import | Re-import duplicates; schedules systemd refuses; a repository-level retention policy ignored; merging onto a faster schedule shortens "keep last" history; crashes on odd configs | Data loss, broken jobs | in progress |
 
 ### Known gaps

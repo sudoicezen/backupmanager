@@ -505,6 +505,32 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.206
+
+Fixes to merged restic jobs, found by a dedicated test of merging. Settings format 22: you're asked once to write
+your job files again. Why again so soon: a merged job that already has the first problem below is losing history
+right now.
+- **A repository can't be "merged" into itself.** The same repository written two ways (`/srv/repo` and
+  `local:/srv/repo`, `sftp:alex@nas:/r` and `sftp:nas:/r`, `s3:https://host/b` and `s3:host/b`) was offered as a
+  merge. In copy mode, the merged-in job's retention then thinned the first job's own history (a real run cut 6
+  daily snapshots to 1).
+  - Merging now compares the exact repository, however it's written.
+  - A job that already has it refuses the copy at run time (restic's own repository id tells), and touches
+    nothing. The same applies to two copy destinations that are one repository written two ways.
+- **Different repositories on one server are no longer called "the same repository — remove one".** That advice
+  could have led someone to delete their only job going to a second repository.
+- **The "many files disappeared" hold protects every destination,** not just the first. Each keeps its own
+  snapshot from before (its own backup, or its copy of the held one), with how to release it in the log. Before,
+  a merged-in destination thinned its own away on the next run, which is the copy that matters when the first one
+  is the disk that was hit. If marking a snapshot fails, the log says so instead of claiming it's kept. The release
+  command now works: it releases by the `bm-held` mark (`restic tag --tag bm-held --remove bm-held`). The old one
+  named a snapshot id that marking had already changed, so it quietly did nothing.
+- **Copy mode is no longer offered when it can't work.** When both jobs need a cloud login of the same kind (two
+  AWS logins, say), every run failed and the merged-in destination stopped getting backups. Every destination's
+  login is checked, including the merged-in job's extra ones. And copy mode now says
+  its cost where it's chosen: copying into a repository that already has backups can take up to twice the space
+  there, and its first run sends the whole history once.
+
 ### 2026.12.10.205
 
 Fixes to migrated Backrest plans, found by a dedicated test of the Backrest import. Settings format 21: you're asked
@@ -581,16 +607,6 @@ other's backups right now.
   noticed again).
 - Existing encrypted tar jobs get the check the next time they're saved. The settings format stays 19: until then
   they run as before.
-
-### 2026.12.10.201
-
-- **tar backups: files with accents or unusual characters are found and checked.** tar lists such names in an
-  escaped form (`M\303\274ller` for Müller). The backup browser, "Find a File in Any Backup" and restore drills
-  used them like that, so an accented file was never found and a drill could "fail" on one.
-  Restoring one file from a tar backup now passes its real name to tar as it is (`--no-unquote`, and `--` so a
-  name starting with `-` is never read as an option).
-- **Closing the app can't raise an error from the Tool Updates page.** A table highlight arriving as the app
-  closed looked for a screen that was already gone. Seen once in CI on Python 3.10.
 <!-- recent-changes:end -->
 
 ## License

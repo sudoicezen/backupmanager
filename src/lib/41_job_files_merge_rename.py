@@ -342,7 +342,7 @@ def merge_candidates(state: dict) -> list[dict]:
             for b in jobs[i + 1:]:
                 if _norm_sources(a) != _norm_sources(b):
                     continue
-                if {_dest_key(r["repo"]) for r in restic_repos(a)} & {_dest_key(r["repo"]) for r in restic_repos(b)}:
+                if {repo_key(r["repo"]) for r in restic_repos(a)} & {repo_key(r["repo"]) for r in restic_repos(b)}:
                     continue    # same place: the Exclude Advisor flags that
                 if kind == "tar" and (bool(a.get("encrypt")) != bool(b.get("encrypt")) or (
                         a.get("encrypt") and a.get("password_file") != b.get("password_file"))):
@@ -358,7 +358,7 @@ def merge_candidates(state: dict) -> list[dict]:
         for b in brj[i + 1:]:
             if sorted(br_live_paths(a)) != sorted(br_live_paths(b)):   # the same real folders — each destination
                 continue                                                # keeps its own container paths / mappings
-            if {_dest_key(d["uri"]) for d in br_dests(a)} & {_dest_key(d["uri"]) for d in br_dests(b)}:
+            if {repo_key(d["uri"]) for d in br_dests(a)} & {repo_key(d["uri"]) for d in br_dests(b)}:
                 continue
             out.append({"kind": "backrest", "a": a, "b": b,
                         "same_schedule": (a.get("schedule") or "") == (b.get("schedule") or ""),

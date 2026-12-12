@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.205"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.206"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -623,7 +623,7 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 21
+SETTINGS_FORMAT = 22
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -11883,6 +11883,11 @@ sys.exit(0 if (old or gone) and j.get("hostname") == socket.gethostname() else 1
 }}
 
 
+bm_repo_id() {{   # the repository's own id (restic cat config): the same however its address is written
+    restic --no-lock cat config 2>/dev/null | grep -oE '"id": *"[0-9a-f]+"' | head -n 1 | grep -oE '[0-9a-f]{{16,}}'
+}}
+
+
 ensure_repo() {{
     local MODE="$1" CHECK RC
     CHECK=$(restic --no-lock cat config 2>&1 >/dev/null)   # (only looking: a leftover lock never says "can't open")
@@ -12061,6 +12066,18 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     if [[ -n "$(restic --no-lock list locks 2>/dev/null | head -n 1)" ]] && ! pgrep -x restic >/dev/null && bm_locks_ours_and_old; then
         UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi
+    # (a copy into the SAME repository — one written two ways, /x and local:/x: its retention would then thin the first
+    # one's own history with the copy's rules; restic's repository id tells, however the address is written)
+    # (…or the same as another copy destination of this run: their rules would thin each other's copies)
+    if [[ "${{MODES[$i]}}" == copy && -n "${{ID0:-}}" ]]; then
+        IDI=$(bm_repo_id)
+        if [[ -n "$IDI" && "${{SEEN_IDS:-}}" == *" $IDI "* ]]; then
+            log_line "ERROR: ${{REPOS[$i]}} is the same repository as another destination of this job (written another way) - not copied, and nothing removed there. Remove this destination from the job."
+            FAILED_REPOS+=("${{REPOS[$i]}} (it's the same repository as another destination - remove it)")
+            continue
+        fi
+        SEEN_IDS+="$IDI "
+    fi
     if [[ "${{MODES[$i]}}" == copy ]]; then
         if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
             FAILED_REPOS+=("${{REPOS[$i]}} (nothing to copy: the backup to ${{REPOS[0]}} failed)")
@@ -12135,6 +12152,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     # (the first destination's new snapshot: what the copies take — see the copy step)
     (( i == 0 )) && SNAP0=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'snapshot [0-9a-f]{{8,}} saved' | tail -n 1 | awk '{{print $2}}')
+    if (( i == 0 )); then
+        ID0=$(bm_repo_id); SEEN_IDS=" $ID0 "
+        [[ -n "$ID0" ]] || log_line "(couldn't read the repository's id - a copy into the same repository written another way isn't caught this run)"
+    fi
     # (the expected size: how many files it read, against the last runs — once per run, from the first destination)
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
 {size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
@@ -12150,11 +12171,30 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
                 # (the backup from before it is kept for good — tagged bm-held, which every retention here keeps — until
                 # you release it: the next run would otherwise compare with today's (without the files), see nothing
                 # missing, and remove it)
-                restic tag --add bm-held "${{_S[0]}}" >>"$RUN_LOG" 2>&1
-                log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and snapshot ${{_S[0]}} (from before) is kept until you release it: restic tag --remove bm-held ${{_S[0]}}"
-                HOLD_PRUNE=1
-                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}}). That snapshot is kept until you release it (restic tag --remove bm-held ${{_S[0]}})."
+                HOLD_PRUNE=1; HELD0="${{_S[0]}}"
+                # (a held snapshot that's itself a copy: its copies elsewhere carry ITS original)
+                HELD0_ORIG=$(restic --no-lock snapshots --json "$HELD0" 2>/dev/null | grep -oE '"original": *"[0-9a-f]+"' | head -n 1 | grep -oE '[0-9a-f]{{16,}}')
+                if restic "${{RL[@]}}" tag --add bm-held "${{_S[0]}}" >>"$RUN_LOG" 2>&1; then
+                    log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and the snapshot from before them is kept (marked bm-held; marking gives it a new id) until you release it: restic tag --tag bm-held --remove bm-held"
+                else
+                    log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run; snapshot ${{_S[0]}} (from before) couldn't be marked to keep, so later runs may thin it: restore what you need now, or run: restic tag --add bm-held ${{_S[0]}}"
+                fi
+                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}}). That snapshot is kept until you release it (restic tag --tag bm-held --remove bm-held)."
             fi
+        fi
+    fi
+    # (the hold fired on the first destination: this one's backup from before the deletion is kept too — a merged-in
+    # destination's own snapshot, or its copy of the held one — or its next runs would thin it away)
+    if (( HOLD_PRUNE )) && [[ -n "${{HELD0:-}}" ]] && (( ${{#OK_REPOS[@]}} > 0 )); then
+        if [[ "${{MODES[$i]}}" == copy ]]; then
+            HID=$(restic --no-lock snapshots --json 2>/dev/null | python3 -c 'import json,sys; o=[a for a in sys.argv[1:] if a]; print(next((x.get("short_id") or x["id"][:8] for x in json.load(sys.stdin) if any(str(x.get("original") or "").startswith(a) for a in o)), ""))' "$HELD0" "${{HELD0_ORIG:-}}" 2>/dev/null)
+        else
+            HID=$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --latest 2 --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}' | head -n 1)
+        fi
+        if [[ -n "$HID" ]] && restic "${{RL[@]}}" tag --add bm-held "$HID" >>"$RUN_LOG" 2>&1; then
+            log_line "Kept in ${{REPOS[$i]}} too: the snapshot from before the files disappeared (marked bm-held) - release it with: restic -r ${{REPOS[$i]}} tag --tag bm-held --remove bm-held"
+        else
+            log_line "WARNING: couldn't mark the snapshot from before the files disappeared in ${{REPOS[$i]}} - nothing is removed this run, but later runs may thin it there: restore what you need now"
         fi
     fi
     read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
@@ -28452,9 +28492,13 @@ def repo_key(d: str) -> str:
     """The exact repository a destination names (login left out, trailing / ignored, local paths resolved) —
     unlike _dest_key, two repositories in one bucket / on one server stay apart."""
     d = (d or "").strip()
+    if d.lower().startswith("local:"):          # (restic's "local:/x" is the folder /x)
+        d = d[6:]
     if d.startswith(("/", "~")):
         return os.path.realpath(os.path.expanduser(d)).rstrip("/") or "/"
     d = re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s]+@", r"\1", d, flags=re.I)
+    d = re.sub(r"^(sftp:)[^/@:\s]+@", r"\1", d, flags=re.I)              # (sftp:user@host:/x — the login left out)
+    d = re.sub(r"^(s3:)https?://", r"\1", d, flags=re.I)                   # (s3:https://host/b is s3:host/b)
     return d.rstrip("/")
 
 
@@ -32261,7 +32305,7 @@ def merge_candidates(state: dict) -> list[dict]:
             for b in jobs[i + 1:]:
                 if _norm_sources(a) != _norm_sources(b):
                     continue
-                if {_dest_key(r["repo"]) for r in restic_repos(a)} & {_dest_key(r["repo"]) for r in restic_repos(b)}:
+                if {repo_key(r["repo"]) for r in restic_repos(a)} & {repo_key(r["repo"]) for r in restic_repos(b)}:
                     continue    # same place: the Exclude Advisor flags that
                 if kind == "tar" and (bool(a.get("encrypt")) != bool(b.get("encrypt")) or (
                         a.get("encrypt") and a.get("password_file") != b.get("password_file"))):
@@ -32277,7 +32321,7 @@ def merge_candidates(state: dict) -> list[dict]:
         for b in brj[i + 1:]:
             if sorted(br_live_paths(a)) != sorted(br_live_paths(b)):   # the same real folders — each destination
                 continue                                                # keeps its own container paths / mappings
-            if {_dest_key(d["uri"]) for d in br_dests(a)} & {_dest_key(d["uri"]) for d in br_dests(b)}:
+            if {repo_key(d["uri"]) for d in br_dests(a)} & {repo_key(d["uri"]) for d in br_dests(b)}:
                 continue
             out.append({"kind": "backrest", "a": a, "b": b,
                         "same_schedule": (a.get("schedule") or "") == (b.get("schedule") or ""),
@@ -33568,7 +33612,7 @@ def merge_blockers(state: dict) -> list[str]:
                 why = ("a migrated Backrest plan runs as root and a restic job as you, so they can't share one "
                        "script — they keep running side by side" if "backrest" in (ka, kb) else
                        f"different tools ({ka} and {kb})")
-            elif {_dest_key(u) for u in job_dest_uris(ka, a)} & {_dest_key(u) for u in job_dest_uris(kb, b)}:
+            elif {repo_key(u) for u in job_dest_uris(ka, a)} & {repo_key(u) for u in job_dest_uris(kb, b)}:
                 why = "they back up to the same repository — that's the same backup twice; remove one of them"
             elif ka == "tar":
                 why = "one is encrypted and the other isn't (or they use different passphrases)"
@@ -33630,6 +33674,23 @@ def _keeps_text(kind: str, j: dict) -> str:
         return f"keeps the last {j.get('keep_last', 5)} archives"
     return f"keeps {j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m" + (
         f" / {j['keep_yearly']}y" if j.get("keep_yearly") else "")
+
+
+def env_login_clash(a: dict, b: dict) -> list[str]:
+    """Login settings of the same kind in both jobs' login files (AWS_*, B2_*…): a copy between their repositories
+    can't work — restic reads both repositories' logins from the same settings — so copy mode isn't offered."""
+    def names(f: str) -> set[str]:
+        f = os.path.expanduser(str(f or ""))
+        try:
+            text = Path(f).read_text(errors="replace") if f else ""
+        except OSError:
+            return set()
+        return {m.group(2) for m in re.finditer(r"^[ \t]*(export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=", text, re.M)} - \
+            {"RESTIC_REPOSITORY", "RESTIC_PASSWORD_FILE", "PATH", "HOME"}
+    # (as the script checks it: the FIRST destination's login against every destination the other job brings in)
+    first = (restic_repos(a) or [{}])[0].get("env_file") or a.get("env_file")
+    theirs = set().union(*[names(r.get("env_file") or "") for r in restic_repos(b)] or [set()])
+    return sorted(names(first) & theirs)
 
 
 def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> str:
@@ -46527,11 +46588,20 @@ class BackupManagerApp(App):
                          (f"'{b['name']}' (takes over '{a['name']}'s destination)", b["name"])]},
         ]
         if kind == "restic":
+            clash = env_login_clash(a, b)
+            opts = [("Its own backup from the folders (independent; files read once per destination)", "backup")]
+            if not clash:
+                # (the cost, said where it's chosen: restic copy can't reuse what the other repository already holds
+                # — up to twice the space there — and its first run sends the whole history once)
+                opts.append(("A copy of the first destination's new snapshots (files read once; restic 0.14+). "
+                             "Into a repository that already has backups it can take up to twice the space there, "
+                             "and its first run sends the whole history once", "copy"))
             fields.append({"kind": "select", "id": "mode", "label": "The other destination gets:", "value": "backup",
-                           "options": [("Its own backup from the folders (independent; files read once per "
-                                        "destination)", "backup"),
-                                       ("A copy of the first destination's new snapshots (files read once; needs "
-                                        "restic 0.14+)", "copy")]})
+                           "options": opts})
+            if clash:
+                fields.append({"kind": "note", "value": "[dim]A copy isn't offered: both jobs need a login of the same "
+                                                        f"kind ({', '.join(clash[:4])}) and restic can only use one "
+                                                        "for both repositories.[/dim]"})
         elif kind == "tar":
             fields.append({"kind": "note", "value": "[dim]The archive is packed and compressed once, then copied to "
                                                     "the other destination.[/dim]"})
@@ -46610,6 +46680,8 @@ class BackupManagerApp(App):
             return True, ""
         pool = self._jobs_of(kind)
         before = json.loads(json.dumps(keep))
+        if kind == "restic" and mode == "copy" and env_login_clash(keep, other):
+            mode = "backup"    # (both need a login of the same kind: a copy could never run — its own backup instead)
         merge_jobs(keep, other, schedule, excl, mode, kind)
         keep["timer_enabled"] = bool(before.get("timer_enabled", True) or other.get("timer_enabled", True))
         ok, msg = self._regenerate_job(kind, keep)
@@ -46665,7 +46737,9 @@ class BackupManagerApp(App):
         if has_restic:
             fields.append({"kind": "select", "id": "mode", "label": "Extra restic destinations get:", "value": "backup",
                            "options": [("Their own backup from the folders (independent)", "backup"),
-                                       ("A copy of the first destination's new snapshots (files read once)", "copy")]})
+                                       ("A copy of the first destination's new snapshots (files read once; into a "
+                                        "repository that already has backups it can take up to twice the space; "
+                                        "not where both need the same kind of login)", "copy")]})
 
         def go(v: dict | None) -> None:
             if v is None:
@@ -46713,8 +46787,8 @@ class BackupManagerApp(App):
                             res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
                                        + ("" if ok else f": {msg}"))
                             continue
-                        dk = {_dest_key(u) for u in job_dest_uris(g["kind"], keep)}
-                        if dk & {_dest_key(u) for u in job_dest_uris(g["kind"], o)}:
+                        dk = {repo_key(u) for u in job_dest_uris(g["kind"], keep)}
+                        if dk & {repo_key(u) for u in job_dest_uris(g["kind"], o)}:
                             res.append(f"⏭ '{o['name']}' skipped: it shares a destination with '{keep['name']}'")
                             continue
                         ok, msg = self._merge_apply(g["kind"], keep, o, sched, excl, mode)

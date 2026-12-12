@@ -68,7 +68,8 @@ without 📸: that keeps the copy consistent.)
 - ZFS only for now. A plain ext4 disk can't take snapshots; Btrfs support comes later.
 - Only for jobs that run as root (today: Backrest plans), because making and mounting snapshots needs root. Your own
   restic, Borg, Kopia and tar jobs run as you.
-- Off by default. The Doctor suggests it (💡) for plans whose folders are all on ZFS.
+- Off by default. The Doctor suggests it (💡) for plans with folders on ZFS. A plan's folders that aren't on ZFS are
+  read live, as before; the log says which.
 - The snapshots are named `bm-view-…` and removed after the backup. A run that's killed halfway leaves its
   snapshot, and the plan's next run removes it first.
 

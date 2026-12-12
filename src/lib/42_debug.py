@@ -1297,8 +1297,12 @@ def doctor_checks(state: dict) -> list[dict]:
             continue
         live = list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d)))
         if live and not snapview_problem(live, [d.get("uri", "") for d in br_dests(j)]):
-            add("ℹ️", "backrest", j, "💡 its folders are on ZFS: it could back up from a snapshot — every file from one "
-                "moment (a database and the files it points to always match), apps keep running",
+            zfs, rest = snapview_split(live)
+            add("ℹ️", "backrest", j, "💡 " + ("its folders are on ZFS" if not rest else
+                                             f"{len(zfs)} of its {len(live)} folders " + ("is" if len(zfs) == 1 else "are") + f" on ZFS ({', '.join(zfs)})") +
+                ": it could back up from a snapshot — every file from one moment (a database and the files it points "
+                "to always match), apps keep running" + (f"; the others ({', '.join(rest)}) would be read live, as "
+                                                         "now" if rest else ""),
                 "Enter on the plan › ✏️ Edit › tick 📸 Back up from a snapshot", "")
     if has_job_files(state) and int(state.get("settings_format") or 0) < SETTINGS_FORMAT:
         out.append({"sev": "⚠️", "job": "Everything", "problem": "job files written by an older backupmanager — fixes "

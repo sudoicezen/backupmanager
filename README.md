@@ -508,6 +508,22 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.215
+
+- **📸 for plans whose folders aren't all on ZFS.** A plan backing up, say, an app's data on ZFS and a few config
+  folders on the system disk (ext4) couldn't use 📸 at all, and the Doctor didn't suggest it: every folder had to be
+  on ZFS. Now the folders on ZFS are frozen in the snapshot and the others are read live, as they always were. The
+  log of each run, the note when you switch 📸 on, and the Doctor name which folders are which. Only a plan with no
+  folder on ZFS is turned away. (A disk of another kind mounted *inside* a ZFS folder still can't be frozen with it;
+  such a run backs up the live files and says why.)
+- Tested for real in CI: a ZFS folder and an ext4 folder in one run; the ZFS one comes from the snapshot, the other is
+  read live, and the log says so. And a copy of a real setup: a plan saved by the first import (2026.12.03.30, with
+  only the keys it wrote), merged to four destinations, Backrest container paths for an app's data on two pools and
+  three config folders on the system disk. Run without 📸 and then with it, every destination kept the same paths,
+  restic continued from its previous snapshot, and nothing was left behind.
+- The switch-on check now also refuses a disk of another kind mounted inside a ZFS folder (the script would turn it
+  away at every run).
+
 ### 2026.12.10.214
 
 - **📸 Plans on two ZFS pools: a pause step is suggested.** ZFS freezes datasets at one moment only within a pool;
@@ -618,30 +634,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   backup options that need more than a line: backing up from a ZFS / Btrfs snapshot (the next release), database
   dumps, the deletion hold, one folder to several destinations, hard-to-delete backups, sealed root jobs, sync
   safety, the Docker stacks folder and SSH keys.
-
-### 2026.12.10.210
-
-- **Revoke an SSH key.** On 🔑 Hosts & Keys, Enter on a host › **🗝 Keys allowed on this host** lists the keys in
-  that user's `~/.ssh/authorized_keys` (and `authorized_keys2`, which sshd also reads by default), with each one's
-  label and fingerprint, marked when it's this computer's key or the one you log in with. Pick one to revoke it:
-  for a computer that's lost, stolen or retired, or a key you replaced. A dated copy of each file is kept next to it
-  first, only that key's line is removed, and you're warned when it's the key you log in with or the only key there.
-  Enter on one of this computer's keys › **🚫 Revoke this key on every host** retires it everywhere it's set up
-  here: each host is read first, so you get the same warnings, and a host only counts as done when it confirms the
-  removal. A server that keeps its keys elsewhere (its `AuthorizedKeysFile` setting, Dropbear on routers) is said
-  so: remove the key there by hand.
-- **🩺 Check My Keys**, and a new **Check** column: each key of this computer is checked for an old or short key
-  type (DSA, RSA under 3072 bits), a label naming another computer (maybe a copied key; e-mail labels aren't
-  counted), a private key file others can read, and no passphrase (not for hardware keys, which need the token). Then the best practices in plain words: one key per computer, made on that computer
-  and never copied, so a lost computer is one key to revoke; Ed25519; a label that says where the key lives; a
-  passphrase except for keys scheduled backups use, which should be limited on the server instead (`restrict`,
-  `from=`, `command=`); revoking what's no longer used; checking a server's fingerprint the first time.
-- New keys are labelled with who, which computer and the date (e.g. `alex@laptop 2026-12-12`) instead of
-  `backupmanager@…`, so a server's list of keys shows which computer each one belongs to. Key creation explains when
-  to use a passphrase.
-- Not added on purpose: a server-wide revocation list (sshd's `RevokedKeys`). A mistake there (an unreadable file)
-  locks every user out of key logins on that server, so it stays a tip for experienced users.
-- (No job files change: the settings format stays 23.)
 <!-- recent-changes:end -->
 
 ## License

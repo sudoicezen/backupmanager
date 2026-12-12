@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.214"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.215"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -4116,7 +4116,7 @@ def br_script(job: dict) -> str:
                       '        _bm_view_prev() { _BM_VIEW_PREV=$1; }; _BM_VIEW_PREV=""; _BM_T="$(trap -p EXIT)"\n'
                       '        [[ -n "$_BM_T" ]] && eval "_bm_view_prev ${_BM_T#trap -- }"\n'
                       '        trap \'bm_view_end; [[ -n "$_BM_VIEW_PREV" ]] && eval "$_BM_VIEW_PREV"\' EXIT; VIEWRUN=bm_view_run\n'
-                      '        echo "📸 Backing up from a snapshot taken at $(date +%H:%M:%S) (every folder from that moment)$BM_VIEW_NOTE"\n'
+                      '        echo "📸 Backing up from a snapshot taken at $(date +%H:%M:%S) (its folders on ZFS from that moment)$BM_VIEW_NOTE"\n'
                       # (what a pre-backup step paused for a consistent copy is started again NOW: the snapshot holds it —
                       # seconds of downtime instead of the whole backup)
                       # (only containers / VMs: the steps' "after" actions — like sending a woken NAS back to sleep —
@@ -14095,7 +14095,7 @@ SNAPVIEW_BASH = r"""
 # can't. Call it directly — NOT in $( ): what it sets must reach the backup and the clean-up.
 _bm_view_start() {
     local TAG="$1"; shift
-    BM_VIEW_WHY=""; BM_VIEW_TAG=""
+    BM_VIEW_WHY=""; BM_VIEW_TAG=""; BM_VIEW_LIVE=""
     local S FS DS MP L C N M T SNAPS=() OLD
     command -v zfs >/dev/null 2>&1 || { BM_VIEW_WHY="zfs isn't installed"; return 1; }
     BM_VIEW_LIST=$(mktemp) || { BM_VIEW_WHY="no temporary file"; return 1; }
@@ -14105,7 +14105,9 @@ _bm_view_start() {
         [[ -d "$S" ]] || { BM_VIEW_WHY="$S isn't there"; return 1; }
         FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null)
         MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null)
-        [[ "$FS" == zfs ]] || { BM_VIEW_WHY="$S isn't on ZFS (it's on ${FS:-?})"; return 1; }
+        # (a folder not on ZFS is read live, as without 📸 — said in the log; only when NONE is on ZFS is there nothing
+        # to freeze)
+        if [[ "$FS" != zfs ]]; then BM_VIEW_LIVE+="${BM_VIEW_LIVE:+, }$S"; continue; fi
         [[ "$S" != / ]] || { BM_VIEW_WHY="the whole computer (/) can't be shown from a snapshot"; return 1; }
         L="${S#"${MP%/}"}"; L="${L#/}"
         printf '%s\t%s\t%s\n' "$DS" "$S" "$L" >> "$BM_VIEW_LIST"
@@ -14125,6 +14127,7 @@ _bm_view_start() {
             esac
         done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
     done
+    [[ -s "$BM_VIEW_LIST" ]] || { BM_VIEW_WHY="none of its folders is on ZFS"; return 1; }
     sort -u -t $'\t' -k2,2 "$BM_VIEW_LIST" | awk -F'\t' '{ print length($2) "\t" $0 }' | sort -n -k1,1 | cut -f2- > "$BM_VIEW_LIST.s" \
         && mv -f "$BM_VIEW_LIST.s" "$BM_VIEW_LIST"
     # this job's leftovers (a run killed half-way): removed first — its own snapshots only, by their name
@@ -14144,6 +14147,7 @@ _bm_view_start() {
     done < "$BM_VIEW_LIST"
     mapfile -t POOLS < <(printf '%s\n' "${SNAPS[@]}" | cut -d/ -f1 | cut -d@ -f1 | sort -u)
     BM_VIEW_NOTE=""; (( ${#POOLS[@]} > 1 )) && BM_VIEW_NOTE=" - ${#POOLS[@]} pools, each frozen at its own moment, a moment apart"
+    [[ -n "$BM_VIEW_LIVE" ]] && BM_VIEW_NOTE+="; not on ZFS, read live as before: $BM_VIEW_LIVE"
     local PS
     for P in "${POOLS[@]}"; do
         mapfile -t PS < <(printf '%s\n' "${SNAPS[@]}" | awk -v p="$P" 'index($0, p "/") == 1 || index($0, p "@") == 1')
@@ -14211,6 +14215,23 @@ bm_view_end() {
 """
 
 
+SNAPVIEW_OTHER_DISKS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk",
+                        "jfs", "reiserfs", "bcachefs"}   # (the same list the script refuses inside a ZFS folder)
+
+
+def snapview_split(paths: list[str]) -> tuple[list[str], list[str]]:
+    """(the folders on ZFS — frozen with 📸, the others — read live as before)."""
+    zfs, live = [], []
+    for p in paths:
+        try:
+            fs = subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "--target", p], capture_output=True, text=True,
+                                timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            fs = ""
+        (zfs if fs == "zfs" else live).append(p)
+    return zfs, live
+
+
 def snapview_tag(kind: str, name: str) -> str:
     """The snapshots' name for one job: bm-view-<kind>-<a short hash> (its leftovers are found by it)."""
     import hashlib
@@ -14224,15 +14245,25 @@ def snapview_problem(paths: list[str], dest_paths: list[str] | None = None) -> s
         return "ZFS isn't installed here (only ZFS for now — Btrfs comes later)"
     if not paths:
         return "the plan has no folders"
-    for p in paths:
-        try:
-            fs = subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "--target", p], capture_output=True, text=True,
-                                timeout=10).stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
-            fs = ""
-        if fs != "zfs":
-            return f"{p} isn't on ZFS (it's on {fs or '?'}) — only ZFS for now (Btrfs comes later)"
-    for p in paths:
+    on_zfs, _live = snapview_split(paths)
+    if not on_zfs:
+        return "none of its folders is on ZFS — only ZFS for now (Btrfs comes later)"
+    # (a disk of another kind mounted INSIDE a ZFS folder can't be frozen with it — the script would refuse at every
+    # run: said here, before it's switched on)
+    try:
+        mounts = subprocess.run(["findmnt", "-rn", "-o", "TARGET,FSTYPE"], capture_output=True, text=True,
+                                timeout=10).stdout.splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        mounts = []
+    for ln in mounts:
+        parts = ln.rsplit(" ", 1)
+        if len(parts) != 2 or parts[1] not in SNAPVIEW_OTHER_DISKS:
+            continue
+        m = parts[0].encode().decode("unicode_escape")
+        for p in on_zfs:
+            if m.startswith(os.path.realpath(p).rstrip("/") + "/"):
+                return f"{m} ({parts[1]}) is mounted inside {p} and isn't ZFS — it can't be frozen with it"
+    for p in on_zfs:
         rp = os.path.realpath(p)
         if rp == "/":
             return "the whole computer (/) can't be shown from a snapshot"
@@ -14241,7 +14272,7 @@ def snapview_problem(paths: list[str], dest_paths: list[str] | None = None) -> s
                 return f"{inside} (restic's cache or temporary files) is inside {p} — in the snapshot it's read-only"
     for d in dest_paths or []:
         if d.startswith("/") and any((os.path.realpath(d) + "/").startswith(os.path.realpath(p).rstrip("/") + "/")
-                                     for p in paths):
+                                     for p in on_zfs):
             return f"the backup goes to {d}, inside a folder it backs up — in the snapshot that's read-only"
     return None
 
@@ -35151,8 +35182,12 @@ def doctor_checks(state: dict) -> list[dict]:
             continue
         live = list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d)))
         if live and not snapview_problem(live, [d.get("uri", "") for d in br_dests(j)]):
-            add("ℹ️", "backrest", j, "💡 its folders are on ZFS: it could back up from a snapshot — every file from one "
-                "moment (a database and the files it points to always match), apps keep running",
+            zfs, rest = snapview_split(live)
+            add("ℹ️", "backrest", j, "💡 " + ("its folders are on ZFS" if not rest else
+                                             f"{len(zfs)} of its {len(live)} folders " + ("is" if len(zfs) == 1 else "are") + f" on ZFS ({', '.join(zfs)})") +
+                ": it could back up from a snapshot — every file from one moment (a database and the files it points "
+                "to always match), apps keep running" + (f"; the others ({', '.join(rest)}) would be read live, as "
+                                                         "now" if rest else ""),
                 "Enter on the plan › ✏️ Edit › tick 📸 Back up from a snapshot", "")
     if has_job_files(state) and int(state.get("settings_format") or 0) < SETTINGS_FORMAT:
         out.append({"sev": "⚠️", "job": "Everything", "problem": "job files written by an older backupmanager — fixes "
@@ -52363,7 +52398,11 @@ class BackupManagerApp(App):
             self.refresh_backrest_page()
             self.set_status(("✅ " if ok else "❌ ") + msg)
             if ok and job.get("snap_view") and not was_snap:   # (said once, when 📸 is switched on — the Doctor keeps it)
-                tip = snapview_pause_tip(job, list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d))))
+                live = list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d)))
+                _z, rest = snapview_split(live)
+                tip = "\n\n".join(x for x in (
+                    (f"From a snapshot: {', '.join(_z)}. Not on ZFS, so read live as before: {', '.join(rest)}."
+                     if rest else ""), snapview_pause_tip(job, live)) if x)
                 if tip:
                     self._result("📸 One more thing", True, tip)
 

@@ -4,6 +4,22 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.215
+
+- **📸 for plans whose folders aren't all on ZFS.** A plan backing up, say, an app's data on ZFS and a few config
+  folders on the system disk (ext4) couldn't use 📸 at all, and the Doctor didn't suggest it: every folder had to be
+  on ZFS. Now the folders on ZFS are frozen in the snapshot and the others are read live, as they always were. The
+  log of each run, the note when you switch 📸 on, and the Doctor name which folders are which. Only a plan with no
+  folder on ZFS is turned away. (A disk of another kind mounted *inside* a ZFS folder still can't be frozen with it;
+  such a run backs up the live files and says why.)
+- Tested for real in CI: a ZFS folder and an ext4 folder in one run; the ZFS one comes from the snapshot, the other is
+  read live, and the log says so. And a copy of a real setup: a plan saved by the first import (2026.12.03.30, with
+  only the keys it wrote), merged to four destinations, Backrest container paths for an app's data on two pools and
+  three config folders on the system disk. Run without 📸 and then with it, every destination kept the same paths,
+  restic continued from its previous snapshot, and nothing was left behind.
+- The switch-on check now also refuses a disk of another kind mounted inside a ZFS folder (the script would turn it
+  away at every run).
+
 ### 2026.12.10.214
 
 - **📸 Plans on two ZFS pools: a pause step is suggested.** ZFS freezes datasets at one moment only within a pool;

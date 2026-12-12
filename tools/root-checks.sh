@@ -370,6 +370,18 @@ PYEOF
     mkdir -p "$WORK/plainfs"
     R=$( . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/plainfs" && echo ACCEPTED; echo "$BM_VIEW_WHY" )
     [[ "$R" != *ACCEPTED* && -n "$R" ]] && ok "refused: $R" || bad "a folder not on ZFS was accepted"
+    # (2026.12.10.215) a plan with folders on ZFS AND elsewhere: the ZFS ones from the snapshot, the others read live
+    echo live-before > "$WORK/plainfs/p.txt"; echo before > "$WORK/sv/top.txt"
+    (   . "$WORK/view.sh"
+        bm_view_start "$VT" "$WORK/sv" "$WORK/plainfs" || { echo "START-FAILED $BM_VIEW_WHY"; exit 1; }
+        echo "NOTE:$BM_VIEW_NOTE"
+        echo after > "$WORK/sv/top.txt"; echo live-after > "$WORK/plainfs/p.txt"
+        bm_view_run bash -c 'cat "$1/top.txt" "$2/p.txt"' _ "$WORK/sv" "$WORK/plainfs"
+        bm_view_end ) > "$WORK/mixed.out" 2>&1
+    grep -q "^before$" "$WORK/mixed.out" && grep -q "^live-after$" "$WORK/mixed.out" && grep -q "read live as before: $WORK/plainfs" "$WORK/mixed.out" \
+        && ok "folders on ZFS and elsewhere: the ZFS one from the snapshot, the other read live (and said)" \
+        || { bad "mixed folders"; sed 's/^/      /' "$WORK/mixed.out"; }
+    [[ -z "$(zfs list -H -t snapshot -o name | grep -F "@$VT-")" ]] || bad "mixed folders: snapshot left"
     truncate -s 64M "$WORK/e4.img" && mkfs.ext4 -q -F "$WORK/e4.img" && mkdir -p "$WORK/sv/disk" && mount -o loop "$WORK/e4.img" "$WORK/sv/disk" && {
         R=$( . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/sv" && echo ACCEPTED; echo "$BM_VIEW_WHY" )
         [[ "$R" != *ACCEPTED* && -n "$R" ]] && ok "refused: $R" || bad "an ext4 disk inside was accepted"
@@ -378,6 +390,76 @@ PYEOF
     zfs destroy -r "$P1/sv"
 else
     echo; echo "--- Backing up from a snapshot: skipped (needs zfs and the test pool) ---"
+fi
+
+# --- The owner's own shape (2026.12.10.215): a plan saved by the FIRST import (2026.12.03.30: no newer keys), merged
+# with three others (4 destinations), Backrest container paths /dockhand /immich/core /immich/upload /radarr /sonarr —
+# Immich's two folders on TWO pools, the other three on the system disk. Run without 📸, then with it: same paths in
+# every repository, restic continues from its parent, Immich's folders from the snapshot, the rest read live ---
+if command -v zfs >/dev/null 2>&1 && command -v restic >/dev/null 2>&1 && zpool list -H "$P1" >/dev/null 2>&1 \
+        && zpool list -H "$P2" >/dev/null 2>&1; then
+    echo; echo "--- The owner's plan shape: first-import plan, merged to 4 destinations, 2 pools + system disk ---"
+    zfs create -o mountpoint="$WORK/own/immich" "$P1/owncore" && zfs create -o mountpoint="$WORK/own/data/immich" "$P2/ownup"
+    mkdir -p "$WORK/own/dockerconfig/dockhand/stacks" "$WORK/own/dockerconfig/radarr" "$WORK/own/dockerconfig/sonarr"
+    echo core-v1 > "$WORK/own/immich/db.txt"; echo photo-v1 > "$WORK/own/data/immich/p.jpg"
+    echo stack > "$WORK/own/dockerconfig/dockhand/stacks/compose.yaml"
+    echo r > "$WORK/own/dockerconfig/radarr/b.zip"; echo s > "$WORK/own/dockerconfig/sonarr/b.zip"
+    mkdir -p "$WORK/etc/backrest"
+    for n in own1 own2 own3 own4; do
+        echo "test-only-pw" > "$WORK/etc/backrest/$n.pass"; chmod 600 "$WORK/etc/backrest/$n.pass"
+        RESTIC_PASSWORD_FILE="$WORK/etc/backrest/$n.pass" restic init -r "$WORK/ownrepo-$n" >/dev/null 2>&1
+    done
+    for SNAPV in 0 1; do
+        HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$WORK" "$SNAPV" <<'PYEOF'
+import importlib.util, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
+work, snapv = sys.argv[2], sys.argv[3] == "1"
+sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
+o = f"{work}/own"
+maps = [{"host": f"{o}/dockerconfig/dockhand/stacks", "snap": "/dockhand"}, {"host": f"{o}/immich", "snap": "/immich/core"},
+        {"host": f"{o}/data/immich", "snap": "/immich/upload"},
+        {"host": f"{o}/dockerconfig/radarr", "snap": "/radarr"}, {"host": f"{o}/dockerconfig/sonarr", "snap": "/sonarr"}]
+def first_import(n):   # exactly the keys 2026.12.03.30 saved (adc2749: the import's job dict)
+    return {"plan_id": n, "repo_id": n, "uri": f"{work}/ownrepo-{n}", "env": {}, "rclone_conf": "",
+            "paths": ["/dockhand", "/immich", "/radarr", "/sonarr"], "maps": maps, "excludes": [], "iexcludes": [],
+            "flags": [], "repo_flags": [], "schedule": "*-*-* 02:00:00", "retention": {"keep-daily": 7},
+            "max_unused": 10, "name": n, "host": "backrest-box", "tags": [f"plan:{n}", "created-by:backrest-box"],
+            "webhook": "", "prune_weekly": True, "timer_enabled": True}
+job = first_import("own1")
+job["merged_plans"] = [first_import(n) for n in ("own2", "own3", "own4")]   # (merged later — same sources, 4 places)
+if snapv:
+    job["snap_view"] = True
+open(f"{work}/own.sh", "w").write(bm.br_script(job))
+PYEOF
+        sed -i -e "s|/etc/backupmanager|$WORK/etc|g" -e "s|/var/log/backupmanager|$WORK/log|g" \
+               -e "s|/var/cache/backupmanager|$WORK/cache|g" -e "s|/var/lib/backupmanager|$WORK/varlib|g" "$WORK/own.sh"
+        chmod 700 "$WORK/own.sh"
+        [[ $SNAPV == 1 ]] && { echo core-v2 > "$WORK/own/immich/db.txt"; echo photo-v2 > "$WORK/own/data/immich/p.jpg"; }
+        bash "$WORK/own.sh" > "$WORK/own-$SNAPV.log" 2>&1; echo "rc=$?" >> "$WORK/own-$SNAPV.log"
+    done
+    L=$WORK/own-1.log
+    grep -q "📸 Backing up from a snapshot" "$L" && grep -q "2 pools, each frozen at its own moment" "$L" \
+        && grep -q "read live as before: .*dockerconfig/dockhand/stacks" "$L" && grep -q "^rc=0$" "$L" \
+        && ok "owner's shape: 📸 run — Immich's 2 pools frozen, the 3 config folders read live, all said; exit 0" \
+        || { bad "owner's shape: the 📸 run"; tail -n 25 "$L" | sed 's/^/      /'; }
+    for n in own1 own2 own3 own4; do
+        R=(restic -r "$WORK/ownrepo-$n"); export RESTIC_PASSWORD_FILE="$WORK/etc/backrest/$n.pass"
+        IFS=$'\t' read -r CNT PA PB < <("${R[@]}" snapshots --json 2>/dev/null | "$PY" -c 'import json,sys; s=json.load(sys.stdin); print(len(s), "|".join(sorted(s[0]["paths"])), "|".join(sorted(s[-1]["paths"])), sep="\t")')
+        CORE=$("${R[@]}" dump latest /immich/core/db.txt 2>/dev/null); UP=$("${R[@]}" dump latest /immich/upload/p.jpg 2>/dev/null)
+        ST=$("${R[@]}" dump latest /dockhand/compose.yaml 2>/dev/null)
+        [[ "$CNT" == 2 && -n "$PA" && "$PA" == "$PB" && "$CORE" == core-v2 && "$UP" == photo-v2 && "$ST" == stack ]] \
+            && ok "owner's shape, destination $n: 2 snapshots with the SAME paths ($PA), new content backed up" \
+            || bad "owner's shape, destination $n: count=$CNT paths before=$PA after=$PB core=$CORE up=$UP stack=$ST"
+        unset RESTIC_PASSWORD_FILE
+    done
+    grep -q "using parent snapshot" "$L" && ok "owner's shape: restic continued from the previous snapshot (no full re-read)" \
+        || note "(restic didn't print 'using parent snapshot' — older restic prints it differently)"
+    [[ -z "$(zfs list -H -t snapshot -o name | grep -F '@bm-view-backrest-')" ]] && ok "owner's shape: no snapshot left" || bad "owner's shape: snapshots left"
+    for m in /dockhand /immich/core /immich/upload /immich /radarr /sonarr; do rmdir "$m" 2>/dev/null; done
+    zfs destroy -r "$P1/owncore"; zfs destroy -r "$P2/ownup"
+else
+    echo; echo "--- The owner's plan shape: skipped (needs zfs, restic and both test pools) ---"
 fi
 
 # --- 🏠 Back Up Someone Else Here is retired (.189): a guest left from .176–.188 can still be revoked — for real, on a

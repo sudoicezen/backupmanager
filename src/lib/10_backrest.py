@@ -408,7 +408,7 @@ def br_script(job: dict) -> str:
                       '        _bm_view_prev() { _BM_VIEW_PREV=$1; }; _BM_VIEW_PREV=""; _BM_T="$(trap -p EXIT)"\n'
                       '        [[ -n "$_BM_T" ]] && eval "_bm_view_prev ${_BM_T#trap -- }"\n'
                       '        trap \'bm_view_end; [[ -n "$_BM_VIEW_PREV" ]] && eval "$_BM_VIEW_PREV"\' EXIT; VIEWRUN=bm_view_run\n'
-                      '        echo "📸 Backing up from a snapshot taken at $(date +%H:%M:%S) (every folder from that moment)$BM_VIEW_NOTE"\n'
+                      '        echo "📸 Backing up from a snapshot taken at $(date +%H:%M:%S) (its folders on ZFS from that moment)$BM_VIEW_NOTE"\n'
                       # (what a pre-backup step paused for a consistent copy is started again NOW: the snapshot holds it —
                       # seconds of downtime instead of the whole backup)
                       # (only containers / VMs: the steps' "after" actions — like sending a woken NAS back to sleep —

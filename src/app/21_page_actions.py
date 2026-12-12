@@ -91,7 +91,11 @@
             self.refresh_backrest_page()
             self.set_status(("✅ " if ok else "❌ ") + msg)
             if ok and job.get("snap_view") and not was_snap:   # (said once, when 📸 is switched on — the Doctor keeps it)
-                tip = snapview_pause_tip(job, list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d))))
+                live = list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d)))
+                _z, rest = snapview_split(live)
+                tip = "\n\n".join(x for x in (
+                    (f"From a snapshot: {', '.join(_z)}. Not on ZFS, so read live as before: {', '.join(rest)}."
+                     if rest else ""), snapview_pause_tip(job, live)) if x)
                 if tip:
                     self._result("📸 One more thing", True, tip)
 

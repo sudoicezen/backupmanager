@@ -9653,3 +9653,23 @@ def test_snapshot_plan_on_two_pools_suggests_a_pause_step(monkeypatch):
     assert BM.snapview_pause_tip(job, ["/nvme/immich"]) == ""
     monkeypatch.setattr(BM, "snapview_pools", lambda paths: ["nvme", "data"])
     assert BM.snapview_pause_tip({**job, "snap_no_pause_tip": True}, ["/nvme/immich", "/data/immich"]) == ""
+
+
+def test_snapshot_plan_with_folders_on_zfs_and_elsewhere(monkeypatch):
+    """Owner, 2026-12-12: his plan backs up Immich (ZFS) and three Docker config folders on ext4 — the Doctor never
+    offered 📸, because every folder had to be on ZFS. Now the ZFS ones are frozen, the others read live (and said)."""
+    fs = {"/home/a/immich": "zfs", "/home/a/data/immich": "zfs", "/home/a/dockerconfig/sonarr": "ext4"}
+    monkeypatch.setattr(BM.shutil, "which", lambda x: "/usr/sbin/zfs" if x == "zfs" else None)
+    monkeypatch.setattr(BM.subprocess, "run", lambda cmd, *a, **k: BM.subprocess.CompletedProcess(
+        cmd, 0, fs.get(cmd[-1], "") + "\n", ""))
+    zfs, live = BM.snapview_split(list(fs))
+    assert zfs == ["/home/a/immich", "/home/a/data/immich"] and live == ["/home/a/dockerconfig/sonarr"]
+    assert BM.snapview_problem(list(fs)) is None
+    assert "none of its folders" in BM.snapview_problem(["/home/a/dockerconfig/sonarr"])
+    base = {"name": "p", "plan_id": "p", "uri": "/srv/r", "env": {}, "rclone_conf": "", "paths": ["/immich", "/sonarr"],
+            "maps": [{"host": "/home/a/immich", "snap": "/immich"}, {"host": "/home/a/dockerconfig/sonarr",
+                                                                     "snap": "/sonarr"}], "tags": ["plan:p"]}
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (1, ""))
+    rows = [r for r in BM.doctor_checks({"backrest_jobs": [base]}) if "from a snapshot" in r["problem"]]
+    assert rows and "1 of its 2 folders is on ZFS (/home/a/immich)" in rows[0]["problem"] \
+        and "/home/a/dockerconfig/sonarr) would be read live" in rows[0]["problem"]

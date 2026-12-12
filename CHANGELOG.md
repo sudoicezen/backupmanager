@@ -4,6 +4,18 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.200
+
+- **A two-way sync tells you when a file was changed on both sides.** rclone keeps both copies (one gets a new
+  name, like `notes.txt.conflict1`) and reports "success", so nobody knew there were now two versions. You now
+  get a warning naming the files, so you can keep the right one.
+- **A sync tells you about links (shortcuts) it left out.** rclone doesn't copy links by default and said
+  nothing. It's now said, once a week at most, with what was left out.
+- **The drop-down list fix from .194 is safe on its own retry too.** When the list's label part still wasn't ready
+  a moment later, the retry raised the same error. It now tries again a few times and never stops the app.
+- (The settings format stays 19: these are new notices only. Existing syncs get them the next time they're
+  saved.)
+
 ### 2026.12.10.199
 
 - **Uptime monitor alerts never carry a login or token.** An address like `https://user:pw@host` or `…?token=…`

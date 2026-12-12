@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.199"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.200"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -443,12 +443,21 @@ def _bm_select_label():
         return
     orig = SelectCurrent.update
 
+    def later(self, tries: int) -> None:     # (still not there after a refresh: tried again — never an error)
+        if not self.is_attached:
+            return
+        try:
+            orig(self, self.label)
+        except NoMatches:
+            if tries > 0:
+                self.call_after_refresh(later, self, tries - 1)
+
     def update(self, label):
         try:
             return orig(self, label)
         except NoMatches:
             self.label = label
-            self.call_after_refresh(lambda: self.is_attached and orig(self, self.label))
+            self.call_after_refresh(later, self, 20)
     SelectCurrent.update = update
 
 

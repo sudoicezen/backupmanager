@@ -889,3 +889,38 @@ def test_replication_says_when_the_other_pool_is_full(tmp_path):
     r = subprocess.run(["bash", "-c", head[start:] + '\necho "R=$RXERR"; trap -p EXIT'], capture_output=True,
                        text=True, timeout=20, env={**os.environ, "TMPDIR": "/nonexistent-dir"})
     assert "R=/dev/null" in r.stdout and "rm -f" not in r.stdout, r.stdout
+
+
+def test_sync_says_about_conflicts_and_links_left_out(tmp_path):
+    """Test campaign, 2026-12-11: rclone's two-way sync keeps BOTH copies of a file changed on both sides (one renamed)
+    and says "success"; links it doesn't follow are left out without a word. Both are said now (links once a week, per
+    destination). rclone's own log lines (checked with rclone 1.76 in review: an identical file is logged as a
+    candidate, then "Files are equal! Skipping"; a resync logs a link twice). Real bash."""
+    src = BM.Path(BM.__file__).read_text()
+    fn = ""
+    for name in ("send_sync_warning() {", "after_sync_notes() {"):
+        i = src.index(name)
+        fn += src[i:src.index("\n}\n", i) + 3]
+    log = tmp_path / "run.log"
+    log.write_text("NOTICE: - WARNING  New or changed in both paths        - notes/todo.txt\n"
+                   "NOTICE: - WARNING  New or changed in both paths        - same.jpg\n"
+                   "INFO  : Files are equal! Skipping: same.jpg\n"
+                   "NOTICE: photos/latest: Can't follow symlink without -L/--copy-links\n"
+                   "NOTICE: photos/latest: Can't follow symlink without -L/--copy-links\n")
+    stub = ('log_msg() { echo "LOG: $*"; }\nsend_extras() { echo "EXTRA: $1"; }\n'
+            'post_to_discord() { printf "%s" "$1" > "$PAYLOAD_OUT"; }\ngive_back() { :; }\n'
+            'json_escape() { printf "%s" "$1" | python3 -c "import json,sys; print(json.dumps(sys.stdin.read())[1:-1])"; }\n'
+            f'JOB_ID=s1; DEST=/b; STATUS_FILE={tmp_path}/s1.last\n')
+
+    def run(pair):
+        return subprocess.run(["bash", "-c", stub + fn + f"\nPAIR_HASH={pair}\nafter_sync_notes {log}"],
+                              capture_output=True, text=True, timeout=20,
+                              env={**os.environ, "PAYLOAD_OUT": str(tmp_path / "payload.json")}).stdout
+    out = run("aaaaaaaaaaaaaaaa")
+    assert "1 file(s) changed on both sides" in out and "same.jpg" not in out, out     # (identical: not one)
+    assert "1 link(s) left out" in out, out                                          # (counted once)
+    import json
+    d = json.loads((tmp_path / "payload.json").read_text())["embeds"][0]["description"]
+    assert "```\nphotos/latest\n```" in d, d                                          # (names as typed)
+    assert "link(s) left out" not in run("aaaaaaaaaaaaaaaa")                         # (once a week…)
+    assert "link(s) left out" in run("bbbbbbbbbbbbbbbb")                             # (…per destination)

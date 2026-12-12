@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.199"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.200"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -443,12 +443,21 @@ def _bm_select_label():
         return
     orig = SelectCurrent.update
 
+    def later(self, tries: int) -> None:     # (still not there after a refresh: tried again — never an error)
+        if not self.is_attached:
+            return
+        try:
+            orig(self, self.label)
+        except NoMatches:
+            if tries > 0:
+                self.call_after_refresh(later, self, tries - 1)
+
     def update(self, label):
         try:
             return orig(self, label)
         except NoMatches:
             self.label = label
-            self.call_after_refresh(lambda: self.is_attached and orig(self, self.label))
+            self.call_after_refresh(later, self, 20)
     SelectCurrent.update = update
 
 
@@ -8402,6 +8411,40 @@ json_escape() {
 }
 
 @@BMTAG@@
+send_sync_warning() {   # TITLE TEXT [NAMES] — something worth knowing after a run that worked (Discord + the others)
+    local HOST PAYLOAD D
+    HOST=$(hostname)
+    send_extras "⚠️ $1 on $HOST" 15105570 "$2${3:+$'\n'$3}"
+    # (the names in a code block: __init__.py or my_file.txt shown as typed, not as formatting)
+    D="$2"; [[ -n "${3:-}" ]] && D="$D"$'\n'"\`\`\`"$'\n'"${3//\`/\'}"$'\n'"\`\`\`"
+    PAYLOAD=$(printf '{"username": "Rclone Sync Bot", "embeds": [{"title": "%s", "color": 15105570, "description": "%s", "timestamp": "%s"}]}' \
+        "$(json_escape "⚠️ $1 on $HOST")" "$(json_escape "$D")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+    post_to_discord "$PAYLOAD"
+}
+
+after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files changed on both sides, links not followed
+    local L="$1" N NAMES SAME
+    # (rclone's two-way sync: a file changed on BOTH sides keeps both copies, renamed — it said "success" and
+    # nobody knew there were two versions now. The same file on both sides ("Files are equal") isn't one)
+    SAME=$(sed -nE 's/.*Files are equal! Skipping: //p' "$L" 2>/dev/null | sort -u)
+    NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u | grep -vxF -- "$SAME" 2>/dev/null)
+    [[ -z "$SAME" ]] && NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u)
+    N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
+    if (( ${N:-0} > 0 )); then
+        log_msg "WARNING: $N file(s) were changed on both sides - both copies are kept (the other one renamed, e.g. .conflict1): $(printf '%s' "$NAMES" | head -n 10 | paste -sd ',' | cut -c1-300)"
+        send_sync_warning "Sync $JOB_ID: $N file(s) changed on both sides" "Both copies are kept: one has a new name (e.g. name.conflict1). Compare them and keep the right one." "$(printf '%s' "$NAMES" | head -n 10)"
+    fi
+    # (links rclone doesn't follow are left out, every run, without a word: said once a week — for each destination)
+    NAMES=$(grep "Can't follow symlink" "$L" 2>/dev/null | sed -E 's/^.*NOTICE: +([^:]+):.*/\1/' | sort -u)
+    N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
+    local STAMP="${STATUS_FILE%.last}.${PAIR_HASH:0:12}.symlinks"
+    if (( ${N:-0} > 0 )) && [ -z "$(find "$STAMP" -mtime -7 2>/dev/null)" ]; then
+        touch "$STAMP" 2>/dev/null; give_back "$STAMP"
+        log_msg "NOTE: $N link(s) were left out (rclone doesn't follow links): $(printf '%s' "$NAMES" | head -n 5 | paste -sd ',' | cut -c1-300)"
+        send_sync_warning "Sync $JOB_ID: $N link(s) left out" "rclone doesn't copy links (shortcuts) by default, so these aren't in $DEST. If they matter, copy what they point to instead. (Said once a week.)" "$(printf '%s' "$NAMES" | head -n 5)"
+    fi
+}
+
 post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local RESP_FILE HTTP_STATUS
@@ -8958,6 +9001,7 @@ sync_worker() {
         else
             log_msg "Finished syncing ($SYNC_MODE) $SOURCE <-> $DEST"
             send_discord_success "$SOURCE" "$DEST" "$SYNC_MODE" "$RUN_LOG"
+            after_sync_notes "$RUN_LOG"
         fi
         rm -f "$RUN_LOG"
         tool_exit $EXIT_CODE

@@ -502,6 +502,18 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.200
+
+- **A two-way sync tells you when a file was changed on both sides.** rclone keeps both copies (one gets a new
+  name, like `notes.txt.conflict1`) and reports "success", so nobody knew there were now two versions. You now
+  get a warning naming the files, so you can keep the right one.
+- **A sync tells you about links (shortcuts) it left out.** rclone doesn't copy links by default and said
+  nothing. It's now said, once a week at most, with what was left out.
+- **The drop-down list fix from .194 is safe on its own retry too.** When the list's label part still wasn't ready
+  a moment later, the retry raised the same error. It now tries again a few times and never stops the app.
+- (The settings format stays 19: these are new notices only. Existing syncs get them the next time they're
+  saved.)
+
 ### 2026.12.10.199
 
 - **Uptime monitor alerts never carry a login or token.** An address like `https://user:pw@host` or `…?token=…`
@@ -576,30 +588,6 @@ Add-on fixes from the test campaign.
   job files again" in a row isn't worth it for this, because without it a stale lock still clears after 30 minutes.)
 - **No more freezes from the Immich add-on.** "Set up a new Immich" and "How to put Immich back" looked for
   Immich on the screen's thread, which could freeze the app while docker answered.
-
-### 2026.12.10.195
-
-Backup engine fixes from the test campaign. Settings format 19: you're asked once to write your job files again,
-so existing restic and tar jobs get these fixes. That's a second ask right after .193, but the first fix below
-protects your files.
-- **Many files gone? Nothing old is removed that run (restic).** The "many files disappeared since the last
-  backup" check used to run after old snapshots were removed. With "keep one a day", that removed the earlier
-  backup of the same day, which was the only one holding files made and then wiped since (ransomware between
-  two runs). The check now comes first. When it fires, nothing is removed anywhere that run, and the backup
-  from before the deletion is kept for good, tagged `bm-held`, until you release it (the alert says how). Without
-  that, the next run would compare with a backup that already lacks the files and remove the last one that has them.
-- **A copy destination no longer gets back what its own retention removed (restic).** Each run copied every
-  snapshot the copy didn't have, including the older ones its own rules had just removed. Once a copy has gone
-  through, only that run's new snapshot is copied. If the last copy didn't happen (the drive was unplugged, say),
-  every snapshot it's missing is copied, to catch up.
-- **Stale restic locks are cleared before a backup.** A lock left by a run that was killed (a power cut, a reboot)
-  could block every backup from then on with older restic versions. A lock is only removed when every lock there
-  was made by this computer and is over 30 minutes old, and no restic is running here. Another computer's lock is
-  never touched, even one with the same name, and neither is a live one. Checked with real restic: newer versions
-  skip such a lock by themselves.
-- **A tar archive that can't be written says why.** On a read-only or full destination, the error now lands in
-  the job's log instead of vanishing. A disk that fills up at the last moment no longer reports "created" for
-  an archive that isn't there.
 <!-- recent-changes:end -->
 
 ## License

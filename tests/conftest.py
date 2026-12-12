@@ -126,6 +126,10 @@ def _no_secret_leaves_by_argv_or_log(monkeypatch):
     import subprocess
     leaked: list[str] = []
     ARGV_LEAKS.clear()
+    # (the app module is loaded once per worker: a "you edited it by hand" notice another test left waiting popped up
+    # in the next test's app — a stray menu that turned the Escape test red)
+    if "bm_under_test" in sys.modules:
+        sys.modules["bm_under_test"].HAND_EDIT_EVENTS.clear()
     orig = subprocess.Popen.__init__
 
     def init(self, args, *a, **k):

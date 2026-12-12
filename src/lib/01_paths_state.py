@@ -63,7 +63,9 @@ def excl_text(items) -> str:
 #   health wakes a sleeping disk weekly.
 # Format 15 (2026.12.10.188): the uptime monitor's every-minute command loads the app safely (its own folder
 #   first on sys.path, before any import).
-SETTINGS_FORMAT = 15
+# Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
+#   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
+SETTINGS_FORMAT = 16
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

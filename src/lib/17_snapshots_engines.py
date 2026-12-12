@@ -584,6 +584,13 @@ use_repo() {{
 }}
 
 repo_ready() {{
+    # (no password = no backup: an empty one would make a repository anyone can open — a lost or truncated password
+    # file must never turn into that)
+    if [[ -z "${{BORG_PASSPHRASE:-}}" ]]; then
+        log_line "ERROR: the password file for $TARGET_NAME is missing or empty - not backed up (a repository must never be made or opened without its password)."
+        notify_discord "⚠️ Borg password missing" 15158332 "The password file for $TARGET_NAME is missing or empty - nothing was backed up. Put it back (your Disaster-Recovery copy), or Enter on the job › 🔑 Password & keys."
+        return 1
+    fi
     local OUT RC
     # (another computer, or a long check, may be using it: waited for like the backup itself — not "unreachable")
     OUT=$(borg info --lock-wait 600 "$BORG_REPO" 2>&1 >/dev/null)
@@ -711,6 +718,13 @@ use_repo() {{
 }}
 
 repo_ready() {{
+    # (no password = no backup: an empty one would make a repository anyone can open — a lost or truncated password
+    # file must never turn into that)
+    if [[ -z "${{KOPIA_PASSWORD:-}}" ]]; then
+        log_line "ERROR: the password file for $TARGET_NAME is missing or empty - not backed up (a repository must never be made or opened without its password)."
+        notify_discord "⚠️ Kopia password missing" 15158332 "The password file for $TARGET_NAME is missing or empty - nothing was backed up. Put it back (your Disaster-Recovery copy), or Enter on the job › 🔑 Password & keys."
+        return 1
+    fi
     kopia repository status >/dev/null 2>&1 && return 0
     local OUT
     OUT=$(kopia repository connect "${{REPO_ARGS[@]}}" 2>&1) && return 0
@@ -830,6 +844,11 @@ dest_path() {{
     if [[ "$DEST" == *: ]]; then echo "$DEST$1"; else echo "${{DEST%/}}/$1"; fi
 }}
 repo_ready() {{
+    if [[ "$ENCRYPT" == 1 && ! -s "$PASS_FILE" ]]; then
+        log_line "ERROR: the password file $PASS_FILE is missing or empty - not backed up (encrypted archives need it)."
+        notify_discord "⚠️ Archive password missing" 15158332 "The password file for this job is missing or empty - nothing was backed up. Put it back, or Enter on the job › 🔑 Password & keys."
+        return 1
+    fi
     if is_remote; then
         [[ "$1" == "create" ]] && rclone mkdir "$DEST" >>"$RUN_LOG" 2>&1
         if ! rclone lsf --max-depth 1 "$DEST" >/dev/null 2>>"$RUN_LOG"; then
@@ -897,7 +916,7 @@ prune_current() {{
     return $BAD
 }}
 list_current() {{ list_archives; }}
-restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -C "$2"; }}
+restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -p -C "$2"; }}
 test_current() {{ ( set -o pipefail; fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -t | wc -l ); }}
 
 # One folder: stored as <name>/... (as before). Several: stored by full path (home/you/Photos/...),
@@ -923,6 +942,7 @@ STAMP=$(date +%Y-%m-%d_%H-%M-%S)
 bm_flush() {{ sync -- "$1" 2>/dev/null || sync; }}   # (a file to disk; old coreutils: everything)
 backup_current() {{
     local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
+    umask 077   # (archives hold copies of private files — ~/.ssh, .env: readable by you only, like restic's and borg's)
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
     # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)

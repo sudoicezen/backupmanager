@@ -502,6 +502,84 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.190
+
+**Sync fixes from the test campaign** (real runs with rclone 1.76 and rsync 3.2). Existing jobs' files, and your
+rclone mounts' units, are written again once: 🩺 Setup Doctor asks at start-up.
+- **Skip-list names with [ ] or { } are skipped now.** A name like "Photos [old]" or "{draft}" was read as a
+  pattern that matched nothing, so a mirror deleted it on the other side.
+  - Only * and ? make a line a pattern now.
+  - rsync has no {a,b}, so "*.{iso,img}" is written out for it ("*.iso", "*.img").
+- **A mirror whose source was emptied holds instead of emptying the other side.** Everything gone but its .sync
+  marker (rm -rf Folder/*) used to be deleted on the other side too, as long as it was under the deletion limit
+  (1000 files). Approve it in backupmanager if it's really what you want, the same as a two-way sync.
+- **A file being written during a sync no longer breaks it** (rclone's --local-no-check-updated: copied as it is,
+  and again at the next run).
+  - A two-way sync used to stop with a "critical error" and lose its saved state. Only a start-over brought it
+    back, and that brought back files you'd deleted.
+  - A mirror failed at every run while a log or database in it was in use.
+  - Checked for real with rclone 1.76: without the flag, the next runs fail too; with it, both runs succeed and the
+    deleted files stay deleted.
+- **An encrypted rclone config never waits for a password.**
+  - Every generated script now says RCLONE_ASK_PASSWORD=false, and "▶ Sync now" no longer gives rclone your
+    keyboard. It used to wait for ever, under a timer or on the app's own screen. Now it stops and says what's
+    missing.
+  - rclone mounts read the config's stored password through rclone's own --password-command: the file is named,
+    never the password. They used to fail and restart every 5 seconds.
+  - Mount paths with % or $ in them are kept as they are by systemd.
+
+**Root jobs and snapshots** (from the test campaign):
+- **ZFS replication never trusts the other machine's "resume" token.** zfs resumes whatever the token names, and
+  decrypts unless the token says not to. A hacked copy could have asked for the plain text of an encrypted dataset,
+  or for another dataset. The token must now name one of this job's own snapshots, by its exact ID, and stay
+  encrypted for an encrypted source. Otherwise it isn't used.
+- **A root-run sync never reads a folder a regular user controls, unless you agreed.** That user (or malware
+  running as them) could swap a folder there for a link to /etc or /root, and root would copy passwords and keys
+  to the other side.
+  - Saving such a job shows the warning, with a typed "I agree".
+  - The safer choice is offered: run it as you. It reads your folders just the same.
+  - A job saved before this refuses to run as root on such a folder until you choose.
+- **ZFS replication never throws away changes made on the copy.** Receiving rolls the copy back to its last
+  snapshot, so anything written there since (after a failover, say) used to be lost silently. Now it stops and
+  says what to do: roll it back, then make it read-only (just browsing a copy counts as a change too). New copies
+  are made read-only, so it can't happen by accident. If the other machine won't allow that, it's said, never
+  fatal; the setup steps now allow it.
+- **A dropped connection during a big first copy no longer throws away what arrived.** The part is kept so the
+  next run carries on. It used to be thrown away whenever the other machine didn't answer, so on a flaky line a
+  big first copy might never finish.
+
+**Backups** (from the test campaign):
+- **Borg and Kopia never make or open a repository without its password.** A missing or empty password file made
+  Borg create a repository anyone could open, and report success. Encrypted tar archives are refused the same way.
+- **Plain tar archives are readable by you only.** They hold copies of private files (~/.ssh, .env), and used to
+  be readable by every account on the computer. A restore still gives files back their own permissions.
+
+**Alerts, updates, config backups and uninstall** (from the test campaign):
+- **Alert tokens never follow a redirect.** urllib passed ntfy's and Gotify's tokens on to whatever server a
+  redirect named, even over plain http, and the alert was lost while counted as sent. Now a redirect is an error
+  that says which address to use instead (usually the https:// one). Checked with two local servers.
+- **Email never sends your login unencrypted.** Security "None" with a login to a server elsewhere put the password
+  on the network in clear text. It's now refused, said in the form and in 🩺 Setup Doctor; a relay on this
+  computer still works.
+- **One slow alert service can't hold up the others** (or the backup sending them): each gets 45 seconds in all.
+- **A self-update whose download doesn't match its published checksum is refused.** It used to be installed when
+  no signing key was trusted.
+- **A damaged config backup can't crash the app** when you open it, in the middle of a recovery. It says so, with
+  "try an older backup".
+- **Uninstall removes only what backupmanager made.** It used to delete anything named like its files, and most
+  rclone guides name their own mount units rclone-mount-…. Units and scripts of yours are listed as left alone.
+
+**The app** (from the test campaign):
+- **Clickable markup in a file name can't do anything.** A file named "[@click=app.quit]…" in a backup could quit
+  the app (or run another app action) when its menu title was clicked in Find a File. Such tags are now shown as
+  plain text everywhere.
+- **The Disk Health page no longer crashes the app** when SMART can't be read (sudo's password expired, or demo
+  mode).
+- **A very long job name no longer crashes the save** and leaves a half-made job. A new job's name is kept to 100
+  characters; existing jobs keep theirs.
+- **Esc closes a text window at once.** When the text inside had the focus, the first Esc only left the text and a
+  second one was needed. Found by CI on a slower machine.
+
 ### 2026.12.10.189
 
 **🏠 Back Up Someone Else Here is retired.** Hosting other people's backups on your computer is a security risk this
@@ -602,25 +680,6 @@ start-up): sync and tar scripts, and disk health, changed.
   freeze on a slow line.
 - **Live Logs** doesn't follow the whole computer's journal when there are no jobs yet. That was everything else on
   the computer (sudo's lines too, with their commands), and work in the background for nothing.
-
-### 2026.12.10.185
-
-**🔑 The password the first-backup guide makes is saved somewhere else before the guide finishes** (found in the
-review).
-- **The problem:** the guide makes your backup's password and kept it only on this computer. Saving it was one
-  optional choice of four at the end. If this computer died or was stolen, the backup couldn't be opened.
-- **Now:** the guide's last step shows the password and asks how you'll keep it:
-  - in your password manager;
-  - written down, somewhere safe.
-
-  Tick that it's saved, then the guide goes on: alerts, then the first run. The 🧾 Disaster-Recovery Sheet still
-  never holds passwords (keep this one with it, separately). Its label no longer says it has the password: it didn't.
-- **You can still close that step.** You're told plainly what that means, and 🩺 Setup Doctor shows ⚠️ until it's
-  saved.
-  - Enter on that row shows the password again, or says "✅ It's saved now".
-  - The reminder follows a renamed job and goes with a removed one.
-  - Quitting the app at that step leaves the reminder too.
-- **A password you typed yourself** isn't asked about: you already know it.
 <!-- recent-changes:end -->
 
 ## License

@@ -624,7 +624,8 @@ def parse_mount_unit_file(unit_path: Path, scope: str = "user") -> dict | None:
     if len(positionals) < 2:
         return None
 
-    remote, mount_point = positionals[0], positionals[1]
+    # (systemd's own escapes undone: %% → %, $$ → $ — read back as written, never escaped again at the next write)
+    remote, mount_point = (x.replace("%%", "%").replace("$$", "$") for x in positionals[:2])
     unit_filename = unit_path.name
     slug = re.sub(r"^rclone-mount-", "", unit_filename)
     slug = re.sub(r"\.service$", "", slug)
@@ -1139,6 +1140,12 @@ def generate_mount_service(mount: dict) -> Path:
         if str(mount.get(key) or "").strip()
     )
 
+    def sd(v) -> str:    # (a value inside "…" in a unit: % and $ would be expanded by systemd, " would end it)
+        return str(v).replace("%", "%%").replace("$", "$$").replace("\\", "\\\\").replace('"', '\\"')
+    # an encrypted rclone config: its stored password read by rclone itself, from the file (never on a command line),
+    # and never a question — a mount used to fail and restart every 5 seconds, for ever
+    pw = str(RCLONE_PASS_FILE)
+    pwflags = (f' \\\n  --password-command "cat {sd(pw)}"' if " " not in pw else "") + " \\\n  --ask-password=false"
     content = f"""[Unit]
 Description=Rclone Mount ({mount['name']})
 After=network-online.target
@@ -1146,10 +1153,10 @@ Wants=network-online.target
 
 [Service]
 Type=notify
-Environment=RCLONE_CONFIG={rclone_config_path()}
-ExecStartPre=-{fusermount_bin} -uz "{mount['mount_point']}"
-ExecStartPre=/bin/mkdir -p "{mount['mount_point']}"
-ExecStart={rclone_bin} mount "{mount['remote']}" "{mount['mount_point']}" \\
+Environment="RCLONE_CONFIG={str(rclone_config_path()).replace("%", "%%").replace(chr(34), chr(92) + chr(34))}"
+ExecStartPre=-{fusermount_bin} -uz "{sd(mount['mount_point'])}"
+ExecStartPre=/bin/mkdir -p "{sd(mount['mount_point'])}"
+ExecStart={rclone_bin} mount "{sd(mount['remote'])}" "{sd(mount['mount_point'])}" \\
   --vfs-cache-mode {vfs_mode} \\
   --vfs-cache-max-size {cache_size} \\
   --vfs-read-ahead {read_ahead} \\
@@ -1159,8 +1166,8 @@ ExecStart={rclone_bin} mount "{mount['remote']}" "{mount['mount_point']}" \\
   --vfs-cache-poll-interval 5m \\
   --buffer-size {buffer_size} \\
   --multi-thread-streams 8 \\
-  --transfers {transfers}{extra_flags}
-ExecStop={fusermount_bin} -uz "{mount['mount_point']}"
+  --transfers {transfers}{extra_flags}{pwflags}
+ExecStop={fusermount_bin} -uz "{sd(mount['mount_point'])}"
 Restart=on-failure
 RestartSec=5
 

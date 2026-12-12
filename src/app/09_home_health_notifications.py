@@ -440,6 +440,12 @@
                 return "Port and days must be numbers."
             if not re.match(r"^\d+(\.\d+)?$", v.get("anomaly_factor", "5").strip()) or float(v["anomaly_factor"]) < 2:
                 return "'Far more' is a number, at least 2."
+            # (no encryption + a login to a server elsewhere: the password would cross the network readable — refused
+            # when sending, so said here, where it can be put right)
+            if v.get("smtp_security") not in ("ssl", "starttls") and v.get("smtp_user", "").strip() and \
+                    v.get("smtp_host", "").strip() and not smtp_host_is_local(v["smtp_host"]):
+                return ("Email: with Security 'None' your mail login would cross the network unencrypted — choose "
+                        "STARTTLS or SSL (or a mail relay on this computer).")
             return None
 
         def go(v: dict | None) -> None:

@@ -22,6 +22,20 @@ def _whole_blocks(txt: str, begin: str, end: str) -> bool:
     return seen and not open_
 
 
+def _made_by_us(p: Path) -> bool:
+    """A file found by its name only (rclone-mount-*.service is what most rclone guides call theirs): ours only if the
+    app recorded writing it, or its own words are in it — never a unit or script you wrote yourself."""
+    if str(p) in (_gen_db().get("hashes") or {}):
+        return True
+    try:
+        head = p.read_text(errors="replace")[:600]
+    except OSError:
+        return False
+    return "backupmanager" in head.lower() or bool(re.search(
+        r"^Description=(Rclone Mount \(|Schedule for |Scheduled Restic Backup Timer \(|Monthly recovery rehearsal|"
+        r"(Restic Encrypted|Borg|Kopia|Tar) Backup \()", head, re.M))
+
+
 def uninstall_plan(state: dict) -> dict:
     """What a clean uninstall removes, and what it leaves alone. Reads only."""
     user_units, root_units, files, root_files = set(), set(), set(), set()
@@ -45,7 +59,10 @@ def uninstall_plan(state: dict) -> dict:
                 (root_units if x["scope"] == "system" or x["root"] else user_units).add(x["unit"])
     for g in _OUR_UNIT_GLOBS:
         for p in list(SYSTEMD_USER_DIR.glob(g)) if SYSTEMD_USER_DIR.is_dir() else []:
-            if p.suffix in (".service", ".timer", ".path"):
+            if p.suffix in (".service", ".timer", ".path") and str(p) not in files:
+                if not _made_by_us(p):
+                    kept.append(f"{p} (named like ours, but not made by backupmanager)")
+                    continue
                 user_units.add(p.name)
                 files.add(str(p))
         # (system units: only this user's jobs' — listed above — never every backupmanager-* unit: on a shared
@@ -82,7 +99,13 @@ def uninstall_plan(state: dict) -> dict:
         user_units.update({f"{b}.timer", f"{b}.service"})
         files.add(str(SCRIPTS_DIR / f"{b}.sh"))
     for g in _OUR_SCRIPT_GLOBS:
-        files.update(str(p) for p in SCRIPTS_DIR.glob(g)) if SCRIPTS_DIR.is_dir() else None
+        for p in (list(SCRIPTS_DIR.glob(g)) if SCRIPTS_DIR.is_dir() else []):
+            if str(p) in files:
+                continue
+            if _made_by_us(p):
+                files.add(str(p))
+            else:
+                kept.append(f"{p} (named like ours, but not made by backupmanager)")
     cron_user = [ln for ln in (crontab_read(False)[1] if shutil.which("crontab") else "").splitlines()
                  if CRON_MARK in ln]
     # only whole blocks (begin AND end line): a range with no end would delete the rest of the file

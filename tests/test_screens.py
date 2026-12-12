@@ -3096,10 +3096,15 @@ def test_webhook_channel_posts_json(monkeypatch):
     sent = []
 
     class R:
-        def read(self):
+        def read(self, *a):
             return b""
+
+    class Opener:      # (alerts go through an opener that never follows redirects)
+        def open(self, req, timeout=0):
+            sent.append(req)
+            return R()
     monkeypatch.setattr(BM, "notify_secrets", lambda: {"webhook_url": "https://n8n.example.invalid/webhook/x"})
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: sent.append(req) or R())
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **k: Opener())
     errs = BM.send_notifications({}, "🔴 db is down", "details", ok=False, source="Uptime Monitor")
     assert not errs and sent
     body = BM.json.loads(sent[-1].data)
@@ -7196,10 +7201,11 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     assert 'zfs bookmark "$SRC@$NOW" "$SRC#$NOW"' in t and 'FROM="$SRC#$S"' in t and "zfs destroy \\\"\\$s\\\"" in t
     tp = BM.rep_script({**j, "protect": True})
     assert "zfs hold bm-keep" in tp and "receive -s -u $DST" in tp and " -F " not in tp.split("first run")[0].split("incremental:")[1]
-    assert "zfs destroy \\\"\\$s\\\"" not in tp and "zfs receive -A" not in tp.split("fail \"a transfer")[0]
+    # (protected: never RUNS zfs receive -A — it may only tell you to run it there)
+    assert "zfs destroy \\\"\\$s\\\"" not in tp and 'zfs receive -A $DST" >/dev/null' not in tp
     for x in (t, tp):
         assert subprocess.run(["bash", "-n", "-c", x]).returncode == 0
-    assert "create,mount,receive,hold " in BM.rep_remote_prep({**j, "protect": True})
+    assert "create,mount,receive,hold,readonly " in BM.rep_remote_prep({**j, "protect": True})
     rows = BM.ransom_report({"replications": [j, {**j, "name": "p", "protect": True}]})
     assert [r["grade"] for r in rows] == ["🟡", "✅"]
     # restic: prune weekly, waits for a lock, unlock only with no other restic running
@@ -8652,3 +8658,152 @@ async def test_back_up_someone_else_here_is_retired_but_guests_can_be_revoked(bm
         raise AssertionError("a hand-edited name must never reach a root script")
     except ValueError:
         pass
+
+
+async def test_clickable_markup_from_data_never_runs(bm):
+    """Test campaign, 2026-12-11: a file named "[@click=app.quit]tax-return.pdf" in a backup — its row menu's title
+    hid the tag, and clicking the title quit the app (any app action could be reached). A tag that does something
+    when clicked is never the app's own: shown as plain text, wherever it comes from."""
+    from textual.content import Content
+    assert Content.from_markup("[@click=app.quit]x.pdf").plain == "[@click=app.quit]x.pdf"
+    c = Content.from_markup("[b @click=app.quit]x[/]")                               # (combined with a style)
+    assert "@click" in c.plain and not any("click" in str(sp.style) for sp in c.spans)
+    assert Content.from_markup("[link=https://example.com]y[/link]").plain == "[link=https://example.com]y[/link]"
+    assert Content.from_markup("[bold]ok[/bold]").plain == "ok"                     # (the app's own styling stays)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.push_screen(bm.ActionMenuModal([("[@click=app.quit]open me", "x")], None, "≡ [@click=app.quit]tax-return.pdf"))
+        await pilot.pause(0.3)
+        for w in list(app.screen.query("Label")):
+            await pilot.click(w)
+            await pilot.pause(0.1)
+        assert app.is_running and app.return_code is None
+        await close_popups(app, pilot)
+
+
+def test_mount_unit_round_trip_and_hand_made_units_kept(monkeypatch):
+    """Review of .190: a mount point with % or $ is escaped for systemd — and read back as written (it used to double
+    at every start); systemd accepts the unit; "rewrite all job files" rewrites only units the app made."""
+    import subprocess
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    mp = str(BM.HOME / "mnt" / "50%$x")
+    p = BM.generate_mount_service({"name": "pct", "remote": "gdrive:", "mount_point": mp})
+    back = BM.parse_mount_unit_file(p)
+    assert back and back["mount_point"] == mp and back["remote"] == "gdrive:"
+    assert "--password-command" in p.read_text() and "--ask-password=false" in p.read_text()
+    if BM.shutil.which("systemd-analyze"):
+        r = subprocess.run(["systemd-analyze", "--user", "verify", str(p)], capture_output=True, text=True, timeout=60)
+        assert "pct" not in r.stderr or "Failed" not in r.stderr, r.stderr
+    hand = BM.SYSTEMD_USER_DIR / "rclone-mount-mine.service"
+    hand.write_text("[Service]\nExecStart=/usr/bin/rclone mount nas: /mnt/nas --uid 1000\n")
+    st = {"mounts": [{"name": "mine", "remote": "nas:", "mount_point": "/mnt/nas", "scope": "user"}],
+          "syncs": [], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    BM.rewrite_all_job_files(st, False)
+    assert "--uid 1000" in hand.read_text()                         # (yours: never rewritten)
+
+
+def test_alert_tokens_never_follow_a_redirect():
+    """Test campaign, 2026-12-11: urllib followed redirects with every header — ntfy's and Gotify's tokens went to
+    whatever server (or plain http) the redirect named, the alert itself was lost, and it counted as sent. Now a
+    redirect is an error, said, and nothing goes on. Two local servers: the first redirects to the second."""
+    import http.server
+    import threading
+    got = []
+
+    class Second(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            got.append(dict(self.headers))
+            self.send_response(200); self.end_headers()
+        do_POST = do_GET
+
+        def log_message(self, *a):
+            pass
+    s2 = http.server.HTTPServer(("127.0.0.1", 0), Second)
+
+    class First(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{s2.server_port}/stolen")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    s1 = http.server.HTTPServer(("127.0.0.1", 0), First)
+    for srv in (s1, s2):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        st = {"notify": {"ntfy_url": f"http://127.0.0.1:{s1.server_port}/topic"}}
+        orig = BM.notify_secrets if hasattr(BM, "notify_secrets") else None
+        if orig:
+            BM.notify_secrets = lambda *a, **k: {"ntfy_token": "tk_SECRET_MARK"}
+        rep: dict = {}
+        errs = BM.send_notifications(st, "t", "body", report=rep, extras=True)
+        assert any("ntfy" in e for e in errs), errs                       # (said: not delivered)
+        assert not any("SECRET" in str(h) for h in got) and not got      # (nothing reached the second server)
+    finally:
+        if orig:
+            BM.notify_secrets = orig
+        s1.shutdown(); s2.shutdown()
+
+
+def test_update_with_a_mismatching_checksum_is_refused(monkeypatch):
+    """Test campaign, 2026-12-11: a download whose SHA-256 differed from the published SHA256SUMS was installed anyway
+    when no signing key was trusted (the mismatch was only mentioned). A listed checksum that doesn't match: refused."""
+    import hashlib
+    data = b"#!/usr/bin/env python3\nprint('tampered')\n"
+    sums = f"{hashlib.sha256(b'the real one').hexdigest()}  backupmanager.py\n".encode()
+    monkeypatch.setattr(BM, "_http_get", lambda url, **k: sums)
+    assert BM.verify_release(data, "backupmanager.py", [])[0] == "bad"
+    good = f"{hashlib.sha256(data).hexdigest()}  backupmanager.py\n".encode()
+    monkeypatch.setattr(BM, "_http_get", lambda url, **k: good)
+    assert BM.verify_release(data, "backupmanager.py", [])[0] == "unsigned"    # (matches; no key to check a signature)
+
+
+def test_damaged_config_backup_never_crashes(tmp_path):
+    """Test campaign, 2026-12-11: a cut-off or damaged config-backup archive (EOFError, zlib.error, a manifest of the
+    wrong shape) crashed the whole app — in the middle of a recovery. Now it's said, with "try an older one"."""
+    import io
+    import json
+    import tarfile
+    good = tmp_path / "ok.tar.gz"
+    with tarfile.open(good, "w:gz") as t:
+        for name, data in (("manifest.json", json.dumps({"format": 1, "files": []}).encode()),):
+            ti = tarfile.TarInfo(name); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
+    raw = good.read_bytes()
+    cut = tmp_path / "cut.tar.gz"; cut.write_bytes(raw[:len(raw) // 2])
+    flip = tmp_path / "flip.tar.gz"; b = bytearray(raw); b[len(b) // 2] ^= 0xFF; flip.write_bytes(bytes(b))
+    for bad_manifest in (["a list"], {"format": "2", "files": []}, {"format": 1, "files": "abc"}):
+        p = tmp_path / f"m{len(str(bad_manifest))}.tar.gz"
+        with tarfile.open(p, "w:gz") as t:
+            data = json.dumps(bad_manifest).encode()
+            ti = tarfile.TarInfo("manifest.json"); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
+        m, blobs, err = BM.read_config_backup(p)
+        assert m is None and err, bad_manifest
+    for p in (cut, flip):
+        m, blobs, err = BM.read_config_backup(p)
+        assert m is None and err
+
+
+def test_uninstall_never_deletes_your_own_units_named_like_ours():
+    """Test campaign, 2026-12-11: uninstall deleted every rclone-mount-*.service, rsync-sync-* unit and
+    backupmanager-*.sh by name — your own (most rclone guides name theirs rclone-mount-…) too. Now only what
+    backupmanager made; the rest is listed as left alone."""
+    BM.SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    BM.SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    mine = [BM.SYSTEMD_USER_DIR / "rclone-mount-nas.service", BM.SYSTEMD_USER_DIR / "rsync-sync-photos.timer",
+            BM.SCRIPTS_DIR / "backupmanager-mine.sh"]
+    mine[0].write_text("[Service]\nExecStart=/usr/bin/rclone mount nas: /mnt/nas\n")
+    mine[1].write_text("[Timer]\nOnCalendar=daily\n")
+    mine[2].write_text("#!/bin/sh\necho my own\n")
+    ours = BM.SYSTEMD_USER_DIR / "restic-backup-old.service"
+    ours.write_text("[Unit]\nDescription=Restic Encrypted Backup (old)\n")
+    try:
+        plan = BM.uninstall_plan({})
+        assert not any(str(m) in plan["files"] for m in mine), plan["files"]
+        assert str(ours) in plan["files"]
+        assert any("not made by backupmanager" in k for k in plan.get("kept", []) + plan.get("keep", []))
+    finally:
+        for f in mine + [ours]:
+            f.unlink(missing_ok=True)

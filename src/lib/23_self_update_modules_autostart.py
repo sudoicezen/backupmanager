@@ -350,6 +350,10 @@ def verify_release(data: bytes, name: str, signers: list[str], ref: str | None =
         return ("bad" if signers else "unsigned"), "No signed checksums (SHA256SUMS) are published for this version."
     want = next((ln.split()[0] for ln in sums.decode("utf-8", "replace").splitlines()
                  if len(ln.split()) == 2 and ln.split()[1].lstrip("*") == name), "")
+    if want and want != _sha256_bytes(data):
+        # (a published checksum that doesn't match is a damaged or changed download — refused whatever else is set:
+        # it used to be installed when no signing key was trusted)
+        return "bad", f"The download doesn't match the published SHA256SUMS for {name} — not installed."
     if want != _sha256_bytes(data):
         return ("bad" if signers else "unsigned"), (
             f"The download doesn't match the published SHA256SUMS for {name}" +
@@ -693,6 +697,8 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
     except SyntaxError as e:
         return False, f"The downloaded file isn't valid Python (line {e.lineno}); nothing was changed.", ""
     sig_state, sig_msg = verify_release(data, UPDATE_SCRIPT_NAME, list(signers or []), ref)
+    if sig_state == "bad" and not signers:      # (a download that doesn't match its published checksum: never)
+        return False, f"⚠️ Not installed — {sig_msg}\nNothing was changed. Try again later.", ""
     if signers and sig_state != "signed":
         return False, ("🔏 Not installed — this computer only accepts updates signed by a key it trusts.\n"
                        f"{sig_msg}\nNothing was changed. (Updates page › 🔏 Signed Updates… to change this.)"), ""

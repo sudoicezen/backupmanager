@@ -525,6 +525,27 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
                 notes.append(f"⚠️ {_m}")
     if any(m.get("enabled", True) for m in state.get("monitors", [])):
         install_watch_timer(state)   # e.g. a longer time limit for a round of uptime checks
+    # rclone mounts (your own, systemd --user): their units written again too (format 16: an encrypted config's
+    # stored password, never a question; paths with % or $ kept as they are) — picked up at their next start
+    nm = 0
+    for m in state.get("mounts", []):
+        if m.get("scope", "user") == "user" and m.get("remote") and m.get("mount_point"):
+            # (only units the app made — named and written by it: a unit you made by hand, or named yourself, keeps
+            # your own flags and stays the only one)
+            uf = SYSTEMD_USER_DIR / f"rclone-mount-{safe_unit_slug(m.get('name', ''))}.service"
+            try:
+                if (m.get("unit_name") and m["unit_name"] != uf.name) or not uf.is_file() or \
+                        "Description=Rclone Mount (" not in uf.read_text(errors="replace"):
+                    continue
+            except OSError:
+                continue
+            try:
+                generate_mount_service(m)
+                nm += 1
+            except OSError as e:
+                notes.append(f"⚠️ mount {m.get('name')}: {e.strerror or e}")
+    if nm:
+        run_systemctl_user("daemon-reload")
     if root_ok:
         notes += root_job_files(state)
     if n:

@@ -456,7 +456,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             self.app.notify(why, severity="error", timeout=12)
             return
         if self.existing and mode == "oneway":
-            gone = [x for x in skip_patterns(self.existing) if x not in skip_patterns({"skip": skip})]
+            gone = [x for x in skip_patterns(self.existing, self.tool) if x not in skip_patterns({"skip": skip}, self.tool)]
             if gone:
                 self.app.notify("No longer skipped: " + ", ".join(g for g in gone if not g.endswith("/**"))[:200] +
                                 ". A mirror makes Path 2 match Path 1 — copies of those on Path 2 that aren't in Path 1 "

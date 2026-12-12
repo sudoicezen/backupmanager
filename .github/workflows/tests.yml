@@ -24,7 +24,8 @@ jobs:
       - name: Signed checksums up to date
         run: |
           if [ -f SHA256SUMS ]; then
-            sha256sum -c --quiet SHA256SUMS || echo "::warning::SHA256SUMS is out of date - run tools/sign-release.sh and commit SHA256SUMS + SHA256SUMS.sig, or computers that trust your key won't update"
+            # (a stale list now stops every update — a listed checksum that doesn't match is refused: this must pass)
+            sha256sum -c --quiet SHA256SUMS || { echo "::error::SHA256SUMS is out of date - run tools/sign-release.sh and commit SHA256SUMS + SHA256SUMS.sig, or no computer will update"; exit 1; }
           fi
       - name: Every page, button, row menu and dialog (headless)
         run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rfs -n auto

@@ -366,7 +366,10 @@
             if tar_path:
                 manifest, blobs, err = read_config_backup(tar_path)
                 if manifest:
-                    plan = plan_config_restore(manifest, blobs)
+                    try:     # (a hand-made or damaged entry: said, never a crash in the middle of a recovery)
+                        plan = plan_config_restore(manifest, blobs)
+                    except Exception as e:  # noqa: BLE001
+                        manifest, plan, err = None, [], f"This config backup's list of files is damaged ({e}) — try an older backup."
         self.call_from_thread(self._cfgbak_show_plan, arch, manifest, plan, err)
 
     def _cfgbak_show_plan(self, arch: dict, manifest: dict | None, plan: list[dict], err: str) -> None:

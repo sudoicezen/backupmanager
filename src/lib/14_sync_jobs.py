@@ -376,8 +376,33 @@ acquire_slot() {
     done
 }
 
+# A root run reads only folders root alone controls — unless you agreed, when saving, to let it read one of yours:
+# a user could swap a folder on the way for a link to /etc or /root, and root would copy those files out.
+bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own, none a link, none writable by others
+    local P D
+    [[ "$1" == *:* || "@@ROOT_READ_USER@@" == 1 || $EUID -ne 0 ]] && return 0
+    P=$(realpath -ms -- "$1") || return 1     # (links NOT followed: each part of the path is checked as it is)
+    D="$P"
+    while :; do
+        [[ -L "$D" ]] && return 1
+        if [[ -e "$D" ]]; then
+            [[ "$(stat -c %u -- "$D")" == 0 ]] || return 1
+            [[ -z "$(find "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]] || return 1
+        fi
+        [[ "$D" == / ]] && break
+        D=$(dirname -- "$D")
+    done
+    [[ ! -L "$1" ]]
+}
+
 sync_worker() {
     local DEST="$1" FORCE_RESYNC="${2:-0}"
+    if ! bm_root_read_ok "$SOURCE" || { [[ "$SYNC_MODE" == bisync ]] && ! bm_root_read_ok "$DEST"; }; then
+        log_msg "REFUSED: this job runs as root and reads a folder a regular user controls ($SOURCE${DEST:+ / $DEST}) - that user could swap a folder there for a link and make root copy root-only files out. Run the job as that user (Edit › 🕒 your own crontab), or agree to it when saving the job."
+        local RL; RL=$(mktemp); echo "REFUSED: runs as root on a folder a regular user controls - run it as that user, or agree when saving the job" > "$RL"
+        send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" 9 "$RL"; rm -f "$RL"
+        return 9
+    fi
     local PAIR_HASH PAIR_LOCK BISYNC_MARKER RC_PORT
     PAIR_HASH=$(printf '%s|%s' "$SOURCE" "$DEST" | md5sum | awk '{print $1}')
     PAIR_LOCK="$LOCK_DIR/pair_${PAIR_HASH}.lock"
@@ -417,6 +442,10 @@ sync_worker() {
         done
         local OPTS=(
             --ask-password=false     # (an encrypted rclone config: a clear "set RCLONE_CONFIG_PASS" error, not a hang)
+            # (a file still being written on this computer is copied as it is — the next run copies it again — rather
+            # than failing the run: a two-way sync then lost its saved state, and only a start-over brought it back,
+            # with files you'd deleted; a mirror failed at every run while a log or database in it was in use)
+            --local-no-check-updated
             --transfers=4
             --checkers=16
             --timeout=1m
@@ -468,15 +497,21 @@ sync_worker() {
             # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
             [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
-            local NDEL=0
+            local NDEL=0 EMPTIED_SRC=0
             if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
                 NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
                 ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
+                # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few)
+                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(find "$SOURCE" -mindepth 1 ! -type d ! -name .sync ! -name .backupmanager-crumb.json ! -name '*.tmp' ! -name '*.part' ! -name '*~' -print -quit 2>/dev/null)" ]]; then
+                    EMPTIED_SRC=1
+                fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 ROPTS+=(--max-delete="$ALLOW_MAX")
             fi
-            if (( NDEL > MAX_DELETE )); then
+            if [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
+                hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
+            elif (( NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
@@ -706,7 +741,7 @@ sync_worker() {
             rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         else
-            local MD=() NDEL=0
+            local MD=() NDEL=0 EMPTIED_SRC=0
             if (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
                 local DRY
@@ -715,10 +750,17 @@ sync_worker() {
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 rm -f "$DRY"
                 MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
+                # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
+                # a listing that fails says nothing, so it holds too — the safe side)
+                if (( NDEL > 0 )) && [[ -z "$(rclone lsf -R --files-only "$SOURCE" --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**" --exclude "*.tmp" --exclude "*.part" --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
+                    EMPTIED_SRC=1
+                fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 MD=(--max-delete "$ALLOW_MAX")
             fi
-            if (( NDEL > MAX_DELETE )); then
+            if [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
+                hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
+            elif (( NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
@@ -1106,6 +1148,33 @@ def root_written_foreign_folders(job: dict) -> list[str]:
     return out
 
 
+def root_read_foreign_folders(job: dict) -> list[str]:
+    """Local folders a root-scheduled sync READS that a regular user controls (any folder on the way not root's alone,
+    or a link): that user could swap a folder for a link to /etc or /root, and root would copy root-only files to
+    the other side (test campaign, 2026-12-11)."""
+    sides = [job["source"]] + (sync_dests(job) if job.get("mode") == "bisync" else [])
+    out = []
+    for s in sides:
+        if is_rclone_remote(s) or is_ssh_location(s):
+            continue
+        p = os.path.abspath(os.path.expanduser(s))
+        parts, cur = [], p
+        while True:
+            parts.append(cur)
+            if cur == "/":
+                break
+            cur = os.path.dirname(cur)
+        for d in parts:
+            try:
+                st = os.lstat(d)
+            except OSError:
+                continue
+            if os.path.islink(d) or st.st_uid != 0 or st.st_mode & 0o022:
+                out.append(s)
+                break
+    return out
+
+
 def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes, list[tuple[bytes, Path]]]:
     """Root's copy of an rclone config, plus copies of the files its remotes name (an SSH key_file, a
     service_account_file, a known_hosts_file…) when your user could change them: root then never reads a file
@@ -1143,7 +1212,10 @@ ROOT_RCLONE_PASS = ROOT_SYNC_STATE_DIR / f"rclone-{os.getuid()}.pass"
 
 def rclone_pass_bash(root: bool = False) -> str:
     f = shlex.quote(str(ROOT_RCLONE_PASS if root else RCLONE_PASS_FILE))
-    return (f'[ -r {f} ] && [ -z "${{RCLONE_CONFIG_PASS:-}}" ] && RCLONE_CONFIG_PASS="$(cat {f})" && '
+    # (and never a password question: an encrypted config without a stored password made every rclone call here
+    # wait at a prompt — for ever in a timer, and on your screen with "▶ Sync now"; now it says what's missing)
+    return ('export RCLONE_ASK_PASSWORD=false\n'
+            f'[ -r {f} ] && [ -z "${{RCLONE_CONFIG_PASS:-}}" ] && RCLONE_CONFIG_PASS="$(cat {f})" && '
             f'export RCLONE_CONFIG_PASS   # (an encrypted rclone config: its password, stored for jobs that run '
             f'without you)')
 
@@ -1335,25 +1407,48 @@ def own_run_excludes(job: dict) -> list[str]:
         for d in _own_run_dirs(job):
             p = os.path.realpath(str(d))
             if p.startswith(root.rstrip("/") + "/"):
-                out.append("/" + os.path.relpath(p, root) + "/**")
+                out.append("/" + _glob_literal(os.path.relpath(p, root)) + "/**")
     return list(dict.fromkeys(out))
 
 
 # ----- 🚫 "Skip these": what a sync job leaves alone -----
-def skip_patterns(job: dict) -> list[str]:
-    """The job's "Skip these" lines as filter patterns (rclone and rsync read them the same way). A line is a name
-    or a path in the synced folder ("node_modules", "/Videos/raw"), or a pattern ("*.iso"); "  # why" after it is a
-    note. A plain name or path means that file or folder and everything in it; a leading / means from the top."""
+def _glob_literal(name: str) -> str:
+    """A name as an rclone filter that means only itself ([ ] { } * ? \\ are pattern characters there)."""
+    return re.sub(r"([\[\]{}*?\\])", r"\\\1", name)
+
+
+def _brace_expand(pat: str) -> list[str]:
+    """"*.{iso,img}" → ["*.iso", "*.img"] (rsync has no {a,b}: written out, one pattern each)."""
+    m = re.search(r"\{([^{}]*)\}", pat)
+    if not m or "," not in m.group(1):
+        return [pat]
+    return [y for alt in m.group(1).split(",") for y in _brace_expand(pat[:m.start()] + alt + pat[m.end():])]
+
+
+def skip_patterns(job: dict, tool: str | None = None) -> list[str]:
+    """The job's "Skip these" lines as filter patterns for its tool. A line is a name or a path in the synced folder
+    ("node_modules", "/Videos/raw", "Photos [old]"), or a pattern ("*.iso", "*.{iso,img}"); "  # why" after it is a
+    note. A plain name or path means that file or folder and everything in it; a leading / means from the top.
+    Only * and ? make a line a pattern — a name like "Photos [old]" or "{draft}" is that name (it used to be read as
+    a pattern that matched nothing, so a mirror deleted it on the other side). rclone: the name's [ ] { } escaped;
+    rsync: [ ] escaped (its backslashes count only in a line with a wildcard), {a,b} written out (rsync has none)."""
+    tool = tool or ("rsync" if job.get("tool") == "rsync" else "rclone")   # ("fnmatch": for Python's own matching)
     out = []
     for line in job.get("skip") or []:
         pat = re.split(r"(?:^|\s)#(?:\s|$)", str(line), maxsplit=1)[0].strip()
         if not pat:
             continue
-        if any(c in pat for c in "*?[{"):
-            out.append(pat)
+        if any(c in pat for c in "*?"):
+            out += _brace_expand(pat) if tool in ("rsync", "fnmatch") else [pat]
+            continue
+        pat = pat.rstrip("/") or "/"
+        if tool == "fnmatch":
+            lit = re.sub(r"([\[\]*?])", r"[\1]", pat)    # (fnmatch has no backslash: a character in [ ] is itself)
+        elif tool == "rsync":
+            lit = re.sub(r"([\[\]\\])", r"\\\1", pat) if "[" in pat else pat
         else:
-            pat = pat.rstrip("/") or "/"
-            out += [pat, pat + "/**"]
+            lit = _glob_literal(pat)
+        out += [lit, lit + "/**"]
     return list(dict.fromkeys(out))
 
 
@@ -1451,7 +1546,7 @@ def watch_exclude_regex(job: dict) -> str:
     skips = []
     for pat in skip_patterns(job):
         body = pat[:-3] if pat.endswith("/**") else pat
-        if not body or any(c in body for c in "[{"):
+        if not body or any(c in body for c in "[{\\"):
             continue
         rx = re.sub(r"\\\*\\\*", ".*", ere(body)).replace("\\*", "[^/]*").replace("\\?", "[^/]")
         if body.startswith("/"):
@@ -1529,6 +1624,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
+        "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         # root cron: root's own copy (made when the job is saved) — your copy is yours to change, root's isn't
         "RCLONE_CONFIG": str(ROOT_RCLONE_CONFIG if job.get("trigger") == "cron-root" else rclone_config_path()),
@@ -2035,7 +2131,7 @@ def emptied_move_cmd(job: dict, stamp: str) -> list[str]:
     job's skip list stay where they are."""
     other = job["dest"] if sync_emptied(job) == 1 else job["source"]
     excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job) + own_run_excludes(job)
+        skip_patterns(job, "rclone") + own_run_excludes(job)
     local = not is_rclone_remote(other)
     if local:                     # (a drive mounted inside stays where it is — never carried off to this disk)
         excl += [f"/{os.path.relpath(mp, other).strip('/')}/**" for mp, _t in net_mounts_inside(other)]
@@ -2049,7 +2145,7 @@ def emptied_side_still_empty(job: dict) -> bool | None:
     gone = sync_emptied(job)
     side = job["source"] if gone == 1 else job["dest"]
     excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job) + own_run_excludes(job)
+        skip_patterns(job, "rclone") + own_run_excludes(job)
     rc, out = _run_quiet(["rclone", "lsf", "-R", "--files-only", side] + [x for p in excl for x in ("--exclude", p)],
                          timeout=600)
     return None if rc != 0 else not out.strip()

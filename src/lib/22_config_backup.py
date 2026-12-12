@@ -1500,6 +1500,14 @@ def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], s
             if mf is None:
                 return None, {}, "manifest.json missing — not a backupmanager config backup"
             manifest = json.loads(mf.read())
+            # (a damaged or hand-made manifest: said plainly — read during a recovery, it must never stop the app)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("files", []), list) or \
+                    not isinstance(manifest.get("format", 0), int) or \
+                    not isinstance(manifest.get("home", ""), str) or \
+                    not all(isinstance(f, dict) and isinstance(f.get("member"), str) and
+                            isinstance(f.get("sha256"), str) and isinstance(f.get("cat", ""), str) and
+                            isinstance(f.get("path", ""), str) for f in manifest.get("files", [])):
+                return None, {}, "This config backup's list of files is damaged — try an older backup."
             if manifest.get("format", 0) > CFGBAK_FORMAT:
                 return None, {}, "This backup was made by a newer backupmanager; update the script first."
             blobs: dict[str, bytes] = {}
@@ -1511,8 +1519,8 @@ def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], s
                 if hashlib.sha256(data).hexdigest() != f["sha256"]:
                     return None, {}, f"Checksum mismatch for {f['path']} — the archive is damaged."
                 blobs[f["member"]] = data
-    except (tarfile.TarError, OSError, json.JSONDecodeError, KeyError) as e:
-        return None, {}, f"Couldn't read archive: {e}"
+    except Exception as e:  # noqa: BLE001 — a cut-off or damaged archive (EOFError, zlib.error…): said, never a crash
+        return None, {}, f"Couldn't read this config backup — it's damaged or cut off ({type(e).__name__}: {e}). Try an older one."
     return manifest, blobs, ""
 
 

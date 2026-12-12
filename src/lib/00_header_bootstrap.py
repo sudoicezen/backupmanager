@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.189"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.190"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -401,7 +401,14 @@ def _bm_safe_content():
         return
     orig = Content.from_markup.__func__
 
+    # (a tag that does something when clicked — [@click=app.quit], [link=…] — is never the app's own: it only comes
+    # in with data, such as a file named that way in a backup, and clicking a menu title made the app run it. Shown
+    # as plain text, wherever it appears.)
+    act_re = re.compile(r"(?<!\\)\[(?=[^\[\]]*(?:@|\blink\b))")    # (anywhere in the tag: "[b @click=…]" too)
+
     def from_markup(cls, markup, **variables):
+        if isinstance(markup, str) and "[" in markup:
+            markup = act_re.sub(r"\\[", markup)
         try:
             return orig(cls, markup, **variables)
         except MarkupError:

@@ -140,6 +140,9 @@
     def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
         name = sanitize_slug(v.get("name") or (existing or {}).get("name", ""))
+        if not existing and len(name) > 100:   # (its script, unit and log names add ~40: too long crashed the save)
+            self._result("Job name", False, "That name is too long — 100 characters at most.")
+            return
         sources = list(v["source"])
         source = sources[0]
         repo = v["repo"].strip()

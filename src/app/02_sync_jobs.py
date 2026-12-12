@@ -167,6 +167,22 @@
             res["trigger"] = "manual"
             note = (f" Saved as manual for now — install what's missing (see the prompt), then Edit the job and "
                     f"choose {SYNC_TRIGGER_SHORT[trigger]} again.")
+        if res["trigger"] == "cron-root" and not res.get("root_reads_user") and not res.pop("_root_read_ok", False):
+            reads = root_read_foreign_folders(res)
+            if reads:   # root READING a user's folder: they could swap a folder there for a link to /etc or /root
+                self._confirm(
+                    "⚠️ Root would read folders a user controls",
+                    "This job runs as root, and it reads:\n  " + "\n  ".join(reads) + "\n\nAnything running as that user "
+                    "(malware, a bad script) could swap a folder there for a link to /etc or /root, and root would "
+                    "copy those files — passwords, keys — to the other side.\n\nSafer: run the job as you (🕒 your own "
+                    "crontab): it reads your folders just the same. Until you agree here, the job refuses to run as "
+                    "root on these folders.", "Run it as root anyway",
+                    lambda: self._save_sync_job({**res, "root_reads_user": True, "_root_read_ok": True,
+                                                 "create_marker": create_marker}, existing),
+                    "error")
+                return
+        if not res.pop("_root_read_ok", False) and (res["trigger"] != "cron-root" or not root_read_foreign_folders(res)):
+            res["root_reads_user"] = False     # (an agreement is for the folders it was given about — not kept after)
         if res["trigger"] == "cron-root" and not res.pop("_root_ok", False):
             foreign = root_written_foreign_folders(res)
             if foreign:   # root writing and deleting in a user's folder: said plainly, then it's your choice
@@ -405,7 +421,8 @@
             return
         if h["kind"] == "deletes":
             what = (f"{h['n']} files that are no longer in {job['source']} will be DELETED in {h['dest']} "
-                    "(more than the mirror's limit — that's why it stopped). Check first that they vanished from "
+                    "(more than the mirror's limit, or everything — its source is empty but for its .sync marker: "
+                    "that's why it stopped). Check first that they vanished from "
                     f"{job['source']} on purpose: if not, put them back there and press ▶ Sync now instead.")
         else:
             what = ("Many files were deleted (or a big folder renamed) on one side. Approving copies that to the other "
@@ -790,8 +807,8 @@
         where = f"{job['source']} {arrow} {job['dest']}"
         self.set_status(f"{label} running: {where} ...")
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            proc = await asyncio.create_subprocess_exec(      # (no keyboard: never a prompt on the app's screen)
+                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             _, stderr = await proc.communicate()
             self.refresh_active_jobs_table()
             err = stderr.decode("utf-8", errors="replace").strip()

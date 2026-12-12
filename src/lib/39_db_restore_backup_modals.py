@@ -779,7 +779,8 @@ class BackupProgressModal(ModalScreen[None]):
 
 
 class ResticSnapshotsModal(ModalScreen[None]):
-    BINDINGS = [Binding("escape", "close_text", "Close", show=False)]
+    # (priority: the text box inside would otherwise take the first Esc for itself — Esc closes at once)
+    BINDINGS = [Binding("escape", "close_text", "Close", show=False, priority=True)]
 
     def action_close_text(self) -> None:
         self.dismiss(None)

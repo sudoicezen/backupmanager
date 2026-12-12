@@ -607,6 +607,9 @@ class ResticJobModal(ModalScreen[dict | None]):
             # a new job: a name the scripts can use safely, and never one already taken — saving it would
             # silently turn the other job into this one
             name = sanitize_slug(name)
+            if len(name) > 100:   # (its script, unit and log names add ~40: too long crashed the save)
+                self.app.notify("That name is too long — 100 characters at most.", severity="error", timeout=8)
+                return
             if name and name in taken_job_names(self.app.state):
                 self.app.notify(name_taken_note(self.app.state, name), severity="error", timeout=12)
                 return

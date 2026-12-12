@@ -12,7 +12,8 @@ def smart_disk(dev: str) -> dict:
     try:
         d = json.loads(out)
     except ValueError:
-        return {"dev": dev, "ok": None, "note": "SMART not readable (no sudo, or not supported)"}
+        return {"dev": dev, "model": "", "ok": None, "temp": "", "hours": "", "issues": [],
+                "note": "SMART not readable (no sudo, or not supported)"}
     r = {"dev": dev, "model": d.get("model_name") or d.get("model_family") or "", "ok": None, "temp": "",
          "hours": "", "issues": [], "note": ""}
     st = d.get("smart_status") or {}
@@ -569,7 +570,7 @@ def measure_tree(paths: list[str], skip: list[str] | None = None, budget: float 
     are left out. {bytes, files, changed_bytes, changed_files, partial} — partial: stopped at the time budget."""
     deadline, week = time.time() + budget, time.time() - 7 * 86400
     out = {"bytes": 0, "files": 0, "changed_bytes": 0, "changed_files": 0, "partial": False}
-    pats = [p for p in skip_patterns({"skip": skip or []})]
+    pats = [p for p in skip_patterns({"skip": skip or []}, "fnmatch")]
     for top in paths:
         top = os.path.realpath(os.path.expanduser(top))
         if not os.path.isdir(top):

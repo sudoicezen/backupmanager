@@ -37,6 +37,18 @@ def _run_without_terminal(*args, **kw):
 
 subprocess.run = _run_without_terminal
 
+_ASYNC_EXEC = asyncio.create_subprocess_exec
+
+
+async def _async_exec_without_terminal(*args, **kw):
+    """The same for commands started in the background whose output the app reads (sync now, restores, checks)."""
+    if "stdin" not in kw and kw.get("stdout") is not None:
+        kw["stdin"] = asyncio.subprocess.DEVNULL
+    return await _ASYNC_EXEC(*args, **kw)
+
+
+asyncio.create_subprocess_exec = _async_exec_without_terminal
+
 
 def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
     try:

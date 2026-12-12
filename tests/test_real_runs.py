@@ -392,3 +392,154 @@ def test_guest_revoke_never_follows_a_planted_link(tmp_path, monkeypatch):
     script.write_text(BM.hfo_revoke_sh({"name": "dad", "path": "/srv/backups/dad"}))
     r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=20, env=env)
     assert r.returncode == 0 and not (gh / "dad" / ".ssh" / "authorized_keys").exists(), r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("tool", ["rclone", "rsync"])
+def test_skip_list_names_with_brackets_and_braces_are_left_alone(home, tool):
+    """Test campaign, 2026-12-11: a "Skip these" name with [ ] or { } was read as a pattern that matched nothing — a
+    mirror then DELETED "Photos [old]" and "{draft}" on the other side (rsync also has no {a,b}, so "*.{iso,img}"
+    skipped nothing). Real runs with both tools: what's on the skip list is never touched."""
+    if not shutil.which(tool):
+        pytest.skip(f"{tool} isn't installed")
+    tmp_path, src, _pw = home
+    dest = tmp_path / f"mirror-{tool}"
+    dest.mkdir()
+    ok, err = BM.ensure_sync_marker(str(dest))
+    assert ok, err
+    keep = ["Photos [old]/keep.txt", "{draft}/k.txt", "x.iso", "y.img", "a[1].txt"]
+    for k in keep:
+        (dest / k).parent.mkdir(parents=True, exist_ok=True)
+        (dest / k).write_text("keep me\n")
+    job = {"id": f"skip-{tool}", "label": "skip", "source": str(src), "dest": str(dest), "mode": "oneway",
+           "trigger": "manual", "tool": tool, "skip": ["Photos [old]", "{draft}", "*.{iso,img}", "a[1].txt"]}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    ok, msg = BM.apply_sync_job(st, job)
+    assert ok, msg
+    _run(Path(job["script_path"]))
+    assert (dest / "a.txt").exists()                                # (the mirror itself ran)
+    for k in keep:
+        assert (dest / k).exists(), f"{tool} deleted {k}, which is on the skip list"
+
+
+@pytest.mark.parametrize("tool", ["rclone", "rsync"])
+def test_mirror_never_empties_the_destination_when_its_source_was_emptied(home, tool):
+    """Test campaign, 2026-12-11: a mirror whose source was emptied but for its .sync marker (rm -rf Folder/*)
+    deleted everything on the other side — the only guard was the deletion limit (1000 by default), so a smaller
+    folder was never protected. Now it holds, like a two-way sync does; approving it in backupmanager lets it go."""
+    if not shutil.which(tool):
+        pytest.skip(f"{tool} isn't installed")
+    tmp_path, src, _pw = home
+    dest = tmp_path / f"mirror-{tool}"
+    dest.mkdir()
+    ok, err = BM.ensure_sync_marker(str(dest))
+    assert ok, err
+    job = {"id": f"empt-{tool}", "label": "empt", "source": str(src), "dest": str(dest), "mode": "oneway",
+           "trigger": "manual", "tool": tool}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    ok, msg = BM.apply_sync_job(st, job)
+    assert ok, msg
+    _run(Path(job["script_path"]))
+    before = sorted(p.relative_to(dest) for p in dest.rglob("*") if p.is_file() and p.name != ".sync")
+    assert before
+    for p in list(src.iterdir()):                                   # (everything but its .sync marker)
+        if p.name != ".sync":
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+    r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300,
+                       env={**os.environ, "HOME": os.environ["HOME"]})
+    after = sorted(p.relative_to(dest) for p in dest.rglob("*") if p.is_file() and p.name != ".sync")
+    assert after == before, f"{tool} mirror deleted files from an emptied source: {r.stdout[-800:]}"
+    held = list(BM.sync_run_dirs(job)["status"].glob(f"{job['id']}.held.*"))
+    assert held and "deletes" in held[0].read_text()
+
+
+def test_sync_never_waits_for_an_encrypted_rclone_config_password(home, monkeypatch):
+    """Test campaign, 2026-12-11: with an encrypted rclone config and no stored password, the sync script's marker
+    checks asked for the password — under a terminal it waited for ever (▶ Sync now: on the app's own screen). Now
+    every generated script says RCLONE_ASK_PASSWORD=false: it stops, saying what's missing. Run under a real pty."""
+    if not (shutil.which("rclone") and shutil.which("script")):
+        pytest.skip("needs rclone and script(1)")
+    tmp_path, src, _pw = home
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("[loc]\ntype = local\n")
+    env = {**os.environ, "RCLONE_CONFIG": str(conf)}
+    subprocess.run(["rclone", "config", "encryption", "set", "--password-command", "echo s3cret-pass"],
+                   env=env, capture_output=True, timeout=60)
+    if "RCLONE_ENCRYPT" not in conf.read_text():
+        pytest.skip("this rclone can't encrypt its config from a command")
+    monkeypatch.setattr(BM, "rclone_config_path", lambda: conf)
+    dest = tmp_path / "enc-dest"
+    dest.mkdir()
+    job = {"id": "encpw", "label": "enc", "source": str(src), "dest": f"loc:{dest}", "mode": "oneway",
+           "trigger": "manual", "tool": "rclone"}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    ok, msg = BM.apply_sync_job(st, job)
+    assert ok, msg
+    env.pop("RCLONE_CONFIG_PASS", None)
+    r = subprocess.run(["script", "-qec", f"bash {BM.shlex.quote(job['script_path'])}", "/dev/null"],
+                       capture_output=True, text=True, timeout=120, env={**env, "HOME": os.environ["HOME"]})
+    assert "password:" not in r.stdout.lower().replace("rclone_config_pass", ""), r.stdout[-600:]
+
+
+def test_replication_never_trusts_the_other_machines_resume_token(tmp_path):
+    """Test campaign, 2026-12-11: zfs resumes whatever the token (written by the OTHER machine) names — by guid, any
+    dataset here — and decrypts unless it says "rawok". A hacked copy could have asked for the plain text of an
+    encrypted dataset, or another dataset altogether. The token must now name one of this job's snapshots with that
+    snapshot's own guid (compared exactly: 64-bit), and stay raw for an encrypted source. Real bash, a stand-in zfs."""
+    job = {"name": "r1", "fs": "zfs", "source": "tank/data", "target": "back/data", "host": "nas", "user": "",
+           "keep": 7}
+    text = BM.rep_script(job)
+    i = text.index("token_ok() {")
+    j = text.index("\n}\n", i) + 3
+    fn = text[i:j]
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "zfs").write_text('#!/bin/bash\n'
+                              'case "$*" in\n'
+                              '  "send -nvt "*) printf "resume token contents:\\nnvlist version: 0\\n\\ttoguid = %s\\n'
+                              '\\ttoname = %s\\n%s" "$FAKE_TG" "$FAKE_TN" "$FAKE_RAW" >&2 ;;\n'
+                              '  "get -Hp -o value guid "*) echo 18446744073709551557 ;;\n'
+                              '  "get -H -o value encryption "*) echo "$FAKE_ENC" ;;\n'
+                              'esac\n')
+    (fake / "zfs").chmod(0o755)
+
+    def ok(tn, tg, raw, enc) -> bool:
+        env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "FAKE_TN": tn, "FAKE_TG": tg,
+               "FAKE_RAW": "\trawok\n" if raw else "", "FAKE_ENC": enc}
+        r = subprocess.run(["bash", "-c", f'SRC=tank/data; TOKEN=t\n{fn}\ntoken_ok && echo YES || echo NO'],
+                           capture_output=True, text=True, timeout=20, env=env)
+        return "YES" in r.stdout
+    good = "tank/data@bmrep-2026-12-11"
+    assert ok(good, "0xffffffffffffffc5", False, "off")                    # (its own snapshot, its guid)
+    assert not ok("tank/home@bmrep-2026-12-11", "0xffffffffffffffc5", False, "off")  # (another dataset)
+    assert not ok(good, "0xffffffffffffffc4", False, "off")                # (another snapshot's guid)
+    assert not ok(good, "0xffffffffffffffc5", False, "aes-256-gcm")         # (would decrypt: no rawok)
+    assert ok(good, "0xffffffffffffffc5", True, "aes-256-gcm")              # (raw: stays encrypted)
+
+
+def test_borg_never_makes_a_repository_without_its_password(home):
+    """Test campaign, 2026-12-11: a missing password file gave borg an empty passphrase — it made a repository anyone
+    could open, and said ✅. Now nothing is made or opened without the password."""
+    if not shutil.which("borg"):
+        pytest.skip("borg isn't installed")
+    tmp_path, src, _pw = home
+    repo = tmp_path / "borg-nopw"
+    job = _job(tmp_path, src, tmp_path / "missing-password-file", repo=str(repo), engine="borg")
+    st = {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []}
+    BM.generate_engine_backup_files(job, st)
+    script = next(BM.SCRIPTS_DIR.glob("borg-backup-home*.sh"))
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=300,
+                       env={**os.environ, "HOME": os.environ["HOME"]})
+    assert r.returncode != 0 and not (repo / "config").exists(), r.stdout[-800:]
+
+
+def test_tar_archives_are_private(home):
+    """Test campaign, 2026-12-11: plain tar archives were 644/664 — copies of ~/.ssh and .env readable by every account."""
+    tmp_path, src, pw = home
+    dest = tmp_path / "archives-private"
+    dest.mkdir()
+    BM.ensure_sync_marker(str(dest))
+    job = _job(tmp_path, src, pw, repo=str(dest), engine="tar", tar_encrypt=False)
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    _run(next(BM.SCRIPTS_DIR.glob("tar-backup-home*.sh")))
+    archives = [p for p in dest.iterdir() if ".tar" in p.name]
+    assert archives and all((p.stat().st_mode & 0o077) == 0 for p in archives), [oct(p.stat().st_mode) for p in archives]

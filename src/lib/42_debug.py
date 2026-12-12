@@ -1281,6 +1281,13 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    nc = notify_cfg(state)
+    if nc.get("email_to") and nc.get("smtp_user") and nc.get("smtp_security") not in ("ssl", "starttls") and \
+            nc.get("smtp_host") and not smtp_host_is_local(nc["smtp_host"]):
+        out.append({"sev": "❌", "job": "Email alerts", "kind": "all", "ref": {}, "action": "",
+                    "problem": "email alerts aren't sent: with Security 'None' your mail login would cross the network "
+                               "unencrypted (refused since 2026.12.10.190)",
+                    "fix": "🔔 Alerts › Notifications › Email: choose STARTTLS or SSL"})
     # (Back Up Someone Else Here is retired: a guest that can still push here is said until it's revoked)
     for g in hfo_leftover_guests(state):
         out.append({"sev": "⚠️", "job": f"guest {g['name']}", "kind": "all", "ref": {}, "action": f"guest:{g['name']}",

@@ -62,6 +62,12 @@ def notify_cfg(state: dict) -> dict:
 # plus a header line (job and computer); email / ntfy / Gotify put it in front of the subject.
 
 
+def smtp_host_is_local(host) -> bool:
+    """A mail relay on this computer (localhost, any 127.x, ::1): a login to it never crosses the network."""
+    h = str(host or "").strip().lower().strip("[]")
+    return h in ("localhost", "localhost.localdomain", "::1") or h.startswith("127.")
+
+
 def notify_secrets() -> dict:
     try:
         return json.loads(NOTIFY_SECRETS.read_text())
@@ -132,11 +138,40 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
     errors = []
     hook = default_webhook(state) if webhook is None else webhook
 
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        # (a redirect is an error, never followed: urllib copies every header — ntfy's and Gotify's tokens too — to
+        # wherever it points, another server or plain http; and the alert itself was lost while counted as sent)
+        def redirect_request(self, *a, **k):
+            return None
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def fetch(req) -> None:
+        # (one total time limit per service: a server that trickles a byte every few seconds never ends a read, so
+        # the per-read timeout alone let it hold up every service after it — and the backup run sending it)
+        import threading
+        box: dict = {}
+
+        def go():
+            try:
+                opener.open(req, timeout=20).read(65536)
+            except BaseException as e:  # noqa: BLE001
+                box["e"] = e
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(45)
+        if t.is_alive():
+            raise TimeoutError("no answer within 45 s")
+        if "e" in box:
+            raise box["e"]
+
     def post(url: str, data: bytes, headers: dict) -> None:
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
         try:
-            urllib.request.urlopen(req, timeout=20).read()
+            fetch(req)
         except urllib.error.HTTPError as e:
+            if 300 <= e.code < 400:      # (a redirect: never followed — say where to, so it can be put right)
+                raise RuntimeError(f"the server sends it on to {e.headers.get('Location') or 'another address'} - "
+                                   "put that address in Notifications instead (often the https:// one)") from None
             if e.code != 429:      # ("too many at once" — several jobs failing together: once more, after the wait)
                 raise
             import time
@@ -145,7 +180,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             except ValueError:
                 wait = 2
             time.sleep(min(max(wait, 0.5), 10))
-            urllib.request.urlopen(req, timeout=20).read()
+            fetch(req)
         report["sent"] += 1
 
     def want(ch: str) -> bool:   # (only: a note tried again — just the services it didn't reach before)
@@ -201,6 +236,12 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 if cfg.get("smtp_security") == "starttls":
                     srv.starttls(context=tls)
                 if cfg.get("smtp_user"):
+                    # (no encryption: the login would cross the network readable by anyone on the way — only to a
+                    # mail relay on this computer)
+                    if cfg.get("smtp_security") not in ("ssl", "starttls") and \
+                            not smtp_host_is_local(cfg.get("smtp_host", "")):
+                        raise RuntimeError("not sent: with Security 'None' your mail login would go unencrypted — "
+                                           "choose STARTTLS or SSL (Notifications › Email)")
                     srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
                 srv.send_message(m)
                 report["sent"] += 1

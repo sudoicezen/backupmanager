@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.189"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.190"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -401,7 +401,14 @@ def _bm_safe_content():
         return
     orig = Content.from_markup.__func__
 
+    # (a tag that does something when clicked — [@click=app.quit], [link=…] — is never the app's own: it only comes
+    # in with data, such as a file named that way in a backup, and clicking a menu title made the app run it. Shown
+    # as plain text, wherever it appears.)
+    act_re = re.compile(r"(?<!\\)\[(?=[^\[\]]*(?:@|\blink\b))")    # (anywhere in the tag: "[b @click=…]" too)
+
     def from_markup(cls, markup, **variables):
+        if isinstance(markup, str) and "[" in markup:
+            markup = act_re.sub(r"\\[", markup)
         try:
             return orig(cls, markup, **variables)
         except MarkupError:
@@ -567,7 +574,9 @@ def excl_text(items) -> str:
 #   health wakes a sleeping disk weekly.
 # Format 15 (2026.12.10.188): the uptime monitor's every-minute command loads the app safely (its own folder
 #   first on sys.path, before any import).
-SETTINGS_FORMAT = 15
+# Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
+#   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
+SETTINGS_FORMAT = 16
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -1856,6 +1865,18 @@ def _run_without_terminal(*args, **kw):
 
 
 subprocess.run = _run_without_terminal
+
+_ASYNC_EXEC = asyncio.create_subprocess_exec
+
+
+async def _async_exec_without_terminal(*args, **kw):
+    """The same for commands started in the background whose output the app reads (sync now, restores, checks)."""
+    if "stdin" not in kw and kw.get("stdout") is not None:
+        kw["stdin"] = asyncio.subprocess.DEVNULL
+    return await _ASYNC_EXEC(*args, **kw)
+
+
+asyncio.create_subprocess_exec = _async_exec_without_terminal
 
 
 def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
@@ -7531,7 +7552,8 @@ def parse_mount_unit_file(unit_path: Path, scope: str = "user") -> dict | None:
     if len(positionals) < 2:
         return None
 
-    remote, mount_point = positionals[0], positionals[1]
+    # (systemd's own escapes undone: %% → %, $$ → $ — read back as written, never escaped again at the next write)
+    remote, mount_point = (x.replace("%%", "%").replace("$$", "$") for x in positionals[:2])
     unit_filename = unit_path.name
     slug = re.sub(r"^rclone-mount-", "", unit_filename)
     slug = re.sub(r"\.service$", "", slug)
@@ -8046,6 +8068,12 @@ def generate_mount_service(mount: dict) -> Path:
         if str(mount.get(key) or "").strip()
     )
 
+    def sd(v) -> str:    # (a value inside "…" in a unit: % and $ would be expanded by systemd, " would end it)
+        return str(v).replace("%", "%%").replace("$", "$$").replace("\\", "\\\\").replace('"', '\\"')
+    # an encrypted rclone config: its stored password read by rclone itself, from the file (never on a command line),
+    # and never a question — a mount used to fail and restart every 5 seconds, for ever
+    pw = str(RCLONE_PASS_FILE)
+    pwflags = (f' \\\n  --password-command "cat {sd(pw)}"' if " " not in pw else "") + " \\\n  --ask-password=false"
     content = f"""[Unit]
 Description=Rclone Mount ({mount['name']})
 After=network-online.target
@@ -8053,10 +8081,10 @@ Wants=network-online.target
 
 [Service]
 Type=notify
-Environment=RCLONE_CONFIG={rclone_config_path()}
-ExecStartPre=-{fusermount_bin} -uz "{mount['mount_point']}"
-ExecStartPre=/bin/mkdir -p "{mount['mount_point']}"
-ExecStart={rclone_bin} mount "{mount['remote']}" "{mount['mount_point']}" \\
+Environment="RCLONE_CONFIG={str(rclone_config_path()).replace("%", "%%").replace(chr(34), chr(92) + chr(34))}"
+ExecStartPre=-{fusermount_bin} -uz "{sd(mount['mount_point'])}"
+ExecStartPre=/bin/mkdir -p "{sd(mount['mount_point'])}"
+ExecStart={rclone_bin} mount "{sd(mount['remote'])}" "{sd(mount['mount_point'])}" \\
   --vfs-cache-mode {vfs_mode} \\
   --vfs-cache-max-size {cache_size} \\
   --vfs-read-ahead {read_ahead} \\
@@ -8066,8 +8094,8 @@ ExecStart={rclone_bin} mount "{mount['remote']}" "{mount['mount_point']}" \\
   --vfs-cache-poll-interval 5m \\
   --buffer-size {buffer_size} \\
   --multi-thread-streams 8 \\
-  --transfers {transfers}{extra_flags}
-ExecStop={fusermount_bin} -uz "{mount['mount_point']}"
+  --transfers {transfers}{extra_flags}{pwflags}
+ExecStop={fusermount_bin} -uz "{sd(mount['mount_point'])}"
 Restart=on-failure
 RestartSec=5
 
@@ -8463,8 +8491,33 @@ acquire_slot() {
     done
 }
 
+# A root run reads only folders root alone controls — unless you agreed, when saving, to let it read one of yours:
+# a user could swap a folder on the way for a link to /etc or /root, and root would copy those files out.
+bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own, none a link, none writable by others
+    local P D
+    [[ "$1" == *:* || "@@ROOT_READ_USER@@" == 1 || $EUID -ne 0 ]] && return 0
+    P=$(realpath -ms -- "$1") || return 1     # (links NOT followed: each part of the path is checked as it is)
+    D="$P"
+    while :; do
+        [[ -L "$D" ]] && return 1
+        if [[ -e "$D" ]]; then
+            [[ "$(stat -c %u -- "$D")" == 0 ]] || return 1
+            [[ -z "$(find "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]] || return 1
+        fi
+        [[ "$D" == / ]] && break
+        D=$(dirname -- "$D")
+    done
+    [[ ! -L "$1" ]]
+}
+
 sync_worker() {
     local DEST="$1" FORCE_RESYNC="${2:-0}"
+    if ! bm_root_read_ok "$SOURCE" || { [[ "$SYNC_MODE" == bisync ]] && ! bm_root_read_ok "$DEST"; }; then
+        log_msg "REFUSED: this job runs as root and reads a folder a regular user controls ($SOURCE${DEST:+ / $DEST}) - that user could swap a folder there for a link and make root copy root-only files out. Run the job as that user (Edit › 🕒 your own crontab), or agree to it when saving the job."
+        local RL; RL=$(mktemp); echo "REFUSED: runs as root on a folder a regular user controls - run it as that user, or agree when saving the job" > "$RL"
+        send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" 9 "$RL"; rm -f "$RL"
+        return 9
+    fi
     local PAIR_HASH PAIR_LOCK BISYNC_MARKER RC_PORT
     PAIR_HASH=$(printf '%s|%s' "$SOURCE" "$DEST" | md5sum | awk '{print $1}')
     PAIR_LOCK="$LOCK_DIR/pair_${PAIR_HASH}.lock"
@@ -8504,6 +8557,10 @@ sync_worker() {
         done
         local OPTS=(
             --ask-password=false     # (an encrypted rclone config: a clear "set RCLONE_CONFIG_PASS" error, not a hang)
+            # (a file still being written on this computer is copied as it is — the next run copies it again — rather
+            # than failing the run: a two-way sync then lost its saved state, and only a start-over brought it back,
+            # with files you'd deleted; a mirror failed at every run while a log or database in it was in use)
+            --local-no-check-updated
             --transfers=4
             --checkers=16
             --timeout=1m
@@ -8555,15 +8612,21 @@ sync_worker() {
             # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
             [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
-            local NDEL=0
+            local NDEL=0 EMPTIED_SRC=0
             if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
                 NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
                 ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
+                # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few)
+                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(find "$SOURCE" -mindepth 1 ! -type d ! -name .sync ! -name .backupmanager-crumb.json ! -name '*.tmp' ! -name '*.part' ! -name '*~' -print -quit 2>/dev/null)" ]]; then
+                    EMPTIED_SRC=1
+                fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 ROPTS+=(--max-delete="$ALLOW_MAX")
             fi
-            if (( NDEL > MAX_DELETE )); then
+            if [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
+                hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
+            elif (( NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
@@ -8793,7 +8856,7 @@ sync_worker() {
             rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         else
-            local MD=() NDEL=0
+            local MD=() NDEL=0 EMPTIED_SRC=0
             if (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
                 local DRY
@@ -8802,10 +8865,17 @@ sync_worker() {
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 rm -f "$DRY"
                 MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
+                # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
+                # a listing that fails says nothing, so it holds too — the safe side)
+                if (( NDEL > 0 )) && [[ -z "$(rclone lsf -R --files-only "$SOURCE" --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**" --exclude "*.tmp" --exclude "*.part" --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
+                    EMPTIED_SRC=1
+                fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 MD=(--max-delete "$ALLOW_MAX")
             fi
-            if (( NDEL > MAX_DELETE )); then
+            if [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
+                hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
+            elif (( NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
@@ -9193,6 +9263,33 @@ def root_written_foreign_folders(job: dict) -> list[str]:
     return out
 
 
+def root_read_foreign_folders(job: dict) -> list[str]:
+    """Local folders a root-scheduled sync READS that a regular user controls (any folder on the way not root's alone,
+    or a link): that user could swap a folder for a link to /etc or /root, and root would copy root-only files to
+    the other side (test campaign, 2026-12-11)."""
+    sides = [job["source"]] + (sync_dests(job) if job.get("mode") == "bisync" else [])
+    out = []
+    for s in sides:
+        if is_rclone_remote(s) or is_ssh_location(s):
+            continue
+        p = os.path.abspath(os.path.expanduser(s))
+        parts, cur = [], p
+        while True:
+            parts.append(cur)
+            if cur == "/":
+                break
+            cur = os.path.dirname(cur)
+        for d in parts:
+            try:
+                st = os.lstat(d)
+            except OSError:
+                continue
+            if os.path.islink(d) or st.st_uid != 0 or st.st_mode & 0o022:
+                out.append(s)
+                break
+    return out
+
+
 def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes, list[tuple[bytes, Path]]]:
     """Root's copy of an rclone config, plus copies of the files its remotes name (an SSH key_file, a
     service_account_file, a known_hosts_file…) when your user could change them: root then never reads a file
@@ -9230,7 +9327,10 @@ ROOT_RCLONE_PASS = ROOT_SYNC_STATE_DIR / f"rclone-{os.getuid()}.pass"
 
 def rclone_pass_bash(root: bool = False) -> str:
     f = shlex.quote(str(ROOT_RCLONE_PASS if root else RCLONE_PASS_FILE))
-    return (f'[ -r {f} ] && [ -z "${{RCLONE_CONFIG_PASS:-}}" ] && RCLONE_CONFIG_PASS="$(cat {f})" && '
+    # (and never a password question: an encrypted config without a stored password made every rclone call here
+    # wait at a prompt — for ever in a timer, and on your screen with "▶ Sync now"; now it says what's missing)
+    return ('export RCLONE_ASK_PASSWORD=false\n'
+            f'[ -r {f} ] && [ -z "${{RCLONE_CONFIG_PASS:-}}" ] && RCLONE_CONFIG_PASS="$(cat {f})" && '
             f'export RCLONE_CONFIG_PASS   # (an encrypted rclone config: its password, stored for jobs that run '
             f'without you)')
 
@@ -9422,25 +9522,48 @@ def own_run_excludes(job: dict) -> list[str]:
         for d in _own_run_dirs(job):
             p = os.path.realpath(str(d))
             if p.startswith(root.rstrip("/") + "/"):
-                out.append("/" + os.path.relpath(p, root) + "/**")
+                out.append("/" + _glob_literal(os.path.relpath(p, root)) + "/**")
     return list(dict.fromkeys(out))
 
 
 # ----- 🚫 "Skip these": what a sync job leaves alone -----
-def skip_patterns(job: dict) -> list[str]:
-    """The job's "Skip these" lines as filter patterns (rclone and rsync read them the same way). A line is a name
-    or a path in the synced folder ("node_modules", "/Videos/raw"), or a pattern ("*.iso"); "  # why" after it is a
-    note. A plain name or path means that file or folder and everything in it; a leading / means from the top."""
+def _glob_literal(name: str) -> str:
+    """A name as an rclone filter that means only itself ([ ] { } * ? \\ are pattern characters there)."""
+    return re.sub(r"([\[\]{}*?\\])", r"\\\1", name)
+
+
+def _brace_expand(pat: str) -> list[str]:
+    """"*.{iso,img}" → ["*.iso", "*.img"] (rsync has no {a,b}: written out, one pattern each)."""
+    m = re.search(r"\{([^{}]*)\}", pat)
+    if not m or "," not in m.group(1):
+        return [pat]
+    return [y for alt in m.group(1).split(",") for y in _brace_expand(pat[:m.start()] + alt + pat[m.end():])]
+
+
+def skip_patterns(job: dict, tool: str | None = None) -> list[str]:
+    """The job's "Skip these" lines as filter patterns for its tool. A line is a name or a path in the synced folder
+    ("node_modules", "/Videos/raw", "Photos [old]"), or a pattern ("*.iso", "*.{iso,img}"); "  # why" after it is a
+    note. A plain name or path means that file or folder and everything in it; a leading / means from the top.
+    Only * and ? make a line a pattern — a name like "Photos [old]" or "{draft}" is that name (it used to be read as
+    a pattern that matched nothing, so a mirror deleted it on the other side). rclone: the name's [ ] { } escaped;
+    rsync: [ ] escaped (its backslashes count only in a line with a wildcard), {a,b} written out (rsync has none)."""
+    tool = tool or ("rsync" if job.get("tool") == "rsync" else "rclone")   # ("fnmatch": for Python's own matching)
     out = []
     for line in job.get("skip") or []:
         pat = re.split(r"(?:^|\s)#(?:\s|$)", str(line), maxsplit=1)[0].strip()
         if not pat:
             continue
-        if any(c in pat for c in "*?[{"):
-            out.append(pat)
+        if any(c in pat for c in "*?"):
+            out += _brace_expand(pat) if tool in ("rsync", "fnmatch") else [pat]
+            continue
+        pat = pat.rstrip("/") or "/"
+        if tool == "fnmatch":
+            lit = re.sub(r"([\[\]*?])", r"[\1]", pat)    # (fnmatch has no backslash: a character in [ ] is itself)
+        elif tool == "rsync":
+            lit = re.sub(r"([\[\]\\])", r"\\\1", pat) if "[" in pat else pat
         else:
-            pat = pat.rstrip("/") or "/"
-            out += [pat, pat + "/**"]
+            lit = _glob_literal(pat)
+        out += [lit, lit + "/**"]
     return list(dict.fromkeys(out))
 
 
@@ -9538,7 +9661,7 @@ def watch_exclude_regex(job: dict) -> str:
     skips = []
     for pat in skip_patterns(job):
         body = pat[:-3] if pat.endswith("/**") else pat
-        if not body or any(c in body for c in "[{"):
+        if not body or any(c in body for c in "[{\\"):
             continue
         rx = re.sub(r"\\\*\\\*", ".*", ere(body)).replace("\\*", "[^/]*").replace("\\?", "[^/]")
         if body.startswith("/"):
@@ -9616,6 +9739,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
+        "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         # root cron: root's own copy (made when the job is saved) — your copy is yours to change, root's isn't
         "RCLONE_CONFIG": str(ROOT_RCLONE_CONFIG if job.get("trigger") == "cron-root" else rclone_config_path()),
@@ -10122,7 +10246,7 @@ def emptied_move_cmd(job: dict, stamp: str) -> list[str]:
     job's skip list stay where they are."""
     other = job["dest"] if sync_emptied(job) == 1 else job["source"]
     excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job) + own_run_excludes(job)
+        skip_patterns(job, "rclone") + own_run_excludes(job)
     local = not is_rclone_remote(other)
     if local:                     # (a drive mounted inside stays where it is — never carried off to this disk)
         excl += [f"/{os.path.relpath(mp, other).strip('/')}/**" for mp, _t in net_mounts_inside(other)]
@@ -10136,7 +10260,7 @@ def emptied_side_still_empty(job: dict) -> bool | None:
     gone = sync_emptied(job)
     side = job["source"] if gone == 1 else job["dest"]
     excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job) + own_run_excludes(job)
+        skip_patterns(job, "rclone") + own_run_excludes(job)
     rc, out = _run_quiet(["rclone", "lsf", "-R", "--files-only", side] + [x for p in excl for x in ("--exclude", p)],
                          timeout=600)
     return None if rc != 0 else not out.strip()
@@ -12525,6 +12649,13 @@ use_repo() {{
 }}
 
 repo_ready() {{
+    # (no password = no backup: an empty one would make a repository anyone can open — a lost or truncated password
+    # file must never turn into that)
+    if [[ -z "${{BORG_PASSPHRASE:-}}" ]]; then
+        log_line "ERROR: the password file for $TARGET_NAME is missing or empty - not backed up (a repository must never be made or opened without its password)."
+        notify_discord "⚠️ Borg password missing" 15158332 "The password file for $TARGET_NAME is missing or empty - nothing was backed up. Put it back (your Disaster-Recovery copy), or Enter on the job › 🔑 Password & keys."
+        return 1
+    fi
     local OUT RC
     # (another computer, or a long check, may be using it: waited for like the backup itself — not "unreachable")
     OUT=$(borg info --lock-wait 600 "$BORG_REPO" 2>&1 >/dev/null)
@@ -12652,6 +12783,13 @@ use_repo() {{
 }}
 
 repo_ready() {{
+    # (no password = no backup: an empty one would make a repository anyone can open — a lost or truncated password
+    # file must never turn into that)
+    if [[ -z "${{KOPIA_PASSWORD:-}}" ]]; then
+        log_line "ERROR: the password file for $TARGET_NAME is missing or empty - not backed up (a repository must never be made or opened without its password)."
+        notify_discord "⚠️ Kopia password missing" 15158332 "The password file for $TARGET_NAME is missing or empty - nothing was backed up. Put it back (your Disaster-Recovery copy), or Enter on the job › 🔑 Password & keys."
+        return 1
+    fi
     kopia repository status >/dev/null 2>&1 && return 0
     local OUT
     OUT=$(kopia repository connect "${{REPO_ARGS[@]}}" 2>&1) && return 0
@@ -12771,6 +12909,11 @@ dest_path() {{
     if [[ "$DEST" == *: ]]; then echo "$DEST$1"; else echo "${{DEST%/}}/$1"; fi
 }}
 repo_ready() {{
+    if [[ "$ENCRYPT" == 1 && ! -s "$PASS_FILE" ]]; then
+        log_line "ERROR: the password file $PASS_FILE is missing or empty - not backed up (encrypted archives need it)."
+        notify_discord "⚠️ Archive password missing" 15158332 "The password file for this job is missing or empty - nothing was backed up. Put it back, or Enter on the job › 🔑 Password & keys."
+        return 1
+    fi
     if is_remote; then
         [[ "$1" == "create" ]] && rclone mkdir "$DEST" >>"$RUN_LOG" 2>&1
         if ! rclone lsf --max-depth 1 "$DEST" >/dev/null 2>>"$RUN_LOG"; then
@@ -12838,7 +12981,7 @@ prune_current() {{
     return $BAD
 }}
 list_current() {{ list_archives; }}
-restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -C "$2"; }}
+restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -p -C "$2"; }}
 test_current() {{ ( set -o pipefail; fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -t | wc -l ); }}
 
 # One folder: stored as <name>/... (as before). Several: stored by full path (home/you/Photos/...),
@@ -12864,6 +13007,7 @@ STAMP=$(date +%Y-%m-%d_%H-%M-%S)
 bm_flush() {{ sync -- "$1" 2>/dev/null || sync; }}   # (a file to disk; old coreutils: everything)
 backup_current() {{
     local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
+    umask 077   # (archives hold copies of private files — ~/.ssh, .env: readable by you only, like restic's and borg's)
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
     # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
@@ -14860,11 +15004,32 @@ echo "(history protected: the copy on {job['host']} keeps every snapshot — thi
 # what arrived). Done before this run's snapshot: a resume that fails again ends the run, keeping what arrived (and
 # leaving no new snapshot behind); only a part that can't be resumed at all (its snapshot gone here) is thrown away.
 TOKEN=$("${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>/dev/null)
+# The token comes from the OTHER machine, and zfs resumes whatever it names (by its guid, in any dataset here) and
+# decrypts unless it says "rawok": never trusted as it came. It must name one of THIS job's snapshots, that very
+# snapshot's guid, and — when this side is encrypted — stay raw (still encrypted). Anything else: not resumed.
+token_ok() {{
+    local INFO TN TG LG E
+    INFO=$(zfs send -nvt "$TOKEN" 2>&1) || return 1
+    TN=$(printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*toname = //p' | head -n 1)
+    TG=$(printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*toguid = //p' | head -n 1)
+    [[ "$TN" == "$SRC@{REP_PREFIX}-"* && -n "$TG" ]] || return 1
+    LG=$(zfs get -Hp -o value guid "$TN" 2>/dev/null) || return 1
+    command -v python3 >/dev/null 2>&1 || return 1      # (guids are 64-bit: compared exactly, never by shell arithmetic)
+    python3 -c 'import sys; sys.exit(0 if int(sys.argv[1], 0) == int(sys.argv[2], 0) else 1)' "$TG" "$LG" || return 1
+    E=$(zfs get -H -o value encryption "$SRC" 2>/dev/null)
+    if [ -n "$E" ] && [ "$E" != off ] && [ "$E" != - ]; then
+        printf '%s\n' "$INFO" | grep -qE '^[[:space:]]*rawok' || return 1
+    fi
+}}
+if [ -n "$TOKEN" ] && [ "$TOKEN" != - ] && zfs send -nt "$TOKEN" >/dev/null 2>&1 && ! token_ok; then
+    {('fail "the half-finished transfer on ' + job['host'] + ' points at something other than this job sends (a damaged copy there, or a changed machine) - not resumed. The copy is protected, so it is not thrown away from here: check ' + job['host'] + ', then run zfs receive -A $DST there and run again"') if protect else ('echo "(the half-finished transfer there points at something other than this job sends - not resumed; thrown away and sent again)"; "${R[@]}" "' + rs + 'zfs receive -A $DST" >/dev/null 2>&1; TOKEN=-')}
+fi
 if [ -n "$TOKEN" ] && [ "$TOKEN" != - ]; then
     if zfs send -nt "$TOKEN" >/dev/null 2>&1; then
         echo "resuming the transfer that was cut off last time"
         zfs send -t "$TOKEN" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || fail "resuming the transfer failed again - what arrived is kept, the next run carries on"
         echo "resumed and finished"
+        "${{R[@]}}" "{rs}zfs set readonly=on $DST" >/dev/null 2>&1 || true
     else
         {('fail "a transfer cut off last time can no longer be resumed (its snapshot is gone here). The copy is protected, so it is not thrown away from here: on ' + job['host'] + ' run zfs receive -A $DST, then run again"') if protect else ('echo "(the transfer cut off last time can no longer be resumed — that part is thrown away and sent again)"; "${R[@]}" "' + rs + 'zfs receive -A $DST" >/dev/null 2>&1')}
     fi
@@ -14893,13 +15058,21 @@ if [ -n "$ENC" ] && [ "$ENC" != off ] && [ "$ENC" != - ]; then
     if [ -z "$LAST" ] || [ "$("${{R[@]}}" "zfs get -H -o value encryptionroot $DST" 2>/dev/null)" = "$DST" ]; then RAW=-w; fi
 fi
 # a send that failed but left a resumable part there: this run's snapshot stays (the next run resumes from it)
-keep_partial() {{ "${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>/dev/null | grep -qv '^-$' && SNAP_MADE=""; }}
+# (thrown away only when the other machine positively says there's nothing to resume ("-"): with the network still
+# down the question gets no answer — keeping the snapshot is what lets the next run carry on from what arrived)
+keep_partial() {{ local T RC; T=$("${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>/dev/null); RC=$?
+    if [ -n "$T" ] && [ "$T" != "-" ]; then SNAP_MADE=""; elif [ $RC -eq 255 ]; then SNAP_MADE=""; fi; }}
 if [ -n "$OTHER" ]; then
     fail "the copy on {job['host']} has snapshots taken there after the last replication ($OTHER). Replicating would delete them. The copy's history comes from this side: stop taking snapshots of $DST there (or keep them somewhere else), then remove them - ssh {uh} {rs}zfs rollback -r $DST@$LAST - and run again"
 elif [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
     # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
     # behind your back
     fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {uh} {rs}zfs rollback -r $DST@$LAST - then run again"
+elif [ -n "$LAST" ] && [ -n "{'' if protect else 'x'}" ] && W=$("${{R[@]}}" "zfs get -Hp -o value written $DST" 2>/dev/null) && \
+        [[ "$W" =~ ^[0-9]+$ ]] && (( W > 0 )); then
+    # (receiving rolls the copy back to its last snapshot (-F): whatever was written on it since — the copy used
+    # after a failover, say — would be gone without a word. Not done behind your back.)
+    fail "the copy on {job['host']} was changed since the last replication ($W bytes written there - used after a failover?). Replicating would throw that away. Copy off what you need from $DST there, then undo the changes and make the copy read-only so it can't happen again (just browsing it counts too): ssh {uh} {rs}zfs rollback $DST@$LAST and ssh {uh} {rs}zfs set readonly=on $DST - then run again"
 elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
     [[ "$FROM" == *#* ]] && echo "(from the bookmark of $LAST — that snapshot was deleted here)"
@@ -14910,7 +15083,10 @@ elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
 else
     echo "first run: full copy of $SRC@$NOW"
     [ -n "$RAW" ] && echo "(encrypted: sent as it is — the copy stays encrypted and needs no key there)"
+    # (the copy is received read-only: nothing is written on it by accident — and a later run never has to throw
+    # changes away)
     zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" || {{ keep_partial; fail "the first full send failed"; }}
+    "${{R[@]}}" "{rs}zfs set readonly=on $DST" >/dev/null 2>&1 || echo "(couldn't make the copy read-only there - nothing's lost; to stop changes there being thrown away, on {job['host']}: zfs set readonly=on $DST)"
 fi
 SNAP_MADE=""   # it's there now: the base for the next run
 # its bookmark: if this snapshot is deleted here later (by hand, another tool), the next run still carries on from it
@@ -15002,12 +15178,12 @@ def rep_remote_prep(job: dict) -> str:
         if job.get("protect"):
             # (no destroy / rollback / release: it can add snapshots and hold them, never remove one)
             return (f"On {job['host']}, once — let {u} only ADD to {parent} (no deleting, no releasing holds):\n"
-                    f"    sudo zfs allow {u} create,mount,receive,hold {parent}\n"
+                    f"    sudo zfs allow {u} create,mount,receive,hold,readonly {parent}\n"
                     f"(The pool there must exist; {job['target']} itself is created by the first run. Every snapshot "
                     "that arrives is held, so the copy keeps them all. To thin them there, as root on that machine: "
                     f"zfs release bm-keep {job['target']}@SNAPSHOT, then zfs destroy {job['target']}@SNAPSHOT.)")
         return (f"On {job['host']}, once — let {u} receive into {parent} without sudo (ZFS delegation):\n"
-                f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release,rollback {parent}\n"
+                f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release,rollback,readonly {parent}\n"
                 f"(The pool there must exist; {job['target']} itself is created by the first run.)")
     return (f"On {job['host']}, once — the target folder must be on Btrfs, and {u} needs to run btrfs receive / "
             f"delete with sudo, no password:\n    sudo mkdir -p {job['target']}\n"
@@ -16833,6 +17009,14 @@ def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], s
             if mf is None:
                 return None, {}, "manifest.json missing — not a backupmanager config backup"
             manifest = json.loads(mf.read())
+            # (a damaged or hand-made manifest: said plainly — read during a recovery, it must never stop the app)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("files", []), list) or \
+                    not isinstance(manifest.get("format", 0), int) or \
+                    not isinstance(manifest.get("home", ""), str) or \
+                    not all(isinstance(f, dict) and isinstance(f.get("member"), str) and
+                            isinstance(f.get("sha256"), str) and isinstance(f.get("cat", ""), str) and
+                            isinstance(f.get("path", ""), str) for f in manifest.get("files", [])):
+                return None, {}, "This config backup's list of files is damaged — try an older backup."
             if manifest.get("format", 0) > CFGBAK_FORMAT:
                 return None, {}, "This backup was made by a newer backupmanager; update the script first."
             blobs: dict[str, bytes] = {}
@@ -16844,8 +17028,8 @@ def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], s
                 if hashlib.sha256(data).hexdigest() != f["sha256"]:
                     return None, {}, f"Checksum mismatch for {f['path']} — the archive is damaged."
                 blobs[f["member"]] = data
-    except (tarfile.TarError, OSError, json.JSONDecodeError, KeyError) as e:
-        return None, {}, f"Couldn't read archive: {e}"
+    except Exception as e:  # noqa: BLE001 — a cut-off or damaged archive (EOFError, zlib.error…): said, never a crash
+        return None, {}, f"Couldn't read this config backup — it's damaged or cut off ({type(e).__name__}: {e}). Try an older one."
     return manifest, blobs, ""
 
 
@@ -17392,6 +17576,10 @@ def verify_release(data: bytes, name: str, signers: list[str], ref: str | None =
         return ("bad" if signers else "unsigned"), "No signed checksums (SHA256SUMS) are published for this version."
     want = next((ln.split()[0] for ln in sums.decode("utf-8", "replace").splitlines()
                  if len(ln.split()) == 2 and ln.split()[1].lstrip("*") == name), "")
+    if want and want != _sha256_bytes(data):
+        # (a published checksum that doesn't match is a damaged or changed download — refused whatever else is set:
+        # it used to be installed when no signing key was trusted)
+        return "bad", f"The download doesn't match the published SHA256SUMS for {name} — not installed."
     if want != _sha256_bytes(data):
         return ("bad" if signers else "unsigned"), (
             f"The download doesn't match the published SHA256SUMS for {name}" +
@@ -17735,6 +17923,8 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
     except SyntaxError as e:
         return False, f"The downloaded file isn't valid Python (line {e.lineno}); nothing was changed.", ""
     sig_state, sig_msg = verify_release(data, UPDATE_SCRIPT_NAME, list(signers or []), ref)
+    if sig_state == "bad" and not signers:      # (a download that doesn't match its published checksum: never)
+        return False, f"⚠️ Not installed — {sig_msg}\nNothing was changed. Try again later.", ""
     if signers and sig_state != "signed":
         return False, ("🔏 Not installed — this computer only accepts updates signed by a key it trusts.\n"
                        f"{sig_msg}\nNothing was changed. (Updates page › 🔏 Signed Updates… to change this.)"), ""
@@ -18372,6 +18562,9 @@ class ResticJobModal(ModalScreen[dict | None]):
             # a new job: a name the scripts can use safely, and never one already taken — saving it would
             # silently turn the other job into this one
             name = sanitize_slug(name)
+            if len(name) > 100:   # (its script, unit and log names add ~40: too long crashed the save)
+                self.app.notify("That name is too long — 100 characters at most.", severity="error", timeout=8)
+                return
             if name and name in taken_job_names(self.app.state):
                 self.app.notify(name_taken_note(self.app.state, name), severity="error", timeout=12)
                 return
@@ -21510,6 +21703,12 @@ def notify_cfg(state: dict) -> dict:
 # plus a header line (job and computer); email / ntfy / Gotify put it in front of the subject.
 
 
+def smtp_host_is_local(host) -> bool:
+    """A mail relay on this computer (localhost, any 127.x, ::1): a login to it never crosses the network."""
+    h = str(host or "").strip().lower().strip("[]")
+    return h in ("localhost", "localhost.localdomain", "::1") or h.startswith("127.")
+
+
 def notify_secrets() -> dict:
     try:
         return json.loads(NOTIFY_SECRETS.read_text())
@@ -21580,11 +21779,40 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
     errors = []
     hook = default_webhook(state) if webhook is None else webhook
 
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        # (a redirect is an error, never followed: urllib copies every header — ntfy's and Gotify's tokens too — to
+        # wherever it points, another server or plain http; and the alert itself was lost while counted as sent)
+        def redirect_request(self, *a, **k):
+            return None
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def fetch(req) -> None:
+        # (one total time limit per service: a server that trickles a byte every few seconds never ends a read, so
+        # the per-read timeout alone let it hold up every service after it — and the backup run sending it)
+        import threading
+        box: dict = {}
+
+        def go():
+            try:
+                opener.open(req, timeout=20).read(65536)
+            except BaseException as e:  # noqa: BLE001
+                box["e"] = e
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(45)
+        if t.is_alive():
+            raise TimeoutError("no answer within 45 s")
+        if "e" in box:
+            raise box["e"]
+
     def post(url: str, data: bytes, headers: dict) -> None:
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
         try:
-            urllib.request.urlopen(req, timeout=20).read()
+            fetch(req)
         except urllib.error.HTTPError as e:
+            if 300 <= e.code < 400:      # (a redirect: never followed — say where to, so it can be put right)
+                raise RuntimeError(f"the server sends it on to {e.headers.get('Location') or 'another address'} - "
+                                   "put that address in Notifications instead (often the https:// one)") from None
             if e.code != 429:      # ("too many at once" — several jobs failing together: once more, after the wait)
                 raise
             import time
@@ -21593,7 +21821,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             except ValueError:
                 wait = 2
             time.sleep(min(max(wait, 0.5), 10))
-            urllib.request.urlopen(req, timeout=20).read()
+            fetch(req)
         report["sent"] += 1
 
     def want(ch: str) -> bool:   # (only: a note tried again — just the services it didn't reach before)
@@ -21649,6 +21877,12 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 if cfg.get("smtp_security") == "starttls":
                     srv.starttls(context=tls)
                 if cfg.get("smtp_user"):
+                    # (no encryption: the login would cross the network readable by anyone on the way — only to a
+                    # mail relay on this computer)
+                    if cfg.get("smtp_security") not in ("ssl", "starttls") and \
+                            not smtp_host_is_local(cfg.get("smtp_host", "")):
+                        raise RuntimeError("not sent: with Security 'None' your mail login would go unencrypted — "
+                                           "choose STARTTLS or SSL (Notifications › Email)")
                     srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
                 srv.send_message(m)
                 report["sent"] += 1
@@ -22515,7 +22749,8 @@ def smart_disk(dev: str) -> dict:
     try:
         d = json.loads(out)
     except ValueError:
-        return {"dev": dev, "ok": None, "note": "SMART not readable (no sudo, or not supported)"}
+        return {"dev": dev, "model": "", "ok": None, "temp": "", "hours": "", "issues": [],
+                "note": "SMART not readable (no sudo, or not supported)"}
     r = {"dev": dev, "model": d.get("model_name") or d.get("model_family") or "", "ok": None, "temp": "",
          "hours": "", "issues": [], "note": ""}
     st = d.get("smart_status") or {}
@@ -23072,7 +23307,7 @@ def measure_tree(paths: list[str], skip: list[str] | None = None, budget: float 
     are left out. {bytes, files, changed_bytes, changed_files, partial} — partial: stopped at the time budget."""
     deadline, week = time.time() + budget, time.time() - 7 * 86400
     out = {"bytes": 0, "files": 0, "changed_bytes": 0, "changed_files": 0, "partial": False}
-    pats = [p for p in skip_patterns({"skip": skip or []})]
+    pats = [p for p in skip_patterns({"skip": skip or []}, "fnmatch")]
     for top in paths:
         top = os.path.realpath(os.path.expanduser(top))
         if not os.path.isdir(top):
@@ -26659,6 +26894,27 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
                 notes.append(f"⚠️ {_m}")
     if any(m.get("enabled", True) for m in state.get("monitors", [])):
         install_watch_timer(state)   # e.g. a longer time limit for a round of uptime checks
+    # rclone mounts (your own, systemd --user): their units written again too (format 16: an encrypted config's
+    # stored password, never a question; paths with % or $ kept as they are) — picked up at their next start
+    nm = 0
+    for m in state.get("mounts", []):
+        if m.get("scope", "user") == "user" and m.get("remote") and m.get("mount_point"):
+            # (only units the app made — named and written by it: a unit you made by hand, or named yourself, keeps
+            # your own flags and stays the only one)
+            uf = SYSTEMD_USER_DIR / f"rclone-mount-{safe_unit_slug(m.get('name', ''))}.service"
+            try:
+                if (m.get("unit_name") and m["unit_name"] != uf.name) or not uf.is_file() or \
+                        "Description=Rclone Mount (" not in uf.read_text(errors="replace"):
+                    continue
+            except OSError:
+                continue
+            try:
+                generate_mount_service(m)
+                nm += 1
+            except OSError as e:
+                notes.append(f"⚠️ mount {m.get('name')}: {e.strerror or e}")
+    if nm:
+        run_systemctl_user("daemon-reload")
     if root_ok:
         notes += root_job_files(state)
     if n:
@@ -28755,7 +29011,8 @@ class BackupProgressModal(ModalScreen[None]):
 
 
 class ResticSnapshotsModal(ModalScreen[None]):
-    BINDINGS = [Binding("escape", "close_text", "Close", show=False)]
+    # (priority: the text box inside would otherwise take the first Esc for itself — Esc closes at once)
+    BINDINGS = [Binding("escape", "close_text", "Close", show=False, priority=True)]
 
     def action_close_text(self) -> None:
         self.dismiss(None)
@@ -29871,7 +30128,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             self.app.notify(why, severity="error", timeout=12)
             return
         if self.existing and mode == "oneway":
-            gone = [x for x in skip_patterns(self.existing) if x not in skip_patterns({"skip": skip})]
+            gone = [x for x in skip_patterns(self.existing, self.tool) if x not in skip_patterns({"skip": skip}, self.tool)]
             if gone:
                 self.app.notify("No longer skipped: " + ", ".join(g for g in gone if not g.endswith("/**"))[:200] +
                                 ". A mirror makes Path 2 match Path 1 — copies of those on Path 2 that aren't in Path 1 "
@@ -33325,6 +33582,13 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    nc = notify_cfg(state)
+    if nc.get("email_to") and nc.get("smtp_user") and nc.get("smtp_security") not in ("ssl", "starttls") and \
+            nc.get("smtp_host") and not smtp_host_is_local(nc["smtp_host"]):
+        out.append({"sev": "❌", "job": "Email alerts", "kind": "all", "ref": {}, "action": "",
+                    "problem": "email alerts aren't sent: with Security 'None' your mail login would cross the network "
+                               "unencrypted (refused since 2026.12.10.190)",
+                    "fix": "🔔 Alerts › Notifications › Email: choose STARTTLS or SSL"})
     # (Back Up Someone Else Here is retired: a guest that can still push here is said until it's revoked)
     for g in hfo_leftover_guests(state):
         out.append({"sev": "⚠️", "job": f"guest {g['name']}", "kind": "all", "ref": {}, "action": f"guest:{g['name']}",
@@ -33773,6 +34037,20 @@ def _whole_blocks(txt: str, begin: str, end: str) -> bool:
     return seen and not open_
 
 
+def _made_by_us(p: Path) -> bool:
+    """A file found by its name only (rclone-mount-*.service is what most rclone guides call theirs): ours only if the
+    app recorded writing it, or its own words are in it — never a unit or script you wrote yourself."""
+    if str(p) in (_gen_db().get("hashes") or {}):
+        return True
+    try:
+        head = p.read_text(errors="replace")[:600]
+    except OSError:
+        return False
+    return "backupmanager" in head.lower() or bool(re.search(
+        r"^Description=(Rclone Mount \(|Schedule for |Scheduled Restic Backup Timer \(|Monthly recovery rehearsal|"
+        r"(Restic Encrypted|Borg|Kopia|Tar) Backup \()", head, re.M))
+
+
 def uninstall_plan(state: dict) -> dict:
     """What a clean uninstall removes, and what it leaves alone. Reads only."""
     user_units, root_units, files, root_files = set(), set(), set(), set()
@@ -33796,7 +34074,10 @@ def uninstall_plan(state: dict) -> dict:
                 (root_units if x["scope"] == "system" or x["root"] else user_units).add(x["unit"])
     for g in _OUR_UNIT_GLOBS:
         for p in list(SYSTEMD_USER_DIR.glob(g)) if SYSTEMD_USER_DIR.is_dir() else []:
-            if p.suffix in (".service", ".timer", ".path"):
+            if p.suffix in (".service", ".timer", ".path") and str(p) not in files:
+                if not _made_by_us(p):
+                    kept.append(f"{p} (named like ours, but not made by backupmanager)")
+                    continue
                 user_units.add(p.name)
                 files.add(str(p))
         # (system units: only this user's jobs' — listed above — never every backupmanager-* unit: on a shared
@@ -33833,7 +34114,13 @@ def uninstall_plan(state: dict) -> dict:
         user_units.update({f"{b}.timer", f"{b}.service"})
         files.add(str(SCRIPTS_DIR / f"{b}.sh"))
     for g in _OUR_SCRIPT_GLOBS:
-        files.update(str(p) for p in SCRIPTS_DIR.glob(g)) if SCRIPTS_DIR.is_dir() else None
+        for p in (list(SCRIPTS_DIR.glob(g)) if SCRIPTS_DIR.is_dir() else []):
+            if str(p) in files:
+                continue
+            if _made_by_us(p):
+                files.add(str(p))
+            else:
+                kept.append(f"{p} (named like ours, but not made by backupmanager)")
     cron_user = [ln for ln in (crontab_read(False)[1] if shutil.which("crontab") else "").splitlines()
                  if CRON_MARK in ln]
     # only whole blocks (begin AND end line): a range with no end would delete the rest of the file
@@ -37551,6 +37838,22 @@ class BackupManagerApp(App):
             res["trigger"] = "manual"
             note = (f" Saved as manual for now — install what's missing (see the prompt), then Edit the job and "
                     f"choose {SYNC_TRIGGER_SHORT[trigger]} again.")
+        if res["trigger"] == "cron-root" and not res.get("root_reads_user") and not res.pop("_root_read_ok", False):
+            reads = root_read_foreign_folders(res)
+            if reads:   # root READING a user's folder: they could swap a folder there for a link to /etc or /root
+                self._confirm(
+                    "⚠️ Root would read folders a user controls",
+                    "This job runs as root, and it reads:\n  " + "\n  ".join(reads) + "\n\nAnything running as that user "
+                    "(malware, a bad script) could swap a folder there for a link to /etc or /root, and root would "
+                    "copy those files — passwords, keys — to the other side.\n\nSafer: run the job as you (🕒 your own "
+                    "crontab): it reads your folders just the same. Until you agree here, the job refuses to run as "
+                    "root on these folders.", "Run it as root anyway",
+                    lambda: self._save_sync_job({**res, "root_reads_user": True, "_root_read_ok": True,
+                                                 "create_marker": create_marker}, existing),
+                    "error")
+                return
+        if not res.pop("_root_read_ok", False) and (res["trigger"] != "cron-root" or not root_read_foreign_folders(res)):
+            res["root_reads_user"] = False     # (an agreement is for the folders it was given about — not kept after)
         if res["trigger"] == "cron-root" and not res.pop("_root_ok", False):
             foreign = root_written_foreign_folders(res)
             if foreign:   # root writing and deleting in a user's folder: said plainly, then it's your choice
@@ -37789,7 +38092,8 @@ class BackupManagerApp(App):
             return
         if h["kind"] == "deletes":
             what = (f"{h['n']} files that are no longer in {job['source']} will be DELETED in {h['dest']} "
-                    "(more than the mirror's limit — that's why it stopped). Check first that they vanished from "
+                    "(more than the mirror's limit, or everything — its source is empty but for its .sync marker: "
+                    "that's why it stopped). Check first that they vanished from "
                     f"{job['source']} on purpose: if not, put them back there and press ▶ Sync now instead.")
         else:
             what = ("Many files were deleted (or a big folder renamed) on one side. Approving copies that to the other "
@@ -38174,8 +38478,8 @@ class BackupManagerApp(App):
         where = f"{job['source']} {arrow} {job['dest']}"
         self.set_status(f"{label} running: {where} ...")
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            proc = await asyncio.create_subprocess_exec(      # (no keyboard: never a prompt on the app's screen)
+                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             _, stderr = await proc.communicate()
             self.refresh_active_jobs_table()
             err = stderr.decode("utf-8", errors="replace").strip()
@@ -39738,7 +40042,10 @@ class BackupManagerApp(App):
             if tar_path:
                 manifest, blobs, err = read_config_backup(tar_path)
                 if manifest:
-                    plan = plan_config_restore(manifest, blobs)
+                    try:     # (a hand-made or damaged entry: said, never a crash in the middle of a recovery)
+                        plan = plan_config_restore(manifest, blobs)
+                    except Exception as e:  # noqa: BLE001
+                        manifest, plan, err = None, [], f"This config backup's list of files is damaged ({e}) — try an older backup."
         self.call_from_thread(self._cfgbak_show_plan, arch, manifest, plan, err)
 
     def _cfgbak_show_plan(self, arch: dict, manifest: dict | None, plan: list[dict], err: str) -> None:
@@ -42815,6 +43122,12 @@ class BackupManagerApp(App):
                 return "Port and days must be numbers."
             if not re.match(r"^\d+(\.\d+)?$", v.get("anomaly_factor", "5").strip()) or float(v["anomaly_factor"]) < 2:
                 return "'Far more' is a number, at least 2."
+            # (no encryption + a login to a server elsewhere: the password would cross the network readable — refused
+            # when sending, so said here, where it can be put right)
+            if v.get("smtp_security") not in ("ssl", "starttls") and v.get("smtp_user", "").strip() and \
+                    v.get("smtp_host", "").strip() and not smtp_host_is_local(v["smtp_host"]):
+                return ("Email: with Security 'None' your mail login would cross the network unencrypted — choose "
+                        "STARTTLS or SSL (or a mail relay on this computer).")
             return None
 
         def go(v: dict | None) -> None:
@@ -44567,11 +44880,12 @@ class BackupManagerApp(App):
             return
         t.clear()
         for r in rows:
-            flag = "❌" if r["ok"] is False or any("FAILING" in i or "critical" in i for i in r["issues"]) else \
-                ("⚠️" if r["issues"] else ("✅" if r["ok"] else "○"))
+            issues = r.get("issues") or []
+            flag = "❌" if r.get("ok") is False or any("FAILING" in i or "critical" in i for i in issues) else \
+                ("⚠️" if issues else ("✅" if r.get("ok") else "○"))
             r["flag"] = flag
             t.add_row(flag, r["dev"], (r.get("model") or "")[:30], r.get("temp", ""), r.get("hours", ""),
-                      (r.get("last_test") or "—")[:40], ", ".join(r["issues"]) or r.get("note") or "—")
+                      (r.get("last_test") or "—")[:40], ", ".join(issues) or r.get("note") or "—")
         sc.clear()
         for x in scrubs:
             sc.add_row("❌" if x["problem"] else ("✅" if x["schedule"] else "⚠️"), x["kind"], x["name"],
@@ -54660,6 +54974,9 @@ class BackupManagerApp(App):
     def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
         name = sanitize_slug(v.get("name") or (existing or {}).get("name", ""))
+        if not existing and len(name) > 100:   # (its script, unit and log names add ~40: too long crashed the save)
+            self._result("Job name", False, "That name is too long — 100 characters at most.")
+            return
         sources = list(v["source"])
         source = sources[0]
         repo = v["repo"].strip()

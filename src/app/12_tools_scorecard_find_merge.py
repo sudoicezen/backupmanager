@@ -79,11 +79,12 @@
             return
         t.clear()
         for r in rows:
-            flag = "❌" if r["ok"] is False or any("FAILING" in i or "critical" in i for i in r["issues"]) else \
-                ("⚠️" if r["issues"] else ("✅" if r["ok"] else "○"))
+            issues = r.get("issues") or []
+            flag = "❌" if r.get("ok") is False or any("FAILING" in i or "critical" in i for i in issues) else \
+                ("⚠️" if issues else ("✅" if r.get("ok") else "○"))
             r["flag"] = flag
             t.add_row(flag, r["dev"], (r.get("model") or "")[:30], r.get("temp", ""), r.get("hours", ""),
-                      (r.get("last_test") or "—")[:40], ", ".join(r["issues"]) or r.get("note") or "—")
+                      (r.get("last_test") or "—")[:40], ", ".join(issues) or r.get("note") or "—")
         sc.clear()
         for x in scrubs:
             sc.add_row("❌" if x["problem"] else ("✅" if x["schedule"] else "⚠️"), x["kind"], x["name"],

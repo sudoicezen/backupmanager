@@ -78,6 +78,8 @@
         self.query_one("#tu-notes", TextArea).load_text(self._tu_notes_text(r) if r else "")
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if not self.screen_stack:      # (the app is closing: a late highlight has nothing left to show in)
+            return
         if event.data_table.id == "tu-table":
             self._tu_show_notes()
         elif event.data_table.id == "remotes-table":

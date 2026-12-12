@@ -4,6 +4,16 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.201
+
+- **tar backups: files with accents or unusual characters are found and checked.** tar lists such names in an
+  escaped form (`M\303\274ller` for Müller). The backup browser, "Find a File in Any Backup" and restore drills
+  used them like that, so an accented file was never found and a drill could "fail" on one.
+  Restoring one file from a tar backup now passes its real name to tar as it is (`--no-unquote`, and `--` so a
+  name starting with `-` is never read as an option).
+- **Closing the app can't raise an error from the Tool Updates page.** A table highlight arriving as the app
+  closed looked for a screen that was already gone. Seen once in CI on Python 3.10.
+
 ### 2026.12.10.200
 
 - **A two-way sync tells you when a file was changed on both sides.** rclone keeps both copies (one gets a new

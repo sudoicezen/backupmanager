@@ -924,3 +924,37 @@ def test_sync_says_about_conflicts_and_links_left_out(tmp_path):
     assert "```\nphotos/latest\n```" in d, d                                          # (names as typed)
     assert "link(s) left out" not in run("aaaaaaaaaaaaaaaa")                         # (once a week…)
     assert "link(s) left out" in run("bbbbbbbbbbbbbbbb")                             # (…per destination)
+
+
+def test_tar_names_with_accents_and_odd_characters_are_read_back(tmp_path):
+    """Test campaign, 2026-12-11: tar lists odd names escaped (\\303\\274 for ü, \\t, \\\\) — the backup browser, Find a
+    File and restore drills used them as they were: accented files never found, drills "failing" on them. Real tar."""
+    d = tmp_path / "d"
+    d.mkdir()
+    for n in ("Fotos-Müller.jpg", "tab\tx", "back\\slash", "plain.txt"):
+        (d / n).write_text("x")
+    subprocess.run(["tar", "-cf", str(tmp_path / "a.tar"), "-C", str(tmp_path), "d"], check=True, timeout=30)
+    out = subprocess.run(["tar", "--quoting-style=escape", "-tf", str(tmp_path / "a.tar")], capture_output=True,
+                         text=True, timeout=30, env={**os.environ, "LC_ALL": "C"}).stdout
+    names = {BM.tar_unescape(x) for x in out.splitlines()}
+    assert {"d/Fotos-Müller.jpg", "d/tab\tx", "d/back\\slash", "d/plain.txt"} <= names, names
+
+
+def test_tar_restore_of_a_name_with_a_backslash(tmp_path):
+    """Review of .201: names are now decoded when listed — and tar decodes names given to it AGAIN (--unquote), so
+    "a\\nb" (a backslash and n) couldn't be restored. The app's own restore command, a real archive."""
+    d = tmp_path / "src" / "d"
+    d.mkdir(parents=True)
+    (d / "a\\nb").write_text("1")
+    (d / "Müller.jpg").write_text("2")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["tar", "-cf", str(repo / "x.tar"), "-C", str(tmp_path / "src"), "d"], check=True, timeout=30)
+    ctx = {"kind": "tar", "repo": str(repo), "tar_base": str(tmp_path / "src"), "pass_file": ""}
+    out = tmp_path / "out"
+    for name in ("a\\nb", "Müller.jpg"):
+        cmd, env = BM.snap_restore_cmd(ctx, {"id": "x.tar"}, str(tmp_path / "src" / "d" / name), str(out), False)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+    got = out / str(tmp_path / "src").lstrip("/") / "d"
+    assert (got / "a\\nb").read_text() == "1" and (got / "Müller.jpg").read_text() == "2"

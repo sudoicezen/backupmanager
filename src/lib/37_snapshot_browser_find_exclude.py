@@ -172,7 +172,8 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
                 entries.append(("/" + it.get("path", "").lstrip("/"), "dir" if t == "d" else "link" if t == "l" else "file",
                                 int(it.get("size") or 0), str(it.get("mtime", ""))[:16].replace("T", " ")))
         else:  # tar: read the whole archive once (it has no index)
-            res = subprocess.run(["sh", "-c", _tar_pipeline(ctx, snap["id"]) + " | tar -tvf -"], capture_output=True,
+            res = subprocess.run(["sh", "-c", _tar_pipeline(ctx, snap["id"]) + " | tar --quoting-style=escape -tvf -"],
+                                 capture_output=True,
                                  text=True, env=_ctx_env(ctx), timeout=7200)
             if res.returncode != 0 and not res.stdout:
                 return [], res.stderr
@@ -180,7 +181,8 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
             for line in res.stdout.splitlines():
                 m = re.match(r"^(\S)\S*\s+\S+\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)\s+(.*)$", line)
                 if m:
-                    raw.append((m.group(4).split(" -> ")[0].split(" link to ")[0], m.group(1), m.group(2), m.group(3)))
+                    raw.append((tar_unescape(m.group(4).split(" -> ")[0].split(" link to ")[0]), m.group(1), m.group(2),
+                                m.group(3)))
             # where this archive's paths start: worked out from the archive itself (the job's folders may have
             # changed since it was made — one folder is stored as <name>/…, several by their full path)
             base = tar_archive_base([r[0] for r in raw], ctx.get("sources") or [], ctx.get("tar_base", "/"))
@@ -194,6 +196,32 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
     if key in _TAR_BASES:
         ctx.setdefault("tar_bases", {})[snap["id"]] = _TAR_BASES[key]
     return tree.get(path.rstrip("/") or "/", []), ""
+
+
+def tar_unescape(name: str) -> str:
+    """A name as tar lists it (its "escape" quoting: \\303\\274 for ü, \\n, \\\\) back to the real name — escaped, a
+    drill compared the wrong name and Find a File never matched an accented one."""
+    if "\\" not in name:
+        return name
+    simple = {"n": b"\n", "t": b"\t", "\\": b"\\", "a": b"\a", "b": b"\b", "f": b"\f", "r": b"\r", "v": b"\v",
+              "?": b"\x7f"}
+    out, i, raw = bytearray(), 0, name.encode("utf-8", "surrogateescape")
+    while i < len(raw):
+        c = raw[i:i + 1]
+        if c == b"\\" and i + 1 < len(raw):
+            nxt = raw[i + 1:i + 4]
+            if re.fullmatch(rb"[0-7]{3}", nxt):
+                out.append(int(nxt, 8))
+                i += 4
+                continue
+            ch = chr(raw[i + 1])
+            if ch in simple:
+                out += simple[ch]
+                i += 2
+                continue
+        out += c
+        i += 1
+    return out.decode("utf-8", "surrogateescape")
 
 
 # --- 🔎 Find a file in any backup ---

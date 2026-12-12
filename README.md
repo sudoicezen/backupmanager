@@ -502,6 +502,16 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.201
+
+- **tar backups: files with accents or unusual characters are found and checked.** tar lists such names in an
+  escaped form (`M\303\274ller` for Müller). The backup browser, "Find a File in Any Backup" and restore drills
+  used them like that, so an accented file was never found and a drill could "fail" on one.
+  Restoring one file from a tar backup now passes its real name to tar as it is (`--no-unquote`, and `--` so a
+  name starting with `-` is never read as an option).
+- **Closing the app can't raise an error from the Tool Updates page.** A table highlight arriving as the app
+  closed looked for a screen that was already gone. Seen once in CI on Python 3.10.
+
 ### 2026.12.10.200
 
 - **A two-way sync tells you when a file was changed on both sides.** rclone keeps both copies (one gets a new
@@ -561,33 +571,6 @@ Root-job and disk fixes from the test campaign.
   The drive's own name is checked right before writing, and `dd` writes by that name and never creates a file
   when the drive is gone. That's only when the name comes from the hardware: one from an LVM or RAID label on the
   drive is erased by the wipe itself.
-
-### 2026.12.10.196
-
-Add-on fixes from the test campaign.
-- **Restoring a stack that's stopped or removed brings its database back too.** The restore used to match
-  database dumps and folders to the stack's running containers only. With the stack down, the dump wasn't loaded,
-  so the app started with an empty database, and folders outside the stack's own weren't restored. Both are now
-  read from its compose files (this needs Docker Compose; podman-compose still goes by what's running).
-- **A new container's settings keep a `$` as typed.** "Run a new container" as a stack wrote its .env file
-  unquoted, so compose changed a password with `$` in it before the container saw it. Checked with real compose.
-- **A new stack never replaces an existing .env file** in the folder you pick.
-- **A stack restore never puts back `/`, your home folder, a folder above the stack's own, or system folders**,
-  even when a container mounts one (a file browser, a monitor). Restoring overwrites what's there, and those
-  folders are only borrowed. Read-only mounts are left out too. A folder it uses that's missing (a rebuilt
-  computer) is restored, not skipped. If its compose files can't be read, the confirmation says so: restore its
-  folder first, then run the restore again.
-- **A stopped database is given time to start** before its dump is loaded. Postgres is asked until it answers,
-  instead of a fixed 15 seconds that loaded nothing on a slow computer.
-- **"Switch over to compose" only removes the container once its stack was really written.** A container's
-  settings, passwords included, live only in it.
-- **Restic: a lock from this computer whose run is gone no longer holds up the next backup.** This is restic's
-  own rule for a stale lock: before, the backup could wait 10 minutes and fail. Another computer's lock is still
-  never touched.
-  (The settings format stays 19: existing restic jobs get this the next time they're saved. A third "write your
-  job files again" in a row isn't worth it for this, because without it a stale lock still clears after 30 minutes.)
-- **No more freezes from the Immich add-on.** "Set up a new Immich" and "How to put Immich back" looked for
-  Immich on the screen's thread, which could freeze the app while docker answered.
 <!-- recent-changes:end -->
 
 ## License

@@ -139,7 +139,9 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
         dest = base if original else os.path.join(target, base.lstrip("/"))
         keep = " --skip-old-files" if overwrite == "never" else ""   # (--keep-old-files would count each one as an error)
         return ["sh", "-c", f"mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
-                f" | tar -x{keep} -C {q(dest)} -f -" + (f" {q(member)}" if member else "")], env
+                # (--no-unquote: the name is the real one, as listed and decoded — tar would decode a \\n in it again;
+                # -- : a name starting with - is never read as an option)
+                f" | tar -x{keep} --no-unquote -C {q(dest)} -f -" + (f" -- {q(member)}" if member else "")], env
     raise ValueError(kind)
 
 

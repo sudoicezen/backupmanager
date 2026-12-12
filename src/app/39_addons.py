@@ -164,8 +164,7 @@
             return []
         fn = spec.get("row_actions")
         acts = plugin_call(types.SimpleNamespace(f=fn, __file__=key), "f", r, default=[]) if callable(fn) else []
-        return [(str(label), self._addon_guard(key, f)) for label, f in acts if callable(f)] \
-            if isinstance(acts, (list, tuple)) else []
+        return self._addon_items(key, acts)      # (checked, escaped, guarded — a bad answer never crashes the app)
 
     def _handle_addon_button(self, bid: str) -> bool:
         if bid == "btn-addon-actions":

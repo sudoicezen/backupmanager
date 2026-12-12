@@ -8807,3 +8807,58 @@ def test_uninstall_never_deletes_your_own_units_named_like_ours():
     finally:
         for f in mine + [ours]:
             f.unlink(missing_ok=True)
+
+
+def test_docker_labels_keep_every_compose_file_and_jobs_take_folders(tmp_path):
+    """Test campaign, 2026-12-11: docker ps gives labels as one "k=v,…" string, and compose's list of config files is
+    itself comma-separated — the override file was cut off, so Up / Update / restore ran without it (its volumes too).
+    And a backup job of single files (compose.yml, .env) failed at every run: the shared source check refuses files."""
+    import types
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    lab = cc._labels_from_string("com.docker.compose.project=s,com.docker.compose.project.config_files="
+                                 "/srv/s/compose.yml,/srv/s/a=b/compose.override.yml,com.docker.compose.service=web")
+    assert lab["com.docker.compose.project.config_files"] == "/srv/s/compose.yml,/srv/s/a=b/compose.override.yml"
+    assert lab["com.docker.compose.service"] == "web"
+    f = tmp_path / "compose.yml"
+    f.write_text("services: {}\n")
+    assert "is a file" in (BM.sources_problem([str(f)]) or "")
+    assert BM.sources_problem([str(tmp_path)]) is None
+
+
+def test_db_restore_applies_the_search_path_fix_and_counts_errors(tmp_path):
+    """Test campaign, 2026-12-11: the app's database restores loaded Postgres dumps without Immich's required
+    search_path fix, ran on past every error, and said "restored" — a partly loaded database. Now the fix is applied
+    and any error other than "role already exists" fails it. A stand-in docker that is psql."""
+    import gzip
+    import subprocess
+    dump = tmp_path / "d.sql.gz"
+    dump.write_bytes(gzip.compress(b"SELECT pg_catalog.set_config('search_path', '', false);\nCREATE TABLE x();\n"))
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    seen = tmp_path / "seen.sql"
+    (fake / "docker").write_text(f'#!/bin/sh\ncat > {seen}\nprintf "%s\\n" "$FAKE_OUT" >&2\n')
+    (fake / "docker").chmod(0o755)
+    cmd = BM.db_load_bash(["docker"], "pg", "postgres", "postgres", str(dump))
+
+    def run(out: str) -> int:
+        return subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=30,
+                              env={**BM.os.environ, "PATH": f"{fake}:{BM.os.environ['PATH']}", "FAKE_OUT": out}).returncode
+    assert run('ERROR:  role "postgres" already exists') == 0                  # (a whole-server dump: fine)
+    assert "'public, pg_catalog', true" in seen.read_text()                   # (the fix went in)
+    assert run("ERROR:  type \"earth\" does not exist") != 0                   # (a real error: never "restored")
+
+
+def test_plugin_mistakes_never_stop_the_app_and_safe_mode(monkeypatch):
+    """Test campaign, 2026-12-11: an unapproved file whose PLUGIN can't be read crashed "Your Own Plugins"; a plugin
+    calling sys.exit() closed the app; an add-on page's row_actions of the wrong shape crashed it. And there was no
+    way in when a plugin broke the start: --no-plugins / BM_NO_PLUGINS=1."""
+    assert "error" in BM.plugin_meta("PLUGIN = {[1]: 2}\n")
+    assert "error" in BM.plugin_meta("PLUGIN = {'t': " + "-" * 200000 + "1}\n")
+    assert "error" in BM.plugin_meta("x" * 1_000_001)
+    import types
+    m = types.SimpleNamespace(f=lambda: (_ for _ in ()).throw(SystemExit(3)), __file__="bad.py")
+    assert BM.plugin_call(m, "f", default="caught") == "caught"
+    monkeypatch.setenv("BM_NO_PLUGINS", "1")
+    assert "off for this start" in " ".join(BM.load_local_plugins({}))

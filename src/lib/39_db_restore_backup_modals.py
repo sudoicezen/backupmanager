@@ -30,13 +30,25 @@ def dumps_on_disk(step: dict) -> list[Path]:
         return []
 
 
+# pg_dump(all) empties search_path in the dump; Postgres extensions some apps use (Immich's earthdistance) then can't
+# be found while loading it — Immich's own restore steps put it back like this (docs.immich.app › Backup and Restore)
+PG_SEARCH_PATH_FIX = ("s/SELECT pg_catalog.set_config('search_path', '', false);/"
+                      "SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true);/g")
+
+
 def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: str) -> str:
-    """Bash that loads a .sql.gz dump into a running database container."""
+    """Bash that loads a .sql.gz dump into a running database container. Postgres: the search_path fix first; it
+    runs on past errors (a whole-server dump re-creates roles that exist — those are fine) but every OTHER error is
+    counted, and any makes it fail: a partly loaded database is never reported as restored."""
     q = shlex.quote
     c = " ".join(q(x) for x in cli)
     if dbtype == "postgres":
-        return (f"gunzip -c {q(dump)} | {c} exec -i {q(container)} psql --username={q(user or 'postgres')} "
-                "--dbname=postgres --quiet --set ON_ERROR_STOP=0")
+        return (f"OUT=$(gunzip -c {q(dump)} | sed {q(PG_SEARCH_PATH_FIX)} | {c} exec -i {q(container)} psql "
+                f"--username={q(user or 'postgres')} --dbname=postgres --quiet --set ON_ERROR_STOP=0 2>&1); RC=$?; "
+                "printf '%s\n' \"$OUT\" | tail -n 30; "
+                "NE=$(printf '%s\n' \"$OUT\" | grep 'ERROR:' | grep -cvE 'role .* already exists|current user cannot be dropped'); "
+                "if [ \"$RC\" -ne 0 ] || [ \"$NE\" -gt 0 ]; then echo \"!!! the database wasn't loaded cleanly ($NE error(s)) - "
+                "see the lines above\"; false; fi")
     if (user or "root") == "root":
         inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot'
     else:

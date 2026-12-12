@@ -272,6 +272,8 @@ def sources_problem(paths: list[str]) -> str | None:
             return f"'{p}' isn't a full path — use one starting with / (or ~)."
         if is_rclone_remote(p):
             return f"'{p}' is a remote; back-up sources must be local folders (mount the remote first)."
+        if os.path.isfile(os.path.expanduser(p)):    # (the scripts take folders: a file made every run fail)
+            return f"'{p}' is a file — backups take folders: add the folder it's in."
     for a in paths:
         for b in paths:
             if a != b and (b.rstrip("/") + "/").startswith(a.rstrip("/") + "/"):
@@ -486,6 +488,12 @@ require_source
 OK_REPOS=()
 FAILED_REPOS=()
 NOTES=""
+# (every source empty but for its .sync marker — deleted by mistake, or by ransomware: the backup is still made, but
+# old {kind_word} are NOT thinned this run — keeping only the last few would push out every good copy)
+SRC_EMPTY=1
+for S in "${{SOURCE_DIRS[@]}}"; do
+    [[ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name "{CRUMB_NAME}" -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0
+done
 for (( i = 0; i < N_REPOS; i++ )); do
     use_repo "$i"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
@@ -517,7 +525,10 @@ for (( i = 0; i < N_REPOS; i++ )); do
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'Number of files: [0-9]+' | tail -n 1 | grep -oE '[0-9]+')
 {size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
-    if ! prune_current; then
+    if [[ "$SRC_EMPTY" == 1 ]]; then
+        log_line "WARNING: the source has no files left (only its .sync marker) - old {kind_word} on $TARGET_NAME were kept, not thinned"
+        NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old {kind_word} were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
+    elif ! prune_current; then
         log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
         NOTES+=$'\n'"⚠️ $TARGET_NAME: old {kind_word} weren't removed (retention failed) - it keeps growing until that's fixed"
     fi

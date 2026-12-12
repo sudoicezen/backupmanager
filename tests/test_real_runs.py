@@ -543,3 +543,30 @@ def test_tar_archives_are_private(home):
     _run(next(BM.SCRIPTS_DIR.glob("tar-backup-home*.sh")))
     archives = [p for p in dest.iterdir() if ".tar" in p.name]
     assert archives and all((p.stat().st_mode & 0o077) == 0 for p in archives), [oct(p.stat().st_mode) for p in archives]
+
+
+def test_tar_emptied_source_never_pushes_out_the_good_archives(home):
+    """Test campaign, 2026-12-11: with keep_last=2, two runs after the source was emptied (only its .sync left) left
+    only two empty archives — every good copy pruned, each run ✅. Now old archives are kept while the source is
+    empty, and the run says so."""
+    import time
+    tmp_path, src, pw = home
+    dest = tmp_path / "arch-empty"
+    dest.mkdir()
+    BM.ensure_sync_marker(str(dest))
+    job = _job(tmp_path, src, pw, repo=str(dest), engine="tar", tar_encrypt=False, keep_last=2)
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    script = next(BM.SCRIPTS_DIR.glob("tar-backup-home*.sh"))
+    for _ in range(2):
+        _run(script)
+        time.sleep(1.1)
+    good = sorted(p.name for p in dest.iterdir() if ".tar" in p.name)
+    for p in list(src.iterdir()):
+        if p.name not in (".sync", BM.CRUMB_NAME):
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+    for _ in range(2):
+        r = _run(script)
+        time.sleep(1.1)
+    now = sorted(p.name for p in dest.iterdir() if ".tar" in p.name)
+    assert all(g in now for g in good), (good, now)
+    assert "EMPTY" in r.stdout or "kept" in (r.stdout + r.stderr), r.stdout[-600:]

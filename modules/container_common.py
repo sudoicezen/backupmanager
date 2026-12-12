@@ -88,7 +88,7 @@ class Engine:
             name = names[0] if isinstance(names, list) and names else (names or c.get("Name") or "")
             labels = c.get("Labels") or {}
             if isinstance(labels, str):
-                labels = dict(kv.split("=", 1) for kv in labels.split(",") if "=" in kv)
+                labels = _labels_from_string(labels)
             ports = c.get("Ports") or ""
             if isinstance(ports, list):
                 ports = ", ".join(f"{p.get('host_port', '')}->{p.get('container_port', '')}/{p.get('protocol', 'tcp')}"
@@ -266,6 +266,23 @@ def compose_from_inspect(info: dict, img: dict) -> tuple[str, str]:
         y.append("volumes:\n" + "\n".join(f"  {q(n)}:\n    external: true    # the existing volume, data and all"
                                           for n in sorted(set(named))))
     return "\n".join(y) + "\n", "".join(_env_line(e) + "\n" for e in env)
+
+
+def _labels_from_string(text: str) -> dict:
+    """docker ps gives labels as one "k=v,k2=v2" string — and a value may hold commas itself: compose's list of
+    config files ("a.yml,a.override.yml") was cut after the first, so ▶ Up / Update / restore ran without the
+    override (its volumes, ports, env — an app could come back on empty data). A piece that isn't "key=" is the
+    previous value going on."""
+    out: dict = {}
+    last = None
+    for part in text.split(","):
+        m = re.match(r"^([A-Za-z][A-Za-z0-9_.\-/]*)=(.*)$", part, re.S)
+        if m:
+            last = m.group(1)
+            out[last] = m.group(2)
+        elif last is not None:
+            out[last] += "," + part
+    return out
 
 
 def _env_line(e: str) -> str:
@@ -2224,8 +2241,11 @@ echo ">>> ✅ Restored {name} — start its containers again."
                                                     "finds them).[/dim]"})
 
         def validate(v) -> str | None:
-            if v["how"].startswith("sync") and v["what"] == "files":
-                return "Sync jobs copy folders — pick a folder above, or a tarball / backup job for just the files."
+            # (backup jobs and syncs take folders: a job of single files failed at every run, and adding them to an
+            # existing job broke that whole job)
+            if v["what"] == "files" and v["how"] != "tar":
+                return ("Backup jobs and syncs take folders — pick the stack's folder above, or a 📦 tarball now for "
+                        "just the files.")
             return None
 
         def go(v) -> None:

@@ -502,6 +502,30 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.191
+
+**More fixes from the test campaign.** Existing jobs' files are written again once (🩺 Setup Doctor asks at
+start-up): borg, kopia and tar scripts changed.
+- **An emptied source no longer pushes out the good copies** (tar, borg, kopia). With only its .sync marker left,
+  deleted by mistake or by ransomware, each run used to thin old archives as usual. With "keep the last 5", five
+  runs left nothing good. Now old ones are kept while the source is empty, and the run says so loudly. Checked with
+  real tar runs.
+- **Docker:**
+  - "Only the compose file(s) + .env" can go into a 📦 tarball, but no longer into a backup job or sync. A job of
+    single files failed at every run, and adding them to an existing job broke that whole job. Every job editor now
+    refuses a file and asks for its folder.
+  - **Compose override files are kept.** Docker gives a container's labels as one "k=v,k=v" string, and compose's
+    own list of files is comma-separated too. The override was cut off, so ▶ Up, ⬆ Update and restoring a stack
+    ran without it: its volumes, ports and settings. An app could come back on empty data.
+- **Database restores (Postgres) are done the way Immich's docs say, and checked.**
+  - The search_path fix is applied before loading (without it, Immich's extensions fail to load).
+  - Any error other than "role already exists" now fails the restore. It used to run on past every error and say
+    "restored" over a partly loaded database.
+- **Add-ons:**
+  - An add-on's mistakes never close the app: sys.exit() in one, a row menu of the wrong shape, or a file in your
+    plugins folder that can't be read (or is over 1 MB).
+  - **`--no-plugins`** (or BM_NO_PLUGINS=1) starts without any add-on, a way in if one breaks the start.
+
 ### 2026.12.10.190
 
 **Sync fixes from the test campaign** (real runs with rclone 1.76 and rsync 3.2). Existing jobs' files, and your
@@ -636,50 +660,6 @@ start-up): sync and tar scripts, and disk health, changed.
   week. It used to never be checked, without a word.
 - **📸 Immich, "only this computer":** if Immich's compose file ever gives its port a different way, the setup
   stops ("nothing was written") rather than starting Immich open to the network.
-
-### 2026.12.10.186
-
-**Easier for someone new to Linux** (the review's ease-of-use findings).
-- **Esc closes windows:** forms, text windows, the folder picker and the "programs needed" window. A form you've
-  typed in asks first ("Press Esc again to close without saving"), so a stray key never loses your typing.
-- **Enter in a text box presses OK.** A form never starts on a tick box, so Enter on the first-backup guide's first
-  step no longer unticks "My whole home folder".
-- **Home page:**
-  - Plain words first: "Back up your files, get them back, and know they're safe", then three steps.
-  - The old "typical first run" pointed to menu entries that no longer exist. It's gone.
-  - The duplicate 🎨 Theme button is gone (it's in the top bar).
-  - The health line tells one story: "all fine" never sits next to a red mark any more. What isn't protected yet
-    is said as such, with where to look.
-- **"↩ Bring Back a Removed Job"** is the new name for "♻ Restore Deleted", which brought back removed *jobs*, not
-  files. It sat next to getting files back, where someone looking for a lost file would pick it. It's now in the
-  Backups overview part of the menu.
-- **Schedules in plain words:** "every day at 1:30" and "Sundays at 3:00", not "*-*-* 01:30:00". The Restic
-  table's headings say "Job" and "Keeps", not "Job Slug" and "Retention (D/W/M)".
-- **First-backup guide:**
-  - Cloud storage without rclone offers to install it right there and keeps your answers. It used to send you to a
-    "🔧 Tools" menu that doesn't exist, and throw your answers away.
-  - The tool it set up is turned on quietly. No "this plugin is off" question right after your first backup.
-- **Small terminals (80x24):** the first-run window's list scrolls, so its buttons stay on the screen.
-- **Esc in a guide asks first:** a step of the first-backup guide, and its password step, always ask before Esc
-  closes them. Closing a step ends the guide, and your earlier answers with it. The folder picker asks too once
-  you've ticked folders.
-- **The home line never says "ran fine"** for a job that hasn't run yet or is switched off.
-- **Removed Jobs:** "↩ Bring Back" on its page too, with a pointer to ♻️ Get a File Back for lost files. Choosing
-  it from ≡ Actions no longer asks "which row?" first: it's a whole-page action.
-- **More schedules in plain words:** "every 6 hours", "every 3 days at 2:00", and jobs whose timer is off.
-
-**Lighter on the computer** (the review's speed findings — they count most on a Raspberry Pi):
-- **The Health page** ran an rclone command on the screen's own thread every second when there were no SSH hosts:
-  now it looks once.
-- **Fewer systemctl calls:**
-  - Each backup job's timer is checked with one call instead of three, each time a page refreshes.
-  - "What's running right now" is asked once every few seconds and shared. The badge, Home and the backup pages
-    each used to ask on their own, every 2–4 seconds.
-- **/etc/os-release is read once,** not about 40 times on every page switch.
-- **Installing an official add-on** that has to be downloaded runs in the background, so the screen doesn't
-  freeze on a slow line.
-- **Live Logs** doesn't follow the whole computer's journal when there are no jobs yet. That was everything else on
-  the computer (sudo's lines too, with their commands), and work in the background for nothing.
 <!-- recent-changes:end -->
 
 ## License

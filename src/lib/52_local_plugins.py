@@ -30,10 +30,14 @@ def escape_markup(text: str) -> str:
 def plugin_meta(text: str) -> dict:
     """The PLUGIN = {...} a plugin file declares — read WITHOUT running it (shown before you approve it)."""
     import ast
+    if len(text) > 1_000_000:      # (a plugin is a small file: a huge one would freeze the app being shown)
+        return {"error": "it's over 1 MB — far bigger than a plugin is"}
     try:
         tree = ast.parse(text)
     except SyntaxError as e:
         return {"error": f"it isn't valid Python (line {e.lineno})"}
+    except (MemoryError, RecursionError, ValueError):
+        return {"error": "it can't be read as Python (too deeply nested)"}
     # (PLUGIN must be set exactly once, at the top level, to plain values — otherwise what's shown here could differ
     # from what runs: a second PLUGIN later in the file would be the one that counts)
     sets = [n for n in ast.walk(tree) if (isinstance(n, ast.Assign) and any(
@@ -45,7 +49,7 @@ def plugin_meta(text: str) -> dict:
         return {"error": "it sets PLUGIN more than once (or not at the top) — what it says it is can't be trusted"}
     try:
         meta = ast.literal_eval(sets[0].value)
-    except ValueError:
+    except (ValueError, TypeError, MemoryError, RecursionError, SyntaxError):
         return {"error": "its PLUGIN = {...} isn't plain values"}
     return meta if isinstance(meta, dict) else {"error": "PLUGIN isn't a {...}"}
 
@@ -105,7 +109,7 @@ def load_local_plugin(state: dict, p: Path) -> tuple[bool, str]:
     mod.bm = sys.modules[__name__]
     try:
         exec(compile(data, str(p), "exec"), mod.__dict__)
-    except Exception as e:  # noqa: BLE001 — a plugin's mistake never stops the app
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — a plugin's mistake never stops the app
         return False, f"it didn't load: {type(e).__name__}: {e}"
     if not isinstance(getattr(mod, "PLUGIN", None), dict):
         return False, "it has no PLUGIN = {...}"
@@ -134,7 +138,10 @@ def _move_official_copies() -> None:
 
 
 def load_local_plugins(state: dict) -> list[str]:
-    """At start-up: every approved plugin whose file is still exactly the one approved. Returns problems."""
+    """At start-up: every approved plugin whose file is still exactly the one approved. Returns problems.
+    BM_NO_PLUGINS=1 (or --no-plugins): none at all — a way in when one of them goes wrong at start-up."""
+    if os.environ.get("BM_NO_PLUGINS") == "1" or "--no-plugins" in sys.argv:
+        return ["Add-ons are off for this start (--no-plugins / BM_NO_PLUGINS=1)."]
     _move_official_copies()
     probs = []
     for p in local_plugin_files():
@@ -174,7 +181,7 @@ def plugin_call(mod, fn: str, *args, default=None):
         return default
     try:
         return f(*args)
-    except Exception as e:  # noqa: BLE001
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — sys.exit() in a plugin never closes the app either
         log_activity("Plugin", f"{getattr(mod, '__file__', '?')}: {fn} failed: {type(e).__name__}: {e}")
         return default
 
@@ -250,7 +257,7 @@ def load_official_plugin(state: dict, pid: str) -> tuple[bool, str]:
     mod.bm = sys.modules[__name__]
     try:
         exec(compile(data, str(p), "exec"), mod.__dict__)
-    except Exception as e:  # noqa: BLE001
+    except (Exception, SystemExit) as e:  # noqa: BLE001
         return False, f"it didn't load: {type(e).__name__}: {e}"
     LOCAL_PLUGINS[f"official:{pid}"] = mod
     return True, ""

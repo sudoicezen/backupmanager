@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.190"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.191"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -16,6 +16,7 @@ CLI_HELP = """backupmanager — command line (the full program: run it without a
   backupmanager.py doctor [--json]     Setup Doctor's findings (exit code 1 if anything is broken)
   backupmanager.py runbook             the recovery runbook as text (markdown)
   backupmanager.py costs               what the cloud copies cost, and a full restore costs and takes
+  backupmanager.py --no-plugins        start without any add-on (if one goes wrong at start-up)
 """
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
@@ -576,7 +577,8 @@ def excl_text(items) -> str:
 #   first on sys.path, before any import).
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
-SETTINGS_FORMAT = 16
+# Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
+SETTINGS_FORMAT = 17
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -12337,6 +12339,8 @@ def sources_problem(paths: list[str]) -> str | None:
             return f"'{p}' isn't a full path — use one starting with / (or ~)."
         if is_rclone_remote(p):
             return f"'{p}' is a remote; back-up sources must be local folders (mount the remote first)."
+        if os.path.isfile(os.path.expanduser(p)):    # (the scripts take folders: a file made every run fail)
+            return f"'{p}' is a file — backups take folders: add the folder it's in."
     for a in paths:
         for b in paths:
             if a != b and (b.rstrip("/") + "/").startswith(a.rstrip("/") + "/"):
@@ -12551,6 +12555,12 @@ require_source
 OK_REPOS=()
 FAILED_REPOS=()
 NOTES=""
+# (every source empty but for its .sync marker — deleted by mistake, or by ransomware: the backup is still made, but
+# old {kind_word} are NOT thinned this run — keeping only the last few would push out every good copy)
+SRC_EMPTY=1
+for S in "${{SOURCE_DIRS[@]}}"; do
+    [[ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name "{CRUMB_NAME}" -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0
+done
 for (( i = 0; i < N_REPOS; i++ )); do
     use_repo "$i"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
@@ -12582,7 +12592,10 @@ for (( i = 0; i < N_REPOS; i++ )); do
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'Number of files: [0-9]+' | tail -n 1 | grep -oE '[0-9]+')
 {size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
-    if ! prune_current; then
+    if [[ "$SRC_EMPTY" == 1 ]]; then
+        log_line "WARNING: the source has no files left (only its .sync marker) - old {kind_word} on $TARGET_NAME were kept, not thinned"
+        NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old {kind_word} were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
+    elif ! prune_current; then
         log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
         NOTES+=$'\n'"⚠️ $TARGET_NAME: old {kind_word} weren't removed (retention failed) - it keeps growing until that's fixed"
     fi
@@ -17268,7 +17281,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "79552f30af5625a4fe00469c0a43ea58e84ded2f80aa0ed10a46559a8af16cac", "requires": [], "view": "",
+                         "sha256": "5f6bafd5ce76555bd8f3297cb18ec273641d68782faf3edae74520db3e303f43", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -28262,13 +28275,25 @@ def dumps_on_disk(step: dict) -> list[Path]:
         return []
 
 
+# pg_dump(all) empties search_path in the dump; Postgres extensions some apps use (Immich's earthdistance) then can't
+# be found while loading it — Immich's own restore steps put it back like this (docs.immich.app › Backup and Restore)
+PG_SEARCH_PATH_FIX = ("s/SELECT pg_catalog.set_config('search_path', '', false);/"
+                      "SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true);/g")
+
+
 def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: str) -> str:
-    """Bash that loads a .sql.gz dump into a running database container."""
+    """Bash that loads a .sql.gz dump into a running database container. Postgres: the search_path fix first; it
+    runs on past errors (a whole-server dump re-creates roles that exist — those are fine) but every OTHER error is
+    counted, and any makes it fail: a partly loaded database is never reported as restored."""
     q = shlex.quote
     c = " ".join(q(x) for x in cli)
     if dbtype == "postgres":
-        return (f"gunzip -c {q(dump)} | {c} exec -i {q(container)} psql --username={q(user or 'postgres')} "
-                "--dbname=postgres --quiet --set ON_ERROR_STOP=0")
+        return (f"OUT=$(gunzip -c {q(dump)} | sed {q(PG_SEARCH_PATH_FIX)} | {c} exec -i {q(container)} psql "
+                f"--username={q(user or 'postgres')} --dbname=postgres --quiet --set ON_ERROR_STOP=0 2>&1); RC=$?; "
+                "printf '%s\n' \"$OUT\" | tail -n 30; "
+                "NE=$(printf '%s\n' \"$OUT\" | grep 'ERROR:' | grep -cvE 'role .* already exists|current user cannot be dropped'); "
+                "if [ \"$RC\" -ne 0 ] || [ \"$NE\" -gt 0 ]; then echo \"!!! the database wasn't loaded cleanly ($NE error(s)) - "
+                "see the lines above\"; false; fi")
     if (user or "root") == "root":
         inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot'
     else:
@@ -34959,10 +34984,14 @@ def escape_markup(text: str) -> str:
 def plugin_meta(text: str) -> dict:
     """The PLUGIN = {...} a plugin file declares — read WITHOUT running it (shown before you approve it)."""
     import ast
+    if len(text) > 1_000_000:      # (a plugin is a small file: a huge one would freeze the app being shown)
+        return {"error": "it's over 1 MB — far bigger than a plugin is"}
     try:
         tree = ast.parse(text)
     except SyntaxError as e:
         return {"error": f"it isn't valid Python (line {e.lineno})"}
+    except (MemoryError, RecursionError, ValueError):
+        return {"error": "it can't be read as Python (too deeply nested)"}
     # (PLUGIN must be set exactly once, at the top level, to plain values — otherwise what's shown here could differ
     # from what runs: a second PLUGIN later in the file would be the one that counts)
     sets = [n for n in ast.walk(tree) if (isinstance(n, ast.Assign) and any(
@@ -34974,7 +35003,7 @@ def plugin_meta(text: str) -> dict:
         return {"error": "it sets PLUGIN more than once (or not at the top) — what it says it is can't be trusted"}
     try:
         meta = ast.literal_eval(sets[0].value)
-    except ValueError:
+    except (ValueError, TypeError, MemoryError, RecursionError, SyntaxError):
         return {"error": "its PLUGIN = {...} isn't plain values"}
     return meta if isinstance(meta, dict) else {"error": "PLUGIN isn't a {...}"}
 
@@ -35034,7 +35063,7 @@ def load_local_plugin(state: dict, p: Path) -> tuple[bool, str]:
     mod.bm = sys.modules[__name__]
     try:
         exec(compile(data, str(p), "exec"), mod.__dict__)
-    except Exception as e:  # noqa: BLE001 — a plugin's mistake never stops the app
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — a plugin's mistake never stops the app
         return False, f"it didn't load: {type(e).__name__}: {e}"
     if not isinstance(getattr(mod, "PLUGIN", None), dict):
         return False, "it has no PLUGIN = {...}"
@@ -35063,7 +35092,10 @@ def _move_official_copies() -> None:
 
 
 def load_local_plugins(state: dict) -> list[str]:
-    """At start-up: every approved plugin whose file is still exactly the one approved. Returns problems."""
+    """At start-up: every approved plugin whose file is still exactly the one approved. Returns problems.
+    BM_NO_PLUGINS=1 (or --no-plugins): none at all — a way in when one of them goes wrong at start-up."""
+    if os.environ.get("BM_NO_PLUGINS") == "1" or "--no-plugins" in sys.argv:
+        return ["Add-ons are off for this start (--no-plugins / BM_NO_PLUGINS=1)."]
     _move_official_copies()
     probs = []
     for p in local_plugin_files():
@@ -35103,7 +35135,7 @@ def plugin_call(mod, fn: str, *args, default=None):
         return default
     try:
         return f(*args)
-    except Exception as e:  # noqa: BLE001
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — sys.exit() in a plugin never closes the app either
         log_activity("Plugin", f"{getattr(mod, '__file__', '?')}: {fn} failed: {type(e).__name__}: {e}")
         return default
 
@@ -35179,7 +35211,7 @@ def load_official_plugin(state: dict, pid: str) -> tuple[bool, str]:
     mod.bm = sys.modules[__name__]
     try:
         exec(compile(data, str(p), "exec"), mod.__dict__)
-    except Exception as e:  # noqa: BLE001
+    except (Exception, SystemExit) as e:  # noqa: BLE001
         return False, f"it didn't load: {type(e).__name__}: {e}"
     LOCAL_PLUGINS[f"official:{pid}"] = mod
     return True, ""
@@ -61315,8 +61347,7 @@ class BackupManagerApp(App):
             return []
         fn = spec.get("row_actions")
         acts = plugin_call(types.SimpleNamespace(f=fn, __file__=key), "f", r, default=[]) if callable(fn) else []
-        return [(str(label), self._addon_guard(key, f)) for label, f in acts if callable(f)] \
-            if isinstance(acts, (list, tuple)) else []
+        return self._addon_items(key, acts)      # (checked, escaped, guarded — a bad answer never crashes the app)
 
     def _handle_addon_button(self, bid: str) -> bool:
         if bid == "btn-addon-actions":

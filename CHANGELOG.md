@@ -4,6 +4,30 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.191
+
+**More fixes from the test campaign.** Existing jobs' files are written again once (🩺 Setup Doctor asks at
+start-up): borg, kopia and tar scripts changed.
+- **An emptied source no longer pushes out the good copies** (tar, borg, kopia). With only its .sync marker left,
+  deleted by mistake or by ransomware, each run used to thin old archives as usual. With "keep the last 5", five
+  runs left nothing good. Now old ones are kept while the source is empty, and the run says so loudly. Checked with
+  real tar runs.
+- **Docker:**
+  - "Only the compose file(s) + .env" can go into a 📦 tarball, but no longer into a backup job or sync. A job of
+    single files failed at every run, and adding them to an existing job broke that whole job. Every job editor now
+    refuses a file and asks for its folder.
+  - **Compose override files are kept.** Docker gives a container's labels as one "k=v,k=v" string, and compose's
+    own list of files is comma-separated too. The override was cut off, so ▶ Up, ⬆ Update and restoring a stack
+    ran without it: its volumes, ports and settings. An app could come back on empty data.
+- **Database restores (Postgres) are done the way Immich's docs say, and checked.**
+  - The search_path fix is applied before loading (without it, Immich's extensions fail to load).
+  - Any error other than "role already exists" now fails the restore. It used to run on past every error and say
+    "restored" over a partly loaded database.
+- **Add-ons:**
+  - An add-on's mistakes never close the app: sys.exit() in one, a row menu of the wrong shape, or a file in your
+    plugins folder that can't be read (or is over 1 MB).
+  - **`--no-plugins`** (or BM_NO_PLUGINS=1) starts without any add-on, a way in if one breaks the start.
+
 ### 2026.12.10.190
 
 **Sync fixes from the test campaign** (real runs with rclone 1.76 and rsync 3.2). Existing jobs' files, and your

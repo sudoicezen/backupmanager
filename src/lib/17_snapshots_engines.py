@@ -978,8 +978,9 @@ backup_current() {{
             | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET.partial" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
+        # (the writing side's errors — a read-only or full disk — in the run's log: the reason shown, not a bare "failed")
         tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
-            | $COMPRESS_CMD | encrypt_stream > "$TARGET.partial"
+            | {{ $COMPRESS_CMD; }} 2>>"$RUN_LOG" | {{ encrypt_stream > "$TARGET.partial"; }} 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     fi
     cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"   # (unreadable files: named after the run, like restic / borg)
@@ -988,6 +989,7 @@ backup_current() {{
     for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
     # GNU tar: 1 = some files changed while being archived (archive still usable), 2 = fatal
     if (( TAR_RC > 1 || PIPE_FAIL )); then
+        log_line "ERROR: the archive couldn't be made (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — is the destination full or read-only?"
         if is_remote; then rclone deletefile "$TARGET.partial" >/dev/null 2>&1; else rm -f "$TARGET.partial"; fi
         return 1
     fi
@@ -996,7 +998,9 @@ backup_current() {{
     if is_remote; then
         rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 || {{ log_line "couldn't rename $TARGET.partial"; return 1; }}
     else
-        bm_flush "$TARGET.partial"; mv "$TARGET.partial" "$TARGET"
+        # (a disk that fills up at the last moment: never "created" for an archive that isn't there)
+        bm_flush "$TARGET.partial"
+        mv -- "$TARGET.partial" "$TARGET" 2>>"$RUN_LOG" || {{ log_line "ERROR: couldn't rename $TARGET.partial"; rm -f -- "$TARGET.partial"; return 1; }}
     fi
     [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
     BACKUP_NOTE="created $NAME"

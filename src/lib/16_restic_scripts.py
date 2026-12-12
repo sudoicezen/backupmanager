@@ -297,9 +297,25 @@ use_repo() {{
 # Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
 # or the "does not exist" message on older versions). Any other failure (wrong password,
 # network down) must surface as an error instead of attempting 'restic init'.
+bm_locks_ours_and_old() {{
+    local id ids
+    ids=$(restic --no-lock list locks 2>/dev/null) || return 1
+    [[ -n "$ids" ]] && command -v python3 >/dev/null || return 1
+    for id in $ids; do
+        restic --no-lock cat lock "$id" 2>/dev/null | python3 -c '
+import datetime, json, re, socket, sys
+j = json.load(sys.stdin)
+t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00"))
+old = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() > 1800
+sys.exit(0 if old and j.get("hostname") == socket.gethostname() else 1)' || return 1
+    done
+    return 0
+}}
+
+
 ensure_repo() {{
     local MODE="$1" CHECK RC
-    CHECK=$(restic cat config 2>&1 >/dev/null)
+    CHECK=$(restic --no-lock cat config 2>&1 >/dev/null)   # (only looking: a leftover lock never says "can't open")
     RC=$?
     (( RC == 0 )) && return 0
     if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
@@ -397,7 +413,7 @@ if [[ "$1" == "--prune-only" ]]; then
         PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
         PRC=0
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRC=1
+            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRC=1
         done
         (( PRC )) && RC_ALL=1 || touch "$PF"     # (pruned now: the weekly one starts counting from here)
     done
@@ -443,7 +459,12 @@ RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
 for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
     [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
+HOLD_PRUNE=0   # (many files gone: no destination removes anything this run — see below)
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+    # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it
+    # (unplugged, can't open, switched off) leaves it cleared, so the next copy catches up on everything)
+    CPOK="$LOG_DIR/.{slug}.copied.$(printf '%s>%s' "${{REPOS[0]}}" "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
+    CP_WAS=0; [[ -f "$CPOK" ]] && CP_WAS=1; rm -f "$CPOK"
     if [[ "${{ENABLED[$i]:-1}}" != 1 ]]; then
         log_line "Skipping ${{REPOS[$i]}} — switched off (backupmanager › ✏️ Edit)"
         continue
@@ -461,6 +482,14 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     if ! ensure_repo; then
         FAILED_REPOS+=("${{REPOS[$i]}} - can't open it: $(bm_why "$RUN_LOG" "$SEG")")
         continue
+    fi
+    # a lock left by a run that was killed (power cut, reboot): older restic let it block every backup from then on.
+    # restic unlock removes STALE locks only (a run still going anywhere refreshes its lock) — and only when no
+    # restic runs on this computer at all (another user's or root's would look stale to it)
+    # (only when EVERY lock there was made by this computer and is over 30 minutes old — a run still going refreshes
+    # its lock every 5: never another computer's, even one with the same name, and never a live one)
+    if [[ -n "$(restic --no-lock list locks 2>/dev/null | head -n 1)" ]] && ! pgrep -x restic >/dev/null && bm_locks_ours_and_old; then
+        UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi
     if [[ "${{MODES[$i]}}" == copy ]]; then
         if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
@@ -483,6 +512,14 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             fi
             COPYENV="${{ENV_FILES[0]}}"
         fi
+        # (only this run's snapshot once the last copy went through: a copy of everything brought back, every run, the
+        # older snapshots this destination's own retention had just removed; after a failed copy, all — to catch up)
+        WHICH=()
+        if [[ -n "${{SNAP0:-}}" ]] && (( CP_WAS )); then
+            WHICH=("$SNAP0")
+        else
+            log_line "Copying every snapshot this destination doesn't have yet (the first copy, or the last one didn't happen)."
+        fi
         (
             # (its login only: a login file may also name its repository — this one stays the copy's destination)
             if [[ -n "$COPYENV" ]]; then
@@ -493,11 +530,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             if [[ "$FROM" == *://*@* ]]; then
                 # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
                 RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
-                    --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+                    --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
             else
-                restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+                restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
             fi
         )
+        CRC=$?; (( CRC == 0 )) && touch "$CPOK"; ( exit "$CRC" )   # (its exit status goes on to BACKUP_RC below)
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         NETX=()
@@ -525,14 +563,38 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "WARNING: backup to $RESTIC_REPOSITORY made, but $UNREAD"
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: $UNREAD"
     fi
+    # (the first destination's new snapshot: what the copies take — see the copy step)
+    (( i == 0 )) && SNAP0=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'snapshot [0-9a-f]{{8,}} saved' | tail -n 1 | awk '{{print $2}}')
     # (the expected size: how many files it read, against the last runs — once per run, from the first destination)
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
 {size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
+    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
+        # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware) — looked at BEFORE
+        # the retention below: it removed the earlier backup of the same day first, and with it, files made and
+        # wiped since (the check then compared with yesterday's). When it fires, nothing is removed this time.
+        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" --host "$(hostname)" --latest 2 \
+                          --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}')
+        if (( ${{#_S[@]}} == 2 )); then
+            _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
+            if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
+                # (the backup from before it is kept for good — tagged bm-held, which every retention here keeps — until
+                # you release it: the next run would otherwise compare with today's (without the files), see nothing
+                # missing, and remove it)
+                restic tag --add bm-held "${{_S[0]}}" >>"$RUN_LOG" 2>&1
+                log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and snapshot ${{_S[0]}} (from before) is kept until you release it: restic tag --remove bm-held ${{_S[0]}}"
+                HOLD_PRUNE=1
+                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}}). That snapshot is kept until you release it (restic tag --remove bm-held ${{_S[0]}})."
+            fi
+        fi
+    fi
     read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
     PRUNE_RC=0
     PT="${{PRUNE_TAGS[$i]:-{slug}}}"
     if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
         log_line "$RESTIC_REPOSITORY is append-only (nothing can be deleted there) — no prune; its own lifecycle rules clean up."
+        PT=""
+    elif (( HOLD_PRUNE )); then
+        log_line "Retention held this run: many files disappeared (the snapshot from before them stays, tagged bm-held)."
         PT=""
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}})..."
@@ -545,7 +607,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     PRUNE=(--prune); [[ -f "$PF" && -n "$(find "$PF" -mmin -10080 2>/dev/null)" ]] && PRUNE=()
     for T in $PT; do
         restic "${{RL[@]}}" forget "${{PRUNE[@]}}" \\
-            --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags \\
+            --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held \\
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
             --keep-monthly "$(bm_k "$KM")" \\
@@ -562,7 +624,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         PRUNE_RC=0
         PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
         for T in $PT; do
-            restic "${{RL[@]}}" forget "${{PRUNE[@]}}" --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
+            restic "${{RL[@]}}" forget "${{PRUNE[@]}}" --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
                 --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done
@@ -574,18 +636,6 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
-    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
-        # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware)
-        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" --host "$(hostname)" --latest 2 \
-                          --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}')
-        if (( ${{#_S[@]}} == 2 )); then
-            _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
-            if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
-                log_line "WARNING: $_RM files that were in the previous backup are gone now."
-                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}})."
-            fi
-        fi
-    fi
     OK_REPOS+=("${{REPOS[$i]}}")   # as saved (a login file's address can hold a password)
 done
 unset RESTIC_REPOSITORY

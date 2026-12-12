@@ -6362,7 +6362,9 @@ async def test_borg_key_export(bm, tmp_path, monkeypatch):
     repo, pw = tmp_path / "repo", tmp_path / "pw"
     pw.write_text("test-only-pass")
     env = {**os.environ, "BORG_REPO": str(repo), "BORG_PASSCOMMAND": f"cat {pw}", "BORG_BASE_DIR": str(tmp_path / "b")}
-    assert subprocess.run(["borg", "init", "--encryption=repokey-blake2"], env=env, capture_output=True).returncode == 0
+    # (borg's key setup is slow on purpose: 20 s, the guard's default, wasn't enough on a busy machine)
+    assert subprocess.run(["borg", "init", "--encryption=repokey-blake2"], env=env, capture_output=True,
+                          timeout=120).returncode == 0
     job = {"name": "docs", "engine": "borg", "repo": str(repo), "password_file": str(pw), "source": "/srv"}
     monkeypatch.setattr(bm, "last_backup_results", lambda k, j: {"last_success": 1})
     assert any("has no copy outside" in r["problem"] for r in bm.doctor_checks({"backup_jobs": [job]}))
@@ -8580,7 +8582,8 @@ async def test_escape_closes_dialogs_but_never_loses_typing(bm):
         await on_top(app, pilot, bm.ResticSnapshotsModal)
         await pilot.press("escape")
         await pilot.pause(0.2)
-        assert len(app.screen_stack) == 1
+        assert len(app.screen_stack) == 1, [(type(x).__name__, getattr(x, "title_text", ""), getattr(x, "items", ""))
+                                            for x in app.screen_stack[1:]]
 
 
 async def test_small_terminal_first_screen_keeps_its_buttons(bm):

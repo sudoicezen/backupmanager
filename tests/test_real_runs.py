@@ -63,8 +63,17 @@ def test_restic_job_script_backs_up_and_restores(home):
     script = BM.SCRIPTS_DIR / "restic-backup-home.sh"
     _run(script)                                                   # first run: makes the repository, backs up
     (src / "a.txt").write_text("second version\n")
-    _run(script)                                                   # second run: a new snapshot
     env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    # a prune killed halfway (a power cut): its lock is left behind — the next backup clears it (stale only) and runs
+    import time
+    p = subprocess.Popen(["restic", "prune"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(500):
+        if any((repo / "locks").iterdir()):
+            break
+        time.sleep(0.01)
+    p.kill()
+    p.wait()
+    _run(script)                                                   # second run: a new snapshot (despite the lock)
     snaps = subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True, timeout=120)
     import json
     snaps = json.loads(snaps.stdout)
@@ -316,7 +325,7 @@ def test_restic_copy_destination_logins(tmp_path, monkeypatch):
     def run(benv: str) -> str:
         b.write_text(benv)
         names = " ".join(x.split("=")[0] for x in benv.splitlines() if "=" in x)
-        script = (f'set -u\nRUN_LOG=/dev/stdout\nENV_FILES=({BM.shlex.quote(str(a))} {BM.shlex.quote(str(b))})\n'
+        script = (f'set -u\nRUN_LOG=/dev/stdout\nLOG_DIR={BM.shlex.quote(str(tmp_path))}\nENV_FILES=({BM.shlex.quote(str(a))} {BM.shlex.quote(str(b))})\n'
                   f'REPOS=(s3:h/b1 {BM.shlex.quote(str(tmp_path / "usb"))})\nPASS_FILES=(/pw1 /pw2)\nREPO_TAGS=(cp cp)\n'
                   f'FAILED_REPOS=()\nlog_line() {{ echo "LOG: $*"; }}\nBM_ENV_SET="{names}"\nFROM=s3:h/b1\n'
                   f'export RESTIC_REPOSITORY={BM.shlex.quote(str(tmp_path / "usb"))} RESTIC_PASSWORD_FILE=/pw2\n'
@@ -617,3 +626,148 @@ def test_disk_health_reads_usb_disks_failed_self_tests_and_spaced_mounts(tmp_pat
     assert "/dev/sda: its last self-test FAILED" in out, out
     assert "/dev/sdb" not in out or "can't be read" not in out                  # (read the USB way: no complaint)
     assert out.count("Btrfs /mnt/backup disk has errors") == 1, out           # (decoded, and once)
+
+
+def test_tar_write_errors_land_in_the_run_log(home):
+    """Test campaign, 2026-12-11: a read-only or full destination — the error went to the script's stderr (lost
+    under a timer), and the job's own log only said "failed". The reason is in the run's log now."""
+    tmp_path, src, pw = home
+    dest = tmp_path / "archives-ro"
+    dest.mkdir()
+    BM.ensure_sync_marker(str(dest))
+    job = _job(tmp_path, src, pw, repo=str(dest), engine="tar", tar_encrypt=False)
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    dest.chmod(0o555)
+    try:
+        r = subprocess.run(["bash", str(next(BM.SCRIPTS_DIR.glob("tar-backup-home*.sh")))], capture_output=True,
+                           text=True, timeout=300)
+    finally:
+        dest.chmod(0o755)
+    assert r.returncode != 0
+    logs = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("home-*.log"))
+    assert "Permission denied" in logs and "couldn't be made" in logs, logs[-1500:]
+    assert not [p for p in dest.iterdir() if ".tar" in p.name]
+
+
+def test_restic_copy_never_brings_back_what_its_retention_removed(home):
+    """Test campaign, 2026-12-11: a copy destination got EVERY snapshot it didn't have at each run — the older ones its
+    own retention had just removed came back each time. Once a copy went through, only that run's new snapshot is
+    copied; after a failed copy, all of them (to catch up). Real restic."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    import time
+    tmp_path, src, pw = home
+    repo, usb = tmp_path / "repo", tmp_path / "usb"
+    # (every snapshot kept on the first repository — append-only: no retention there — so what a copy could bring
+    # back is still there)
+    job = _job(tmp_path, src, pw, repo=str(repo), append_only=True,
+               extra_repos=[{"repo": str(usb), "password_file": str(pw), "mode": "copy", "append_only": True}])
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    script = BM.SCRIPTS_DIR / "restic-backup-home.sh"
+    env = {**os.environ, "RESTIC_PASSWORD_FILE": str(pw)}
+
+    def snaps(r):
+        out = subprocess.run(["restic", "-r", str(r), "snapshots", "--json"], env=env, capture_output=True, text=True,
+                             timeout=120)
+        return json.loads(out.stdout or "[]")
+    _run(script)
+    assert len(snaps(usb)) == 1                                     # (the first copy: everything)
+    (src / "a.txt").write_text("v2\n")
+    time.sleep(1.1)
+    _run(script)
+    assert len(snaps(usb)) == 2
+    # the copy destination's own retention removes the oldest one
+    # (review of .195: a run where the copy destination is away (unplugged) — the next copy catches up on it)
+    usb.chmod(0o000)
+    try:
+        (src / "a.txt").write_text("v2b\n")
+        time.sleep(1.1)
+        subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=300)
+    finally:
+        usb.chmod(0o755)
+    (src / "a.txt").write_text("v2c\n")
+    time.sleep(1.1)
+    _run(script)
+    assert len(snaps(usb)) == 4, "".join(p.read_text(errors="replace")[-3000:] for p in
+                                         sorted((BM.SCRIPTS_DIR / "logs").rglob("home-*.log"))[-2:])
+    oldest = sorted(snaps(usb), key=lambda s: s["time"])[0]["id"]
+    subprocess.run(["restic", "-r", str(usb), "forget", oldest], env=env, capture_output=True, timeout=120, check=True)
+    (src / "a.txt").write_text("v3\n")
+    time.sleep(1.1)
+    _run(script)
+    ids = [s["id"] for s in snaps(usb)]
+    assert oldest not in ids and len(ids) == 4, ids                  # (not brought back)
+
+
+def test_restic_many_files_gone_holds_retention(home):
+    """Test campaign, 2026-12-11: the "many files gone" check ran AFTER retention — which had just removed the earlier
+    backup of the same day, the only one with files made and wiped since (ransomware between two runs). It's looked
+    at first now, and when it fires nothing is removed that run. Real restic."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    import time
+    tmp_path, src, pw = home
+    for n in range(12):
+        (src / f"new-{n}.txt").write_text(f"today's work {n}\n")
+    repo = tmp_path / "repo"
+    job = _job(tmp_path, src, pw, repo=str(repo), delete_alert=10, keep_daily=1, keep_weekly=0, keep_monthly=0)
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    script = BM.SCRIPTS_DIR / "restic-backup-home.sh"
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    _run(script)
+    for n in range(12):
+        (src / f"new-{n}.txt").unlink()                              # (wiped between two runs of the same day)
+    time.sleep(1.1)
+    r = _run(script)
+    snaps = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
+                                      timeout=120).stdout)
+    assert len(snaps) == 2, (len(snaps), r.stdout[-1500:])           # (keep-daily 1 would have left one)
+    log = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("*home*.log"))
+    assert "Retention held this run" in log
+    # review of .195: the NEXT run compared with the held one (without the files), saw nothing missing and removed
+    # the only snapshot with them — the one from before stays (tagged bm-held) until it's released
+    time.sleep(1.1)
+    _run(script)
+    snaps = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
+                                      timeout=120).stdout)
+    held = [x for x in snaps if "bm-held" in (x.get("tags") or [])]
+    assert len(held) == 1, snaps
+    out = tmp_path / "back"
+    subprocess.run(["restic", "restore", held[0]["id"], "--target", str(out)], env=env, capture_output=True, timeout=120,
+                   check=True)
+    assert (out / str(src).lstrip("/") / "new-3.txt").read_text() == "today's work 3\n"
+
+
+
+def test_restic_unlocks_only_its_own_old_locks(tmp_path):
+    """Review of .195: unlocking before every backup could remove ANOTHER computer's live lock (restic counts any lock
+    over 30 minutes old as stale; same-named computers look like this one). Only when every lock is this computer's
+    and over 30 minutes old. Real bash, a stand-in restic that lists one lock."""
+    import datetime
+    import socket
+    text = BM.generate_restic_backup_files.__globals__["restic_script_text"] if "restic_script_text" in \
+        BM.generate_restic_backup_files.__globals__ else None
+    job = {"name": "lk", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "r"),
+           "password_file": str(tmp_path / "p"), "schedule": "daily"}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    text = (BM.SCRIPTS_DIR / "restic-backup-lk.sh").read_text()
+    i = text.index("bm_locks_ours_and_old() {")
+    fn = text[i:text.index("\n}\n", i) + 3]
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "restic").write_text('#!/bin/sh\ncase "$*" in *"list locks"*) echo abc123;; *"cat lock"*) cat "$LOCKJSON";; esac\n')
+    (fake / "restic").chmod(0o755)
+
+    def ok(host, minutes):
+        t = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes)).astimezone()
+        (tmp_path / "l.json").write_text(f'{{"time": "{t.isoformat()[:19]}.123456789{t.isoformat()[-6:]}", '
+                                         f'"hostname": "{host}", "pid": 99999}}')
+        r = subprocess.run(["bash", "-c", fn + "\nbm_locks_ours_and_old"], timeout=30,
+                           env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "LOCKJSON": str(tmp_path / "l.json")})
+        return r.returncode == 0
+    me = socket.gethostname()
+    assert ok(me, 45)                       # (this computer's, 45 minutes old: stale for sure)
+    assert not ok(me, 5)                    # (fresh: maybe a run that's still going)
+    assert not ok("other-computer", 45)     # (another computer's: never)

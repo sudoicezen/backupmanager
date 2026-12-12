@@ -4,6 +4,30 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.195
+
+Backup engine fixes from the test campaign. Settings format 19: you're asked once to write your job files again,
+so existing restic and tar jobs get these fixes. That's a second ask right after .193, but the first fix below
+protects your files.
+- **Many files gone? Nothing old is removed that run (restic).** The "many files disappeared since the last
+  backup" check used to run after old snapshots were removed. With "keep one a day", that removed the earlier
+  backup of the same day, which was the only one holding files made and then wiped since (ransomware between
+  two runs). The check now comes first. When it fires, nothing is removed anywhere that run, and the backup
+  from before the deletion is kept for good, tagged `bm-held`, until you release it (the alert says how). Without
+  that, the next run would compare with a backup that already lacks the files and remove the last one that has them.
+- **A copy destination no longer gets back what its own retention removed (restic).** Each run copied every
+  snapshot the copy didn't have, including the older ones its own rules had just removed. Once a copy has gone
+  through, only that run's new snapshot is copied. If the last copy didn't happen (the drive was unplugged, say),
+  every snapshot it's missing is copied, to catch up.
+- **Stale restic locks are cleared before a backup.** A lock left by a run that was killed (a power cut, a reboot)
+  could block every backup from then on with older restic versions. A lock is only removed when every lock there
+  was made by this computer and is over 30 minutes old, and no restic is running here. Another computer's lock is
+  never touched, even one with the same name, and neither is a live one. Checked with real restic: newer versions
+  skip such a lock by themselves.
+- **A tar archive that can't be written says why.** On a read-only or full destination, the error now lands in
+  the job's log instead of vanishing. A disk that fills up at the last moment no longer reports "created" for
+  an archive that isn't there.
+
 ### 2026.12.10.194
 
 - **Closing the app always ends the Live Logs page's reading of the sync log.** On Python 3.10, a quirk in how

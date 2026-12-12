@@ -9193,3 +9193,17 @@ def test_testing_report_is_for_this_version():
     it names the version it was last updated for — this one."""
     text = (BM.Path(__file__).resolve().parents[1] / "TESTING.md").read_text()
     assert f"Last updated for version {BM.APP_VERSION}." in text, "update TESTING.md for this release"
+
+
+def test_backrest_flags_split_like_backrest_does():
+    """Backrest test, 2026-12-12: Backrest reads each flag entry like a shell ("--compression max" = two words); the
+    import passed it as one word — restic refused it and every run failed. Split everywhere they're used, and the
+    safety check looks at each word (a "--files-from /home/…" entry is caught too)."""
+    assert BM.br_split_flags(["--compression max", "--exclude-larger-than 1G", "--one"]) == \
+        ["--compression", "max", "--exclude-larger-than", "1G", "--one"]
+    job = {"name": "p", "plan_id": "p", "uri": "/srv/r", "env": {}, "rclone_conf": "", "paths": ["/d"], "maps": [],
+           "tags": ["plan:p"], "excludes": [], "iexcludes": [], "flags": ["--exclude-larger-than 1G"],
+           "repo_flags": ["--compression max"], "retention": {}, "host": "h", "webhook": ""}
+    text = BM.br_script(job)
+    assert "FLAGS=(--compression max)" in text and "BFLAGS=(--exclude-larger-than 1G)" in text
+    assert BM.br_flags_problem([{**job, "flags": ["--files-from /home/alex/list"]}])

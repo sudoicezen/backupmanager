@@ -505,6 +505,31 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.205
+
+Fixes to migrated Backrest plans, found by a dedicated test of the Backrest import. Settings format 21: you're asked
+once to write your job files again, so plans you imported earlier get these fixes too. All of them are checked with
+plans saved by the first releases that had the import, as well as new ones.
+- **A migrated plan never thins another computer's snapshots.** Several computers' Backrest often share the
+  hostname "backrest" (its own example setup), and can share one repository. Retention picked snapshots by plan
+  and host alone, so one computer's job deleted the others' snapshots (seen in a real run: 4 of 5 gone). It now
+  also requires the plan's `created-by:` tag, the way Backrest itself does. That only ever selects fewer snapshots.
+  Very old snapshots without that tag (from older Backrest versions) are now kept rather than thinned. The restore
+  kit, restore drills, the snapshot browser, the retention preview and the import's own first look at a
+  repository pick snapshots the same way. Before, the restore kit could have restored another computer's newest
+  snapshot onto this one.
+- **A plan's saved settings can't make root read or write in a home folder.** Its environment settings came after
+  root's own password file, so a `RESTIC_PASSWORD_FILE` or cache folder there could point root at a home folder.
+  The script's own password, repository and cache folder now always win, and any setting pointing into a person's
+  home folder is left out (said in the log). This applies to backups, the scheduled check, drills and the browser.
+  System folders like `/var/backups` are fine. A plan with such a setting is still saved and updated: refusing it
+  would have kept its old script, without these fixes.
+- **Flags with a space work.** Backrest reads each flag entry the way a shell would (`--compression max` is two
+  words); the import passed it as one word, so restic refused it and every run failed. Applied everywhere the
+  flags are used (backups, drills, the restore kit, checks).
+- Decided: the Backrest *importer* becomes an add-on once its remaining fixes are in. Imported plans stay part of
+  the app, and won't depend on it.
+
 ### 2026.12.10.204
 
 Settings format 20: you're asked once to write your job files again, so existing borg and tar jobs get the fix
@@ -566,18 +591,6 @@ other's backups right now.
   name starting with `-` is never read as an option).
 - **Closing the app can't raise an error from the Tool Updates page.** A table highlight arriving as the app
   closed looked for a screen that was already gone. Seen once in CI on Python 3.10.
-
-### 2026.12.10.200
-
-- **A two-way sync tells you when a file was changed on both sides.** rclone keeps both copies (one gets a new
-  name, like `notes.txt.conflict1`) and reports "success", so nobody knew there were now two versions. You now
-  get a warning naming the files, so you can keep the right one.
-- **A sync tells you about links (shortcuts) it left out.** rclone doesn't copy links by default and said
-  nothing. It's now said, once a week at most, with what was left out.
-- **The drop-down list fix from .194 is safe on its own retry too.** When the list's label part still wasn't ready
-  a moment later, the retry raised the same error. It now tries again a few times and never stops the app.
-- (The settings format stays 19: these are new notices only. Existing syncs get them the next time they're
-  saved.)
 <!-- recent-changes:end -->
 
 ## License

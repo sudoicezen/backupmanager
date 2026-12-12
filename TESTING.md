@@ -1,6 +1,6 @@
 # How backupmanager is tested
 
-Last updated for version 2026.12.10.204.
+Last updated for version 2026.12.10.205.
 
 A backup tool is only worth something if restores work, so most of the testing runs the real tools on real data.
 This page says what's tested, how often, what a dedicated test campaign found, and which release fixed each
@@ -65,6 +65,8 @@ worked through. The table lists what broke and the release that fixed it (detail
 | Add-ons, Docker | A stopped stack restored without its database; a `$` in a password changed by compose; rootless Podman switched to root's containers | Data loss | .196, .203 |
 | Config backup | A restore could bring an add-on back already approved | Security | .198 |
 | App | Clickable markup in file names; several crashes | Security, crash | .190, .193, .194 |
+| Backrest import (a second campaign, Dec 12) | A migrated plan could delete another computer's snapshots in a shared repository; its saved settings could point root into a home folder; flags with a space failed every run | Data loss, security | .205 |
+| Backrest import | Re-import duplicates; schedules systemd refuses; a repository-level retention policy ignored; merging onto a faster schedule shortens "keep last" history; crashes on odd configs | Data loss, broken jobs | in progress |
 
 ### Known gaps
 

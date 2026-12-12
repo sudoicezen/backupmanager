@@ -878,7 +878,7 @@ def br_test_repo(job: dict) -> tuple[bool, str]:
              + (f"export RCLONE_CONFIG={shlex.quote(conf)}; " if conf else "") +
              f"export RESTIC_REPOSITORY={shlex.quote(job['uri'])} "
              f"RESTIC_PASSWORD_FILE={shlex.quote(secret + '.pass')} RESTIC_CACHE_DIR={shlex.quote(BR_CACHE_DIR)}; "
-             f"exec restic {' '.join(shlex.quote(f) for f in job.get('repo_flags', []))} snapshots --json --latest 1")
+             f"exec restic {' '.join(shlex.quote(f) for f in br_split_flags(job.get('repo_flags')))} snapshots --json --latest 1")
     rc, out = _run_quiet(root + ["bash", "-s"], timeout=180, input=inner)   # on stdin: the address may hold a login
     if rc != 0:
         return False, f"the repository is there, but restic couldn't open it:\n{out.strip()[-600:]}"

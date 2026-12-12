@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.204"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.205"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -623,7 +623,7 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 20
+SETTINGS_FORMAT = 21
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -4071,7 +4071,6 @@ def br_script(job: dict) -> str:
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
         cases.append(f"""    {i}) export RESTIC_REPOSITORY={br_repo_bash(d)}
-       export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}
        unset RCLONE_CONFIG
        [ -n "${{BM_ENV_SET:-}}" ] && unset $BM_ENV_SET   # the last destination's login settings don't carry over
        BM_ENV_SET=""
@@ -4079,13 +4078,14 @@ def br_script(job: dict) -> str:
            BM_ENV_SET=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' {q(str(secret) + '.env')} | grep -vxE 'RESTIC_REPOSITORY|RESTIC_PASSWORD_FILE|PATH|HOME' | tr '\\n' ' ')
            set -a; . {q(str(secret) + '.env')}; set +a
        fi
+{br_env_after_bash(d, '       ')}
        {('export RCLONE_CONFIG=' + q(br_rclone_conf(d))) if d.get('rclone_conf') else ':'}
        PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
-       FLAGS=({' '.join(q(f) for f in d.get('repo_flags') or [])})
+       FLAGS=({' '.join(q(f) for f in br_split_flags(d.get('repo_flags')))})
        TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
-       FIRST_TAG={q(br_plan_tag(d)) if d.get('tags') else '""'}
+       FIRST_TAG={q(br_forget_tag(d)) if d.get('tags') else '""'}
        EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []] + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
-       BFLAGS=({' '.join(q(f) for f in d.get('flags') or [])})
+       BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
@@ -4351,7 +4351,7 @@ BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPT
 def br_flags_problem(plans: list[dict]) -> str | None:
     home_re = re.compile(r"^(~|/home/|/root/|" + re.escape(str(Path.home()).rstrip("/")) + "/)")
     for d in plans:
-        fls = [str(x) for x in list(d.get("repo_flags") or []) + list(d.get("flags") or [])]
+        fls = br_split_flags(list(d.get("repo_flags") or []) + list(d.get("flags") or []))   # (word by word, as run)
         for i, fl in enumerate(fls):
             if BR_FLAG_DENY_RE.search(fl):
                 return f"the option {fl[:60]!r} would make root run a program"
@@ -4364,6 +4364,51 @@ def br_flags_problem(plans: list[dict]) -> str | None:
             if BR_ENV_DENY_RE.match(str(k)):
                 return f"the environment setting {k!r} would change what root runs or reads"
     return None
+
+
+def br_env_after_bash(d: dict, indent: str = "    ") -> str:
+    """Bash for right after a migrated plan's saved settings (.env) were loaded: they never decide the password, the
+    repository or root's cache, and nothing in them may point into a person's home folder (root never reads there).
+    Shared by the backup script and the scheduled check. "Home folders": /home, /root, and every real account's
+    (uid 1000 and up — /var/home on some systems); system accounts' folders (/var/backups, /var/www…) are not."""
+    q = shlex.quote
+    secret = BR_SECRET_DIR / d["name"]
+    lines = [
+        "unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_PASSWORD_FILE RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR",
+        'BM_HOMES=$(command -v getent >/dev/null 2>&1 && getent passwd | awk -F: \'$3 >= 1000 && $3 < 65534 {print $6}\')',
+        "for BM_V in ${BM_ENV_SET:-}; do",
+        '    BM_X="${!BM_V:-}"; BM_DROP=""',
+        '    case "$BM_X" in "~"*|/home/*|/root/*) BM_DROP=1 ;; esac',
+        '    for BM_H in $BM_HOMES; do [[ "$BM_H" == /* && ( "$BM_X" == "$BM_H" || "$BM_X" == "$BM_H"/* ) ]] && BM_DROP=1; done',
+        '    [ -n "$BM_DROP" ] && { echo "(left out: $BM_V points into a home folder)"; unset "$BM_V"; }',
+        "done",
+        f"export RESTIC_REPOSITORY={br_repo_bash(d)}",
+        f"export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}",
+        f"export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
+    ]
+    return "\n".join(indent + x for x in lines)
+
+
+def br_split_flags(flags) -> list[str]:
+    """Backrest reads each flag entry the way a shell would ("--compression max" is two words) — passed as one word,
+    restic refused it and every run failed. An entry that can't be split (a stray quote) stays as it was."""
+    out: list[str] = []
+    for f in flags or []:
+        try:
+            out += shlex.split(str(f))
+        except ValueError:
+            out.append(str(f))
+    return out
+
+
+def br_forget_tag(d: dict) -> str:
+    """What this plan's retention (and listing) selects: its plan:<id> tag AND its created-by:<instance> one — the
+    way Backrest itself does. Several computers' Backrest share the hostname "backrest" (its own example setup) and
+    can share a repository: by plan tag and host alone, one computer's retention deleted the others' snapshots.
+    restic reads "a,b" in one --tag as both."""
+    plan = br_plan_tag(d)
+    by = next((t for t in d.get("tags") or [] if str(t).startswith("created-by:")), "")
+    return f"{plan},{by}" if plan and by and "," not in plan + by else plan
 
 
 def br_plan_tag(d: dict) -> str:
@@ -5312,18 +5357,35 @@ def br_probe(view: dict, password: str) -> dict:
         if rcf:
             env["RCLONE_CONFIG"] = rcf
         try:
-            rc, out = restic_env_run(env, [*view.get("repo_flags", []), "snapshots", "--json",
-                                           "--tag", f"plan:{view['plan_id']}"], sudo=True)
+            rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
+                                           # (this installation's own: another computer's Backrest can share the
+                                           # repository — its newest snapshot must never become this job's identity)
+                                           "--tag", f"plan:{view['plan_id']}" + (
+                                               f",created-by:{view['instance']}" if view.get("instance") else "")],
+                                 sudo=True)
+            snaps = None
+            if rc == 0:
+                try:
+                    snaps = json.loads(out[out.index("["):]) if "[" in out else []
+                except ValueError:
+                    snaps = []
+            if snaps == [] and view.get("instance"):
+                # (an older Backrest didn't tag created-by: its snapshots — and only ones with no installation tag at
+                # all; asked while the temporary rclone settings are still there)
+                rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
+                                               "--tag", f"plan:{view['plan_id']}"], sudo=True)
+                if rc == 0:
+                    try:
+                        snaps = [x for x in (json.loads(out[out.index("["):]) if "[" in out else [])
+                                 if not any(str(t).startswith("created-by:") for t in x.get("tags") or [])]
+                    except ValueError:
+                        snaps = []
         finally:
             if tmp_conf:
                 subprocess.run(["sudo", "-n", "rm", "-f", str(tmp_conf)], capture_output=True)
         if rc != 0:
             msg = out.strip().splitlines()[-1] if out.strip() else f"restic exited {rc}"
             return {"error": "wrong password" if "wrong password" in out.lower() else msg[:300]}
-        try:
-            snaps = json.loads(out[out.index("["):]) if "[" in out else []
-        except ValueError:
-            snaps = []
         if not snaps:
             return {"snap": None, "count": 0}
         snaps.sort(key=lambda x: x.get("time", ""))
@@ -6727,7 +6789,7 @@ def br_test_repo(job: dict) -> tuple[bool, str]:
              + (f"export RCLONE_CONFIG={shlex.quote(conf)}; " if conf else "") +
              f"export RESTIC_REPOSITORY={shlex.quote(job['uri'])} "
              f"RESTIC_PASSWORD_FILE={shlex.quote(secret + '.pass')} RESTIC_CACHE_DIR={shlex.quote(BR_CACHE_DIR)}; "
-             f"exec restic {' '.join(shlex.quote(f) for f in job.get('repo_flags', []))} snapshots --json --latest 1")
+             f"exec restic {' '.join(shlex.quote(f) for f in br_split_flags(job.get('repo_flags')))} snapshots --json --latest 1")
     rc, out = _run_quiet(root + ["bash", "-s"], timeout=180, input=inner)   # on stdin: the address may hold a login
     if rc != 0:
         return False, f"the repository is there, but restic couldn't open it:\n{out.strip()[-600:]}"
@@ -16227,11 +16289,24 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
         def c(i, r, j=j):
             d = r["d"]
             sec = f"/etc/backupmanager/backrest/{d['name']}"
-            tag = (d.get("tags") or [""])[0]
-            flags = " ".join(q(f) for f in d.get("repo_flags") or [])
+            # (its plan tag AND its created-by one, as its own retention does — another computer's Backrest can share
+            # the repository and the hostname "backrest")
+            tgs = [str(t) for t in d.get("tags") or []]
+            pt = next((t for t in tgs if t.startswith("plan:")), tgs[0] if tgs else "")
+            by = next((t for t in tgs if t.startswith("created-by:")), "")
+            tag = f"{pt},{by}" if pt and by and "," not in pt + by else pt
+            # (each entry split like a shell, as Backrest does — this kit runs without backupmanager)
+            def split(f):
+                try:
+                    return shlex.split(str(f))
+                except ValueError:      # (a stray quote: as it was — never the end of the whole list)
+                    return [str(f)]
+            flags = " ".join(q(x) for f in d.get("repo_flags") or [] for x in split(f))
             # the address: root's own copy (.repo) when there is one, else a private file — never on a command line
             uf = uri_file(d["uri"], f"{d['name']}-{i}") if no_login(d["uri"]) != d["uri"] else ""
             setup = (f"set -a; [ -f {q(sec + '.env')} ] && . {q(sec + '.env')}; set +a; "   # S3 / B2 keys etc.
+                     # (they never decide the password, the repository or the cache: set below, as root's scripts do)
+                     + "unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR; "
                      + (f"export RCLONE_CONFIG={q(d['rclone_conf'])}; " if d.get("rclone_conf") else "")
                      + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; "
                      + f"if [ -f {q(sec + '.repo')} ]; then export RESTIC_REPOSITORY_FILE={q(sec + '.repo')}; "
@@ -21357,7 +21432,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                 body.append(f"echo; echo {q('>>> ' + _no_login(d['uri']) + ': switched off — not checked')}")
                 continue
             secret = BR_SECRET_DIR / d["name"]
-            rflags = " ".join(q(f) for f in d.get("repo_flags") or [])
+            rflags = " ".join(q(f) for f in br_split_flags(d.get("repo_flags")))
             cmd = f"restic {rflags} check \"${{RL[@]}}\"".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
             show = _no_login(d["uri"])
             body += [f"echo; echo {q('>>> ' + show)}", "sleep 1; L0=$(wc -l < \"$LOG\")",
@@ -21365,7 +21440,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      f"    export RESTIC_REPOSITORY={br_repo_bash(d)} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
                      f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
                      "    unset RCLONE_CONFIG",
-                     f"    if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi",
+                     f"    BM_ENV_SET=''; if [ -f {q(str(secret) + '.env')} ]; then BM_ENV_SET=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' {q(str(secret) + '.env')} | tr '\\n' ' '); set -a; . {q(str(secret) + '.env')}; set +a; fi",
+                     br_env_after_bash(d, "    "),
                      (f"    export RCLONE_CONFIG={q(br_rclone_conf(d))}" if d.get("rclone_conf") else "    :"),
                      stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
                      f"    {cmd}",
@@ -21386,7 +21462,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         if kind in ("restic", "backrest"):
             env = (f"RESTIC_REPOSITORY={q(repo)}" if not envf.get(repo) else 'RESTIC_REPOSITORY="$RESTIC_REPOSITORY"') \
                 + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
-            rflags = " ".join(q(f) for f in job.get("repo_flags", [])) if kind == "backrest" else ""
+            rflags = " ".join(q(f) for f in br_split_flags(job.get("repo_flags"))) if kind == "backrest" else ""
             # exported in this repository's subshell (an `env NAME=…` command would show a login address in `ps`)
             body.append(f"export {env}")
             body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"restic {rflags}".rstrip()))
@@ -26210,8 +26286,8 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
             "repo_id": d["uri"],   # (for "which repository is this" comparisons — never shown or logged)
             "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
             "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
-            "flags": list(d.get("repo_flags", [])),
-            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", br_plan_tag(d)] if d.get("tags") else []),
+            "flags": br_split_flags(d.get("repo_flags")),
+            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", br_forget_tag(d)] if d.get("tags") else []),
             "maps": [] if d.get("real_paths") else (d.get("maps") or plan.get("maps") or [])}
 
 
@@ -29017,8 +29093,16 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
                      *ctx.get("flags", []), *args])
     if ctx.get("env_file"):
         env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
-        return pre + env + ["sh", "-c", 'f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; exec restic "$@"',
-                            "restic-ctx", ctx["env_file"], *ctx.get("flags", []), *args]
+        # (root's commands: the login file never decides the password, the repository or the cache — what was set
+        # here stays. Yours: as written — a rest-server login file sets the address WITH its login on purpose)
+        load = ('f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; exec restic "$@"' if not ctx.get("sudo") else
+                'P=$RESTIC_PASSWORD_FILE; R=${RESTIC_REPOSITORY:-}; RF=${RESTIC_REPOSITORY_FILE:-}; C=${RESTIC_CACHE_DIR:-}; '
+                'f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; '
+                'unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_CACHE_DIR; export RESTIC_PASSWORD_FILE="$P"; '
+                'if [ -n "$RF" ]; then export RESTIC_REPOSITORY_FILE="$RF"; unset RESTIC_REPOSITORY; '
+                'else export RESTIC_REPOSITORY="$R"; unset RESTIC_REPOSITORY_FILE; fi; '
+                '[ -n "$C" ] && export RESTIC_CACHE_DIR="$C"; exec restic "$@"')
+        return pre + env + ["sh", "-c", load, "restic-ctx", ctx["env_file"], *ctx.get("flags", []), *args]
     env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items()]
     return pre + env + ["restic", *ctx.get("flags", []), *args]
 
@@ -43222,7 +43306,11 @@ class BackupManagerApp(App):
                 continue
             snap = res.get("snap")
             if snap:
-                host, tags, paths = snap.get("hostname", ""), snap.get("tags") or [], snap.get("paths") or []
+                host, tags, paths = snap.get("hostname", ""), list(snap.get("tags") or []), snap.get("paths") or []
+                # (this installation's tag, always — snapshots of an older Backrest have none: without it, retention
+                # would pick by plan and host alone, and another computer's Backrest of the same name shares both)
+                if view.get("instance") and not any(str(t).startswith("created-by:") for t in tags):
+                    tags.append(f"created-by:{view['instance']}")
                 same = sorted(p.rstrip("/") for p in paths) == sorted(view["paths"])
                 lines.append(f"✅ {view['plan_id']}: {res['count']} Backrest snapshot(s); continues from "
                              f"{snap.get('short_id', '')} ({snap.get('time', '')[:16].replace('T', ' ')}), host "
@@ -45185,7 +45273,7 @@ class BackupManagerApp(App):
                 self._show_text("🗓 Retention", "This plan keeps every snapshot (no retention rules).")
                 return
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--host", job["host"],
-                                 *(["--tag", br_plan_tag(job)] if job.get("tags") else []), "--group-by", "", *keep)
+                                 *(["--tag", br_forget_tag(job)] if job.get("tags") else []), "--group-by", "", *keep)
         else:
             ctx = self._restic_ctx_for_job(job, 1)
 

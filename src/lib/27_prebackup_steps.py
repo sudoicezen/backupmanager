@@ -664,7 +664,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                 body.append(f"echo; echo {q('>>> ' + _no_login(d['uri']) + ': switched off — not checked')}")
                 continue
             secret = BR_SECRET_DIR / d["name"]
-            rflags = " ".join(q(f) for f in d.get("repo_flags") or [])
+            rflags = " ".join(q(f) for f in br_split_flags(d.get("repo_flags")))
             cmd = f"restic {rflags} check \"${{RL[@]}}\"".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
             show = _no_login(d["uri"])
             body += [f"echo; echo {q('>>> ' + show)}", "sleep 1; L0=$(wc -l < \"$LOG\")",
@@ -672,7 +672,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      f"    export RESTIC_REPOSITORY={br_repo_bash(d)} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
                      f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
                      "    unset RCLONE_CONFIG",
-                     f"    if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi",
+                     f"    BM_ENV_SET=''; if [ -f {q(str(secret) + '.env')} ]; then BM_ENV_SET=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' {q(str(secret) + '.env')} | tr '\\n' ' '); set -a; . {q(str(secret) + '.env')}; set +a; fi",
+                     br_env_after_bash(d, "    "),
                      (f"    export RCLONE_CONFIG={q(br_rclone_conf(d))}" if d.get("rclone_conf") else "    :"),
                      stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
                      f"    {cmd}",
@@ -693,7 +694,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         if kind in ("restic", "backrest"):
             env = (f"RESTIC_REPOSITORY={q(repo)}" if not envf.get(repo) else 'RESTIC_REPOSITORY="$RESTIC_REPOSITORY"') \
                 + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
-            rflags = " ".join(q(f) for f in job.get("repo_flags", [])) if kind == "backrest" else ""
+            rflags = " ".join(q(f) for f in br_split_flags(job.get("repo_flags"))) if kind == "backrest" else ""
             # exported in this repository's subshell (an `env NAME=…` command would show a login address in `ps`)
             body.append(f"export {env}")
             body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"restic {rflags}".rstrip()))

@@ -163,8 +163,8 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
             "repo_id": d["uri"],   # (for "which repository is this" comparisons — never shown or logged)
             "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
             "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
-            "flags": list(d.get("repo_flags", [])),
-            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", br_plan_tag(d)] if d.get("tags") else []),
+            "flags": br_split_flags(d.get("repo_flags")),
+            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", br_forget_tag(d)] if d.get("tags") else []),
             "maps": [] if d.get("real_paths") else (d.get("maps") or plan.get("maps") or [])}
 
 

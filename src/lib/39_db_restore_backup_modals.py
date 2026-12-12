@@ -256,8 +256,16 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
                      *ctx.get("flags", []), *args])
     if ctx.get("env_file"):
         env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
-        return pre + env + ["sh", "-c", 'f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; exec restic "$@"',
-                            "restic-ctx", ctx["env_file"], *ctx.get("flags", []), *args]
+        # (root's commands: the login file never decides the password, the repository or the cache — what was set
+        # here stays. Yours: as written — a rest-server login file sets the address WITH its login on purpose)
+        load = ('f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; exec restic "$@"' if not ctx.get("sudo") else
+                'P=$RESTIC_PASSWORD_FILE; R=${RESTIC_REPOSITORY:-}; RF=${RESTIC_REPOSITORY_FILE:-}; C=${RESTIC_CACHE_DIR:-}; '
+                'f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; '
+                'unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_CACHE_DIR; export RESTIC_PASSWORD_FILE="$P"; '
+                'if [ -n "$RF" ]; then export RESTIC_REPOSITORY_FILE="$RF"; unset RESTIC_REPOSITORY; '
+                'else export RESTIC_REPOSITORY="$R"; unset RESTIC_REPOSITORY_FILE; fi; '
+                '[ -n "$C" ] && export RESTIC_CACHE_DIR="$C"; exec restic "$@"')
+        return pre + env + ["sh", "-c", load, "restic-ctx", ctx["env_file"], *ctx.get("flags", []), *args]
     env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items()]
     return pre + env + ["restic", *ctx.get("flags", []), *args]
 

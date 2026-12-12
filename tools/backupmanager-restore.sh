@@ -323,11 +323,24 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
         def c(i, r, j=j):
             d = r["d"]
             sec = f"/etc/backupmanager/backrest/{d['name']}"
-            tag = (d.get("tags") or [""])[0]
-            flags = " ".join(q(f) for f in d.get("repo_flags") or [])
+            # (its plan tag AND its created-by one, as its own retention does — another computer's Backrest can share
+            # the repository and the hostname "backrest")
+            tgs = [str(t) for t in d.get("tags") or []]
+            pt = next((t for t in tgs if t.startswith("plan:")), tgs[0] if tgs else "")
+            by = next((t for t in tgs if t.startswith("created-by:")), "")
+            tag = f"{pt},{by}" if pt and by and "," not in pt + by else pt
+            # (each entry split like a shell, as Backrest does — this kit runs without backupmanager)
+            def split(f):
+                try:
+                    return shlex.split(str(f))
+                except ValueError:      # (a stray quote: as it was — never the end of the whole list)
+                    return [str(f)]
+            flags = " ".join(q(x) for f in d.get("repo_flags") or [] for x in split(f))
             # the address: root's own copy (.repo) when there is one, else a private file — never on a command line
             uf = uri_file(d["uri"], f"{d['name']}-{i}") if no_login(d["uri"]) != d["uri"] else ""
             setup = (f"set -a; [ -f {q(sec + '.env')} ] && . {q(sec + '.env')}; set +a; "   # S3 / B2 keys etc.
+                     # (they never decide the password, the repository or the cache: set below, as root's scripts do)
+                     + "unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR; "
                      + (f"export RCLONE_CONFIG={q(d['rclone_conf'])}; " if d.get("rclone_conf") else "")
                      + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; "
                      + f"if [ -f {q(sec + '.repo')} ]; then export RESTIC_REPOSITORY_FILE={q(sec + '.repo')}; "

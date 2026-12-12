@@ -363,7 +363,6 @@ def br_script(job: dict) -> str:
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
         cases.append(f"""    {i}) export RESTIC_REPOSITORY={br_repo_bash(d)}
-       export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}
        unset RCLONE_CONFIG
        [ -n "${{BM_ENV_SET:-}}" ] && unset $BM_ENV_SET   # the last destination's login settings don't carry over
        BM_ENV_SET=""
@@ -371,13 +370,14 @@ def br_script(job: dict) -> str:
            BM_ENV_SET=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' {q(str(secret) + '.env')} | grep -vxE 'RESTIC_REPOSITORY|RESTIC_PASSWORD_FILE|PATH|HOME' | tr '\\n' ' ')
            set -a; . {q(str(secret) + '.env')}; set +a
        fi
+{br_env_after_bash(d, '       ')}
        {('export RCLONE_CONFIG=' + q(br_rclone_conf(d))) if d.get('rclone_conf') else ':'}
        PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
-       FLAGS=({' '.join(q(f) for f in d.get('repo_flags') or [])})
+       FLAGS=({' '.join(q(f) for f in br_split_flags(d.get('repo_flags')))})
        TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
-       FIRST_TAG={q(br_plan_tag(d)) if d.get('tags') else '""'}
+       FIRST_TAG={q(br_forget_tag(d)) if d.get('tags') else '""'}
        EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []] + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
-       BFLAGS=({' '.join(q(f) for f in d.get('flags') or [])})
+       BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
@@ -643,7 +643,7 @@ BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPT
 def br_flags_problem(plans: list[dict]) -> str | None:
     home_re = re.compile(r"^(~|/home/|/root/|" + re.escape(str(Path.home()).rstrip("/")) + "/)")
     for d in plans:
-        fls = [str(x) for x in list(d.get("repo_flags") or []) + list(d.get("flags") or [])]
+        fls = br_split_flags(list(d.get("repo_flags") or []) + list(d.get("flags") or []))   # (word by word, as run)
         for i, fl in enumerate(fls):
             if BR_FLAG_DENY_RE.search(fl):
                 return f"the option {fl[:60]!r} would make root run a program"
@@ -656,6 +656,51 @@ def br_flags_problem(plans: list[dict]) -> str | None:
             if BR_ENV_DENY_RE.match(str(k)):
                 return f"the environment setting {k!r} would change what root runs or reads"
     return None
+
+
+def br_env_after_bash(d: dict, indent: str = "    ") -> str:
+    """Bash for right after a migrated plan's saved settings (.env) were loaded: they never decide the password, the
+    repository or root's cache, and nothing in them may point into a person's home folder (root never reads there).
+    Shared by the backup script and the scheduled check. "Home folders": /home, /root, and every real account's
+    (uid 1000 and up — /var/home on some systems); system accounts' folders (/var/backups, /var/www…) are not."""
+    q = shlex.quote
+    secret = BR_SECRET_DIR / d["name"]
+    lines = [
+        "unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_PASSWORD_FILE RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR",
+        'BM_HOMES=$(command -v getent >/dev/null 2>&1 && getent passwd | awk -F: \'$3 >= 1000 && $3 < 65534 {print $6}\')',
+        "for BM_V in ${BM_ENV_SET:-}; do",
+        '    BM_X="${!BM_V:-}"; BM_DROP=""',
+        '    case "$BM_X" in "~"*|/home/*|/root/*) BM_DROP=1 ;; esac',
+        '    for BM_H in $BM_HOMES; do [[ "$BM_H" == /* && ( "$BM_X" == "$BM_H" || "$BM_X" == "$BM_H"/* ) ]] && BM_DROP=1; done',
+        '    [ -n "$BM_DROP" ] && { echo "(left out: $BM_V points into a home folder)"; unset "$BM_V"; }',
+        "done",
+        f"export RESTIC_REPOSITORY={br_repo_bash(d)}",
+        f"export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}",
+        f"export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
+    ]
+    return "\n".join(indent + x for x in lines)
+
+
+def br_split_flags(flags) -> list[str]:
+    """Backrest reads each flag entry the way a shell would ("--compression max" is two words) — passed as one word,
+    restic refused it and every run failed. An entry that can't be split (a stray quote) stays as it was."""
+    out: list[str] = []
+    for f in flags or []:
+        try:
+            out += shlex.split(str(f))
+        except ValueError:
+            out.append(str(f))
+    return out
+
+
+def br_forget_tag(d: dict) -> str:
+    """What this plan's retention (and listing) selects: its plan:<id> tag AND its created-by:<instance> one — the
+    way Backrest itself does. Several computers' Backrest share the hostname "backrest" (its own example setup) and
+    can share a repository: by plan tag and host alone, one computer's retention deleted the others' snapshots.
+    restic reads "a,b" in one --tag as both."""
+    plan = br_plan_tag(d)
+    by = next((t for t in d.get("tags") or [] if str(t).startswith("created-by:")), "")
+    return f"{plan},{by}" if plan and by and "," not in plan + by else plan
 
 
 def br_plan_tag(d: dict) -> str:
@@ -1604,18 +1649,35 @@ def br_probe(view: dict, password: str) -> dict:
         if rcf:
             env["RCLONE_CONFIG"] = rcf
         try:
-            rc, out = restic_env_run(env, [*view.get("repo_flags", []), "snapshots", "--json",
-                                           "--tag", f"plan:{view['plan_id']}"], sudo=True)
+            rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
+                                           # (this installation's own: another computer's Backrest can share the
+                                           # repository — its newest snapshot must never become this job's identity)
+                                           "--tag", f"plan:{view['plan_id']}" + (
+                                               f",created-by:{view['instance']}" if view.get("instance") else "")],
+                                 sudo=True)
+            snaps = None
+            if rc == 0:
+                try:
+                    snaps = json.loads(out[out.index("["):]) if "[" in out else []
+                except ValueError:
+                    snaps = []
+            if snaps == [] and view.get("instance"):
+                # (an older Backrest didn't tag created-by: its snapshots — and only ones with no installation tag at
+                # all; asked while the temporary rclone settings are still there)
+                rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
+                                               "--tag", f"plan:{view['plan_id']}"], sudo=True)
+                if rc == 0:
+                    try:
+                        snaps = [x for x in (json.loads(out[out.index("["):]) if "[" in out else [])
+                                 if not any(str(t).startswith("created-by:") for t in x.get("tags") or [])]
+                    except ValueError:
+                        snaps = []
         finally:
             if tmp_conf:
                 subprocess.run(["sudo", "-n", "rm", "-f", str(tmp_conf)], capture_output=True)
         if rc != 0:
             msg = out.strip().splitlines()[-1] if out.strip() else f"restic exited {rc}"
             return {"error": "wrong password" if "wrong password" in out.lower() else msg[:300]}
-        try:
-            snaps = json.loads(out[out.index("["):]) if "[" in out else []
-        except ValueError:
-            snaps = []
         if not snaps:
             return {"snap": None, "count": 0}
         snaps.sort(key=lambda x: x.get("time", ""))

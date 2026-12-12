@@ -4,6 +4,31 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.205
+
+Fixes to migrated Backrest plans, found by a dedicated test of the Backrest import. Settings format 21: you're asked
+once to write your job files again, so plans you imported earlier get these fixes too. All of them are checked with
+plans saved by the first releases that had the import, as well as new ones.
+- **A migrated plan never thins another computer's snapshots.** Several computers' Backrest often share the
+  hostname "backrest" (its own example setup), and can share one repository. Retention picked snapshots by plan
+  and host alone, so one computer's job deleted the others' snapshots (seen in a real run: 4 of 5 gone). It now
+  also requires the plan's `created-by:` tag, the way Backrest itself does. That only ever selects fewer snapshots.
+  Very old snapshots without that tag (from older Backrest versions) are now kept rather than thinned. The restore
+  kit, restore drills, the snapshot browser, the retention preview and the import's own first look at a
+  repository pick snapshots the same way. Before, the restore kit could have restored another computer's newest
+  snapshot onto this one.
+- **A plan's saved settings can't make root read or write in a home folder.** Its environment settings came after
+  root's own password file, so a `RESTIC_PASSWORD_FILE` or cache folder there could point root at a home folder.
+  The script's own password, repository and cache folder now always win, and any setting pointing into a person's
+  home folder is left out (said in the log). This applies to backups, the scheduled check, drills and the browser.
+  System folders like `/var/backups` are fine. A plan with such a setting is still saved and updated: refusing it
+  would have kept its old script, without these fixes.
+- **Flags with a space work.** Backrest reads each flag entry the way a shell would (`--compression max` is two
+  words); the import passed it as one word, so restic refused it and every run failed. Applied everywhere the
+  flags are used (backups, drills, the restore kit, checks).
+- Decided: the Backrest *importer* becomes an add-on once its remaining fixes are in. Imported plans stay part of
+  the app, and won't depend on it.
+
 ### 2026.12.10.204
 
 Settings format 20: you're asked once to write your job files again, so existing borg and tar jobs get the fix

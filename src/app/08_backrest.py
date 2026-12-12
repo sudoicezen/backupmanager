@@ -454,7 +454,11 @@
                 continue
             snap = res.get("snap")
             if snap:
-                host, tags, paths = snap.get("hostname", ""), snap.get("tags") or [], snap.get("paths") or []
+                host, tags, paths = snap.get("hostname", ""), list(snap.get("tags") or []), snap.get("paths") or []
+                # (this installation's tag, always — snapshots of an older Backrest have none: without it, retention
+                # would pick by plan and host alone, and another computer's Backrest of the same name shares both)
+                if view.get("instance") and not any(str(t).startswith("created-by:") for t in tags):
+                    tags.append(f"created-by:{view['instance']}")
                 same = sorted(p.rstrip("/") for p in paths) == sorted(view["paths"])
                 lines.append(f"✅ {view['plan_id']}: {res['count']} Backrest snapshot(s); continues from "
                              f"{snap.get('short_id', '')} ({snap.get('time', '')[:16].replace('T', ' ')}), host "

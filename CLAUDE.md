@@ -131,6 +131,11 @@ to run or restore their backups.
   timer works from the local add-on file — never a download at run time), partitioning + secure wipe (the read-only
   disk views and the rescue USB stay core), the recovery rehearsal.
 - **Immich** stays an official add-on; its deploy is frozen (kept, not extended).
+- **The Backrest importer becomes an add-on** (owner, 2026-12-12) — reading config.json, finding Backrest's container,
+  mapping its paths, the "migrate plans" screens. **Imported plans stay core** (br_script, editing, merge/split,
+  drills, Doctor rows, the "Backrest still runs these" check): the owner's main system runs plans imported by an early
+  release (~.03.30) — they must never depend on the add-on, and every change must keep that old saved shape working.
+  Order: fix the import findings first, then move the importer.
 - **Retired:** Back Up Someone Else Here (.189 — a security risk; only revoking guests left from .176–.188 remains),
   the practice lab (→ learn-linux-101, or ends) and the AI assistant. Retiring something never leaves access or
   running pieces behind: what it set up on the computer is undone, or listed with how to remove it by hand.

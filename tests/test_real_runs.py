@@ -1062,3 +1062,76 @@ def test_two_computers_with_the_same_job_name_never_prune_each_other(home, tmp_p
     # (review of .204: a name this computer had before, marked as its own, counts as this computer)
     (tmp_path / ".home.own-hosts").write_text("aaa-other\n")
     assert "GOT=\n" in ask() or ask().strip() == "GOT="
+
+
+def test_backrest_plan_never_thins_another_computers_snapshots(tmp_path):
+    """Backrest test, 2026-12-12: several computers' Backrest share the hostname "backrest" (its own example setup)
+    and can share one repository — by plan tag and host alone, one computer's migrated job deleted the others'
+    snapshots. Like Backrest itself, its plan tag AND created-by tag are both required. A job in the shape early
+    releases saved (no "check" key). Real restic. And its saved settings can't make root read a file in a home folder."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    job = {"name": "documents", "plan_id": "documents", "uri": str(tmp_path / "repo"), "env": {}, "rclone_conf": "",
+           "paths": [str(tmp_path / "d")], "maps": [], "tags": ["plan:documents", "created-by:laptop"],
+           "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [], "retention": {"keep-last": 3},
+           "host": "backrest", "webhook": ""}
+    assert BM.br_forget_tag(job) == "plan:documents,created-by:laptop"
+    text = BM.br_script(job)
+    assert "FIRST_TAG=plan:documents,created-by:laptop" in text and 'forget --host "$HOST" --tag "$FIRST_TAG"' in text
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f").write_text("x")
+    pw = tmp_path / "pw"
+    pw.write_text("pw\n")
+    env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD_FILE": str(pw)}
+    subprocess.run(["restic", "init"], env=env, capture_output=True, check=True, timeout=60)
+    for who in ("laptop", "desktop"):
+        for _ in range(5):
+            subprocess.run(["restic", "backup", "--host", "backrest", "--tag", "plan:documents", "--tag",
+                            f"created-by:{who}", str(tmp_path / "d")], env=env, capture_output=True, check=True,
+                           timeout=60)
+    # the laptop's retention, as its script runs it
+    subprocess.run(["restic", "forget", "--host", "backrest", "--tag", BM.br_forget_tag(job), "--group-by", "",
+                    "--keep-last", "3"], env=env, capture_output=True, check=True, timeout=60)
+    snaps = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
+                                      timeout=60).stdout)
+    by = lambda w: sum(f"created-by:{w}" in (s.get("tags") or []) for s in snaps)   # noqa: E731
+    assert by("desktop") == 5 and by("laptop") == 3, (by("desktop"), by("laptop"))
+    # its saved settings: a password file or a folder in a home folder never reaches restic
+    i = text.index("set -a; . ")
+    j = text.index("export RESTIC_CACHE_DIR=", text.index("unset RESTIC_PASSWORD ", i))
+    block = text[i:text.index("\n", j)].replace("\n       fi\n", "\n", 1)   # (the excerpt starts inside its "if")
+    envf = tmp_path / "plan.env"
+    envf.write_text(f"RESTIC_PASSWORD_FILE={BM.Path.home()}/pw\nAWS_SHARED_CREDENTIALS_FILE=/home/u/.aws/c\n"
+                    "B2_ACCOUNT_ID=keep-me\nRESTIC_CACERT=/var/backups/ca.pem\nRESTIC_CACHE_DIR=/home/u/cache\n")
+    block = block.replace(BM.shlex.quote(str(BM.BR_SECRET_DIR / "documents") + ".env"), BM.shlex.quote(str(envf)))
+    nog = tmp_path / "no-getent"
+    nog.mkdir()
+    for tool in ("bash", "awk"):
+        (nog / tool).symlink_to(shutil.which(tool))
+    for path in (os.environ["PATH"], str(nog)):              # (with and without getent)
+        r = subprocess.run([shutil.which("bash"), "-c", 'BM_ENV_SET="RESTIC_PASSWORD_FILE AWS_SHARED_CREDENTIALS_FILE B2_ACCOUNT_ID '
+                                          'RESTIC_CACERT RESTIC_CACHE_DIR"\n'
+                                          f'{block}\necho "PF=$RESTIC_PASSWORD_FILE AWS=${{AWS_SHARED_CREDENTIALS_FILE:-}} '
+                                          'B2=$B2_ACCOUNT_ID CA=$RESTIC_CACERT C=$RESTIC_CACHE_DIR"'],
+                           capture_output=True, text=True, timeout=20, env={**os.environ, "PATH": path})
+        o = r.stdout
+        assert "PF=/etc/backupmanager/backrest/documents.pass" in o and "AWS= " in o and "B2=keep-me" in o, o + r.stderr
+        assert "CA=/var/backups/ca.pem" in o and f"C={BM.BR_CACHE_DIR}" in o, o     # (system folders stay; root's cache)
+
+
+def test_your_rest_server_login_file_still_gives_the_address(tmp_path):
+    """Review of .205: hardening the app's restic commands made a user's rest-server job lose its login — the login
+    file sets the address WITH the login on purpose, and the hardened wrapper put the plain one back (401 on browse,
+    restore, drills). Root's commands are hardened; yours read the login file as written. A stand-in restic."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "restic").write_text('#!/bin/sh\necho "REPO=$RESTIC_REPOSITORY PF=$RESTIC_PASSWORD_FILE"\n')
+    (fake / "restic").chmod(0o755)
+    envf = tmp_path / "login.env"
+    envf.write_text("RESTIC_REPOSITORY='rest:http://alex:pw@homeserver:8000/alex/'\n")
+    ctx = {"repo": "rest:http://homeserver:8000/alex/", "pass_file": str(tmp_path / "p"), "env_file": str(envf)}
+    cmd = BM.restic_ctx_cmd(ctx, "snapshots")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=20,
+                       env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"})
+    assert "REPO=rest:http://alex:pw@homeserver:8000/alex/" in r.stdout, r.stdout + r.stderr

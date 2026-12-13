@@ -10149,6 +10149,21 @@ def test_remote_sync_checks_find_blind_remotes_and_broken_webdav_moves(monkeypat
     assert [x.split()[0].rstrip(":") for x in found["blind"]] == ["dav", "sf"]
     assert found["moves"] and "502" in found["moves"][0]
     assert any(c[:2] == ["rclone", "deletefile"] and "probe" in c[2] for c in calls)   # (the test file goes)
+    assert all(".backupmanager-kept/" in c[2] for c in calls if c[:2] in (["rclone", "touch"], ["rclone", "moveto"]))
+    # (review of .224) a one-way sync's SOURCE is only read: never written to; a hang on the move is a failure, and
+    # the test file is still removed
+    calls.clear()
+    assert not BM.remote_sync_checks({"source": "dav:movies", "dest": "/srv/m", "mode": "oneway"})["moves"]
+    assert not any(c[:2] == ["rclone", "touch"] for c in calls)
+
+    def hang_move(cmd, *a, **k):
+        if cmd[:2] == ["rclone", "moveto"]:
+            raise sp.TimeoutExpired(cmd, 30)
+        return fake_run(cmd, *a, **k)
+    monkeypatch.setattr(BM.subprocess, "run", hang_move)
+    calls.clear()
+    found = BM.remote_sync_checks({"source": "/srv/movies", "dest": "dav:movies", "mode": "oneway"})
+    assert "didn't answer" in found["moves"][0] and any(c[:2] == ["rclone", "deletefile"] for c in calls)
     assert not BM.remote_sync_checks({"source": "/a", "dest": "/b"})["blind"]          # (local: nothing to check)
 
 
@@ -10169,3 +10184,25 @@ def test_a_sync_into_an_almost_full_disk_is_skipped(tmp_path):
                        capture_output=True, text=True, timeout=20)
     log = (tmp_path / "log").read_text()
     assert "rc=1" in r.stdout and "almost full" in log and "ALERT Sync skipped: disk almost full" in log
+    # (review of .224) the alert at most once a day; a folder not made yet is checked on the disk it'll be on
+    pre2 = pre.replace('LOCK_DIR=', '') + f'LOCK_DIR="{tmp_path}"\n'
+    for _ in range(2):
+        subprocess.run(["bash", "-c", pre2 + "SPACE_MIN_BYTES=999999999999999999; bm_space_ok"], timeout=20)
+    assert (tmp_path / "log").read_text().count("ALERT") == 2        # (1 from before + 1: the repeat was held back)
+    r = subprocess.run(["bash", "-c", pre2.replace(f'DEST="{tmp_path}/"', f'DEST="{tmp_path}/new/deeper"') +
+                        "SPACE_MIN_BYTES=999999999999999999; bm_space_ok; echo rc=$?"], capture_output=True, text=True,
+                       timeout=20)
+    assert "rc=1" in r.stdout
+
+
+def test_sync_speed_limit_and_priority():
+    """Sync fixes: a sync runs at lower CPU and disk priority (never makes the computer sluggish — not the idle disk
+    class a busy disk could starve); an optional speed limit per job reaches rclone and rsync; none = nothing added."""
+    import subprocess
+    base = {"id": "b1", "label": "b1", "source": "/a", "dest": "nas:b", "mode": "oneway", "trigger": "manual"}
+    t = BM.render_sync_script({"syncs": []}, base)
+    assert "renice -n 10 -p $$" in t and "ionice -c 2 -n 7" in t and "--bwlimit" not in t
+    t = BM.render_sync_script({"syncs": []}, {**base, "bwlimit": 20})
+    assert "--bwlimit=20480K" in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    t = BM.render_sync_script({"syncs": []}, {**base, "tool": "rsync", "dest": "/b", "bwlimit": 2.5})
+    assert "--timeout=600 --bwlimit=2560 " in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0

@@ -4,6 +4,26 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.224
+
+- **What the other side can't do is checked before a sync is saved** (looked at for real, when a job is new or its
+  places or mode change):
+  - a remote that keeps neither file times nor checksums — Seafile (its own rclone type and WebDAV alike, tested on a
+    real Seafile server) and many WebDAV servers: a file edited without changing its size is never noticed there.
+    One-way: a note (fine for photos and movies, not for documents). Two-way: turn on "compare files by checksum", or
+    agree by typing — an edit like that would be lost silently;
+  - a WebDAV place it writes to where a test file can't be moved (a proxy in front dropping the port): every
+    overwrite, rename and delete would fail there too — said before it's saved, not after a run that looked fine.
+    The test file goes into `.backupmanager-kept/` (no sync carries it) and is always removed.
+- **A sync into an almost-full disk isn't started** (a folder on this computer, less than 2 GB or 0.5% free): a sync
+  that fills a disk leaves half-written files, and a full system disk stops the whole computer. Its status and an
+  alert say why (the alert at most once a day); it runs again next time — its first run too, checked on the disk the
+  new folder will be on. A run skipped after waiting for another job writing into the same folder now alerts too.
+- **Syncs run at lower priority:** lower CPU priority, and lower disk priority where the disk's scheduler supports it
+  (many SSDs and NVMe drives don't use one) — not the "idle" class, which a busy disk could starve for hours.
+- **A speed limit per sync** (MB/s, optional): leaves room on a slow upload line. Empty = none.
+- Settings format 28: sync scripts are written again once (asks for sudo for root ones).
+
 ### 2026.12.10.223
 
 - **A new mirror's safety check is shown while it runs.** Before a new one-way sync is saved, a practice run (dry

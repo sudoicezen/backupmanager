@@ -124,6 +124,10 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Label("Downloads remote files to hash them, so it uses data on every run. Only needed for "
                         "remotes like Seafile that can't report modification times, where an edit that keeps "
                         "the file size would otherwise never be noticed.", classes="check-hint" + rs_hidden)
+            with Horizontal(classes="form-row"):
+                yield Label("Speed limit (MB/s, empty = none):")
+                yield Input(value=str(s.get("bwlimit") or ""), placeholder="e.g. 20 — leaves room on a slow uplink",
+                            id="s-bwlimit")
             yield Checkbox("📸 Sync from a snapshot (ZFS)", value=bool(s.get("snap_view")), id="s-snapview")
             yield Label("Root's schedule, one-way or copy, from a folder on ZFS: every file from one moment (the "
                         "snapshot is removed afterwards). If one can't be taken, the live files are synced and the "
@@ -466,6 +470,16 @@ class SyncJobModal(ModalScreen[dict | None]):
                 self.app.notify("No longer skipped: " + ", ".join(g for g in gone if not g.endswith("/**"))[:200] +
                                 ". A mirror makes Path 2 match Path 1 — copies of those on Path 2 that aren't in Path 1 "
                                 "will be deleted at its next run.", severity="warning", timeout=20)
+        bw_raw = self.query_one("#s-bwlimit", Input).value.strip().replace(",", ".")
+        try:
+            bw = round(float(bw_raw), 1) if bw_raw else 0
+        except ValueError:
+            bw = -1
+        import math
+        if not math.isfinite(bw) or bw < 0 or bw > 100000 or 0 < bw < 0.1:
+            self.app.notify("Speed limit: a number of MB/s from 0.1 up (like 20), or empty for none.", severity="error")
+            return
+        bw = int(bw) if bw == int(bw) else bw
         res = {
             "skip": skip,
             "label": self.query_one("#s-label", Input).value.strip(),
@@ -481,6 +495,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "create_marker": self.query_one("#s-marker", Checkbox).value,
             "download_hash": mode == "bisync" and self.query_one("#s-dlhash", Checkbox).value,
             "snap_view": self.query_one("#s-snapview", Checkbox).value,
+            "bwlimit": bw,
             "watch": watch if mode == "bisync" else "path1",
             **timing,
             "pre_steps": self.draft["pre_steps"],

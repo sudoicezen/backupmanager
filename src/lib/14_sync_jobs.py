@@ -138,6 +138,9 @@ else
 fi
 
 umask 022
+# (a sync doesn't make the computer sluggish: lower CPU priority, and lower disk priority where the disk's scheduler
+# supports it (many SSDs and NVMe drives use none) — not the "idle" class, which a busy disk could starve for hours)
+renice -n 10 -p $$ >/dev/null 2>&1; ionice -c 2 -n 7 -p $$ >/dev/null 2>&1
 mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
 # (your own runs' locks: yours alone — another account on this computer can't hold one to stop your syncs)
 [[ "@@ROOT_RUN@@" == 1 ]] || chmod 700 "$LOCK_DIR" 2>/dev/null
@@ -500,7 +503,8 @@ bm_space_ok() {
     local -a W=("${DEST%/}")
     [[ "$SYNC_MODE" == bisync ]] && W+=("${SOURCE%/}")
     for P in "${W[@]}"; do
-        [[ "$P" == /* && -d "$P" ]] || continue
+        [[ "$P" == /* ]] || continue
+        while [[ ! -d "$P" && "$P" == /?* ]]; do P=$(dirname -- "$P"); done   # (not made yet: the disk it'll be on)
         read -r A S < <(df -B1 --output=avail,size -- "$P" 2>/dev/null | tail -n 1)
         [[ "$A" =~ ^[0-9]+$ && "$S" =~ ^[0-9]+$ ]] || continue
         if (( A < SPACE_MIN_BYTES || A * 200 < S )); then
@@ -508,10 +512,17 @@ bm_space_ok() {
             FREE=$(numfmt --to=iec "$A" 2>/dev/null || echo "$A bytes")
             log_msg "SKIPPED $SOURCE -> $DEST: the disk of $P is almost full ($FREE free) - free some space there"
             echo "Skipped: the disk of $P is almost full" >&2
-            declare -F send_sync_warning >/dev/null && send_sync_warning "Sync skipped: disk almost full" \
-                "$SOURCE -> $DEST wasn't run: the disk of $P has only $FREE free. Free some space there; it runs again next time."
+            # (an alert the first time, then at most once a day — not one per run until there's room)
+            local STAMP
+            STAMP="$LOCK_DIR/space_$(printf '%s' "$P" | sha256sum | cut -c1-16).alerted"
+            if [[ ! -e "$STAMP" || -n "$(find "$STAMP" -mmin +1440 2>/dev/null)" ]]; then
+                : > "$STAMP"
+                declare -F send_sync_warning >/dev/null && send_sync_warning "Sync skipped: disk almost full" \
+                    "$SOURCE -> $DEST wasn't run: the disk of $P has only $FREE free. Free some space there; it runs again next time (this alert repeats at most once a day)."
+            fi
             return 1
         fi
+        rm -f "$LOCK_DIR/space_$(printf '%s' "$P" | sha256sum | cut -c1-16).alerted" 2>/dev/null
     done
 }
 
@@ -681,7 +692,7 @@ sync_worker() {
             --transfers=4
             --checkers=16
             --timeout=1m
-            --contimeout=30s
+            --contimeout=30s@@BWLIMIT_RCLONE@@
             --retries=3
             --low-level-retries=10
             --exclude "*.tmp"
@@ -697,6 +708,7 @@ sync_worker() {
             --exclude ".sync"
             --exclude ".backupmanager-crumb.json"
             --exclude ".backupmanager-kept/**"
+            --exclude ".backupmanager-probe-*"
             "${OWN_EXCL[@]}"
             "${NETX[@]}"
             "${SKIP_EXCL[@]}"
@@ -730,7 +742,7 @@ sync_worker() {
             # (--partial-dir: a transfer that's cut off never replaces the good copy with half a file)
             # (rsync before 3.2.4 splits a remote path with spaces in it unless told not to)
             local RSV; RSV=$(rsync --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-            local ROPTS=(-a --timeout=600 --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
+            local ROPTS=(-a --timeout=600@@BWLIMIT_RSYNC@@ --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
                          --exclude "*~" --exclude ".rsync-partial/" --exclude ".backupmanager-kept/" \
                          --exclude "*.partial" --exclude "~\$*" --exclude ".~lock.*#" --exclude ".*.sw[po]" \
@@ -2055,6 +2067,18 @@ def sync_shield_vr(job: dict) -> str:
     return f"BM_SHIELD_PAIRS=$'{ansi}' bm_shielded "
 
 
+def sync_bwlimit_vals(job: dict) -> dict:
+    """A job's speed limit (MB/s) for rclone and rsync — nothing at all when there's none."""
+    try:
+        mb = float(job.get("bwlimit") or 0)
+    except (TypeError, ValueError):
+        mb = 0
+    if mb <= 0:
+        return {"BWLIMIT_RCLONE": "", "BWLIMIT_RSYNC": ""}
+    return {"BWLIMIT_RCLONE": f"\n            --bwlimit={round(mb * 1024)}K",
+            "BWLIMIT_RSYNC": f" --bwlimit={round(mb * 1024)}"}
+
+
 def sync_view_vals(job: dict, on: bool) -> dict:
     """The script's 📸 pieces — nothing at all when it's off (the script stays exactly what it was)."""
     plain = "        run_job 0\n        exit $?"
@@ -2132,6 +2156,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
         "WRITE_WAIT": str(max(1, int(state.get("sync_write_wait_min", 60)))),
+        **sync_bwlimit_vals(job),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
                                    for x in [job.get("source", "")] + sync_dests(job) if str(x).startswith("/"))
@@ -2164,7 +2189,8 @@ def render_sync_script(state: dict, job: dict) -> str:
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
         safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
-                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES") else _bash_dq(val)
+                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "BWLIMIT_RCLONE",
+                                  "BWLIMIT_RSYNC") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
 
@@ -2918,14 +2944,16 @@ def schedule_shifted(state: dict, job: dict, kind: str = "sync") -> str | None:
 
 
 def remote_sync_checks(job: dict) -> dict:
-    """Before a sync is saved, what its remote sides can't do (looked at for real, ≤ ~1 min):
+    """Before a sync is saved, what its remote sides can't do (looked at for real):
     'blind': remotes that keep neither modification times nor checksums (Seafile, many WebDAV servers) — an edit
-    that keeps a file's size is never noticed there; 'moves': WebDAV places where a test file couldn't be moved
-    (a proxy in front dropping the port: every overwrite, rename and delete then fails)."""
+    that keeps a file's size is never noticed there; 'moves': WebDAV places it writes to where a test file couldn't
+    be moved (a proxy in front dropping the port: every overwrite, rename and delete then fails). The test file goes
+    in .backupmanager-kept/ (left out of every sync) and is always removed."""
     out = {"blind": [], "moves": []}
     if not shutil.which("rclone"):
         return out
     seen = set()
+    written = sync_dests(job) + ([job.get("source", "")] if job.get("mode") == "bisync" else [])
     for loc in [job.get("source", "")] + sync_dests(job):
         if not is_rclone_remote(loc):
             continue
@@ -2935,20 +2963,33 @@ def remote_sync_checks(job: dict) -> dict:
             lim = remote_compare_limits(loc)
             if not lim["modtime"] and not lim["hash"]:
                 out["blind"].append(f"{name} ({remote_type(loc) or '?'})")
-        if remote_type(loc) == "webdav":
-            probe = f"{loc.rstrip('/')}/.backupmanager-probe-{secrets.token_hex(4)}"
+        if remote_type(loc) != "webdav" or loc not in written:
+            continue
+        kept = f"{loc.rstrip('/')}/.backupmanager-kept"
+        probe = f"{kept}/.backupmanager-probe-{secrets.token_hex(4)}"
+        try:
+            if subprocess.run(["rclone", "lsf", "--max-depth", "1", loc], capture_output=True,
+                              timeout=30).returncode != 0:
+                continue          # (not there yet: the first run makes it)
+            if subprocess.run(["rclone", "touch", probe], capture_output=True, timeout=30).returncode != 0:
+                continue
             try:
-                if subprocess.run(["rclone", "lsf", "--max-depth", "1", loc], capture_output=True,
-                                  timeout=30).returncode != 0:
-                    continue          # (not there yet: the first run makes it)
-                if subprocess.run(["rclone", "touch", probe], capture_output=True, timeout=30).returncode != 0:
-                    continue
                 r = subprocess.run(["rclone", "moveto", probe, probe + "-moved"], capture_output=True, text=True,
                                    timeout=30)
                 if r.returncode != 0:
                     out["moves"].append(f"{loc}: {((r.stderr or '').strip().splitlines() or ['?'])[-1][-160:]}")
-                for p in (probe, probe + "-moved"):
+            except subprocess.TimeoutExpired:
+                out["moves"].append(f"{loc}: moving a file there didn't answer within 30 s")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            for p in (probe, probe + "-moved"):
+                try:
                     subprocess.run(["rclone", "deletefile", p], capture_output=True, timeout=30)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            try:
+                subprocess.run(["rclone", "rmdir", kept], capture_output=True, timeout=30)   # (only if empty)
             except (OSError, subprocess.TimeoutExpired):
-                continue
+                pass
     return out

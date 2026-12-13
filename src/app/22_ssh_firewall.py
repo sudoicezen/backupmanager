@@ -216,6 +216,7 @@
         keys = getattr(self, "ssh_keys", None) or []
         if not keys:
             return [("+ Generate a new key…", lambda: self._handle_ssh_button("btn-ssh-genkey")),
+                    ("🗝 Keys allowed to log in to THIS computer…", self._ssh_allowed_here),
                     ("➕ Add a host (makes a key if you have none)…", self._ssh_add_host)]
         k = self._table_row("ssh-keys-table", keys)
         if not k:
@@ -224,7 +225,10 @@
                  lambda: self._handle_ssh_button("btn-ssh-copykey")),
                 ("👁 Show the public key", lambda: self._show_text(f"🔑 {k['name']}.pub", Path(k["pub_path"]).read_text(
                     errors="replace"))),
+                ("📤 Put this key on a computer you can't log in to yet (console / USB stick)…",
+                 lambda: self._ssh_key_console(k)),
                 ("🩺 Check this key (and SSH key best practices)", self._ssh_keys_check),
+                ("🗝 Keys allowed to log in to THIS computer…", self._ssh_allowed_here),
                 ("🚫 Revoke this key on every host set up here (retire it)…",
                  lambda: self._ssh_key_revoke_everywhere(k))]
 

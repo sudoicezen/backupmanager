@@ -700,6 +700,21 @@ addresses), root-login rules, allowed/blocked users and IP ranges. Changes are c
   retired computer, a replaced key): a dated copy of the host's file is kept first.
 * **Enter on a key › 🚫 Revoke this key on every host** — retire one of this computer's keys everywhere it's set
   up. Replacing a key: set the new one up first, test it, then revoke the old one.
+* **🗝 Keys Allowed Here** — the other way round: the keys other computers may log in to THIS one with (your
+  `~/.ssh/authorized_keys`, and root's after your password once): label, fingerprint, old/weak types, and whether
+  a key is limited to one command or can do anything. Pick one to revoke it (a dated copy is kept). A computer
+  that backs up to this one with that key stops being able to — you're told first.
+
+**A computer you can't log in to yet** (it only accepts keys, and you have its console — keyboard and screen, a VM
+window, a remote-management console): **Enter on a key › 📤 Put this key on a computer you can't log in to yet**.
+* **⌨ One line to type or paste** at its console, logged in as the user you'll connect as. It makes `~/.ssh` with
+  the right permissions, keeps a dated copy of `authorized_keys`, adds your key once and fixes SELinux labels. It's
+  copied to your clipboard too.
+* **💾 A USB stick:** writes `authorize-<key>.sh`, your `.pub` and a README with every step (finding the stick
+  with `lsblk`, mounting it on a server without a desktop, what to do on "Permission denied"). At the console:
+  `sh /<stick>/authorize-<key>.sh` — read it first, it's short.
+* Then here: **➕ Add Host** with its address and user, choose *my key already works*, and it's tested.
+Only the PUBLIC key travels — safe to carry and show. Your private key never leaves this computer.
 """,
     "view-scp": """
 # SSH › Recent File Copies (scp)

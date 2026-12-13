@@ -239,3 +239,165 @@
             self._confirm(f"🚫 Revoke {k['name']} on every host?", body, "Revoke it everywhere", go, "error",
                           footer="Undo: put the line back from the dated copy on each host.")
         self._in_background(read_all, ask, f"⏳ Reading the allowed keys on {len(hosts)} host(s)…")
+
+    # ── 📤 Your key onto a computer you can't log in to yet (keys only; you have its console) ──
+    def _ssh_key_console(self, k: dict) -> None:
+        self._menu_fns(f"📤 Put {k['name']}.pub on a computer you can't log in to yet", [
+            ("⌨ A one-line command to type or paste at its console", lambda: self._ssh_console_cmd(k)),
+            ("💾 Save a script + instructions to a USB stick or folder…", lambda: self._ssh_console_usb(k)),
+            ("📖 How this works", lambda: self._show_text("📤 Your key on a computer you can't log in to yet",
+                                                         SSH_CONSOLE_HOWTO))])
+
+    def _ssh_console_cmd(self, k: dict) -> None:
+        try:
+            cmd = console_authorize_cmd(Path(k["pub_path"]).read_text(errors="replace"))
+        except (OSError, ValueError) as e:
+            self._result("📤 Console command", False, str(e))
+            return
+        self._copy_text_with_feedback(cmd, "the console command")
+        self._show_text("⌨ Type this at the other computer's console", (
+            "1. At the other computer's console, log in as the user you'll connect as.\n"
+            "2. Type (or paste, in a VM window or a remote-management console) this ONE line, then Enter:\n\n"
+            f"{cmd}\n\n"
+            "3. It answers \"OK - key allowed for <user>\". It made ~/.ssh if needed, kept a dated copy of\n"
+            "   authorized_keys, added your key (running it twice is harmless) and set the permissions. It says\n"
+            "   NOT ADDED when a limited copy of the key is there already (a backup-only key, say): sshd uses the\n"
+            "   first one, so that line has to go first — check what it's for before removing it.\n"
+            "4. Back here: ➕ Add Host with that computer's address and user, then 🧪 Test Connection.\n\n"
+            "Copied to your clipboard too. Typing it by hand? The long part is your key: one wrong letter and it\n"
+            "won't match — the USB stick way (💾) avoids typing it.\n"
+            "Its login shell is fish? Type  bash  first, then the line.\n\n"
+            "Only your PUBLIC key is in it — safe to show or send. Your private key never leaves this computer."))
+
+    def _ssh_console_usb(self, k: dict) -> None:
+        import getpass
+        me = getpass.getuser()
+        guess = next((str(p) for p in sorted(Path("/media", me).glob("*")) + sorted(Path("/run/media", me).glob("*"))
+                      if p.is_dir()), str(Path.home()))
+        fields = [
+            {"kind": "note", "value": f"Writes 3 files for [b]{k['name']}[/b]: authorize-{k['name']}.sh (allows the key "
+                                      f"there), {k['name']}.pub and README-authorize-{k['name']}.txt (the steps). Your "
+                                      "private key is never written there."},
+            {"kind": "input", "id": "dir", "label": "Folder (a USB stick is usually under /media/<you>/):", "value": guess,
+             "browse": True},
+        ]
+
+        def validate(v):
+            d = Path(os.path.expanduser((v.get("dir") or "").strip()))
+            if not d.is_dir():
+                return f"{d} isn't a folder (plugged in and mounted?)."
+            return None if os.access(d, os.W_OK) else f"You can't write in {d}."
+
+        def go(v):
+            if not v:
+                return
+            d = Path(os.path.expanduser(v["dir"].strip()))
+            try:
+                pub = Path(k["pub_path"]).read_text(errors="replace")
+                _, _, label = console_key_line(pub)
+                files = {f"authorize-{k['name']}.sh": console_authorize_script(pub, k["name"]),
+                         f"{k['name']}.pub": pub if pub.endswith("\n") else pub + "\n",
+                         f"README-authorize-{k['name']}.txt": console_readme(k["name"], label)}
+                for n, text in files.items():
+                    (d / n).write_text(text)
+                (d / f"authorize-{k['name']}.sh").chmod(0o755)
+            except (OSError, ValueError) as e:
+                self._result("💾 Save to a USB stick", False, f"Couldn't write the files in {d}: {e}")
+                return
+            log_activity("SSH", f"Key {k['name']} saved for a console-only computer", str(d))
+            self._result("💾 Saved", True, f"In {d}:\n  " + "\n  ".join(files) + "\n\nAt the other computer's console:\n"
+                         f"  1. log in as the user you'll connect as\n  2. plug the stick in, find it:  lsblk -o NAME,"
+                         f"MOUNTPOINTS\n  3. sh /<where it is>/authorize-{k['name']}.sh\n  4. back here: ➕ Add Host, then "
+                         "🧪 Test Connection.\nEverything is in the README on the stick. Eject the stick before you pull "
+                         "it out.")
+        self.push_screen(FormModal("💾 Save to a USB stick or folder", fields, "Save", "primary", validate), go)
+
+    # ── 🗝 The keys allowed to log in to THIS computer (yours, and root's) ──
+    def _ssh_allowed_here(self) -> None:
+        def read() -> tuple:
+            mine, bad = local_authorized_keys(Path.home())
+            root, root_why = [], ""
+            rc, out = _run_quiet(["sudo", "-n", "sh", "-c", "for f in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2; "
+                                  "do [ -f \"$f\" ] && echo \"==> $f\" && cat \"$f\" && echo; done; echo BM-READ-OK"],
+                                 timeout=15)
+            if rc == 0 and "BM-READ-OK" in out:
+                seen = set()
+                for part in re.split(r"^==> ", out, flags=re.M)[1:]:
+                    fname, _, text = part.partition("\n")
+                    for e in authorized_keys_entries(text):
+                        if (e["blob"], e["options"]) not in seen:
+                            seen.add((e["blob"], e["options"]))
+                            root.append({**e, "file": fname.strip()})
+            else:
+                root_why = "needs sudo"
+            return mine, bad, root, root_why
+
+        def got(res: tuple) -> None:
+            mine_e, bad, root_e, root_why = res
+            self.set_status("")
+            own = self._ssh_mine_blobs()
+            hosts = {}
+            for h in self.state.get("ssh_hosts", []):
+                hosts.setdefault(h.get("host", ""), h)
+            items = []
+            for who, entries in ((os.environ.get("USER") or "you", mine_e), ("root", root_e)):
+                for e in entries:
+                    tags = []
+                    if e["blob"] in own:
+                        tags.append(f"this computer's own key {own[e['blob']]}")
+                    if e["type"] == "ssh-dss" or (e["type"] == "ssh-rsa" and 0 < e.get("bits", 0) < 3072):
+                        tags.append("⚠️ old/weak type")
+                    tags.append("limited" if e["options"] else "can do anything")
+                    label = (f"🗝 {who}: {e['comment'] or '(no label)'} · {e['type'].replace('ssh-', '')} · "
+                             f"{e['fp'][:19]}…  [{', '.join(tags)}]")
+                    items.append((label, lambda e=e, who=who: self._ssh_allowed_here_ask(e, who)))
+            if root_why:
+                items.append(("🔐 Also show root's keys (asks for your password once)…", self._ssh_allowed_here_root))
+            if bad:
+                items.append((f"⚠️ Couldn't read: {', '.join(bad)}", lambda: None))
+            if not mine_e and not root_e:
+                items.insert(0, ("No keys are allowed to log in here" + (" (yours)" if root_why else "") +
+                                 " — other computers log in with a password, or not at all.", lambda: None))
+            items.append(("📘 Which one is which? (SSH key best practices)", self._ssh_keys_check))
+            self._menu_fns("🗝 Keys allowed to log in to THIS computer — pick one to see or revoke", items)
+        self._in_background(read, got, "⏳ Reading the keys allowed here…")
+
+    def _ssh_allowed_here_root(self) -> None:
+        if self._prime_sudo():
+            self._ssh_allowed_here()
+
+    def _ssh_allowed_here_ask(self, e: dict, who: str) -> None:
+        body = (f"Another computer logs in to THIS one as {who} with this key:\n\n"
+                f"  {e['comment'] or '(no label)'}\n  {e['type']}  {e['fp']}\n" +
+                (f"  limited by: {e['options'][:200]}\n" if e["options"] else
+                 "  not limited: it can run anything as " + who + "\n") +
+                f"  in {e['file']}\n\n"
+                "Revoke it when that computer is lost, stolen, retired, or you don't know it. A dated copy of the file "
+                "is kept next to it (authorized_keys.before-revoke-…).\n\n"
+                "⚠️ A computer that backs up or syncs TO this one with this key stops being able to — its jobs fail "
+                "until it gets a new key.")
+        self._confirm(f"🚫 Revoke this key for {who} on this computer?", body, "Revoke it",
+                      lambda: self._ssh_allowed_here_revoke(e, who), "error",
+                      footer="Undo: put the line back from the dated copy.")
+
+    def _ssh_allowed_here_revoke(self, e: dict, who: str) -> None:
+        try:
+            script = ssh_revoke_command(e["blob"])
+        except ValueError as err:
+            self._result("🚫 Revoke", False, str(err))
+            return
+        if who == "root":
+            ok = self._run_terminal_steps([["sudo", "env", "HOME=/root", "sh", "-c", script]],
+                                          "Removing the key from root's ~/.ssh/authorized_keys (a dated copy is kept):")
+            self._result("🚫 Revoke", ok, "Removed from root's allowed keys." if ok else "It didn't go through — see "
+                         "what the terminal said.")
+            if not ok:
+                return
+        else:
+            rc, out = _run_quiet(["sh", "-c", script], timeout=20)
+            last = (out.strip().splitlines() or ["no answer"])[-1]
+            self._result("🚫 Revoke", rc == 0, "Removed from your allowed keys.\nThe file before the change:"
+                         + last[len("REVOKED"):] if rc == 0 else last[:300])
+            if rc != 0:
+                return
+        log_activity("SSH", f"Key allowed here revoked ({who})", f"{e['comment'] or '(no label)'} {e['fp']}")

@@ -9899,3 +9899,126 @@ def test_agreed_root_sync_never_records_a_moved_folder_silently(tmp_path, monkey
     assert BM.place_first_record_problem(str(data), "/etc/cron.d")
     assert BM.place_first_record_problem(str(data), "/var/backups")
     assert not BM.place_first_record_problem("/srv/stacks", "/srv/stacks")
+
+
+def test_console_key_command_and_usb_script_really_work(tmp_path):
+    """.222: your public key onto a computer you can't log in to yet — the one-line console command and the USB
+    script, run for real in a throw-away home: ~/.ssh made 700, authorized_keys 600, the key added ONCE (twice is
+    harmless), a missing last newline doesn't glue it to another key, a dated copy kept; a label can't break out."""
+    import os
+    import subprocess
+    pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq0yXx3b6Fm3o1x9w2zB2r0Q8a6s1Y2k4v5e6t7u8w9 alex@laptop'; touch PWNED; '\n"
+    line, blob, label = BM.console_key_line(pub)
+    assert "'" not in line and "PWNED" in label and ";" not in label
+    cmd = BM.console_authorize_cmd(pub)
+    home = tmp_path / "h1"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh/authorized_keys").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEY1 other")
+    env = {**os.environ, "HOME": str(home)}
+    for want in ("OK - key allowed", "OK - the key was already allowed"):
+        r = subprocess.run(["sh", "-c", cmd], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20)
+        assert r.returncode == 0 and want in r.stdout, r.stderr
+    ak = (home / ".ssh/authorized_keys").read_text().splitlines()
+    assert ak[0].endswith(" other") and sum(blob in x for x in ak) == 1 and len(ak) == 2
+    assert oct((home / ".ssh").stat().st_mode & 0o777) == "0o700"
+    assert oct((home / ".ssh/authorized_keys").stat().st_mode & 0o777) == "0o600"
+    assert list((home / ".ssh").glob("authorized_keys.before-*")) and not (tmp_path / "PWNED").exists()
+    # the USB script: same result in a home without ~/.ssh, and it says what's next
+    home2 = tmp_path / "h2"
+    home2.mkdir()
+    sc = tmp_path / "authorize-id_ed25519.sh"
+    sc.write_text(BM.console_authorize_script(pub, "id_ed25519"))
+    r = subprocess.run(["sh", str(sc)], env={**os.environ, "HOME": str(home2)}, capture_output=True, text=True,
+                       timeout=20, input="n\n")
+    assert r.returncode == 0 and "allowed to log in" in r.stdout and "ssh " in r.stdout, r.stdout + r.stderr
+    assert blob in (home2 / ".ssh/authorized_keys").read_text()
+    r = subprocess.run(["sh", str(sc)], env={**os.environ, "HOME": str(home2)}, capture_output=True, text=True, timeout=20)
+    assert "already allowed" in r.stdout
+    assert "lsblk" in BM.console_readme("id_ed25519", label)
+    # (review of .222) a commented-out copy doesn't count: the key is added; a LIMITED copy stops it (sshd uses the
+    # first line — it would stay limited), nothing changed; the console's umask is left as it was
+    home3 = tmp_path / "h3"
+    (home3 / ".ssh").mkdir(parents=True)
+    ak3 = home3 / ".ssh/authorized_keys"
+    ak3.write_text(f"# ssh-ed25519 {blob} disabled\n")
+    r = subprocess.run(["bash", "-c", "umask 022; " + cmd + "; umask"], env={**os.environ, "HOME": str(home3)},
+                       capture_output=True, text=True, timeout=20)
+    assert "OK - key allowed" in r.stdout and r.stdout.strip().endswith("0022")
+    assert any(x.startswith("ssh-ed25519 " + blob) for x in ak3.read_text().splitlines())
+    ak3.write_text(f'command="rrsync -ro /srv",restrict ssh-ed25519 {blob} backup-only\n')
+    r = subprocess.run(["sh", "-c", cmd], env={**os.environ, "HOME": str(home3)}, capture_output=True, text=True, timeout=20)
+    assert "NOT ADDED" in r.stdout and "FAILED" in r.stdout and ak3.read_text().count(blob) == 1
+    r = subprocess.run(["sh", str(sc)], env={**os.environ, "HOME": str(home3)}, capture_output=True, text=True, timeout=20)
+    assert r.returncode == 1 and "LIMITED" in r.stdout and ak3.read_text().count(blob) == 1
+    with pytest.raises(ValueError):
+        BM.console_key_line("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n")
+    # the keys allowed to log in HERE
+    entries, bad = BM.local_authorized_keys(home)
+    assert any(e["blob"] == blob for e in entries) and not bad and entries[0]["file"].endswith("authorized_keys")
+
+
+async def test_ssh_console_key_and_keys_allowed_here_screens(bm, tmp_path, monkeypatch):
+    """.222 on screen: 📤 a key's menu offers the console command (copied, with its steps) and the USB stick files;
+    🗝 Keys Allowed Here lists the keys in YOUR authorized_keys (root's: needs sudo, offered) and revokes one after
+    the typed "I agree", keeping a dated copy."""
+    import os
+    import shutil
+    import subprocess
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("ssh-keygen isn't installed")
+    ssh = bm.SSH_DIR
+    ssh.mkdir(parents=True, exist_ok=True)
+    for x in list(ssh.glob("id_*")) + list(ssh.glob("authorized_keys*")):
+        x.unlink()
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "me@thispc", "-f", str(ssh / "id_ed25519")],
+                   check=True, timeout=60)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "nas@backups", "-f", str(tmp_path / "nas")],
+                   check=True, timeout=60)
+    (ssh / "authorized_keys").write_text((tmp_path / "nas.pub").read_text())
+    menus = []
+    monkeypatch.setattr(bm.BackupManagerApp, "_menu_fns", lambda self, title, items: menus.append((title, items)))
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        k = {"name": "id_ed25519", "pub_path": str(ssh / "id_ed25519.pub"), "priv_path": str(ssh / "id_ed25519")}
+        app._ssh_key_console(k)
+        labels = [x[0] for x in menus[-1][1]]
+        assert any("one-line command" in x for x in labels) and any("USB stick" in x for x in labels)
+        app._ssh_console_cmd(k)
+        await pilot.pause(0.2)
+        body = " ".join(str(x.text if hasattr(x, "text") else x.render()) for x in app.screen.query("*")
+                        if isinstance(x, (bm.Static, bm.TextArea)))
+        assert "authorized_keys" in body and "Add Host" in body
+        await close_popups(app, pilot)
+        stick = tmp_path / "stick"
+        stick.mkdir()
+        app._ssh_console_usb(k)
+        await pilot.pause(0.2)
+        app.screen.query_one("#f-dir", bm.Input).value = str(stick)
+        await pilot.pause(0.1)
+        ok = [b for b in app.screen.query(bm.Button) if str(b.label) == "Save"]
+        ok[0].press()
+        await pilot.pause(0.3)
+        assert sorted(p.name for p in stick.iterdir()) == ["README-authorize-id_ed25519.txt", "authorize-id_ed25519.sh",
+                                                            "id_ed25519.pub"]
+        assert not any("PRIVATE KEY" in p.read_text() for p in stick.iterdir())
+        await close_popups(app, pilot)
+        # 🗝 Keys allowed to log in HERE
+        app._ssh_allowed_here()
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if menus and menus[-1][0].startswith("🗝 Keys allowed"):
+                break
+        items = menus[-1][1]
+        assert any("nas@backups" in x[0] and "can do anything" in x[0] for x in items)
+        assert any("root's keys" in x[0] for x in items)              # (sudo blocked in tests: offered, not read)
+        next(fn for lab, fn in items if "nas@backups" in lab)()
+        await pilot.pause(0.2)
+        app.screen.query_one("#agree-input", bm.Input).value = "I agree"
+        await pilot.pause(0.1)
+        app.screen.query_one("#agree-ok", bm.Button).press()
+        await pilot.pause(0.5)
+        assert "nas@backups" not in (ssh / "authorized_keys").read_text()
+        assert list(ssh.glob("authorized_keys.before-revoke-*"))
+        await close_popups(app, pilot)

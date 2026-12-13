@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.222
+
+- **📤 Put your key on a computer you can't log in to yet.** A server that only accepts keys can't receive yours
+  over SSH — but you can sit at its console. 🔑 Hosts & Keys › Enter on a key › 📤:
+  - **⌨ one line** to type or paste at its console (copied to your clipboard, with the steps): makes `~/.ssh` with
+    the right permissions, keeps a dated copy of `authorized_keys`, adds your key (twice is harmless), never
+    glues it onto a key without a last newline, fixes SELinux labels, leaves the console's own settings alone;
+    a disabled (commented-out) copy doesn't count; a LIMITED copy already there (a backup-only key) stops it and
+    says so — sshd uses the first matching line, so it would stay limited;
+  - **💾 a USB stick**: `authorize-<key>.sh` (short, says what it did and what's next; asks before adding a key
+    for root), your `.pub` and a README with every step — finding and mounting the stick, running it, testing the
+    login, and what to do on "Permission denied";
+  - only the public key travels; a key label that could break out of the command is cleaned first.
+- **🗝 Keys Allowed Here:** the keys other computers may log in to THIS one with — yours, and root's after your
+  password once (a computer that backs up here often logs in as root): label, fingerprint, old/weak types, limited
+  or "can do anything". Revoke one after a typed "I agree", with a dated copy kept and a warning that a computer
+  backing up here with it stops.
+- F1 help on the SSH page explains both.
+
 ### 2026.12.10.221
 
 - **Security: root reads your folders with nothing of yours on the way (closes what 2026.12.10.220 left open).**

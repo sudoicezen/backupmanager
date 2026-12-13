@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.221"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.222"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -15785,6 +15785,171 @@ on the server). Afterwards ssh warns you if it ever changes.
 Sources: OpenSSH's manuals (sshd(8) "AUTHORIZED_KEYS FILE FORMAT", ssh-keygen(1)); NIST IR 7966 "Security of
 Interactive and Automated Access Management Using Secure Shell (SSH)".
 """
+
+
+# ── Putting your public key on a computer you can't log in to yet (it only accepts keys; you have its console) ──
+def console_key_line(pub_text: str) -> tuple[str, str, str]:
+    """A public key file's text → (the line to add, its key data, its label) — only what's safe to type into a shell
+    between single quotes. ValueError: not a public key."""
+    f = ssh_key_fields((pub_text or "").strip().splitlines()[0] if (pub_text or "").strip() else "")
+    if not f or f["options"] or not SSH_BLOB_RE.match(f["blob"]) or not re.fullmatch(r"[a-z0-9@.-]+", f["type"]):
+        raise ValueError("That isn't a public key (.pub) file.")
+    label = re.sub(r"[^A-Za-z0-9@._:+-]", "-", f["comment"] or "")[:60]
+    return " ".join(x for x in (f["type"], f["blob"], label) if x), f["blob"], label
+
+
+_CK_ACTIVE = "'$2==k && $1 ~ /^(ssh|ecdsa|sk)-/ {f=1} END{exit !f}'"          # (an active line, no limits)
+_CK_LIMITED = ("'$1 !~ /^#/ {for(i=2;i<=NF;i++) if($i==k && $(i-1) ~ /^(ssh|ecdsa|sk)-/) f=1} END{exit !f}'")
+
+
+def console_authorize_cmd(pub_text: str) -> str:
+    """ONE line to type (or paste) at the other computer's console, logged in as the user you'll connect as: makes
+    ~/.ssh with the right permissions, adds the key unless it's there already (a dated copy of authorized_keys kept
+    first), fixes SELinux labels. A LIMITED copy already there stops it (sshd uses the first line that matches).
+    In a subshell: the console's own settings stay as they were. For sh / bash / zsh."""
+    line, blob, _ = console_key_line(pub_text)
+    return ("( umask 077; f=~/.ssh/authorized_keys; mkdir -p ~/.ssh && touch \"$f\" && "
+            f"if awk -v k='{blob}' {_CK_ACTIVE} \"$f\"; then echo \"OK - the key was already allowed for $(whoami)\"; "
+            f"elif awk -v k='{blob}' {_CK_LIMITED} \"$f\"; then echo \"NOT ADDED - a LIMITED copy of this key is in $f "
+            "(sshd uses the first): remove that line first\"; false; "
+            "else { [ ! -s \"$f\" ] || cp -p \"$f\" \"$f.before-$(date +%Y%m%d-%H%M%S)\"; } && "
+            "{ [ ! -s \"$f\" ] || [ -z \"$(tail -c1 \"$f\")\" ] || echo >> \"$f\"; } && "
+            f"echo '{line}' >> \"$f\" && echo \"OK - key allowed for $(whoami)\"; fi && "
+            "chmod 700 ~/.ssh && chmod 600 \"$f\" && { command -v restorecon >/dev/null && restorecon -R ~/.ssh; true; } ) "
+            "|| echo \"FAILED - see the message above\"")
+
+
+def console_authorize_script(pub_text: str, name: str) -> str:
+    """The same steps as a script to carry on a USB stick: says what it does and what's next, asks before adding
+    the key for root; always the running user's own home (never a HOME kept by sudo)."""
+    line, blob, label = console_key_line(pub_text)
+    return f"""#!/bin/sh
+# Allows ONE public key ({label or name}) to log in to THIS computer as the user who runs this script.
+# Made by backupmanager. Read it first: it only changes ~/.ssh/authorized_keys of the user running it.
+# Run it as that user, at this computer's console:   sh /path/to/authorize-{name}.sh
+KEY='{line}'
+BLOB='{blob}'
+set -u
+umask 077
+me=$(id -un)
+h=$HOME
+if [ "$(id -u)" = 0 ]; then          # (as root: root's own home — never a HOME that sudo kept from the user)
+    h=$(getent passwd 0 | cut -d: -f6); [ -n "$h" ] || h=/root
+fi
+if [ "$(id -u)" = 0 ]; then
+    echo "You are root: this allows the key to log in as ROOT ($h)."
+    echo "To allow it for another user instead, run:  sudo -u THAT_USER sh \"$0\""
+    printf 'Allow it for root? [y/N] '; read -r a
+    case "$a" in y|Y|yes) ;; *) echo "Nothing changed."; exit 1 ;; esac
+fi
+mkdir -p "$h/.ssh" || {{ echo "Couldn't make $h/.ssh - nothing changed."; exit 1; }}
+f="$h/.ssh/authorized_keys"
+if [ -f "$f" ] && awk -v k="$BLOB" {_CK_ACTIVE} "$f"; then
+    echo "This key is already allowed for $me - nothing to do."
+elif [ -f "$f" ] && awk -v k="$BLOB" {_CK_LIMITED} "$f"; then
+    echo "NOT ADDED: a LIMITED copy of this key is already in $f (only one command, or only from some addresses)."
+    echo "sshd uses the first line that matches, so it would stay limited. If that limit is no longer wanted,"
+    echo "remove that line yourself (it may be a backup-only key: check first), then run this again."
+    exit 1
+else
+    if [ -s "$f" ]; then
+        cp -p "$f" "$f.before-$(date +%Y%m%d-%H%M%S)" || {{ echo "Couldn't keep a copy of $f - nothing changed."; exit 1; }}
+        [ -z "$(tail -c1 "$f")" ] || echo >> "$f"
+    fi
+    echo "$KEY" >> "$f" || {{ echo "Couldn't write $f."; exit 1; }}
+    echo "Done: the key is allowed to log in as $me."
+fi
+chmod 700 "$h/.ssh"; chmod 600 "$f"
+command -v restorecon >/dev/null 2>&1 && restorecon -R "$h/.ssh"
+echo
+echo "Next, back on the computer that has the key: log in with"
+ip=$(hostname -I 2>/dev/null | awk '{{print $1}}'); [ -n "$ip" ] || ip=$(hostname)
+echo "    ssh $me@$ip"
+echo "If it still asks for a password or says 'Permission denied (publickey)': on this computer, run"
+echo "    sudo journalctl -u ssh -u sshd -n 20"
+echo "(usually: wrong user, or ~/.ssh owned by someone else)."
+"""
+
+
+def console_readme(name: str, label: str) -> str:
+    return f"""PUT YOUR SSH KEY ON A COMPUTER YOU CAN'T LOG IN TO YET
+========================================================
+
+What's on this stick
+  authorize-{name}.sh   a small script: allows your public key ({label or name}) to log in
+  {name}.pub            the public key itself (safe to share: it can't be used to log in anywhere)
+  this README
+
+Your PRIVATE key (the file without .pub) is NOT here and never needs to be: it stays on your computer.
+
+Steps, at the other computer's console (keyboard and screen, or its remote-management console)
+  1. Log in as the user you'll connect as (not root, unless you mean to log in as root).
+  2. Plug in this stick. Find where it's mounted:
+         lsblk -o NAME,SIZE,MOUNTPOINTS
+     Usually /media/<you>/<stick name> or /run/media/<you>/<stick name>. On a server without a desktop, mount it:
+         sudo mkdir -p /mnt/usb && sudo mount /dev/sdX1 /mnt/usb        (sdX1 = the stick, from lsblk)
+  3. Read the script, then run it:
+         less /mnt/usb/authorize-{name}.sh
+         sh /mnt/usb/authorize-{name}.sh
+     It says what it did. A copy of the old authorized_keys is kept next to it (authorized_keys.before-…).
+  4. Unmount the stick:  sudo umount /mnt/usb   (or eject it on a desktop).
+  5. Back on your computer: in backupmanager, 🔑 Hosts & Keys › ➕ Add Host with that computer's address and
+     user, then 🧪 Test Connection — it logs in with your key, no password.
+
+If it still says "Permission denied (publickey)"
+  - wrong user: the key was added for the user who ran the script;
+  - the folder isn't the user's: on that computer  ls -ld ~ ~/.ssh ~/.ssh/authorized_keys  — they must belong to
+    that user, and ~ and ~/.ssh must not be writable by others;
+  - the server keeps keys elsewhere: look for AuthorizedKeysFile in /etc/ssh/sshd_config;
+  - its log says why:  sudo journalctl -u ssh -u sshd -n 20
+
+Done with the stick? You can delete these files: the key is on that computer now.
+"""
+
+
+def local_authorized_keys(home: Path) -> tuple[list[dict], list[str]]:
+    """The keys allowed to log in to THIS computer as the user of that home (authorized_keys and authorized_keys2):
+    (entries with their file, files that exist but can't be read)."""
+    out, unreadable = [], []
+    seen = set()
+    for rel in SSH_AUTH_FILES:
+        p = home / rel
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(errors="replace")
+        except OSError:
+            unreadable.append(str(p))
+            continue
+        for e in authorized_keys_entries(text):
+            if (e["blob"], e["options"]) not in seen:
+                seen.add((e["blob"], e["options"]))
+                out.append({**e, "file": str(p)})
+    return out, unreadable
+
+
+SSH_CONSOLE_HOWTO = """\
+YOUR KEY ON A COMPUTER YOU CAN'T LOG IN TO YET
+
+The puzzle: a server set to accept only keys (no passwords) can't receive your key over SSH — you'd have to log in
+first. But you can sit at its console: its own keyboard and screen, a VM window, or a remote-management console.
+
+What needs to happen there: your PUBLIC key (the .pub file) is added to ~/.ssh/authorized_keys of the user you'll
+connect as. That's all a key login needs. The public key is safe to carry and show; your private key stays here.
+
+Two ways
+  ⌨ One line to type or paste — best when you can paste (a VM window, a web console). It makes ~/.ssh with the
+    right permissions, keeps a dated copy of authorized_keys, adds the key once, fixes SELinux labels.
+  💾 A USB stick — best at a real keyboard: a small script (read it first: it's short), your .pub and a README with
+    every step, including finding the stick (lsblk) and mounting it on a server without a desktop.
+
+Afterwards, here: ➕ Add Host with its address and user, then 🧪 Test Connection — it logs in with the key.
+
+Good habits
+  • Add it for the user you'll really use, not root (log in as root only when you have to).
+  • One key per computer you log in FROM: when one is lost, revoke just that one.
+  • See and revoke which keys may log in to THIS computer: 🗝 Keys Allowed Here.
+"""
 # --- DISCOVERY OF EXISTING BACKUPS ON REMOTES / PATHS ---
 DISCOVERY_INCLUDES = [
     "config", "keys/*", "README", "kopia.repository.f", "clonezilla-img",
@@ -21138,6 +21303,21 @@ addresses), root-login rules, allowed/blocked users and IP ranges. Changes are c
   retired computer, a replaced key): a dated copy of the host's file is kept first.
 * **Enter on a key › 🚫 Revoke this key on every host** — retire one of this computer's keys everywhere it's set
   up. Replacing a key: set the new one up first, test it, then revoke the old one.
+* **🗝 Keys Allowed Here** — the other way round: the keys other computers may log in to THIS one with (your
+  `~/.ssh/authorized_keys`, and root's after your password once): label, fingerprint, old/weak types, and whether
+  a key is limited to one command or can do anything. Pick one to revoke it (a dated copy is kept). A computer
+  that backs up to this one with that key stops being able to — you're told first.
+
+**A computer you can't log in to yet** (it only accepts keys, and you have its console — keyboard and screen, a VM
+window, a remote-management console): **Enter on a key › 📤 Put this key on a computer you can't log in to yet**.
+* **⌨ One line to type or paste** at its console, logged in as the user you'll connect as. It makes `~/.ssh` with
+  the right permissions, keeps a dated copy of `authorized_keys`, adds your key once and fixes SELinux labels. It's
+  copied to your clipboard too.
+* **💾 A USB stick:** writes `authorize-<key>.sh`, your `.pub` and a README with every step (finding the stick
+  with `lsblk`, mounting it on a server without a desktop, what to do on "Permission denied"). At the console:
+  `sh /<stick>/authorize-<key>.sh` — read it first, it's short.
+* Then here: **➕ Add Host** with its address and user, choose *my key already works*, and it's tested.
+Only the PUBLIC key travels — safe to carry and show. Your private key never leaves this computer.
 """,
     "view-scp": """
 # SSH › Recent File Copies (scp)
@@ -53251,6 +53431,7 @@ class BackupManagerApp(App):
         keys = getattr(self, "ssh_keys", None) or []
         if not keys:
             return [("+ Generate a new key…", lambda: self._handle_ssh_button("btn-ssh-genkey")),
+                    ("🗝 Keys allowed to log in to THIS computer…", self._ssh_allowed_here),
                     ("➕ Add a host (makes a key if you have none)…", self._ssh_add_host)]
         k = self._table_row("ssh-keys-table", keys)
         if not k:
@@ -53259,7 +53440,10 @@ class BackupManagerApp(App):
                  lambda: self._handle_ssh_button("btn-ssh-copykey")),
                 ("👁 Show the public key", lambda: self._show_text(f"🔑 {k['name']}.pub", Path(k["pub_path"]).read_text(
                     errors="replace"))),
+                ("📤 Put this key on a computer you can't log in to yet (console / USB stick)…",
+                 lambda: self._ssh_key_console(k)),
                 ("🩺 Check this key (and SSH key best practices)", self._ssh_keys_check),
+                ("🗝 Keys allowed to log in to THIS computer…", self._ssh_allowed_here),
                 ("🚫 Revoke this key on every host set up here (retire it)…",
                  lambda: self._ssh_key_revoke_everywhere(k))]
 
@@ -58629,6 +58813,7 @@ class BackupManagerApp(App):
                 yield Button("+ Generate New Key", variant="primary", id="btn-ssh-genkey")
                 yield Button("📋 Copy Public Key", id="btn-ssh-copykey")
                 yield Button("🩺 Check My Keys", id="btn-ssh-checkkeys")
+                yield Button("🗝 Keys Allowed Here", id="btn-ssh-allowedhere")
                 yield Button("Refresh", id="btn-ssh-refresh")
             yield Label("Local SSH Keys (~/.ssh):", classes="section-header")
             yield DataTable(id="ssh-keys-table")
@@ -59342,6 +59527,8 @@ class BackupManagerApp(App):
             self._open_ssh_setup()
         elif bid == "btn-ssh-checkkeys":
             self._ssh_keys_check()
+        elif bid == "btn-ssh-allowedhere":
+            self._ssh_allowed_here()
         elif bid == "btn-ssh-genkey":
             self._ssh_generate_key()
         elif bid == "btn-ssh-copykey":
@@ -59780,6 +59967,168 @@ class BackupManagerApp(App):
             self._confirm(f"🚫 Revoke {k['name']} on every host?", body, "Revoke it everywhere", go, "error",
                           footer="Undo: put the line back from the dated copy on each host.")
         self._in_background(read_all, ask, f"⏳ Reading the allowed keys on {len(hosts)} host(s)…")
+
+    # ── 📤 Your key onto a computer you can't log in to yet (keys only; you have its console) ──
+    def _ssh_key_console(self, k: dict) -> None:
+        self._menu_fns(f"📤 Put {k['name']}.pub on a computer you can't log in to yet", [
+            ("⌨ A one-line command to type or paste at its console", lambda: self._ssh_console_cmd(k)),
+            ("💾 Save a script + instructions to a USB stick or folder…", lambda: self._ssh_console_usb(k)),
+            ("📖 How this works", lambda: self._show_text("📤 Your key on a computer you can't log in to yet",
+                                                         SSH_CONSOLE_HOWTO))])
+
+    def _ssh_console_cmd(self, k: dict) -> None:
+        try:
+            cmd = console_authorize_cmd(Path(k["pub_path"]).read_text(errors="replace"))
+        except (OSError, ValueError) as e:
+            self._result("📤 Console command", False, str(e))
+            return
+        self._copy_text_with_feedback(cmd, "the console command")
+        self._show_text("⌨ Type this at the other computer's console", (
+            "1. At the other computer's console, log in as the user you'll connect as.\n"
+            "2. Type (or paste, in a VM window or a remote-management console) this ONE line, then Enter:\n\n"
+            f"{cmd}\n\n"
+            "3. It answers \"OK - key allowed for <user>\". It made ~/.ssh if needed, kept a dated copy of\n"
+            "   authorized_keys, added your key (running it twice is harmless) and set the permissions. It says\n"
+            "   NOT ADDED when a limited copy of the key is there already (a backup-only key, say): sshd uses the\n"
+            "   first one, so that line has to go first — check what it's for before removing it.\n"
+            "4. Back here: ➕ Add Host with that computer's address and user, then 🧪 Test Connection.\n\n"
+            "Copied to your clipboard too. Typing it by hand? The long part is your key: one wrong letter and it\n"
+            "won't match — the USB stick way (💾) avoids typing it.\n"
+            "Its login shell is fish? Type  bash  first, then the line.\n\n"
+            "Only your PUBLIC key is in it — safe to show or send. Your private key never leaves this computer."))
+
+    def _ssh_console_usb(self, k: dict) -> None:
+        import getpass
+        me = getpass.getuser()
+        guess = next((str(p) for p in sorted(Path("/media", me).glob("*")) + sorted(Path("/run/media", me).glob("*"))
+                      if p.is_dir()), str(Path.home()))
+        fields = [
+            {"kind": "note", "value": f"Writes 3 files for [b]{k['name']}[/b]: authorize-{k['name']}.sh (allows the key "
+                                      f"there), {k['name']}.pub and README-authorize-{k['name']}.txt (the steps). Your "
+                                      "private key is never written there."},
+            {"kind": "input", "id": "dir", "label": "Folder (a USB stick is usually under /media/<you>/):", "value": guess,
+             "browse": True},
+        ]
+
+        def validate(v):
+            d = Path(os.path.expanduser((v.get("dir") or "").strip()))
+            if not d.is_dir():
+                return f"{d} isn't a folder (plugged in and mounted?)."
+            return None if os.access(d, os.W_OK) else f"You can't write in {d}."
+
+        def go(v):
+            if not v:
+                return
+            d = Path(os.path.expanduser(v["dir"].strip()))
+            try:
+                pub = Path(k["pub_path"]).read_text(errors="replace")
+                _, _, label = console_key_line(pub)
+                files = {f"authorize-{k['name']}.sh": console_authorize_script(pub, k["name"]),
+                         f"{k['name']}.pub": pub if pub.endswith("\n") else pub + "\n",
+                         f"README-authorize-{k['name']}.txt": console_readme(k["name"], label)}
+                for n, text in files.items():
+                    (d / n).write_text(text)
+                (d / f"authorize-{k['name']}.sh").chmod(0o755)
+            except (OSError, ValueError) as e:
+                self._result("💾 Save to a USB stick", False, f"Couldn't write the files in {d}: {e}")
+                return
+            log_activity("SSH", f"Key {k['name']} saved for a console-only computer", str(d))
+            self._result("💾 Saved", True, f"In {d}:\n  " + "\n  ".join(files) + "\n\nAt the other computer's console:\n"
+                         f"  1. log in as the user you'll connect as\n  2. plug the stick in, find it:  lsblk -o NAME,"
+                         f"MOUNTPOINTS\n  3. sh /<where it is>/authorize-{k['name']}.sh\n  4. back here: ➕ Add Host, then "
+                         "🧪 Test Connection.\nEverything is in the README on the stick. Eject the stick before you pull "
+                         "it out.")
+        self.push_screen(FormModal("💾 Save to a USB stick or folder", fields, "Save", "primary", validate), go)
+
+    # ── 🗝 The keys allowed to log in to THIS computer (yours, and root's) ──
+    def _ssh_allowed_here(self) -> None:
+        def read() -> tuple:
+            mine, bad = local_authorized_keys(Path.home())
+            root, root_why = [], ""
+            rc, out = _run_quiet(["sudo", "-n", "sh", "-c", "for f in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2; "
+                                  "do [ -f \"$f\" ] && echo \"==> $f\" && cat \"$f\" && echo; done; echo BM-READ-OK"],
+                                 timeout=15)
+            if rc == 0 and "BM-READ-OK" in out:
+                seen = set()
+                for part in re.split(r"^==> ", out, flags=re.M)[1:]:
+                    fname, _, text = part.partition("\n")
+                    for e in authorized_keys_entries(text):
+                        if (e["blob"], e["options"]) not in seen:
+                            seen.add((e["blob"], e["options"]))
+                            root.append({**e, "file": fname.strip()})
+            else:
+                root_why = "needs sudo"
+            return mine, bad, root, root_why
+
+        def got(res: tuple) -> None:
+            mine_e, bad, root_e, root_why = res
+            self.set_status("")
+            own = self._ssh_mine_blobs()
+            hosts = {}
+            for h in self.state.get("ssh_hosts", []):
+                hosts.setdefault(h.get("host", ""), h)
+            items = []
+            for who, entries in ((os.environ.get("USER") or "you", mine_e), ("root", root_e)):
+                for e in entries:
+                    tags = []
+                    if e["blob"] in own:
+                        tags.append(f"this computer's own key {own[e['blob']]}")
+                    if e["type"] == "ssh-dss" or (e["type"] == "ssh-rsa" and 0 < e.get("bits", 0) < 3072):
+                        tags.append("⚠️ old/weak type")
+                    tags.append("limited" if e["options"] else "can do anything")
+                    label = (f"🗝 {who}: {e['comment'] or '(no label)'} · {e['type'].replace('ssh-', '')} · "
+                             f"{e['fp'][:19]}…  [{', '.join(tags)}]")
+                    items.append((label, lambda e=e, who=who: self._ssh_allowed_here_ask(e, who)))
+            if root_why:
+                items.append(("🔐 Also show root's keys (asks for your password once)…", self._ssh_allowed_here_root))
+            if bad:
+                items.append((f"⚠️ Couldn't read: {', '.join(bad)}", lambda: None))
+            if not mine_e and not root_e:
+                items.insert(0, ("No keys are allowed to log in here" + (" (yours)" if root_why else "") +
+                                 " — other computers log in with a password, or not at all.", lambda: None))
+            items.append(("📘 Which one is which? (SSH key best practices)", self._ssh_keys_check))
+            self._menu_fns("🗝 Keys allowed to log in to THIS computer — pick one to see or revoke", items)
+        self._in_background(read, got, "⏳ Reading the keys allowed here…")
+
+    def _ssh_allowed_here_root(self) -> None:
+        if self._prime_sudo():
+            self._ssh_allowed_here()
+
+    def _ssh_allowed_here_ask(self, e: dict, who: str) -> None:
+        body = (f"Another computer logs in to THIS one as {who} with this key:\n\n"
+                f"  {e['comment'] or '(no label)'}\n  {e['type']}  {e['fp']}\n" +
+                (f"  limited by: {e['options'][:200]}\n" if e["options"] else
+                 "  not limited: it can run anything as " + who + "\n") +
+                f"  in {e['file']}\n\n"
+                "Revoke it when that computer is lost, stolen, retired, or you don't know it. A dated copy of the file "
+                "is kept next to it (authorized_keys.before-revoke-…).\n\n"
+                "⚠️ A computer that backs up or syncs TO this one with this key stops being able to — its jobs fail "
+                "until it gets a new key.")
+        self._confirm(f"🚫 Revoke this key for {who} on this computer?", body, "Revoke it",
+                      lambda: self._ssh_allowed_here_revoke(e, who), "error",
+                      footer="Undo: put the line back from the dated copy.")
+
+    def _ssh_allowed_here_revoke(self, e: dict, who: str) -> None:
+        try:
+            script = ssh_revoke_command(e["blob"])
+        except ValueError as err:
+            self._result("🚫 Revoke", False, str(err))
+            return
+        if who == "root":
+            ok = self._run_terminal_steps([["sudo", "env", "HOME=/root", "sh", "-c", script]],
+                                          "Removing the key from root's ~/.ssh/authorized_keys (a dated copy is kept):")
+            self._result("🚫 Revoke", ok, "Removed from root's allowed keys." if ok else "It didn't go through — see "
+                         "what the terminal said.")
+            if not ok:
+                return
+        else:
+            rc, out = _run_quiet(["sh", "-c", script], timeout=20)
+            last = (out.strip().splitlines() or ["no answer"])[-1]
+            self._result("🚫 Revoke", rc == 0, "Removed from your allowed keys.\nThe file before the change:"
+                         + last[len("REVOKED"):] if rc == 0 else last[:300])
+            if rc != 0:
+                return
+        log_activity("SSH", f"Key allowed here revoked ({who})", f"{e['comment'] or '(no label)'} {e['fp']}")
     # --- One-off "Copy Files" (rclone copy) ---
     def _open_copy_dialog(self) -> None:
         def handle(v: dict | None) -> None:

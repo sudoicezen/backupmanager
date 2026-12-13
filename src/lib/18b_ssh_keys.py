@@ -207,3 +207,168 @@ on the server). Afterwards ssh warns you if it ever changes.
 Sources: OpenSSH's manuals (sshd(8) "AUTHORIZED_KEYS FILE FORMAT", ssh-keygen(1)); NIST IR 7966 "Security of
 Interactive and Automated Access Management Using Secure Shell (SSH)".
 """
+
+
+# ── Putting your public key on a computer you can't log in to yet (it only accepts keys; you have its console) ──
+def console_key_line(pub_text: str) -> tuple[str, str, str]:
+    """A public key file's text → (the line to add, its key data, its label) — only what's safe to type into a shell
+    between single quotes. ValueError: not a public key."""
+    f = ssh_key_fields((pub_text or "").strip().splitlines()[0] if (pub_text or "").strip() else "")
+    if not f or f["options"] or not SSH_BLOB_RE.match(f["blob"]) or not re.fullmatch(r"[a-z0-9@.-]+", f["type"]):
+        raise ValueError("That isn't a public key (.pub) file.")
+    label = re.sub(r"[^A-Za-z0-9@._:+-]", "-", f["comment"] or "")[:60]
+    return " ".join(x for x in (f["type"], f["blob"], label) if x), f["blob"], label
+
+
+_CK_ACTIVE = "'$2==k && $1 ~ /^(ssh|ecdsa|sk)-/ {f=1} END{exit !f}'"          # (an active line, no limits)
+_CK_LIMITED = ("'$1 !~ /^#/ {for(i=2;i<=NF;i++) if($i==k && $(i-1) ~ /^(ssh|ecdsa|sk)-/) f=1} END{exit !f}'")
+
+
+def console_authorize_cmd(pub_text: str) -> str:
+    """ONE line to type (or paste) at the other computer's console, logged in as the user you'll connect as: makes
+    ~/.ssh with the right permissions, adds the key unless it's there already (a dated copy of authorized_keys kept
+    first), fixes SELinux labels. A LIMITED copy already there stops it (sshd uses the first line that matches).
+    In a subshell: the console's own settings stay as they were. For sh / bash / zsh."""
+    line, blob, _ = console_key_line(pub_text)
+    return ("( umask 077; f=~/.ssh/authorized_keys; mkdir -p ~/.ssh && touch \"$f\" && "
+            f"if awk -v k='{blob}' {_CK_ACTIVE} \"$f\"; then echo \"OK - the key was already allowed for $(whoami)\"; "
+            f"elif awk -v k='{blob}' {_CK_LIMITED} \"$f\"; then echo \"NOT ADDED - a LIMITED copy of this key is in $f "
+            "(sshd uses the first): remove that line first\"; false; "
+            "else { [ ! -s \"$f\" ] || cp -p \"$f\" \"$f.before-$(date +%Y%m%d-%H%M%S)\"; } && "
+            "{ [ ! -s \"$f\" ] || [ -z \"$(tail -c1 \"$f\")\" ] || echo >> \"$f\"; } && "
+            f"echo '{line}' >> \"$f\" && echo \"OK - key allowed for $(whoami)\"; fi && "
+            "chmod 700 ~/.ssh && chmod 600 \"$f\" && { command -v restorecon >/dev/null && restorecon -R ~/.ssh; true; } ) "
+            "|| echo \"FAILED - see the message above\"")
+
+
+def console_authorize_script(pub_text: str, name: str) -> str:
+    """The same steps as a script to carry on a USB stick: says what it does and what's next, asks before adding
+    the key for root; always the running user's own home (never a HOME kept by sudo)."""
+    line, blob, label = console_key_line(pub_text)
+    return f"""#!/bin/sh
+# Allows ONE public key ({label or name}) to log in to THIS computer as the user who runs this script.
+# Made by backupmanager. Read it first: it only changes ~/.ssh/authorized_keys of the user running it.
+# Run it as that user, at this computer's console:   sh /path/to/authorize-{name}.sh
+KEY='{line}'
+BLOB='{blob}'
+set -u
+umask 077
+me=$(id -un)
+h=$HOME
+if [ "$(id -u)" = 0 ]; then          # (as root: root's own home — never a HOME that sudo kept from the user)
+    h=$(getent passwd 0 | cut -d: -f6); [ -n "$h" ] || h=/root
+fi
+if [ "$(id -u)" = 0 ]; then
+    echo "You are root: this allows the key to log in as ROOT ($h)."
+    echo "To allow it for another user instead, run:  sudo -u THAT_USER sh \"$0\""
+    printf 'Allow it for root? [y/N] '; read -r a
+    case "$a" in y|Y|yes) ;; *) echo "Nothing changed."; exit 1 ;; esac
+fi
+mkdir -p "$h/.ssh" || {{ echo "Couldn't make $h/.ssh - nothing changed."; exit 1; }}
+f="$h/.ssh/authorized_keys"
+if [ -f "$f" ] && awk -v k="$BLOB" {_CK_ACTIVE} "$f"; then
+    echo "This key is already allowed for $me - nothing to do."
+elif [ -f "$f" ] && awk -v k="$BLOB" {_CK_LIMITED} "$f"; then
+    echo "NOT ADDED: a LIMITED copy of this key is already in $f (only one command, or only from some addresses)."
+    echo "sshd uses the first line that matches, so it would stay limited. If that limit is no longer wanted,"
+    echo "remove that line yourself (it may be a backup-only key: check first), then run this again."
+    exit 1
+else
+    if [ -s "$f" ]; then
+        cp -p "$f" "$f.before-$(date +%Y%m%d-%H%M%S)" || {{ echo "Couldn't keep a copy of $f - nothing changed."; exit 1; }}
+        [ -z "$(tail -c1 "$f")" ] || echo >> "$f"
+    fi
+    echo "$KEY" >> "$f" || {{ echo "Couldn't write $f."; exit 1; }}
+    echo "Done: the key is allowed to log in as $me."
+fi
+chmod 700 "$h/.ssh"; chmod 600 "$f"
+command -v restorecon >/dev/null 2>&1 && restorecon -R "$h/.ssh"
+echo
+echo "Next, back on the computer that has the key: log in with"
+ip=$(hostname -I 2>/dev/null | awk '{{print $1}}'); [ -n "$ip" ] || ip=$(hostname)
+echo "    ssh $me@$ip"
+echo "If it still asks for a password or says 'Permission denied (publickey)': on this computer, run"
+echo "    sudo journalctl -u ssh -u sshd -n 20"
+echo "(usually: wrong user, or ~/.ssh owned by someone else)."
+"""
+
+
+def console_readme(name: str, label: str) -> str:
+    return f"""PUT YOUR SSH KEY ON A COMPUTER YOU CAN'T LOG IN TO YET
+========================================================
+
+What's on this stick
+  authorize-{name}.sh   a small script: allows your public key ({label or name}) to log in
+  {name}.pub            the public key itself (safe to share: it can't be used to log in anywhere)
+  this README
+
+Your PRIVATE key (the file without .pub) is NOT here and never needs to be: it stays on your computer.
+
+Steps, at the other computer's console (keyboard and screen, or its remote-management console)
+  1. Log in as the user you'll connect as (not root, unless you mean to log in as root).
+  2. Plug in this stick. Find where it's mounted:
+         lsblk -o NAME,SIZE,MOUNTPOINTS
+     Usually /media/<you>/<stick name> or /run/media/<you>/<stick name>. On a server without a desktop, mount it:
+         sudo mkdir -p /mnt/usb && sudo mount /dev/sdX1 /mnt/usb        (sdX1 = the stick, from lsblk)
+  3. Read the script, then run it:
+         less /mnt/usb/authorize-{name}.sh
+         sh /mnt/usb/authorize-{name}.sh
+     It says what it did. A copy of the old authorized_keys is kept next to it (authorized_keys.before-…).
+  4. Unmount the stick:  sudo umount /mnt/usb   (or eject it on a desktop).
+  5. Back on your computer: in backupmanager, 🔑 Hosts & Keys › ➕ Add Host with that computer's address and
+     user, then 🧪 Test Connection — it logs in with your key, no password.
+
+If it still says "Permission denied (publickey)"
+  - wrong user: the key was added for the user who ran the script;
+  - the folder isn't the user's: on that computer  ls -ld ~ ~/.ssh ~/.ssh/authorized_keys  — they must belong to
+    that user, and ~ and ~/.ssh must not be writable by others;
+  - the server keeps keys elsewhere: look for AuthorizedKeysFile in /etc/ssh/sshd_config;
+  - its log says why:  sudo journalctl -u ssh -u sshd -n 20
+
+Done with the stick? You can delete these files: the key is on that computer now.
+"""
+
+
+def local_authorized_keys(home: Path) -> tuple[list[dict], list[str]]:
+    """The keys allowed to log in to THIS computer as the user of that home (authorized_keys and authorized_keys2):
+    (entries with their file, files that exist but can't be read)."""
+    out, unreadable = [], []
+    seen = set()
+    for rel in SSH_AUTH_FILES:
+        p = home / rel
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(errors="replace")
+        except OSError:
+            unreadable.append(str(p))
+            continue
+        for e in authorized_keys_entries(text):
+            if (e["blob"], e["options"]) not in seen:
+                seen.add((e["blob"], e["options"]))
+                out.append({**e, "file": str(p)})
+    return out, unreadable
+
+
+SSH_CONSOLE_HOWTO = """\
+YOUR KEY ON A COMPUTER YOU CAN'T LOG IN TO YET
+
+The puzzle: a server set to accept only keys (no passwords) can't receive your key over SSH — you'd have to log in
+first. But you can sit at its console: its own keyboard and screen, a VM window, or a remote-management console.
+
+What needs to happen there: your PUBLIC key (the .pub file) is added to ~/.ssh/authorized_keys of the user you'll
+connect as. That's all a key login needs. The public key is safe to carry and show; your private key stays here.
+
+Two ways
+  ⌨ One line to type or paste — best when you can paste (a VM window, a web console). It makes ~/.ssh with the
+    right permissions, keeps a dated copy of authorized_keys, adds the key once, fixes SELinux labels.
+  💾 A USB stick — best at a real keyboard: a small script (read it first: it's short), your .pub and a README with
+    every step, including finding the stick (lsblk) and mounting it on a server without a desktop.
+
+Afterwards, here: ➕ Add Host with its address and user, then 🧪 Test Connection — it logs in with the key.
+
+Good habits
+  • Add it for the user you'll really use, not root (log in as root only when you have to).
+  • One key per computer you log in FROM: when one is lost, revoke just that one.
+  • See and revoke which keys may log in to THIS computer: 🗝 Keys Allowed Here.
+"""

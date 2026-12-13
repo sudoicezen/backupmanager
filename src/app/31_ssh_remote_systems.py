@@ -16,6 +16,7 @@
                 yield Button("+ Generate New Key", variant="primary", id="btn-ssh-genkey")
                 yield Button("📋 Copy Public Key", id="btn-ssh-copykey")
                 yield Button("🩺 Check My Keys", id="btn-ssh-checkkeys")
+                yield Button("🗝 Keys Allowed Here", id="btn-ssh-allowedhere")
                 yield Button("Refresh", id="btn-ssh-refresh")
             yield Label("Local SSH Keys (~/.ssh):", classes="section-header")
             yield DataTable(id="ssh-keys-table")
@@ -729,6 +730,8 @@
             self._open_ssh_setup()
         elif bid == "btn-ssh-checkkeys":
             self._ssh_keys_check()
+        elif bid == "btn-ssh-allowedhere":
+            self._ssh_allowed_here()
         elif bid == "btn-ssh-genkey":
             self._ssh_generate_key()
         elif bid == "btn-ssh-copykey":

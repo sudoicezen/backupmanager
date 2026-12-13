@@ -508,6 +508,25 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.222
+
+- **📤 Put your key on a computer you can't log in to yet.** A server that only accepts keys can't receive yours
+  over SSH — but you can sit at its console. 🔑 Hosts & Keys › Enter on a key › 📤:
+  - **⌨ one line** to type or paste at its console (copied to your clipboard, with the steps): makes `~/.ssh` with
+    the right permissions, keeps a dated copy of `authorized_keys`, adds your key (twice is harmless), never
+    glues it onto a key without a last newline, fixes SELinux labels, leaves the console's own settings alone;
+    a disabled (commented-out) copy doesn't count; a LIMITED copy already there (a backup-only key) stops it and
+    says so — sshd uses the first matching line, so it would stay limited;
+  - **💾 a USB stick**: `authorize-<key>.sh` (short, says what it did and what's next; asks before adding a key
+    for root), your `.pub` and a README with every step — finding and mounting the stick, running it, testing the
+    login, and what to do on "Permission denied";
+  - only the public key travels; a key label that could break out of the command is cleaned first.
+- **🗝 Keys Allowed Here:** the keys other computers may log in to THIS one with — yours, and root's after your
+  password once (a computer that backs up here often logs in as root): label, fingerprint, old/weak types, limited
+  or "can do anything". Revoke one after a typed "I agree", with a dated copy kept and a warning that a computer
+  backing up here with it stops.
+- F1 help on the SSH page explains both.
+
 ### 2026.12.10.221
 
 - **Security: root reads your folders with nothing of yours on the way (closes what 2026.12.10.220 left open).**
@@ -597,29 +616,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   computer" instead of "outside the stacks folder". The manager is remembered while a stack is stopped, and a refresh
   that can't look at the containers never overwrites the real folder found before. (Found by the review before
   release.)
-
-### 2026.12.10.217
-
-- **📸 Sync from a snapshot (ZFS), for root one-way and copy syncs.** The same idea as for Backrest plans: after the
-  pre-sync steps, the source folder (and every dataset nested inside) is frozen in a ZFS snapshot, every destination
-  copies from it at the usual paths, and it's removed afterwards. What a pre-sync step paused runs again right after
-  the snapshot. If one can't be taken, the live files are synced and the alert says why. Tick it in the sync's editor
-  (next to 🗄️ Pre-sync Steps). Only for syncs root runs on a schedule (making a snapshot needs root), one-way or
-  copy (a two-way sync writes back into the folder, and a snapshot is read-only), from a folder on this computer.
-  Live syncs don't get it on purpose: their runs are small and frequent, so there's little to gain and a lot of
-  snapshot churn. A sync without it gets exactly the script it had.
-- **"Pause" first, not "stop".** The pre-backup and pre-sync step now reads "⏸ Pause containers while it runs", and
-  pausing is the first, recommended choice; "⏹ Stop them instead" is second, for an app that really needs a clean
-  shutdown. A backup tool announcing it will stop your apps sounds alarming; most of the time a pause (frozen in
-  place for the moment it takes) is all a consistent copy needs. Existing steps keep whichever you chose.
-- With 📸, the checks that protect a mirror's destination (a source that suddenly emptied, how many files would be
-  deleted) read the same snapshot as the copy, never the live folder next to it. Anything mounted inside a folder
-  that 📸 can't freeze is refused with the reason; only its own ZFS datasets, network mounts (left out anyway) and
-  the kernel's own are allowed, since the snapshot would hide anything else and a mirror would delete its copies.
-  Switching a 📸 sync to two-way or to your own crontab is refused instead of silently reading live files. (Found by
-  the review before release.)
-- Tested for real in CI: a root one-way sync's own script, with rclone and with rsync, from a ZFS folder with a nested
-  dataset, synced from the snapshot, with nothing left behind; a tmpfs mounted inside a folder is refused.
 <!-- recent-changes:end -->
 
 ## License

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.216"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.217"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -8964,10 +8964,10 @@ sync_worker() {
             local NDEL=0 EMPTIED_SRC=0
             if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
-                NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
+                NDEL=$(@@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
                 ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few)
-                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(find "$SOURCE" -mindepth 1 ! -type d ! -name .sync ! -name .backupmanager-crumb.json ! -name '*.tmp' ! -name '*.part' ! -name '*~' -print -quit 2>/dev/null)" ]]; then
+                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(@@VR@@find "$SOURCE" -mindepth 1 ! -type d ! -name .sync ! -name .backupmanager-crumb.json ! -name '*.tmp' ! -name '*.part' ! -name '*~' -print -quit 2>/dev/null)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
@@ -8979,7 +8979,7 @@ sync_worker() {
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
-                rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
+                @@VR@@rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
                 # (rsync's exit code keeps only one reason: "files vanished" (24) hides "deletion limit reached" (25))
                 if [ $EXIT_CODE -eq 24 ] && grep -q "Deletions stopped due to --max-delete limit" "$RUN_LOG"; then
@@ -9272,7 +9272,7 @@ sync_worker() {
             fi
         elif [[ "$SYNC_MODE" == "copy" ]]; then
             log_msg "One-way copying (never deletes) $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
+            @@VR@@rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         else
             local MD=() NDEL=0 EMPTIED_SRC=0
@@ -9280,13 +9280,13 @@ sync_worker() {
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
                 local DRY
                 DRY=$(mktemp)
-                rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 rm -f "$DRY"
                 MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
                 # a listing that fails says nothing, so it holds too — the safe side)
-                if (( NDEL > 0 )) && [[ -z "$(rclone lsf -R --files-only "$SOURCE" --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**" --exclude "*.tmp" --exclude "*.part" --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
+                if (( NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**" --exclude "*.tmp" --exclude "*.part" --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
@@ -9298,7 +9298,7 @@ sync_worker() {
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
+                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
             fi
         fi
@@ -9403,7 +9403,7 @@ on_exit() {
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
     [[ -n "${PRE_HOOK:-}" ]] && bm_resume_containers "${PRE_HOOK%.pre.sh}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
-    give_back "$RCLONE_CONFIG"
+    give_back "$RCLONE_CONFIG"@@VIEW_END@@
 }
 @@RESUME_BASH@@
 trap on_exit EXIT
@@ -9460,8 +9460,7 @@ case "$1" in
                 log_msg "WARNING: a pre-sync step failed - syncing anyway"
             fi
         fi
-        run_job 0
-        exit $?
+@@RUN_ONCE@@
         ;;
 esac
 
@@ -10262,6 +10261,43 @@ def root_rclone_bin() -> str | None:
                  if Path(d, "rclone").exists() and root_safe_dir(d)), None)
 
 
+def sync_view_on(job: dict) -> bool:
+    """📸 for this sync: asked for, a one-way / copy job root runs on a schedule, from a folder on this computer."""
+    return bool(job.get("snap_view")) and job.get("trigger") == "cron-root" and \
+        job.get("mode", "oneway") in ("oneway", "copy") and str(job.get("source", "")).startswith("/")
+
+
+def sync_view_vals(job: dict, on: bool) -> dict:
+    """The script's 📸 pieces — nothing at all when it's off (the script stays exactly what it was)."""
+    plain = "        run_job 0\n        exit $?"
+    if not on:
+        return {"VR": "", "VIEW_END": "", "RUN_ONCE": plain}
+    tag = snapview_tag("sync", job["id"])
+    return {
+        "VR": "$VIEWRUN ",
+        "VIEW_END": '\n    [[ -n "${BM_VIEW_TAG:-}" ]] && bm_view_end 2>&1 | while IFS= read -r L; do log_msg "  $L"; done',
+        # (after the pre-sync steps — a dump is in the snapshot; what they paused runs again right after it; when no
+        # snapshot can be taken, the live files are synced and the alert says why)
+        "RUN_ONCE": f"""        VIEWRUN=""
+        if [[ $EUID -eq 0 ]]; then
+            if bm_view_start {shlex.quote(tag)} "$SOURCE"; then
+                VIEWRUN=bm_view_run
+                log_msg "📸 Syncing from a snapshot of $SOURCE taken at $(date +%H:%M:%S)$BM_VIEW_NOTE"
+                if [[ -n "${{PRE_HOOK:-}}" && -s "${{PRE_HOOK%.pre.sh}}.resume" ]]; then
+                    log_msg "  (what the pre-sync steps paused runs again now - the snapshot holds it)"
+                    bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+                fi
+            else
+                log_msg "WARNING: no snapshot this time ($BM_VIEW_WHY) - syncing the live files"
+                send_sync_warning "Not synced from a snapshot this time" "$BM_VIEW_WHY - the live files were synced instead."
+            fi
+        fi
+        run_job 0; RC=$?
+        [[ -n "${{BM_VIEW_TAG:-}}" ]] && bm_view_end 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+        exit $RC""",
+    }
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     root = job.get("trigger") == "cron-root"
     rclone_bin = root_rclone_bin() if root else shutil.which("rclone")
@@ -10269,6 +10305,7 @@ def render_sync_script(state: dict, job: dict) -> str:
     if job.get("trigger") == "cron-root":
         tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]   # (rclone's folder first: the one that was checked)
     extra_path = ":".join(dict.fromkeys(tool_dirs))
+    view_on = sync_view_on(job)
     vals = {
         "JOB_ID": job["id"],
         "SOURCE": job["source"],
@@ -10306,7 +10343,8 @@ def render_sync_script(state: dict, job: dict) -> str:
         "RCLONE_PASS": rclone_pass_bash(job.get("trigger") == "cron-root"),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
-        "RESUME_BASH": RESUME_BASH,
+        "RESUME_BASH": RESUME_BASH + (SNAPVIEW_BASH if view_on else ""),
+        **sync_view_vals(job, view_on),
         "CHECKIN_FN": ('ckin() { bm_outbox "" "" "" "$1"; return 0; }   # bm-checkin (sent on by the outbox)' if root
                        else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                          job.get("label") or job["id"])),
@@ -10326,7 +10364,7 @@ def render_sync_script(state: dict, job: dict) -> str:
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
         safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
-                                  "WEBHOOK", "EXTRAS") else _bash_dq(val)
+                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
 
@@ -14115,15 +14153,17 @@ _bm_view_start() {
         while IFS=$'\t' read -r N M T; do
             [[ "$T" == yes && "$M" == "$S"/* ]] && printf '%s\t%s\t\n' "$N" "$M" >> "$BM_VIEW_LIST"
         done < <(zfs list -H -r -o name,mountpoint,mounted "$DS" 2>/dev/null)
-        # anything ELSE mounted inside (another disk, a Btrfs volume): can't be frozen with it — refused, not skipped.
-        # (network / system / temporary mounts are no files of yours: the backup leaves those out anyway)
+        # anything ELSE mounted inside: the snapshot laid over the folder would HIDE it (an empty folder — a mirror
+        # would delete its copies). Only what's known is let through: its own ZFS datasets, network / cloud mounts
+        # (left out of every backup and sync anyway) and the kernel's own; anything else is refused, with the reason.
         while read -r M T; do
             M=$(printf '%b' "$M")
             [[ "$M" == "$S"/* ]] || continue
             case "$T" in
                 zfs) grep -qxF "$M" < <(cut -f2 "$BM_VIEW_LIST") || { BM_VIEW_WHY="the ZFS dataset at $M isn't part of $DS's pool tree - can't be frozen with it"; return 1; } ;;
-                ext2|ext3|ext4|xfs|btrfs|f2fs|vfat|exfat|ntfs|ntfs3|fuseblk|jfs|reiserfs|bcachefs)
-                    BM_VIEW_WHY="$M ($T) is mounted inside $S and isn't ZFS - it can't be frozen at the same moment"; return 1 ;;
+                fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|virtiofs|smbfs|fuse.gvfsd-fuse|fuse.kio-fuse|fuse.blobfuse2|fuse.mountpoint-s3|fuse.juicefs|afs|lustre) ;;
+                proc|sysfs|devtmpfs|devpts|cgroup|cgroup2|debugfs|tracefs|bpf|nsfs|binfmt_misc|securityfs|pstore|efivarfs|configfs|fusectl|mqueue|hugetlbfs|autofs) ;;
+                *) BM_VIEW_WHY="$M ($T) is mounted inside $S and isn't a ZFS dataset of it - the snapshot would hide it"; return 1 ;;
             esac
         done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
     done
@@ -14215,8 +14255,12 @@ bm_view_end() {
 """
 
 
-SNAPVIEW_OTHER_DISKS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk",
-                        "jfs", "reiserfs", "bcachefs"}   # (the same list the script refuses inside a ZFS folder)
+SNAPVIEW_ALLOWED_INSIDE = {   # (the same list the script lets through inside a ZFS folder; anything else is refused)
+    "zfs", "fuse.rclone", "fuse.sshfs", "fuse.s3fs", "fuse.gcsfuse", "fuse.goofys", "fuse.davfs", "davfs", "nfs", "nfs4",
+    "cifs", "smb3", "fuse.glusterfs", "glusterfs", "ceph", "fuse.ceph", "9p", "virtiofs", "smbfs", "fuse.gvfsd-fuse",
+    "fuse.kio-fuse", "fuse.blobfuse2", "fuse.mountpoint-s3", "fuse.juicefs", "afs", "lustre", "proc", "sysfs",
+    "devtmpfs", "devpts", "cgroup", "cgroup2", "debugfs", "tracefs", "bpf", "nsfs", "binfmt_misc", "securityfs",
+    "pstore", "efivarfs", "configfs", "fusectl", "mqueue", "hugetlbfs", "autofs"}
 
 
 def snapview_split(paths: list[str]) -> tuple[list[str], list[str]]:
@@ -14257,12 +14301,12 @@ def snapview_problem(paths: list[str], dest_paths: list[str] | None = None) -> s
         mounts = []
     for ln in mounts:
         parts = ln.rsplit(" ", 1)
-        if len(parts) != 2 or parts[1] not in SNAPVIEW_OTHER_DISKS:
+        if len(parts) != 2 or parts[1] in SNAPVIEW_ALLOWED_INSIDE:
             continue
         m = parts[0].encode().decode("unicode_escape")
         for p in on_zfs:
             if m.startswith(os.path.realpath(p).rstrip("/") + "/"):
-                return f"{m} ({parts[1]}) is mounted inside {p} and isn't ZFS — it can't be frozen with it"
+                return f"{m} ({parts[1]}) is mounted inside {p} and isn't a ZFS dataset of it — the snapshot would hide it"
     for p in on_zfs:
         rp = os.path.realpath(p)
         if rp == "/":
@@ -14303,7 +14347,7 @@ def snapview_pause_tip(job: dict, live: list[str]) -> str:
         return ""        # (paused or stopped while the snapshots are taken: one moment for that app, either way)
     return (f"Its folders are on {len(pools)} ZFS pools ({', '.join(pools)}). Each pool is frozen at its own moment, "
             "a moment apart, so an app that writes to both (a database on one, its files on the other) could change "
-            "in between. Add a pre-backup step that PAUSES that app's containers (🗄 Pre-backup Steps › ⏸ Stop containers "
+            "in between. Add a pre-backup step that PAUSES that app's containers (🗄 Pre-backup Steps › ⏸ Pause containers "
             "while it runs › ⏸ Pause them): with 📸 it's frozen only while the snapshots are taken and runs again right "
             "after them, usually a second or two. (If a snapshot can't be taken at some run, the live files are backed "
             "up and the app stays paused until that backup ends, as without 📸.) No app writes to both? Tick 'no app "
@@ -31379,6 +31423,11 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Label("Downloads remote files to hash them, so it uses data on every run. Only needed for "
                         "remotes like Seafile that can't report modification times, where an edit that keeps "
                         "the file size would otherwise never be noticed.", classes="check-hint" + rs_hidden)
+            yield Checkbox("📸 Sync from a snapshot (ZFS)", value=bool(s.get("snap_view")), id="s-snapview")
+            yield Label("Root's schedule, one-way or copy, from a folder on ZFS: every file from one moment (the "
+                        "snapshot is removed afterwards). If one can't be taken, the live files are synced and the "
+                        "alert says why. To pause an app while it's taken: 🗄️ Pre-sync Steps below › ⏸ Pause "
+                        "containers while it runs.", classes="check-hint")
             yield Label("Before each sync (database dumps…) — one-way / copy jobs that run by hand or at most "
                         f"every {SYNC_PRESTEP_MIN_HOURS} hours:")
             with Horizontal(classes="toolbar"):
@@ -31730,6 +31779,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "schedule": schedule,
             "create_marker": self.query_one("#s-marker", Checkbox).value,
             "download_hash": mode == "bisync" and self.query_one("#s-dlhash", Checkbox).value,
+            "snap_view": self.query_one("#s-snapview", Checkbox).value,
             "watch": watch if mode == "bisync" else "path1",
             **timing,
             "pre_steps": self.draft["pre_steps"],
@@ -32954,7 +33004,7 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         logs = f"journalctl --user -u {base}.service"
     if kind in ("restic", "borg", "kopia", "tar", "backrest", "sync"):
         hook = pre_hook_path(kind, job)
-        f(hook, "pre-backup steps (database dumps, stop containers, commands)", root=kind == "backrest", main=False)
+        f(hook, "pre-backup steps (database dumps, pausing containers, commands)", root=kind == "backrest", main=False)
         for b, what in ((check_unit_base(kind, job), "repository check"), (drill_unit_base(kind, job), "restore drill")):
             for d, root in ((SYSTEMD_USER_DIR, False), (sysd, True)):
                 for ext in ("service", "timer"):
@@ -35176,7 +35226,7 @@ def doctor_checks(state: dict) -> list[dict]:
             tip = snapview_pause_tip(j, list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d))))
             if tip:
                 add("ℹ️", "backrest", j, "💡 " + tip.split(". Add a")[0] + ".",
-                    "Enter on the plan › ✏️ Edit › 🗄 Pre-backup Steps › ⏸ Stop containers while it runs › ⏸ Pause them",
+                    "Enter on the plan › ✏️ Edit › 🗄 Pre-backup Steps › ⏸ Pause containers while it runs › ⏸ Pause them",
                     "")
         if j.get("snap_view") or j.get("disabled"):
             continue
@@ -39420,6 +39470,15 @@ class BackupManagerApp(App):
         problem = sync_loop_problem(res["source"], sync_dests(res), self.state.get("mounts", []))
         if problem:
             return problem
+        if res.get("snap_view") and (res.get("trigger") != "cron-root" or
+                                     res.get("mode", "oneway") not in ("oneway", "copy")):
+            # (every save — else a 📸 sync switched to two-way or your own crontab would quietly read live files)
+            return ("📸 Sync from a snapshot needs a one-way or copy job on root's schedule (🔒 root cron): taking a "
+                    "snapshot needs root, and a two-way sync writes back into the folder. Untick 📸, or keep those.")
+        if res.get("snap_view") and (not (editing or {}).get("snap_view") or (editing or {}).get("source") != res["source"]):
+            why = snapview_problem([res["source"]], [d for d in sync_dests(res) if d.startswith("/")])
+            if why:
+                return f"📸 Not from a snapshot: {why}."
         if res.get("mode", "oneway") in ("oneway", "copy"):
             # (only while Path 2 stays the same too: a new Path 2 full of files would be emptied by the first run)
             same = editing is not None and editing.get("source") == res["source"] and \
@@ -45952,7 +46011,7 @@ class BackupManagerApp(App):
                   ("➕ Add a database dump by hand", "db"),
                   ("➕ Dump SQLite, MongoDB or Redis…", "dbmore"),
                   ("⏰ Wake a sleeping NAS / server first (Wake-on-LAN)…", "wake"),
-                  ("⏸ Stop containers while it runs (consistent copy)…", "quiesce"),
+                  ("⏸ Pause containers while it runs (consistent copy)…", "quiesce"),
                   ("🖥 Back up a virtual machine consistently (pause / shut down / live snapshot)…", "vm"),
                   ("🗄 Restore one of its database dumps…", "dbrestore"),
                   ("➕ Add a command", "cmd")]
@@ -46193,10 +46252,10 @@ class BackupManagerApp(App):
         a consistent copy; a running database's files usually are not."""
         cli = _container_cli()
         if not cli:
-            self._result("⏸ Stop containers", False, "Docker / Podman isn't available (or needs a password).")
+            self._result("⏸ Pause containers", False, "Docker / Podman isn't available (or needs a password).")
             return
         if kind not in ("backrest",) and cli[0] == "sudo":
-            self._result("⏸ Stop containers", False,
+            self._result("⏸ Pause containers", False,
                          "Your user can't run docker without sudo, and this job runs as you — it couldn't stop or "
                          "start them. Add yourself to the docker group (sudo usermod -aG docker $USER, then log out "
                          "and in), or use a root-run job.")
@@ -46204,7 +46263,7 @@ class BackupManagerApp(App):
         rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.State}}"], timeout=20)
         conts = [l.split("\t") for l in out.splitlines() if l.count("\t") >= 2] if rc == 0 else []
         if not conts:
-            self._result("⏸ Stop containers", False, "No containers found.")
+            self._result("⏸ Pause containers", False, "No containers found.")
             return
         folders = [os.path.realpath(os.path.expanduser(f)) for f in self._job_folders(kind, job)]
         rc2, mo = _run_quiet(cli + ["inspect", "-f", "{{.Name}}|{{range .Mounts}}{{.Source}};{{end}}"] +
@@ -46219,12 +46278,14 @@ class BackupManagerApp(App):
         rows = [(f"{n}  ({img}, {state})" + ("  ✓ its data is in this job's folders" if n in related else ""), n)
                 for n, img, state, *_ in conts if n not in have]
         if not rows:
-            self._result("⏸ Stop containers", True, "Every container is already stopped by this job's steps.")
+            self._result("⏸ Pause containers", True, "Every container is already paused or stopped by this job's steps.")
             return
-        hint = ("Tick the containers to stop before each backup — they're started again when it ends, even if it "
-                "fails. Ones not running then are left alone. ✓ = keeps its data in what this job backs up.\n"
-                "Downtime = the backup's length; with restic / borg that's usually minutes after the first run. "
-                "For a big database, a dump (🔍 Detect databases) avoids the downtime.")
+        hint = ("Tick the containers to pause for a consistent copy — they run again when the backup ends, even if it "
+                "fails (with 📸 a snapshot backup: right after the snapshot, usually a second or two). Ones not running "
+                "then are left alone. ✓ = keeps its data in what this job backs up. Next you pick pause "
+                "(recommended) or stop.\nWithout 📸 the pause lasts the whole copy (minutes after the first run) and "
+                "gives the state after a power cut, which databases recover from; stop gives a clean shutdown, with "
+                "more downtime. For a big database, a dump (🔍 Detect databases) avoids both.")
 
         def pick(chosen: list[str] | None) -> None:
             if not chosen:
@@ -46239,12 +46300,14 @@ class BackupManagerApp(App):
                              "(started again after)"})
                 saved(f"Added: {'pause' if m == 'pause' else 'stop'} {', '.join(chosen)} while it runs. "
                       "▶ Test the steps stops and restarts them once.")
+            # (pause first — owner, 2026-12-12: "stop" reads as "your apps go down"; pausing freezes them in place)
             self.push_screen(ActionMenuModal([
-                ("⏹ Stop them (safest: everything is written to disk)", "stop"),
-                ("⏸ Pause them (faster: frozen in place, connections kept)", "pause")], None,
-                "⏸ Stop or pause?"), mode)
+                ("⏸ Pause them (recommended: frozen in place for the moment it takes, connections kept)", "pause"),
+                ("⏹ Stop them instead (only if an app needs it: shut down cleanly, everything written to disk; "
+                 "longer downtime)", "stop")], None,
+                "⏸ Pause them — or stop them?"), mode)
 
-        self.push_screen(JobChecklistModal("⏸ Stop containers during the backup", rows, related & {r[1] for r in rows},
+        self.push_screen(JobChecklistModal("⏸ Pause containers during the backup", rows, related & {r[1] for r in rows},
                                            hint, "➕ Add Selected", None), pick)
 
     def _presteps_add_cmd(self, kind: str, job: dict, saved) -> None:
@@ -52360,7 +52423,7 @@ class BackupManagerApp(App):
             fields.append({"kind": "note", "value": f"Its folders are on {len(pools)} pools ({', '.join(pools)}), "
                                                     "snapshotted one right after the other. If one app writes to both "
                                                     "(a database on one, its files on the other), pause it while they're "
-                                                    "taken: [bold]🗄️ Pre-backup Steps[/bold] (just below) › ⏸ Stop "
+                                                    "taken: [bold]🗄️ Pre-backup Steps[/bold] (just below) › ⏸ Pause "
                                                     "containers while it runs › tick the app's containers › ⏸ Pause "
                                                     "them. It's paused for a second or two, then runs again."})
             fields.append({"kind": "checkbox", "id": "snap_no_pause_tip", "value": bool(job.get("snap_no_pause_tip")),

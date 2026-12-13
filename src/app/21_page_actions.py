@@ -40,7 +40,7 @@
             fields.append({"kind": "note", "value": f"Its folders are on {len(pools)} pools ({', '.join(pools)}), "
                                                     "snapshotted one right after the other. If one app writes to both "
                                                     "(a database on one, its files on the other), pause it while they're "
-                                                    "taken: [bold]🗄️ Pre-backup Steps[/bold] (just below) › ⏸ Stop "
+                                                    "taken: [bold]🗄️ Pre-backup Steps[/bold] (just below) › ⏸ Pause "
                                                     "containers while it runs › tick the app's containers › ⏸ Pause "
                                                     "them. It's paused for a second or two, then runs again."})
             fields.append({"kind": "checkbox", "id": "snap_no_pause_tip", "value": bool(job.get("snap_no_pause_tip")),

@@ -124,7 +124,7 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         logs = f"journalctl --user -u {base}.service"
     if kind in ("restic", "borg", "kopia", "tar", "backrest", "sync"):
         hook = pre_hook_path(kind, job)
-        f(hook, "pre-backup steps (database dumps, stop containers, commands)", root=kind == "backrest", main=False)
+        f(hook, "pre-backup steps (database dumps, pausing containers, commands)", root=kind == "backrest", main=False)
         for b, what in ((check_unit_base(kind, job), "repository check"), (drill_unit_base(kind, job), "restore drill")):
             for d, root in ((SYSTEMD_USER_DIR, False), (sysd, True)):
                 for ext in ("service", "timer"):

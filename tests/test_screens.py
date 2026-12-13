@@ -9718,3 +9718,26 @@ async def test_plan_editor_snapshot_section_sits_by_the_prebackup_steps(bm, monk
             i = kinds.index("snap_view")
             assert any(str(f.get("kind")) not in ("note", "checkbox") for f in m.fields[i + 1:i + 4]), kinds[i:i + 4]
             await close_popups(app, pilot)
+
+
+def test_root_one_way_sync_from_a_snapshot_script():
+    """Owner, 2026-12-12: 📸 for root one-way syncs (not two-way: it writes back into the folder; not live: small,
+    frequent runs gain little). The snapshot is taken after the pre-sync steps, every destination copies from it,
+    what the steps paused runs again right after it; off (or not a root one-way/copy job), the script is unchanged."""
+    import subprocess
+    job = {"id": "s1", "label": "s1", "source": "/tank/data", "dest": "/backup/data", "mode": "oneway",
+           "trigger": "cron-root"}
+    off = BM.render_sync_script({"syncs": [job]}, job)
+    assert "bm_view" not in off and "VIEWRUN" not in off
+    on = BM.render_sync_script({"syncs": [job]}, {**job, "snap_view": True})
+    assert subprocess.run(["bash", "-n", "-c", on]).returncode == 0
+    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 4 and on.count("$VIEWRUN rsync") == 2
+    # (review of .217: the emptied-source check reads the same snapshot as the copy — an app started again right after
+    # the snapshot could write one file live and slip past it)
+    assert on.count("$VIEWRUN find") == 1 and '$(@@VR@@' not in on
+    run = on.split("bm_view_start bm-view-sync-", 1)[1]
+    assert run.index("bm_resume_containers") < run.index("run_job 0") and "syncing the live files" in run
+    assert on.index('PRE_HOOK="') < on.index("if bm_view_start bm-view-sync-")     # (a dump is in the snapshot)
+    for other in ({**job, "mode": "bisync"}, {**job, "trigger": "realtime"}, {**job, "trigger": "cron-user"},
+                  {**job, "source": "remote:x"}):
+        assert "bm_view_start" not in BM.render_sync_script({"syncs": [other]}, {**other, "snap_view": True}), other

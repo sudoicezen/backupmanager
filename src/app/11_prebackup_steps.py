@@ -237,7 +237,7 @@
                   ("➕ Add a database dump by hand", "db"),
                   ("➕ Dump SQLite, MongoDB or Redis…", "dbmore"),
                   ("⏰ Wake a sleeping NAS / server first (Wake-on-LAN)…", "wake"),
-                  ("⏸ Stop containers while it runs (consistent copy)…", "quiesce"),
+                  ("⏸ Pause containers while it runs (consistent copy)…", "quiesce"),
                   ("🖥 Back up a virtual machine consistently (pause / shut down / live snapshot)…", "vm"),
                   ("🗄 Restore one of its database dumps…", "dbrestore"),
                   ("➕ Add a command", "cmd")]
@@ -478,10 +478,10 @@
         a consistent copy; a running database's files usually are not."""
         cli = _container_cli()
         if not cli:
-            self._result("⏸ Stop containers", False, "Docker / Podman isn't available (or needs a password).")
+            self._result("⏸ Pause containers", False, "Docker / Podman isn't available (or needs a password).")
             return
         if kind not in ("backrest",) and cli[0] == "sudo":
-            self._result("⏸ Stop containers", False,
+            self._result("⏸ Pause containers", False,
                          "Your user can't run docker without sudo, and this job runs as you — it couldn't stop or "
                          "start them. Add yourself to the docker group (sudo usermod -aG docker $USER, then log out "
                          "and in), or use a root-run job.")
@@ -489,7 +489,7 @@
         rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.State}}"], timeout=20)
         conts = [l.split("\t") for l in out.splitlines() if l.count("\t") >= 2] if rc == 0 else []
         if not conts:
-            self._result("⏸ Stop containers", False, "No containers found.")
+            self._result("⏸ Pause containers", False, "No containers found.")
             return
         folders = [os.path.realpath(os.path.expanduser(f)) for f in self._job_folders(kind, job)]
         rc2, mo = _run_quiet(cli + ["inspect", "-f", "{{.Name}}|{{range .Mounts}}{{.Source}};{{end}}"] +
@@ -504,12 +504,14 @@
         rows = [(f"{n}  ({img}, {state})" + ("  ✓ its data is in this job's folders" if n in related else ""), n)
                 for n, img, state, *_ in conts if n not in have]
         if not rows:
-            self._result("⏸ Stop containers", True, "Every container is already stopped by this job's steps.")
+            self._result("⏸ Pause containers", True, "Every container is already paused or stopped by this job's steps.")
             return
-        hint = ("Tick the containers to stop before each backup — they're started again when it ends, even if it "
-                "fails. Ones not running then are left alone. ✓ = keeps its data in what this job backs up.\n"
-                "Downtime = the backup's length; with restic / borg that's usually minutes after the first run. "
-                "For a big database, a dump (🔍 Detect databases) avoids the downtime.")
+        hint = ("Tick the containers to pause for a consistent copy — they run again when the backup ends, even if it "
+                "fails (with 📸 a snapshot backup: right after the snapshot, usually a second or two). Ones not running "
+                "then are left alone. ✓ = keeps its data in what this job backs up. Next you pick pause "
+                "(recommended) or stop.\nWithout 📸 the pause lasts the whole copy (minutes after the first run) and "
+                "gives the state after a power cut, which databases recover from; stop gives a clean shutdown, with "
+                "more downtime. For a big database, a dump (🔍 Detect databases) avoids both.")
 
         def pick(chosen: list[str] | None) -> None:
             if not chosen:
@@ -524,12 +526,14 @@
                              "(started again after)"})
                 saved(f"Added: {'pause' if m == 'pause' else 'stop'} {', '.join(chosen)} while it runs. "
                       "▶ Test the steps stops and restarts them once.")
+            # (pause first — owner, 2026-12-12: "stop" reads as "your apps go down"; pausing freezes them in place)
             self.push_screen(ActionMenuModal([
-                ("⏹ Stop them (safest: everything is written to disk)", "stop"),
-                ("⏸ Pause them (faster: frozen in place, connections kept)", "pause")], None,
-                "⏸ Stop or pause?"), mode)
+                ("⏸ Pause them (recommended: frozen in place for the moment it takes, connections kept)", "pause"),
+                ("⏹ Stop them instead (only if an app needs it: shut down cleanly, everything written to disk; "
+                 "longer downtime)", "stop")], None,
+                "⏸ Pause them — or stop them?"), mode)
 
-        self.push_screen(JobChecklistModal("⏸ Stop containers during the backup", rows, related & {r[1] for r in rows},
+        self.push_screen(JobChecklistModal("⏸ Pause containers during the backup", rows, related & {r[1] for r in rows},
                                            hint, "➕ Add Selected", None), pick)
 
     def _presteps_add_cmd(self, kind: str, job: dict, saved) -> None:

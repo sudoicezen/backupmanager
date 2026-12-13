@@ -386,7 +386,46 @@ PYEOF
         R=$( . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/sv" && echo ACCEPTED; echo "$BM_VIEW_WHY" )
         [[ "$R" != *ACCEPTED* && -n "$R" ]] && ok "refused: $R" || bad "an ext4 disk inside was accepted"
         umount "$WORK/sv/disk"; }
+    mkdir -p "$WORK/sv/tmpd" && mount -t tmpfs tmpfs "$WORK/sv/tmpd" && {
+        R=$( . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/sv" && echo ACCEPTED; echo "$BM_VIEW_WHY" )
+        [[ "$R" != *ACCEPTED* && "$R" == *tmpfs* ]] && ok "refused (it would be hidden): $R" || bad "a tmpfs inside was accepted: $R"
+        umount "$WORK/sv/tmpd"; }
     [[ -z "$(zfs list -H -t snapshot -o name | grep -F "@$VT-")" ]] || bad "a refused start left a snapshot"
+    # (2026.12.10.217) a ROOT one-way sync from a snapshot: the app's own sync script, a nested dataset, rclone to a
+    # local folder — synced from the snapshot, nothing left behind
+    if command -v rclone >/dev/null 2>&1; then
+        zfs create -o mountpoint="$WORK/ss" "$P1/ss" && zfs create "$P1/ss/inner"
+        echo outer > "$WORK/ss/o.txt"; echo inner > "$WORK/ss/inner/i.txt"; mkdir -p "$WORK/sdst"
+      for TOOL in rclone rsync; do
+        command -v "$TOOL" >/dev/null 2>&1 || continue
+        rm -rf "$WORK/sdst"; mkdir -p "$WORK/sdst"; rm -rf "$WORK/varlib/root-sync" "$WORK/log"
+        HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$WORK" "$TOOL" <<'PYEOF'
+import importlib.util, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
+work, tool = sys.argv[2], sys.argv[3]
+sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
+for p in (f"{work}/ss", f"{work}/sdst"):
+    bm.write_marker(p, bm.new_marker_info(p))
+job = {"id": "bmchksync", "label": "bmchksync", "source": f"{work}/ss", "dest": f"{work}/sdst", "mode": "oneway",
+       "trigger": "cron-root", "snap_view": True, "tool": tool,
+       "root_reads_user": True}   # (the throw-away folder is under /var/tmp, writable by all: agreed, as a user would)
+open(f"{work}/sync.sh", "w").write(bm.render_sync_script({"syncs": [job]}, job))
+PYEOF
+        sed -i -e "s|/var/lib/backupmanager|$WORK/varlib|g" -e "s|/var/log/backupmanager|$WORK/log|g" \
+               -e "s|/usr/local/lib/backupmanager|$WORK/usrlib|g" -e "s|/run/backupmanager|$WORK/run-bm|g" "$WORK/sync.sh"
+        chmod 700 "$WORK/sync.sh"
+        bash "$WORK/sync.sh" > "$WORK/sync.out" 2>&1; echo "rc=$?" >> "$WORK/sync.out"
+        SL=$(find "$WORK/log" "$WORK/varlib/root-sync" -name '*.log' -type f -exec cat {} + 2>/dev/null; cat "$WORK/sync.out"
+             echo "dest: $(ls -R "$WORK/sdst" 2>/dev/null | tr '\n' ' ')")
+        grep -q "📸 Syncing from a snapshot" <<<"$SL" && [[ "$(cat "$WORK/sdst/inner/i.txt" 2>/dev/null)" == inner ]] \
+            && ok "root one-way sync from a snapshot ($TOOL): synced from it, the nested dataset included" \
+            || { bad "root one-way sync from a snapshot ($TOOL)"; tail -n 20 <<<"$SL" | sed 's/^/      /'; }
+        [[ -z "$(zfs list -H -t snapshot -o name | grep -F '@bm-view-sync-')" ]] && ok "root one-way sync from a snapshot ($TOOL): no snapshot left" \
+            || bad "root one-way sync ($TOOL): snapshots left"
+      done
+        zfs destroy -r "$P1/ss"
+    fi
     zfs destroy -r "$P1/sv"
 else
     echo; echo "--- Backing up from a snapshot: skipped (needs zfs and the test pool) ---"

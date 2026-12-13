@@ -100,6 +100,15 @@
         problem = sync_loop_problem(res["source"], sync_dests(res), self.state.get("mounts", []))
         if problem:
             return problem
+        if res.get("snap_view") and (res.get("trigger") != "cron-root" or
+                                     res.get("mode", "oneway") not in ("oneway", "copy")):
+            # (every save — else a 📸 sync switched to two-way or your own crontab would quietly read live files)
+            return ("📸 Sync from a snapshot needs a one-way or copy job on root's schedule (🔒 root cron): taking a "
+                    "snapshot needs root, and a two-way sync writes back into the folder. Untick 📸, or keep those.")
+        if res.get("snap_view") and (not (editing or {}).get("snap_view") or (editing or {}).get("source") != res["source"]):
+            why = snapview_problem([res["source"]], [d for d in sync_dests(res) if d.startswith("/")])
+            if why:
+                return f"📸 Not from a snapshot: {why}."
         if res.get("mode", "oneway") in ("oneway", "copy"):
             # (only while Path 2 stays the same too: a new Path 2 full of files would be emptied by the first run)
             same = editing is not None and editing.get("source") == res["source"] and \

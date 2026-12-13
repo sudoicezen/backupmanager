@@ -1291,7 +1291,7 @@ def doctor_checks(state: dict) -> list[dict]:
             tip = snapview_pause_tip(j, list(dict.fromkeys(p for d in br_dests(j) for p in br_live_paths(d))))
             if tip:
                 add("ℹ️", "backrest", j, "💡 " + tip.split(". Add a")[0] + ".",
-                    "Enter on the plan › ✏️ Edit › 🗄 Pre-backup Steps › ⏸ Stop containers while it runs › ⏸ Pause them",
+                    "Enter on the plan › ✏️ Edit › 🗄 Pre-backup Steps › ⏸ Pause containers while it runs › ⏸ Pause them",
                     "")
         if j.get("snap_view") or j.get("disabled"):
             continue

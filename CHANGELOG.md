@@ -4,6 +4,29 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.217
+
+- **📸 Sync from a snapshot (ZFS), for root one-way and copy syncs.** The same idea as for Backrest plans: after the
+  pre-sync steps, the source folder (and every dataset nested inside) is frozen in a ZFS snapshot, every destination
+  copies from it at the usual paths, and it's removed afterwards. What a pre-sync step paused runs again right after
+  the snapshot. If one can't be taken, the live files are synced and the alert says why. Tick it in the sync's editor
+  (next to 🗄️ Pre-sync Steps). Only for syncs root runs on a schedule (making a snapshot needs root), one-way or
+  copy (a two-way sync writes back into the folder, and a snapshot is read-only), from a folder on this computer.
+  Live syncs don't get it on purpose: their runs are small and frequent, so there's little to gain and a lot of
+  snapshot churn. A sync without it gets exactly the script it had.
+- **"Pause" first, not "stop".** The pre-backup and pre-sync step now reads "⏸ Pause containers while it runs", and
+  pausing is the first, recommended choice; "⏹ Stop them instead" is second, for an app that really needs a clean
+  shutdown. A backup tool announcing it will stop your apps sounds alarming; most of the time a pause (frozen in
+  place for the moment it takes) is all a consistent copy needs. Existing steps keep whichever you chose.
+- With 📸, the checks that protect a mirror's destination (a source that suddenly emptied, how many files would be
+  deleted) read the same snapshot as the copy, never the live folder next to it. Anything mounted inside a folder
+  that 📸 can't freeze is refused with the reason; only its own ZFS datasets, network mounts (left out anyway) and
+  the kernel's own are allowed, since the snapshot would hide anything else and a mirror would delete its copies.
+  Switching a 📸 sync to two-way or to your own crontab is refused instead of silently reading live files. (Found by
+  the review before release.)
+- Tested for real in CI: a root one-way sync's own script, with rclone and with rsync, from a ZFS folder with a nested
+  dataset, synced from the snapshot, with nothing left behind; a tmpfs mounted inside a folder is refused.
+
 ### 2026.12.10.216
 
 - **Doctor: "its root-only files weren't checked" explained, with a button.** A root job (a Backrest plan, say) keeps

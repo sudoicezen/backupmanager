@@ -124,6 +124,11 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Label("Downloads remote files to hash them, so it uses data on every run. Only needed for "
                         "remotes like Seafile that can't report modification times, where an edit that keeps "
                         "the file size would otherwise never be noticed.", classes="check-hint" + rs_hidden)
+            yield Checkbox("📸 Sync from a snapshot (ZFS)", value=bool(s.get("snap_view")), id="s-snapview")
+            yield Label("Root's schedule, one-way or copy, from a folder on ZFS: every file from one moment (the "
+                        "snapshot is removed afterwards). If one can't be taken, the live files are synced and the "
+                        "alert says why. To pause an app while it's taken: 🗄️ Pre-sync Steps below › ⏸ Pause "
+                        "containers while it runs.", classes="check-hint")
             yield Label("Before each sync (database dumps…) — one-way / copy jobs that run by hand or at most "
                         f"every {SYNC_PRESTEP_MIN_HOURS} hours:")
             with Horizontal(classes="toolbar"):
@@ -475,6 +480,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "schedule": schedule,
             "create_marker": self.query_one("#s-marker", Checkbox).value,
             "download_hash": mode == "bisync" and self.query_one("#s-dlhash", Checkbox).value,
+            "snap_view": self.query_one("#s-snapview", Checkbox).value,
             "watch": watch if mode == "bisync" else "path1",
             **timing,
             "pre_steps": self.draft["pre_steps"],

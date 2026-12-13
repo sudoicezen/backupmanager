@@ -672,10 +672,10 @@ sync_worker() {
             local NDEL=0 EMPTIED_SRC=0
             if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
-                NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
+                NDEL=$(@@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
                 ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few)
-                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(find "$SOURCE" -mindepth 1 ! -type d ! -name .sync ! -name .backupmanager-crumb.json ! -name '*.tmp' ! -name '*.part' ! -name '*~' -print -quit 2>/dev/null)" ]]; then
+                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(@@VR@@find "$SOURCE" -mindepth 1 ! -type d ! -name .sync ! -name .backupmanager-crumb.json ! -name '*.tmp' ! -name '*.part' ! -name '*~' -print -quit 2>/dev/null)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
@@ -687,7 +687,7 @@ sync_worker() {
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
-                rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
+                @@VR@@rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
                 # (rsync's exit code keeps only one reason: "files vanished" (24) hides "deletion limit reached" (25))
                 if [ $EXIT_CODE -eq 24 ] && grep -q "Deletions stopped due to --max-delete limit" "$RUN_LOG"; then
@@ -980,7 +980,7 @@ sync_worker() {
             fi
         elif [[ "$SYNC_MODE" == "copy" ]]; then
             log_msg "One-way copying (never deletes) $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
+            @@VR@@rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         else
             local MD=() NDEL=0 EMPTIED_SRC=0
@@ -988,13 +988,13 @@ sync_worker() {
                 # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
                 local DRY
                 DRY=$(mktemp)
-                rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 rm -f "$DRY"
                 MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
                 # a listing that fails says nothing, so it holds too — the safe side)
-                if (( NDEL > 0 )) && [[ -z "$(rclone lsf -R --files-only "$SOURCE" --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**" --exclude "*.tmp" --exclude "*.part" --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
+                if (( NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**" --exclude "*.tmp" --exclude "*.part" --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
@@ -1006,7 +1006,7 @@ sync_worker() {
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
+                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
             fi
         fi
@@ -1111,7 +1111,7 @@ on_exit() {
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
     [[ -n "${PRE_HOOK:-}" ]] && bm_resume_containers "${PRE_HOOK%.pre.sh}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
-    give_back "$RCLONE_CONFIG"
+    give_back "$RCLONE_CONFIG"@@VIEW_END@@
 }
 @@RESUME_BASH@@
 trap on_exit EXIT
@@ -1168,8 +1168,7 @@ case "$1" in
                 log_msg "WARNING: a pre-sync step failed - syncing anyway"
             fi
         fi
-        run_job 0
-        exit $?
+@@RUN_ONCE@@
         ;;
 esac
 
@@ -1970,6 +1969,43 @@ def root_rclone_bin() -> str | None:
                  if Path(d, "rclone").exists() and root_safe_dir(d)), None)
 
 
+def sync_view_on(job: dict) -> bool:
+    """📸 for this sync: asked for, a one-way / copy job root runs on a schedule, from a folder on this computer."""
+    return bool(job.get("snap_view")) and job.get("trigger") == "cron-root" and \
+        job.get("mode", "oneway") in ("oneway", "copy") and str(job.get("source", "")).startswith("/")
+
+
+def sync_view_vals(job: dict, on: bool) -> dict:
+    """The script's 📸 pieces — nothing at all when it's off (the script stays exactly what it was)."""
+    plain = "        run_job 0\n        exit $?"
+    if not on:
+        return {"VR": "", "VIEW_END": "", "RUN_ONCE": plain}
+    tag = snapview_tag("sync", job["id"])
+    return {
+        "VR": "$VIEWRUN ",
+        "VIEW_END": '\n    [[ -n "${BM_VIEW_TAG:-}" ]] && bm_view_end 2>&1 | while IFS= read -r L; do log_msg "  $L"; done',
+        # (after the pre-sync steps — a dump is in the snapshot; what they paused runs again right after it; when no
+        # snapshot can be taken, the live files are synced and the alert says why)
+        "RUN_ONCE": f"""        VIEWRUN=""
+        if [[ $EUID -eq 0 ]]; then
+            if bm_view_start {shlex.quote(tag)} "$SOURCE"; then
+                VIEWRUN=bm_view_run
+                log_msg "📸 Syncing from a snapshot of $SOURCE taken at $(date +%H:%M:%S)$BM_VIEW_NOTE"
+                if [[ -n "${{PRE_HOOK:-}}" && -s "${{PRE_HOOK%.pre.sh}}.resume" ]]; then
+                    log_msg "  (what the pre-sync steps paused runs again now - the snapshot holds it)"
+                    bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+                fi
+            else
+                log_msg "WARNING: no snapshot this time ($BM_VIEW_WHY) - syncing the live files"
+                send_sync_warning "Not synced from a snapshot this time" "$BM_VIEW_WHY - the live files were synced instead."
+            fi
+        fi
+        run_job 0; RC=$?
+        [[ -n "${{BM_VIEW_TAG:-}}" ]] && bm_view_end 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+        exit $RC""",
+    }
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     root = job.get("trigger") == "cron-root"
     rclone_bin = root_rclone_bin() if root else shutil.which("rclone")
@@ -1977,6 +2013,7 @@ def render_sync_script(state: dict, job: dict) -> str:
     if job.get("trigger") == "cron-root":
         tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]   # (rclone's folder first: the one that was checked)
     extra_path = ":".join(dict.fromkeys(tool_dirs))
+    view_on = sync_view_on(job)
     vals = {
         "JOB_ID": job["id"],
         "SOURCE": job["source"],
@@ -2014,7 +2051,8 @@ def render_sync_script(state: dict, job: dict) -> str:
         "RCLONE_PASS": rclone_pass_bash(job.get("trigger") == "cron-root"),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
-        "RESUME_BASH": RESUME_BASH,
+        "RESUME_BASH": RESUME_BASH + (SNAPVIEW_BASH if view_on else ""),
+        **sync_view_vals(job, view_on),
         "CHECKIN_FN": ('ckin() { bm_outbox "" "" "" "$1"; return 0; }   # bm-checkin (sent on by the outbox)' if root
                        else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                          job.get("label") or job["id"])),
@@ -2034,7 +2072,7 @@ def render_sync_script(state: dict, job: dict) -> str:
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
         safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
-                                  "WEBHOOK", "EXTRAS") else _bash_dq(val)
+                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
 

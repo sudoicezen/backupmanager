@@ -37,15 +37,17 @@ _bm_view_start() {
         while IFS=$'\t' read -r N M T; do
             [[ "$T" == yes && "$M" == "$S"/* ]] && printf '%s\t%s\t\n' "$N" "$M" >> "$BM_VIEW_LIST"
         done < <(zfs list -H -r -o name,mountpoint,mounted "$DS" 2>/dev/null)
-        # anything ELSE mounted inside (another disk, a Btrfs volume): can't be frozen with it — refused, not skipped.
-        # (network / system / temporary mounts are no files of yours: the backup leaves those out anyway)
+        # anything ELSE mounted inside: the snapshot laid over the folder would HIDE it (an empty folder — a mirror
+        # would delete its copies). Only what's known is let through: its own ZFS datasets, network / cloud mounts
+        # (left out of every backup and sync anyway) and the kernel's own; anything else is refused, with the reason.
         while read -r M T; do
             M=$(printf '%b' "$M")
             [[ "$M" == "$S"/* ]] || continue
             case "$T" in
                 zfs) grep -qxF "$M" < <(cut -f2 "$BM_VIEW_LIST") || { BM_VIEW_WHY="the ZFS dataset at $M isn't part of $DS's pool tree - can't be frozen with it"; return 1; } ;;
-                ext2|ext3|ext4|xfs|btrfs|f2fs|vfat|exfat|ntfs|ntfs3|fuseblk|jfs|reiserfs|bcachefs)
-                    BM_VIEW_WHY="$M ($T) is mounted inside $S and isn't ZFS - it can't be frozen at the same moment"; return 1 ;;
+                fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|virtiofs|smbfs|fuse.gvfsd-fuse|fuse.kio-fuse|fuse.blobfuse2|fuse.mountpoint-s3|fuse.juicefs|afs|lustre) ;;
+                proc|sysfs|devtmpfs|devpts|cgroup|cgroup2|debugfs|tracefs|bpf|nsfs|binfmt_misc|securityfs|pstore|efivarfs|configfs|fusectl|mqueue|hugetlbfs|autofs) ;;
+                *) BM_VIEW_WHY="$M ($T) is mounted inside $S and isn't a ZFS dataset of it - the snapshot would hide it"; return 1 ;;
             esac
         done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
     done
@@ -137,8 +139,12 @@ bm_view_end() {
 """
 
 
-SNAPVIEW_OTHER_DISKS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk",
-                        "jfs", "reiserfs", "bcachefs"}   # (the same list the script refuses inside a ZFS folder)
+SNAPVIEW_ALLOWED_INSIDE = {   # (the same list the script lets through inside a ZFS folder; anything else is refused)
+    "zfs", "fuse.rclone", "fuse.sshfs", "fuse.s3fs", "fuse.gcsfuse", "fuse.goofys", "fuse.davfs", "davfs", "nfs", "nfs4",
+    "cifs", "smb3", "fuse.glusterfs", "glusterfs", "ceph", "fuse.ceph", "9p", "virtiofs", "smbfs", "fuse.gvfsd-fuse",
+    "fuse.kio-fuse", "fuse.blobfuse2", "fuse.mountpoint-s3", "fuse.juicefs", "afs", "lustre", "proc", "sysfs",
+    "devtmpfs", "devpts", "cgroup", "cgroup2", "debugfs", "tracefs", "bpf", "nsfs", "binfmt_misc", "securityfs",
+    "pstore", "efivarfs", "configfs", "fusectl", "mqueue", "hugetlbfs", "autofs"}
 
 
 def snapview_split(paths: list[str]) -> tuple[list[str], list[str]]:
@@ -179,12 +185,12 @@ def snapview_problem(paths: list[str], dest_paths: list[str] | None = None) -> s
         mounts = []
     for ln in mounts:
         parts = ln.rsplit(" ", 1)
-        if len(parts) != 2 or parts[1] not in SNAPVIEW_OTHER_DISKS:
+        if len(parts) != 2 or parts[1] in SNAPVIEW_ALLOWED_INSIDE:
             continue
         m = parts[0].encode().decode("unicode_escape")
         for p in on_zfs:
             if m.startswith(os.path.realpath(p).rstrip("/") + "/"):
-                return f"{m} ({parts[1]}) is mounted inside {p} and isn't ZFS — it can't be frozen with it"
+                return f"{m} ({parts[1]}) is mounted inside {p} and isn't a ZFS dataset of it — the snapshot would hide it"
     for p in on_zfs:
         rp = os.path.realpath(p)
         if rp == "/":
@@ -225,7 +231,7 @@ def snapview_pause_tip(job: dict, live: list[str]) -> str:
         return ""        # (paused or stopped while the snapshots are taken: one moment for that app, either way)
     return (f"Its folders are on {len(pools)} ZFS pools ({', '.join(pools)}). Each pool is frozen at its own moment, "
             "a moment apart, so an app that writes to both (a database on one, its files on the other) could change "
-            "in between. Add a pre-backup step that PAUSES that app's containers (🗄 Pre-backup Steps › ⏸ Stop containers "
+            "in between. Add a pre-backup step that PAUSES that app's containers (🗄 Pre-backup Steps › ⏸ Pause containers "
             "while it runs › ⏸ Pause them): with 📸 it's frozen only while the snapshots are taken and runs again right "
             "after them, usually a second or two. (If a snapshot can't be taken at some run, the live files are backed "
             "up and the app stays paused until that backup ends, as without 📸.) No app writes to both? Tick 'no app "

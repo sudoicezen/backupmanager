@@ -10,8 +10,8 @@ Each section says what the option does, when you'd want it, and what it costs.
 
 ## Backing up from a snapshot (ZFS)
 
-> **Since 2026.12.10.213**, for Backrest plans whose folders are on ZFS (✏️ Edit › 📸 Back up from a snapshot). Root
-> one-way syncs come next; Btrfs after that.
+> **Since 2026.12.10.213** for Backrest plans whose folders are on ZFS (✏️ Edit › 📸 Back up from a snapshot), and
+> since 2026.12.10.217 for root one-way and copy syncs (the sync's editor › 📸). Btrfs comes later.
 
 **The problem.** A backup reads your files one by one while they keep changing. A big backup can take minutes
 or hours. Anything that changes during that time goes into the backup as a mix of before and after: a photo

@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.218
+
+- **Docker: stacks run by a manager (Dockhand, Dockge, Portainer…) are found in their real folders.** A manager that
+  runs compose from inside its own container records that container's paths in the stack (`/app/data/stacks/x`), not
+  the folder on this computer. So the stacks folder counted those stacks as living elsewhere ("14 not in there yet",
+  though they were), and ▶ Up / Edit from here couldn't find their compose files. Their real folders are now found
+  through the manager container's own mounts.
+- Such a stack is never moved by this app: its row says "(run by dockhand)", and the move points you to its manager,
+  which would otherwise lose track of it. ▶ Up, ⬆ Update, ♻ Restore and 🗑 Delete on it first say to do it in the
+  manager, and need a typed "I agree" to go ahead from here: done from this computer, compose reads the stack's files
+  from a different path, so `./data` can point to another folder (the app could come back on different data). Restart,
+  logs and ⏹ Down work as before. "Update every running stack" leaves managed stacks to their manager and says so.
+- If several containers mount something at the same path, the one that controls Docker (the manager) is the one
+  used; if two real folders still fit, nothing is guessed ("more than one container could hold its folder"). A stack
+  whose recorded folder exists nowhere on this computer (an old Dockge path, say) is marked "its folder isn't on this
+  computer" instead of "outside the stacks folder". The manager is remembered while a stack is stopped, and a refresh
+  that can't look at the containers never overwrites the real folder found before. (Found by the review before
+  release.)
+
 ### 2026.12.10.217
 
 - **📸 Sync from a snapshot (ZFS), for root one-way and copy syncs.** The same idea as for Backrest plans: after the

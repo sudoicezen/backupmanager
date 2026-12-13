@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.217"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.218"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -18623,7 +18623,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "08d227d8a04413c7f060725136b7fad0e73b553a6a2c1eea2ed4a2a046e6a334", "requires": [], "view": "",
+                         "sha256": "49af7797a2aa31ae68fe0317194eb415f271ac94f9e717b135a105587145b019", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},

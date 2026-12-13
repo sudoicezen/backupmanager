@@ -9741,3 +9741,83 @@ def test_root_one_way_sync_from_a_snapshot_script():
     for other in ({**job, "mode": "bisync"}, {**job, "trigger": "realtime"}, {**job, "trigger": "cron-user"},
                   {**job, "source": "remote:x"}):
         assert "bm_view_start" not in BM.render_sync_script({"syncs": [other]}, {**other, "snap_view": True}), other
+
+
+def test_stacks_run_by_a_manager_inside_a_container(tmp_path):
+    """Owner, 2026-12-12: 14 stacks shown "outside the stacks folder" though they were in it — Dockhand runs compose
+    from inside its container, so their labels say /app/data/stacks/… Mapped back through the containers' bind mounts;
+    the manager is remembered (moved there, never by this app); a folder that exists nowhere is said, not "outside"."""
+    import types
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    real = tmp_path / "dockerconfig" / "dockhand" / "stacks"
+    (real / "Thor" / "immich").mkdir(parents=True)
+    (real / "Thor" / "immich" / "compose.yaml").write_text("services: {}\n")
+    stacks = [{"name": "immich", "dir": "/app/data/stacks/Thor/immich",
+               "files": "/app/data/stacks/Thor/immich/compose.yaml"},
+              {"name": "authentik", "dir": str(real / "Thor"), "files": ""},
+              {"name": "dispatcharr", "dir": "/dockge/dispatcharr", "files": ""}]
+    infos = [{"Name": "/dockhand", "Mounts": [{"Type": "bind", "Source": str(real), "Destination": "/app/data/stacks"},
+                                             {"Type": "volume", "Source": "x", "Destination": "/data"}]}]
+    cc.map_stack_dirs(stacks, infos)
+    im, au, dp = stacks
+    assert im["dir"] == str(real / "Thor" / "immich") and im["managed_by"] == "dockhand"
+    assert im["files"] == str(real / "Thor" / "immich" / "compose.yaml") and im["label_dir"].startswith("/app/")
+    assert "managed_by" not in au and au["dir"] == str(real / "Thor")                  # (a real path: left as it is)
+    assert dp.get("dir_missing") and dp["dir"] == "/dockge/dispatcharr"
+    # (review of .218) another container mounting something at the same path: the one controlling Docker (the manager)
+    # wins; two real folders and no manager = ambiguous, not guessed
+    other = tmp_path / "otherapp"
+    (other / "stacks" / "Thor" / "immich").mkdir(parents=True)
+    infos2 = [{"Name": "/otherapp", "Mounts": [{"Type": "bind", "Source": str(other), "Destination": "/app/data"}]},
+              {"Name": "/dockhand", "Mounts": [{"Type": "bind", "Source": str(real.parent), "Destination": "/app/data"},
+                                               {"Type": "bind", "Source": "/var/run/docker.sock",
+                                                "Destination": "/var/run/docker.sock"}]}]
+    st2 = [{"name": "immich", "dir": "/app/data/stacks/Thor/immich", "files": ""}]
+    cc.map_stack_dirs(st2, infos2)
+    assert st2[0]["managed_by"] == "dockhand" and st2[0]["dir"] == str(real / "Thor" / "immich")
+    infos3 = [infos2[0], {"Name": "/x", "Mounts": [{"Type": "bind", "Source": str(real.parent), "Destination": "/app/data"}]}]
+    st3 = [{"name": "immich", "dir": "/app/data/stacks/Thor/immich", "files": ""}]
+    cc.map_stack_dirs(st3, infos3)
+    assert st3[0].get("dir_ambiguous") and st3[0].get("dir_missing") and "managed_by" not in st3[0]
+
+
+def test_managed_stack_actions_ask_first_and_are_remembered(tmp_path, monkeypatch):
+    """Review of .218: with the real folder found, ▶ Up / Update / Restore / Delete would act on a Dockhand stack from
+    the host (./data could resolve elsewhere — the app back on other data — and Dockhand lose track). They ask first
+    (typed I agree); the manager is remembered while the stack is down; a refresh that can't map it never overwrites
+    the folder found before."""
+    import types
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    asked, ran = [], []
+    st = {"compose_stacks": {"docker": {}}}
+    app = types.SimpleNamespace(state=st, _confirm=lambda t, body, lab, yes, variant="", **k: asked.append(variant))
+    monkeypatch.setattr(BM, "save_state", lambda s: None)
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "_managed" in vars(v))
+    pg = cls.__new__(cls)
+    pg.app, pg.eng = app, types.SimpleNamespace(name="docker")
+    realdir = tmp_path / "real" / "immich"
+    realdir.mkdir(parents=True)
+    managed = {"name": "immich", "dir": str(realdir), "files": "", "managed_by": "dockhand",
+               "label_dir": "/app/data/stacks/Thor/immich", "containers": [1], "running": 1}
+    pg._managed(managed, "Start", lambda: ran.append(1))
+    assert asked == ["error"] and not ran                      # (asked first, typed — nothing ran yet)
+    pg._managed({**managed, "managed_by": None}, "Start", lambda: ran.append(1))
+    assert ran == [1]                                          # (an ordinary stack: straight on)
+    out = pg._with_known([managed])
+    assert st["compose_stacks"]["docker"]["immich"]["managed_by"] == "dockhand"
+    out = pg._with_known([])                                   # (stopped in Dockhand: still known as its stack)
+    assert out[0]["managed_by"] == "dockhand" and out[0]["down"]
+    flaky = {"name": "immich", "dir": "/app/data/stacks/Thor/immich", "files": "", "dir_missing": True,
+             "containers": [1], "running": 1}
+    out = pg._with_known([flaky])                              # (inspect failed this time: the folder stays the real one)
+    assert out[0]["dir"] == str(realdir) and out[0]["managed_by"] == "dockhand"
+    assert st["compose_stacks"]["docker"]["immich"]["dir"] == str(realdir)
+    # (second review: a stack its manager really moved — another label path — isn't pinned to the old folder)
+    moved = {"name": "immich", "dir": "/app/data/stacks2/immich", "files": "", "dir_missing": True,
+             "containers": [1], "running": 1}
+    out = pg._with_known([moved])
+    assert out[0]["dir"] == "/app/data/stacks2/immich" and out[0].get("dir_missing")

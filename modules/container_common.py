@@ -177,10 +177,13 @@ class Engine:
         return nets
 
     def inspect(self, *names: str) -> list[dict]:
-        rc, out = self.run("inspect", *names)
+        # (stdout only: one container gone between ps and inspect makes docker exit 1, print the others as JSON on
+        # stdout and the error on stderr)
         try:
-            return json.loads(out) if rc == 0 else []
-        except ValueError:
+            r = subprocess.run(self.base + ["inspect", *names], capture_output=True, text=True, timeout=60)
+            txt = (r.stdout or "").strip()
+            return json.JSONDecoder().raw_decode(txt, txt.index("["))[0] if "[" in txt else []
+        except (OSError, subprocess.TimeoutExpired, ValueError):
             return []
 
 
@@ -324,6 +327,53 @@ def stacks_from(containers: list[dict]) -> list[dict]:
         s["containers"].append(c)
         s["running"] += c["state"] == "running"
     return sorted(st.values(), key=lambda s: s["name"])
+
+
+def map_stack_dirs(stacks: list[dict], infos: list[dict]) -> None:
+    """A stack run by a manager inside a container (Dockhand, Dockge, Portainer…) carries THAT container's paths in
+    its labels (/app/data/stacks/x) — no such folder here. Mapped back to the real folder through the containers' bind
+    mounts: every mount whose path is a prefix (longest first) and whose folder exists here; a container that controls
+    Docker (has its socket) is preferred — that's the manager; two different real folders left = ambiguous, not
+    guessed. The manager is remembered: such a stack is changed in its manager, not from here."""
+    binds = []
+    for info in infos:
+        name = (info.get("Name") or "").lstrip("/")
+        ms = info.get("Mounts") or []
+        ctl = any(str(m.get("Source", "")).endswith("docker.sock") or str(m.get("Destination", "")).endswith(
+            "docker.sock") for m in ms)
+        for m in ms:
+            if m.get("Type") == "bind" and m.get("Source") and m.get("Destination"):
+                binds.append((m["Destination"].rstrip("/") or "/", m["Source"].rstrip("/") or "/", name, ctl))
+
+    def to_host(p: str) -> tuple[str, str, bool]:
+        """(host path, manager, ambiguous)"""
+        hits = []
+        for dest, src, name, ctl in binds:
+            if dest != "/" and (p == dest or p.startswith(dest + "/")):
+                host = src + p[len(dest):]
+                if os.path.exists(host):
+                    hits.append((len(dest), ctl, host, name))
+        if not hits:
+            return "", "", False
+        best = max(h[0] for h in hits)
+        hits = [h for h in hits if h[0] == best]
+        if any(h[1] for h in hits):
+            hits = [h for h in hits if h[1]]
+        if len({h[2] for h in hits}) > 1:
+            return "", "", True
+        return hits[0][2], hits[0][3], False
+    for st in stacks:
+        d = st.get("dir") or ""
+        if not d or os.path.isdir(d):
+            continue
+        host, mgr, amb = to_host(d)
+        if host and os.path.isdir(host):
+            st["label_dir"], st["dir"], st["managed_by"] = d, host, mgr
+            st["files"] = ",".join(to_host(f)[0] or f for f in (st.get("files") or "").split(",") if f)
+        else:
+            st["dir_missing"] = True
+            if amb:
+                st["dir_ambiguous"] = True
 
 
 def health_flag(c: dict) -> str:
@@ -986,7 +1036,8 @@ class ComposeEditor(bm.ModalScreen):
                (f"\n\nThe previous version is kept in {hist} (🕘 Earlier Versions brings it back)." if wrote else "")
         if apply:
             self.dismiss(None)
-            self.page._stack_cmd(self.stack, f"▶ {name}: applying the changes", "up", "-d", "--remove-orphans")
+            self.page._managed(self.stack, "Apply the changes", lambda: self.page._stack_cmd(
+                self.stack, f"▶ {name}: applying the changes", "up", "-d", "--remove-orphans"))
         else:
             self.app._result("💾 Save", True, note + "\n\nThe running containers use the old settings until you "
                              "▶ Up the stack (or use Save & Apply).")
@@ -1119,6 +1170,10 @@ class Page:
                 c["cpu"], c["mem"] = stats.get(c["name"], ("", ""))
             ims, vols = self.eng.images(), self.eng.volumes()
             self.networks = self.eng.networks()
+            try:     # (stacks run from inside a manager's container: their labels carry that container's paths)
+                self._infos = self.eng.inspect(*[c["name"] for c in cs]) if cs else []
+            except Exception:
+                self._infos = []
             self.app.call_from_thread(self._render, cs, ims, vols)
         finally:
             self._busy = False
@@ -1129,7 +1184,9 @@ class Page:
 
     def _render(self, cs, ims, vols) -> None:
         self.containers, self.images, self.volumes = cs, ims, vols
-        self.stacks = self._with_known(stacks_from(cs))
+        live = stacks_from(cs)
+        map_stack_dirs(live, getattr(self, "_infos", []) or [])
+        self.stacks = self._with_known(live)
         D = bm.DataTable
         t = self.app.query_one(f"#{self.p}-ct", D)
         cur = t.cursor_row
@@ -1145,7 +1202,11 @@ class Page:
         out = {x["name"] for x in self.outside_root()}
         for s in self.stacks:
             n = len(s["containers"])
-            folder = s["dir"] + ("  📦 outside the stacks folder" if s["name"] in out else "")
+            folder = s["dir"] + ("  ⚠ more than one container could hold its folder — not guessed" if
+                                 s.get("dir_ambiguous") else
+                                 "  ⚠ its folder isn't on this computer" if s.get("dir_missing") else
+                                 "  📦 outside the stacks folder" if s["name"] in out else "") + \
+                (f"  (run by {s['managed_by']})" if s.get("managed_by") else "")
             if s.get("down"):
                 st.add_row("⏹", s["name"], "down", folder)
                 continue
@@ -1307,8 +1368,8 @@ class Page:
             ("💾 Back up compose files…", self.backup_all),
             ("🗑 Delete a stack…", lambda: self._pick("🗑 Delete which stack?", [(x["name"], x["name"])
                                                                               for x in self.stacks],
-                                                     lambda n: self.delete_stack(next(x for x in self.stacks
-                                                                                      if x["name"] == n)))),
+                                                     lambda n: (lambda x: self._managed(x, "Delete", lambda: self.delete_stack(x)))(
+                                                         next(x for x in self.stacks if x["name"] == n)))),
             ("♻ Restore a deleted stack…", lambda: self.app._trash_open({"stack"})),
             (f"⬆ Update every running stack ({len(running)}): pull & recreate", lambda: self.update_all(running)),
             ("✔ Check every compose file", self.check_all)])
@@ -1633,6 +1694,10 @@ class Page:
 
     # -- stacks
     def update_all(self, stacks: list[dict]) -> None:
+        skipped = [s["name"] for s in stacks if s.get("managed_by")]
+        stacks = [s for s in stacks if not s.get("managed_by")]
+        if skipped:
+            self.app.notify(f"Left to their manager (update them there): {', '.join(skipped)}", timeout=12)
         if not stacks or not self.eng.compose:
             self.app._result("⬆ Update", True, "No running stacks." if self.eng.compose else "Compose isn't installed.")
             return
@@ -1989,8 +2054,8 @@ echo ">>> ✅ Restored {name} — start its containers again."
             svc = c["labels"].get("com.docker.compose.service", "")
             s = next((x for x in self.stacks if x["name"] == proj), None)
             if s and svc:
-                items.append(("⬆ Recreate with the newer image", lambda: self._stack_cmd(
-                    s, f"⬆ Updating {n}", "up", "-d", svc)))
+                items.append(("⬆ Recreate with the newer image", lambda: self._managed(s, "Update", lambda: self._stack_cmd(
+                    s, f"⬆ Updating {n}", "up", "-d", svc))))
         if running and re.search(r"postgres|pgvecto|mysql|mariadb", c.get("image", ""), re.I) and \
                 hasattr(self.app, "_db_restore"):
             items.append(("🗄 Restore a database dump into it…", lambda: self.app._db_restore(n, list(self.eng.base))))
@@ -2017,25 +2082,29 @@ echo ">>> ✅ Restored {name} — start its containers again."
         if not s:
             return []
         nm = s["name"]
-        mv = [(f"📦 Move it into the stacks folder ({self._saved_root()})…", lambda: self.move_stack(s))] \
+        mv = ([(f"📦 Outside the stacks folder — run by {s['managed_by']}: move it there…",
+                lambda: self.move_stack(s))] if s.get("managed_by") else
+              [(f"📦 Move it into the stacks folder ({self._saved_root()})…", lambda: self.move_stack(s))]) \
             if s in self.outside_root() else []
         if s.get("down"):
-            return mv + [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
+            return mv + [("▶ Up (start / create everything)", lambda: self._managed(s, "Start", lambda: self._stack_cmd(
+                        s, f"▶ {nm} up", "up", "-d"))),
                     ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                     ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
-                    ("♻ Restore the whole stack from a backup…", lambda: self.app._stack_restore(
-                        s, list(self.eng.base), self._compose(s) or [])),
+                    ("♻ Restore the whole stack from a backup…", lambda: self._managed(s, "Restore", lambda: self.app._stack_restore(
+                        s, list(self.eng.base), self._compose(s) or []))),
                     ("✖ Forget (remove from this list — files aren't touched)", lambda: self._forget(s)),
-                    ("🗑 Delete this stack…", lambda: self.delete_stack(s))]
-        return mv + [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
+                    ("🗑 Delete this stack…", lambda: self._managed(s, "Delete", lambda: self.delete_stack(s)))]
+        return mv + [("▶ Up (start / create everything)", lambda: self._managed(s, "Start", lambda: self._stack_cmd(
+                        s, f"▶ {nm} up", "up", "-d"))),
                 ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                 ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
-                ("♻ Restore the whole stack from a backup…", lambda: self.app._stack_restore(
-                    s, list(self.eng.base), self._compose(s) or [])),
+                ("♻ Restore the whole stack from a backup…", lambda: self._managed(s, "Restore", lambda: self.app._stack_restore(
+                    s, list(self.eng.base), self._compose(s) or []))),
                 ("🔁 Restart", lambda: self._stack_cmd(s, f"🔁 Restarting {nm}", "restart")),
-                ("⬆ Update: pull newer images & recreate", lambda: self._stack_update(s)),
+                ("⬆ Update: pull newer images & recreate", lambda: self._managed(s, "Update", lambda: self._stack_update(s))),
                 ("📜 Logs (last 200 lines per service)", lambda: self._stack_text(s, "logs", "--tail", "200", "-t")),
-                ("🗑 Delete this stack…", lambda: self.delete_stack(s)),
+                ("🗑 Delete this stack…", lambda: self._managed(s, "Delete", lambda: self.delete_stack(s))),
                 ("⏹ Down (stop & remove its containers)…", lambda: self.app._confirm(
                     f"Take '{nm}' down?", "Stops and removes the stack's containers and networks. Volumes and the "
                     "compose files are kept, so ▶ Up brings it back.", "Down",
@@ -2045,18 +2114,46 @@ echo ">>> ✅ Restored {name} — start its containers again."
     def _known(self) -> dict:
         return self.app.state.setdefault("compose_stacks", {}).setdefault(self.eng.name, {})
 
+    def _managed(self, s: dict, what: str, fn) -> None:
+        """Up / Update / Restore / Delete on a stack its manager runs from inside a container: done there, normally —
+        from here its relative paths resolve differently (the app could come back on another data folder) and the
+        manager loses track of it. Said, then a typed "I agree" to do it anyway."""
+        if not s.get("managed_by"):
+            fn()
+            return
+        m = s["managed_by"]
+        self.app._confirm(f"⚠ {s['name']} is run by {m}", f"{s['name']} is run by {m} from inside its container. "
+                          f"{what} it in {m} instead. Done from here, compose would read its files from this computer's "
+                          f"path ({s['dir']}) rather than {m}'s ({s.get('label_dir') or '?'}): paths like ./data can "
+                          "point to another folder, so the app could come back on different data, and "
+                          f"{m} may lose track of the stack.", f"{what} it from here anyway", fn, "error")
+
     def _with_known(self, live: list[dict]) -> list[dict]:
         known, changed = self._known(), False
         for s in live:
-            if s["dir"] and known.get(s["name"]) != {"dir": s["dir"], "files": s["files"]}:
-                known[s["name"]] = {"dir": s["dir"], "files": s["files"]}
+            rec = {"dir": s["dir"], "files": s["files"]}
+            if s.get("managed_by"):
+                rec.update(managed_by=s["managed_by"], label_dir=s.get("label_dir", ""))
+            k = known.get(s["name"]) or {}
+            if s.get("dir_missing") and not s.get("dir_ambiguous") and k.get("dir") and os.path.isdir(k["dir"]) and \
+                    k.get("label_dir", k["dir"]) == s["dir"]:
+                # (a refresh that couldn't map it — inspect failed — never overwrites the real folder found before;
+                # only while the stack still names the same place, and that folder is still there)
+                s["dir"], s["files"] = k["dir"], k.get("files", "")
+                s.pop("dir_missing", None)
+                if k.get("managed_by"):
+                    s["managed_by"], s["label_dir"] = k["managed_by"], k.get("label_dir", "")
+                continue
+            if s["dir"] and known.get(s["name"]) != rec:
+                known[s["name"]] = rec
                 changed = True
         names = {s["name"] for s in live}
         out = list(live)
         for n, k in known.items():
             if n not in names:
                 out.append({"name": n, "dir": k["dir"], "files": k.get("files", ""), "containers": [], "running": 0,
-                            "down": True})
+                            "down": True, **({"managed_by": k["managed_by"], "label_dir": k.get("label_dir", "")}
+                                             if k.get("managed_by") else {})})
         if changed:
             bm.save_state(self.app.state)
         return sorted(out, key=lambda s: s["name"])
@@ -2158,7 +2255,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
         if not root:
             return []
         rr = os.path.realpath(root).rstrip("/")
-        return [s for s in self.stacks if s.get("dir") and
+        return [s for s in self.stacks if s.get("dir") and not s.get("dir_missing") and
                 os.path.dirname(os.path.realpath(s["dir"]).rstrip("/")) != rr]
 
     def choose_root(self, first: bool = False) -> None:
@@ -2347,6 +2444,11 @@ echo ">>> ✅ Restored {name} — start its containers again."
         src = os.path.realpath(s.get("dir") or "")
         if not self.eng.compose:
             self._compose(s)            # (says compose isn't installed)
+            return
+        if s.get("managed_by"):
+            self.app._result("📦 Move", False, f"{s['name']} is run by {s['managed_by']} (from inside its container). "
+                             f"Move it in {s['managed_by']} — moving its folder from here would make it lose track "
+                             "of the stack.")
             return
         if not root or not src or not os.path.isdir(src):
             self.app._result("📦 Move", False, "Choose a stacks folder first, and the stack's folder must exist.")

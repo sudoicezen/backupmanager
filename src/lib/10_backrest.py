@@ -405,7 +405,9 @@ def br_script(job: dict) -> str:
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
                   'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
-                  '        ' + ('$VIEWRUN ' if job.get("snap_view") else '') + 'restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
+                  # (behind root's own layer: nothing of yours on the way to the folders while restic reads them)
+                  '        BM_SHIELD_PAIRS=$(printf "%s\\n" "${SAVED[@]}") BM_SHIELD_EXTRA="$RESTIC_REPOSITORY" '
+                  'bm_shielded restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        ' + ('${BM_VIEW_NS:+nsenter -t "$BM_VIEW_NS" -m --} ' if job.get("snap_view") else '') +
@@ -453,7 +455,7 @@ def br_script(job: dict) -> str:
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
 {NET_MOUNTS_BASH}
-{WHY_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}
+{WHY_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}{(chr(10) + SHIELD_BASH) if any(d.get("real_paths") for d in dests) else ""}
 # a login in a repository address (rest:https://user:PASSWORD@host/…) never goes into a result line or an alert
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}

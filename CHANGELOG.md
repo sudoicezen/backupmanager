@@ -4,6 +4,29 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.221
+
+- **Security: root reads your folders with nothing of yours on the way (closes what 2026.12.10.220 left open).**
+  A plan that backs up its real folders, and a one-way / copy root sync you agreed may read your folders, used to
+  check each folder right before restic or rclone started — but something running as you could still rename the
+  folder, or a folder above it, and put a link to a root-only folder there *while* it was read. Now the read runs
+  in a private view: worked out from each folder's recorded real place (no links in it), the first folder on the
+  way that you could change is covered by root's own read-only layer, the folders on the way are made again there
+  by root, and each folder is attached from a handle opened and checked beforehand. Last, each path is checked to
+  lead to its recorded place inside that view. Renaming or swapping folders of yours while it reads changes nothing.
+  - restic still records the same paths: your snapshot history continues, nothing is uploaded again;
+  - with 📸, the same happens inside the snapshot view;
+  - **refused, with why and what to do** (rare): a folder of the job inside another of its folders (it's read
+    through folders you can change — remove the inner one, it's backed up with the outer one anyway), and a folder
+    of yours right inside a folder everyone shares, like `/tmp` (you may rename your own folder there);
+  - **still not covered:** two-way root syncs you agreed may read your folders keep the check from .220 (rare; a
+    two-way sync writes back into both sides through many steps — shielding it safely is a bigger change).
+  - Tested for real (root, CI), each swap made by an ordinary user while root reads: the folder itself, a folder
+    above it, and the folder a link of root's leads to — root still reads the user's files, never the secret; a
+    folder name with a space works; the two refusals above; a whole real-folder plan backs up at its usual path.
+  - Found by two security reviews of this release before it went out.
+- Settings format 26: plan and root-sync scripts are written again once (asks for sudo).
+
 ### 2026.12.10.220
 
 - **Security: root never follows a folder of yours that was swapped for a link.** A Backrest plan runs as root and reads

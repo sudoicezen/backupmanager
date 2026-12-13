@@ -1991,6 +1991,14 @@ def sync_view_on(job: dict) -> bool:
         job.get("mode", "oneway") in ("oneway", "copy") and str(job.get("source", "")).startswith("/")
 
 
+def sync_shield_vr(job: dict) -> str:
+    """What runs the sync's reading commands for an agreed root sync: behind root's own layer, from its saved places."""
+    pairs = "\n".join(f"{x}::{root_realpath(x)}" for x in [job.get("source", "")] + sync_dests(job)
+                      if str(x).startswith("/"))
+    ansi = pairs.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
+    return f"BM_SHIELD_PAIRS=$'{ansi}' bm_shielded "
+
+
 def sync_view_vals(job: dict, on: bool) -> dict:
     """The script's 📸 pieces — nothing at all when it's off (the script stays exactly what it was)."""
     plain = "        run_job 0\n        exit $?"
@@ -2033,6 +2041,10 @@ def render_sync_script(state: dict, job: dict) -> str:
         tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]   # (rclone's folder first: the one that was checked)
     extra_path = ":".join(dict.fromkeys(tool_dirs))
     view_on = sync_view_on(job)
+    # (a root sync you agreed may read your folders — one-way / copy: it reads them behind root's own layer, nothing
+    # of yours on the way to them left to swap while it runs)
+    shield_on = job.get("trigger") == "cron-root" and bool(job.get("root_reads_user")) and \
+        job.get("mode", "oneway") in ("oneway", "copy")
     vals = {
         "JOB_ID": job["id"],
         "SOURCE": job["source"],
@@ -2073,8 +2085,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "RCLONE_PASS": rclone_pass_bash(job.get("trigger") == "cron-root"),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
-        "RESUME_BASH": RESUME_BASH + (SNAPVIEW_BASH if view_on else ""),
+        "RESUME_BASH": RESUME_BASH + (SNAPVIEW_BASH if view_on else "") + (SHIELD_BASH if shield_on else ""),
         **sync_view_vals(job, view_on),
+        **({"VR": sync_shield_vr(job)} if shield_on else {}),
         "CHECKIN_FN": ('ckin() { bm_outbox "" "" "" "$1"; return 0; }   # bm-checkin (sent on by the outbox)' if root
                        else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                          job.get("label") or job["id"])),

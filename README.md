@@ -508,6 +508,29 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.221
+
+- **Security: root reads your folders with nothing of yours on the way (closes what 2026.12.10.220 left open).**
+  A plan that backs up its real folders, and a one-way / copy root sync you agreed may read your folders, used to
+  check each folder right before restic or rclone started — but something running as you could still rename the
+  folder, or a folder above it, and put a link to a root-only folder there *while* it was read. Now the read runs
+  in a private view: worked out from each folder's recorded real place (no links in it), the first folder on the
+  way that you could change is covered by root's own read-only layer, the folders on the way are made again there
+  by root, and each folder is attached from a handle opened and checked beforehand. Last, each path is checked to
+  lead to its recorded place inside that view. Renaming or swapping folders of yours while it reads changes nothing.
+  - restic still records the same paths: your snapshot history continues, nothing is uploaded again;
+  - with 📸, the same happens inside the snapshot view;
+  - **refused, with why and what to do** (rare): a folder of the job inside another of its folders (it's read
+    through folders you can change — remove the inner one, it's backed up with the outer one anyway), and a folder
+    of yours right inside a folder everyone shares, like `/tmp` (you may rename your own folder there);
+  - **still not covered:** two-way root syncs you agreed may read your folders keep the check from .220 (rare; a
+    two-way sync writes back into both sides through many steps — shielding it safely is a bigger change).
+  - Tested for real (root, CI), each swap made by an ordinary user while root reads: the folder itself, a folder
+    above it, and the folder a link of root's leads to — root still reads the user's files, never the secret; a
+    folder name with a space works; the two refusals above; a whole real-folder plan backs up at its usual path.
+  - Found by two security reviews of this release before it went out.
+- Settings format 26: plan and root-sync scripts are written again once (asks for sudo).
+
 ### 2026.12.10.220
 
 - **Security: root never follows a folder of yours that was swapped for a link.** A Backrest plan runs as root and reads
@@ -597,22 +620,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   the review before release.)
 - Tested for real in CI: a root one-way sync's own script, with rclone and with rsync, from a ZFS folder with a nested
   dataset, synced from the snapshot, with nothing left behind; a tmpfs mounted inside a folder is refused.
-
-### 2026.12.10.216
-
-- **Doctor: "its root-only files weren't checked" explained, with a button.** A root job (a Backrest plan, say) keeps
-  its repository password and its script in folders only root may open: that's what keeps them safe from anything
-  running as you. The Doctor runs as you, so it can only look there with sudo, and it never asks for your password
-  by itself; it said "weren't checked" in words that read like a warning. Now the note starts with "not a problem",
-  and Enter on it › 🔧 Check now (sudo) asks for your sudo password once and checks every root job's files: the note
-  goes away for that check, or becomes a real finding (❌) if something is missing. It comes back on a later check
-  once sudo has forgotten your password (usually after 15 minutes), still marked "not a problem".
-- **📸 in the plan editor, clearer.** The option now sits right above the 🗄️ Pre-backup Steps button, where a pause
-  step is added. The two-pool note appears only when the plan's folders really are on two pools: it names them,
-  says why a pause helps, and gives the exact clicks (🗄️ Pre-backup Steps › ⏸ Stop containers while it runs › tick
-  the app's containers › ⏸ Pause them). Its box reads "I'm sure no app writes to both, so don't remind me".
-- **Doctor: read any finding in full.** The table cuts long findings off. Enter on any row › 📖 Read the whole finding
-  shows all of it: what's wrong, what to do, and which job it's about.
 <!-- recent-changes:end -->
 
 ## License

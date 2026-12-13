@@ -306,3 +306,102 @@ def place_first_record_problem(h: str, r: str) -> str:
     if os.path.realpath(h) != r and os.path.exists(h):
         return f"{h}: root sees it at {r}, you see it at {os.path.realpath(h)} - expected?"
     return ""
+
+
+# ── The shield: a root job reads folders of yours at their usual paths — with nothing on the way left for you to swap
+# A path like /home/alex/immich passes folders you own (/home/alex): something running as you could rename one and put
+# a link in its place WHILE root reads (a check before the read can't stop that, and a mount of root's in its own
+# view doesn't stop a rename made outside it). So the command runs in a private view where the first folder on the
+# way that you could change is covered by root's own (empty, read-only) layer, the folders on the way are made again
+# there by root, and each folder is attached at its usual path from a handle opened — and checked — beforehand. The
+# recorded paths stay the same (restic's history continues); nothing between / and the folder is yours any more.
+SHIELD_BASH = r"""
+bm_cover_point() {   # REAL (a recorded place: no links in it) → the first folder on the way whose contents a user
+    # could change — covered by root's layer. Every folder above it is root's alone, so it can't be renamed either.
+    # 2: a link on the way (not a recorded place); 3: a folder of a user's right inside a shared folder like /tmp
+    local D="" C SHARED=0
+    local -a PARTS
+    IFS=/ read -ra PARTS <<<"${1#/}"
+    for C in "${PARTS[@]:0:${#PARTS[@]}-1}"; do
+        [[ -n "$C" ]] || continue
+        D="$D/$C"
+        [[ -L "$D" ]] && return 2
+        if [[ "$(stat -c %u -- "$D" 2>/dev/null)" == 0 && -z "$(find "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
+            SHARED=0; continue                                     # (root's alone)
+        fi
+        if [[ "$(stat -c %u -- "$D" 2>/dev/null)" == 0 && -n "$(find "$D" -maxdepth 0 -perm -1000 2>/dev/null)" ]]; then
+            SHARED=1; continue                                     # (root's, shared with the sticky bit: like /tmp)
+        fi
+        (( SHARED )) && return 3        # (yours, right inside /tmp-like: you may rename your own folder there)
+        printf '%s\n' "$D"; return 0
+    done
+    (( SHARED )) && [[ "$(stat -c %u -- "$1" 2>/dev/null)" != 0 ]] && return 3
+    return 1
+}
+bm_shield() {   # (in a private view) BM_SHIELD_PAIRS — "path::recorded real place" lines — and BM_SHIELD_EXTRA — folders
+    # that must stay reachable (a local repository) → each on root's own skeleton, attached from a handle checked first
+    local L P R R2 A fd rc
+    local -A FD=() PATH_OF=() COVER=()
+    while IFS= read -r L; do
+        [[ -n "$L" ]] || continue
+        P="${L%%::*}"; R="${L#*::}"
+        exec {fd}<"$R/." 2>/dev/null || { echo "REFUSED: $P isn't a folder there now - nothing read"; return 22; }
+        [[ "$(readlink /proc/self/fd/$fd)" == "$R" ]] || { echo "REFUSED: $P now leads to $(readlink /proc/self/fd/$fd), not where it did when the job was saved ($R) - a folder swapped for a link? Nothing read."; return 22; }
+        FD[$R]=$fd; PATH_OF[$R]=$P
+    done <<<"${BM_SHIELD_PAIRS:-}"
+    for R in "${!PATH_OF[@]}"; do for R2 in "${!PATH_OF[@]}"; do
+        [[ "$R2" == "$R"/* ]] && { echo "REFUSED: ${PATH_OF[$R2]} is inside ${PATH_OF[$R]} - root can't read it on its own safely (it's read through folders you can change). Remove ${PATH_OF[$R2]} from the job: it's backed up with ${PATH_OF[$R]} anyway. Nothing read."; return 22; }
+    done; done
+    while IFS= read -r P; do
+        P="${P#local:}"
+        [[ "$P" == /* && -d "$P" ]] || continue
+        exec {fd}<"$P/." 2>/dev/null || continue
+        R=$(readlink /proc/self/fd/$fd)
+        L=0; for R2 in "${!PATH_OF[@]}"; do [[ "$R" == "$R2" || "$R" == "$R2"/* ]] && L=1; done
+        if (( L )) || [[ -n "${FD[$R]:-}" ]]; then exec {fd}<&-; else FD[$R]=$fd; fi
+    done <<<"${BM_SHIELD_EXTRA:-}"
+    for R in "${!FD[@]}"; do
+        A=$(bm_cover_point "$R"); rc=$?
+        case $rc in
+            0) COVER[$A]=1 ;;
+            3) echo "REFUSED: ${PATH_OF[$R]:-$R} is a folder of a user's right inside a folder everyone shares (like /tmp) - it could be renamed while root reads it. Move it somewhere else. Nothing read."; return 22 ;;
+            2) echo "REFUSED: ${PATH_OF[$R]:-$R} - its recorded place has a link in it now. Nothing read."; return 22 ;;
+        esac
+    done
+    for A in "${!COVER[@]}"; do
+        mount -t tmpfs -o mode=755,size=1m,nosuid,nodev bm-shield "$A" || { echo "Couldn't shield $A - nothing read"; return 21; }
+    done
+    while IFS= read -r R; do
+        [[ -n "$R" ]] || continue
+        for A in "${!COVER[@]}"; do
+            if [[ "$R" == "$A"/* ]]; then
+                mkdir -p -- "$R" && mount -c --rbind "/proc/self/fd/${FD[$R]}" "$R" \
+                    || { echo "Couldn't attach ${PATH_OF[$R]:-$R} - nothing read"; return 21; }
+                break
+            fi
+        done
+    done < <(printf '%s\n' "${!FD[@]}" | awk '{ print length, $0 }' | sort -n | cut -d' ' -f2-)
+    for fd in "${FD[@]}"; do exec {fd}<&-; done
+    for A in "${!COVER[@]}"; do mount -o remount,ro,bind "$A" 2>/dev/null; done   # (root's skeleton itself: read-only)
+    # (last: each path, as the command will use it, leads to its recorded place — nothing on the way is yours now)
+    for R in "${!PATH_OF[@]}"; do
+        [[ "$(realpath -e -- "${PATH_OF[$R]}" 2>/dev/null)" == "$R" ]] || { echo "REFUSED: ${PATH_OF[$R]} doesn't lead to $R behind root's layer (a link of yours on the way?) - nothing read."; return 22; }
+    done
+    return 0
+}
+bm_shielded() {   # CMD… with nothing of yours on the way to its folders (in the 📸 view when there is one)
+    local PRE=()
+    # (not root — a run by hand as yourself: nothing to shield, it reads only what you may read anyway)
+    if [[ $EUID -ne 0 ]]; then ${BM_VIEW_NS:+bm_view_run} "$@"; return; fi
+    if [[ -n "${BM_VIEW_TAG:-}" || -n "${BM_VIEW_NS:-}" ]]; then
+        if [[ -z "${BM_VIEW_NS:-}" ]] || ! kill -0 "$BM_VIEW_NS" 2>/dev/null; then
+            echo "The snapshot view is gone - nothing was backed up." >&2; return 97
+        fi
+        PRE=(nsenter -t "$BM_VIEW_NS" -m --)
+    fi
+    BM_SHIELD_PAIRS="${BM_SHIELD_PAIRS:-}" BM_SHIELD_EXTRA="${BM_SHIELD_EXTRA:-}" "${PRE[@]}" \
+        unshare --mount --propagation private -- bash -c "$(declare -f bm_cover_point bm_shield)
+bm_shield >&2 || exit \$?
+exec \"\$@\"" bm-shield "$@"
+}
+"""

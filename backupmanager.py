@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.220"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.221"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -623,7 +623,7 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 25
+SETTINGS_FORMAT = 26
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -4113,7 +4113,9 @@ def br_script(job: dict) -> str:
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
                   'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
-                  '        ' + ('$VIEWRUN ' if job.get("snap_view") else '') + 'restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
+                  # (behind root's own layer: nothing of yours on the way to the folders while restic reads them)
+                  '        BM_SHIELD_PAIRS=$(printf "%s\\n" "${SAVED[@]}") BM_SHIELD_EXTRA="$RESTIC_REPOSITORY" '
+                  'bm_shielded restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        ' + ('${BM_VIEW_NS:+nsenter -t "$BM_VIEW_NS" -m --} ' if job.get("snap_view") else '') +
@@ -4161,7 +4163,7 @@ def br_script(job: dict) -> str:
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
 {NET_MOUNTS_BASH}
-{WHY_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}
+{WHY_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}{(chr(10) + SHIELD_BASH) if any(d.get("real_paths") for d in dests) else ""}
 # a login in a repository address (rest:https://user:PASSWORD@host/…) never goes into a result line or an alert
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
@@ -10352,6 +10354,14 @@ def sync_view_on(job: dict) -> bool:
         job.get("mode", "oneway") in ("oneway", "copy") and str(job.get("source", "")).startswith("/")
 
 
+def sync_shield_vr(job: dict) -> str:
+    """What runs the sync's reading commands for an agreed root sync: behind root's own layer, from its saved places."""
+    pairs = "\n".join(f"{x}::{root_realpath(x)}" for x in [job.get("source", "")] + sync_dests(job)
+                      if str(x).startswith("/"))
+    ansi = pairs.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
+    return f"BM_SHIELD_PAIRS=$'{ansi}' bm_shielded "
+
+
 def sync_view_vals(job: dict, on: bool) -> dict:
     """The script's 📸 pieces — nothing at all when it's off (the script stays exactly what it was)."""
     plain = "        run_job 0\n        exit $?"
@@ -10394,6 +10404,10 @@ def render_sync_script(state: dict, job: dict) -> str:
         tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]   # (rclone's folder first: the one that was checked)
     extra_path = ":".join(dict.fromkeys(tool_dirs))
     view_on = sync_view_on(job)
+    # (a root sync you agreed may read your folders — one-way / copy: it reads them behind root's own layer, nothing
+    # of yours on the way to them left to swap while it runs)
+    shield_on = job.get("trigger") == "cron-root" and bool(job.get("root_reads_user")) and \
+        job.get("mode", "oneway") in ("oneway", "copy")
     vals = {
         "JOB_ID": job["id"],
         "SOURCE": job["source"],
@@ -10434,8 +10448,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "RCLONE_PASS": rclone_pass_bash(job.get("trigger") == "cron-root"),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
-        "RESUME_BASH": RESUME_BASH + (SNAPVIEW_BASH if view_on else ""),
+        "RESUME_BASH": RESUME_BASH + (SNAPVIEW_BASH if view_on else "") + (SHIELD_BASH if shield_on else ""),
         **sync_view_vals(job, view_on),
+        **({"VR": sync_shield_vr(job)} if shield_on else {}),
         "CHECKIN_FN": ('ckin() { bm_outbox "" "" "" "$1"; return 0; }   # bm-checkin (sent on by the outbox)' if root
                        else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                          job.get("label") or job["id"])),
@@ -14547,6 +14562,105 @@ def place_first_record_problem(h: str, r: str) -> str:
     if os.path.realpath(h) != r and os.path.exists(h):
         return f"{h}: root sees it at {r}, you see it at {os.path.realpath(h)} - expected?"
     return ""
+
+
+# ── The shield: a root job reads folders of yours at their usual paths — with nothing on the way left for you to swap
+# A path like /home/alex/immich passes folders you own (/home/alex): something running as you could rename one and put
+# a link in its place WHILE root reads (a check before the read can't stop that, and a mount of root's in its own
+# view doesn't stop a rename made outside it). So the command runs in a private view where the first folder on the
+# way that you could change is covered by root's own (empty, read-only) layer, the folders on the way are made again
+# there by root, and each folder is attached at its usual path from a handle opened — and checked — beforehand. The
+# recorded paths stay the same (restic's history continues); nothing between / and the folder is yours any more.
+SHIELD_BASH = r"""
+bm_cover_point() {   # REAL (a recorded place: no links in it) → the first folder on the way whose contents a user
+    # could change — covered by root's layer. Every folder above it is root's alone, so it can't be renamed either.
+    # 2: a link on the way (not a recorded place); 3: a folder of a user's right inside a shared folder like /tmp
+    local D="" C SHARED=0
+    local -a PARTS
+    IFS=/ read -ra PARTS <<<"${1#/}"
+    for C in "${PARTS[@]:0:${#PARTS[@]}-1}"; do
+        [[ -n "$C" ]] || continue
+        D="$D/$C"
+        [[ -L "$D" ]] && return 2
+        if [[ "$(stat -c %u -- "$D" 2>/dev/null)" == 0 && -z "$(find "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
+            SHARED=0; continue                                     # (root's alone)
+        fi
+        if [[ "$(stat -c %u -- "$D" 2>/dev/null)" == 0 && -n "$(find "$D" -maxdepth 0 -perm -1000 2>/dev/null)" ]]; then
+            SHARED=1; continue                                     # (root's, shared with the sticky bit: like /tmp)
+        fi
+        (( SHARED )) && return 3        # (yours, right inside /tmp-like: you may rename your own folder there)
+        printf '%s\n' "$D"; return 0
+    done
+    (( SHARED )) && [[ "$(stat -c %u -- "$1" 2>/dev/null)" != 0 ]] && return 3
+    return 1
+}
+bm_shield() {   # (in a private view) BM_SHIELD_PAIRS — "path::recorded real place" lines — and BM_SHIELD_EXTRA — folders
+    # that must stay reachable (a local repository) → each on root's own skeleton, attached from a handle checked first
+    local L P R R2 A fd rc
+    local -A FD=() PATH_OF=() COVER=()
+    while IFS= read -r L; do
+        [[ -n "$L" ]] || continue
+        P="${L%%::*}"; R="${L#*::}"
+        exec {fd}<"$R/." 2>/dev/null || { echo "REFUSED: $P isn't a folder there now - nothing read"; return 22; }
+        [[ "$(readlink /proc/self/fd/$fd)" == "$R" ]] || { echo "REFUSED: $P now leads to $(readlink /proc/self/fd/$fd), not where it did when the job was saved ($R) - a folder swapped for a link? Nothing read."; return 22; }
+        FD[$R]=$fd; PATH_OF[$R]=$P
+    done <<<"${BM_SHIELD_PAIRS:-}"
+    for R in "${!PATH_OF[@]}"; do for R2 in "${!PATH_OF[@]}"; do
+        [[ "$R2" == "$R"/* ]] && { echo "REFUSED: ${PATH_OF[$R2]} is inside ${PATH_OF[$R]} - root can't read it on its own safely (it's read through folders you can change). Remove ${PATH_OF[$R2]} from the job: it's backed up with ${PATH_OF[$R]} anyway. Nothing read."; return 22; }
+    done; done
+    while IFS= read -r P; do
+        P="${P#local:}"
+        [[ "$P" == /* && -d "$P" ]] || continue
+        exec {fd}<"$P/." 2>/dev/null || continue
+        R=$(readlink /proc/self/fd/$fd)
+        L=0; for R2 in "${!PATH_OF[@]}"; do [[ "$R" == "$R2" || "$R" == "$R2"/* ]] && L=1; done
+        if (( L )) || [[ -n "${FD[$R]:-}" ]]; then exec {fd}<&-; else FD[$R]=$fd; fi
+    done <<<"${BM_SHIELD_EXTRA:-}"
+    for R in "${!FD[@]}"; do
+        A=$(bm_cover_point "$R"); rc=$?
+        case $rc in
+            0) COVER[$A]=1 ;;
+            3) echo "REFUSED: ${PATH_OF[$R]:-$R} is a folder of a user's right inside a folder everyone shares (like /tmp) - it could be renamed while root reads it. Move it somewhere else. Nothing read."; return 22 ;;
+            2) echo "REFUSED: ${PATH_OF[$R]:-$R} - its recorded place has a link in it now. Nothing read."; return 22 ;;
+        esac
+    done
+    for A in "${!COVER[@]}"; do
+        mount -t tmpfs -o mode=755,size=1m,nosuid,nodev bm-shield "$A" || { echo "Couldn't shield $A - nothing read"; return 21; }
+    done
+    while IFS= read -r R; do
+        [[ -n "$R" ]] || continue
+        for A in "${!COVER[@]}"; do
+            if [[ "$R" == "$A"/* ]]; then
+                mkdir -p -- "$R" && mount -c --rbind "/proc/self/fd/${FD[$R]}" "$R" \
+                    || { echo "Couldn't attach ${PATH_OF[$R]:-$R} - nothing read"; return 21; }
+                break
+            fi
+        done
+    done < <(printf '%s\n' "${!FD[@]}" | awk '{ print length, $0 }' | sort -n | cut -d' ' -f2-)
+    for fd in "${FD[@]}"; do exec {fd}<&-; done
+    for A in "${!COVER[@]}"; do mount -o remount,ro,bind "$A" 2>/dev/null; done   # (root's skeleton itself: read-only)
+    # (last: each path, as the command will use it, leads to its recorded place — nothing on the way is yours now)
+    for R in "${!PATH_OF[@]}"; do
+        [[ "$(realpath -e -- "${PATH_OF[$R]}" 2>/dev/null)" == "$R" ]] || { echo "REFUSED: ${PATH_OF[$R]} doesn't lead to $R behind root's layer (a link of yours on the way?) - nothing read."; return 22; }
+    done
+    return 0
+}
+bm_shielded() {   # CMD… with nothing of yours on the way to its folders (in the 📸 view when there is one)
+    local PRE=()
+    # (not root — a run by hand as yourself: nothing to shield, it reads only what you may read anyway)
+    if [[ $EUID -ne 0 ]]; then ${BM_VIEW_NS:+bm_view_run} "$@"; return; fi
+    if [[ -n "${BM_VIEW_TAG:-}" || -n "${BM_VIEW_NS:-}" ]]; then
+        if [[ -z "${BM_VIEW_NS:-}" ]] || ! kill -0 "$BM_VIEW_NS" 2>/dev/null; then
+            echo "The snapshot view is gone - nothing was backed up." >&2; return 97
+        fi
+        PRE=(nsenter -t "$BM_VIEW_NS" -m --)
+    fi
+    BM_SHIELD_PAIRS="${BM_SHIELD_PAIRS:-}" BM_SHIELD_EXTRA="${BM_SHIELD_EXTRA:-}" "${PRE[@]}" \
+        unshare --mount --propagation private -- bash -c "$(declare -f bm_cover_point bm_shield)
+bm_shield >&2 || exit \$?
+exec \"\$@\"" bm-shield "$@"
+}
+"""
 # --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
 NETSCAN_MAX_HOSTS = 4096
 CUSTOM_CHOICE = "__custom__"

@@ -588,6 +588,54 @@ PYEOF
             || { bad "guard (agreed root sync)"; tail -n 10 "$G/sync.out" | sed 's/^/      /'; ls "$G/sdst" | sed 's/^/      dest: /'; }
         rm "$G/realhome/data"; mv "$G/realhome/data.moved" "$G/realhome/data"
     fi
+    # (2026.12.10.221 — reviews of .220/.221) swaps made WHILE root reads, by an ordinary user (nobody) in a folder
+    # that's theirs: the folder itself, a folder above it, the folder a link of root's leads to; a name with a space;
+    # a folder of theirs right in a shared /tmp-like folder and a folder inside another (both refused). Behind root's
+    # own layer the read sees the user's files — never the secret.
+    chmod 711 "$WORK" "$G"
+    U="$G/u"; mkdir -p "$U/docs/My Data" "$G/secret/My Data" "$G/st"; chmod 1777 "$G/st"
+    echo mine > "$U/docs/My Data/f.txt"; echo TOP-SECRET > "$G/secret/My Data/f.txt"; chown -R nobody "$U"
+    ln -s "$U/docs" "$G/rootlink"                               # (root's link, in root's folder, into the user's)
+    "$PY" -c "import importlib.util,sys,os; os.environ['HOME']='$WORK/home'; sys.argv=['x','--bootstrapped']; \
+s=importlib.util.spec_from_file_location('bm','$REPO/backupmanager.py'); m=importlib.util.module_from_spec(s); \
+s.loader.exec_module(m); open('$G/shield.sh','w').write(m.SHIELD_BASH)" 2>/dev/null
+    asnobody() { runuser -u nobody -- bash -c "$1"; }
+    for SWAP in folder parent target; do
+        P="$U/docs/My Data"; [[ $SWAP == target ]] && P="$G/rootlink/My Data"
+        (   . "$G/shield.sh"
+            BM_SHIELD_PAIRS="$P::$U/docs/My Data" bm_shielded bash -c 'sleep 3; cat "$1/f.txt"' _ "$P" ) > "$G/sw-$SWAP.out" 2>&1 &
+        sleep 1.5
+        case $SWAP in
+            folder) asnobody "mv '$U/docs/My Data' '$U/docs/My Data.x' && ln -s '$G/secret/My Data' '$U/docs/My Data'" ;;
+            parent) asnobody "mv '$U/docs' '$U/docs.x' && ln -s '$G/secret' '$U/docs'" ;;
+            target) asnobody "mv '$U/docs' '$U/docs.x' && mkdir '$U/docs' && ln -s '$G/secret/My Data' '$U/docs/My Data'" ;;
+        esac || bad "shield: the user's swap itself failed ($SWAP)"
+        wait
+        case $SWAP in   # (put back as it was)
+            folder) asnobody "rm '$U/docs/My Data' && mv '$U/docs/My Data.x' '$U/docs/My Data'" ;;
+            parent) asnobody "rm '$U/docs' && mv '$U/docs.x' '$U/docs'" ;;
+            target) asnobody "rm -r '$U/docs' && mv '$U/docs.x' '$U/docs'" ;;
+        esac
+        [[ "$(cat "$U/docs/My Data/f.txt" 2>/dev/null)" == mine ]] || bad "shield: test folder not put back ($SWAP)"
+        grep -qx mine "$G/sw-$SWAP.out" && ! grep -q TOP-SECRET "$G/sw-$SWAP.out" \
+            && ok "shield: '$SWAP' swapped for a link by the user WHILE root reads — root still reads the user's files, never the secret" \
+            || { bad "shield ($SWAP swapped during the read)"; sed 's/^/      /' "$G/sw-$SWAP.out"; }
+    done
+    mkdir -p "$G/st/foo/bar"; chown -R nobody "$G/st/foo"
+    ( . "$G/shield.sh"; BM_SHIELD_PAIRS="$G/st/foo/bar::$G/st/foo/bar" bm_shielded true ) > "$G/st.out" 2>&1; RS=$?
+    [[ $RS != 0 ]] && grep -q "folder everyone shares" "$G/st.out" && ok "shield: a user's folder right inside a shared /tmp-like folder is refused, with why" \
+        || { bad "shield: sticky folder (rc=$RS)"; sed 's/^/      /' "$G/st.out"; }
+    ( . "$G/shield.sh"; BM_SHIELD_PAIRS="$U/docs::$U/docs"$'\n'"$U/docs/My Data::$U/docs/My Data" bm_shielded true ) > "$G/nest.out" 2>&1; RN=$?
+    [[ $RN != 0 ]] && grep -q "is inside" "$G/nest.out" && ok "shield: a folder inside another of the job's is refused, with what to do" \
+        || { bad "shield: nested (rc=$RN)"; sed 's/^/      /' "$G/nest.out"; }
+    # …and a whole plan in real-folder mode, behind the layer: backs up, and restic records the usual path (history continues)
+    rm -rf "$G/repo"; RESTIC_PASSWORD_FILE="$G/etc/backrest/bmguard.pass" restic init -r "$G/repo" >/dev/null 2>&1
+    bash "$G/plan.sh" > "$G/run3.log" 2>&1; R3=$?
+    LS=$(RESTIC_PASSWORD_FILE="$G/etc/backrest/bmguard.pass" restic -r "$G/repo" ls latest 2>/dev/null)
+    [[ $R3 == 0 ]] && grep -qx "$G/linkhome/data/f.txt" <<<"$LS" \
+        && ok "shield: a real-folder plan backs up behind root's layer, at the usual path (restic's history continues)" \
+        || { bad "shield: real-folder plan (rc=$R3)"; tail -n 10 "$G/run3.log" | sed 's/^/      /'; echo "$LS" | head -5 | sed 's/^/      ls: /'; }
+    grep -q "bm-shield" /proc/mounts && bad "shield: its layer is visible outside the run" || true
 else
     echo; echo "--- A folder swapped for a link: skipped (needs restic) ---"
 fi

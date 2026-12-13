@@ -4,6 +4,32 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.227
+
+Backrest fixes, part 2 (from the import test campaign). Plans imported earlier keep working as they are; nothing in
+their scripts changes, so no rewrite is asked for.
+- **Importing a plan again never duplicates or drops it:**
+  - a plan merged into another job is seen as already here (it runs as one of that job's destinations) — it isn't
+    offered again; importing it anyway is skipped with a note ("split it off there first"), not a second job with its
+    own timer on the same repository;
+  - the job it's already in is updated in place: only where the plan's data lives and how to reach it is refreshed
+    (repository address, login, folders); everything you decide here stays — schedule (a merged one too), retention,
+    timer on/off, alerts, excludes, check, tags, merged destinations, real folders, pre-backup steps, drill, limits,
+    📸. Where Backrest's schedule, retention or excludes differ, a note says so (yours are kept: a re-import never
+    thins more history or stops a running timer);
+  - the old job is only replaced once the new one is installed; if that install fails, the old job's files are put
+    back, so what runs is what's shown;
+  - the same repository written another way (`/srv/repo` and `local:/srv/repo`), or a remote renamed when your rclone
+    setup was adopted, counts as the same (matched by Backrest's repository id too).
+- **Backrest still running:** the Doctor notes (ℹ️) when Backrest runs on this computer while plans moved here are on
+  — if it still runs them too, both back up and both thin the same snapshots (each keeps half the history). It can't
+  see which plans Backrest still runs, and it may not see a Backrest started by root where other users' processes are
+  hidden.
+- **Merging onto a faster schedule:** the preview says when a plan's "keep the last N" would cover less time (a daily
+  plan now running every 6 hours keeps a quarter of the history) and the number that keeps the same history.
+- **Splitting a merged plan brings back its repository check** (the merge had taken its timer away); a note says the
+  pre-backup steps stay on the plan it was merged into.
+
 ### 2026.12.10.226
 
 Backrest import fixes (from the import test campaign). Plans imported earlier keep working as they are; only the

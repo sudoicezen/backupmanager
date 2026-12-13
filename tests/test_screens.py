@@ -10358,7 +10358,12 @@ def test_backrest_findings_227_merge_note_and_backrest_still_running(monkeypatch
          "paths": ["/d"], "maps": [], "tags": ["plan:often"]}
     keep, others, sched, notes = BM.merge_group_plan({"kind": "backrest", "jobs": [a, b]}, "frequent", "common")
     assert sched == b["schedule"]
-    assert any("'daily' runs about 4× as often" in n and "about 120" in n for n in notes)
+    assert any("'daily' runs about 4.0× as often" in n and "about 1/4" in n and "about 120" in n for n in notes)
+    wk = dict(a, schedule="Mon..Fri *-*-* 02:00:00")
+    _k, _o, _s, n2 = BM.merge_group_plan({"kind": "backrest", "jobs": [wk, dict(b, schedule="daily")]}, "frequent", "common")
+    assert any("1.4× as often" in n and "%" in n for n in n2)
+    _k, _o, _s, n3 = BM.merge_group_plan({"kind": "backrest", "jobs": [dict(a, schedule=""), b]}, "frequent", "common")
+    assert not any("keep the last" in n for n in n3)
     assert not any("'often'" in n and "keep the last" in n for n in notes)     # (time buckets aren't affected)
     monkeypatch.setattr(BM, "backrest_running", lambda: True)
     rows = BM.doctor_checks({"backrest_jobs": [dict(a, timer_enabled=True)]})
@@ -10366,3 +10371,49 @@ def test_backrest_findings_227_merge_note_and_backrest_still_running(monkeypatch
     monkeypatch.setattr(BM, "backrest_running", lambda: False)
     assert not any("Backrest is still running" in r["problem"]
                    for r in BM.doctor_checks({"backrest_jobs": [dict(a, timer_enabled=True)]}))
+
+
+async def test_backrest_reimport_keeps_what_you_set_here(bm, monkeypatch):
+    """Review of .227: importing a plan again refreshed EVERYTHING from Backrest — a "keep the last N" raised here went
+    back to Backrest's (the next forget deleted the extra history), a merged schedule and a paused timer were reset.
+    Now only where the data lives is refreshed; a merged plan isn't imported twice; a failed install puts the old
+    job's files back."""
+    old = {"name": "docs", "plan_id": "docs", "repo_id": "r1", "uri": "rclone:nas-backrest:docs", "env": {},
+           "rclone_conf": "", "paths": ["/docs"], "maps": [], "excludes": ["*.iso"], "iexcludes": [], "flags": [],
+           "repo_flags": [], "schedule": "*-*-* 00/6:00:00", "retention": {"keep-last": 90}, "max_unused": 10,
+           "check": {"enabled": False}, "host": "h", "tags": ["plan:docs"], "alert": "", "timer_enabled": False,
+           "merged_plans": [{"plan_id": "photos", "repo_id": "r2", "uri": "/srv/photos-repo", "tags": ["plan:photos"]}]}
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state["backrest_jobs"] = [old]
+        installs = []
+        monkeypatch.setattr(app, "_prime_sudo", lambda: True)
+        monkeypatch.setattr(bm, "install_br_job", lambda job, pw: (installs.append(dict(job)) or (True, "ok")))
+        monkeypatch.setattr(bm, "install_check", lambda *a: (True, "", None))
+        cb = []
+        monkeypatch.setattr(app, "push_screen", lambda scr, fn=None, **k: cb.append(fn))
+        monkeypatch.setattr(app, "_show_text", lambda *a, **k: None)
+        view = {"plan_id": "docs", "repo_id": "r1", "uri": "rclone:nas:docs", "env": {"X": "1"}, "rclone_conf": "",
+                "paths": ["/docs"], "maps": [], "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [],
+                "schedule": "daily", "retention": {"keep-last": 7}, "max_unused": 10, "check": {"enabled": True},
+                "instance": "", "password": "pw", "webhook": ""}
+        photos = {**view, "plan_id": "photos", "repo_id": "r2", "uri": "/srv/photos-repo"}
+        opts = {"alert": "", "alert_extras": False, "prune": True, "timers": True, "userconf": False}
+        app._br_confirm([(view, {"count": 0}), (photos, {"count": 0})], opts, None)
+        cb[-1]({})
+        jobs = app.state["backrest_jobs"]
+        assert len(jobs) == 1                                         # (photos is merged into docs: not a 2nd job)
+        j = jobs[0]
+        assert j["retention"] == {"keep-last": 90} and j["schedule"] == old["schedule"] and j["timer_enabled"] is False
+        assert j["excludes"] == ["*.iso"] and j["merged_plans"] == old["merged_plans"]
+        assert j["uri"] == "rclone:nas:docs" and j["env"] == {"X": "1"}      # (where it lives: refreshed)
+        # a failed install: the old job stays, and its own files are put back
+        app.state["backrest_jobs"] = [old]
+        installs.clear()
+        res = iter([(False, "timer didn't start"), (True, "")])
+        monkeypatch.setattr(bm, "install_br_job", lambda job, pw: (installs.append(dict(job)) or next(res)))
+        app._br_confirm([(view, {"count": 0})], opts, None)
+        cb[-1]({})
+        assert app.state["backrest_jobs"] == [old] and installs[-1]["uri"] == old["uri"]

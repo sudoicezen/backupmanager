@@ -501,8 +501,11 @@
             names = {j["name"] for j in self._br_jobs()}
             for view, host, tags in ok_plans:
                 name = sanitize_slug(view["plan_id"]) or "plan"
-                same = (lambda d: d.get("plan_id") == view["plan_id"] and repo_key(d.get("uri", "")) ==
-                        repo_key(view["uri"]))
+                # (the same plan and repository: by address — or by Backrest's repository id, since a remote renamed
+                # when your rclone setup was adopted ("NAME-backrest") no longer matches by address)
+                same = (lambda d: d.get("plan_id") == view["plan_id"] and (
+                    repo_key(d.get("uri", "")) == repo_key(view["uri"]) or
+                    bool(d.get("repo_id")) and d.get("repo_id") == view.get("repo_id")))
                 # (merged into another job: it already runs there as one of its destinations — importing it again
                 # would back it up twice, with two timers fighting over one repository)
                 host_job = next((j for j in self._br_jobs() for m in j.get("merged_plans") or [] if same(m)), None)
@@ -531,9 +534,18 @@
                             "alert_extras": opts["alert_extras"],
                             "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
                 if old:
-                    # (imported again: what Backrest decides is refreshed — what you set up here stays: its merged
-                    # destinations, real folders, pre-backup steps, drill, limits, 📸…)
-                    job = {**old, **job}
+                    # (imported again: only where the plan's data lives and how to reach it is refreshed — everything
+                    # you decide here stays: schedule (a merged one too), retention, timer on/off, alerts, excludes,
+                    # check, tags, merged destinations, real folders, pre-backup steps, drill, limits, 📸. A re-import
+                    # must never thin more history or stop a running timer.)
+                    fresh = {k: job[k] for k in ("uri", "repo_id", "env", "rclone_conf", "paths", "maps", "repo_flags")
+                             if k in job}
+                    differs = [w for k, w in (("schedule", "schedule"), ("retention", "retention"),
+                                              ("excludes", "excludes")) if job.get(k) != old.get(k)]
+                    job = {**old, **fresh}
+                    if differs:
+                        notes.append(f"ℹ️ {view['plan_id']}: Backrest's {', '.join(differs)} differ from this job's — "
+                                     "kept yours (change them on the plan here if you want Backrest's).")
                 conf_note = ""
                 prev = json.loads(json.dumps(job))
                 adopted = False
@@ -554,6 +566,11 @@
                 msg += conf_note
                 if ok and old:            # (replaced only once the new one is in place: a failed install keeps it)
                     self.state["backrest_jobs"] = [job if j is old else j for j in self._br_jobs()]
+                elif old:
+                    # (root's files may already be the new ones: put the old job's back, so what runs is what's shown)
+                    rok, rmsg = install_br_job(old, None)
+                    msg += (" The job's previous setup was put back." if rok else
+                            f" ⚠️ Putting its previous setup back failed too ({rmsg}) — open it and save it again.")
                 elif ok:
                     self._br_jobs().append(job)
                     if job["check"].get("enabled"):

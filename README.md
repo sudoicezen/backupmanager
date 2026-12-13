@@ -508,6 +508,32 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.227
+
+Backrest fixes, part 2 (from the import test campaign). Plans imported earlier keep working as they are; nothing in
+their scripts changes, so no rewrite is asked for.
+- **Importing a plan again never duplicates or drops it:**
+  - a plan merged into another job is seen as already here (it runs as one of that job's destinations) — it isn't
+    offered again; importing it anyway is skipped with a note ("split it off there first"), not a second job with its
+    own timer on the same repository;
+  - the job it's already in is updated in place: only where the plan's data lives and how to reach it is refreshed
+    (repository address, login, folders); everything you decide here stays — schedule (a merged one too), retention,
+    timer on/off, alerts, excludes, check, tags, merged destinations, real folders, pre-backup steps, drill, limits,
+    📸. Where Backrest's schedule, retention or excludes differ, a note says so (yours are kept: a re-import never
+    thins more history or stops a running timer);
+  - the old job is only replaced once the new one is installed; if that install fails, the old job's files are put
+    back, so what runs is what's shown;
+  - the same repository written another way (`/srv/repo` and `local:/srv/repo`), or a remote renamed when your rclone
+    setup was adopted, counts as the same (matched by Backrest's repository id too).
+- **Backrest still running:** the Doctor notes (ℹ️) when Backrest runs on this computer while plans moved here are on
+  — if it still runs them too, both back up and both thin the same snapshots (each keeps half the history). It can't
+  see which plans Backrest still runs, and it may not see a Backrest started by root where other users' processes are
+  hidden.
+- **Merging onto a faster schedule:** the preview says when a plan's "keep the last N" would cover less time (a daily
+  plan now running every 6 hours keeps a quarter of the history) and the number that keeps the same history.
+- **Splitting a merged plan brings back its repository check** (the merge had taken its timer away); a note says the
+  pre-backup steps stay on the plan it was merged into.
+
 ### 2026.12.10.226
 
 Backrest import fixes (from the import test campaign). Plans imported earlier keep working as they are; only the
@@ -602,25 +628,6 @@ weekly prune marker of their scripts changes (see the last point).
   overlapping itself — each reads exactly its own snapshot, neither stops the other, nothing is left behind.
 - Settings format 27: sync scripts are written again once (asks for sudo for root ones), so every job takes part
   in the write lock.
-
-### 2026.12.10.222
-
-- **📤 Put your key on a computer you can't log in to yet.** A server that only accepts keys can't receive yours
-  over SSH — but you can sit at its console. 🔑 Hosts & Keys › Enter on a key › 📤:
-  - **⌨ one line** to type or paste at its console (copied to your clipboard, with the steps): makes `~/.ssh` with
-    the right permissions, keeps a dated copy of `authorized_keys`, adds your key (twice is harmless), never
-    glues it onto a key without a last newline, fixes SELinux labels, leaves the console's own settings alone;
-    a disabled (commented-out) copy doesn't count; a LIMITED copy already there (a backup-only key) stops it and
-    says so — sshd uses the first matching line, so it would stay limited;
-  - **💾 a USB stick**: `authorize-<key>.sh` (short, says what it did and what's next; asks before adding a key
-    for root), your `.pub` and a README with every step — finding and mounting the stick, running it, testing the
-    login, and what to do on "Permission denied";
-  - only the public key travels; a key label that could break out of the command is cleaned first.
-- **🗝 Keys Allowed Here:** the keys other computers may log in to THIS one with — yours, and root's after your
-  password once (a computer that backs up here often logs in as root): label, fingerprint, old/weak types, limited
-  or "can do anything". Revoke one after a typed "I agree", with a dated copy kept and a warning that a computer
-  backing up here with it stops.
-- F1 help on the SSH page explains both.
 <!-- recent-changes:end -->
 
 ## License

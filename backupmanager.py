@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.226"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.227"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -35878,11 +35878,15 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
             new = _sched_runs_per_week(sched)
             for j in jobs:
                 n = (j.get("retention") or {}).get("keep-last")
-                was = _sched_runs_per_week(j.get("schedule") or "daily")
-                if n and was and new > was * 1.2:
-                    notes.append(f"⚠️ '{j.get('plan_id') or j['name']}' runs about {new / was:.0f}× as often now — its "
-                                 f"'keep the last {n}' covers about 1/{new / was:.0f} of the time it did. Raise it "
-                                 f"on the merged plan (to about {round(n * new / was)}) to keep the same history.")
+                if not n or not j.get("schedule"):       # (started by hand only: nothing to compare)
+                    continue
+                was = _sched_runs_per_week(j["schedule"])
+                if was and new > was * 1.2:
+                    r = new / was
+                    share = f"about 1/{r:.0f}" if r >= 2 else f"about {100 / r:.0f}%"
+                    notes.append(f"⚠️ '{j.get('plan_id') or j['name']}' runs about {r:.1f}× as often now — its 'keep "
+                                 f"the last {n}' covers {share} of the time it did. Raise it on the merged plan (to "
+                                 f"about {round(n * r)}) to keep the same history.")
     elif excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
         notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
     if any((j.get("limits") or {}).get("auto_unlock") for j in jobs):
@@ -36405,7 +36409,8 @@ def doctor_checks(state: dict) -> list[dict]:
     # "keep the last 30" then covers half the time, and Backrest's repository rule thins this app's snapshots too)
     br_jobs = [j for j in state.get("backrest_jobs") or [] if j.get("timer_enabled", True)]
     if br_jobs and backrest_running():
-        add("⚠️", "backrest", br_jobs[0],
+        # (ℹ️, not ⚠️: from here it can't be seen whether Backrest still runs THESE plans or only others now)
+        add("ℹ️", "backrest", br_jobs[0],
             f"Backrest is still running on this computer, and {len(br_jobs)} of its plans now run here too — if it still "
             "runs them, both back up and both remove old snapshots (each keeps half the history it should).",
             "In Backrest, turn those plans' schedules off (or stop its container once nothing else needs it). If "
@@ -45646,8 +45651,11 @@ class BackupManagerApp(App):
             names = {j["name"] for j in self._br_jobs()}
             for view, host, tags in ok_plans:
                 name = sanitize_slug(view["plan_id"]) or "plan"
-                same = (lambda d: d.get("plan_id") == view["plan_id"] and repo_key(d.get("uri", "")) ==
-                        repo_key(view["uri"]))
+                # (the same plan and repository: by address — or by Backrest's repository id, since a remote renamed
+                # when your rclone setup was adopted ("NAME-backrest") no longer matches by address)
+                same = (lambda d: d.get("plan_id") == view["plan_id"] and (
+                    repo_key(d.get("uri", "")) == repo_key(view["uri"]) or
+                    bool(d.get("repo_id")) and d.get("repo_id") == view.get("repo_id")))
                 # (merged into another job: it already runs there as one of its destinations — importing it again
                 # would back it up twice, with two timers fighting over one repository)
                 host_job = next((j for j in self._br_jobs() for m in j.get("merged_plans") or [] if same(m)), None)
@@ -45676,9 +45684,18 @@ class BackupManagerApp(App):
                             "alert_extras": opts["alert_extras"],
                             "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
                 if old:
-                    # (imported again: what Backrest decides is refreshed — what you set up here stays: its merged
-                    # destinations, real folders, pre-backup steps, drill, limits, 📸…)
-                    job = {**old, **job}
+                    # (imported again: only where the plan's data lives and how to reach it is refreshed — everything
+                    # you decide here stays: schedule (a merged one too), retention, timer on/off, alerts, excludes,
+                    # check, tags, merged destinations, real folders, pre-backup steps, drill, limits, 📸. A re-import
+                    # must never thin more history or stop a running timer.)
+                    fresh = {k: job[k] for k in ("uri", "repo_id", "env", "rclone_conf", "paths", "maps", "repo_flags")
+                             if k in job}
+                    differs = [w for k, w in (("schedule", "schedule"), ("retention", "retention"),
+                                              ("excludes", "excludes")) if job.get(k) != old.get(k)]
+                    job = {**old, **fresh}
+                    if differs:
+                        notes.append(f"ℹ️ {view['plan_id']}: Backrest's {', '.join(differs)} differ from this job's — "
+                                     "kept yours (change them on the plan here if you want Backrest's).")
                 conf_note = ""
                 prev = json.loads(json.dumps(job))
                 adopted = False
@@ -45699,6 +45716,11 @@ class BackupManagerApp(App):
                 msg += conf_note
                 if ok and old:            # (replaced only once the new one is in place: a failed install keeps it)
                     self.state["backrest_jobs"] = [job if j is old else j for j in self._br_jobs()]
+                elif old:
+                    # (root's files may already be the new ones: put the old job's back, so what runs is what's shown)
+                    rok, rmsg = install_br_job(old, None)
+                    msg += (" The job's previous setup was put back." if rok else
+                            f" ⚠️ Putting its previous setup back failed too ({rmsg}) — open it and save it again.")
                 elif ok:
                     self._br_jobs().append(job)
                     if job["check"].get("enabled"):

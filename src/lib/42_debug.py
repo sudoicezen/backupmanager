@@ -893,11 +893,15 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
             new = _sched_runs_per_week(sched)
             for j in jobs:
                 n = (j.get("retention") or {}).get("keep-last")
-                was = _sched_runs_per_week(j.get("schedule") or "daily")
-                if n and was and new > was * 1.2:
-                    notes.append(f"⚠️ '{j.get('plan_id') or j['name']}' runs about {new / was:.0f}× as often now — its "
-                                 f"'keep the last {n}' covers about 1/{new / was:.0f} of the time it did. Raise it "
-                                 f"on the merged plan (to about {round(n * new / was)}) to keep the same history.")
+                if not n or not j.get("schedule"):       # (started by hand only: nothing to compare)
+                    continue
+                was = _sched_runs_per_week(j["schedule"])
+                if was and new > was * 1.2:
+                    r = new / was
+                    share = f"about 1/{r:.0f}" if r >= 2 else f"about {100 / r:.0f}%"
+                    notes.append(f"⚠️ '{j.get('plan_id') or j['name']}' runs about {r:.1f}× as often now — its 'keep "
+                                 f"the last {n}' covers {share} of the time it did. Raise it on the merged plan (to "
+                                 f"about {round(n * r)}) to keep the same history.")
     elif excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
         notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
     if any((j.get("limits") or {}).get("auto_unlock") for j in jobs):
@@ -1420,7 +1424,8 @@ def doctor_checks(state: dict) -> list[dict]:
     # "keep the last 30" then covers half the time, and Backrest's repository rule thins this app's snapshots too)
     br_jobs = [j for j in state.get("backrest_jobs") or [] if j.get("timer_enabled", True)]
     if br_jobs and backrest_running():
-        add("⚠️", "backrest", br_jobs[0],
+        # (ℹ️, not ⚠️: from here it can't be seen whether Backrest still runs THESE plans or only others now)
+        add("ℹ️", "backrest", br_jobs[0],
             f"Backrest is still running on this computer, and {len(br_jobs)} of its plans now run here too — if it still "
             "runs them, both back up and both remove old snapshots (each keeps half the history it should).",
             "In Backrest, turn those plans' schedules off (or stop its container once nothing else needs it). If "

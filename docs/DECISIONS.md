@@ -3,6 +3,54 @@
 Why the app works the way it does, when the choice wasn't obvious. Each entry says what was chosen, what was given
 up, and what it means for people already using the app. Newest first.
 
+Dates are the day a decision was made. Releases are named by version (`YYYY.MM.DD.N`); since December 10 the date
+part of the version has stayed `2026.12.10` while the last number kept counting.
+
+## Contents
+
+- [Scheduled syncs run on systemd timers, not cron (decided 2026-12-13)](#scheduled-syncs-run-on-systemd-timers-not-cron-decided-2026-12-13)
+- [A stuck job is noticed by its lack of progress, never by a fixed time limit (decided 2026-12-13)](#a-stuck-job-is-noticed-by-its-lack-of-progress-never-by-a-fixed-time-limit-decided-2026-12-13)
+- [Backrest import: Backrest's data comes in, your choices stay (decided 2026-12-13)](#backrest-import-backrests-data-comes-in-your-choices-stay-decided-2026-12-13)
+- [A two-way sync holds when many files change on one side (decided 2026-12-13)](#a-two-way-sync-holds-when-many-files-change-on-one-side-decided-2026-12-13)
+- [Syncs check the other side first and stay out of the way (decided 2026-12-12)](#syncs-check-the-other-side-first-and-stay-out-of-the-way-decided-2026-12-12)
+- [Jobs on the same folder: a write lock and a note, not a forced gap (decided 2026-12-12)](#jobs-on-the-same-folder-a-write-lock-and-a-note-not-a-forced-gap-decided-2026-12-12)
+- [Root reads your folders only through a pinned view (decided 2026-12-12)](#root-reads-your-folders-only-through-a-pinned-view-decided-2026-12-12)
+- [Back up from a snapshot (📸), ZFS first (decided 2026-12-12)](#back-up-from-a-snapshot--zfs-first-decided-2026-12-12)
+- [Calm words: pause before stop (decided 2026-12-12)](#calm-words-pause-before-stop-decided-2026-12-12)
+- [Build on the standard Linux tools first (decided 2026-12-12)](#build-on-the-standard-linux-tools-first-decided-2026-12-12)
+- [Docker stacks: one folder for all of them (decided 2026-12-12)](#docker-stacks-one-folder-for-all-of-them-decided-2026-12-12)
+- [SSH keys: one per computer, and revoking is part of it (decided 2026-12-12)](#ssh-keys-one-per-computer-and-revoking-is-part-of-it-decided-2026-12-12)
+- [Two-way syncs between computers: never guess (decided 2026-12-12)](#two-way-syncs-between-computers-never-guess-decided-2026-12-12)
+- [When existing jobs are asked to rewrite their files (decided 2026-12-11 to 2026-12-12)](#when-existing-jobs-are-asked-to-rewrite-their-files-decided-2026-12-11-to-2026-12-12)
+- [Shared destinations: each computer only ever deletes its own backups (decided 2026-12-12)](#shared-destinations-each-computer-only-ever-deletes-its-own-backups-decided-2026-12-12)
+- [The Backrest importer becomes an add-on; imported plans stay core (decided 2026-12-12)](#the-backrest-importer-becomes-an-add-on-imported-plans-stay-core-decided-2026-12-12)
+- [The trim: a feature freeze, a short home page, add-ons and retirements (decided 2026-12-11)](#the-trim-a-feature-freeze-a-short-home-page-add-ons-and-retirements-decided-2026-12-11)
+- [Hosting other people's backups: retired (decided 2026-12-11)](#hosting-other-peoples-backups-retired-decided-2026-12-11)
+- [Your own plugins, approved file by file; official plugins pinned (decided 2026-12-11)](#your-own-plugins-approved-file-by-file-official-plugins-pinned-decided-2026-12-11)
+- [One person per computer (decided 2026-12-11)](#one-person-per-computer-decided-2026-12-11)
+- [The first-backup guide: what first, then where, and the password saved elsewhere (decided 2026-12-11)](#the-first-backup-guide-what-first-then-where-and-the-password-saved-elsewhere-decided-2026-12-11)
+- [Release tags, and the changelog as the release notes (decided 2026-12-10)](#release-tags-and-the-changelog-as-the-release-notes-decided-2026-12-10)
+- [No comparisons with other products by name (decided 2026-12-10)](#no-comparisons-with-other-products-by-name-decided-2026-12-10)
+- [The settings format, the bridge-1 release, and rewriting instead of patching (decided 2026-12-10)](#the-settings-format-the-bridge-1-release-and-rewriting-instead-of-patching-decided-2026-12-10)
+- [Same Folders on All My Computers: removed (decided 2026-12-10)](#same-folders-on-all-my-computers-removed-decided-2026-12-10)
+- [Smaller calls from the research follow-ups (decided 2026-12-10)](#smaller-calls-from-the-research-follow-ups-decided-2026-12-10)
+- [Existing jobs are never changed behind your back (decided 2026-12-10)](#existing-jobs-are-never-changed-behind-your-back-decided-2026-12-10)
+- [Encrypting cloud syncs: asked before saving, your choice remembered (decided 2026-12-10)](#encrypting-cloud-syncs-asked-before-saving-your-choice-remembered-decided-2026-12-10)
+- [Space checks: measured and warned, no prices, no billed listings (decided 2026-12-10)](#space-checks-measured-and-warned-no-prices-no-billed-listings-decided-2026-12-10)
+- [Config backups stay, even when your home folder is backed up (decided 2026-12-10)](#config-backups-stay-even-when-your-home-folder-is-backed-up-decided-2026-12-10)
+- [Menus: ≡ Actions is for the whole page, Enter on a row is for that item (decided 2026-12-10)](#menus--actions-is-for-the-whole-page-enter-on-a-row-is-for-that-item-decided-2026-12-10)
+- [The core, the feature budget, and optional modules (decided 2026-12-10)](#the-core-the-feature-budget-and-optional-modules-decided-2026-12-10)
+- [Alerts keep working without the app (decided 2026-12-10)](#alerts-keep-working-without-the-app-decided-2026-12-10)
+- [Supported distros, and systemd only (decided 2026-12-10)](#supported-distros-and-systemd-only-decided-2026-12-10)
+- [Your security and data come first; warn and confirm instead of blocking (decided 2026-12-10)](#your-security-and-data-come-first-warn-and-confirm-instead-of-blocking-decided-2026-12-10)
+- [Remote lockouts: undo is armed before the change (decided 2026-12-09)](#remote-lockouts-undo-is-armed-before-the-change-decided-2026-12-09)
+- [Network mounts are left out at run time, not with one-file-system (decided 2026-12-09)](#network-mounts-are-left-out-at-run-time-not-with-one-file-system-decided-2026-12-09)
+- [Secrets: private files, never on a command line (decided 2026-12-09)](#secrets-private-files-never-on-a-command-line-decided-2026-12-09)
+- [Root jobs are sealed, and their alerts go through an outbox (decided 2026-12-09)](#root-jobs-are-sealed-and-their-alerts-go-through-an-outbox-decided-2026-12-09)
+- [When many files disappear: hold, don't thin (decided 2026-12-08)](#when-many-files-disappear-hold-dont-thin-decided-2026-12-08)
+- [One file to install, readable source in src/ (decided 2026-12-06)](#one-file-to-install-readable-source-in-src-decided-2026-12-06)
+- [Guide, don't own (decided from the start)](#guide-dont-own-decided-from-the-start)
+
 ---
 
 ## Scheduled syncs run on systemd timers, not cron (decided 2026-12-13)
@@ -72,3 +120,1172 @@ something most people can't judge well when they set up a sync.
 If a real setup turns up where linger can't be turned on and syncs have to run without a login, the first answer is
 a root sync (system timer). Cron would come back only if that doesn't fit, and then as a clearly marked advanced
 choice, not as the default.
+
+---
+
+## A stuck job is noticed by its lack of progress, never by a fixed time limit (decided 2026-12-13)
+
+**Status:** planned. Nothing of this is in a release yet; the details are still open.
+
+### Background
+
+A job can hang: a network share stops answering, an SSH connection dies without closing, a disk stops responding.
+A hung run keeps its lock, so every later run of that job is skipped until someone notices. Borg and rsync already
+notice a dead connection within about 3 minutes (2026.12.10.162), but other steps can still hang.
+
+The common fix is a fixed time limit on the whole run, for example systemd's `TimeoutStartSec=12h` (the Linux tools
+reference in `docs/LINUX_TOOLS.md` suggests that). But the first copy of a big folder can take days: tens of
+terabytes over a home internet line.
+
+### Options weighed
+
+| | Watch for progress (chosen) | Fixed time limit |
+|---|---|---|
+| A long first copy (tens of TB) | keeps running while it makes progress | killed half-way, and again at every run |
+| A run that hangs | stopped once nothing has moved for a while | stopped, but only when the limit runs out |
+| Picking a number | how long "no progress" may last | how long the biggest job could ever take: nobody knows |
+
+### What it means
+
+- A job that is still copying is never stopped for taking long.
+- A job that has made no progress for a while is treated as stuck. What happens then (stop it, alert, both) is
+  part of the details still open.
+- The same idea already guides the preview a new mirror runs before it's saved (2026.12.10.223): it lost its
+  10-minute limit and got a ⏹ Cancel button instead.
+
+### When to look at this again
+
+When it's built: how "progress" is measured for each tool (bytes written, files done, log lines) has to be checked
+with real runs of each tool first.
+
+---
+
+## Backrest import: Backrest's data comes in, your choices stay (decided 2026-12-13)
+
+**Status:** shipped in 2026.12.10.226 and 2026.12.10.227.
+
+### Background
+
+People import their Backrest plans, then change them here: a schedule, retention, a merge with other plans. Later
+they may import again (Backrest's address or login changed). A re-import used to be able to make a second job on
+the same repository, or undo what had been changed here.
+
+### Options weighed
+
+1. **Replace the job with Backrest's version.** Simple, but it throws away your choices, and a different retention
+   rule could thin more history at once.
+2. **Refuse a plan that's already here.** Safe, but then a changed repository address or login can't be brought in.
+3. **Update in place** (chosen): only where the data lives and how to reach it is refreshed (repository address,
+   login, folders). Schedule, retention, timer on/off, alerts, excludes, checks, merges, pre-backup steps, drills,
+   limits and 📸 stay as set here.
+
+### What it means
+
+- A re-import never thins more history and never stops a running timer. Where Backrest's schedule, retention or
+  excludes differ, a note says so; yours are kept.
+- A plan that was merged into another job is seen as "already here" and isn't offered again.
+- The old job is replaced only once the new one is installed; if that fails, the old files are put back.
+- **Merging onto a faster schedule:** "keep the last N" covers less time when a job runs more often. The merge
+  preview says so and gives the number that keeps the same history. When a Backrest schedule is converted and runs
+  more often than before, "keep the last N" is raised so the same stretch of time is kept (2026.12.10.226).
+- **Backrest still running:** the Doctor notes when Backrest itself runs on this computer, because two tools thinning
+  one repository each keep only part of the history.
+- **Cache folders** (`--exclude-caches`, as Backrest does) only for newly imported plans. Plans imported earlier are
+  left as they are, so their backups don't change without a word.
+
+### When to look at this again
+
+When the importer moves into an add-on (see "The Backrest importer becomes an add-on" below).
+
+---
+
+## A two-way sync holds when many files change on one side (decided 2026-12-13)
+
+**Status:** shipped in 2026.12.10.225 (settings format 29).
+
+### Background
+
+Ransomware doesn't delete files; it rewrites them. rclone's own stop in a two-way sync fired only when *every*
+file changed, or many were deleted. A folder partly encrypted went straight to every other computer. What was
+overwritten there was kept aside for 30 days, but the damage still spread.
+
+### Options weighed
+
+| | Hold the run (chosen) | Warn after the run |
+|---|---|---|
+| Damage on the other computers | none until you decide | already copied |
+| Cost when you changed many files on purpose | one look and one approval | none |
+| Undo | approve once, or bring the files back from the other side | by hand from the kept copies |
+
+### What it means
+
+- Each folder a two-way sync covers is compared with its list of the day. When more than 30% of the files it
+  already had changed or were deleted (in a folder of at least 20 files), the run is held, nothing changes, and
+  you get one alert.
+- You decide in the app: approve it once, or bring the files back from the other side (whatever is replaced there
+  is moved into a hidden kept folder, never destroyed).
+- Comparing with the *day's* list also catches encryption spread over many small live runs; the day's list isn't
+  renewed while many files are changed, so slow encryption can't become "normal" a day at a time.
+- New files don't count, small folders never hold, and a listing that fails never triggers it.
+- The share can be changed (`sync_change_hold_pct`), and 0 turns it off.
+- Bring-back for syncs root runs is by hand for now.
+
+### When to look at this again
+
+If people often hit it on purpose (big reorganisations), look at the threshold before looking at removing it.
+
+---
+
+## Syncs check the other side first and stay out of the way (decided 2026-12-12)
+
+**Status:** shipped in 2026.12.10.224 (settings format 28).
+
+### Background
+
+A real test against a Seafile server and several WebDAV servers showed that some places keep neither file times
+nor checksums. A sync there can only compare sizes, so an edit that keeps a file's size is never noticed. Other
+problems only showed after a run that looked fine: a WebDAV proxy that breaks every rename, or a disk that filled
+up.
+
+### What it means
+
+- **Places that can only compare sizes ("blind" remotes)** are found for real when a sync is new or its places or
+  mode change. A one-way sync gets a note (fine for photos and films, not for documents). A two-way sync must turn on
+  "compare files by checksum" or agree by typing, because an edit there could be lost silently.
+- **A WebDAV place where a test file can't be moved** is reported before saving. The test file goes into
+  `.backupmanager-kept/` and is always removed.
+- **An almost-full disk is skipped, not filled.** A sync into a folder on this computer with less than 2 GB or 0.5%
+  free doesn't start that run; its status and an alert (at most once a day) say why, and it tries again next time.
+  A sync that fills a disk leaves half-written files, and a full system disk stops the whole computer.
+- **Lower priority, but not "idle".** Syncs run with lower CPU priority, and lower disk priority where the disk's
+  scheduler supports it (many SSDs and NVMe drives don't use one). The "idle" class was left out on purpose: a busy
+  disk could starve the sync for hours.
+- **A speed limit for each sync** (MB/s, optional, empty = none) leaves room on a slow upload line.
+
+### When to look at this again
+
+If someone needs a different free-space floor, it can become a setting; the default stays.
+
+---
+
+## Jobs on the same folder: a write lock and a note, not a forced gap (decided 2026-12-12)
+
+**Status:** shipped in 2026.12.10.223 (settings format 27).
+
+### Background
+
+A mirror and a copy into the same folder, or a two-way sync and another job on its folder, could write at the
+same moment and overwrite each other's files part-way.
+
+### Options weighed
+
+| | Write lock + note (chosen) | Force a gap (for example 5 minutes) between jobs |
+|---|---|---|
+| Two writers at once | the second waits for the first (at most 60 minutes, then that run is skipped and says why) | prevented only if the first finished within the gap |
+| A long backup or a live sync | handled: the lock lasts as long as the run | not caught: a gap can't know how long a run takes |
+| Two jobs that only read | run at once, unharmed | held apart for nothing |
+
+### What it means
+
+- Two jobs never write into the same folder at once. Reading the same folder at once isn't held up.
+- Saving a scheduled sync whose start is within 5 minutes of another job on the same folder gets a note and the offer
+  of a free minute, or keep it as it is. It's a note, not a rule: running at once is safe; it only loads the disk twice.
+- **📸 jobs starting at the same moment are safe.** Each run takes its own snapshot under its own name and reads it
+  in its own private view; tested on real ZFS with two jobs started 0–3 seconds apart, and a job overlapping
+  itself.
+- Root jobs and your own jobs keep their locks apart on purpose: a lock both could open would let one block the
+  other at will.
+- It's the same folder by name: a folder reached by two names (a link, a second mount) isn't covered.
+
+### When to look at this again
+
+If the folder-by-name limit causes a real clash.
+
+---
+
+## Root reads your folders only through a pinned view (decided 2026-12-12)
+
+**Status:** shipped in 2026.12.10.220 and 2026.12.10.221 (settings formats 25 and 26).
+
+### Background
+
+A Backrest plan runs as root and reads folders you own. So does a root sync you agreed may read your folders.
+Something running as you (malware, say) could swap one of those folders for a link to `/root` or `/etc`, and the
+next root backup would copy root-only files somewhere you can read.
+
+### Options weighed
+
+1. **Check the folder right before the backup starts** (the first step, .220). It still leaves a gap: the folder
+   can be swapped *while* the backup reads it.
+2. **Pin each folder for the whole run** (chosen, .221). Each folder's real place is recorded when the job is
+   saved; at run time root opens it, checks it, and reads it through a private view where nothing of yours can be
+   swapped.
+
+### What it means
+
+- Renaming or swapping your folders while root reads changes nothing. restic still records the same paths, so your
+  snapshot history continues.
+- **The cost:** if you move a folder yourself, it isn't backed up until you open the job and save it again. Saving
+  shows "was …, now …" and asks for a typed "I agree". Rewriting all job files never records a moved folder
+  silently.
+- Refused, with the reason: a folder of the job inside another of its folders, and a folder of yours directly inside
+  a folder everyone shares (like `/tmp`).
+- Not covered yet: two-way root syncs that read your folders keep the simpler check. Running a sync as you is the
+  safer choice and is offered when saving.
+
+### When to look at this again
+
+When two-way root syncs get the same shield.
+
+---
+
+## Back up from a snapshot (📸), ZFS first (decided 2026-12-12)
+
+**Status:** shipped for Backrest plans in 2026.12.10.213 (with fixes in .214–.216, .219, .220) and for root
+one-way and copy syncs in 2026.12.10.217. Btrfs is planned.
+
+### Background
+
+A backup reads files one by one while they keep changing. A big one can capture a folder half-reorganised, or an
+app's database and the files it points to from different moments. A ZFS snapshot freezes every file at one moment,
+instantly.
+
+### What it means
+
+- **Off by default.** A job without it gets exactly the script it had. The Doctor suggests it for plans on ZFS.
+- **Never a false label.** When a snapshot can't be taken, the live files are backed up and the alert says why. If
+  a snapshot is taken but can't be shown, nothing is backed up from it: never the live files under a "from a
+  snapshot" label.
+- **Same paths as always**, so restic continues the same history and restores work as before.
+- **Shorter downtime:** what a pre-backup step paused is started again right after the snapshot, not after the whole
+  upload.
+- **Only for jobs root runs:** making a snapshot needs root. Your own restic, Borg, Kopia and tar jobs run as you.
+- **Syncs: one-way and copy only.** A two-way sync writes back into the folder, and a snapshot is read-only. Live
+  syncs don't get it on purpose: their runs are small and frequent, so there's little to gain and a lot of snapshot
+  churn.
+- **Folders on two pools** are snapshotted a moment apart; the app suggests a pause step for the app that writes to
+  both (2026.12.10.214). **Plans with some folders not on ZFS** freeze the ZFS ones and read the others live, and the
+  log says which (2026.12.10.215).
+- Anything mounted inside a 📸 sync's folder that the snapshot can't freeze is refused, because the snapshot would
+  hide it and a mirror would delete its copies.
+
+### When to look at this again
+
+When Btrfs support is built.
+
+---
+
+## Calm words: pause before stop (decided 2026-12-12)
+
+**Status:** shipped in 2026.12.10.217; a rule for all new text.
+
+### Background
+
+The pre-backup step used to read "stop containers". A backup tool announcing it will stop your apps sounds
+alarming, even when a gentler option exists. Most of the time, pausing an app for the moment a copy takes is all a
+consistent copy needs.
+
+### What it means
+
+- The step reads "⏸ Pause containers while it runs", and pausing is the first, recommended choice. "⏹ Stop them
+  instead" is second, for an app that really needs a clean shutdown.
+- Existing steps keep whichever you chose.
+- The rule for menus, tips and the changelog: lead with the least alarming accurate action; name the harsher one as
+  a clear second choice with its reason. Never hide what something does, only order and phrase it calmly.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Build on the standard Linux tools first (decided 2026-12-12)
+
+**Status:** a working rule. The reference is `docs/LINUX_TOOLS.md`.
+
+### Background
+
+Every supported distro ships the same core tools (coreutils, util-linux, findutils, systemd's tools, diff, flock…).
+They need no download, and you can run the same command by hand without the app, which keeps "guide, don't own"
+true. They can also hurt: different flags between versions, output that changes with the language setting, tools
+missing on minimal installs.
+
+### What it means
+
+- Before building something new, check whether a standard tool already does it (for example `diff -u` to compare two
+  versions of a file), and read its traps in `docs/LINUX_TOOLS.md`.
+- Where it helps, the app shows the exact command it runs.
+- Behaviour that hasn't been checked on a real system is marked as such until a real run confirms it. An example of
+  why: lowering disk priority with `ionice` does nothing on most SSDs, so syncs use it only where it works and
+  don't rely on it (2026.12.10.224).
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Docker stacks: one folder for all of them (decided 2026-12-12)
+
+**Status:** shipped in 2026.12.10.211 and 2026.12.10.218 (Docker and Podman are an optional part of the app).
+
+### Background
+
+Compose stacks spread over many folders are hard to back up completely, and a rebuilt computer needs every
+stack's compose file, settings and data back.
+
+### What it means
+
+- The page asks once where your stacks live: one folder, one subfolder per stack. One backup of that folder holds
+  everything, and one restore brings it all back.
+- Stacks living elsewhere can be moved in. Before anything is touched, compose itself is asked where every path
+  would point from the new place; anything that would point elsewhere stops the move. Moving a running stack asks
+  for a typed "I agree", because it's an outage.
+- **Stacks run by a manager** (Dockge, Portainer and the like) are never moved by the app, since the manager would
+  lose track of them. Changing them from here asks for a typed "I agree" first, because compose would read their
+  files from a different path.
+- Moving between disks is left to you, with the commands: copying data (including files only root can read) is
+  where things go wrong.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## SSH keys: one per computer, and revoking is part of it (decided 2026-12-12)
+
+**Status:** shipped in 2026.12.10.210 and 2026.12.10.222.
+
+### Background
+
+A key copied between computers means a lost laptop can't be shut out without shutting out the others too.
+
+### What it means
+
+- The advice in the app: one key per computer, made on that computer and never copied; Ed25519; a label that says
+  where the key lives; a passphrase, except for keys that scheduled backups use, which should be limited on the
+  server instead.
+- New keys are labelled with the user, the computer and the date, so a server's list shows which key is whose.
+- **Revoking** a key on one host or on every host keeps a dated copy of the file first and warns when it's the key
+  you log in with.
+- **Not added on purpose:** a server-wide revocation list (sshd's `RevokedKeys`). A mistake there (an unreadable
+  file) locks every user out of key logins on that server, so it stays a tip for experienced users.
+- **A server that only accepts keys** can get yours from its console or a USB stick. Only the public key travels.
+- Advanced SSH features need key login. Only the first key setup may use a password.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Two-way syncs between computers: never guess (decided 2026-12-12)
+
+**Status:** shipped in 2026.12.10.207, .208 and .209.
+
+### Background
+
+A dedicated test with real rclone and three simulated computers sharing one folder found ways to lose an edit
+without a warning.
+
+### What it means
+
+- **Taking turns.** Each two-way sync holds a lock on the shared folder while it runs, so two computers syncing at
+  the same moment both keep their edits (one as a conflict copy). Cloud storage has no true lock, so this *lowers*
+  the risk rather than ruling it out, and the changelog says so. Scheduled two-way syncs also start up to 90 seconds
+  apart.
+- **The first sync never guesses.** When both sides already hold files that differ, nothing changes until you've
+  looked. A first version made "the destination" win; the review showed either side can be the old copy (an old
+  USB copy gets a fresh file time), so nothing is guessed now.
+- **Private files stay private** between folders this computer reaches: permissions are only ever tightened, never
+  loosened. Not for root jobs: root changing permissions in your folders could be tricked, through a link, into
+  changing system files. A first version used rclone's own metadata copying; the review showed it also copied file
+  owners and extended attributes through encrypted remotes, so it was dropped.
+- **Small folders go ahead.** A folder of 5 files or fewer (a password database alone in its folder) used to stop
+  for good after its first edit, because "every file changed". Bigger folders still hold.
+- **Data a two-way sync can damage** (a database in use, a Git repository, virtual machine disks) is pointed out
+  when saving, with a typed override.
+
+### When to look at this again
+
+If cloud providers offer a real lock that rclone can use.
+
+---
+
+## When existing jobs are asked to rewrite their files (decided 2026-12-11 to 2026-12-12)
+
+**Status:** a rule used at every release that changes a job script.
+
+### Background
+
+Raising the settings format asks everyone to rewrite their job files once (root jobs need sudo for it). Releases
+come several a day, so asking at every change would wear people out, and a question asked too often gets clicked
+through.
+
+### Options weighed
+
+1. **Raise the format at every script change.** Everyone gets every fix at once, but the question loses its weight.
+2. **Never raise it; jobs pick fixes up when next saved.** Quiet, but a job that is losing data right now keeps
+   losing it.
+3. **Raise it when existing jobs are at risk now** (chosen).
+
+### What it means
+
+- The format goes up when an existing job could lose data or leak a secret until it's rewritten. Examples: a second
+  ask right after another (2026.12.10.195), because the first fix protects your files; "why again so soon"
+  (2026.12.10.206), because a merged job was losing history; "if two of your computers already share a destination
+  this way, they're deleting each other's backups right now" (2026.12.10.204).
+- It stays when the gain is small: "a third ask in a row isn't worth it" for a stale restic lock that clears by
+  itself after 30 minutes (2026.12.10.196), "a fourth ask in two days isn't worth it" (2026.12.10.207), and new
+  notices only (2026.12.10.200).
+- The changelog says which it was and why, every time. A test renders the job files for a fixed sample setup and
+  fails when they change while the format stays the same, until the changelog says why existing jobs don't need it.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Shared destinations: each computer only ever deletes its own backups (decided 2026-12-12)
+
+**Status:** shipped in 2026.12.10.204, .205 and .206.
+
+### Background
+
+Two computers often back up to one NAS folder or one repository, sometimes with the same job name or the same
+hostname (Backrest's example setup uses "backrest"). Retention picked backups by name alone, so one computer's job
+deleted the other's: in one real run, 4 of 5 snapshots were gone.
+
+### What it means
+
+- **tar:** each computer removes only archives it made itself (it keeps its own list). Archives from before this
+  change, or from another computer, are never removed automatically.
+- **Borg:** borg is asked which computer made each archive before pruning. When that's unclear, nothing old is
+  removed, with its own warning. (A first design, an owner file, protected only one side; the review caught it.)
+- **Backrest plans:** retention also requires the plan's `created-by:` tag, as Backrest does. That only ever selects
+  fewer snapshots; very old snapshots without the tag are kept.
+- **restic merges:** a repository written two ways (`/srv/repo` and `local:/srv/repo`) is recognised as one and
+  can't be merged into itself, which had let one job thin the other's history.
+- Kopia keeps each computer's snapshots apart by itself, so it was left alone.
+- The rule: when the app can't tell whose a backup is, it keeps it.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## The Backrest importer becomes an add-on; imported plans stay core (decided 2026-12-12)
+
+**Status:** decided; announced in 2026.12.10.205. The import fixes come first (2026.12.10.205, .226, .227), then the
+move. The importer is still built in today.
+
+### Background
+
+Importing Backrest plans is something a person does once. Running them is what matters every day. Some people's
+main backups run on plans imported by an early release (around 2026.12.03.30), in the shape that release saved.
+
+### What it means
+
+- **Becomes an add-on:** reading Backrest's `config.json`, finding Backrest's container, mapping its paths, and the
+  "migrate plans" screens.
+- **Stays core:** everything an imported plan needs to run and be looked after: its script, editing, merge and
+  split, drills, Doctor rows, and the "Backrest still runs these" check. Imported plans never depend on the add-on.
+- **Old plans keep working.** Every change is checked against plans saved by the first releases that had the
+  import, not only fresh ones. Behaviour changes reach them only through the one-time rewrite you approve,
+  explained in the changelog, and never delete more snapshots than the old script did.
+- A plan with an unusual saved setting is still saved and updated: refusing it would have kept its old script
+  without the fixes (2026.12.10.205).
+
+### When to look at this again
+
+When the move happens.
+
+---
+
+## The trim: a feature freeze, a short home page, add-ons and retirements (decided 2026-12-11)
+
+**Status:** decided. Done so far: the freeze and this plan written down, and "Back Up Someone Else Here" retired
+(2026.12.10.189). Planned: moving the areas below into add-ons, and retiring the practice lab and the AI assistant.
+
+### Background
+
+The app had grown into two things at once: a home-lab control panel and a backup guide for beginners. The worst
+bugs the reviews found were in edge features far from backups. Every feature has to be kept safe for as long as it
+exists.
+
+### What it means
+
+- **Feature freeze:** nothing new outside the core (backups, restores, syncs, snapshots, alerts and what protects
+  them) unless the owner asks for it.
+- **Home shows three things:** set up a backup, get a file back, am I protected? Everything else is one level
+  deeper.
+- **Become add-ons** (off and out of the menu until turned on): Docker/Podman, firewall, WireGuard, sharing folders
+  (Samba/NFS), the Remote Health monitor, the uptime monitor, partitioning and secure wipe, and the recovery
+  rehearsal. The read-only disk views and the rescue USB stay core. The uptime monitor's timer works from the local
+  add-on file, never a download at run time.
+- **If you already use one,** it stays on for you, with a one-time note.
+- **Immich** stays an official add-on; setting up a new Immich is kept but not extended.
+- **Retired:** the practice lab (it may continue in a separate learning project) and the AI assistant.
+- **Retiring never leaves anything behind:** what a retired feature set up on the computer is undone, or listed with
+  how to remove it by hand.
+
+### When to look at this again
+
+Each move is its own release, with what changes for existing users in the changelog.
+
+---
+
+## Hosting other people's backups: retired (decided 2026-12-11)
+
+**Status:** retired in 2026.12.10.189. It existed from 2026.12.10.176 to .188.
+
+### Background
+
+"Back Up Someone Else Here" turned this computer into a backup server for someone you know. It ended with one script
+for their computer, with an SSH key inside it, limited on the server to append-only backups in their own folder.
+Review after review found risks in it; the last one found a way for a guest to become root.
+
+### Options weighed
+
+1. **Keep fixing it.** Each fix added checks (refused folders, storage limits, checked three times) and the risk
+   kept coming back.
+2. **Retire it** (chosen). Hosting other people's data with root-level setup is a security risk this tool shouldn't
+   carry.
+
+### What it means
+
+- Nothing new can be set up.
+- **No guest's access is left behind:** any guest still set up shows in the Setup Doctor, and revoking it removes
+  its key, locks its account and stops what it runs. Their data stays, for you to remove when you're sure.
+- Revoking a guest that was already revoked by an older version does no harm.
+
+### When to look at this again
+
+Only on the owner's request.
+
+---
+
+## Your own plugins, approved file by file; official plugins pinned (decided 2026-12-11)
+
+**Status:** shipped in 2026.12.10.177 and 2026.12.10.178. The contract is in `PLUGINS.md`.
+
+### Background
+
+People want support for one more program or place, sometimes written with their own LLM. The app's model so far
+was that only files it pins by SHA-256 may run.
+
+### What it means
+
+- **Your own plugins** live in `~/.config/backupmanager/plugins/`. One never loads by itself: you see the whole file
+  as plain text and approve it with a typed "I agree". The approval is for that exact file: if one byte changes, it
+  asks again. A file anyone else could change is refused.
+- An approved plugin can do anything you can, and `PLUGINS.md` says so plainly.
+- **Official plugins** (in this repository) are pinned by each version like the modules, live in their own folder,
+  and load only as the exact pinned file, without the approval step. A plugin of yours with the same name stays
+  yours.
+- **Immich** is the first official plugin, kept in step with Immich's own backup docs, and checked in CI with
+  Immich's own database image.
+- Plugins load only in the screen app, never in background services (the uptime monitor, the 📮 outbox).
+- A plugin's mistakes never stop the app; `--no-plugins` starts without any.
+- Restoring a config backup asks about each plugin again, so a changed archive can't slip one in
+  (2026.12.10.198).
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## One person per computer (decided 2026-12-11)
+
+**Status:** decided; written down in 2026.12.10.173.
+
+### Background
+
+The jobs root runs for you (root syncs, Backrest plans, replications, snapshot schedules) are named after the job,
+not after you. If two accounts on one computer each make one with the same name, the second replaces the first.
+
+### Options weighed
+
+1. **Name root's files per user.** Clean in theory, but renaming files on existing installs risks a job running
+   twice.
+2. **Assume one person per computer and say so** (chosen).
+
+### What it means
+
+- The README says it under Requirements, and the Setup Doctor warns when another account on the computer has root
+  jobs too.
+- Secrets stay separated per user as they are (each user's own copies, for example of the rclone config).
+
+### When to look at this again
+
+Only if the app is meant for shared computers one day.
+
+---
+
+## The first-backup guide: what first, then where, and the password saved elsewhere (decided 2026-12-11)
+
+**Status:** shipped in 2026.12.10.175 and 2026.12.10.185.
+
+### Background
+
+"Set Up My First Backup" was one form with three questions, restic only. A cloud account meant "go set one up
+first, then come back". And the password it made was kept only on this computer: if the computer died, the backup
+couldn't be opened.
+
+### What it means
+
+- A step-by-step guide in the order most guided backup tools have settled on: what to protect, then where it goes
+  (that decides which failures it survives), then the tool, schedule and password, and a summary before anything is
+  made.
+- The last step shows the password and asks how you'll keep it (password manager, or written down somewhere safe)
+  before going on. You can still close that step: you're told what it means, and the Setup Doctor warns until it's
+  saved.
+- The disaster-recovery sheet never holds passwords.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Release tags, and the changelog as the release notes (decided 2026-12-10)
+
+**Status:** in place; every release since the first has a `v…` tag (older ones were added on 2026-12-10).
+
+### What it means
+
+- Every release commit gets an annotated tag `vYYYY.MM.DD.N`, pushed with it. Tags are rollback points, exact copies
+  for a rescue machine, and a fixed reference for bug reports.
+- No GitHub release pages: several releases a day would clutter them, and `CHANGELOG.md` is the notes. The README
+  carries the newest 5 entries, because older installs read their update notes there.
+- The `bridge-1` tag is kept for good (see the settings format entry below).
+- Version numbers: the date part has stayed `2026.12.10` while the last number kept counting, so dates in this file
+  come from the release commits, not from the version number.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## No comparisons with other products by name (decided 2026-12-10)
+
+**Status:** a rule for app text, the README and new changelog entries.
+
+### What it means
+
+- Features are described by what they do ("the same folders on all your computers, through a cloud account or your
+  own server"), never "like" a named product. The app works alike in places, but it isn't their code, and naming
+  them could cause trouble.
+- Provider names used as facts (picking an rclone remote type, Seafile's limits) are fine.
+- Older changelog entries are left as history.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## The settings format, the bridge-1 release, and rewriting instead of patching (decided 2026-12-10)
+
+**Status:** shipped: 2026.12.10.130 is the bridge (git tag `bridge-1`, never deleted); 2026.12.10.132 removed the
+old patches.
+
+### Background
+
+Over time the app had collected fix-ups that patched job scripts written by older versions. They ran at every
+start, even on setups that never needed them, and each one was more code to keep safe.
+
+### Options weighed
+
+1. **Keep every fix-up forever.** No one is left behind, but the code only grows.
+2. **A bridge download:** an old setup first runs the bridge version once, then updates. This was the first plan.
+3. **Rewrite the job files with today's code** (chosen). Today's code writes everything the old patches added, and
+   more, without a download or a second program to run.
+
+### What it means
+
+- `state.json` carries a settings format number. Settings below the current one (with jobs) are asked once to have
+  their job files written again. They're marked up to date only when every file was written cleanly; otherwise the
+  Setup Doctor keeps a ⚠️ until it's done. The same check runs after restoring a config backup.
+- A file you edited by hand is kept as a copy next to it.
+- **Kept on purpose:** conversions of old *settings* (alert channels, the old single sync service, old mount names,
+  plugin and SSH-hardening settings). They change settings, not scripts. The old single sync service matters most:
+  a rewrite alone would leave it running next to the new per-job syncs, and files would be synced twice.
+- Any future change that needs old files put right raises the format.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Same Folders on All My Computers: removed (decided 2026-12-10)
+
+**Status:** added in 2026.12.10.129, removed in 2026.12.10.156.
+
+### Background
+
+The guide kept your Documents, Pictures and so on the same on every computer through one place. A two-way rclone
+sync on a schedule can't be what a provider's own sync app is: those follow every change as it happens on a server
+built for it, and handle conflicts, empty folders and mass deletions themselves. The week after it shipped kept
+running into exactly those gaps.
+
+### What it means
+
+- The guide, its page and its buttons are gone.
+- **Two-way sync jobs stay**, with the fixes that came out of it (empty sides, held deletions, checking by content).
+- Jobs the guide made keep running as ordinary two-way syncs; nothing was stopped or changed.
+
+### When to look at this again
+
+Only on the owner's request.
+
+---
+
+## Smaller calls from the research follow-ups (decided 2026-12-10)
+
+**Status:** shipped in 2026.12.10.162 and 2026.12.10.164.
+
+### What it means
+
+- **restic frees space weekly.** Old snapshots are still picked every run, but `prune` (slow, and on cloud storage it
+  costs downloads) runs once a week. "Remove old snapshots now" still prunes at once.
+- **Decided against:** Borg and tar archive names in UTC. For tar, switching would make the newest archive sort
+  before older local-time names, so "keep the newest N" could delete the new one; the clash it would prevent needs
+  a timer to fire at the exact same second twice.
+- **rclone's live-progress connection needs a login made for each run,** so other users can't see which files are
+  copied. The cost: a sync root runs no longer shows live progress in the app.
+- **Protecting a ZFS copy's history** uses holds, because the stricter "append only" right isn't in most ZFS
+  versions yet. It can't be combined with sudo on the other machine, which would let this computer delete the copy
+  after all.
+- **New ZFS pools stay readable by OpenZFS 2.1,** so an older rescue system can still import them.
+- **An encrypted rclone config for scheduled jobs:** the password is typed once and stored in a file only you can
+  read. The trade-off, said in the dialog: anything running as you can read it, the same as an unencrypted config;
+  the encryption still protects copies of the settings that leave the computer.
+- **An encrypted disk's header copy** is written by root only into a folder of its own, then copied out as you:
+  root never writes into your folder.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Existing jobs are never changed behind your back (decided 2026-12-10)
+
+**Status:** a rule; examples shipped in 2026.12.10.123 to .139 and later.
+
+### Background
+
+A new safety rule or option can look like it should apply to every job at once. But changing how an existing job
+works can delete snapshots, write to a different place, or change what's in a backup without anyone deciding it.
+
+### What it means
+
+- **Overlapping backups are explained, never changed** (2026.12.10.125). Leaving a folder out of one job because
+  another covers it makes the first depend on the second: remove that job, and the folder isn't backed up anywhere.
+  Merging jobs with different folders would change how their existing snapshots are grouped and thinned.
+- **Being backed up doesn't mean skipped from a sync** (2026.12.10.123): sync and backup do different jobs.
+- **New retention styles apply to new jobs only:** tiered snapshot rotation is the default for new schedules
+  (2026.12.10.136) because switching an existing one deletes the snapshots that don't fit; yearly retention starts
+  at 0 (2026.12.10.138).
+- **Editing an SSH host lists the jobs that use the old address** instead of changing them (2026.12.10.139): a job
+  pointed somewhere else behind your back could write to the wrong place.
+- **Two Borg jobs on one repository and schedule get a warning, not a fix** (2026.12.10.125): the fix would mean
+  rewriting your job scripts.
+- **The skip list** changes nothing for existing jobs until you edit them (2026.12.10.123).
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Encrypting cloud syncs: asked before saving, your choice remembered (decided 2026-12-10)
+
+**Status:** shipped in 2026.12.10.124.
+
+### Background
+
+Plain files on a public cloud can be read by the provider. But on your own server, plain files are what let you
+open, edit and share them in its web page. Encrypting there would take that away without making them safer.
+
+### What it means
+
+- A new sync to a cloud place asks about encryption *before* it's saved, so nothing plain is uploaded first.
+- Three answers: 🔐 encrypt, plain, or **🏠 I trust it** (your own server), remembered for that place.
+- The question says what encryption costs: no editing, sharing, search or preview in the provider's web page, and a
+  lost password means nobody can read the files.
+- A place that already has plain files isn't offered an encrypted folder, which would start empty and hide them.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Space checks: measured and warned, no prices, no billed listings (decided 2026-12-10)
+
+**Status:** shipped in 2026.12.10.126 and 2026.12.10.127.
+
+### What it means
+
+- After a new job, the app measures in the background (file sizes and dates; no file is read) how much it copies,
+  how much changes a day and how much is free where it goes. Too little room gets a clear warning; nothing is
+  changed for you.
+- **No prices** for pay-per-use storage: they change, and a wrong figure in a backup tool is worse than none. The
+  check says what's billed instead.
+- **No daily "spending guard" for B2 or S3:** finding out how much is stored means listing the bucket, and that
+  listing is billed too, every day. The monthly report shows each repository's size from its own statistics.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Config backups stay, even when your home folder is backed up (decided 2026-12-10)
+
+**Status:** shipped in 2026.12.10.131. The restore kit's rules shipped in 2026.12.10.108.
+
+### Background
+
+A config backup can look like a duplicate when your home folder is already backed up. But it's tiny, and it holds
+the passwords that open your other backups. After a disk failure, it's what you restore first.
+
+### What it means
+
+- Config backups stay, and the page says why.
+- **A lock-in warning:** when a config backup leaves the computer only inside a repository whose password it holds,
+  you'd need the password to get the password. The security check flags that, and one that never leaves the disk
+  it's meant to rebuild.
+- **The restore kit only writes where a config backup belongs** (an allow-list), rather than asking about every
+  file: a tampered archive can make a long list look normal, and most people just press Enter.
+- **The kit stays plain bash** and works without the app. Root's own copies of keys and configs are rebuilt by
+  "Rewrite All Job Files" after the kit, instead of duplicating that logic in the kit.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Menus: ≡ Actions is for the whole page, Enter on a row is for that item (decided 2026-12-10)
+
+**Status:** shipped in 2026.12.10.120 to .122.
+
+### What it means
+
+- One rule everywhere: whole-page actions (add, find, import) in ≡ Actions; what you do with one job, disk or share
+  in that row's own menu.
+- One-table pages went first. Pages with two tables kept their old way in until their row menus were right,
+  because taking actions out before that would have left only the broken way in.
+- Long row menus are grouped, but **restore stays at the top**: getting files back is why backups exist.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## The core, the feature budget, and optional modules (decided 2026-12-10)
+
+**Status:** shipped in 2026.12.10.117 to .119. Extended by the trim (above) on 2026-12-11.
+
+### Background
+
+Every review found its risks in parts far from backups (firewall, disk tools, virtual machines). Each part has to be
+kept safe for as long as it exists, so a smaller core is safer for your data.
+
+### What it means
+
+- **The core:** backups, restores, syncs, snapshots and alerts, plus what protects them (sealed root jobs, the
+  outbox, the restore kit and config backup, disk health, restore drills, the recovery scorecard, SSH keys).
+- **The feature budget:** a new feature must make backing up or restoring safer or easier, or replace something
+  that exists. "Advanced" options only when asked for.
+- **Moved into optional modules,** downloaded and checked against the version's SHA-256 fingerprint when turned on:
+  the firewall (2026.12.10.118) and sharing folders from this computer (2026.12.10.119). Nothing was deleted, and
+  what you'd set up kept working.
+- **Stayed built in, after weighing it:** mounting another computer's share (a common backup destination);
+  Syncthing (a way of syncing, and small); the Virtual machines page (it's VM backup and restore, and the recovery
+  scorecard warns about unprotected VMs with it); the disk tools (a rescue USB is made *during* a recovery, maybe
+  from an offline copy that can't download a module).
+
+### When to look at this again
+
+Superseded in part by the trim.
+
+---
+
+## Alerts keep working without the app (decided 2026-12-10)
+
+**Status:** shipped in 2026.12.10.116.
+
+### Background
+
+Only Discord alerts worked without backupmanager. The others, and every alert from root's jobs, quietly stopped if
+the app's helper copy was removed: exactly the silent failure alerts exist to prevent.
+
+### Options weighed
+
+1. **Send alerts from bash** in each script. Email needs a verified TLS connection and a login; in bash that means a
+   password on a command line or a lot of fragile code.
+2. **A second, hand-written alert helper.** Two copies of the alert logic would drift apart.
+3. **A small Python helper, `bm-alert.py`, written from the app's own alert code** (chosen). It needs only the
+   computer's `python3` (3.9 or newer, which every supported distro has).
+
+### What it means
+
+- Every channel (Discord, ntfy, Gotify, email, the JSON webhook, Apprise) works from your jobs and from root's jobs
+  without the app.
+- If the helper ever fails, the app's copy (when it's there) sends the alert instead.
+- The README lists what still needs the app (config-backup and drill timers, the uptime monitor, overdue alerts,
+  the status page).
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Supported distros, and systemd only (decided 2026-12-10)
+
+**Status:** in place; the list is in the README and comes from one list in the code (2026.12.10.110).
+
+### Background
+
+Every timer the app writes needs systemd. The app had install maps for many package managers, but no promise about
+where it works.
+
+### What it means
+
+- **Supported:** Ubuntu LTS (and Mint, Zorin, Pop!_OS), Debian, current Fedora, Arch.
+- **Should work:** openSUSE, Rocky and AlmaLinux, Manjaro and EndeavourOS, Raspberry Pi OS. Image-based systems
+  (Silverblue and the like) only partly.
+- **Not supported:** distros without systemd (Alpine, Void, Artix, Devuan…), NixOS, macOS and the BSDs. The app
+  says so when it starts on one.
+- "Tested" is only claimed where it really was, and a test fails if the README table and the code's list differ.
+- x86 first; ARM (a Raspberry Pi) should keep working.
+
+### When to look at this again
+
+When a distro release goes out of support or a new LTS arrives.
+
+---
+
+## Your security and data come first; warn and confirm instead of blocking (decided 2026-12-10)
+
+**Status:** the first rule of the project.
+
+### Background
+
+It's a backup tool: every review found ways to lose data or leak a secret, often in features far from backups. But
+a tool that refuses things outright gets in the way of people who know what they're doing, and "too child safe" is
+a complaint too.
+
+### What it means
+
+- When a choice trades the safety of your data or secrets against a feature, convenience or speed, safety wins.
+  Fixes for data loss or leaks come before new features.
+- Nothing is silently blocked. A risky action gets a clear warning, a safe default, and a typed "I agree" to go
+  ahead anyway.
+- **For disks, you type the device's name**, not "I agree" (2026.12.10.110): naming the exact device catches the
+  real mistake (the wrong disk), while a generic phrase can be typed on autopilot.
+- Firewall changes always come with a clear warning and an opt-out.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Remote lockouts: undo is armed before the change (decided 2026-12-09)
+
+**Status:** shipped in 2026.12.10.109 and 2026.12.10.115 (the firewall and WireGuard are optional parts now).
+
+### What it means
+
+- **Firewall changes over SSH undo themselves** unless you answer "I can still reach it" within 3 minutes. The undo
+  is armed *before* the change: if the change cuts your session, there'd be no "after" to set it up from. The saved
+  rules live in a root-only script, so root never reads your home folder. A second change cancels the first undo,
+  because two undos racing could leave a mix of both.
+- **WireGuard "route everything" over SSH keeps your SSH session direct by default,** instead of only warning: a
+  warning still leaves a beginner one Enter away from losing a remote machine. A tick box allows every packet in the
+  tunnel for those who want it.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Network mounts are left out at run time, not with one-file-system (decided 2026-12-09)
+
+**Status:** shipped in 2026.12.10.113 and 2026.12.10.114.
+
+### Background
+
+A cloud drive or network share mounted inside a folder you back up made every backup download and store that whole
+remote drive.
+
+### Options weighed
+
+1. **Turn on `--one-file-system`.** It would also silently skip a separate `/home` disk when backing up `/`: a
+   data-loss trap of its own.
+2. **Find network and cloud mounts each time the job runs and leave them out** (chosen). This also catches mounts
+   made after the job was saved.
+
+### What it means
+
+- Network and cloud mounts inside a backed-up folder are left out, and the log says so. Local disks mounted there
+  stay included. A folder that is itself such a mount, chosen on purpose, is backed up as asked.
+- Kopia keeps track of the rules it added, so your own Kopia rules are never wiped, and a rule you take out of the
+  job is really removed.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Secrets: private files, never on a command line (decided 2026-12-09)
+
+**Status:** shipped in 2026.12.10.107 and 2026.12.10.114, and a rule since.
+
+### Background
+
+A command line can be read by every account on the computer (`ps`) and lands in sudo's log. Settings files, logs
+and config backups can leak too.
+
+### What it means
+
+- Secrets go through environment variables, private files or standard input, never on a command line, and never into
+  the activity log. Tests check that no marked secret appears in any command a test starts.
+- `state.json` and the settings folder are readable by you only.
+- **Backrest keys stay in `state.json`** (now private) instead of a separate file: moving them would mean an older
+  copy of the app, opened later, could rewrite a plan with empty keys and break it.
+- **Every setting rclone marks "sensitive"** goes into its config file, not onto its command line. It's rclone's own
+  list, so new secret options are covered without guessing names.
+- **"Leave out passwords" in a config backup leaves out more** (webhooks, tokens, WireGuard keys): restored on a new
+  computer, you set them again. That's the point of leaving them out.
+- **Encrypted ZFS data is unlocked by hand** after a restart, not with a stored key file: a key on the same
+  computer would unlock it for anyone who takes the computer.
+
+### When to look at this again
+
+A key file for unattended ZFS unlock may come later as an advanced option, with the trade-off spelled out.
+
+---
+
+## Root jobs are sealed, and their alerts go through an outbox (decided 2026-12-09)
+
+**Status:** shipped in 2026.12.09.94, and a rule since.
+
+### Background
+
+Root problems kept coming back, one fix at a time. A root job that reads files you control could be tricked,
+through a swapped folder or a link, into reading or overwriting system files.
+
+### What it means
+
+- Anything root runs on a schedule (Backrest plans and their checks and drills, root syncs, replication, snapshot
+  schedules, disk health) never runs, reads or writes anything in your home folder at run time, not even by
+  switching to your user. Everything it needs is copied into root-owned places when the job is saved.
+- **Alerts from root** are a short note in a root-owned folder; a service running as you sends it on. Your webhook
+  addresses and tokens never leave your user.
+- When root has to write into a folder that isn't root's, it does it as that folder's owner.
+- A test checks that no root script or unit names a home folder.
+- Restoring a deleted root job rebuilds its files from the job's settings, not from a copy in your folder
+  (2026.12.10.171).
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## When many files disappear: hold, don't thin (decided 2026-12-08)
+
+**Status:** shipped in 2026.12.08.84 and made stronger in 2026.12.10.190, .191 and .195.
+
+### Background
+
+A backup faithfully records what's there. If ransomware, a bad script or a mistaken `rm -rf` empties a folder, the
+next run records an empty folder, a mirror empties its copy, and retention thins out the good backups over the
+following weeks.
+
+### Options weighed
+
+1. **A deletion limit that only slows things down** (the first version): over the limit, each run deleted up to the
+   limit, so a few runs later the copy was gone and the last run was green.
+2. **Hold the whole run** (chosen): over the limit, nothing is deleted until you approve.
+
+### What it means
+
+- **Mirrors:** over the deletion limit (1000 files by default; 0 = none), nothing is deleted and the sync waits for
+  your typed approval. An approved run deletes no more than the number approved. A source that suddenly emptied is
+  held too.
+- **restic:** when many files are gone, the check now runs *before* old snapshots are removed; nothing is removed
+  anywhere that run, and the backup from before is kept (tagged `bm-held`) until you release it.
+- **tar, Borg, Kopia:** while the source is empty, old archives are kept and the run says so loudly.
+- Two syncs that mirror against each other are refused: each run would delete what the other just copied.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## One file to install, readable source in src/ (decided 2026-12-06)
+
+**Status:** in place since 2026.12.06.45; optional modules since 2026.12.04.29.
+
+### Background
+
+The app is installed as one file on purpose: one download, the self-updater swaps that one file, and you can copy it
+to a rescue machine and run it. But one file of tens of thousands of lines is hard to read and review.
+
+### What it means
+
+- The same code lives in `src/` in about 85 pieces by topic. `tools/build.py` joins them into `backupmanager.py`, and
+  CI fails if the two differ.
+- **Optional modules** (the firewall, WireGuard, sharing, the practice lab today) are built into separate files.
+  They're downloaded only when turned on, and run only if their SHA-256 matches the fingerprint built into that
+  version.
+- Updates can also be checked against a maintainer's signature (2026.12.04.58), and a download that doesn't match its
+  published checksum is refused (2026.12.10.190).
+- Since 2026.12.10.188, the `backupmanager` command is a short launcher, so a Raspberry Pi doesn't recompile the whole
+  file at every start.
+
+### When to look at this again
+
+No plan to.
+
+---
+
+## Guide, don't own (decided from the start)
+
+**Status:** the founding rule.
+
+### Background
+
+A backup you can only run or restore through one program is a backup that depends on that program still working,
+being installed, and being trusted on the day you need it.
+
+### What it means
+
+- The app writes ordinary files: bash scripts, systemd units, cron lines, fstab entries, rclone remotes. Everything it
+  sets up keeps working if you delete it, and every file is plain text you can read and edit.
+- A standalone `backupmanager-restore.sh` rebuilds a computer from a config backup without the app. It needs only
+  bash, tar and python3 (gpg for encrypted archives).
+- The README's "What keeps working without it" table says exactly what still needs the app.
+- User-facing text uses plain words and explains the idea before the command.
+
+### When to look at this again
+
+Never: if a feature can't be done this way, the feature changes, not the rule.

@@ -80,8 +80,8 @@ to run or restore their backups.
 ## Design decisions record
 
 - `docs/DECISIONS.md`: why non-obvious choices were made and what they mean for existing users (newest first). Add an
-  entry when the owner settles a trade-off; keep it in step when the change ships. First entry: scheduled syncs move
-  to systemd timers, not cron (2026-12-13); existing cron syncs are moved only when the user chooses it.
+  entry for EVERY decision (the owner's and yours, tough calls included) in the same commit as the change; mark
+  "planned" until it ships, and keep it in step when it does.
 
 ## Settings format and the bridge (decided 2026-12-10)
 

@@ -445,6 +445,36 @@ PYEOF
       done
         zfs destroy -r "$P1/ss"
     fi
+    # (owner, 2026-12-12) two 📸 jobs on the SAME dataset at once, and started 1, 2 and 3 seconds apart (timers drift
+    # when the computer is busy) — and the same job overlapping itself (a second run's clean-up must never remove a
+    # snapshot a run still uses). Each reads its own snapshot; none stops the other; nothing is left behind.
+    snapjob() {   # TAG OUTFILE — one job's whole 📸 life: snapshot, view, a 5-second read, clean-up
+        (   . "$WORK/view.sh"
+            bm_view_start "$1" "$WORK/sv" || { echo "START-FAILED: $BM_VIEW_WHY"; exit 1; }
+            bm_view_run bash -c 'sleep 5; cat "$1/top.txt"; cat "$1/a/b/deep.txt"' _ "$WORK/sv"; echo "rc=$?"
+            bm_view_end ) > "$2" 2>&1
+    }
+    for CASE in "0 A B" "1 A B" "2 A B" "3 A B" "1 A A" "2 A A" "3 A A"; do
+        read -r OFF T1 T2 <<<"$CASE"
+        WHAT=$([[ $T1 == "$T2" ]] && echo "the same job twice" || echo "two jobs")
+        echo first > "$WORK/sv/top.txt"; echo first > "$WORK/sv/a/b/deep.txt"
+        snapjob "bm-view-chk$T1" "$WORK/cc1.out" & J1=$!
+        sleep "$OFF"
+        if (( OFF > 0 )); then echo second > "$WORK/sv/top.txt"; echo second > "$WORK/sv/a/b/deep.txt"; fi
+        sleep 0.3
+        snapjob "bm-view-chk$T2" "$WORK/cc2.out" & J2=$!
+        sleep 0.5; echo late > "$WORK/sv/top.txt"; echo late > "$WORK/sv/a/b/deep.txt"   # (after both snapshots)
+        wait $J1 $J2
+        W2=$( (( OFF > 0 )) && echo second || echo first )
+        if [[ "$(grep -v '^rc=' "$WORK/cc1.out" | tr '\n' ' ')" == "first first " && "$(grep -v '^rc=' "$WORK/cc2.out" | tr '\n' ' ')" == "$W2 $W2 " ]] \
+           && grep -qx "rc=0" "$WORK/cc1.out" && grep -qx "rc=0" "$WORK/cc2.out"; then
+            ok "📸 $WHAT on one dataset, started ${OFF}s apart: each reads its own snapshot, neither stops the other"
+        else
+            bad "📸 $WHAT started ${OFF}s apart"; sed 's/^/      1: /' "$WORK/cc1.out"; sed 's/^/      2: /' "$WORK/cc2.out"
+        fi
+        LEFT=$(zfs list -H -t snapshot -o name | grep -F "@bm-view-chk"; pgrep -af "bm-view-hold:bm-view-chk"; grep -F "$P1/sv@" /proc/mounts)
+        [[ -z "$LEFT" ]] || { bad "📸 $WHAT ${OFF}s apart: left behind"; sed 's/^/      /' <<<"$LEFT"; }
+    done
     zfs destroy -r "$P1/sv"
 else
     echo; echo "--- Backing up from a snapshot: skipped (needs zfs and the test pool) ---"

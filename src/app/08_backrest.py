@@ -387,7 +387,9 @@
                         severity="warning", timeout=20)
         if not views:
             return
-        done = {j["plan_id"] for j in self._br_jobs()}
+        # (already here: a job of its own — or a plan merged into another job, which runs as one of its destinations)
+        done = {j["plan_id"] for j in self._br_jobs()} | \
+            {m.get("plan_id") for j in self._br_jobs() for m in j.get("merged_plans") or []}
         fields: list[dict] = [{"kind": "note", "value": f"From {label}: {cfg_path}"
                                                         + (f" · {len(mounts)} folder mapping(s)" if mounts else
                                                            " · no mappings (Backrest ran on this computer)")}]
@@ -499,11 +501,18 @@
             names = {j["name"] for j in self._br_jobs()}
             for view, host, tags in ok_plans:
                 name = sanitize_slug(view["plan_id"]) or "plan"
-                old = next((j for j in self._br_jobs() if j["plan_id"] == view["plan_id"] and j["uri"] == view["uri"]),
-                           None)
+                same = (lambda d: d.get("plan_id") == view["plan_id"] and repo_key(d.get("uri", "")) ==
+                        repo_key(view["uri"]))
+                # (merged into another job: it already runs there as one of its destinations — importing it again
+                # would back it up twice, with two timers fighting over one repository)
+                host_job = next((j for j in self._br_jobs() for m in j.get("merged_plans") or [] if same(m)), None)
+                if host_job:
+                    notes.append(f"↪ {view['plan_id']}: already runs as part of '{host_job['name']}' (merged) — not "
+                                 "imported again. To change it, split it off there first.")
+                    continue
+                old = next((j for j in self._br_jobs() if same(j)), None)
                 if old:
                     name = old["name"]
-                    self.state["backrest_jobs"] = [j for j in self._br_jobs() if j is not old]
                 else:
                     base, i = name, 2
                     while name in names:
@@ -521,6 +530,10 @@
                 job.update({"name": name, "host": host, "tags": tags, "alert": alert,
                             "alert_extras": opts["alert_extras"],
                             "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
+                if old:
+                    # (imported again: what Backrest decides is refreshed — what you set up here stays: its merged
+                    # destinations, real folders, pre-backup steps, drill, limits, 📸…)
+                    job = {**old, **job}
                 conf_note = ""
                 prev = json.loads(json.dumps(job))
                 adopted = False
@@ -539,7 +552,9 @@
                         ok, msg = install_br_job(job, view["password"])
                         conf_note = (f" ⚠️ your rclone config failed the test, so it uses Backrest's ({tmsg.splitlines()[0]}).")
                 msg += conf_note
-                if ok:
+                if ok and old:            # (replaced only once the new one is in place: a failed install keeps it)
+                    self.state["backrest_jobs"] = [job if j is old else j for j in self._br_jobs()]
+                elif ok:
                     self._br_jobs().append(job)
                     if job["check"].get("enabled"):
                         cok, cmsg, _sc = install_check("backrest", job, self.state)

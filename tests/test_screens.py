@@ -10346,3 +10346,23 @@ def test_backrest_import_findings_226():
     m1 = re.search(r"\.pruned-([0-9a-f]+)", BM.br_script(base)).group(1)
     m2 = re.search(r"\.pruned-([0-9a-f]+)", BM.br_script({**base, "name": "b"})).group(1)
     assert m1 != m2
+
+
+def test_backrest_findings_227_merge_note_and_backrest_still_running(monkeypatch):
+    """Backrest campaign items 7 and 8: merging onto the most frequent schedule makes a "keep the last N" cover less
+    time — the preview says so, with the number that keeps the same history; Backrest still running beside plans moved
+    here is a Doctor warning (both back up, both thin)."""
+    a = {"name": "a", "plan_id": "daily", "schedule": "daily", "retention": {"keep-last": 30}, "uri": "/r1",
+         "paths": ["/d"], "maps": [], "tags": ["plan:daily"]}
+    b = {"name": "b", "plan_id": "often", "schedule": "*-*-* 00/6:00:00", "retention": {"keep-daily": 7}, "uri": "/r2",
+         "paths": ["/d"], "maps": [], "tags": ["plan:often"]}
+    keep, others, sched, notes = BM.merge_group_plan({"kind": "backrest", "jobs": [a, b]}, "frequent", "common")
+    assert sched == b["schedule"]
+    assert any("'daily' runs about 4× as often" in n and "about 120" in n for n in notes)
+    assert not any("'often'" in n and "keep the last" in n for n in notes)     # (time buckets aren't affected)
+    monkeypatch.setattr(BM, "backrest_running", lambda: True)
+    rows = BM.doctor_checks({"backrest_jobs": [dict(a, timer_enabled=True)]})
+    assert any("Backrest is still running" in r["problem"] for r in rows)
+    monkeypatch.setattr(BM, "backrest_running", lambda: False)
+    assert not any("Backrest is still running" in r["problem"]
+                   for r in BM.doctor_checks({"backrest_jobs": [dict(a, timer_enabled=True)]}))

@@ -3891,6 +3891,14 @@ def oncalendar_ok(cal: str) -> bool | None:
         return None
 
 
+def backrest_running() -> bool:
+    """Is Backrest running on this computer (on its own or in a container — its process is seen from here either way)?"""
+    try:
+        return subprocess.run(["pgrep", "-x", "backrest"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def schedule_hours(cal: str) -> int | None:
     """About how many hours apart a plan's OnCalendar runs — the shapes the importer makes. None: can't tell."""
     if cal in ("daily",):
@@ -35864,6 +35872,17 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
         sched = keep.get("schedule") or "daily"
     if g["kind"] == "backrest":
         notes.append("each destination keeps its own repository, password, tags, excludes and retention")
+        # (a destination that now runs more often: its "keep the last N" covers less time than before — said; keeping
+        # more is always safe, so raise it on the merged plan if that history matters)
+        if sched:
+            new = _sched_runs_per_week(sched)
+            for j in jobs:
+                n = (j.get("retention") or {}).get("keep-last")
+                was = _sched_runs_per_week(j.get("schedule") or "daily")
+                if n and was and new > was * 1.2:
+                    notes.append(f"⚠️ '{j.get('plan_id') or j['name']}' runs about {new / was:.0f}× as often now — its "
+                                 f"'keep the last {n}' covers about 1/{new / was:.0f} of the time it did. Raise it "
+                                 f"on the merged plan (to about {round(n * new / was)}) to keep the same history.")
     elif excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
         notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
     if any((j.get("limits") or {}).get("auto_unlock") for j in jobs):
@@ -36382,6 +36401,15 @@ def doctor_checks(state: dict) -> list[dict]:
             add("🔒", kind, job, "not a problem: its root-only files weren't checked (looking needs sudo). They're kept "
                 "where only root may open them (password, script) — that's what keeps them safe", "Check now (sudo)",
                 "sudocheck")
+    # (plans moved here from Backrest while Backrest itself still runs: both back up, both thin the same snapshots —
+    # "keep the last 30" then covers half the time, and Backrest's repository rule thins this app's snapshots too)
+    br_jobs = [j for j in state.get("backrest_jobs") or [] if j.get("timer_enabled", True)]
+    if br_jobs and backrest_running():
+        add("⚠️", "backrest", br_jobs[0],
+            f"Backrest is still running on this computer, and {len(br_jobs)} of its plans now run here too — if it still "
+            "runs them, both back up and both remove old snapshots (each keeps half the history it should).",
+            "In Backrest, turn those plans' schedules off (or stop its container once nothing else needs it). If "
+            "Backrest only runs other plans now, this is fine.")
     return out
 
 
@@ -45504,7 +45532,9 @@ class BackupManagerApp(App):
                         severity="warning", timeout=20)
         if not views:
             return
-        done = {j["plan_id"] for j in self._br_jobs()}
+        # (already here: a job of its own — or a plan merged into another job, which runs as one of its destinations)
+        done = {j["plan_id"] for j in self._br_jobs()} | \
+            {m.get("plan_id") for j in self._br_jobs() for m in j.get("merged_plans") or []}
         fields: list[dict] = [{"kind": "note", "value": f"From {label}: {cfg_path}"
                                                         + (f" · {len(mounts)} folder mapping(s)" if mounts else
                                                            " · no mappings (Backrest ran on this computer)")}]
@@ -45616,11 +45646,18 @@ class BackupManagerApp(App):
             names = {j["name"] for j in self._br_jobs()}
             for view, host, tags in ok_plans:
                 name = sanitize_slug(view["plan_id"]) or "plan"
-                old = next((j for j in self._br_jobs() if j["plan_id"] == view["plan_id"] and j["uri"] == view["uri"]),
-                           None)
+                same = (lambda d: d.get("plan_id") == view["plan_id"] and repo_key(d.get("uri", "")) ==
+                        repo_key(view["uri"]))
+                # (merged into another job: it already runs there as one of its destinations — importing it again
+                # would back it up twice, with two timers fighting over one repository)
+                host_job = next((j for j in self._br_jobs() for m in j.get("merged_plans") or [] if same(m)), None)
+                if host_job:
+                    notes.append(f"↪ {view['plan_id']}: already runs as part of '{host_job['name']}' (merged) — not "
+                                 "imported again. To change it, split it off there first.")
+                    continue
+                old = next((j for j in self._br_jobs() if same(j)), None)
                 if old:
                     name = old["name"]
-                    self.state["backrest_jobs"] = [j for j in self._br_jobs() if j is not old]
                 else:
                     base, i = name, 2
                     while name in names:
@@ -45638,6 +45675,10 @@ class BackupManagerApp(App):
                 job.update({"name": name, "host": host, "tags": tags, "alert": alert,
                             "alert_extras": opts["alert_extras"],
                             "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
+                if old:
+                    # (imported again: what Backrest decides is refreshed — what you set up here stays: its merged
+                    # destinations, real folders, pre-backup steps, drill, limits, 📸…)
+                    job = {**old, **job}
                 conf_note = ""
                 prev = json.loads(json.dumps(job))
                 adopted = False
@@ -45656,7 +45697,9 @@ class BackupManagerApp(App):
                         ok, msg = install_br_job(job, view["password"])
                         conf_note = (f" ⚠️ your rclone config failed the test, so it uses Backrest's ({tmsg.splitlines()[0]}).")
                 msg += conf_note
-                if ok:
+                if ok and old:            # (replaced only once the new one is in place: a failed install keeps it)
+                    self.state["backrest_jobs"] = [job if j is old else j for j in self._br_jobs()]
+                elif ok:
                     self._br_jobs().append(job)
                     if job["check"].get("enabled"):
                         cok, cmsg, _sc = install_check("backrest", job, self.state)
@@ -48947,7 +48990,9 @@ class BackupManagerApp(App):
         fields = [{"kind": "note", "value": f"Found {len(groups)} group(s) of jobs that back up the same folders to "
                                             "different places. Each group becomes ONE job with all their "
                                             "destinations — the one with the most destinations stays. Every "
-                                            "destination keeps its own history and retention; no backup is touched."}]
+                                            "destination keeps its own history and retention rules; no backup is "
+                                            "touched. (A rule like 'keep the last 30' covers less time on a faster "
+                                            "schedule — the preview says where.)"}]
         if has_jobs:
             fields += [
                 {"kind": "select", "id": "sched", "label": "Schedule of each merged job:", "value": "frequent",
@@ -50618,14 +50663,24 @@ class BackupManagerApp(App):
                 leader["merged_plans"] = [x for x in leader["merged_plans"] if x is not m]
                 self.state["backrest_jobs"].append(m)
                 ok, msg = install_br_job(m, None)
-                res.append(("✅ " if ok else "❌ ") + f"{m['plan_id']} → {m['uri']}" + ("" if ok else f": {msg}"))
+                # (its own repository check comes back too — the merge had taken its timer away)
+                if ok and (m.get("check") or {}).get("enabled"):
+                    cok, cmsg, _sc = install_check("backrest", m, self.state)
+                    msg = (msg + " " if msg else "") + f"Repository check: {cmsg}"
+                    if not cok:
+                        ok = False
+                res.append(("✅ " if ok else "❌ ") + f"{m['plan_id']} → {m['uri']}" + (f" — {msg}" if msg and ok else
+                                                                                       "" if ok else f": {msg}"))
             ok, msg = install_br_job(leader, None)
             res.append(("✅ " if ok else "❌ ") + f"{leader['plan_id']} keeps {leader['uri']}" + ("" if ok else f": {msg}"))
             save_state(self.state)
             log_activity("Merge", f"Split {len(members)} plan(s) off '{leader['plan_id']}'", "\n".join(res))
             self.refresh_all()
+            steps = "" if not leader.get("pre_steps") else ("\n\nThe pre-backup steps stay on "
+                                                            f"'{leader['plan_id']}' — if a split-off plan needs them too "
+                                                            "(a database dump, pausing an app), add them to it.")
             self._result("✂️ Split", all(r.startswith("✅") for r in res), "\n".join(res) + "\n\nEach plan runs on "
-                         "its own schedule again, exactly as before the merge.")
+                         "its own schedule again, exactly as before the merge." + steps)
         self._confirm("✂️ Split it?", f"{len(members)} plan(s) become separate again — with their own schedule, "
                       "timer and script, exactly as before they were merged. No backup is touched.", "✂️ Split", go,
                       variant="primary")

@@ -183,6 +183,14 @@ def oncalendar_ok(cal: str) -> bool | None:
         return None
 
 
+def backrest_running() -> bool:
+    """Is Backrest running on this computer (on its own or in a container — its process is seen from here either way)?"""
+    try:
+        return subprocess.run(["pgrep", "-x", "backrest"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def schedule_hours(cal: str) -> int | None:
     """About how many hours apart a plan's OnCalendar runs — the shapes the importer makes. None: can't tell."""
     if cal in ("daily",):

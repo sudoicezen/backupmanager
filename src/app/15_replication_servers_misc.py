@@ -718,14 +718,24 @@
                 leader["merged_plans"] = [x for x in leader["merged_plans"] if x is not m]
                 self.state["backrest_jobs"].append(m)
                 ok, msg = install_br_job(m, None)
-                res.append(("✅ " if ok else "❌ ") + f"{m['plan_id']} → {m['uri']}" + ("" if ok else f": {msg}"))
+                # (its own repository check comes back too — the merge had taken its timer away)
+                if ok and (m.get("check") or {}).get("enabled"):
+                    cok, cmsg, _sc = install_check("backrest", m, self.state)
+                    msg = (msg + " " if msg else "") + f"Repository check: {cmsg}"
+                    if not cok:
+                        ok = False
+                res.append(("✅ " if ok else "❌ ") + f"{m['plan_id']} → {m['uri']}" + (f" — {msg}" if msg and ok else
+                                                                                       "" if ok else f": {msg}"))
             ok, msg = install_br_job(leader, None)
             res.append(("✅ " if ok else "❌ ") + f"{leader['plan_id']} keeps {leader['uri']}" + ("" if ok else f": {msg}"))
             save_state(self.state)
             log_activity("Merge", f"Split {len(members)} plan(s) off '{leader['plan_id']}'", "\n".join(res))
             self.refresh_all()
+            steps = "" if not leader.get("pre_steps") else ("\n\nThe pre-backup steps stay on "
+                                                            f"'{leader['plan_id']}' — if a split-off plan needs them too "
+                                                            "(a database dump, pausing an app), add them to it.")
             self._result("✂️ Split", all(r.startswith("✅") for r in res), "\n".join(res) + "\n\nEach plan runs on "
-                         "its own schedule again, exactly as before the merge.")
+                         "its own schedule again, exactly as before the merge." + steps)
         self._confirm("✂️ Split it?", f"{len(members)} plan(s) become separate again — with their own schedule, "
                       "timer and script, exactly as before they were merged. No backup is touched.", "✂️ Split", go,
                       variant="primary")

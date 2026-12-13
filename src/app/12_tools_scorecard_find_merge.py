@@ -1147,7 +1147,9 @@
         fields = [{"kind": "note", "value": f"Found {len(groups)} group(s) of jobs that back up the same folders to "
                                             "different places. Each group becomes ONE job with all their "
                                             "destinations — the one with the most destinations stays. Every "
-                                            "destination keeps its own history and retention; no backup is touched."}]
+                                            "destination keeps its own history and retention rules; no backup is "
+                                            "touched. (A rule like 'keep the last 30' covers less time on a faster "
+                                            "schedule — the preview says where.)"}]
         if has_jobs:
             fields += [
                 {"kind": "select", "id": "sched", "label": "Schedule of each merged job:", "value": "frequent",

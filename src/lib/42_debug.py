@@ -887,6 +887,17 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
         sched = keep.get("schedule") or "daily"
     if g["kind"] == "backrest":
         notes.append("each destination keeps its own repository, password, tags, excludes and retention")
+        # (a destination that now runs more often: its "keep the last N" covers less time than before — said; keeping
+        # more is always safe, so raise it on the merged plan if that history matters)
+        if sched:
+            new = _sched_runs_per_week(sched)
+            for j in jobs:
+                n = (j.get("retention") or {}).get("keep-last")
+                was = _sched_runs_per_week(j.get("schedule") or "daily")
+                if n and was and new > was * 1.2:
+                    notes.append(f"⚠️ '{j.get('plan_id') or j['name']}' runs about {new / was:.0f}× as often now — its "
+                                 f"'keep the last {n}' covers about 1/{new / was:.0f} of the time it did. Raise it "
+                                 f"on the merged plan (to about {round(n * new / was)}) to keep the same history.")
     elif excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
         notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
     if any((j.get("limits") or {}).get("auto_unlock") for j in jobs):
@@ -1405,6 +1416,15 @@ def doctor_checks(state: dict) -> list[dict]:
             add("🔒", kind, job, "not a problem: its root-only files weren't checked (looking needs sudo). They're kept "
                 "where only root may open them (password, script) — that's what keeps them safe", "Check now (sudo)",
                 "sudocheck")
+    # (plans moved here from Backrest while Backrest itself still runs: both back up, both thin the same snapshots —
+    # "keep the last 30" then covers half the time, and Backrest's repository rule thins this app's snapshots too)
+    br_jobs = [j for j in state.get("backrest_jobs") or [] if j.get("timer_enabled", True)]
+    if br_jobs and backrest_running():
+        add("⚠️", "backrest", br_jobs[0],
+            f"Backrest is still running on this computer, and {len(br_jobs)} of its plans now run here too — if it still "
+            "runs them, both back up and both remove old snapshots (each keeps half the history it should).",
+            "In Backrest, turn those plans' schedules off (or stop its container once nothing else needs it). If "
+            "Backrest only runs other plans now, this is fine.")
     return out
 
 

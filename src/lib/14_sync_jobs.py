@@ -2940,7 +2940,10 @@ def oncalendar_day_minutes(cal: str) -> set[int] | None:
         if simple[cal] is None:
             return set(range(1440))
         cal = simple[cal]
-    t = cal.split()[-1] if cal else ""
+    words = cal.split() if cal else []
+    if len(words) > 1 and words[-1].replace("/", "").replace("_", "").isalpha():
+        words = words[:-1]        # (a time zone at the end — "UTC": the minutes are close enough for a note)
+    t = words[-1] if words else ""
     parts = t.split(":")
     if len(parts) < 2:
         return None

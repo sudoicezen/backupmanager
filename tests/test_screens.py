@@ -10288,3 +10288,61 @@ def test_two_way_sync_holds_when_many_files_changed_like_ransomware(tmp_path):
     h = tmp_path / "held"
     h.write_text("manychanged 12 30 2\nremote:b\n")
     assert BM.sync_hold.__doc__
+
+def test_backrest_import_findings_226():
+    """Backrest import campaign (2026-12-12), items 2, 6, 9, 12: schedules systemd refuses (*/2 days, */3 months,
+    48 hours, 40 days), cron's day-of-month OR day-of-week, Backrest's UTC clock; the repository's own forget rule
+    (it overrode the plan's); odd configs never crash; Backrest's --exclude-caches kept; each job its own prune
+    marker. Old valid conversions stay byte-identical (plans imported by early versions)."""
+    import shutil
+    import subprocess
+    sa = shutil.which("systemd-analyze")
+
+    def ok(cal):
+        return cal == "daily" or not sa or subprocess.run([sa, "calendar", cal], capture_output=True).returncode == 0
+    # unchanged for what already worked (byte-identical to the early importer)
+    assert BM.cron_to_oncalendar("30 2 * * *") == "*-*-* 02:30:00"
+    assert BM.cron_to_oncalendar("0 */6 * * *") == "*-*-* 0/6:00:00"
+    assert BM.cron_to_oncalendar("0 3 * * 1-5") == "Mon..Fri *-*-* 03:00:00"
+    # fixed
+    for cron in ("0 0 */2 * *", "0 0 1 */3 *"):
+        cal = BM.cron_to_oncalendar(cron)
+        assert cal and ok(cal) and ("/2" in cal or "/3" in cal), (cron, cal)
+    assert BM.cron_to_oncalendar("0 0 1 * 1") is None                      # (the 1st OR Mondays: not one line)
+    for sch in ({"maxFrequencyHours": 48}, {"maxFrequencyDays": 40}, {"maxFrequencyHours": 36},
+                {"cron": "0 0 1 * 1"}, {"maxFrequencyHours": "x"}, "garbage"):
+        cal, note = BM.backrest_schedule({"schedule": sch})
+        assert cal and ok(cal), (sch, cal)
+    cal, note = BM.backrest_schedule({"schedule": {"cron": "0 2 * * *", "clock": "CLOCK_UTC"}})
+    assert cal.endswith(" UTC") and ok(cal) and "UTC" in note
+    # the repository's own rule overrides the plan's (Backrest never used the plan's then)
+    cfg = {"repos": [{"id": "r", "uri": "/srv/repo", "password": "x",
+                      "forgetPolicy": {"retention": {"policyKeepAll": True}, "schedule": {"cron": "0 0 * * *"}},
+                      "checkPolicy": {"schedule": {"cron": "0 4 * * 0"}, "readDataSubsetPercent": 0.5}}],
+           "plans": []}
+    plan = {"id": "p", "repo": "r", "paths": "/data", "retention": {"policyKeepLastN": 3},
+            "hooks": ["x", {"actionDiscord": {"webhookUrl": "https://discord.com/api/webhooks/1/a"}},
+                     {"actionDiscord": {"webhookUrl": "https://discord.com/api/webhooks/2/b"}}]}
+    v = BM.backrest_plan_view(cfg, plan, [], {})
+    assert v["retention"] == {} and any("REPOSITORY's rule" in p for p in v["problems"])
+    assert v["paths"] == ["/data"] and v["flags"][0] == "--exclude-caches" and v["check"]["percent"] == 1
+    assert any("more Discord hook" in p for p in v["problems"])
+    # (review of .226) a repository rule Backrest has off ({} or a clock alone) isn't used; running more often than in
+    # Backrest raises "keep the last N" to cover the same time; a UTC schedule still counts for the 5-minute note;
+    # a plan without folders is refused
+    cfg_off = {"repos": [{**cfg["repos"][0], "forgetPolicy": {"retention": {"policyKeepLastN": 2},
+                                                               "schedule": {"clock": "CLOCK_LOCAL"}}}]}
+    assert BM.backrest_plan_view(cfg_off, {**plan, "retention": {"policyKeepLastN": 3}}, [], {})["retention"] == \
+        {"keep-last": 3}
+    v36 = BM.backrest_plan_view(cfg_off, {**plan, "retention": {"policyKeepLastN": 30},
+                                          "schedule": {"maxFrequencyHours": 36}}, [], {})
+    assert v36["retention"] == {"keep-last": 45} and any("keep the last 45" in p for p in v36["problems"])
+    assert BM.oncalendar_day_minutes("*-*-* 02:00:00 UTC") == {120}
+    assert any("refused" in p for p in BM.backrest_plan_view(cfg_off, {**plan, "paths": []}, [], {})["problems"])
+    assert BM.backrest_retention({"retention": None}) == {} and BM.backrest_retention({"retention": {"policyKeepLastN": "x"}}) == {"keep-last": 0}
+    # each job its own prune marker
+    base = {"name": "a", "plan_id": "same", "paths": ["/srv"], "uri": "/r", "env": {}, "tags": ["plan:same"],
+            "host": "h", "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [], "retention": {}, "webhook": ""}
+    m1 = re.search(r"\.pruned-([0-9a-f]+)", BM.br_script(base)).group(1)
+    m2 = re.search(r"\.pruned-([0-9a-f]+)", BM.br_script({**base, "name": "b"})).group(1)
+    assert m1 != m2

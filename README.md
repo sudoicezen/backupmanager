@@ -508,6 +508,31 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.226
+
+Backrest import fixes (from the import test campaign). Plans imported earlier keep working as they are; only the
+weekly prune marker of their scripts changes (see the last point).
+- **Schedules systemd refused are converted right:** every 2 days (`*/2` in the day of the month), every 3 months,
+  "every 48 hours", "every 40 days" made timers systemd won't run. Days and months now count from 1, 24-hour steps
+  become days, longer gaps become monthly or daily, and every result is checked with `systemd-analyze calendar`
+  first — anything it wouldn't take becomes daily, with a note. Where that runs more often than Backrest did, "keep the
+  last N" is raised so the same stretch of time is kept (36 hours with keep-last 30 → keep-last 45).
+  A cron that says "the 1st OR Mondays" (cron's rule when both are set) isn't squeezed into "Mondays that are the 1st"
+  any more. A plan whose clock is UTC in Backrest runs at that same moment here.
+- **A repository's own thinning rule is used:** in Backrest it overrides the plans' (the plan's own rule was never
+  used then), so the importer took the wrong one — e.g. "keep the last 3" where Backrest kept everything. Only when
+  Backrest really runs it (a cron or a frequency set) — a rule it has switched off isn't used.
+- **Odd configs never crash the import:** a plan that can't be read is named and left out; one path written as text,
+  hooks that aren't objects, numbers written as text, `null` rules — all read safely (an unreadable rule keeps
+  everything). A second Discord hook, repository hooks, `skipIfUnchanged` and `commandPrefix` are listed as not
+  migrated; a Docker-volume plan without folders is refused (nothing to back up), not saved to fail at every run.
+- **Cache folders stay out, as in Backrest:** Backrest always passes `--exclude-caches`; newly imported plans do too.
+  (Plans imported earlier are left as they are — add it under their flags if you like.)
+- **A check that reads 0.5% of the data reads 1%** (it was cut to none).
+- **Each plan prunes on its own schedule marker:** two plans with the same Backrest id (two Backrest setups) shared
+  one, so only one of them was ever pruned. Settings format 30: plan scripts are written again once (asks for sudo);
+  the first run after it may prune once more than usual — that only frees space.
+
 ### 2026.12.10.225
 
 - **A two-way sync stops when many files were changed or deleted on one side** — what ransomware encrypting a folder
@@ -596,29 +621,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   or "can do anything". Revoke one after a typed "I agree", with a dated copy kept and a warning that a computer
   backing up here with it stops.
 - F1 help on the SSH page explains both.
-
-### 2026.12.10.221
-
-- **Security: root reads your folders with nothing of yours on the way (closes what 2026.12.10.220 left open).**
-  A plan that backs up its real folders, and a one-way / copy root sync you agreed may read your folders, used to
-  check each folder right before restic or rclone started — but something running as you could still rename the
-  folder, or a folder above it, and put a link to a root-only folder there *while* it was read. Now the read runs
-  in a private view: worked out from each folder's recorded real place (no links in it), the first folder on the
-  way that you could change is covered by root's own read-only layer, the folders on the way are made again there
-  by root, and each folder is attached from a handle opened and checked beforehand. Last, each path is checked to
-  lead to its recorded place inside that view. Renaming or swapping folders of yours while it reads changes nothing.
-  - restic still records the same paths: your snapshot history continues, nothing is uploaded again;
-  - with 📸, the same happens inside the snapshot view;
-  - **refused, with why and what to do** (rare): a folder of the job inside another of its folders (it's read
-    through folders you can change — remove the inner one, it's backed up with the outer one anyway), and a folder
-    of yours right inside a folder everyone shares, like `/tmp` (you may rename your own folder there);
-  - **still not covered:** two-way root syncs you agreed may read your folders keep the check from .220 (rare; a
-    two-way sync writes back into both sides through many steps — shielding it safely is a bigger change).
-  - Tested for real (root, CI), each swap made by an ordinary user while root reads: the folder itself, a folder
-    above it, and the folder a link of root's leads to — root still reads the user's files, never the secret; a
-    folder name with a space works; the two refusals above; a whole real-folder plan backs up at its usual path.
-  - Found by two security reviews of this release before it went out.
-- Settings format 26: plan and root-sync scripts are written again once (asks for sudo).
 <!-- recent-changes:end -->
 
 ## License

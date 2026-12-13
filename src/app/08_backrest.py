@@ -369,11 +369,24 @@
         if err:
             self._show_text("Can't read Backrest's config", err)
             return
-        plans = cfg.get("plans", [])
+        plans = [pl for pl in (cfg.get("plans") or []) if isinstance(pl, dict)] if isinstance(cfg.get("plans"), list) else []
         if not plans:
-            self._show_text("No plans", "Backrest's config has no backup plans.")
+            self._show_text("No plans", "Backrest's config has no backup plans (or none that can be read).")
             return
-        views = [backrest_plan_view(cfg, pl, mounts, cenv) for pl in plans]
+        if not isinstance(cfg.get("repos"), list):
+            cfg["repos"] = []
+        cfg["repos"] = [r for r in cfg["repos"] if isinstance(r, dict)]
+        views, unreadable = [], []
+        for pl in plans:
+            try:          # (one odd plan never takes the app down: it's named and left out)
+                views.append(backrest_plan_view(cfg, pl, mounts, cenv))
+            except Exception as e:  # noqa: BLE001
+                unreadable.append(f"{pl.get('id', '?')}: {type(e).__name__}")
+        if unreadable:
+            self.notify("These plans couldn't be read and are left out: " + "; ".join(unreadable)[:300],
+                        severity="warning", timeout=20)
+        if not views:
+            return
         done = {j["plan_id"] for j in self._br_jobs()}
         fields: list[dict] = [{"kind": "note", "value": f"From {label}: {cfg_path}"
                                                         + (f" · {len(mounts)} folder mapping(s)" if mounts else

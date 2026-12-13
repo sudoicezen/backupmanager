@@ -4,6 +4,31 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.226
+
+Backrest import fixes (from the import test campaign). Plans imported earlier keep working as they are; only the
+weekly prune marker of their scripts changes (see the last point).
+- **Schedules systemd refused are converted right:** every 2 days (`*/2` in the day of the month), every 3 months,
+  "every 48 hours", "every 40 days" made timers systemd won't run. Days and months now count from 1, 24-hour steps
+  become days, longer gaps become monthly or daily, and every result is checked with `systemd-analyze calendar`
+  first — anything it wouldn't take becomes daily, with a note. Where that runs more often than Backrest did, "keep the
+  last N" is raised so the same stretch of time is kept (36 hours with keep-last 30 → keep-last 45).
+  A cron that says "the 1st OR Mondays" (cron's rule when both are set) isn't squeezed into "Mondays that are the 1st"
+  any more. A plan whose clock is UTC in Backrest runs at that same moment here.
+- **A repository's own thinning rule is used:** in Backrest it overrides the plans' (the plan's own rule was never
+  used then), so the importer took the wrong one — e.g. "keep the last 3" where Backrest kept everything. Only when
+  Backrest really runs it (a cron or a frequency set) — a rule it has switched off isn't used.
+- **Odd configs never crash the import:** a plan that can't be read is named and left out; one path written as text,
+  hooks that aren't objects, numbers written as text, `null` rules — all read safely (an unreadable rule keeps
+  everything). A second Discord hook, repository hooks, `skipIfUnchanged` and `commandPrefix` are listed as not
+  migrated; a Docker-volume plan without folders is refused (nothing to back up), not saved to fail at every run.
+- **Cache folders stay out, as in Backrest:** Backrest always passes `--exclude-caches`; newly imported plans do too.
+  (Plans imported earlier are left as they are — add it under their flags if you like.)
+- **A check that reads 0.5% of the data reads 1%** (it was cut to none).
+- **Each plan prunes on its own schedule marker:** two plans with the same Backrest id (two Backrest setups) shared
+  one, so only one of them was ever pruned. Settings format 30: plan scripts are written again once (asks for sudo);
+  the first run after it may prune once more than usual — that only frees space.
+
 ### 2026.12.10.225
 
 - **A two-way sync stops when many files were changed or deleted on one side** — what ransomware encrypting a folder

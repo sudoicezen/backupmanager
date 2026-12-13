@@ -96,23 +96,26 @@ def backrest_retention(plan: dict) -> dict:
     """Backrest retention (new 'policyTimeBucketed' / 'policyKeepLastN' / 'policyKeepAll' or old flat keys)
     → restic forget flags as a dict."""
     r = plan.get("retention") or {}
+    if not isinstance(r, dict):
+        return {}                     # (unreadable: keep everything — never thin by a guess)
     out: dict = {}
     tb = r.get("policyTimeBucketed")
+    tb = tb if isinstance(tb, dict) or tb is None else {}
     if tb is not None:
         for k in ("hourly", "daily", "weekly", "monthly", "yearly"):
-            if int(tb.get(k) or 0):
-                out[f"keep-{k}"] = int(tb[k])
-        if int(tb.get("keepLastN") or 0):
-            out["keep-last"] = int(tb["keepLastN"])
+            if _int_or(tb.get(k)):
+                out[f"keep-{k}"] = _int_or(tb[k])
+        if _int_or(tb.get("keepLastN")):
+            out["keep-last"] = _int_or(tb["keepLastN"])
     elif r.get("policyKeepLastN") is not None:
-        out["keep-last"] = int(r["policyKeepLastN"])
+        out["keep-last"] = _int_or(r["policyKeepLastN"])
     elif r.get("policyKeepAll"):
         out = {}
     else:
         for old, new in (("keepLastN", "keep-last"), ("keepHourly", "keep-hourly"), ("keepDaily", "keep-daily"),
                          ("keepWeekly", "keep-weekly"), ("keepMonthly", "keep-monthly"), ("keepYearly", "keep-yearly")):
-            if int(r.get(old) or 0):
-                out[new] = int(r[old])
+            if _int_or(r.get(old)):
+                out[new] = _int_or(r[old])
     return out
 
 
@@ -153,31 +156,93 @@ def cron_to_oncalendar(cron: str) -> str | None:
         dpart = ",".join(names) + " "
     else:
         return None
+    if dom != "*" and dow != "*":
+        return None      # (cron runs when EITHER matches — "the 1st or Mondays"; one OnCalendar line means both)
     m, h = conv(mi), conv(hr)
     d = "*" if dom == "*" else conv(dom)
     mo = "*" if mon == "*" else conv(mon)
     if None in (m, h, d, mo):
         return None
+    # (days and months count from 1: systemd refuses "0/2" there — it's "1/2", as cron means it)
+    d = "1/" + d[2:] if d.startswith("0/") else d
+    mo = "1/" + mo[2:] if mo.startswith("0/") else mo
     if m.startswith("0/"):
         m = f"00/{m[2:]}"
     return f"{dpart}*-{mo}-{d} {h}:{m}:00"
 
 
+def oncalendar_ok(cal: str) -> bool | None:
+    """Does systemd accept this OnCalendar? None: can't tell here (no systemd-analyze)."""
+    if not cal or cal in ("daily", "hourly", "weekly", "monthly"):
+        return True
+    if not shutil.which("systemd-analyze"):
+        return None
+    try:
+        return subprocess.run(["systemd-analyze", "calendar", cal], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def schedule_hours(cal: str) -> int | None:
+    """About how many hours apart a plan's OnCalendar runs — the shapes the importer makes. None: can't tell."""
+    if cal in ("daily",):
+        return 24
+    if cal == "monthly":
+        return 720
+    if cal == "weekly":
+        return 168
+    m = re.fullmatch(r"\*-\*-01/(\d+) 02:00:00", cal or "")
+    if m:
+        return 24 * int(m.group(1))
+    m = re.fullmatch(r"\*-\*-\* 00/(\d+):00:00", cal or "")
+    return int(m.group(1)) if m else None
+
+
+def _int_or(v, default: int = 0) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def backrest_schedule(plan: dict) -> tuple[str, str]:
-    """(OnCalendar or '' for manual, note)."""
+    """(OnCalendar or '' for manual, note). A schedule systemd wouldn't take becomes daily, with a note — never a
+    broken timer (running more often: the plan view raises 'keep the last N' to cover the same time)."""
     sch = plan.get("schedule") or {}
+    if not isinstance(sch, dict):
+        return "daily", "its schedule couldn't be read — daily"
     if sch.get("disabled"):
         return "", "disabled in Backrest — manual only"
+    utc = sch.get("clock") == "CLOCK_UTC"
+    cal, note = "daily", "no schedule found — daily"
     if sch.get("cron"):
-        cal = cron_to_oncalendar(sch["cron"])
-        return (cal, f"cron '{sch['cron']}'") if cal else ("daily", f"cron '{sch['cron']}' couldn't be converted — daily")
-    if sch.get("maxFrequencyDays"):
-        n = int(sch["maxFrequencyDays"])
-        return ("daily" if n == 1 else f"*-*-01/{n} 02:00:00"), f"every {n} day(s)"
-    if sch.get("maxFrequencyHours"):
-        n = int(sch["maxFrequencyHours"])
-        return f"*-*-* 00/{n}:00:00", f"every {n} hour(s)"
-    return "daily", "no schedule found — daily"
+        c = cron_to_oncalendar(str(sch["cron"]))
+        cal, note = (c, f"cron '{sch['cron']}'") if c else \
+            ("daily", f"cron '{sch['cron']}' couldn't be converted — daily (change it on the plan if needed)")
+        if c and utc:      # (Backrest read that cron in UTC: the same moment here)
+            cal, note = c + " UTC", note + " (UTC, as in Backrest)"
+    elif _int_or(sch.get("maxFrequencyDays")) > 0:
+        n = _int_or(sch.get("maxFrequencyDays"))
+        if n == 1:
+            cal, note = "daily", "every day"
+        elif n <= 31:
+            cal, note = f"*-*-01/{n} 02:00:00", f"every {n} days (counted from each month's 1st)"
+        else:
+            cal, note = "monthly", f"every {n} days in Backrest — monthly here (more often: keeps more, never less)"
+    elif _int_or(sch.get("maxFrequencyHours")) > 0:
+        n = _int_or(sch.get("maxFrequencyHours"))
+        if n <= 23:
+            cal, note = f"*-*-* 00/{n}:00:00", f"every {n} hour(s)"
+        elif n % 24 == 0 and n // 24 <= 31:
+            d = n // 24
+            cal, note = ("daily" if d == 1 else f"*-*-01/{d} 02:00:00"), f"every {n} hours (every {d} day(s))"
+        else:
+            cal, note = "daily", f"every {n} hours in Backrest — daily here (more often: keeps more, never less)"
+    elif sch.get("clock") == "CLOCK_LAST_RUN_TIME":
+        note = "counted from its last run in Backrest — daily here"
+    if oncalendar_ok(cal) is False:
+        return "daily", f"{note} — systemd doesn't take '{cal}', so daily"
+    return cal, note
 
 
 def load_backrest_config(text: str) -> tuple[dict, str]:
@@ -214,10 +279,20 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     if any("${" in str(x) for x in [password, uri, *env.values(), *(repo.get("flags") or [])]):
         problems.append("Backrest fills some of this repository's settings in from its own environment (${…}) — "
                         "enter the real password / address by hand.")
-    if repo.get("forgetPolicy") or repo.get("forget_policy"):
-        problems.append("Backrest thins this repository's snapshots by its own repository-wide rule (every plan's, "
-                        "not only this one's) — turn that off in Backrest if it keeps running, or it removes "
-                        "snapshots the migrated plan keeps.")
+    repo_forget = repo.get("forgetPolicy") or repo.get("forget_policy") or {}
+    fsch = repo_forget.get("schedule") if isinstance(repo_forget, dict) else None
+    # (on in Backrest only with a real schedule — cron or a frequency; {} or a clock alone is off, as in Backrest)
+    repo_rule = isinstance(fsch, dict) and not fsch.get("disabled") and \
+        any(fsch.get(k) for k in ("cron", "maxFrequencyDays", "maxFrequencyHours")) and \
+        isinstance(repo_forget.get("retention"), dict)
+    if repo_rule:
+        # (Backrest: a repository's own rule overrides the plans' — the plan's retention was never used there)
+        problems.append("Backrest kept this repository's snapshots by the REPOSITORY's rule, not the plan's — that "
+                        "rule is used here. If Backrest keeps running, turn its repository rule off: it thins every "
+                        "plan's snapshots there, the migrated one's too.")
+    elif repo_forget:
+        problems.append("Backrest has a repository-wide thinning rule here — turn it off if Backrest keeps running, or "
+                        "it removes snapshots the migrated plan keeps.")
     if str(repo.get("engine") or "").upper() == "RUSTIC":
         problems.append("Backrest runs this repository with rustic, not restic — check a restic run works on it.")
     # local repositories inside the container → host path
@@ -247,18 +322,34 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
                             f"it needs the remote '{uri.split(':')[1]}:'.")
     # Backrest accepts relative paths ("dockhand/"); its container runs from /, and restic stores them
     # as absolute paths (/dockhand), so that's what the snapshots contain.
+    raw_paths = plan.get("paths") or []
+    if isinstance(raw_paths, str):          # (one path written as text, not a list)
+        raw_paths = [raw_paths]
     paths = [("/" + x.lstrip("./")).rstrip("/") or "/" if not x.startswith("/") else (x.rstrip("/") or "/")
-             for x in plan.get("paths", [])]
+             for x in raw_paths if isinstance(x, str) and x]
+    if not paths:
+        problems.append("This plan names no folders (a Docker-volume plan?) — refused: there's nothing to back up. "
+                        "Make a plan with its folders here instead.")
     webhook = ""
-    other_hooks = 0
+    other_hooks = extra_discord = 0
     for hk in plan.get("hooks") or []:
-        d = hk.get("actionDiscord") or {}
+        d = (hk.get("actionDiscord") or {}) if isinstance(hk, dict) else {}
         if d.get("webhookUrl") and not webhook:
             webhook = d["webhookUrl"]
+        elif d.get("webhookUrl"):
+            extra_discord += 1
         elif not d:
             other_hooks += 1
     if other_hooks:
         problems.append(f"{other_hooks} non-Discord hook(s) (commands, Slack, …) aren't migrated.")
+    if extra_discord:
+        problems.append(f"{extra_discord} more Discord hook(s) — only the first is used (add others under 🔔 Alerts).")
+    if repo.get("hooks"):
+        problems.append("The repository's own hooks (Backrest › repository › hooks) aren't migrated.")
+    for k, what in (("skipIfUnchanged", "skip a backup when nothing changed"),
+                    ("commandPrefix", "run restic with nice / ionice (backupmanager runs it gently anyway)")):
+        if plan.get(k) or repo.get(k):
+            problems.append(f"Backrest's '{k}' ({what}) isn't migrated.")
     maps: list[dict] = []
     if mounts:
         for c in paths:
@@ -278,19 +369,42 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
         if guard and "contains your home" not in guard and m["snap"] not in ("/mnt", "/srv", "/media", "/opt"):
             problems.append(f"{m['snap']} would be mounted over a system folder ({guard}) — refused.")
     cal, note = backrest_schedule(plan)
+    retention = backrest_retention({"retention": repo_forget["retention"]} if repo_rule else plan)
+    # (it runs here more often than in Backrest — a schedule systemd wouldn't take: "keep the last N" would then cover
+    # less time. N is raised to cover at least the same time; keeping more is always safe)
+    sch = plan.get("schedule") if isinstance(plan.get("schedule"), dict) else {}
+    was_h = (_int_or(sch.get("maxFrequencyHours")) or 24 * _int_or(sch.get("maxFrequencyDays"))) or None
+    now_h = schedule_hours(cal)
+    if retention.get("keep-last") and was_h and now_h and now_h < was_h:
+        n = retention["keep-last"]
+        retention["keep-last"] = -(-n * was_h // now_h)
+        problems.append(f"It runs more often here than in Backrest ({note}), so 'keep the last {n}' becomes 'keep the "
+                        f"last {retention['keep-last']}' — the same stretch of time is kept.")
+    elif retention.get("keep-last") and sch.get("cron") and cal == "daily" and "couldn't be converted" in note:
+        problems.append(f"Its schedule runs daily here ({note}) — 'keep the last {retention['keep-last']}' now covers "
+                        "that many days: raise it on the plan if Backrest ran it less often.")
     prune = repo.get("prunePolicy") or {}
     chk = repo.get("checkPolicy") or {}
     chk_sched = backrest_schedule({"schedule": chk.get("schedule") or {"disabled": True}})[0] if chk else ""
-    flags = list(plan.get("backup_flags") or plan.get("backupFlags") or [])
+    flags = [str(x) for x in (plan.get("backup_flags") or plan.get("backupFlags") or []) if x is not None]
+    # (Backrest always leaves cache folders (CACHEDIR.TAG) out — so does the migrated plan)
+    if "--exclude-caches" not in flags:
+        flags = ["--exclude-caches"] + flags
+    try:
+        pct = float(chk.get("readDataSubsetPercent") or 0)
+    except (TypeError, ValueError):
+        pct = 0
+    pct = max(1, round(pct)) if pct > 0 else 0       # (0.5% → 1%: a little more read, never none)
     return {
         "plan_id": plan.get("id", ""), "repo_id": repo.get("id", ""), "uri": uri, "env": env,
         "password": password, "pass_file_host": pass_file_host, "rclone_conf": rclone_conf, "paths": paths,
         "maps": maps, "excludes": list(plan.get("excludes") or []), "iexcludes": list(plan.get("iexcludes") or []),
         "flags": flags, "repo_flags": list(repo.get("flags") or []), "schedule": cal, "schedule_note": note,
-        "retention": backrest_retention(plan), "instance": cfg.get("instance", ""),
+        "retention": retention,
+        "instance": cfg.get("instance", ""),
         "max_unused": prune.get("maxUnusedPercent", 10) or 10, "problems": problems, "webhook": webhook,
         "check": {"enabled": bool(chk_sched), "schedule": chk_sched or CHECK_DEFAULT_SCHEDULE,
-                  "percent": int(chk.get("readDataSubsetPercent") or 0)},
+                  "percent": pct},
     }
 
 
@@ -583,7 +697,8 @@ for D in $(seq 0 $((NDEST - 1))); do
     fi
     # (once a week per destination, whenever the plan runs — not only on Sundays: a plan that never runs on a
     # Sunday would never free space, and its repository would grow until the disk is full)
-    PRUNED="{BR_CACHE_DIR}/.pruned-{hashlib.sha256(str(job.get('plan_id') or job['name']).encode()).hexdigest()[:12]}-$D"
+    # (the job's own marker — two jobs of one plan id (two Backrest configs) never share it: each prunes its own)
+    PRUNED="{BR_CACHE_DIR}/.pruned-{hashlib.sha256((str(job['name']) + '|' + str(job.get('plan_id') or '')).encode()).hexdigest()[:12]}-$D"
     if [ "$PRUNE_WEEKLY" = 1 ] && [ -z "$(find "$PRUNED" -mmin -10080 2>/dev/null)" ]; then
         echo "--- weekly prune ---"
         if restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"; then

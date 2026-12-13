@@ -382,31 +382,67 @@
                       variant="warning")
 
     def _sync_preview(self, res: dict, existing: dict | None) -> None:
-        self.set_status("⏳ Working out what this mirror would do (a dry run — nothing is changed)…")
+        # (shown while it runs — on a big folder it takes minutes; nothing is saved until it's done and you've seen it)
+        state = {"proc": None, "cancelled": False}
+
+        def cancel() -> None:
+            state["cancelled"] = True
+            p = state["proc"]
+            if p and p.poll() is None:
+                p.terminate()
+        box = WorkingModal("👁 Checking what this mirror would do — nothing is changed",
+                           "Before the job is saved, a practice run (dry run) compares the folders: what the first "
+                           "real run would copy, and what it would DELETE on the other side. You're shown that, then "
+                           "the job is saved. A big folder takes a few minutes. (It shows in ⚡ Active Running Sync "
+                           "Jobs as a preview.)", cancel)
+        self.push_screen(box)
 
         def work() -> None:
             excl = [".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~", ".backupmanager-kept/**"] + \
                 skip_patterns(res)
             copies, deletes, errs = 0, [], []
-            for d in sync_dests(res):
-                try:      # (rclone says what it would do on stderr)
-                    r = subprocess.run(["rclone", "sync", res["source"], d, "--dry-run", "--log-level", "NOTICE"] +
-                                       [x for p in excl for x in ("--exclude", p)], stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, text=True, timeout=600)
-                    rc, out = r.returncode, r.stdout
-                except (OSError, subprocess.TimeoutExpired) as e:
-                    rc, out = 1, str(e)
-                copies += len(re.findall(r"Skipped (copy|update)", out))
-                deletes += [f"{d}: " + ln.split(": Skipped delete")[0].split("NOTICE: ")[-1]
-                            for ln in out.splitlines() if "Skipped delete" in ln]
+            dests = sync_dests(res)
+            for n, d in enumerate(dests, 1):
+                out_lines = []
+                rc = 1
+                try:      # (rclone says what it would do on stderr — read as it comes, so the box can show it)
+                    p = subprocess.Popen(["rclone", "sync", res["source"], d, "--dry-run", "--log-level", "NOTICE"] +
+                                         [x for pat in excl for x in ("--exclude", pat)], stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                    state["proc"] = p
+                    last = 0.0
+                    for ln in p.stdout:
+                        out_lines.append(ln.rstrip("\n"))
+                        if "Skipped copy" in ln or "Skipped update" in ln:
+                            copies += 1
+                        elif "Skipped delete" in ln:
+                            deletes.append(f"{d}: " + ln.split(": Skipped delete")[0].split("NOTICE: ")[-1])
+                        if time.time() - last > 0.5:
+                            last = time.time()
+                            self.call_from_thread(box.update_status, (f"Destination {n} of {len(dests)}: " if
+                                                                      len(dests) > 1 else "") +
+                                                  f"{copies} to copy, {len(deletes)} to delete found so far")
+                    rc = p.wait()
+                except OSError as e:
+                    out_lines.append(str(e))
+                if state["cancelled"]:
+                    self.call_from_thread(stopped)
+                    return
+                out = "\n".join(out_lines)
                 if rc != 0 and "Skipped" not in out:
                     errs.append(f"{d}: {(out.strip().splitlines() or ['?'])[-1][-160:]}")
             self.call_from_thread(ask, copies, deletes, errs)
+
+        def stopped() -> None:
+            box.close()
+            self.set_status("👁 Preview cancelled — the sync job was NOT saved. Save it again when you're ready.")
 
         def go() -> None:
             self._save_sync_job({**res, "_previewed": True}, existing)
 
         def ask(copies: int, deletes: list[str], errs: list[str]) -> None:
+            box.close()
+            self.set_status("")
             if errs:
                 self._confirm("👁 Couldn't preview it", "The dry run didn't go through — " + "; ".join(errs) +
                               "\n\nSave it anyway? (Its runs are protected by the deletion limit.)", "Save It Anyway",

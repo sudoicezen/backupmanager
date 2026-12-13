@@ -817,3 +817,49 @@ class LazyPane(Vertical):
     def all_widgets(self) -> list:
         """The page's widgets, whether it's built yet or not."""
         return list(self.query("*")) if self.built else walk_unmounted(self._deferred or [])
+
+
+class WorkingModal(ModalScreen[None]):
+    """Something that has to finish before the next step, shown while it runs: what it is, how long it's been going,
+    what it found so far — and ⏹ Cancel (on_cancel). Closed by the caller (close())."""
+
+    def __init__(self, title: str, intro: str, on_cancel=None):
+        super().__init__()
+        self.title_text, self.intro, self.on_cancel = title, intro, on_cancel
+        self.started = time.time()
+        self.status = "Starting…"
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(self.title_text, classes="modal-title")
+            yield Label(self.intro)
+            yield ProgressBar(total=None, show_eta=False, show_percentage=False, id="wm-bar")
+            yield Label(self.status, id="wm-status")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("⏹ Cancel", variant="error", id="wm-cancel")
+
+    def on_mount(self) -> None:
+        self.set_interval(1, self._tick)
+
+    def _tick(self) -> None:
+        s = int(time.time() - self.started)
+        try:
+            self.query_one("#wm-status", Label).update(f"{self.status}   ·   {s // 60}:{s % 60:02d} so far")
+        except Exception:
+            pass
+
+    def update_status(self, text: str) -> None:
+        self.status = text
+        self._tick()
+
+    def close(self) -> None:
+        if self.is_attached and self.app.screen is self:
+            self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "wm-cancel":
+            event.stop()
+            event.button.disabled = True
+            self.update_status("Cancelling…")
+            if self.on_cancel:
+                self.on_cancel()

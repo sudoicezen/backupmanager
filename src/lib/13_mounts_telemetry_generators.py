@@ -434,6 +434,8 @@ def get_active_sync_jobs() -> list[dict]:
         speed_str = "-"
         eta_str = "-"
         latest_activity = f"[{subcmd}] Checking files..."
+        if "--dry-run" in args:      # (a new mirror's preview before it's saved: it changes nothing)
+            latest_activity = "👁 preview (dry run) — nothing is changed: a new sync is checked before it's saved"
 
         rc_stats = _query_rclone_rc_stats(rc_addr, _rc_login(entry))
         if rc_stats:

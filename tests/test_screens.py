@@ -10022,3 +10022,35 @@ async def test_ssh_console_key_and_keys_allowed_here_screens(bm, tmp_path, monke
         assert "nas@backups" not in (ssh / "authorized_keys").read_text()
         assert list(ssh.glob("authorized_keys.before-revoke-*"))
         await close_popups(app, pilot)
+
+
+async def test_sync_preview_shows_its_progress_and_cancels(bm, tmp_path, monkeypatch):
+    """Owner, 2026-12-12: a new mirror's dry run (before it's saved) ran unseen — only a status-bar line and a row in
+    ⚡ Active Running Sync Jobs — so the new job seemed missing. Now a box says what's going on, counts what it
+    finds, and ⏹ Cancel stops the dry run: nothing is saved, and you're told so."""
+    import os
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "rclone").write_text("#!/bin/sh\necho 'NOTICE: a.txt: Skipped copy as --dry-run is set'\nexec sleep 30\n")
+    (fake / "rclone").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        saved = []
+        app._save_sync_job = lambda res, existing: saved.append(res)
+        app._sync_preview({"source": str(tmp_path), "dest": "/nowhere", "mode": "oneway", "tool": "rclone",
+                           "skip": []}, None)
+        for _ in range(30):
+            await pilot.pause(0.2)
+            if isinstance(app.screen, bm.WorkingModal) and "1 to copy" in app.screen.status:
+                break
+        assert isinstance(app.screen, bm.WorkingModal) and "1 to copy" in app.screen.status
+        app.screen.query_one("#wm-cancel", bm.Button).press()
+        for _ in range(30):
+            await pilot.pause(0.2)
+            if not isinstance(app.screen, bm.WorkingModal):
+                break
+        assert not isinstance(app.screen, bm.WorkingModal) and not saved
+        assert "NOT saved" in str(app.query_one("#status-bar").render()) if app.query("#status-bar") else True

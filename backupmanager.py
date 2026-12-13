@@ -8847,12 +8847,37 @@ bm_write_locks() {
             log_msg "WAITING: another job is writing into $P - this one goes on when it's done (at most $WRITE_WAIT min)"
             if ! flock -w $(( WRITE_WAIT * 60 )) "$fd"; then
                 log_msg "SKIPPED $SOURCE -> $DEST: another job was still writing into $P after $WRITE_WAIT min"
+                declare -F send_sync_warning >/dev/null && send_sync_warning "Sync skipped: another job still writing" \
+                    "$SOURCE -> $DEST waited $WRITE_WAIT min for another job writing into $P, then skipped this run."
                 echo "Skipped: another job was still writing into $P after $WRITE_WAIT min" >&2
                 return 1
             fi
             log_msg "  went on: nothing else is writing into $P now"
         fi
     done < <(printf '%s\n' "${W[@]}" | LC_ALL=C sort -u)   # (one order for every job, whatever its language)
+}
+
+# A folder on this computer it writes into, on a disk that's almost full (less than 2 GB, or 0.5% of it): not started —
+# a sync that fills a disk leaves half-written files behind, and a full system disk stops the whole computer.
+SPACE_MIN_BYTES=2147483648
+bm_space_ok() {
+    local P A S
+    local -a W=("${DEST%/}")
+    [[ "$SYNC_MODE" == bisync ]] && W+=("${SOURCE%/}")
+    for P in "${W[@]}"; do
+        [[ "$P" == /* && -d "$P" ]] || continue
+        read -r A S < <(df -B1 --output=avail,size -- "$P" 2>/dev/null | tail -n 1)
+        [[ "$A" =~ ^[0-9]+$ && "$S" =~ ^[0-9]+$ ]] || continue
+        if (( A < SPACE_MIN_BYTES || A * 200 < S )); then
+            local FREE
+            FREE=$(numfmt --to=iec "$A" 2>/dev/null || echo "$A bytes")
+            log_msg "SKIPPED $SOURCE -> $DEST: the disk of $P is almost full ($FREE free) - free some space there"
+            echo "Skipped: the disk of $P is almost full" >&2
+            declare -F send_sync_warning >/dev/null && send_sync_warning "Sync skipped: disk almost full" \
+                "$SOURCE -> $DEST wasn't run: the disk of $P has only $FREE free. Free some space there; it runs again next time."
+            return 1
+        fi
+    done
 }
 
 # A global limit on rclone processes shared by every sync job (MAX_CONCURRENT_JOBS slots).
@@ -8981,6 +9006,7 @@ sync_worker() {
             exit 4
         }
         bm_write_locks || exit 13
+        bm_space_ok || exit 14
         acquire_slot
         if [[ "$SYNC_MODE" == bisync && "$SYNC_TOOL" != rsync ]]; then
             if [[ $EUID -eq 0 && "$DEST" == /* && "$(stat -c %u "$DEST" 2>/dev/null)" != 0 ]] && \
@@ -9453,7 +9479,7 @@ sync_worker() {
 
 # rclone / rsync exit 3 and 4 (directory or file not found, …) are failures — not this script's own 3 (skipped:
 # no .sync marker), 4 (busy) and 12 (another computer syncing with the shared folder): moved out of their way
-tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 || $c -eq 12 || $c -eq 13 ]]; then c=$((c + 100)); fi; exit "$c"; }
+tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 || $c -eq 12 || $c -eq 13 || $c -eq 14 ]]; then c=$((c + 100)); fi; exit "$c"; }
 
 COUNT_FILE=""
 run_job() {
@@ -9505,6 +9531,7 @@ run_job() {
         4) set_status busy 0 "an earlier run was still going" ;;
         12) set_status busy 0 "another computer was syncing with the shared folder - tried again next time" ;;
         13) set_status skipped 0 "another job was still writing into the same place after $WRITE_WAIT min - tried again next time" ;;
+        14) set_status skipped 0 "the disk it writes to is almost full - free some space there" ;;
         *) set_status error "${N:-0}" "exit code $RC" ;;
     esac
     return $RC

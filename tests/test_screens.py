@@ -10150,3 +10150,22 @@ def test_remote_sync_checks_find_blind_remotes_and_broken_webdav_moves(monkeypat
     assert found["moves"] and "502" in found["moves"][0]
     assert any(c[:2] == ["rclone", "deletefile"] and "probe" in c[2] for c in calls)   # (the test file goes)
     assert not BM.remote_sync_checks({"source": "/a", "dest": "/b"})["blind"]          # (local: nothing to check)
+
+
+def test_a_sync_into_an_almost_full_disk_is_skipped(tmp_path):
+    """Sync fixes: a folder on this computer it writes into, on a disk that's almost full — not started (half-written
+    files, a full system disk), the log and an alert say why; with room, it goes on."""
+    import subprocess
+    t = BM.render_sync_script({"syncs": []}, {"id": "w1", "label": "w1", "source": "/a", "dest": "/b", "mode": "oneway",
+                                                "trigger": "manual"})
+    fn = t[t.index("bm_space_ok() {"):t.index("\n}\n", t.index("bm_space_ok() {")) + 3]
+    assert "bm_space_ok || exit 14" in t and "14) set_status skipped" in t
+    pre = (f'log_msg() {{ echo "$*" >> "{tmp_path}/log"; }}; send_sync_warning() {{ echo "ALERT $1" >> "{tmp_path}/log"; }}\n'
+           f'SYNC_MODE=sync; SOURCE=/x; DEST="{tmp_path}/"\n' + fn)
+    r = subprocess.run(["bash", "-c", pre + "SPACE_MIN_BYTES=1; bm_space_ok; echo rc=$?"], capture_output=True,
+                       text=True, timeout=20)
+    assert "rc=0" in r.stdout
+    r = subprocess.run(["bash", "-c", pre + "SPACE_MIN_BYTES=999999999999999999; bm_space_ok; echo rc=$?"],
+                       capture_output=True, text=True, timeout=20)
+    log = (tmp_path / "log").read_text()
+    assert "rc=1" in r.stdout and "almost full" in log and "ALERT Sync skipped: disk almost full" in log

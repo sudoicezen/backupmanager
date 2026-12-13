@@ -508,6 +508,26 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.225
+
+- **A two-way sync stops when many files were changed or deleted on one side** — what ransomware encrypting a folder
+  looks like. rclone's own stop only fired when *every* file changed (or many were deleted); a folder partly
+  rewritten went straight to every other computer (kept aside there for 30 days, but spread). Now each folder on
+  this computer that a two-way sync covers is compared with its list of the day: when more than 30% of the files
+  it already had were changed or deleted (in a folder of at least 20 files), the run is held — nothing changed, the
+  first changed files named in its log, one alert — and you decide in backupmanager: approve it once after a look
+  (what's overwritten on the other side is kept aside), or **↩ bring the files back from the other side** (that side
+  made the same as the other again; whatever is replaced there is moved into a hidden kept folder, never destroyed).
+  Comparing with the day's list, not only the last run, also catches encryption spread over many small live runs;
+  the day's list isn't renewed while many files changed since the last one, so slow encryption can't become the new
+  normal a day at a time. New files don't count; small folders never hold; a listing that fails or a change of what
+  the sync leaves out never raises it; everything deleted keeps its own hold. The lists are private (root's syncs
+  too). (A setting `sync_change_hold_pct` changes the share; 0 turns it off.) Bring-back for root-run syncs: by
+  hand for now.
+  - Why a hold and not just a warning: a warning after the copy can't undo it on the other computers, and a hold
+    costs one look when you reorganised a folder on purpose.
+- Settings format 29: sync scripts are written again once (asks for sudo for root ones).
+
 ### 2026.12.10.224
 
 - **What the other side can't do is checked before a sync is saved** (looked at for real, when a job is new or its
@@ -599,42 +619,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
     folder name with a space works; the two refusals above; a whole real-folder plan backs up at its usual path.
   - Found by two security reviews of this release before it went out.
 - Settings format 26: plan and root-sync scripts are written again once (asks for sudo).
-
-### 2026.12.10.220
-
-- **Security: root never follows a folder of yours that was swapped for a link.** A Backrest plan runs as root and reads
-  folders you own (shown at Backrest's container paths, or read directly). Something running as you, malware say,
-  could replace one of those folders with a link to `/root` or `/etc`, and the next root backup would copy root-only
-  files into a repository you can read. The same was true for a root sync you'd agreed may read your folders. Now:
-  - when a plan is saved, each folder's real location is recorded in its root script;
-  - at every run, root opens that exact place (a folder, nothing else), checks what it really opened, and mounts
-    that very folder (container paths), so nothing can be swapped between the check and the mount — airtight, 📸
-    included;
-  - **not airtight yet:** plans on their real folders and agreed root syncs are checked right before restic or
-    rclone starts, but a folder (or a folder above it) swapped *while they run* isn't caught, and 📸 doesn't change
-    that (a snapshot freezes what's inside a folder, not the path to it). The next release pins those folders for
-    the length of the run, so they can't be renamed or swapped at all;
-  - each folder's real place is worked out as root sees it; a first record (scripts from before this version) that
-    leads into the system's own folders (/etc, /root, /var/lib, /var/backups…), into another person's home, or that
-    root sees somewhere else than you do, is shown to you first;
-  - a folder that now leads elsewhere is refused (not backed up) and the alert says why; 📸 snapshots are only taken
-    when every folder is still in place, and a link planted inside a snapshot can't point the view elsewhere;
-  - a folder that was already reached through a link when the plan was saved (a home folder that's a link, say)
-    keeps working.
-- **If you move a folder yourself:** open the plan or the agreed root sync and save it (✏️ Edit › Save). It shows what changed ("was …, now …")
-  and asks for a typed "I agree" before root backs up the new place. "Rewrite All Job Files" never records a moved
-  folder silently: it stops and points you to ✏️ Edit › Save. Cost: a folder you moved isn't backed up until you
-  save the plan again.
-- **Security fix (existed since 2026.12.10.213): a 📸 view could be pointed at a system folder.** Between taking the
-  snapshot and showing it, the folder of yours it's laid over could be swapped for a link (to `/etc`, say); the view
-  then laid your snapshot over that folder, and a planted library could get code run as root inside the backup's
-  view. Now both ends of each view mount are opened, checked and mounted as they are; a swapped folder is refused.
-  For 📸 syncs, the folder is checked before the snapshot is taken. (Found by the security review before release.)
-- Settings format 25: plan and root-sync scripts are written again once (asks for sudo), so existing jobs get this.
-- Tested for real in CI: a plan (container paths and real folders) whose folder is swapped for a link to a root-only
-  folder is refused and nothing of the secret reaches the repository; a folder reached through a link since it was
-  saved keeps working; an agreed root sync with a swapped source copies nothing; a folder swapped between the
-  snapshot and the view is refused.
 <!-- recent-changes:end -->
 
 ## License

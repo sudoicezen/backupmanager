@@ -820,10 +820,14 @@
                       if hold["kind"] == "join"
                       else "✏️ Every file changed on one side — check, then approve copying it across…"
                       if hold["kind"] == "allchanged"
+                      else f"✏️ {hold.get('changed', 'Many')} files changed or deleted on one side (ransomware?) — check, "
+                      "then approve copying it across…" if hold["kind"] == "manychanged"
                       else "🗑 Many files were deleted on one side — approve copying that across once…"),
                      "__sync:hold-apply")]
             if hold["kind"] == "toomany":
                 held.append(("↩ Bring the deleted files back from the other side", "__sync:emptied-back"))
+            if hold["kind"] == "manychanged":
+                held.append(("↩ Not me (ransomware?) — bring the files back from the other side…", "__sync:many-back"))
             gone_items = held
         else:
             gone_items = []
@@ -1081,6 +1085,11 @@
                 job = self._selected_sync_job()
                 if job:
                     self._sync_hold_apply(job)
+                return
+            if bid == "__sync:many-back":
+                job = self._selected_sync_job()
+                if job:
+                    self._sync_manychanged_back(job)
                 return
             if bid in ("__sync:emptied-apply", "__sync:emptied-back"):
                 job = self._selected_sync_job()

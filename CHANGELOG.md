@@ -4,6 +4,26 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.225
+
+- **A two-way sync stops when many files were changed or deleted on one side** — what ransomware encrypting a folder
+  looks like. rclone's own stop only fired when *every* file changed (or many were deleted); a folder partly
+  rewritten went straight to every other computer (kept aside there for 30 days, but spread). Now each folder on
+  this computer that a two-way sync covers is compared with its list of the day: when more than 30% of the files
+  it already had were changed or deleted (in a folder of at least 20 files), the run is held — nothing changed, the
+  first changed files named in its log, one alert — and you decide in backupmanager: approve it once after a look
+  (what's overwritten on the other side is kept aside), or **↩ bring the files back from the other side** (that side
+  made the same as the other again; whatever is replaced there is moved into a hidden kept folder, never destroyed).
+  Comparing with the day's list, not only the last run, also catches encryption spread over many small live runs;
+  the day's list isn't renewed while many files changed since the last one, so slow encryption can't become the new
+  normal a day at a time. New files don't count; small folders never hold; a listing that fails or a change of what
+  the sync leaves out never raises it; everything deleted keeps its own hold. The lists are private (root's syncs
+  too). (A setting `sync_change_hold_pct` changes the share; 0 turns it off.) Bring-back for root-run syncs: by
+  hand for now.
+  - Why a hold and not just a warning: a warning after the copy can't undo it on the other computers, and a hold
+    costs one look when you reorganised a folder on purpose.
+- Settings format 29: sync scripts are written again once (asks for sudo for root ones).
+
 ### 2026.12.10.224
 
 - **What the other side can't do is checked before a sync is saved** (looked at for real, when a job is new or its

@@ -388,6 +388,48 @@
                       f"'{job.get('label') or job['id']}' runs again as set up.") if ok else msg)
 
     # ----- a two-way sync held because everything on one side was deleted: you decide -----
+    def _sync_manychanged_back(self, job: dict) -> None:
+        """↩ A "many files changed" hold that wasn't you (ransomware?): that side made the same as the other side again;
+        what's replaced there is moved aside, never destroyed."""
+        h = sync_hold(job)
+        if not h or h["kind"] != "manychanged" or h.get("side") not in (1, 2):
+            self._result("↩ Bring the files back", False, "Nothing to bring back — the hold is gone or is from an "
+                         "older version (press ▶ Sync now: it's checked again).")
+            return
+        if job.get("trigger") == "cron-root":
+            self._result("↩ Bring the files back", False, "This job runs as root (with root's own rclone setup) — "
+                         "copy the files back from the other side by hand, or restore them from your backup.")
+            return
+        here, other = (job["source"], job["dest"]) if h["side"] == 1 else (job["dest"], job["source"])
+        stamp = time.strftime("%Y-%m-%d_%H%M%S")
+
+        def go() -> None:
+            def work() -> None:
+                rc, out = _run_quiet(manychanged_restore_cmd(job, h["side"], stamp), timeout=6 * 3600)
+                self.call_from_thread(done, rc, out)
+
+            def done(rc: int, out: str) -> None:
+                if rc != 0:
+                    self._result("↩ Bring the files back", False, f"Copying back from {other} failed:\n"
+                                 f"{out.strip()[-500:]}\nWhat was already replaced is in {here}/.backupmanager-kept/"
+                                 f"replaced-{stamp}.")
+                    return
+                log_activity("Sync", f"Brought the files back for {job.get('label') or job['id']}",
+                             f"{other} → {here}; replaced files in .backupmanager-kept/replaced-{stamp}")
+                # (both sides the same now: one approved run renews the lists)
+                self.trigger_manual_sync(job, allow_deletes=-1, allow_dest=h.get("dest", ""))
+                self._result("↩ Files brought back", True, f"{here} is the same as {other} again. Every file that was "
+                             f"replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} (hidden, "
+                             "never synced) — an edit of yours made meanwhile is in there too. The sync runs again.")
+            self.set_status(f"⏳ Bringing the files back from {other}…")
+            self.run_worker(work, thread=True, group="sync-emptied")
+        self._confirm("↩ Bring the files back from the other side?",
+                      f"{h.get('changed', '?')} files on {here} were changed or deleted, and you didn't mean it. This "
+                      f"makes {here} the same as {other} again (where the files are still as they were). Every file on "
+                      f"{here} that's replaced or removed is MOVED into a hidden .backupmanager-kept/replaced-{stamp} "
+                      "folder there — nothing is destroyed. If it was ransomware: clean this computer first (or it "
+                      "starts again), and check your backups too.", "Bring Them Back", go, "error")
+
     def _sync_emptied_apply(self, job: dict) -> None:
         gone = sync_emptied(job)
         if not gone:
@@ -584,6 +626,13 @@
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
                     "— open a few files first. If the change is right, approving copies it across once; what's "
                     "overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
+        elif h["kind"] == "manychanged":
+            what = (f"{h.get('changed', '?')} of the {h.get('total', '?')} files one side of {job['source']} ⇄ "
+                    f"{h['dest']} already had were changed or deleted since its list of the day — more than this sync "
+                    "lets through on its own, so it stopped instead of copying that to the other side. Ransomware "
+                    "encrypting files looks like this — open a few of them first (the sync's log names the side). If "
+                    "the change is right (you reorganised, re-tagged or edited many files), approving copies it across "
+                    "once; what's overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
         elif h["kind"] == "join":
             what = (f"A two-way baseline of {job['source']} and {h['dest']} (its first sync, or one rebuilt after its "
                     "saved state was lost) found files that differ on the two sides (their names are in the sync's log). Nobody can tell from here which copy is the right one — "
@@ -603,7 +652,8 @@
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
             self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""))
         self._confirm("🔀 Approve the two-way baseline?" if h["kind"] == "join" else
-                      "✏️ Approve copying every changed file?" if h["kind"] == "allchanged" else "🗑 Approve the deletions?", what,
+                      "✏️ Approve copying every changed file?" if h["kind"] in ("allchanged", "manychanged") else
+                      "🗑 Approve the deletions?", what,
                       "Approve — Run It Once", go, variant="error")
 
     def _sync_emptied_back(self, job: dict) -> None:

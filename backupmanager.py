@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.224"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.225"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -623,7 +623,7 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 28
+SETTINGS_FORMAT = 29
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -9094,11 +9094,74 @@ sync_worker() {
         # an approval (--allow-deletes N DEST) is for the destination you saw in the dialog - not the others
         local ALLOWED=0
         [[ "${ALLOW_DELETES:-0}" == 1 && ( -z "${ALLOW_DEST:-}" || "$ALLOW_DEST" == "$DEST" ) ]] && ALLOWED=1
+        # (two-way: a side where many files it already had were changed or deleted since its list of the day was
+        # made — ransomware encrypting a folder, even slowly over many live runs — is held, not copied across. Only
+        # folders on this computer; new files don't count; small folders (< MC_MIN files) never hold.)
+        local MC_PCT=@@MC_PCT@@ MC_MIN=20 MC_N=0 MC_T=0 MC_SIDE="" MC_SINCE="" MC_I=0 MC_NAMES=""
+        # (the side's files — path, size, time; private; never the progress port or log options of the run; a listing
+        # that fails or stops part-way gives nothing: never "every file deleted")
+        bm_side_list() {
+            local O LO=()
+            for O in "${OPTS[@]}"; do
+                case "$O" in --rc|--rc-addr=*|--rc-*|--stats=*|--stats-one-line|--log-level=*|--log-file=*) ;; *) LO+=("$O") ;; esac
+            done
+            rclone lsf -R --files-only --format pst --separator $'\t' "$1" "${LO[@]}" 2>/dev/null
+        }
+        bm_side_share() {   # LIST-NOW LIST-SAVED → "changed total" + the first changed names (MC_NAMES)
+            awk -F'\t' 'NR == FNR { old[$1] = $2 FS $3; n++; next }
+                ($1 in old) { if (old[$1] != $2 FS $3) { c++; if (c <= 10) print "  changed: " $1 > "/dev/stderr" } delete old[$1] }
+                END { for (k in old) { c++; if (c <= 10) print "  deleted: " k > "/dev/stderr" } print c + 0, n + 0 }' "$2" "$1"
+        }
+        bm_many_changed() {
+            local I=0 S L NOW
+            (( MC_PCT > 0 )) || return 1
+            for S in "$SOURCE" "$DEST"; do
+                I=$((I + 1)); L="$BISYNC_MARKER.files.$I"
+                [[ "$S" == /* && -s "$L" ]] || continue
+                # (what's left out changed since the list was made: files now left out would look deleted — not
+                # compared; the list is made again after this run)
+                [[ "$(cat "$L.sig" 2>/dev/null)" == "$FILTER_SIG" ]] || continue
+                NOW=$(mktemp) || continue
+                if ! (umask 077; bm_side_list "$S" > "$NOW"); then
+                    log_msg "(couldn't list $S completely just now - the many-changes check is skipped this run)"
+                    rm -f "$NOW"; continue
+                fi
+                read -r MC_N MC_T < <(bm_side_share "$NOW" "$L" 2>"$NOW.names")
+                MC_NAMES=$(cat "$NOW.names" 2>/dev/null); rm -f "$NOW" "$NOW.names"
+                # (every file gone: that's "everything deleted on one side" — its own hold, with bring-back, follows)
+                (( MC_N > 0 && MC_N == MC_T )) && continue
+                if (( MC_T >= MC_MIN && MC_N * 100 > MC_T * MC_PCT )); then
+                    MC_SIDE="$S"; MC_I=$I; MC_SINCE=$(date -r "$L" '+%Y-%m-%d %H:%M' 2>/dev/null); return 0
+                fi
+            done
+            return 1
+        }
+        bm_save_lists() {   # after a good run: each local side's list — made new once a day (or after an approval, or
+            # when what's left out changed); a scheduled renewal is skipped while many files changed since the last list
+            # (slow encryption mustn't become the new normal a day at a time)
+            local I=0 S L C T
+            for S in "$SOURCE" "$DEST"; do
+                I=$((I + 1)); L="$BISYNC_MARKER.files.$I"
+                [[ "$S" == /* ]] || continue
+                if [[ ! -s "$L" || "$ALLOWED" == 1 || "$(cat "$L.sig" 2>/dev/null)" != "$FILTER_SIG" || \
+                      -n "$(find "$L" -mmin +1440 2>/dev/null)" ]]; then
+                    (umask 077; bm_side_list "$S" > "$L.tmp") || { rm -f "$L.tmp"; continue; }
+                    if [[ -s "$L" && "$ALLOWED" != 1 && "$(cat "$L.sig" 2>/dev/null)" == "$FILTER_SIG" ]]; then
+                        read -r C T < <(bm_side_share "$L.tmp" "$L" 2>/dev/null)
+                        if (( T > 0 && C * 200 > T * MC_PCT )); then
+                            log_msg "(the list of $S isn't renewed today: $C of $T files changed since $(date -r "$L" '+%Y-%m-%d' 2>/dev/null) - it's renewed when that settles or after an approval)"
+                            rm -f "$L.tmp"; continue
+                        fi
+                    fi
+                    mv -f "$L.tmp" "$L" && printf '%s' "$FILTER_SIG" > "$L.sig" && chmod 600 "$L" "$L.sig" && give_back "$L" && give_back "$L.sig"
+                fi
+            done
+        }
         hold() {   # hold "what" "message": nothing was changed; you decide in backupmanager
             printf '%s\n%s\n' "$1" "$DEST" > "$HOLD"; give_back "$HOLD"
             log_msg "ERROR: $2"
             echo "ERROR: $2" >> "$RUN_LOG"
-            [[ "$WAS_HELD" == "$1" ]] && QUIET_ALERT=1
+            [[ "${WAS_HELD%% *}" == "${1%% *}" ]] && QUIET_ALERT=1   # (held again for the same reason: no new alert)
             EXIT_CODE=7
         }
         if [[ "$SYNC_TOOL" == "rsync" ]]; then
@@ -9281,6 +9344,9 @@ sync_worker() {
                     bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
+            elif (( ALLOWED == 0 )) && bm_many_changed; then
+                hold "manychanged $MC_N $MC_T $MC_I" "$MC_N of $MC_T files on $MC_SIDE were changed or deleted since $MC_SINCE - more than ${MC_PCT}%. A two-way sync stops instead of copying that to the other side (it can mean ransomware encrypting files). Nothing was changed. Open a few of them (listed below); if the change is right, approve it once in backupmanager (what's overwritten is kept aside) - if not, bring the files back from the other side there."
+                [[ -n "$MC_NAMES" ]] && { log_msg "$MC_NAMES"; printf '%s\n' "$MC_NAMES" >> "$RUN_LOG"; }
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
                 bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
@@ -9420,6 +9486,7 @@ sync_worker() {
                 fi
             fi
             if [ $EXIT_CODE -eq 0 ]; then
+                bm_save_lists
                 rm -f "${STATUS_FILE%.last}.emptied"
                 printf '%s' "$FILTER_SIG" > "$BISYNC_MARKER"
                 printf '%s' "$CMP_SIG" > "$BISYNC_MARKER.compare"
@@ -10521,6 +10588,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
         "WRITE_WAIT": str(max(1, int(state.get("sync_write_wait_min", 60)))),
+        "MC_PCT": str(max(0, min(100, int(job.get("change_hold_pct", state.get("sync_change_hold_pct", 30)) or 0)))),
         **sync_bwlimit_vals(job),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
@@ -11064,7 +11132,26 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "join", "dest": dest}
         if what[:1] == ["allchanged"]:   # (every file changed on one side: rclone's own stop)
             return {"kind": "allchanged", "dest": dest}
+        if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
+            nums = [int(x) for x in what[1:4] if x.isdigit()]
+            return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,
+                    "total": nums[1] if len(nums) > 1 else 0, "side": nums[2] if len(nums) > 2 else 0}
     return None
+
+
+def manychanged_restore_cmd(job: dict, side: int, stamp: str) -> list[str]:
+    """↩ After a "many files changed" hold you didn't mean: make that side the same as the other side again — every
+    file there that's replaced or removed is MOVED into a hidden .backupmanager-kept/replaced-<date> folder on it
+    (never synced, never destroyed: an edit of yours made meanwhile is in there too)."""
+    here, other = (job["source"], job["dest"]) if side == 1 else (job["dest"], job["source"])
+    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
+        skip_patterns(job, "rclone") + own_run_excludes(job)
+    local = not is_rclone_remote(here)
+    if local:
+        excl += [f"/{os.path.relpath(mp, here).strip('/')}/**" for mp, _t in net_mounts_inside(here)]
+    kept = (here if here.endswith(":") else here.rstrip("/") + "/") + f".backupmanager-kept/replaced-{stamp}"
+    return (["rclone", "sync", other, here, "--backup-dir", kept] + (["--one-file-system"] if local else [])
+            + [x for p in excl for x in ("--exclude", p)])
 
 
 def emptied_move_cmd(job: dict, stamp: str) -> list[str]:
@@ -40595,6 +40682,48 @@ class BackupManagerApp(App):
                       f"'{job.get('label') or job['id']}' runs again as set up.") if ok else msg)
 
     # ----- a two-way sync held because everything on one side was deleted: you decide -----
+    def _sync_manychanged_back(self, job: dict) -> None:
+        """↩ A "many files changed" hold that wasn't you (ransomware?): that side made the same as the other side again;
+        what's replaced there is moved aside, never destroyed."""
+        h = sync_hold(job)
+        if not h or h["kind"] != "manychanged" or h.get("side") not in (1, 2):
+            self._result("↩ Bring the files back", False, "Nothing to bring back — the hold is gone or is from an "
+                         "older version (press ▶ Sync now: it's checked again).")
+            return
+        if job.get("trigger") == "cron-root":
+            self._result("↩ Bring the files back", False, "This job runs as root (with root's own rclone setup) — "
+                         "copy the files back from the other side by hand, or restore them from your backup.")
+            return
+        here, other = (job["source"], job["dest"]) if h["side"] == 1 else (job["dest"], job["source"])
+        stamp = time.strftime("%Y-%m-%d_%H%M%S")
+
+        def go() -> None:
+            def work() -> None:
+                rc, out = _run_quiet(manychanged_restore_cmd(job, h["side"], stamp), timeout=6 * 3600)
+                self.call_from_thread(done, rc, out)
+
+            def done(rc: int, out: str) -> None:
+                if rc != 0:
+                    self._result("↩ Bring the files back", False, f"Copying back from {other} failed:\n"
+                                 f"{out.strip()[-500:]}\nWhat was already replaced is in {here}/.backupmanager-kept/"
+                                 f"replaced-{stamp}.")
+                    return
+                log_activity("Sync", f"Brought the files back for {job.get('label') or job['id']}",
+                             f"{other} → {here}; replaced files in .backupmanager-kept/replaced-{stamp}")
+                # (both sides the same now: one approved run renews the lists)
+                self.trigger_manual_sync(job, allow_deletes=-1, allow_dest=h.get("dest", ""))
+                self._result("↩ Files brought back", True, f"{here} is the same as {other} again. Every file that was "
+                             f"replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} (hidden, "
+                             "never synced) — an edit of yours made meanwhile is in there too. The sync runs again.")
+            self.set_status(f"⏳ Bringing the files back from {other}…")
+            self.run_worker(work, thread=True, group="sync-emptied")
+        self._confirm("↩ Bring the files back from the other side?",
+                      f"{h.get('changed', '?')} files on {here} were changed or deleted, and you didn't mean it. This "
+                      f"makes {here} the same as {other} again (where the files are still as they were). Every file on "
+                      f"{here} that's replaced or removed is MOVED into a hidden .backupmanager-kept/replaced-{stamp} "
+                      "folder there — nothing is destroyed. If it was ransomware: clean this computer first (or it "
+                      "starts again), and check your backups too.", "Bring Them Back", go, "error")
+
     def _sync_emptied_apply(self, job: dict) -> None:
         gone = sync_emptied(job)
         if not gone:
@@ -40791,6 +40920,13 @@ class BackupManagerApp(App):
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
                     "— open a few files first. If the change is right, approving copies it across once; what's "
                     "overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
+        elif h["kind"] == "manychanged":
+            what = (f"{h.get('changed', '?')} of the {h.get('total', '?')} files one side of {job['source']} ⇄ "
+                    f"{h['dest']} already had were changed or deleted since its list of the day — more than this sync "
+                    "lets through on its own, so it stopped instead of copying that to the other side. Ransomware "
+                    "encrypting files looks like this — open a few of them first (the sync's log names the side). If "
+                    "the change is right (you reorganised, re-tagged or edited many files), approving copies it across "
+                    "once; what's overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
         elif h["kind"] == "join":
             what = (f"A two-way baseline of {job['source']} and {h['dest']} (its first sync, or one rebuilt after its "
                     "saved state was lost) found files that differ on the two sides (their names are in the sync's log). Nobody can tell from here which copy is the right one — "
@@ -40810,7 +40946,8 @@ class BackupManagerApp(App):
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
             self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""))
         self._confirm("🔀 Approve the two-way baseline?" if h["kind"] == "join" else
-                      "✏️ Approve copying every changed file?" if h["kind"] == "allchanged" else "🗑 Approve the deletions?", what,
+                      "✏️ Approve copying every changed file?" if h["kind"] in ("allchanged", "manychanged") else
+                      "🗑 Approve the deletions?", what,
                       "Approve — Run It Once", go, variant="error")
 
     def _sync_emptied_back(self, job: dict) -> None:
@@ -61400,10 +61537,14 @@ class BackupManagerApp(App):
                       if hold["kind"] == "join"
                       else "✏️ Every file changed on one side — check, then approve copying it across…"
                       if hold["kind"] == "allchanged"
+                      else f"✏️ {hold.get('changed', 'Many')} files changed or deleted on one side (ransomware?) — check, "
+                      "then approve copying it across…" if hold["kind"] == "manychanged"
                       else "🗑 Many files were deleted on one side — approve copying that across once…"),
                      "__sync:hold-apply")]
             if hold["kind"] == "toomany":
                 held.append(("↩ Bring the deleted files back from the other side", "__sync:emptied-back"))
+            if hold["kind"] == "manychanged":
+                held.append(("↩ Not me (ransomware?) — bring the files back from the other side…", "__sync:many-back"))
             gone_items = held
         else:
             gone_items = []
@@ -61661,6 +61802,11 @@ class BackupManagerApp(App):
                 job = self._selected_sync_job()
                 if job:
                     self._sync_hold_apply(job)
+                return
+            if bid == "__sync:many-back":
+                job = self._selected_sync_job()
+                if job:
+                    self._sync_manychanged_back(job)
                 return
             if bid in ("__sync:emptied-apply", "__sync:emptied-back"):
                 job = self._selected_sync_job()

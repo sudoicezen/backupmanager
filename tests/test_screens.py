@@ -10206,3 +10206,85 @@ def test_sync_speed_limit_and_priority():
     assert "--bwlimit=20480K" in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
     t = BM.render_sync_script({"syncs": []}, {**base, "tool": "rsync", "dest": "/b", "bwlimit": 2.5})
     assert "--timeout=600 --bwlimit=2560 " in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+
+
+def test_two_way_sync_holds_when_many_files_changed_like_ransomware(tmp_path):
+    """Two-way sync campaign, item 5: ransomware rewriting part of a folder (less than "every file", so rclone's own
+    stop didn't fire) was copied to every computer. Now a side where more than 30% of the files it already had were
+    changed or deleted since its list of the day is held — run for real with rclone on throw-away folders. New files
+    don't count; under the share it goes on. Review of .225: a listing that fails, a change of what's left out, or
+    everything deleted never raise it; the day's list isn't renewed while many files changed; names are logged;
+    ↩ bring-back makes that side the same as the other again, moving what it replaces aside."""
+    import shutil
+    import subprocess
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed here")
+    t = BM.render_sync_script({"syncs": []}, {"id": "tw", "label": "tw", "source": str(tmp_path / "a"),
+                                                "dest": "remote:b", "mode": "bisync", "trigger": "manual"})
+    assert 'hold "manychanged $MC_N $MC_T $MC_I"' in t and "MC_PCT=30" in t
+    s = t.index("        local MC_PCT=")
+    fns = t[s:t.index("        hold() {", s)]
+    a = tmp_path / "a"
+    a.mkdir()
+    for i in range(30):
+        (a / f"f{i}.txt").write_text(f"v{i}")
+    logf = tmp_path / "log"
+    pre = (f'OPTS=(--rc --rc-addr=127.0.0.1:1); ALLOWED=0; SOURCE="{a}"; DEST="remote:b"; BISYNC_MARKER="{tmp_path}/m"\n'
+           f'FILTER_SIG=sig1; give_back() {{ :; }}; log_msg() {{ echo "$*" >> "{logf}"; }}\n' +
+           fns.replace("local MC_PCT", "MC_PCT", 1))
+
+    def run(body: str) -> str:
+        return subprocess.run(["bash", "-c", pre + body], capture_output=True, text=True, timeout=60).stdout
+    run("bm_save_lists")
+    lst = tmp_path / "m.files.1"
+    assert lst.read_text().count("\n") == 30 and (tmp_path / "m.files.1.sig").read_text() == "sig1"
+    assert oct(lst.stat().st_mode & 0o777) == "0o600" and not (tmp_path / "m.files.2").exists()
+    for i in range(40, 80):                                   # 40 new files: not a change
+        (a / f"new{i}.txt").write_text("n")
+    for i in range(5):                                        # 5 of 30 edited: under 30%
+        (a / f"f{i}.txt").write_text("edited-longer")
+    assert "go-on" in run("bm_many_changed && echo held || echo go-on")
+    for i in range(5, 12):                                    # 12 of 30 (40%) changed or deleted: held
+        (a / f"f{i}.txt").unlink() if i % 2 else (a / f"f{i}.txt").write_text("ENCRYPTED-BLOB-xxxxxxxx")
+    out = run('bm_many_changed && { echo "held $MC_N $MC_T $MC_I $MC_SIDE"; echo "$MC_NAMES"; }')
+    assert out.startswith(f"held 12 30 1 {a}") and "changed: f0.txt" in out and "deleted: " in out
+    assert "go-on" in run("MC_PCT=0; bm_many_changed && echo held || echo go-on")       # (0 = off)
+    assert "go-on" in run("FILTER_SIG=other; bm_many_changed && echo held || echo go-on")   # (what's left out changed)
+    # a day later, still 12 of 30 changed: the list isn't renewed (slow encryption doesn't become the new normal)
+    old = lst.read_text()
+    subprocess.run(["touch", "-d", "2 days ago", str(lst)])
+    run("bm_save_lists")
+    assert lst.read_text() == old and "isn't renewed today" in logf.read_text()
+    run("ALLOWED=1; bm_save_lists")                           # (approved: renewed)
+    assert lst.read_text() != old
+    # a listing that fails part-way (a folder it can't read) never counts as "deleted"
+    sub = a / "locked"
+    sub.mkdir()
+    for i in range(30):
+        (sub / f"x{i}").write_text("x")
+    run("ALLOWED=1; bm_save_lists")
+    sub.chmod(0)
+    try:
+        assert "go-on" in run("bm_many_changed && echo held || echo go-on")
+    finally:
+        sub.chmod(0o755)
+    # everything deleted: its own hold (with bring-back) — not this one
+    for f in a.rglob("*"):
+        if f.is_file():
+            f.unlink()
+    assert "go-on" in run("bm_many_changed && echo held || echo go-on")
+    # ↩ bring-back: this side the same as the other again; what it replaced is moved aside, nothing destroyed
+    here, other = tmp_path / "here", tmp_path / "other"
+    here.mkdir()
+    other.mkdir()
+    (other / "doc.txt").write_text("good")
+    (here / "doc.txt").write_text("ENCRYPTED")
+    (here / "mine-new.txt").write_text("made meanwhile")
+    cmd = BM.manychanged_restore_cmd({"source": str(here), "dest": str(other), "mode": "bisync", "id": "x"}, 1, "S")
+    assert subprocess.run(cmd, capture_output=True, timeout=60).returncode == 0
+    kept = here / ".backupmanager-kept" / "replaced-S"
+    assert (here / "doc.txt").read_text() == "good" and (kept / "doc.txt").read_text() == "ENCRYPTED"
+    assert (kept / "mine-new.txt").read_text() == "made meanwhile" and not (here / "mine-new.txt").exists()
+    h = tmp_path / "held"
+    h.write_text("manychanged 12 30 2\nremote:b\n")
+    assert BM.sync_hold.__doc__

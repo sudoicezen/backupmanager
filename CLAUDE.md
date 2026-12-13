@@ -122,8 +122,7 @@ to run or restore their backups.
 
 - **The core** is what this app is for: **backups, restores, syncs, snapshots and alerts** — plus what protects
   them: sealed root jobs, the 📮 outbox and `bm-alert.py`, the restore kit and config backup, disk health, restore
-  drills, the recovery scorecard and ransomware check, the uptime monitor (its timer must not depend on a
-  download), remote logins (SSH keys) and the disks page's read-only views.
+  drills, the recovery scorecard and ransomware check, remote logins (SSH keys) and the disks page's read-only views.
 - **Everything else is an optional module, off by default** (built modules, turned on under 🧩 Plugins): firewall,
   WireGuard, sharing folders from this computer (Samba/NFS), Docker/Podman, the practice lab and rehearsal.
 - **Stayed core after weighing it (2026.12.10.119):** the Virtual machines page (it's VM *backup & restore*, and the
@@ -227,8 +226,8 @@ to run or restore their backups.
 ## Ideas not done yet
 
 - More built modules: what's left is either small or tangled — Virtual machines (Doctor uses `vm_rows`/
-  `vm_unprotected`), the AI assistant. Keep the Uptime monitor in core: its timer runs `--watch` every minute and
-  must not depend on a download. `10_backrest.py`/`11_firewall.py` hold shared helpers (trash, activity log,
+  `vm_unprotected`), the AI assistant. The uptime monitor becomes an add-on (the trim, below the core list): its every-minute
+  `--watch` timer runs from the local add-on file, never a download. `10_backrest.py`/`11_firewall.py` hold shared helpers (trash, activity log,
   systemctl, state), so only their feature parts could move.
 - Share the lab engine with the sister project `learn-linux-101` later (it started as a copy).
 - The lab's package cache and lighter package list (2026.12.07.55) haven't been through a real full build yet.

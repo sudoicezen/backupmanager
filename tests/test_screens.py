@@ -7254,7 +7254,8 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
     s = BM.backup_script_path("restic", "rw").read_text()
     assert "-mmin -10080" in s and 'forget "${PRUNE[@]}"' in s and "--retry-lock 10m" in s
-    assert "! pgrep -x restic" in s and "GODEBUG=asyncpreemptoff=1" in s
+    assert "! pgrep -x restic" not in s and "GODEBUG=asyncpreemptoff=1" in s   # (per lock now: .228)
+    assert s.count("bm_locks_ours_and_old") >= 3   # (defined; before the backup; before the retry after a lock error)
     # hung connections noticed; Borg waits for another computer's lock
     sync = BM.SYNC_SCRIPT_TEMPLATE
     assert sync.count("ServerAliveInterval=30") == 2 and "--timeout=600" in sync and "ROPTS+=(-s)" in sync
@@ -10417,3 +10418,39 @@ async def test_backrest_reimport_keeps_what_you_set_here(bm, monkeypatch):
         app._br_confirm([(view, {"count": 0})], opts, None)
         cb[-1]({})
         assert app.state["backrest_jobs"] == [old] and installs[-1]["uri"] == old["uri"]
+
+
+def test_powercut_fixes_228(tmp_path, monkeypatch):
+    """VM power-cut / network-drop test, 2026-12-13: a lock left by a killed run blocked every clean-up (Backrest plans
+    only unlocked with "always unlock" on; user jobs only when no restic ran anywhere — never after a boot, when every
+    timer starts at once); a sync showed "running" after a power cut; restic over SFTP and replication had no ssh
+    keepalive (a silent drop took ~15 minutes to notice)."""
+    import subprocess
+    import time
+    # 1. every Backrest plan removes leftover locks made here, without the flag
+    sn = BM.stale_unlock_bash("/x/flag", 'restic "${FLAGS[@]}"')
+    assert "elif ( ids=$(restic \"${FLAGS[@]}\" --no-lock list locks" in sn and sn.count("unlock 2>&1") == 2
+    assert "btime" in BM.RESTIC_LOCK_LEFT_PY and "/proc/%d" in BM.RESTIC_LOCK_LEFT_PY
+    # 2. keepalive only for sftp repositories that don't choose their own ssh
+    assert BM.sftp_keepalive_wanted("sftp:u@h:/r") and not BM.sftp_keepalive_wanted("rest:https://h/r")
+    assert not BM.sftp_keepalive_wanted("sftp:u@h:/r", ["-o", "sftp.command=ssh x"])
+    rep = BM.rep_script({"name": "r", "fs": "zfs", "source": "t/d", "target": "b/d", "host": "nas", "user": "alex",
+                         "keep": 7}, "alex")
+    assert "ServerAliveInterval=30" in rep and "ServerAliveCountMax=6" in rep
+    job = {"name": "ka", "repo": "sftp:alex@nas:/r", "password_file": "", "sources": [str(tmp_path)]}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    s = BM.backup_script_path("restic", "ka").read_text()
+    assert 'restic() { command restic "${BM_KA[@]}" "$@"; }' in s and "bm_sftp_ka()" in s
+    r = subprocess.run(["bash", "-n", str(BM.backup_script_path("restic", "ka"))], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    # 3. "running" from before this boot, or with no process running the script: stopped
+    st = tmp_path / "st"
+    st.mkdir()
+    monkeypatch.setattr(BM, "sync_run_dirs", lambda j: {"status": st})
+    sj = {"id": "s1", "trigger": "cron-user", "script_path": str(tmp_path / "nope-sync.sh")}
+    (st / "s1.last").write_text(f"{int(BM.boot_time()) - 600}|running|0|")
+    assert "stopped before it finished" in BM.sync_last_run(sj)
+    (st / "s1.last").write_text(f"{int(time.time()) - 300}|running|0|")
+    assert "stopped before it finished" in BM.sync_last_run(sj)          # (no process runs that script)
+    (st / "s1.last").write_text(f"{int(time.time()) - 5}|running|0|")
+    assert "running since" in BM.sync_last_run(sj)                        # (just started: may not show yet)

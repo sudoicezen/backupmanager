@@ -513,7 +513,7 @@ def br_script(job: dict) -> str:
        {('export RCLONE_CONFIG=' + q(br_rclone_conf(d))) if d.get('rclone_conf') else ':'}
        PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
        FLAGS=({' '.join(q(f) for f in br_split_flags(d.get('repo_flags')))})
-       TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
+{('       bm_sftp_ka && FLAGS+=(-o ' + q(SFTP_KEEPALIVE_OPT) + ')   # ssh keepalive: a dropped network noticed in ~3 minutes' + chr(10)) if sftp_keepalive_wanted(d.get('uri', ''), br_split_flags(d.get('repo_flags'))) else ''}       TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
        FIRST_TAG={q(br_forget_tag(d)) if d.get('tags') else '""'}
        EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []] + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
        BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
@@ -583,6 +583,7 @@ bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
+{SFTP_KEEPALIVE_BASH}
 use_dest() {{   # the repository, password and settings of destination N
   case "$1" in
 {chr(10).join(cases)}

@@ -2815,6 +2815,41 @@ def emptied_side_still_empty(job: dict) -> bool | None:
     return None if rc != 0 else not out.strip()
 
 
+def boot_time() -> float:
+    """When this computer started (the kernel's btime); 0 when unknown."""
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def _sync_run_gone(job: dict, started: float) -> bool:
+    """A "running" status whose run can't still be going: it started before this boot, or no process runs the job's
+    script (any user's: /proc/*/cmdline). Unsure (no script path known, /proc hidden) = still running."""
+    boot = boot_time()
+    if boot and started < boot - 5:
+        return True
+    script = str(job.get("script_path") or "")
+    if not script or time.time() - started < 60:    # (a run that just started may not show yet)
+        return False
+    seen = False
+    try:
+        for d in Path("/proc").iterdir():
+            if not d.name.isdigit():
+                continue
+            try:
+                cmd = (d / "cmdline").read_bytes()
+            except OSError:
+                continue
+            seen = True
+            if script.encode() in cmd.split(b"\0"):
+                return False
+    except OSError:
+        return False
+    return seen
 def sync_last_run(job: dict) -> str:
     """Human summary of the job's last run, from the status line its script writes."""
     try:
@@ -2825,6 +2860,9 @@ def sync_last_run(job: dict) -> str:
         return "— never run"
     age = time.time() - when_ts
     when = time.strftime("%H:%M:%S" if age < 86400 else "%b %d %H:%M", time.localtime(when_ts))
+    if state == "running" and _sync_run_gone(job, when_ts):
+        # (a power cut or a restart: the script never wrote its end — "running" would show until the next run)
+        return f"⏹ {when} · stopped before it finished (the computer restarted or the run was ended) — the next run picks it up"
     n = int(count) if count.isdigit() else 0
     files = "no changes" if n == 0 else f"{n} file{'s' if n != 1 else ''} changed"
     m = re.fullmatch(r"sides=(\d+),(\d+)", detail or "")

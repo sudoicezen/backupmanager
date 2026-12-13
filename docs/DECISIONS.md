@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [A lock left by a run that was cut off is removed on its own (decided 2026-12-13)](#a-lock-left-by-a-run-that-was-cut-off-is-removed-on-its-own-decided-2026-12-13)
 - [Scheduled syncs run on systemd timers, not cron (decided 2026-12-13)](#scheduled-syncs-run-on-systemd-timers-not-cron-decided-2026-12-13)
 - [A stuck job is noticed by its lack of progress, never by a fixed time limit (decided 2026-12-13)](#a-stuck-job-is-noticed-by-its-lack-of-progress-never-by-a-fixed-time-limit-decided-2026-12-13)
 - [Backrest import: Backrest's data comes in, your choices stay (decided 2026-12-13)](#backrest-import-backrests-data-comes-in-your-choices-stay-decided-2026-12-13)
@@ -50,6 +51,43 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 - [When many files disappear: hold, don't thin (decided 2026-12-08)](#when-many-files-disappear-hold-dont-thin-decided-2026-12-08)
 - [One file to install, readable source in src/ (decided 2026-12-06)](#one-file-to-install-readable-source-in-src-decided-2026-12-06)
 - [Guide, don't own (decided from the start)](#guide-dont-own-decided-from-the-start)
+
+---
+
+## A lock left by a run that was cut off is removed on its own (decided 2026-12-13)
+
+**Status:** shipped in 2026.12.10.228 (settings format 31).
+
+### Background
+
+Restic locks a repository while it works. A run killed by a power cut, a restart or a lost network leaves its lock
+behind. The VM power-cut test (2026-12-13) showed what followed: your own backups waited 10 minutes at every run, and
+Backrest plans failed to remove old snapshots at every run, so their repositories kept growing. Plans only removed
+leftover locks with "always unlock" on; your own jobs only when no restic at all ran on the computer, and after a
+restart every timer starts at once, so that was never true.
+
+### Options weighed
+
+| | Check each lock (chosen) | Only when no restic runs here | "Always unlock" for everyone |
+|---|---|---|---|
+| After a power cut | removed at the next run | skipped: every timer starts at once | removed |
+| A run still going, here or elsewhere | never touched | never touched | another user's run can be taken for stale (restic can't signal its process) |
+| Another computer's lock | never touched | never touched | removed when older than 30 minutes |
+
+### What it means
+
+- A lock is counted as left over only when it was made on this computer and was made before this restart, or its
+  process is gone (looked up in `/proc`, so another user's live run counts as alive), or it's over 30 minutes old (a
+  run still going renews its lock every 5 minutes). Only when **every** lock there passes does the run call
+  `restic unlock`, which removes stale locks only.
+- Turning on "always unlock" still works as before (restic's own rule).
+- Left: a second or so between the check and the unlock in which another user's restic could start on the same
+  repository. Sharing one repository between your jobs and root's is rare, and the next run would simply wait.
+- Needs `python3` on the computer to read the locks; without it, nothing is removed (as before).
+
+### When to look at this again
+
+If restic gains its own "remove locks from before this boot" option.
 
 ---
 

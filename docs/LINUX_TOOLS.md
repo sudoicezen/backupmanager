@@ -534,8 +534,10 @@ running systemd (PID 1 is the app), so every `systemctl` call fails there. Check
   - `is-active` exits non-zero for "inactive", "failed" *and* "unknown unit". Read the text if it matters.
   - Default pager and colours: use `--no-pager` and parse `show ... --value`, not `status`.
   - `Type=oneshot` services have no timeout by default (`TimeoutStartSec=infinity` for oneshot [m]), so a hung
-    backup blocks the next timer run forever. Set `TimeoutStartSec=` or wrap the job in `timeout`.
-- **Safe unit settings for backup jobs:** `Type=oneshot`, `Nice=19`, `UMask=0077`, `TimeoutStartSec=12h`,
+    backup blocks the next timer run forever. backupmanager doesn't use a fixed limit for the whole run (a first
+    copy of tens of TB can take days): it watches for progress instead (`docs/DECISIONS.md`). `timeout` around
+    short network steps (a listing, a check) is still fine.
+- **Safe unit settings for backup jobs:** `Type=oneshot`, `Nice=19`, `UMask=0077`, no fixed `TimeoutStartSec=` for the whole run (see above),
   `OnFailure=` (alert), and in the timer `Persistent=true` (catch up after power-off) and `RandomizedDelaySec=`.
   `ProtectSystem=strict` + `ReadWritePaths=`, `PrivateTmp=yes`, `NoNewPrivileges=yes` are cheap hardening (check with
   `systemd-analyze security UNIT` [v]).

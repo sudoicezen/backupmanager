@@ -63,8 +63,8 @@ def render() -> dict[str, str]:
     plan = {"name": "fp-sample-plan", "plan_id": "fp-sample-plan", "uri": "/srv/r", "paths": ["/srv/data"], "host": "homeserver",
             "tags": ["created-by:x", "plan:fp-sample-plan"], "schedule": "daily", "keep": {"keep-daily": 7}, "pre_steps": vm}
     syncs = [{"id": f"fp-sample-{t}", "label": t, "source": src, "dest": f"nas:{t}", "mode": m, "trigger": t, "interval": 15,
-              "tool": "rclone"} for t, m in (("manual", "oneway"), ("cron-user", "twoway"), ("cron-root", "oneway"),
-                                              ("realtime", "twoway"))]
+              "tool": "rclone"} for t, m in (("manual", "oneway"), ("cron-user", "bisync"), ("cron-root", "oneway"),
+                                              ("realtime", "bisync"))]
     reps = [{"name": f"fp-sample-r{fs}", "fs": fs, "source": "tank/data" if fs == "zfs" else "/data", "target": "b/data",
              "host": "nas", "user": "alex", "keep": 7, "schedule": "daily"} for fs in ("zfs", "btrfs")]
     snaps = [{"name": f"fp-sample-n{fs}", "fs": fs, "target": "tank/data" if fs == "zfs" else "/data", "schedule": "hourly",

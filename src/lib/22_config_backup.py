@@ -1324,6 +1324,18 @@ def install_job_script_copy(data: bytes | None = None) -> tuple[bool, str]:
         return False, f"Couldn't copy the script to {CFGBAK_JOB_BIN}: {e.strerror or e}"
 
 
+def linger_note() -> str:
+    """For a job saved on your own timer: it runs only while you're logged in unless lingering is on — said when saving
+    (the Doctor warns too). A run missed meanwhile happens at your next login (Persistent=true)."""
+    try:
+        if not shutil.which("loginctl") or linger_enabled():
+            return ""
+    except Exception:
+        return ""
+    return ("\n\nℹ️ This runs only while you're logged in (a run missed meanwhile happens when you log in). To run it "
+            "even when you aren't, e.g. on a server: sudo loginctl enable-linger $USER")
+
+
 def linger_enabled() -> bool:
     user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
     rc, out = _run_quiet(["loginctl", "show-user", user, "-p", "Linger"], timeout=10)

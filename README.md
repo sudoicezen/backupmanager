@@ -544,6 +544,32 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.228
+
+Fixes from a power-cut and network-drop test in throw-away virtual machines: every kind of job was cut off
+mid-transfer by pulling the plug twice, and the network was dropped silently for 30 seconds, 5 minutes and 30
+minutes. **No data was lost or damaged anywhere**: every repository passed `restic check`, every sync matched its
+source, and ZFS replication resumed where it was cut off. Backups on timers caught up within 1–2 minutes of the
+restart. What it found:
+- **A lock left by a run that was cut off no longer blocks the clean-up.** Restic leaves a lock behind when a run is
+  killed. Your own backups then waited 10 minutes at every run, and imported Backrest plans failed to remove old
+  snapshots at every run, so the repository kept growing. Now each run removes such a lock on its own, but only when
+  *every* lock there was made on this computer and is clearly left over: made before this restart, its process gone,
+  or over 30 minutes old (a run still going renews its lock every 5 minutes). Another computer's lock is never
+  touched. Before, this only happened when no restic at all was running on the computer, and after a restart every
+  timer starts at once, so it never did.
+- **A sync no longer shows "⏳ running" after a power cut.** It shows "⏹ stopped before it finished" when the run
+  started before the restart or no process runs it any more; the next run picks it up.
+- **A silent network drop is noticed in about 3 minutes, not 15**, for restic over SFTP and for ZFS/Btrfs
+  replication (SSH keepalive, as rsync and Borg already had). Replication keeps its resume point, so the next run
+  carries on. Restic versions that don't know the option are left as they were.
+- **Saving a scheduled backup tells you when it only runs while you're logged in** (lingering off), with the one
+  command that changes it. Until now only the Doctor said so.
+- Settings format 31: your job files are written again once, so existing backups, Backrest plans and replications
+  get these fixes.
+- Still to come: scheduled syncs move from cron to systemd timers, so a sync missed during a power cut runs after it
+  (cron skipped it; see `docs/DECISIONS.md`), and a watchdog for jobs that stop making progress.
+
 ### 2026.12.10.227
 
 Backrest fixes, part 2 (from the import test campaign). Plans imported earlier keep working as they are; nothing in
@@ -634,36 +660,6 @@ weekly prune marker of their scripts changes (see the last point).
   (many SSDs and NVMe drives don't use one) — not the "idle" class, which a busy disk could starve for hours.
 - **A speed limit per sync** (MB/s, optional): leaves room on a slow upload line. Empty = none.
 - Settings format 28: sync scripts are written again once (asks for sudo for root ones).
-
-### 2026.12.10.223
-
-- **A new mirror's safety check is shown while it runs.** Before a new one-way sync is saved, a practice run (dry
-  run) works out what its first real run would copy and DELETE — that used to happen unseen (a line in the status
-  bar, a row in ⚡ Active Running Sync Jobs), so the new job seemed missing for minutes on a big folder. Now a box
-  says what's going on, counts what it finds as it goes, shows how long it's been running and has ⏹ Cancel
-  (nothing is saved, and you're told so); the row in ⚡ Active Running Sync Jobs says "👁 preview (dry run) —
-  nothing is changed". The old 10-minute limit on that check is gone (Cancel instead).
-- **Two jobs never write into the same folder at once.** A mirror and a copy into one folder, or a two-way sync and
-  another job on its folder, would overwrite each other's files part-way. Now the second waits for the first (at
-  most 60 minutes, then that run is skipped and its status says why). Reading the same folder at once isn't held
-  up. It's the same folder by name: a folder inside another, or one place reached by two names (a link, a second
-  mount), isn't covered. Root jobs and your own jobs each wait for their own kind (they keep their locks apart on purpose: a lock file
-  both could open would let one block the other at will).
-- **The space check counts what a sync's destination already holds.** A mirror to a place that already has the
-  files from earlier syncs was told "the first copy won't fit" (it compared the whole folder with the free space);
-  files already there aren't copied again, so now only what's missing has to fit.
-- Fixed before release (review): ⏹ Cancel pressed as the dry run ended still cancels; the box closes even when a menu
-  was open on top, and quitting the app stops its dry run; rsync's own exit code 13 isn't mistaken for "another job
-  was writing"; locks are always taken in one order; your sync locks are yours alone (another account on the
-  computer can't hold one to stop your syncs).
-- **Jobs on the same folder starting within 5 minutes:** saving a scheduled sync says so and offers a free minute —
-  or keep it as it is. Why a note and not a rule: running at once is safe (each 📸 run reads its own snapshot,
-  writers wait for each other) and a fixed gap wouldn't catch a long backup or a live sync anyway; it only loads
-  the same disk twice.
-- **Proven on real ZFS (CI):** two 📸 jobs on one dataset started 0, 1, 2 and 3 seconds apart, and the same job
-  overlapping itself — each reads exactly its own snapshot, neither stops the other, nothing is left behind.
-- Settings format 27: sync scripts are written again once (asks for sudo for root ones), so every job takes part
-  in the write lock.
 <!-- recent-changes:end -->
 
 ## License

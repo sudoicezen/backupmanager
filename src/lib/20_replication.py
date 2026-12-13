@@ -15,7 +15,10 @@ def rep_script(job: dict, user: str | None = None) -> str:
     key, known = rep_root_files(job)   # root's own copies: never a key or known_hosts file in your home folder
     ssh = ["ssh", "-i", str(key), "-p", str(job.get("port") or 22), "-o", "BatchMode=yes",
            "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=accept-new",
-           "-o", "IdentitiesOnly=yes", f"{job['user']}@{job['host']}"]
+           "-o", "IdentitiesOnly=yes",
+           # (a network that drops without closing the connection: noticed in ~3 minutes, not ~15 — the resume token
+           # is kept, so the next run carries on where this one stopped)
+           "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6", f"{job['user']}@{job['host']}"]
     rs = "sudo -n " if job.get("remote_sudo") else ""
     head = f"""#!/usr/bin/env bash
 # backupmanager: replicate {job['fs']} {job['source']} → {job['user']}@{job['host']}:{job['target']}

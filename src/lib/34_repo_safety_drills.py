@@ -116,12 +116,61 @@ def unlock_flag_path(kind: str, job: dict) -> Path:
     return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".unlock")
 
 
+# A restic lock is left over (power cut, reboot, a killed run) when it was made on THIS computer and: it's from before
+# this boot (its process number may since belong to something else), or its process is gone (/proc: unlike restic's
+# own signal test, another user's live restic isn't taken for gone), or it's over 30 minutes old (a run still going
+# renews its lock every 5 minutes). Another computer's lock is never counted as left over.
+RESTIC_LOCK_LEFT_PY = r"""
+import datetime, json, os, re, socket, sys, time
+j = json.load(sys.stdin)
+t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00")).timestamp()
+boot = 0
+for line in open("/proc/stat"):
+    if line.startswith("btime "):
+        boot = int(line.split()[1])
+try:
+    pid = int(j.get("pid") or 0)
+except (TypeError, ValueError):
+    pid = 0
+left = time.time() - t > 1800 or (boot and t < boot) or pid <= 0 or not os.path.exists("/proc/%d" % pid)
+sys.exit(0 if left and j.get("hostname") == socket.gethostname() else 1)
+"""
+
+
+def restic_locks_left_bash(restic_cmd: str = "restic") -> str:
+    """A bash test (a subshell): the repository has locks, and EVERY one is a leftover made here (RESTIC_LOCK_LEFT_PY).
+    Then `restic unlock` removes only those: there's no live lock for it to misjudge."""
+    return ("( ids=$(" + restic_cmd + " --no-lock list locks 2>/dev/null) && [ -n \"$ids\" ] && "
+            "command -v python3 >/dev/null 2>&1 || exit 1; for id in $ids; do " + restic_cmd +
+            " --no-lock cat lock \"$id\" 2>/dev/null | python3 -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) +
+            " || exit 1; done )")
+
+
+# restic over SFTP: ssh keepalive, so a network that drops without closing the connection is noticed in about
+# 3 minutes (30 s × 6), not after Linux gives up (~15 minutes, VM test 2026-12-13) — like rsync's and borg's ssh here.
+# Only when this restic knows sftp.args (older ones would refuse the option) and no sftp.command / sftp.args is set.
+SFTP_KEEPALIVE_OPT = "sftp.args=-o ServerAliveInterval=30 -o ServerAliveCountMax=6"
+SFTP_KEEPALIVE_BASH = """bm_sftp_ka() {   # does this restic know sftp.args? (asked once)
+    [ -n "${BM_SFTP_KA_OK:-}" ] || { if command restic options 2>/dev/null | grep -q 'sftp[.]args'; then BM_SFTP_KA_OK=1; else BM_SFTP_KA_OK=0; fi; }
+    [ "$BM_SFTP_KA_OK" = 1 ]
+}"""
+
+
+def sftp_keepalive_wanted(uri: str, flags: list[str] | None = None) -> bool:
+    """A restic repository reached over SFTP whose own flags don't already choose the ssh command or its arguments."""
+    return str(uri or "").startswith("sftp:") and not any("sftp.command" in f or "sftp.args" in f for f in flags or [])
+
+
 def stale_unlock_bash(flag: str, restic_cmd: str = "restic", indent: str = "", raw: bool = False) -> str:
-    """Remove stale restic locks when 'always unlock' is on for the job (flag file) or the app asks (BM_UNLOCK=1).
-    Stale = the process that made the lock is gone, or it's older than 30 minutes; locks in use are never touched."""
+    """Remove stale restic locks when 'always unlock' is on for the job (flag file) or the app asks (BM_UNLOCK=1) —
+    restic's own rule. Without that: only when every lock there is a leftover made on this computer
+    (restic_locks_left_bash), so a power cut never blocks every later clean-up. Locks in use are never touched."""
     flag = flag if raw else shlex.quote(flag)
     return (f'{indent}if [[ "${{BM_UNLOCK:-0}}" == 1 || -f {flag} ]]; then   # bm-stale-unlock\n'
             f'{indent}    echo "$(date): removing stale locks (restic unlock)…"\n'
+            f'{indent}    {restic_cmd} unlock 2>&1 | tail -n 3\n'
+            f'{indent}elif {restic_locks_left_bash(restic_cmd)}; then\n'
+            f'{indent}    echo "$(date): a lock left by a run that was stopped (power cut, restart) - removing it"\n'
             f'{indent}    {restic_cmd} unlock 2>&1 | tail -n 3\n'
             f'{indent}fi')
 

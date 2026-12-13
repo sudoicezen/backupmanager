@@ -135,7 +135,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         # (a read-only drive fails at "unable to create lock … permission denied" — that's not "locked")
         echo "not allowed to write or read there ($L)"
     elif L=$(_bm_pick 'already locked|repository is locked|lock.*(held|timeout)|Failed to create/acquire the lock'); [[ -n "$L" ]]; then
-        echo "locked by another run - it goes ahead next time ($L)"
+        echo "locked by another run - it goes ahead next time; a lock left by a stopped run is removed on its own ($L)"
     elif L=$(_bm_pick '(^|[^0-9])(401|403)([^0-9]|$)|unauthori[sz]ed|forbidden|access ?denied|invalid_grant|token (has )?(been )?(expired|revoked)|authentication failed|InvalidAccessKeyId|SignatureDoesNotMatch|bad_auth_token|expired_token'); [[ -n "$L" ]]; then
         echo "login rejected - it may have expired: reconnect the remote ($L)"
     elif L=$(_bm_pick 'connection refused|no route to host|timed out|could not resolve|no such host|network is unreachable|connection reset|i/o timeout|temporary failure in name resolution|host key verification failed'); [[ -n "$L" ]]; then
@@ -314,32 +314,18 @@ use_repo() {{
         set -a; . "${{ENV_FILES[$1]}}"; set +a
     fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+    # restic over SFTP: ssh keepalive, so a dropped network is noticed in about 3 minutes, not ~15
+    BM_KA=(); [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka && BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)})
 }}
+{SFTP_KEEPALIVE_BASH}
+BM_KA=()
+restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of this run: the keepalive above, if any)
 
 # Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
 # or the "does not exist" message on older versions). Any other failure (wrong password,
 # network down) must surface as an error instead of attempting 'restic init'.
-bm_locks_ours_and_old() {{
-    local id ids
-    ids=$(restic --no-lock list locks 2>/dev/null) || return 1
-    [[ -n "$ids" ]] && command -v python3 >/dev/null || return 1
-    for id in $ids; do
-        restic --no-lock cat lock "$id" 2>/dev/null | python3 -c '
-import datetime, json, re, socket, sys
-j = json.load(sys.stdin)
-t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00"))
-import os
-old = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() > 1800
-try:
-    os.kill(int(j.get("pid") or 0), 0)
-    gone = False
-except ProcessLookupError:
-    gone = True
-except (PermissionError, ValueError, OverflowError):
-    gone = False
-sys.exit(0 if (old or gone) and j.get("hostname") == socket.gethostname() else 1)' || return 1
-    done
-    return 0
+bm_locks_ours_and_old() {{   # every lock there is a leftover made on this computer (RESTIC_LOCK_LEFT_PY)
+    {restic_locks_left_bash('restic')}
 }}
 
 
@@ -519,11 +505,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         continue
     fi
     # a lock left by a run that was killed (power cut, reboot): older restic let it block every backup from then on.
-    # restic unlock removes STALE locks only (a run still going anywhere refreshes its lock) — and only when no
-    # restic runs on this computer at all (another user's or root's would look stale to it)
-    # (only when EVERY lock there was made by this computer, and its process is gone or it's over 30 minutes old — a
-    # run still going refreshes its lock every 5 — restic's own rule for a stale lock: never another computer's)
-    if [[ -n "$(restic --no-lock list locks 2>/dev/null | head -n 1)" ]] && ! pgrep -x restic >/dev/null && bm_locks_ours_and_old; then
+    # Only when EVERY lock there was made by this computer and is left over: from before this boot, its process gone,
+    # or over 30 minutes old (a run still going renews its lock every 5); never another computer's. (Checked per lock,
+    # not "no restic runs here": after a boot every timer starts at once, and that check skipped the clean-up.)
+    if bm_locks_ours_and_old; then
         UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi
     # (a copy into the SAME repository — one written two ways, /x and local:/x: its retention would then thin the first
@@ -683,10 +668,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             --keep-monthly "$(bm_k "$KM")" \\
             --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
-    # (only when no other restic runs on this computer: restic counts a lock as stale when it can't signal its
-    # process — another user's or root's restic, still working, would look stale too)
+    # (only when every lock there is a leftover made here: restic counts a lock as stale when it can't signal its
+    # process — another user's or root's restic, still working, would look stale to it)
     if (( PRUNE_RC != 0 )) && tail -n +"$PSEG" "$RUN_LOG" | grep -qiE 'already locked|repository is locked' && \\
-            ! pgrep -x restic >/dev/null; then
+            bm_locks_ours_and_old; then
         # a lock left by a run that was killed blocks every prune from now on (the repository just grows): only when
         # it's in the way, restic unlock removes STALE locks (a run that's still going keeps its lock) - then once more
         log_line "A lock is in the way of removing old snapshots - removing stale locks and trying again"
@@ -767,7 +752,7 @@ WantedBy=timers.target
         ok, out = run_systemctl_user("enable", "--now", timer_path.name)
         if not ok:
             return False, f"Saved script, but timer enable failed: {out}"
-        return True, f"Saved {script_path.name} & enabled timer ({schedule})" + _restic_too_old_note(job)
+        return True, f"Saved {script_path.name} & enabled timer ({schedule})" + _restic_too_old_note(job) + linger_note()
     else:
         run_systemctl_user("disable", "--now", timer_path.name)
         if timer_path.exists():

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.227"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.228"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -623,7 +623,9 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 30
+# Format 31 (2026.12.10.228): leftover restic locks (power cut, killed run) removed on their own; SSH keepalive for
+#   restic over SFTP and for replication.
+SETTINGS_FORMAT = 31
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -4221,7 +4223,7 @@ def br_script(job: dict) -> str:
        {('export RCLONE_CONFIG=' + q(br_rclone_conf(d))) if d.get('rclone_conf') else ':'}
        PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
        FLAGS=({' '.join(q(f) for f in br_split_flags(d.get('repo_flags')))})
-       TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
+{('       bm_sftp_ka && FLAGS+=(-o ' + q(SFTP_KEEPALIVE_OPT) + ')   # ssh keepalive: a dropped network noticed in ~3 minutes' + chr(10)) if sftp_keepalive_wanted(d.get('uri', ''), br_split_flags(d.get('repo_flags'))) else ''}       TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
        FIRST_TAG={q(br_forget_tag(d)) if d.get('tags') else '""'}
        EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []] + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
        BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
@@ -4291,6 +4293,7 @@ bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
+{SFTP_KEEPALIVE_BASH}
 use_dest() {{   # the repository, password and settings of destination N
   case "$1" in
 {chr(10).join(cases)}
@@ -11303,6 +11306,41 @@ def emptied_side_still_empty(job: dict) -> bool | None:
     return None if rc != 0 else not out.strip()
 
 
+def boot_time() -> float:
+    """When this computer started (the kernel's btime); 0 when unknown."""
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def _sync_run_gone(job: dict, started: float) -> bool:
+    """A "running" status whose run can't still be going: it started before this boot, or no process runs the job's
+    script (any user's: /proc/*/cmdline). Unsure (no script path known, /proc hidden) = still running."""
+    boot = boot_time()
+    if boot and started < boot - 5:
+        return True
+    script = str(job.get("script_path") or "")
+    if not script or time.time() - started < 60:    # (a run that just started may not show yet)
+        return False
+    seen = False
+    try:
+        for d in Path("/proc").iterdir():
+            if not d.name.isdigit():
+                continue
+            try:
+                cmd = (d / "cmdline").read_bytes()
+            except OSError:
+                continue
+            seen = True
+            if script.encode() in cmd.split(b"\0"):
+                return False
+    except OSError:
+        return False
+    return seen
 def sync_last_run(job: dict) -> str:
     """Human summary of the job's last run, from the status line its script writes."""
     try:
@@ -11313,6 +11351,9 @@ def sync_last_run(job: dict) -> str:
         return "— never run"
     age = time.time() - when_ts
     when = time.strftime("%H:%M:%S" if age < 86400 else "%b %d %H:%M", time.localtime(when_ts))
+    if state == "running" and _sync_run_gone(job, when_ts):
+        # (a power cut or a restart: the script never wrote its end — "running" would show until the next run)
+        return f"⏹ {when} · stopped before it finished (the computer restarted or the run was ended) — the next run picks it up"
     n = int(count) if count.isdigit() else 0
     files = "no changes" if n == 0 else f"{n} file{'s' if n != 1 else ''} changed"
     m = re.fullmatch(r"sides=(\d+),(\d+)", detail or "")
@@ -12723,7 +12764,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         # (a read-only drive fails at "unable to create lock … permission denied" — that's not "locked")
         echo "not allowed to write or read there ($L)"
     elif L=$(_bm_pick 'already locked|repository is locked|lock.*(held|timeout)|Failed to create/acquire the lock'); [[ -n "$L" ]]; then
-        echo "locked by another run - it goes ahead next time ($L)"
+        echo "locked by another run - it goes ahead next time; a lock left by a stopped run is removed on its own ($L)"
     elif L=$(_bm_pick '(^|[^0-9])(401|403)([^0-9]|$)|unauthori[sz]ed|forbidden|access ?denied|invalid_grant|token (has )?(been )?(expired|revoked)|authentication failed|InvalidAccessKeyId|SignatureDoesNotMatch|bad_auth_token|expired_token'); [[ -n "$L" ]]; then
         echo "login rejected - it may have expired: reconnect the remote ($L)"
     elif L=$(_bm_pick 'connection refused|no route to host|timed out|could not resolve|no such host|network is unreachable|connection reset|i/o timeout|temporary failure in name resolution|host key verification failed'); [[ -n "$L" ]]; then
@@ -12902,32 +12943,18 @@ use_repo() {{
         set -a; . "${{ENV_FILES[$1]}}"; set +a
     fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+    # restic over SFTP: ssh keepalive, so a dropped network is noticed in about 3 minutes, not ~15
+    BM_KA=(); [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka && BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)})
 }}
+{SFTP_KEEPALIVE_BASH}
+BM_KA=()
+restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of this run: the keepalive above, if any)
 
 # Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
 # or the "does not exist" message on older versions). Any other failure (wrong password,
 # network down) must surface as an error instead of attempting 'restic init'.
-bm_locks_ours_and_old() {{
-    local id ids
-    ids=$(restic --no-lock list locks 2>/dev/null) || return 1
-    [[ -n "$ids" ]] && command -v python3 >/dev/null || return 1
-    for id in $ids; do
-        restic --no-lock cat lock "$id" 2>/dev/null | python3 -c '
-import datetime, json, re, socket, sys
-j = json.load(sys.stdin)
-t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00"))
-import os
-old = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() > 1800
-try:
-    os.kill(int(j.get("pid") or 0), 0)
-    gone = False
-except ProcessLookupError:
-    gone = True
-except (PermissionError, ValueError, OverflowError):
-    gone = False
-sys.exit(0 if (old or gone) and j.get("hostname") == socket.gethostname() else 1)' || return 1
-    done
-    return 0
+bm_locks_ours_and_old() {{   # every lock there is a leftover made on this computer (RESTIC_LOCK_LEFT_PY)
+    {restic_locks_left_bash('restic')}
 }}
 
 
@@ -13107,11 +13134,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         continue
     fi
     # a lock left by a run that was killed (power cut, reboot): older restic let it block every backup from then on.
-    # restic unlock removes STALE locks only (a run still going anywhere refreshes its lock) — and only when no
-    # restic runs on this computer at all (another user's or root's would look stale to it)
-    # (only when EVERY lock there was made by this computer, and its process is gone or it's over 30 minutes old — a
-    # run still going refreshes its lock every 5 — restic's own rule for a stale lock: never another computer's)
-    if [[ -n "$(restic --no-lock list locks 2>/dev/null | head -n 1)" ]] && ! pgrep -x restic >/dev/null && bm_locks_ours_and_old; then
+    # Only when EVERY lock there was made by this computer and is left over: from before this boot, its process gone,
+    # or over 30 minutes old (a run still going renews its lock every 5); never another computer's. (Checked per lock,
+    # not "no restic runs here": after a boot every timer starts at once, and that check skipped the clean-up.)
+    if bm_locks_ours_and_old; then
         UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi
     # (a copy into the SAME repository — one written two ways, /x and local:/x: its retention would then thin the first
@@ -13271,10 +13297,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             --keep-monthly "$(bm_k "$KM")" \\
             --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
-    # (only when no other restic runs on this computer: restic counts a lock as stale when it can't signal its
-    # process — another user's or root's restic, still working, would look stale too)
+    # (only when every lock there is a leftover made here: restic counts a lock as stale when it can't signal its
+    # process — another user's or root's restic, still working, would look stale to it)
     if (( PRUNE_RC != 0 )) && tail -n +"$PSEG" "$RUN_LOG" | grep -qiE 'already locked|repository is locked' && \\
-            ! pgrep -x restic >/dev/null; then
+            bm_locks_ours_and_old; then
         # a lock left by a run that was killed blocks every prune from now on (the repository just grows): only when
         # it's in the way, restic unlock removes STALE locks (a run that's still going keeps its lock) - then once more
         log_line "A lock is in the way of removing old snapshots - removing stale locks and trying again"
@@ -13355,7 +13381,7 @@ WantedBy=timers.target
         ok, out = run_systemctl_user("enable", "--now", timer_path.name)
         if not ok:
             return False, f"Saved script, but timer enable failed: {out}"
-        return True, f"Saved {script_path.name} & enabled timer ({schedule})" + _restic_too_old_note(job)
+        return True, f"Saved {script_path.name} & enabled timer ({schedule})" + _restic_too_old_note(job) + linger_note()
     else:
         run_systemctl_user("disable", "--now", timer_path.name)
         if timer_path.exists():
@@ -17187,7 +17213,10 @@ def rep_script(job: dict, user: str | None = None) -> str:
     key, known = rep_root_files(job)   # root's own copies: never a key or known_hosts file in your home folder
     ssh = ["ssh", "-i", str(key), "-p", str(job.get("port") or 22), "-o", "BatchMode=yes",
            "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=accept-new",
-           "-o", "IdentitiesOnly=yes", f"{job['user']}@{job['host']}"]
+           "-o", "IdentitiesOnly=yes",
+           # (a network that drops without closing the connection: noticed in ~3 minutes, not ~15 — the resume token
+           # is kept, so the next run carries on where this one stopped)
+           "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6", f"{job['user']}@{job['host']}"]
     rs = "sudo -n " if job.get("remote_sudo") else ""
     head = f"""#!/usr/bin/env bash
 # backupmanager: replicate {job['fs']} {job['source']} → {job['user']}@{job['host']}:{job['target']}
@@ -19092,6 +19121,18 @@ def install_job_script_copy(data: bytes | None = None) -> tuple[bool, str]:
         return True, ""
     except OSError as e:
         return False, f"Couldn't copy the script to {CFGBAK_JOB_BIN}: {e.strerror or e}"
+
+
+def linger_note() -> str:
+    """For a job saved on your own timer: it runs only while you're logged in unless lingering is on — said when saving
+    (the Doctor warns too). A run missed meanwhile happens at your next login (Persistent=true)."""
+    try:
+        if not shutil.which("loginctl") or linger_enabled():
+            return ""
+    except Exception:
+        return ""
+    return ("\n\nℹ️ This runs only while you're logged in (a run missed meanwhile happens when you log in). To run it "
+            "even when you aren't, e.g. on a server: sudo loginctl enable-linger $USER")
 
 
 def linger_enabled() -> bool:
@@ -28225,12 +28266,61 @@ def unlock_flag_path(kind: str, job: dict) -> Path:
     return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".unlock")
 
 
+# A restic lock is left over (power cut, reboot, a killed run) when it was made on THIS computer and: it's from before
+# this boot (its process number may since belong to something else), or its process is gone (/proc: unlike restic's
+# own signal test, another user's live restic isn't taken for gone), or it's over 30 minutes old (a run still going
+# renews its lock every 5 minutes). Another computer's lock is never counted as left over.
+RESTIC_LOCK_LEFT_PY = r"""
+import datetime, json, os, re, socket, sys, time
+j = json.load(sys.stdin)
+t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00")).timestamp()
+boot = 0
+for line in open("/proc/stat"):
+    if line.startswith("btime "):
+        boot = int(line.split()[1])
+try:
+    pid = int(j.get("pid") or 0)
+except (TypeError, ValueError):
+    pid = 0
+left = time.time() - t > 1800 or (boot and t < boot) or pid <= 0 or not os.path.exists("/proc/%d" % pid)
+sys.exit(0 if left and j.get("hostname") == socket.gethostname() else 1)
+"""
+
+
+def restic_locks_left_bash(restic_cmd: str = "restic") -> str:
+    """A bash test (a subshell): the repository has locks, and EVERY one is a leftover made here (RESTIC_LOCK_LEFT_PY).
+    Then `restic unlock` removes only those: there's no live lock for it to misjudge."""
+    return ("( ids=$(" + restic_cmd + " --no-lock list locks 2>/dev/null) && [ -n \"$ids\" ] && "
+            "command -v python3 >/dev/null 2>&1 || exit 1; for id in $ids; do " + restic_cmd +
+            " --no-lock cat lock \"$id\" 2>/dev/null | python3 -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) +
+            " || exit 1; done )")
+
+
+# restic over SFTP: ssh keepalive, so a network that drops without closing the connection is noticed in about
+# 3 minutes (30 s × 6), not after Linux gives up (~15 minutes, VM test 2026-12-13) — like rsync's and borg's ssh here.
+# Only when this restic knows sftp.args (older ones would refuse the option) and no sftp.command / sftp.args is set.
+SFTP_KEEPALIVE_OPT = "sftp.args=-o ServerAliveInterval=30 -o ServerAliveCountMax=6"
+SFTP_KEEPALIVE_BASH = """bm_sftp_ka() {   # does this restic know sftp.args? (asked once)
+    [ -n "${BM_SFTP_KA_OK:-}" ] || { if command restic options 2>/dev/null | grep -q 'sftp[.]args'; then BM_SFTP_KA_OK=1; else BM_SFTP_KA_OK=0; fi; }
+    [ "$BM_SFTP_KA_OK" = 1 ]
+}"""
+
+
+def sftp_keepalive_wanted(uri: str, flags: list[str] | None = None) -> bool:
+    """A restic repository reached over SFTP whose own flags don't already choose the ssh command or its arguments."""
+    return str(uri or "").startswith("sftp:") and not any("sftp.command" in f or "sftp.args" in f for f in flags or [])
+
+
 def stale_unlock_bash(flag: str, restic_cmd: str = "restic", indent: str = "", raw: bool = False) -> str:
-    """Remove stale restic locks when 'always unlock' is on for the job (flag file) or the app asks (BM_UNLOCK=1).
-    Stale = the process that made the lock is gone, or it's older than 30 minutes; locks in use are never touched."""
+    """Remove stale restic locks when 'always unlock' is on for the job (flag file) or the app asks (BM_UNLOCK=1) —
+    restic's own rule. Without that: only when every lock there is a leftover made on this computer
+    (restic_locks_left_bash), so a power cut never blocks every later clean-up. Locks in use are never touched."""
     flag = flag if raw else shlex.quote(flag)
     return (f'{indent}if [[ "${{BM_UNLOCK:-0}}" == 1 || -f {flag} ]]; then   # bm-stale-unlock\n'
             f'{indent}    echo "$(date): removing stale locks (restic unlock)…"\n'
+            f'{indent}    {restic_cmd} unlock 2>&1 | tail -n 3\n'
+            f'{indent}elif {restic_locks_left_bash(restic_cmd)}; then\n'
+            f'{indent}    echo "$(date): a lock left by a run that was stopped (power cut, restart) - removing it"\n'
             f'{indent}    {restic_cmd} unlock 2>&1 | tail -n 3\n'
             f'{indent}fi')
 

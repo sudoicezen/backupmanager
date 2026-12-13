@@ -947,7 +947,9 @@
                         continue
                     free, total = dest_space(p)
                     dests.append((p, free, total, remote_type(bare) if is_rclone_remote(bare) else ""))
-                sev, text = size_check(kind, m, dests)
+                # (a sync to a place that already holds earlier copies: those aren't copied again)
+                have = {p: b for p in places if kind == "sync" and (b := dest_existing_bytes(p))}
+                sev, text = size_check(kind, m, dests, have)
             except Exception as e:  # noqa: BLE001 — only a heads-up: never take the app down
                 sev, text = "ok", f"(couldn't measure it: {e})"
             self.call_from_thread(show, sev, text)

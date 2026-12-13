@@ -4,6 +4,36 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.223
+
+- **A new mirror's safety check is shown while it runs.** Before a new one-way sync is saved, a practice run (dry
+  run) works out what its first real run would copy and DELETE — that used to happen unseen (a line in the status
+  bar, a row in ⚡ Active Running Sync Jobs), so the new job seemed missing for minutes on a big folder. Now a box
+  says what's going on, counts what it finds as it goes, shows how long it's been running and has ⏹ Cancel
+  (nothing is saved, and you're told so); the row in ⚡ Active Running Sync Jobs says "👁 preview (dry run) —
+  nothing is changed". The old 10-minute limit on that check is gone (Cancel instead).
+- **Two jobs never write into the same folder at once.** A mirror and a copy into one folder, or a two-way sync and
+  another job on its folder, would overwrite each other's files part-way. Now the second waits for the first (at
+  most 60 minutes, then that run is skipped and its status says why). Reading the same folder at once isn't held
+  up. It's the same folder by name: a folder inside another, or one place reached by two names (a link, a second
+  mount), isn't covered. Root jobs and your own jobs each wait for their own kind (they keep their locks apart on purpose: a lock file
+  both could open would let one block the other at will).
+- **The space check counts what a sync's destination already holds.** A mirror to a place that already has the
+  files from earlier syncs was told "the first copy won't fit" (it compared the whole folder with the free space);
+  files already there aren't copied again, so now only what's missing has to fit.
+- Fixed before release (review): ⏹ Cancel pressed as the dry run ended still cancels; the box closes even when a menu
+  was open on top, and quitting the app stops its dry run; rsync's own exit code 13 isn't mistaken for "another job
+  was writing"; locks are always taken in one order; your sync locks are yours alone (another account on the
+  computer can't hold one to stop your syncs).
+- **Jobs on the same folder starting within 5 minutes:** saving a scheduled sync says so and offers a free minute —
+  or keep it as it is. Why a note and not a rule: running at once is safe (each 📸 run reads its own snapshot,
+  writers wait for each other) and a fixed gap wouldn't catch a long backup or a live sync anyway; it only loads
+  the same disk twice.
+- **Proven on real ZFS (CI):** two 📸 jobs on one dataset started 0, 1, 2 and 3 seconds apart, and the same job
+  overlapping itself — each reads exactly its own snapshot, neither stops the other, nothing is left behind.
+- Settings format 27: sync scripts are written again once (asks for sudo for root ones), so every job takes part
+  in the write lock.
+
 ### 2026.12.10.222
 
 - **📤 Put your key on a computer you can't log in to yet.** A server that only accepts keys can't receive yours

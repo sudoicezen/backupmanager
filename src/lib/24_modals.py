@@ -853,8 +853,19 @@ class WorkingModal(ModalScreen[None]):
         self._tick()
 
     def close(self) -> None:
+        self._done = True
         if self.is_attached and self.app.screen is self:
             self.dismiss(None)
+        # (something else is open on top — the command palette, a menu, help: closed as soon as it's back on top)
+
+    def on_screen_resume(self) -> None:
+        if getattr(self, "_done", False):
+            self.dismiss(None)
+
+    def on_unmount(self) -> None:
+        # (the app closing while it runs: the work is stopped too — never left running behind a closed app)
+        if not getattr(self, "_done", False) and self.on_cancel:
+            self.on_cancel()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "wm-cancel":

@@ -139,6 +139,8 @@ fi
 
 umask 022
 mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
+# (your own runs' locks: yours alone — another account on this computer can't hold one to stop your syncs)
+[[ "@@ROOT_RUN@@" == 1 ]] || chmod 700 "$LOCK_DIR" 2>/dev/null
 # (run by root: its logs name every file it copied or deleted, maybe in folders other users may not see — a folder of
 # this user's own: root's, readable by this user's group only; new logs take that group)
 if [[ "@@ROOT_RUN@@" == 1 && $EUID -eq 0 ]]; then
@@ -463,6 +465,31 @@ is_remote() { [[ "$1" =~ ^[^/:]+: ]]; }
 # The recorded .sync marker must be on BOTH sides before anything runs.
 marker_word() { case "$1" in 1) echo "no .sync marker" ;; 2) echo ".sync marker LOST" ;; 3) echo ".sync marker REPLACED" ;; 4) echo "couldn't check the .sync marker" ;; *) echo "ok" ;; esac; }
 
+# Two jobs never write into the same place at once (a mirror and a copy into one folder, a two-way sync and another
+# job on its folder: each would overwrite the other's files part-way). The second waits for the first — at most
+# WRITE_WAIT minutes, then this run is skipped and the status says why. Reading the same folder at once is fine.
+WRITE_WAIT=@@WRITE_WAIT@@
+bm_write_locks() {
+    local P H fd
+    local -a W=("${DEST%/}")
+    [[ "$SYNC_MODE" == bisync ]] && W+=("${SOURCE%/}")
+    while IFS= read -r P; do
+        [[ -n "$P" ]] || continue
+        H=$(printf '%s' "$P" | sha256sum | cut -c1-16)
+        lock_file "$LOCK_DIR/write_$H.lock"
+        exec {fd}>>"$LOCK_DIR/write_$H.lock"
+        if ! flock -n "$fd"; then
+            log_msg "WAITING: another job is writing into $P - this one goes on when it's done (at most $WRITE_WAIT min)"
+            if ! flock -w $(( WRITE_WAIT * 60 )) "$fd"; then
+                log_msg "SKIPPED $SOURCE -> $DEST: another job was still writing into $P after $WRITE_WAIT min"
+                echo "Skipped: another job was still writing into $P after $WRITE_WAIT min" >&2
+                return 1
+            fi
+            log_msg "  went on: nothing else is writing into $P now"
+        fi
+    done < <(printf '%s\n' "${W[@]}" | LC_ALL=C sort -u)   # (one order for every job, whatever its language)
+}
+
 # A global limit on rclone processes shared by every sync job (MAX_CONCURRENT_JOBS slots).
 acquire_slot() {
     local i
@@ -588,6 +615,7 @@ sync_worker() {
             echo "Already running: an earlier run of $SOURCE -> $DEST is still going (see Active Running Sync Jobs)" >&2
             exit 4
         }
+        bm_write_locks || exit 13
         acquire_slot
         if [[ "$SYNC_MODE" == bisync && "$SYNC_TOOL" != rsync ]]; then
             if [[ $EUID -eq 0 && "$DEST" == /* && "$(stat -c %u "$DEST" 2>/dev/null)" != 0 ]] && \
@@ -1060,7 +1088,7 @@ sync_worker() {
 
 # rclone / rsync exit 3 and 4 (directory or file not found, …) are failures — not this script's own 3 (skipped:
 # no .sync marker), 4 (busy) and 12 (another computer syncing with the shared folder): moved out of their way
-tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 || $c -eq 12 ]]; then c=$((c + 100)); fi; exit "$c"; }
+tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 || $c -eq 12 || $c -eq 13 ]]; then c=$((c + 100)); fi; exit "$c"; }
 
 COUNT_FILE=""
 run_job() {
@@ -1111,6 +1139,7 @@ run_job() {
         3) set_status skipped "${N:-0}" "${SKIP_WHY:-no .sync marker in Path 2}" ;;
         4) set_status busy 0 "an earlier run was still going" ;;
         12) set_status busy 0 "another computer was syncing with the shared folder - tried again next time" ;;
+        13) set_status skipped 0 "another job was still writing into the same place after $WRITE_WAIT min - tried again next time" ;;
         *) set_status error "${N:-0}" "exit code $RC" ;;
     esac
     return $RC
@@ -2075,6 +2104,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
+        "WRITE_WAIT": str(max(1, int(state.get("sync_write_wait_min", 60)))),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
                                    for x in [job.get("source", "")] + sync_dests(job) if str(x).startswith("/"))
@@ -2742,3 +2772,119 @@ def migrate_legacy_sync_setup(state: dict) -> list[str]:
     return notes
 
 
+
+
+# ── Two jobs on one folder, scheduled within minutes of each other (owner, 2026-12-12) ──
+SCHEDULE_GAP_MIN = 5
+
+
+def cron_day_minutes(expr: str) -> set[int] | None:
+    """The minutes of the day a cron schedule runs at (its days of the week / month left aside). None: can't tell."""
+    expr = (expr or "").strip()
+    macros = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0",
+              "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *"}
+    f = macros.get(expr, expr).split()
+    if len(f) != 5:
+        return None
+    mins, hours = _cron_field_values(f[0], 0, 59), _cron_field_values(f[1], 0, 23)
+    return {h * 60 + m for h in hours for m in mins} if mins and hours else None
+
+
+def oncalendar_day_minutes(cal: str) -> set[int] | None:
+    """The minutes of the day a systemd OnCalendar runs at — the shapes backup plans use (hourly, daily, weekly,
+    '*-*-* 02:00:00', '*-*-* 00/6:00:00', 'Mon *-*-* 03:30', lists '02,14:00'). None: can't tell."""
+    cal = (cal or "").strip()
+    simple = {"minutely": None, "hourly": "*:00", "daily": "00:00", "weekly": "00:00", "monthly": "00:00",
+              "yearly": "00:00", "annually": "00:00", "quarterly": "00:00", "semiannually": "00:00"}
+    if cal in simple:
+        if simple[cal] is None:
+            return set(range(1440))
+        cal = simple[cal]
+    t = cal.split()[-1] if cal else ""
+    parts = t.split(":")
+    if len(parts) < 2:
+        return None
+
+    def vals(f: str, hi: int) -> list[int] | None:
+        out = set()
+        for x in f.split(","):
+            if x == "*":
+                out |= set(range(hi + 1))
+            elif "/" in x:
+                a, _, s = x.partition("/")
+                if not (s.isdigit() and int(s) > 0 and (a.isdigit() or a == "*")):
+                    return None
+                out |= set(range(0 if a == "*" else int(a), hi + 1, int(s)))
+            elif ".." in x:
+                a, _, b = x.partition("..")
+                if not (a.isdigit() and b.isdigit()):
+                    return None
+                out |= set(range(int(a), int(b) + 1))
+            elif x.isdigit() and int(x) <= hi:
+                out.add(int(x))
+            else:
+                return None
+        return sorted(out)
+    hours, mins = vals(parts[0], 23), vals(parts[1], 59)
+    return {h * 60 + m for h in hours for m in mins} if hours and mins else None
+
+
+def _minutes_apart(a: set[int], b: set[int]) -> int:
+    return min(min(abs(x - y), 1440 - abs(x - y)) for x in a for y in b)
+
+
+def _job_folders(kind: str, j: dict) -> set[str]:
+    """The folders on this computer a job reads or writes."""
+    if kind == "sync":
+        locs = [j.get("source", "")] + sync_dests(j)
+    else:
+        locs = []
+        for d in br_dests(j):
+            locs += [m.get("host", "") for m in d.get("maps") or []]
+            if d.get("real_paths"):
+                locs += br_live_paths(d)
+    return {str(x).rstrip("/") or "/" for x in locs if str(x).startswith("/")}
+
+
+def _shares_folder(a: set[str], b: set[str]) -> bool:
+    return any(x == y or x.startswith(y + "/") or y.startswith(x + "/") for x in a for y in b)
+
+
+def schedule_neighbours(state: dict, job: dict, kind: str = "sync") -> list[tuple[str, int]]:
+    """Other scheduled jobs on the same folders (or one inside the other) that start within SCHEDULE_GAP_MIN
+    minutes of this one: (their name, minutes apart). Running at once is safe (each has its own snapshot; writers
+    wait for each other) — it only doubles the load on that disk, and a writer waits."""
+    def times_of(k: str, j: dict) -> set[int] | None:
+        return cron_day_minutes(j.get("schedule", "")) if k == "sync" else oncalendar_day_minutes(j.get("schedule", ""))
+    mine = times_of(kind, job) if kind != "sync" or (job.get("trigger") or "").startswith("cron-") else None
+    if not mine:
+        return []
+    folders = _job_folders(kind, job)
+    out = []
+    others = [("sync", j) for j in state.get("syncs", [])] + [("plan", j) for j in state.get("backrest_jobs", [])]
+    for k, o in others:
+        if (k, o.get("id") or o.get("plan_id")) == (kind, job.get("id") or job.get("plan_id")):
+            continue
+        if k == "sync" and (not (o.get("trigger") or "").startswith("cron-") or o.get("paused")):
+            continue
+        times = times_of(k, o)
+        if not times or not _shares_folder(folders, _job_folders(k, o)):
+            continue
+        gap = _minutes_apart(mine, times)
+        if gap < SCHEDULE_GAP_MIN:
+            out.append((("sync " if k == "sync" else "backup plan ") + (o.get("label") or o.get("id") or
+                                                                        o.get("name") or "?"), gap))
+    return out
+
+
+def schedule_shifted(state: dict, job: dict, kind: str = "sync") -> str | None:
+    """The same schedule moved to a minute at least SCHEDULE_GAP_MIN away from its neighbours (only a schedule whose
+    minute is a plain number, like '0 * * * *'), or None."""
+    f = (job.get("schedule") or "").split()
+    if len(f) != 5 or not f[0].isdigit():
+        return None
+    for step in range(SCHEDULE_GAP_MIN, 60, SCHEDULE_GAP_MIN):
+        cand = " ".join([str((int(f[0]) + step) % 60)] + f[1:])
+        if not schedule_neighbours(state, {**job, "schedule": cand}, kind):
+            return cand
+    return None

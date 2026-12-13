@@ -155,6 +155,22 @@
             if plain:
                 self._crypt_ask_new_sync(res, plain)
                 return
+        # (another scheduled job on the same folder starts within minutes: a gentle note with a free time — safe
+        # either way: each has its own snapshot, and writers wait for each other — it only doubles the disk's load)
+        if not res.get("_gap_ok"):
+            near = schedule_neighbours(self.state, {**(existing or {}), **res})
+            if near:
+                again = (lambda r: self._save_sync_job({**r, "_gap_ok": True}, existing))
+                moved = schedule_shifted(self.state, {**(existing or {}), **res})
+                lines = "\n".join(f"  • {n} — {g} min apart" if g else f"  • {n} — at the same minute" for n, g in near)
+                self._menu_fns(
+                    f"⏱ Starts within {SCHEDULE_GAP_MIN} minutes of another job on the same folders:\n{lines}\n"
+                    "That's safe (each reads its own snapshot; two jobs writing into one place wait for each other), "
+                    "but both load the same disk at once, and a writer may wait. Spread them out?",
+                    ([(f"⏱ Move this one to '{moved}' (suggested)", lambda: again({**res, "schedule": moved}))]
+                     if moved else []) +
+                    [("Keep the schedule as it is", lambda: again(res))])
+                return
         # (first, before any other question — nothing has been asked or changed yet, so going on asks each once)
         if not res.get("_unsafe_ok"):   # (looked at off the screen's thread: a share can be slow; the flag is
             # carried through the dry run's own return here, removed just before saving)
@@ -249,6 +265,7 @@
                 return
             places_ok_now = True
         res.pop("_unsafe_ok", None)
+        res.pop("_gap_ok", None)
         res.pop("_root_ok", None)
         res.pop("_crypt_asked", None)
         if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":
@@ -403,6 +420,9 @@
             copies, deletes, errs = 0, [], []
             dests = sync_dests(res)
             for n, d in enumerate(dests, 1):
+                if state["cancelled"]:
+                    self.call_from_thread(stopped)
+                    return
                 out_lines = []
                 rc = 1
                 try:      # (rclone says what it would do on stderr — read as it comes, so the box can show it)
@@ -441,6 +461,9 @@
             self._save_sync_job({**res, "_previewed": True}, existing)
 
         def ask(copies: int, deletes: list[str], errs: list[str]) -> None:
+            if state["cancelled"]:          # (Cancel pressed as the last dry run ended: still cancelled)
+                stopped()
+                return
             box.close()
             self.set_status("")
             if errs:

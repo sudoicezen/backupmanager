@@ -10054,3 +10054,73 @@ async def test_sync_preview_shows_its_progress_and_cancels(bm, tmp_path, monkeyp
                 break
         assert not isinstance(app.screen, bm.WorkingModal) and not saved
         assert "NOT saved" in str(app.query_one("#status-bar").render()) if app.query("#status-bar") else True
+
+
+def test_two_jobs_never_write_into_one_place_at_once(tmp_path):
+    """Owner, 2026-12-12 (jobs close together): two jobs writing into the same folder would overwrite each other's
+    files part-way. The script's write lock — run for real: the second waits for the first, then goes on; when the
+    wait is over its limit it's skipped and says why; a two-way sync locks both its sides; reading isn't locked."""
+    import subprocess
+    t = BM.render_sync_script({"syncs": []}, {"id": "w1", "label": "w1", "source": "/a", "dest": "/b", "mode": "oneway",
+                                                "trigger": "manual"})
+    fns = t[t.index("lock_file() {"):t.index("\n}\n", t.index("lock_file() {")) + 3] + \
+        t[t.index("bm_write_locks() {"):t.index("\n}\n", t.index("bm_write_locks() {")) + 3]
+    assert "bm_write_locks || exit 13" in t and "WRITE_WAIT=60" in t
+    pre = f'LOCK_DIR="{tmp_path}"; ROOT_RUN=0; log_msg() {{ echo "$*" >> "{tmp_path}/log"; }}\n' + fns
+    holder = pre + 'SYNC_MODE=sync; SOURCE=/x; DEST=/shared/; WRITE_WAIT=1\n( bm_write_locks && { echo A-start; sleep 2; echo A-end; } )'
+    waiter = pre + 'SYNC_MODE=sync; SOURCE=/y; DEST=/shared; WRITE_WAIT=1\nsleep 0.5; ( bm_write_locks && echo B-start )'
+    out = tmp_path / "order"
+    a = subprocess.Popen(["bash", "-c", holder], stdout=open(out, "a"))
+    b = subprocess.Popen(["bash", "-c", waiter], stdout=open(out, "a"))
+    a.wait(20), b.wait(20)
+    assert out.read_text().split() == ["A-start", "A-end", "B-start"]      # (waited, then went on)
+    assert "WAITING: another job is writing into /shared" in (tmp_path / "log").read_text()
+    # over the limit: skipped, with the reason; a two-way sync takes its source too
+    a = subprocess.Popen(["bash", "-c", holder.replace("sleep 2", "sleep 3")])
+    r = subprocess.run(["bash", "-c", pre + "SYNC_MODE=bisync; SOURCE=/shared; DEST=/other; WRITE_WAIT=0\n"
+                        "sleep 0.5; bm_write_locks; echo rc=$?"], capture_output=True, text=True, timeout=20)
+    a.wait(20)
+    assert "rc=1" in r.stdout and "still writing into /shared" in r.stderr
+
+
+def test_jobs_on_one_folder_scheduled_close_together_get_a_note():
+    """Owner, 2026-12-12: two jobs on the same folder starting within 5 minutes — a note when saving (safe either
+    way; it only loads the disk twice), with a free time offered. Other folders, live syncs, paused ones: no note."""
+    s1 = {"id": "s1", "label": "photos-to-nas", "source": "/srv/photos", "dest": "nas:photos", "trigger": "cron-user",
+          "schedule": "0 * * * *"}
+    plan = {"plan_id": "p", "name": "photos", "schedule": "*-*-* 00/1:02:00", "uri": "/r",
+            "maps": [{"host": "/srv/photos/2024", "snap": "/p"}]}
+    state = {"syncs": [s1], "backrest_jobs": [plan]}
+    new = {"id": "s2", "label": "photos-copy", "source": "/srv/photos", "dest": "/mnt/usb/photos",
+           "trigger": "cron-root", "schedule": "3 * * * *"}
+    near = dict(BM.schedule_neighbours(state, new))
+    assert near == {"sync photos-to-nas": 3, "backup plan photos": 1}
+    moved = BM.schedule_shifted(state, new)
+    assert moved and not BM.schedule_neighbours(state, {**new, "schedule": moved})
+    assert BM.cron_day_minutes(moved) and moved.split()[1:] == ["*", "*", "*", "*"]
+    assert not BM.schedule_neighbours(state, {**new, "source": "/srv/music"})          # (another folder)
+    assert not BM.schedule_neighbours(state, {**new, "trigger": "realtime"})           # (live: no time)
+    assert not BM.schedule_neighbours({"syncs": [{**s1, "paused": True}], "backrest_jobs": []}, new)
+    assert BM.schedule_shifted(state, {**new, "schedule": "*/5 * * * *"}) is None      # (not a plain minute)
+    # (review of .223) plans keep systemd OnCalendar times, not cron
+    assert BM.oncalendar_day_minutes("daily") == {0}
+    assert BM.oncalendar_day_minutes("*-*-* 02:30:00") == {150}
+    assert BM.oncalendar_day_minutes("*-*-* 00/6:00:00") == {0, 360, 720, 1080}
+    assert BM.oncalendar_day_minutes("Mon *-*-* 03,15:30") == {210, 930}
+    assert len(BM.oncalendar_day_minutes("hourly")) == 24 and BM.oncalendar_day_minutes("garbage") is None
+
+
+
+def test_space_check_counts_what_a_sync_destination_already_holds(tmp_path):
+    """Owner, 2026-12-12: a mirror to a Seafile library that already held 26 TB from earlier syncs was told "only 6.4
+    TB free — the first copy (26 TB) won't fit". Files already there aren't copied again: only what's missing needs
+    room."""
+    d = tmp_path / "dest"
+    d.mkdir()
+    (d / "movie.mkv").write_bytes(b"x" * 5000)
+    assert BM.dest_existing_bytes(str(d)) == 5000 and BM.dest_existing_bytes(str(tmp_path / "nope")) is None
+    m = {"bytes": 26_000, "files": 10, "changed_bytes": 0, "changed_files": 0}
+    sev, text = BM.size_check("sync", m, [("seafile:movies", 6_400, 10_000, "seafile")], {"seafile:movies": 25_000})
+    assert sev == "ok" and "still to copy" in text and "won't fit" not in text
+    sev, text = BM.size_check("sync", m, [("seafile:movies", 6_400, 100_000, "seafile")])
+    assert sev == "warn" and "won't fit" in text                       # (nothing known there: as before)

@@ -672,10 +672,27 @@ def measure_tree(paths: list[str], skip: list[str] | None = None, budget: float 
     return out
 
 
-def size_check(kind: str, m: dict, dests: list[tuple[str, int | None, int | None, str]]) -> tuple[str, str]:
+def dest_existing_bytes(place: str, timeout: int = 90) -> int | None:
+    """How much is already in a sync's destination folder (from earlier copies): those files aren't copied again, so
+    they need no more space. None: couldn't tell (not there yet, too slow, can't be listed)."""
+    if is_rclone_remote(place) or is_ssh_location(place):
+        rc, out = _run_quiet(["rclone", "size", "--json", place], timeout=timeout)
+        try:
+            return int(json.loads(out)["bytes"]) if rc == 0 else None
+        except (ValueError, KeyError, TypeError):
+            return None
+    if not os.path.isdir(place):
+        return None
+    m = measure_tree([place], [])
+    return None if m.get("partial") else m["bytes"]
+
+
+def size_check(kind: str, m: dict, dests: list[tuple[str, int | None, int | None, str]],
+               existing: dict | None = None) -> tuple[str, str]:
     """What to tell you about a job's size before it runs: ('ok' | 'warn', text). dests: (place, free, total,
     rclone type or ''). Backups with single copies (restic, Borg, Kopia) store changes only; tar and syncs copy
-    whole files."""
+    whole files. existing: a sync's place → bytes already there (earlier copies: not copied again)."""
+    existing = existing or {}
     at_least = "at least " if m.get("partial") else ""
     per_day = m["changed_bytes"] / 7
     lines = [f"📏 {at_least}{human_size(m['bytes'])} in {m['files']:,} files; about {human_size(per_day)} a day changes "
@@ -683,6 +700,12 @@ def size_check(kind: str, m: dict, dests: list[tuple[str, int | None, int | None
     sev = "ok"
     first = m["bytes"]
     for place, free, total, rtype in dests:
+        first = m["bytes"]
+        have = existing.get(place)
+        if have:          # (already there from earlier copies: not copied again — only what's missing needs room)
+            first = max(0, m["bytes"] - have)
+            lines.append(f"ℹ️ {place}: {human_size(have)} is there already (earlier copies) — about "
+                         f"{at_least}{human_size(first)} still to copy.")
         if free is not None:
             left = free - first
             pct = (left / total * 100) if total else None

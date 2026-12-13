@@ -77,6 +77,12 @@ to run or restore their backups.
    twice got the newer commit). No GitHub release pages (the owner's choice: CHANGELOG.md is the notes).
 5. Keep the practice lab (exercises, `@@MENU:view-…@@` tokens) and demo mode in step with menu/feature changes.
 
+## Design decisions record
+
+- `docs/DECISIONS.md`: why non-obvious choices were made and what they mean for existing users (newest first). Add an
+  entry when the owner settles a trade-off; keep it in step when the change ships. First entry: scheduled syncs move
+  to systemd timers, not cron (2026-12-13); existing cron syncs are moved only when the user chooses it.
+
 ## Settings format and the bridge (decided 2026-12-10)
 
 - `state.json` carries `settings_format` (`SETTINGS_FORMAT` in `src/lib/01_paths_state.py`). 2026.12.10.130 is the

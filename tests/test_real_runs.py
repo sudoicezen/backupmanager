@@ -779,7 +779,19 @@ def test_restic_unlocks_only_its_own_old_locks(tmp_path):
     me = socket.gethostname()
     assert ok(me, 45)                       # (this computer's, 45 minutes old: stale for sure)
     assert ok(me, 5)                        # (fresh, but its process is gone: stale — restic's own rule)
-    assert not ok(me, 5, pid=os.getpid())   # (fresh and its process still runs: a live lock — never)
+    # (fresh and its process is still a restic: a live lock — never; .228: a number since reused by another program
+    # doesn't count as alive)
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    shutil.copy("/bin/sleep", live_dir / "restic")
+    live = subprocess.Popen([str(live_dir / "restic"), "30"])
+    try:
+        assert not ok(me, 5, pid=live.pid)
+        assert ok(me, 45, pid=live.pid)     # (over 30 minutes old: a run still going renews its lock every 5)
+    finally:
+        live.kill()
+        live.wait()
+    assert ok(me, 5, pid=os.getpid())       # (its number now belongs to something that isn't restic)
     assert not ok("other-computer", 45)     # (another computer's: never)
 
 

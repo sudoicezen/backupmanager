@@ -315,7 +315,8 @@ use_repo() {{
     fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
     # restic over SFTP: ssh keepalive, so a dropped network is noticed in about 3 minutes, not ~15
-    BM_KA=(); [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka && BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)})
+    BM_KA=()
+    if [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka; then BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)}); fi
 }}
 {SFTP_KEEPALIVE_BASH}
 BM_KA=()

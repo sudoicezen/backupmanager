@@ -76,13 +76,16 @@ restart every timer starts at once, so that was never true.
 
 ### What it means
 
-- A lock is counted as left over only when it was made on this computer and was made before this restart, or its
-  process is gone (looked up in `/proc`, so another user's live run counts as alive), or it's over 30 minutes old (a
-  run still going renews its lock every 5 minutes). Only when **every** lock there passes does the run call
-  `restic unlock`, which removes stale locks only.
+- A lock is counted as left over only when it was made on this computer and: it's over 30 minutes old (a run still
+  going renews its lock every 5 minutes), or its process is no longer a running restic and it was made before this
+  restart, or no restic runs on this computer at all. A restic in a container shows other process numbers, so while
+  any restic runs, a lock from after this restart is left alone. Only when **every** lock there passes does the run
+  call `restic unlock`, which removes stale locks only.
+- Never while another user's restic runs (restic can't signal it and would count its lock as stale), and nothing
+  when the system hides other users' processes (`hidepid`).
 - Turning on "always unlock" still works as before (restic's own rule).
 - Left: a second or so between the check and the unlock in which another user's restic could start on the same
-  repository. Sharing one repository between your jobs and root's is rare, and the next run would simply wait.
+  repository. Sharing one repository between your jobs and root's is rare, and that run would simply start again.
 - Needs `python3` on the computer to read the locks; without it, nothing is removed (as before).
 
 ### When to look at this again

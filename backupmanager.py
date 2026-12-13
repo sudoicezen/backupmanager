@@ -11317,30 +11317,48 @@ def boot_time() -> float:
     return 0.0
 
 
+_PROC_ARGS_CACHE: list = [0.0, None]
+
+
+def _proc_args() -> set[bytes] | None:
+    """Every argument of every process we can see (one walk of /proc, reused for 2 seconds: the Last Run column asks
+    every 2 seconds for each sync). None = can't tell (/proc hides other users' processes: hidepid)."""
+    now = time.monotonic()
+    if _PROC_ARGS_CACHE[1] is not None and now - _PROC_ARGS_CACHE[0] < 2:
+        return _PROC_ARGS_CACHE[1]
+    try:
+        with open("/proc/1/cmdline", "rb"):      # (hidepid=1 shows the folders but not what's in them)
+            pass
+    except OSError:
+        return None
+    try:
+        out: set[bytes] = set()
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open(f"/proc/{d}/cmdline", "rb") as f:
+                        out.update(f.read().split(b"\0"))
+                except OSError:
+                    pass
+    except OSError:
+        return None
+    _PROC_ARGS_CACHE[:] = [now, out]
+    return out
+
+
 def _sync_run_gone(job: dict, started: float) -> bool:
     """A "running" status whose run can't still be going: it started before this boot, or no process runs the job's
-    script (any user's: /proc/*/cmdline). Unsure (no script path known, /proc hidden) = still running."""
+    script (any user's: /proc/*/cmdline). Unsure (no script path known, /proc hides others' processes) = running."""
     boot = boot_time()
-    if boot and started < boot - 5:
+    if boot and started < boot - 60:
         return True
     script = str(job.get("script_path") or "")
     if not script or time.time() - started < 60:    # (a run that just started may not show yet)
         return False
-    seen = False
-    try:
-        for d in Path("/proc").iterdir():
-            if not d.name.isdigit():
-                continue
-            try:
-                cmd = (d / "cmdline").read_bytes()
-            except OSError:
-                continue
-            seen = True
-            if script.encode() in cmd.split(b"\0"):
-                return False
-    except OSError:
-        return False
-    return seen
+    args = _proc_args()
+    return args is not None and script.encode() not in args
+
+
 def sync_last_run(job: dict) -> str:
     """Human summary of the job's last run, from the status line its script writes."""
     try:
@@ -12944,7 +12962,8 @@ use_repo() {{
     fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
     # restic over SFTP: ssh keepalive, so a dropped network is noticed in about 3 minutes, not ~15
-    BM_KA=(); [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka && BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)})
+    BM_KA=()
+    if [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka; then BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)}); fi
 }}
 {SFTP_KEEPALIVE_BASH}
 BM_KA=()
@@ -13608,7 +13627,7 @@ WantedBy=timers.target
         ok, out = run_systemctl_user("enable", "--now", timer_path.name)
         if not ok:
             return False, f"Saved {script_path.name}, but timer enable failed: {out}"
-        return True, f"Saved {script_path.name} & enabled timer ({schedule})"
+        return True, f"Saved {script_path.name} & enabled timer ({schedule})" + linger_note()
     run_systemctl_user("disable", "--now", timer_path.name)
     if timer_path.exists():
         timer_path.unlink()
@@ -28205,13 +28224,13 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
                   else '    if false; then',
                   '        BM_UNLOCKED="$RESTIC_REPOSITORY"',
                   '        log_line "Removing stale locks on $RESTIC_REPOSITORY (restic unlock)…"',
-                  '        command restic $BM_RESTIC_FLAGS unlock >>"${RUN_LOG:-/dev/null}" 2>&1',
+                  '        command restic $BM_RESTIC_FLAGS ${BM_KA[@]+"${BM_KA[@]}"} unlock >>"${RUN_LOG:-/dev/null}" 2>&1',
                   '    fi',
-                  '    command restic $BM_RESTIC_FLAGS "$@"',
+                  '    command restic $BM_RESTIC_FLAGS ${BM_KA[@]+"${BM_KA[@]}"} "$@"',
                   '}']
     if kind == "backrest":
         if up or down:
-            lines.append('restic() { command restic $BM_RESTIC_FLAGS "$@"; }')
+            lines.append('restic() { command restic $BM_RESTIC_FLAGS ${BM_KA[@]+"${BM_KA[@]}"} "$@"; }')
         # always unlock: the plan's script unlocks each destination itself, just before backing it up
         # (the .unlock flag file) — this file is sourced once, with only the first destination loaded
     if kind == "borg" and (up or unlock):
@@ -28266,24 +28285,51 @@ def unlock_flag_path(kind: str, job: dict) -> Path:
     return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".unlock")
 
 
-# A restic lock is left over (power cut, reboot, a killed run) when it was made on THIS computer and: it's from before
-# this boot (its process number may since belong to something else), or its process is gone (/proc: unlike restic's
-# own signal test, another user's live restic isn't taken for gone), or it's over 30 minutes old (a run still going
-# renews its lock every 5 minutes). Another computer's lock is never counted as left over.
+# A restic lock is left over (power cut, reboot, a killed run) when it was made on THIS computer and: it's over 30
+# minutes old (a run still going renews its lock every 5 minutes), or its process is no restic any more and it was made
+# before this boot or no restic runs here at all (a restic in a container shows other process numbers to us). Never
+# another computer's; never while another user's restic runs (restic unlock can't signal it and would take its lock for
+# stale); nothing when /proc hides other processes. (Review of .228: containers, clock steps at boot, hidepid.)
 RESTIC_LOCK_LEFT_PY = r"""
 import datetime, json, os, re, socket, sys, time
 j = json.load(sys.stdin)
+if j.get("hostname") != socket.gethostname():
+    sys.exit(1)                                        # another computer's lock: never
 t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00")).timestamp()
-boot = 0
-for line in open("/proc/stat"):
-    if line.startswith("btime "):
-        boot = int(line.split()[1])
+if time.time() - t > 1800:
+    sys.exit(0)                                        # restic's own rule: a live run renews its lock every 5 minutes
+try:
+    open("/proc/1/comm").read()
+except OSError:
+    sys.exit(1)                                        # processes hidden from us (hidepid): can't tell
+me = os.getuid()
+others = False                                         # a restic running anywhere here (containers too)
+for d in os.listdir("/proc"):
+    if d.isdigit() and int(d) != os.getpid():
+        try:
+            if open("/proc/%s/comm" % d).read().strip() == "restic":
+                others = True
+                if me != 0 and os.stat("/proc/" + d).st_uid != me:
+                    sys.exit(1)                        # another user's restic: restic unlock could take it for stale
+        except OSError:
+            pass
 try:
     pid = int(j.get("pid") or 0)
 except (TypeError, ValueError):
     pid = 0
-left = time.time() - t > 1800 or (boot and t < boot) or pid <= 0 or not os.path.exists("/proc/%d" % pid)
-sys.exit(0 if left and j.get("hostname") == socket.gethostname() else 1)
+try:
+    alive = pid > 0 and open("/proc/%d/comm" % pid).read().strip() == "restic"
+except OSError:
+    alive = False
+if alive:
+    sys.exit(1)                                        # its process is still a restic: live
+boot = 0
+for line in open("/proc/stat"):
+    if line.startswith("btime "):
+        boot = int(line.split()[1])
+# made before this boot (with a minute's margin; a process number since reused doesn't count) — or its process is
+# gone and no restic runs here at all (a restic in a container has other process numbers: then it's left alone)
+sys.exit(0 if (boot and t < boot - 60) or not others else 1)
 """
 
 
@@ -28291,9 +28337,10 @@ def restic_locks_left_bash(restic_cmd: str = "restic") -> str:
     """A bash test (a subshell): the repository has locks, and EVERY one is a leftover made here (RESTIC_LOCK_LEFT_PY).
     Then `restic unlock` removes only those: there's no live lock for it to misjudge."""
     return ("( ids=$(" + restic_cmd + " --no-lock list locks 2>/dev/null) && [ -n \"$ids\" ] && "
-            "command -v python3 >/dev/null 2>&1 || exit 1; for id in $ids; do " + restic_cmd +
-            " --no-lock cat lock \"$id\" 2>/dev/null | python3 -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) +
-            " || exit 1; done )")
+            "command -v python3 >/dev/null 2>&1 || exit 1; for id in $ids; do j=$(" + restic_cmd +
+            " --no-lock cat lock \"$id\" 2>/dev/null) || exit 1; "
+            # (read first: a restic still writing into the pipe would count as "a restic is running")
+            "printf '%s' \"$j\" | python3 -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) + " || exit 1; done )")
 
 
 # restic over SFTP: ssh keepalive, so a network that drops without closing the connection is noticed in about
@@ -28320,7 +28367,7 @@ def stale_unlock_bash(flag: str, restic_cmd: str = "restic", indent: str = "", r
             f'{indent}    echo "$(date): removing stale locks (restic unlock)…"\n'
             f'{indent}    {restic_cmd} unlock 2>&1 | tail -n 3\n'
             f'{indent}elif {restic_locks_left_bash(restic_cmd)}; then\n'
-            f'{indent}    echo "$(date): a lock left by a run that was stopped (power cut, restart) - removing it"\n'
+            f'{indent}    echo "$(date): a lock looks left over from a run that was stopped (power cut, restart) - removing stale locks"\n'
             f'{indent}    {restic_cmd} unlock 2>&1 | tail -n 3\n'
             f'{indent}fi')
 

@@ -2826,30 +2826,48 @@ def boot_time() -> float:
     return 0.0
 
 
+_PROC_ARGS_CACHE: list = [0.0, None]
+
+
+def _proc_args() -> set[bytes] | None:
+    """Every argument of every process we can see (one walk of /proc, reused for 2 seconds: the Last Run column asks
+    every 2 seconds for each sync). None = can't tell (/proc hides other users' processes: hidepid)."""
+    now = time.monotonic()
+    if _PROC_ARGS_CACHE[1] is not None and now - _PROC_ARGS_CACHE[0] < 2:
+        return _PROC_ARGS_CACHE[1]
+    try:
+        with open("/proc/1/cmdline", "rb"):      # (hidepid=1 shows the folders but not what's in them)
+            pass
+    except OSError:
+        return None
+    try:
+        out: set[bytes] = set()
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open(f"/proc/{d}/cmdline", "rb") as f:
+                        out.update(f.read().split(b"\0"))
+                except OSError:
+                    pass
+    except OSError:
+        return None
+    _PROC_ARGS_CACHE[:] = [now, out]
+    return out
+
+
 def _sync_run_gone(job: dict, started: float) -> bool:
     """A "running" status whose run can't still be going: it started before this boot, or no process runs the job's
-    script (any user's: /proc/*/cmdline). Unsure (no script path known, /proc hidden) = still running."""
+    script (any user's: /proc/*/cmdline). Unsure (no script path known, /proc hides others' processes) = running."""
     boot = boot_time()
-    if boot and started < boot - 5:
+    if boot and started < boot - 60:
         return True
     script = str(job.get("script_path") or "")
     if not script or time.time() - started < 60:    # (a run that just started may not show yet)
         return False
-    seen = False
-    try:
-        for d in Path("/proc").iterdir():
-            if not d.name.isdigit():
-                continue
-            try:
-                cmd = (d / "cmdline").read_bytes()
-            except OSError:
-                continue
-            seen = True
-            if script.encode() in cmd.split(b"\0"):
-                return False
-    except OSError:
-        return False
-    return seen
+    args = _proc_args()
+    return args is not None and script.encode() not in args
+
+
 def sync_last_run(job: dict) -> str:
     """Human summary of the job's last run, from the status line its script writes."""
     try:

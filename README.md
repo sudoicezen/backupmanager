@@ -554,16 +554,17 @@ restart. What it found:
 - **A lock left by a run that was cut off no longer blocks the clean-up.** Restic leaves a lock behind when a run is
   killed. Your own backups then waited 10 minutes at every run, and imported Backrest plans failed to remove old
   snapshots at every run, so the repository kept growing. Now each run removes such a lock on its own, but only when
-  *every* lock there was made on this computer and is clearly left over: made before this restart, its process gone,
-  or over 30 minutes old (a run still going renews its lock every 5 minutes). Another computer's lock is never
-  touched. Before, this only happened when no restic at all was running on the computer, and after a restart every
-  timer starts at once, so it never did.
+  *every* lock there was made on this computer and is clearly left over: over 30 minutes old (a run still going renews
+  its lock every 5 minutes), or no longer held by a running restic and made before this restart (or no restic runs
+  here at all). Another computer's lock is never touched, nor anything while another user's restic runs, a restic in a
+  container could be using it, or the system hides other processes. Before, this only happened when no restic at all
+  was running on the computer, and after a restart every timer starts at once, so it never did.
 - **A sync no longer shows "⏳ running" after a power cut.** It shows "⏹ stopped before it finished" when the run
   started before the restart or no process runs it any more; the next run picks it up.
 - **A silent network drop is noticed in about 3 minutes, not 15**, for restic over SFTP and for ZFS/Btrfs
   replication (SSH keepalive, as rsync and Borg already had). Replication keeps its resume point, so the next run
   carries on. Restic versions that don't know the option are left as they were.
-- **Saving a scheduled backup tells you when it only runs while you're logged in** (lingering off), with the one
+- **Saving a scheduled backup (restic, Borg, Kopia, tar) tells you when it only runs while you're logged in** (lingering off), with the one
   command that changes it. Until now only the Doctor said so.
 - Settings format 31: your job files are written again once, so existing backups, Backrest plans and replications
   get these fixes.

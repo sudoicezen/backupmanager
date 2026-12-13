@@ -189,7 +189,7 @@ WantedBy=timers.target
         ok, out = run_systemctl_user("enable", "--now", timer_path.name)
         if not ok:
             return False, f"Saved {script_path.name}, but timer enable failed: {out}"
-        return True, f"Saved {script_path.name} & enabled timer ({schedule})"
+        return True, f"Saved {script_path.name} & enabled timer ({schedule})" + linger_note()
     run_systemctl_user("disable", "--now", timer_path.name)
     if timer_path.exists():
         timer_path.unlink()

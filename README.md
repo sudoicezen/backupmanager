@@ -4,6 +4,42 @@
 
 ![backupmanager's home screen](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/01-home.svg)
 
+## A server is only as good as its backups
+
+Disks wear out. Updates go wrong. A mistyped command deletes the wrong folder, ransomware encrypts everything it can
+reach, and a laptop gets left on a train. None of that is rare. What decides whether it's a bad afternoon or a lost
+ten years of photos is one question: **is there a recent copy you can actually get back?**
+
+Most people mean to set that up properly and never quite do, because it's fiddly, and because a backup that silently
+stopped working looks exactly like one that works. backupmanager exists to close that gap.
+
+## Ten reasons to use it
+
+| | What it does | Why it matters |
+|---|---|---|
+| 🧭 | **Guides you from one screen.** You say what to protect and where to keep it; it sets up the rest. | Backups that are easy to start are backups that actually get made. |
+| 🔐 | **Encrypted backups with history.** Dated copies (last 7 days, 4 weeks, 6 months…) on a USB drive, another computer, a NAS or about 60 cloud services. | A copy of yesterday doesn't help if the file broke last week. History does. |
+| ♻️ | **Gets files back easily.** Browse any backup like a folder, search all of them by name, put back one file or everything. | A backup you can't restore isn't a backup. |
+| ✅ | **Proves your backups work.** Restore drills, and an "am I protected?" scorecard. | Most people find out their backups were broken on the day they need them. |
+| 🛡️ | **Guards against ransomware and big mistakes.** Checks whether your backups could be deleted from this computer, and holds a sync instead of copying a mass deletion or mass change to the other side. | The copy you fall back on mustn't be damaged by the same thing that damaged the original. |
+| 🔔 | **Tells you when something fails.** Alerts by Discord, email, ntfy, Gotify or webhooks; they keep working without the app open. | A silent failure is the most dangerous kind. |
+| 🔓 | **No lock-in.** Everything it sets up is an ordinary script, timer or settings line, run by trusted free tools (restic, Borg, Kopia, rclone, ZFS). | Your backups keep running, and stay restorable, even if you remove backupmanager. |
+| ⚠️ | **Safe by default.** Anything that could erase asks for a typed confirmation, mirrors have a deletion limit, and two syncs never write into the same folder at once. | You stay in control without being one wrong keypress from a disaster. |
+| 📸 | **Snapshots on ZFS and Btrfs.** Instant restore points you can roll back to, copied to a second machine; on ZFS, backups and syncs can read from a snapshot so files that change mid-copy are saved at one moment. | Undo a bad update in seconds; back up running apps without stopping them for long. |
+| 🖧 | **Looks after the whole setup.** Secure key logins to your other computers, disk health warnings, and a restore kit that rebuilds a computer's jobs after a failure. | Recovering from a dead disk is a checklist, not a weekend of guesswork. |
+
+## Is it right for you?
+
+An honest fit check, so you don't spend an evening finding out:
+
+| A good fit if… | Probably not the right tool if… |
+|---|---|
+| You run Linux with systemd: a desktop, a laptop or a home server. | You're on Windows, macOS, a BSD or a Linux without systemd. |
+| You want backups done properly but don't want to learn every tool's options first. | You want a point-and-click window or a web page: this runs in the terminal (keyboard and mouse both work). |
+| You're comfortable in a terminal, or want to become so, and like seeing what runs. | You manage a fleet of servers for a company: a configuration-management tool suits that better. |
+| One person uses the computer (the usual home setup). | Several people each set up their own jobs on the same computer. |
+| You'd like to keep full control: plain files, no account, no subscription. | You want someone else to hold and manage your backups for you. |
+
 ## What is it?
 
 backupmanager helps you keep copies of the things that matter — your photos, documents, projects, the data of the

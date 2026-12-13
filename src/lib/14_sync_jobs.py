@@ -2888,3 +2888,40 @@ def schedule_shifted(state: dict, job: dict, kind: str = "sync") -> str | None:
         if not schedule_neighbours(state, {**job, "schedule": cand}, kind):
             return cand
     return None
+
+
+def remote_sync_checks(job: dict) -> dict:
+    """Before a sync is saved, what its remote sides can't do (looked at for real, ≤ ~1 min):
+    'blind': remotes that keep neither modification times nor checksums (Seafile, many WebDAV servers) — an edit
+    that keeps a file's size is never noticed there; 'moves': WebDAV places where a test file couldn't be moved
+    (a proxy in front dropping the port: every overwrite, rename and delete then fails)."""
+    out = {"blind": [], "moves": []}
+    if not shutil.which("rclone"):
+        return out
+    seen = set()
+    for loc in [job.get("source", "")] + sync_dests(job):
+        if not is_rclone_remote(loc):
+            continue
+        name = split_remote_spec(loc)[0]
+        if name not in seen:
+            seen.add(name)
+            lim = remote_compare_limits(loc)
+            if not lim["modtime"] and not lim["hash"]:
+                out["blind"].append(f"{name} ({remote_type(loc) or '?'})")
+        if remote_type(loc) == "webdav":
+            probe = f"{loc.rstrip('/')}/.backupmanager-probe-{secrets.token_hex(4)}"
+            try:
+                if subprocess.run(["rclone", "lsf", "--max-depth", "1", loc], capture_output=True,
+                                  timeout=30).returncode != 0:
+                    continue          # (not there yet: the first run makes it)
+                if subprocess.run(["rclone", "touch", probe], capture_output=True, timeout=30).returncode != 0:
+                    continue
+                r = subprocess.run(["rclone", "moveto", probe, probe + "-moved"], capture_output=True, text=True,
+                                   timeout=30)
+                if r.returncode != 0:
+                    out["moves"].append(f"{loc}: {((r.stderr or '').strip().splitlines() or ['?'])[-1][-160:]}")
+                for p in (probe, probe + "-moved"):
+                    subprocess.run(["rclone", "deletefile", p], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    return out

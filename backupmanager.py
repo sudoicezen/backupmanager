@@ -11253,6 +11253,43 @@ def schedule_shifted(state: dict, job: dict, kind: str = "sync") -> str | None:
         if not schedule_neighbours(state, {**job, "schedule": cand}, kind):
             return cand
     return None
+
+
+def remote_sync_checks(job: dict) -> dict:
+    """Before a sync is saved, what its remote sides can't do (looked at for real, ≤ ~1 min):
+    'blind': remotes that keep neither modification times nor checksums (Seafile, many WebDAV servers) — an edit
+    that keeps a file's size is never noticed there; 'moves': WebDAV places where a test file couldn't be moved
+    (a proxy in front dropping the port: every overwrite, rename and delete then fails)."""
+    out = {"blind": [], "moves": []}
+    if not shutil.which("rclone"):
+        return out
+    seen = set()
+    for loc in [job.get("source", "")] + sync_dests(job):
+        if not is_rclone_remote(loc):
+            continue
+        name = split_remote_spec(loc)[0]
+        if name not in seen:
+            seen.add(name)
+            lim = remote_compare_limits(loc)
+            if not lim["modtime"] and not lim["hash"]:
+                out["blind"].append(f"{name} ({remote_type(loc) or '?'})")
+        if remote_type(loc) == "webdav":
+            probe = f"{loc.rstrip('/')}/.backupmanager-probe-{secrets.token_hex(4)}"
+            try:
+                if subprocess.run(["rclone", "lsf", "--max-depth", "1", loc], capture_output=True,
+                                  timeout=30).returncode != 0:
+                    continue          # (not there yet: the first run makes it)
+                if subprocess.run(["rclone", "touch", probe], capture_output=True, timeout=30).returncode != 0:
+                    continue
+                r = subprocess.run(["rclone", "moveto", probe, probe + "-moved"], capture_output=True, text=True,
+                                   timeout=30)
+                if r.returncode != 0:
+                    out["moves"].append(f"{loc}: {((r.stderr or '').strip().splitlines() or ['?'])[-1][-160:]}")
+                for p in (probe, probe + "-moved"):
+                    subprocess.run(["rclone", "deletefile", p], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    return out
 # --- .sync MARKER IDENTITY ---
 # Every .sync marker carries a random id, and backupmanager records ("pins") that id per location
 # in CONFIG_DIR/sync-markers/. Syncs and backups only run when the marker that's there is the one
@@ -40258,6 +40295,45 @@ class BackupManagerApp(App):
                      if moved else []) +
                     [("Keep the schedule as it is", lambda: again(res))])
                 return
+        # (what its remote sides can't do — looked at for real: an edit that keeps the size, unseen; WebDAV moves)
+        # (asked when it's new, or its places or mode changed — not at every edit)
+        changed_where = existing is None or existing.get("source") != res.get("source") or \
+            set(sync_dests(existing)) != set(sync_dests(res)) or existing.get("mode") != res.get("mode")
+        if not res.get("_cmp_ok") and changed_where and \
+                any(is_rclone_remote(x) for x in [res.get("source", "")] + sync_dests(res)):
+            def checked(found: dict) -> None:
+                self.set_status("")
+                again = (lambda r: self._save_sync_job({**r, "_cmp_ok": True}, existing))
+                two = res.get("mode") == "bisync"
+                parts = []
+                if found["moves"]:
+                    parts.append("⚠️ Moving a test file failed on:\n  " + "\n  ".join(found["moves"]) + "\n\nThere, "
+                                 "every overwrite, rename and delete would fail too (often a proxy in front of the "
+                                 "server dropping its port number). Fix that first — or use the server's own rclone "
+                                 "type (Seafile: 'seafile', not WebDAV).")
+                if found["blind"] and not (two and res.get("download_hash")):
+                    parts.append(
+                        "These keep neither file times nor checksums:\n  " + "\n  ".join(found["blind"]) + "\n\n"
+                        "So a file edited without changing its size is never noticed there — fine for photos and "
+                        "movies (edited files change size), not for documents or databases."
+                        + ("\n\nTwo-way: an edit like that is lost silently, and 'newer wins' can't apply. Safer: "
+                           "compare files by checksum (each run reads every file on both sides — slow on big "
+                           "folders), or a one-way sync." if two else ""))
+                if not parts:
+                    again(res)
+                    return
+                if two and found["blind"] and not res.get("download_hash"):
+                    self._menu_fns("⚠️ " + "\n\n".join(parts), [
+                        ("🔍 Turn on 'compare files by checksum' and save", lambda: again({**res, "download_hash": True})),
+                        ("Save without it (I agree: same-size edits can be lost)…",
+                         lambda: self._confirm("⚠️ Two-way without file times or checksums", "\n\n".join(parts),
+                                               "Save it anyway", lambda: again(res), "error"))])
+                    return
+                self._confirm("⚠️ What the other side can't do", "\n\n".join(parts), "Save anyway",
+                              lambda: again(res), "error" if found["moves"] else "warning")
+            self._in_background(lambda: remote_sync_checks({**(existing or {}), **res}), checked,
+                                "⏳ Checking what the remote side can do…")
+            return
         # (first, before any other question — nothing has been asked or changed yet, so going on asks each once)
         if not res.get("_unsafe_ok"):   # (looked at off the screen's thread: a share can be slow; the flag is
             # carried through the dry run's own return here, removed just before saving)
@@ -40353,6 +40429,7 @@ class BackupManagerApp(App):
             places_ok_now = True
         res.pop("_unsafe_ok", None)
         res.pop("_gap_ok", None)
+        res.pop("_cmp_ok", None)
         res.pop("_root_ok", None)
         res.pop("_crypt_asked", None)
         if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":

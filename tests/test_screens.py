@@ -10124,3 +10124,29 @@ def test_space_check_counts_what_a_sync_destination_already_holds(tmp_path):
     assert sev == "ok" and "still to copy" in text and "won't fit" not in text
     sev, text = BM.size_check("sync", m, [("seafile:movies", 6_400, 100_000, "seafile")])
     assert sev == "warn" and "won't fit" in text                       # (nothing known there: as before)
+
+
+def test_remote_sync_checks_find_blind_remotes_and_broken_webdav_moves(monkeypatch):
+    """Sync fixes (Seafile test, 2026-12-12): Seafile — native or WebDAV — keeps neither file times nor checksums
+    (an edit that keeps a file's size is never noticed); a WebDAV server behind a proxy that drops the port fails
+    every move (so every overwrite, rename and delete). Both found before the job is saved; the probe file is removed."""
+    import json as _j
+    import subprocess as sp
+    calls = []
+
+    def fake_run(cmd, *a, **k):
+        calls.append(cmd)
+        if cmd[:3] == ["rclone", "backend", "features"]:
+            return sp.CompletedProcess(cmd, 0, _j.dumps({"Precision": 3153600000000000000, "Hashes": []}), "")
+        if cmd[:2] == ["rclone", "moveto"]:
+            return sp.CompletedProcess(cmd, 1, "", "ERROR : 502 Bad Gateway")
+        return sp.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(BM.subprocess, "run", fake_run)
+    monkeypatch.setattr(BM.shutil, "which", lambda x: "/usr/bin/" + x)
+    monkeypatch.setattr(BM, "remote_type", lambda loc: "webdav" if loc.startswith("dav:") else "seafile")
+    monkeypatch.setattr(BM, "is_rclone_remote", lambda loc: ":" in loc and not loc.startswith("/"))
+    found = BM.remote_sync_checks({"source": "/srv/movies", "dest": "dav:movies,sf:movies", "mode": "oneway"})
+    assert [x.split()[0].rstrip(":") for x in found["blind"]] == ["dav", "sf"]
+    assert found["moves"] and "502" in found["moves"][0]
+    assert any(c[:2] == ["rclone", "deletefile"] and "probe" in c[2] for c in calls)   # (the test file goes)
+    assert not BM.remote_sync_checks({"source": "/a", "dest": "/b"})["blind"]          # (local: nothing to check)

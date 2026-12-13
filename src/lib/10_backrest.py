@@ -394,7 +394,8 @@ def br_script(job: dict) -> str:
                   '        ' + ('$VIEWRUN ' if job.get("snap_view") else '') + 'restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
-                  '        unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
+                  '        ' + ('${BM_VIEW_NS:+nsenter -t "$BM_VIEW_NS" -m --} ' if job.get("snap_view") else '') +
+                  'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
                   '    fi')
     where = ", ".join(br_live_paths(job) if real else (job.get("paths") or []))
     view_start = view_end = ""
@@ -425,8 +426,7 @@ def br_script(job: dict) -> str:
                       'fi')
         view_end = ('\nif [[ -n "${BM_VIEW_TAG:-}" ]]; then bm_view_end\n'
                     '    if [[ -n "${_BM_VIEW_PREV:-}" ]]; then trap -- "$_BM_VIEW_PREV" EXIT; else trap - EXIT; fi\nfi')
-    view_inner = ('    if [ -n "${BM_VIEW_TAG:-}" ]; then bm_view_mounts || exit 97; fi   # (from a snapshot: shown before '
-                  'the folders)\n') if job.get("snap_view") else ""
+    view_inner = ""   # (from a snapshot: --inner starts inside the run's one view — its mounts come along)
     return f"""#!/usr/bin/env bash
 # backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
 # Same repository, password, host name and tags as Backrest, and the same snapshot paths: the real

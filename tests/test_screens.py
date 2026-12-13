@@ -9632,7 +9632,10 @@ def test_backrest_plan_from_a_snapshot_script_and_doctor(monkeypatch):
         # sleep) wait for the end of the backup)
         assert ".after" not in after[:after.index("else")]
         # (both ways are in every script: a plan's merged destinations may read real folders or container paths)
-        assert "$VIEWRUN restic" in t and "bm_view_mounts || exit 97" in t
+        assert "$VIEWRUN restic" in t and '${BM_VIEW_NS:+nsenter -t "$BM_VIEW_NS" -m --} unshare' in t
+        # (owner's sync, exit 97 on one of three destinations: the snapshots are mounted ONCE per run, in one view
+        # every command enters — never again inside --inner)
+        assert "nsenter -t \"$BM_VIEW_NS\" -m -- \"$@\"" in t and "bm_view_mounts || exit 97" not in t
         # (the snapshot comes AFTER the pre-backup steps: a database dump is in it)
         assert t.index("bm_view_start bm-view") > t.index(".pre.sh")
     monkeypatch.setattr(BM, "snapview_problem", lambda live, dests: None)

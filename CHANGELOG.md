@@ -4,6 +4,18 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.219
+
+- **Fixed: a 📸 sync to several destinations could stop with exit 97 on one of them.** A sync's destinations run at
+  the same time, and each copy mounted the snapshot in a private view of its own; two mounts of one snapshot at the
+  same moment collided, so one destination stopped with "couldn't show the snapshot — nothing was backed up" (the
+  others synced fine). Nothing was lost; that destination just wasn't updated that run. Now the snapshots are mounted
+  once per run, in one private view that every destination and check enters (`nsenter`). Backrest plans use the same
+  single view. If even that view can't be set up, the run backs up the live files and the alert says why, instead of
+  stopping. A run that's killed leaves its view behind; the next run ends it with the leftover snapshot.
+- Tested for real in CI: a root sync to three destinations at once, with rclone and with rsync, all from the snapshot.
+  (The first test had one destination, which is why this slipped through.)
+
 ### 2026.12.10.218
 
 - **Docker: stacks run by a manager (Dockhand, Dockge, Portainer…) are found in their real folders.** A manager that

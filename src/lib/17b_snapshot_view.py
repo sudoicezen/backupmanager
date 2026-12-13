@@ -59,6 +59,7 @@ _bm_view_start() {
         # (a run of this job that's still going — a manual run next to the timer's — keeps its snapshot: the name
         # ends in its process number)
         kill -0 "${OLD##*-}" 2>/dev/null && continue
+        pkill -f "bm-view-hold:${OLD#*@}" 2>/dev/null && sleep 0.5    # (its view, left by a killed run, holds it)
         zfs destroy "$OLD" 2>/dev/null && echo "    removed a leftover snapshot: $OLD" >&2
     done < <(zfs list -H -t snapshot -o name 2>/dev/null | grep -F "@$TAG-")
     BM_VIEW_TAG="$TAG-$(date +%Y%m%d-%H%M%S)-$BASHPID"   # (this very process: a run still going keeps its snapshot)
@@ -81,6 +82,7 @@ _bm_view_start() {
             BM_VIEW_TAG=""; return 1; }
     done
     export BM_VIEW_TAG BM_VIEW_LIST BM_VIEW_STAGE BM_VIEW_NOTE
+    BM_VIEW_NS=""
     return 0
 }
 
@@ -88,10 +90,37 @@ _bm_view_start() {
 # usual path, parents first. Not one mount fails quietly: then nothing runs (never a backup of the live or of
 # half-shown folders).
 bm_view_start() {
-    _bm_view_start "$@" && return 0
+    _bm_view_start "$@" && _bm_view_hold && return 0
+    [[ -n "${BM_VIEW_TAG:-}" && -f "${BM_VIEW_LIST:-}" ]] && bm_view_end >/dev/null 2>&1   # (taken, not shown: removed)
     rm -f "${BM_VIEW_LIST:-}"; BM_VIEW_LIST=""; BM_VIEW_TAG=""
     [[ -d "${BM_VIEW_STAGE:-}" ]] && rm -rf --one-file-system -- "$BM_VIEW_STAGE"; BM_VIEW_STAGE=""
     return 1
+}
+
+# ONE private view for the whole run: a process holds a private mount namespace where every snapshot is mounted once;
+# every command of the run (each destination's copy, its checks) enters that same view. (Each command mounting the
+# snapshots in a view of its own made two mounts of one snapshot collide when a sync's destinations ran at once.)
+_bm_view_hold() {
+    local i ME
+    ME=$(readlink /proc/self/ns/mnt)
+    unshare --mount --propagation private -- bash -c 'exec -a "bm-view-hold:$1" sleep 2147483647' _ "$BM_VIEW_TAG" &
+    BM_VIEW_NS=$!
+    for i in $(seq 1 50); do
+        [[ "$(readlink "/proc/$BM_VIEW_NS/ns/mnt" 2>/dev/null)" != "$ME" ]] && break
+        sleep 0.1
+    done
+    if [[ "$(readlink "/proc/$BM_VIEW_NS/ns/mnt" 2>/dev/null)" == "$ME" ]] || ! kill -0 "$BM_VIEW_NS" 2>/dev/null; then
+        kill "$BM_VIEW_NS" 2>/dev/null; BM_VIEW_NS=""; BM_VIEW_WHY="the private view for the snapshot couldn't be made"
+        return 1
+    fi
+    local OUT
+    if ! OUT=$(nsenter -t "$BM_VIEW_NS" -m -- bash -c "$(declare -f bm_view_mounts); bm_view_mounts" 2>&1); then
+        kill "$BM_VIEW_NS" 2>/dev/null; BM_VIEW_NS=""
+        BM_VIEW_WHY="the snapshot couldn't be shown ($(tr '\n' ' ' <<<"$OUT" | cut -c1-200))"
+        return 1
+    fi
+    export BM_VIEW_NS
+    return 0
 }
 
 bm_view_mounts() {   # inside a private mount namespace: every snapshot at its dataset's usual path, parents first
@@ -116,20 +145,31 @@ bm_view_mounts() {   # inside a private mount namespace: every snapshot at its d
     [ "$NM" -gt 0 ] || { echo "No snapshot was shown - nothing was backed up." >&2; return 97; }
     return 0
 }
-BM_VIEW_INNER="$(declare -f bm_view_mounts)
-bm_view_mounts || exit 97
-exec \"\$@\""
-bm_view_run() {
-    unshare --mount --propagation private -- bash -c "$BM_VIEW_INNER" bm-view "$@"
+bm_view_run() {   # CMD… inside the run's one private view (nothing runs without it: never live files under 📸)
+    if [[ -z "${BM_VIEW_NS:-}" ]] || ! kill -0 "$BM_VIEW_NS" 2>/dev/null; then
+        echo "The snapshot view is gone - nothing was backed up." >&2
+        return 97
+    fi
+    nsenter -t "$BM_VIEW_NS" -m -- "$@"
 }
 
 # bm_view_end — the snapshots are destroyed (this run's only)
 bm_view_end() {
     local N M
     [[ -n "${BM_VIEW_TAG:-}" && -f "${BM_VIEW_LIST:-}" ]] || return 0
+    if [[ -n "${BM_VIEW_NS:-}" ]]; then        # (the view ends: its mounts go with it)
+        kill "$BM_VIEW_NS" 2>/dev/null
+        for _ in $(seq 1 50); do kill -0 "$BM_VIEW_NS" 2>/dev/null || break; sleep 0.1; done
+        BM_VIEW_NS=""
+    fi
+    local T
     while IFS=$'\t' read -r N M L; do
         zfs list -H -o name "$N@$BM_VIEW_TAG" >/dev/null 2>&1 || continue      # (two folders of one dataset: once)
-        zfs destroy "$N@$BM_VIEW_TAG" 2>/dev/null || echo "    ⚠️ couldn't remove the snapshot $N@$BM_VIEW_TAG (the next run removes it)" >&2
+        for T in 1 2 3 4 5 6; do                 # (the view's mounts are released a moment after it ends)
+            zfs destroy "$N@$BM_VIEW_TAG" 2>/dev/null && break
+            sleep 0.5
+        done
+        zfs list -H -o name "$N@$BM_VIEW_TAG" >/dev/null 2>&1 && echo "    ⚠️ couldn't remove the snapshot $N@$BM_VIEW_TAG (the next run removes it)" >&2
     done < "$BM_VIEW_LIST"
     rm -f "$BM_VIEW_LIST"; BM_VIEW_TAG=""
     # (the staging folders were mounted only inside the view, which is gone: here they're empty folders)

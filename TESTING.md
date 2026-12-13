@@ -1,6 +1,6 @@
 # How backupmanager is tested
 
-Last updated for version 2026.12.10.218.
+Last updated for version 2026.12.10.219.
 
 A backup tool is only worth something if restores work, so most of the testing runs the real tools on real data.
 This page says what's tested, how often, what a dedicated test campaign found, and which release fixed each
@@ -70,6 +70,7 @@ worked through. The table lists what broke and the release that fixed it (detail
 | Merged restic jobs | Copy into a repository with backups can double its space; old snapshots of a merged-in job never thinned; rename after a merge | Storage, annoyance | in progress |
 | Two-way sync (a third campaign, Dec 12: real rclone, three simulated computers, a real Seafile server) | Two computers syncing at the same moment lost an edit | Data loss | .207 |
 | Two-way sync | A computer joining with old files overwrote newer ones; editor lock files synced; conflict copies lost their file type; false "both changed" alerts | Data loss, annoyance | .208 |
+| 📸 snapshots | A sync to several destinations at once stopped with exit 97 on one of them (each copy mounted the snapshot in a view of its own; two mounts collided) — nothing was lost | Failed run | .219 |
 | Backrest plans | A dataset (or subvolume) nested inside a folder a plan backs up at its container path was backed up as an empty folder (a plain bind mount) | Data loss | .212 |
 | Syncs | Private files (600) and folders (700) arrived readable by everyone (now kept private between local folders, warned about for remotes); a small folder (one password database) stopped syncing for good after its first edit; databases in use, Git repositories and VM disks were two-way synced without a word | Leak, data loss | .209 |
 | Two-way sync | Databases corrupted; one-file folders stuck; deletes and overwrites under 50% not held; permissions lost; same-size edits lost on servers without file times (Seafile, plain WebDAV) | Data loss, privacy | in progress |

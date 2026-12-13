@@ -508,6 +508,18 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.219
+
+- **Fixed: a 📸 sync to several destinations could stop with exit 97 on one of them.** A sync's destinations run at
+  the same time, and each copy mounted the snapshot in a private view of its own; two mounts of one snapshot at the
+  same moment collided, so one destination stopped with "couldn't show the snapshot — nothing was backed up" (the
+  others synced fine). Nothing was lost; that destination just wasn't updated that run. Now the snapshots are mounted
+  once per run, in one private view that every destination and check enters (`nsenter`). Backrest plans use the same
+  single view. If even that view can't be set up, the run backs up the live files and the alert says why, instead of
+  stopping. A run that's killed leaves its view behind; the next run ends it with the leftover snapshot.
+- Tested for real in CI: a root sync to three destinations at once, with rclone and with rsync, all from the snapshot.
+  (The first test had one destination, which is why this slipped through.)
+
 ### 2026.12.10.218
 
 - **Docker: stacks run by a manager (Dockhand, Dockge, Portainer…) are found in their real folders.** A manager that
@@ -581,24 +593,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   restic continued from its previous snapshot, and nothing was left behind.
 - The switch-on check now also refuses a disk of another kind mounted inside a ZFS folder (the script would turn it
   away at every run).
-
-### 2026.12.10.214
-
-- **📸 Plans on two ZFS pools: a pause step is suggested.** ZFS freezes datasets at one moment only within a pool;
-  folders on two pools (for example an app's database on one and its files on the other) are snapshotted one right
-  after the other, a moment apart. If the app writes in between, the two can disagree slightly. When you save a 📸
-  plan like that, and in the Doctor, you're now told so, with the fix: a pre-backup step that pauses the app's
-  containers (🗄 Pre-backup Steps › ⏸ Stop containers while it runs › ⏸ Pause them). With 📸, the app is frozen only
-  while the snapshots are taken and runs again right after them, usually a second or two. Not suggested when the
-  folders are on one pool, when the plan already pauses or stops something, or when you tick "no app writes to both
-  pools" in ✏️ Edit. (If at some run a snapshot can't be taken, the live files are backed up and the app stays
-  paused until that backup ends, as without 📸: the copy stays consistent.)
-- **Fixed (from 2026.12.10.213):** with 📸 on, the pre-backup steps' *after* actions ran right after the snapshot,
-  together with starting paused containers again. One of them is "send the woken NAS / server back to sleep": a 📸
-  plan that wakes its backup server first could put it back to sleep before the backup was written. Only paused or
-  stopped containers and VMs are started early now; the after actions wait for the end, as always. (Plans pick this
-  up when their script is written again: the Doctor offers it for plans with 📸 on.)
-- docs/BACKUP_OPTIONS.md: databases on a snapshot (what a dump still adds) and two pools.
 <!-- recent-changes:end -->
 
 ## License

@@ -398,16 +398,20 @@ PYEOF
         echo outer > "$WORK/ss/o.txt"; echo inner > "$WORK/ss/inner/i.txt"; mkdir -p "$WORK/sdst"
       for TOOL in rclone rsync; do
         command -v "$TOOL" >/dev/null 2>&1 || continue
-        rm -rf "$WORK/sdst"; mkdir -p "$WORK/sdst"; rm -rf "$WORK/varlib/root-sync" "$WORK/log"
+        rm -rf "$WORK/sdst" "$WORK/sdst2" "$WORK/sdst3"; mkdir -p "$WORK/sdst" "$WORK/sdst2" "$WORK/sdst3"
+        rm -rf "$WORK/varlib/root-sync" "$WORK/log"
         HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$WORK" "$TOOL" <<'PYEOF'
 import importlib.util, os, sys
 os.makedirs(os.environ["HOME"], exist_ok=True)
 spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
 work, tool = sys.argv[2], sys.argv[3]
 sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
-for p in (f"{work}/ss", f"{work}/sdst"):
+for p in (f"{work}/ss", f"{work}/sdst", f"{work}/sdst2", f"{work}/sdst3"):
     bm.write_marker(p, bm.new_marker_info(p))
-job = {"id": "bmchksync", "label": "bmchksync", "source": f"{work}/ss", "dest": f"{work}/sdst", "mode": "oneway",
+# (THREE destinations, synced at the same time — the owner's sync failed with exit 97 on one of three: each copy
+# mounted the snapshot in a view of its own and two mounts collided)
+job = {"id": "bmchksync", "label": "bmchksync", "source": f"{work}/ss",
+       "dest": f"{work}/sdst,{work}/sdst2,{work}/sdst3", "mode": "oneway",
        "trigger": "cron-root", "snap_view": True, "tool": tool,
        "root_reads_user": True}   # (the throw-away folder is under /var/tmp, writable by all: agreed, as a user would)
 open(f"{work}/sync.sh", "w").write(bm.render_sync_script({"syncs": [job]}, job))
@@ -418,8 +422,9 @@ PYEOF
         bash "$WORK/sync.sh" > "$WORK/sync.out" 2>&1; echo "rc=$?" >> "$WORK/sync.out"
         SL=$(find "$WORK/log" "$WORK/varlib/root-sync" -name '*.log' -type f -exec cat {} + 2>/dev/null; cat "$WORK/sync.out"
              echo "dest: $(ls -R "$WORK/sdst" 2>/dev/null | tr '\n' ' ')")
-        grep -q "📸 Syncing from a snapshot" <<<"$SL" && [[ "$(cat "$WORK/sdst/inner/i.txt" 2>/dev/null)" == inner ]] \
-            && ok "root one-way sync from a snapshot ($TOOL): synced from it, the nested dataset included" \
+        grep -q "📸 Syncing from a snapshot" <<<"$SL" && grep -q "^rc=0$" "$WORK/sync.out" && \
+            [[ "$(cat "$WORK/sdst/inner/i.txt" "$WORK/sdst2/inner/i.txt" "$WORK/sdst3/inner/i.txt" 2>/dev/null | tr -d '\n')" == innerinnerinner ]] \
+            && ok "root one-way sync from a snapshot ($TOOL): 3 destinations at once, all from it, nested dataset included" \
             || { bad "root one-way sync from a snapshot ($TOOL)"; tail -n 20 <<<"$SL" | sed 's/^/      /'; }
         [[ -z "$(zfs list -H -t snapshot -o name | grep -F '@bm-view-sync-')" ]] && ok "root one-way sync from a snapshot ($TOOL): no snapshot left" \
             || bad "root one-way sync ($TOOL): snapshots left"

@@ -96,6 +96,21 @@
                 lim["auto_unlock"] = bool(v.get("auto_unlock"))
                 install_limits("backrest", job)
             install_pre_hook("backrest", job)
+            changed = br_place_changes(job)
+            if changed:   # (a folder now leads elsewhere than when last saved: you look first, typed)
+                def go_on() -> None:
+                    job["_places_ok"] = True
+                    ok2, msg2 = install_br_job(job, None)
+                    save_state(self.state)
+                    self.refresh_backrest_page()
+                    self.set_status(("✅ " if ok2 else "❌ ") + msg2)
+                self._confirm("⚠️ Folders lead somewhere else now", "Since this plan was last saved, these folders lead "
+                              "to a different place:\n  " + "\n  ".join(changed) + "\n\nIf you moved them, that's "
+                              "expected: confirm, and root backs up the new place from now on. If you didn't, something "
+                              "running as you may have swapped a folder for a link (to /root or /etc, say) — cancel and "
+                              "look first.", "They're mine, back up the new place", go_on, "error")
+                save_state(self.state)
+                return
             ok, msg = install_br_job(job, None)
             save_state(self.state)
             self.refresh_backrest_page()

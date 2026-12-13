@@ -345,8 +345,19 @@ def br_script(job: dict) -> str:
             # empty, without a word. Docker's own mounts are recursive, so Backrest itself saw them. What isn't your
             # files — network / cloud mounts, system and temporary filesystems, automount points, someone's own FUSE
             # mounts (a locked vault) — is left out below. Read-only on top: restic only reads.)
+            # (and only the folder it was when the plan was saved: root opens that exact place, checks what it really
+            # opened — a folder of yours swapped for a link to /root or /etc shows up here — and mounts THAT, so nothing
+            # can be swapped between the check and the mount)
+            places = br_places({"maps": d.get("maps") or []}, single=True)
             inner_cases.append(f"      {i})\n" + "\n".join(
-                f"        mount --rbind {q(m['host'])} {q(m['snap'])} || exit 21\n"
+                # (REAL/. — a directory and nothing else: a planted pipe or device can't hang or poke the root job)
+                f"        exec 7<{q(places[m['host']] + '/.')} || {{ echo \"REFUSED: {_bash_dq(m['host'])} isn't a folder there now - not backed up\"; exit 22; }}\n"
+                f"        [ \"$(readlink /proc/self/fd/7)\" = {q(places[m['host']])} ] || {{ echo \"REFUSED: "
+                f"{_bash_dq(m['host'])} now leads to $(readlink /proc/self/fd/7), not where it did when the plan was saved "
+                f"({_bash_dq(places[m['host']])}) - a folder swapped for a link? Not backed up.\"; exit 22; }}\n"
+                # (-c: the opened folder itself is mounted — without it, mount turns it back into a path, looked up again)
+                f"        mount -c --rbind /proc/self/fd/7 {q(m['snap'])} || exit 21\n"
+                f"        exec 7<&-\n"
                 f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true" for m in d.get("maps") or []) +
                 " ;;")
             snapdirs += [m["snap"] for m in d.get("maps") or [] if m["snap"] not in snapdirs]
@@ -386,8 +397,11 @@ def br_script(job: dict) -> str:
        BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
+       SAVED=({' '.join(q(x + '::' + r) for x, r in (br_places(d, single=True).items() if d_real else []))})
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
+                  # (the real folders: each still where it was when the plan was saved — not a link to /root or /etc)
+                  '        bm_same_place "${SAVED[@]}" || exit 22\n'
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
                   'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
@@ -404,7 +418,8 @@ def br_script(job: dict) -> str:
         # destination frozen at one moment; when it can't be, the live files are backed up and the alert says why)
         live = list(dict.fromkeys(p for d in dests for p in br_live_paths(d)))
         view_start = ('\nVIEWRUN=""\nif [ -z "$DRY" ]; then\n'
-                      '    if bm_view_start ' + q(snapview_tag("backrest", job["name"])) + ' ' + " ".join(q(x) for x in live) + '; then\n'
+                      '    if BM_VIEW_WHY=$(bm_same_place ' + " ".join(q(x + "::" + br_places(job).get(x, root_realpath(x))) for x in live) +
+                      ') && bm_view_start ' + q(snapview_tag("backrest", job["name"])) + ' ' + " ".join(q(x) for x in live) + '; then\n'
                       # (chained: the pre-backup steps' own EXIT trap — what starts paused containers again — still runs)
                       '        _bm_view_prev() { _BM_VIEW_PREV=$1; }; _BM_VIEW_PREV=""; _BM_T="$(trap -p EXIT)"\n'
                       '        [[ -n "$_BM_T" ]] && eval "_bm_view_prev ${_BM_T#trap -- }"\n'
@@ -433,6 +448,7 @@ def br_script(job: dict) -> str:
 # folders are shown at Backrest's container paths in a private mount namespace that exists only for
 # the backup, so restic continues Backrest's history incrementally (nothing is uploaded twice).
 # Destinations: {len(dests)} — {'; '.join(_no_login(d['uri']) for d in dests)}
+{br_places_comment(job)}
 # Usage: {base}.sh [--dry-run | --snapshots | --prune | --restore SNAPSHOT TARGET [INCLUDE]]
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
@@ -475,6 +491,15 @@ bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / 
         local S
         for S in "$@"; do S="${{S%/}}"; [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"; done
     done | sort -u
+}}
+bm_same_place() {{   # PATH::REAL… — each folder still resolves to where it did when the plan was saved
+    local P R
+    for P in "$@"; do
+        R=$(realpath -e -- "${{P%%::*}}" 2>/dev/null)
+        [ "$R" = "${{P#*::}}" ] && continue
+        echo "REFUSED: ${{P%%::*}} now leads to ${{R:-nothing}}, not where it did when the plan was saved (${{P#*::}}) - a folder swapped for a link? Not backed up."
+        return 1
+    done
 }}
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
@@ -667,9 +692,53 @@ def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     return True, ""
 
 
+def root_realpath(p: str) -> str:
+    """Where a path really leads — as ROOT sees it (root checks it at every run: a folder under one you can't enter
+    resolves differently for you); your own view when sudo isn't at hand right now."""
+    rc, out = _run_quiet(["sudo", "-n", "realpath", "-m", "--", p], timeout=10)
+    out = (out or "").strip().splitlines()
+    return out[-1] if rc == 0 and out and out[-1].startswith("/") else os.path.realpath(p)
+
+
+def br_places(job: dict, single: bool = False) -> dict[str, str]:
+    """Each folder the plan reads → where it really is now (what root checks at every run). single: just this
+    destination, not the plans merged into it."""
+    out = {}
+    for d in ([job] if single else br_dests(job)):
+        for h in [m["host"] for m in d.get("maps") or []] + (br_live_paths(d) if d.get("real_paths") else []):
+            out[h] = root_realpath(h)
+    return out
+
+
+def br_places_comment(job: dict) -> str:
+    return "\n".join(f"# bm-place: {h} -> {r}" for h, r in sorted(br_places(job).items())) or "# bm-place: (none)"
+
+
+def br_place_changes(job: dict) -> list[str]:
+    """Folders whose real place differs from what the plan's installed script recorded (a folder you moved — or one
+    swapped for a link by something running as you). Read from root's copy; [] when it can't be read or recorded none."""
+    rc, old = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=15)
+    was = dict(re.findall(r"^# bm-place: (.+?) -> (.+)$", old, re.M)) if rc == 0 else {}
+    now = br_places(job)
+    out = [f"{h}: was {was[h]}, now {r}" for h, r in sorted(now.items()) if h in was and was[h] != r]
+    # (nothing recorded yet — a script from before 2026.12.10.220: the place found now becomes the record; one leading
+    # into the system's folders, another person's home, or that root sees elsewhere than you, is shown first)
+    for h, r in sorted(now.items()):
+        if h not in was and place_first_record_problem(h, r):
+            out.append(place_first_record_problem(h, r))
+    return out
+
+
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     """Root files: secrets (0600), script, service, timer — and the drill script, which has the plan's destinations
     written into it. Needs cached sudo."""
+    changed = br_place_changes(job)
+    if changed and not job.pop("_places_ok", False):
+        # (root would back up whatever is there now: never recorded without you looking first)
+        return False, ("Not rewritten: these folders now lead somewhere else than when the plan was last saved —\n  "
+                       + "\n  ".join(changed) + "\nIf you moved them, open the plan (✏️ Edit) and save it: you'll be "
+                       "asked to confirm. If you didn't, something may have swapped them for links: look before saving.")
+    job.pop("_places_ok", None)
     ok, msg = _install_br_job(job, password)
     if ok:
         oko, err = install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)

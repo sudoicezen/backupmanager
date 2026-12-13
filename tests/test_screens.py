@@ -2576,6 +2576,9 @@ def test_merged_backrest_alert_lists_every_destination(tmp_path):
     import os
     import subprocess
     plans = [_br_plan(f"p{i}", f"/repos/r{i}") for i in range(4)]
+    (tmp_path / "data").mkdir()                    # (a real folder: the guard refuses one that isn't there — .220)
+    for p in plans:
+        p["maps"] = [{"host": str(tmp_path / "data"), "snap": "/data"}]
     keep = dict(plans[0], alert="ops", real_paths=True, merged_plans=[dict(p, real_paths=True) for p in plans[1:]])
     hook = tmp_path / "ops.url"
     hook.write_text("https://example.invalid/hook\n")
@@ -2739,7 +2742,9 @@ def test_backrest_merge_with_different_container_paths_and_switches():
     t = BM.br_script(a)
     assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
     # (2026.12.10.212: --rbind — a dataset nested in the folder came out empty with a plain bind)
-    assert "mount --rbind /srv/data /data" in t and "mount --rbind /srv/data /backup/data" in t
+    # (2026.12.10.220: root opens the folder it was saved with, checks what it really opened, mounts THAT)
+    assert "exec 7</srv/data/." in t and "mount -c --rbind /proc/self/fd/7 /data" in t and \
+        "mount -c --rbind /proc/self/fd/7 /backup/data" in t
     assert "mount -o bind,ro" not in t and t.count('NETX+=(--exclude "$(bm_literal "$M")")') >= 3
     assert "bm_inner_skip()" in t and "fuse|fuse.*|fuseblk)" in t       # (review: what isn't your files stays out)
     assert "PATHS=(/data)" in t and "PATHS=(/backup/data)" in t and "ON=0" in t and "switched off" in t
@@ -9619,14 +9624,14 @@ def test_backrest_plan_from_a_snapshot_script_and_doctor(monkeypatch):
     for real in (False, True):
         t = BM.br_script({**base, "snap_view": True, "real_paths": real})
         assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
-        call = next(ln for ln in t.splitlines() if "if bm_view_start bm-view-backrest-" in ln)
+        call = next(ln for ln in t.splitlines() if "bm_view_start bm-view-backrest-" in ln)
         assert "/tank/data" in call                                   # (the real folder is what's snapshotted)
         assert "the live files are backed up instead" in t and "bm_view_end" in t
         # (review of .213: the pre-backup steps' EXIT trap — what starts paused containers again — is chained, and put
         # back afterwards; never replaced)
-        assert '_BM_T="$(trap -p EXIT)"' in t.split("if bm_view_start", 1)[1] and 'trap -- "$_BM_VIEW_PREV" EXIT' in t
+        assert '_BM_T="$(trap -p EXIT)"' in t.split("&& bm_view_start bm-view", 1)[1] and 'trap -- "$_BM_VIEW_PREV" EXIT' in t
         # (second review: what a pre-backup step paused is started again right after the snapshot, not after the upload)
-        after = t.split("if bm_view_start", 1)[1]
+        after = t.split("&& bm_view_start bm-view", 1)[1]
         assert after.index("bm_resume_containers") < after.index("else") and 'kill -0 "${OLD##*-}"' in t
         # (review of .214: only containers / VMs start early — the steps' "after" actions (a woken NAS sent back to
         # sleep) wait for the end of the backup)
@@ -9824,3 +9829,73 @@ def test_managed_stack_actions_ask_first_and_are_remembered(tmp_path, monkeypatc
              "containers": [1], "running": 1}
     out = pg._with_known([moved])
     assert out[0]["dir"] == "/app/data/stacks2/immich" and out[0].get("dir_missing")
+
+
+def test_plan_and_agreed_sync_refuse_a_folder_swapped_for_a_link(tmp_path):
+    """Owner, 2026-12-12 ("how safe are these scripts?"): a plan mounts / reads folders of yours as root — something
+    running as you could swap one for a link to /root or /etc and root would copy those files into a repository you
+    can read. Now: the folder's real place is recorded when the plan is saved; at every run root opens that place,
+    checks what it really opened and mounts that (container paths) or checks before reading (real folders); an
+    agreed root sync checks too. Real runs on throw-away folders are in tools/root-checks.sh."""
+    import os
+    import subprocess
+    home = tmp_path / "realhome"
+    (home / "data").mkdir(parents=True)
+    (tmp_path / "linkhome").symlink_to(home)            # (reached through a link when saved: that's its place)
+    host = str(tmp_path / "linkhome" / "data")
+    base = {"name": "p", "plan_id": "p", "uri": "/srv/r", "env": {}, "rclone_conf": "", "paths": ["/data"],
+            "maps": [{"host": host, "snap": "/data"}], "tags": ["plan:p"], "excludes": [], "iexcludes": [],
+            "flags": [], "repo_flags": [], "retention": {}, "host": "h", "webhook": ""}
+    real = str(home / "data")
+    for extra in ({}, {"real_paths": True}, {"snap_view": True}):
+        t = BM.br_script({**base, **extra})
+        assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+        assert f"# bm-place: {host} -> {real}" in t
+        if extra.get("real_paths"):
+            assert f"{host}::{real}" in t and 'bm_same_place "${SAVED[@]}" || exit 22' in t
+        else:
+            assert f"exec 7<{real}/." in t and "mount -c --rbind /proc/self/fd/7 /data" in t
+    # the check itself, in bash: the same place passes; a folder swapped for a link is refused with the reason
+    fn = BM.br_script({**base, "real_paths": True})
+    fn = fn[fn.index("bm_same_place() {"):fn.index('if [ "$1" = "--inner" ]')]
+    ok = subprocess.run(["bash", "-c", fn + f'bm_same_place "{host}::{real}"'], capture_output=True, text=True)
+    assert ok.returncode == 0
+    (home / "data").rename(home / "data.moved")
+    (home / "data").symlink_to(tmp_path)
+    bad = subprocess.run(["bash", "-c", fn + f'bm_same_place "{host}::{real}"'], capture_output=True, text=True)
+    assert bad.returncode == 1 and "now leads to" in bad.stdout and "swapped for a link" in bad.stdout
+    # (review of .220) REAL/. opens only a directory: a pipe planted there can't hang the root job, a device isn't opened
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    r = subprocess.run(["bash", "-c", f'exec 7<"{fifo}/." && echo OPENED'], capture_output=True, text=True, timeout=10)
+    assert r.returncode != 0 and "OPENED" not in r.stdout
+    # an agreed root sync records its places too
+    job = {"id": "s1", "label": "s1", "source": host, "dest": "/backup/x", "mode": "oneway", "trigger": "cron-root",
+           "root_reads_user": True}
+    st = BM.render_sync_script({"syncs": [job]}, job)
+    assert f'"{host}") W="{os.path.realpath(host)}"' in st and "now leads somewhere else than when the job was saved" in st
+
+
+def test_agreed_root_sync_never_records_a_moved_folder_silently(tmp_path, monkeypatch):
+    """Second review of .220: an agreed root sync re-recorded its folders' places on every save / rewrite — a folder
+    swapped for a link before the format-25 rewrite became "where it was". Now: compared with what its installed
+    script recorded ("was …, now …"), a first record leading into system folders / another home is flagged, and the
+    script isn't written until you confirm."""
+    data = tmp_path / "data"
+    data.mkdir()
+    job = {"id": "s1", "label": "s1", "source": str(data), "dest": "/backup/x", "mode": "oneway",
+           "trigger": "cron-root", "root_reads_user": True}
+    old = BM.render_sync_script({"syncs": [job]}, job)              # (what's installed: recorded data's place)
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (0, old) if cmd[:3] == ["sudo", "-n", "cat"] else (1, ""))
+    assert BM.sync_place_changes({"syncs": [job]}, job) == []        # (unchanged: fine)
+    data.rename(tmp_path / "data.moved")
+    (tmp_path / "elsewhere").mkdir()
+    data.symlink_to(tmp_path / "elsewhere")                          # (swapped for a link)
+    ch = BM.sync_place_changes({"syncs": [job]}, job)
+    assert ch and "was" in ch[0] and "elsewhere" in ch[0]
+    ok, msg = BM.apply_sync_job({"syncs": [job]}, job)
+    assert not ok and "Not written" in msg                           # (refused until you confirm)
+    # a first record (nothing recorded yet) that leads into the system's folders is flagged
+    assert BM.place_first_record_problem(str(data), "/etc/cron.d")
+    assert BM.place_first_record_problem(str(data), "/var/backups")
+    assert not BM.place_first_record_problem("/srv/stacks", "/srv/stacks")

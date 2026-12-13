@@ -482,8 +482,18 @@ acquire_slot() {
 # A root run reads only folders root alone controls — unless you agreed, when saving, to let it read one of yours:
 # a user could swap a folder on the way for a link to /etc or /root, and root would copy those files out.
 bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own, none a link, none writable by others
-    local P D
-    [[ "$1" == *:* || "@@ROOT_READ_USER@@" == 1 || $EUID -ne 0 ]] && return 0
+    local P D W
+    [[ "$1" == *:* || $EUID -ne 0 ]] && return 0
+    if [[ "@@ROOT_READ_USER@@" == 1 ]]; then
+        # (you agreed root may read this folder of yours — still only the place it was when the job was saved: a
+        # folder swapped for a link to /root or /etc by something running as you is refused)
+        case "$1" in
+@@SAVED_PLACES@@
+            *) W="" ;;
+        esac
+        [[ -z "$W" || "$(realpath -e -- "$1" 2>/dev/null)" == "$W" ]]
+        return
+    fi
     P=$(realpath -ms -- "$1") || return 1     # (links NOT followed: each part of the path is checked as it is)
     D="$P"
     while :; do
@@ -542,8 +552,14 @@ keep_private() {
 sync_worker() {
     local DEST="$1" FORCE_RESYNC="${2:-0}"
     if ! bm_root_read_ok "$SOURCE" || { [[ "$SYNC_MODE" == bisync ]] && ! bm_root_read_ok "$DEST"; }; then
-        log_msg "REFUSED: this job runs as root and reads a folder a regular user controls ($SOURCE${DEST:+ / $DEST}) - that user could swap a folder there for a link and make root copy root-only files out. Run the job as that user (Edit › 🕒 your own crontab), or agree to it when saving the job."
-        local RL; RL=$(mktemp); echo "REFUSED: runs as root on a folder a regular user controls - run it as that user, or agree when saving the job" > "$RL"
+        local RL; RL=$(mktemp)
+        if [[ "@@ROOT_READ_USER@@" == 1 ]]; then
+            log_msg "REFUSED: $SOURCE${DEST:+ / $DEST} now leads somewhere else than when the job was saved - a folder swapped for a link (to /root or /etc, say)? Not synced. If you moved it yourself, open the job (✏️ Edit) and save it again."
+            echo "REFUSED: a folder now leads somewhere else than when the job was saved (swapped for a link?) - not synced; if you moved it, save the job again" > "$RL"
+        else
+            log_msg "REFUSED: this job runs as root and reads a folder a regular user controls ($SOURCE${DEST:+ / $DEST}) - that user could swap a folder there for a link and make root copy root-only files out. Run the job as that user (Edit › 🕒 your own crontab), or agree to it when saving the job."
+            echo "REFUSED: runs as root on a folder a regular user controls - run it as that user, or agree when saving the job" > "$RL"
+        fi
         send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" 9 "$RL"; rm -f "$RL"
         return 9
     fi
@@ -1988,7 +2004,10 @@ def sync_view_vals(job: dict, on: bool) -> dict:
         # snapshot can be taken, the live files are synced and the alert says why)
         "RUN_ONCE": f"""        VIEWRUN=""
         if [[ $EUID -eq 0 ]]; then
-            if bm_view_start {shlex.quote(tag)} "$SOURCE"; then
+            # (the folder is checked BEFORE the snapshot: a folder of yours swapped for a link never gets near a view)
+            if ! bm_root_read_ok "$SOURCE"; then
+                log_msg "WARNING: no snapshot - $SOURCE is refused for root (see below)"
+            elif bm_view_start {shlex.quote(tag)} "$SOURCE"; then
                 VIEWRUN=bm_view_run
                 log_msg "📸 Syncing from a snapshot of $SOURCE taken at $(date +%H:%M:%S)$BM_VIEW_NOTE"
                 if [[ -n "${{PRE_HOOK:-}}" && -s "${{PRE_HOOK%.pre.sh}}.resume" ]]; then
@@ -2045,6 +2064,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
+        "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
+                                   for x in [job.get("source", "")] + sync_dests(job) if str(x).startswith("/"))
+                        or "            '') W='' ;;",
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         # root cron: root's own copy (made when the job is saved) — your copy is yours to change, root's isn't
         "RCLONE_CONFIG": str(ROOT_RCLONE_CONFIG if job.get("trigger") == "cron-root" else rclone_config_path()),
@@ -2072,7 +2094,7 @@ def render_sync_script(state: dict, job: dict) -> str:
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
         safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
-                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE") else _bash_dq(val)
+                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
 
@@ -2302,8 +2324,42 @@ def root_teardown_failed(notes: list[str]) -> bool:
 SYNC_TORN_DOWN: set[str] = set()   # jobs whose last apply_sync_job took the old setup down
 
 
+SYNC_PLACES_OK: set[str] = set()   # (job ids whose changed places you just confirmed — used once)
+
+
+def sync_place_changes(state: dict, job: dict) -> list[str]:
+    """A root sync you agreed may read your folders: places that differ from what its installed script recorded
+    (a folder you moved — or one swapped for a link), or a first record that should be looked at. [] = fine."""
+    if job.get("trigger") != "cron-root" or not job.get("root_reads_user"):
+        return []
+    rc, old = _run_quiet(["sudo", "-n", "cat", str(sync_script_path(state, job))], timeout=15)
+    was = {_bash_unq(a): _bash_unq(b) for a, b in re.findall(r'^\s+"(.+?)"\) W="(.*?)" ;;$', old, re.M)} \
+        if rc == 0 else {}
+    out = []
+    for x in [job.get("source", "")] + sync_dests(job):
+        if not str(x).startswith("/"):
+            continue
+        r = root_realpath(x)
+        if x in was and was[x] != r:
+            out.append(f"{x}: was {was[x]}, now {r}")
+        elif x not in was and place_first_record_problem(x, r):
+            out.append(place_first_record_problem(x, r))
+    return out
+
+
+def _bash_unq(s: str) -> str:
+    return s.replace('\\"', '"').replace("\\$", "$").replace("\\`", "`").replace("\\\\", "\\")
+
+
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    changed = sync_place_changes(state, job)
+    if changed and job.get("id") not in SYNC_PLACES_OK:
+        # (root would read whatever is there now: never recorded without you looking first)
+        return False, ("Not written: this root sync's folders lead somewhere else than when it was last saved —\n  "
+                       + "\n  ".join(changed) + "\nIf you moved them, edit the job and save it: you'll be asked to "
+                       "confirm. If you didn't, something may have swapped them for links: look before saving.")
+    SYNC_PLACES_OK.discard(job.get("id"))
     SYNC_TORN_DOWN.discard(job.get("id", ""))
     if old and (old.get("source"), old.get("dest"), old.get("mode")) != (job.get("source"), job.get("dest"),
                                                                        job.get("mode")):

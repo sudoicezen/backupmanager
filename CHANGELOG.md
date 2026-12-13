@@ -4,6 +4,42 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.220
+
+- **Security: root never follows a folder of yours that was swapped for a link.** A Backrest plan runs as root and reads
+  folders you own (shown at Backrest's container paths, or read directly). Something running as you, malware say,
+  could replace one of those folders with a link to `/root` or `/etc`, and the next root backup would copy root-only
+  files into a repository you can read. The same was true for a root sync you'd agreed may read your folders. Now:
+  - when a plan is saved, each folder's real location is recorded in its root script;
+  - at every run, root opens that exact place (a folder, nothing else), checks what it really opened, and mounts
+    that very folder (container paths), so nothing can be swapped between the check and the mount — airtight, 📸
+    included;
+  - **not airtight yet:** plans on their real folders and agreed root syncs are checked right before restic or
+    rclone starts, but a folder (or a folder above it) swapped *while they run* isn't caught, and 📸 doesn't change
+    that (a snapshot freezes what's inside a folder, not the path to it). The next release pins those folders for
+    the length of the run, so they can't be renamed or swapped at all;
+  - each folder's real place is worked out as root sees it; a first record (scripts from before this version) that
+    leads into the system's own folders (/etc, /root, /var/lib, /var/backups…), into another person's home, or that
+    root sees somewhere else than you do, is shown to you first;
+  - a folder that now leads elsewhere is refused (not backed up) and the alert says why; 📸 snapshots are only taken
+    when every folder is still in place, and a link planted inside a snapshot can't point the view elsewhere;
+  - a folder that was already reached through a link when the plan was saved (a home folder that's a link, say)
+    keeps working.
+- **If you move a folder yourself:** open the plan or the agreed root sync and save it (✏️ Edit › Save). It shows what changed ("was …, now …")
+  and asks for a typed "I agree" before root backs up the new place. "Rewrite All Job Files" never records a moved
+  folder silently: it stops and points you to ✏️ Edit › Save. Cost: a folder you moved isn't backed up until you
+  save the plan again.
+- **Security fix (existed since 2026.12.10.213): a 📸 view could be pointed at a system folder.** Between taking the
+  snapshot and showing it, the folder of yours it's laid over could be swapped for a link (to `/etc`, say); the view
+  then laid your snapshot over that folder, and a planted library could get code run as root inside the backup's
+  view. Now both ends of each view mount are opened, checked and mounted as they are; a swapped folder is refused.
+  For 📸 syncs, the folder is checked before the snapshot is taken. (Found by the security review before release.)
+- Settings format 25: plan and root-sync scripts are written again once (asks for sudo), so existing jobs get this.
+- Tested for real in CI: a plan (container paths and real folders) whose folder is swapped for a link to a root-only
+  folder is refused and nothing of the secret reaches the repository; a folder reached through a link since it was
+  saved keeps working; an agreed root sync with a swapped source copies nothing; a folder swapped between the
+  snapshot and the view is refused.
+
 ### 2026.12.10.219
 
 - **Fixed: a 📸 sync to several destinations could stop with exit 97 on one of them.** A sync's destinations run at

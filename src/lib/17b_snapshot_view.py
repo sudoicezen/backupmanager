@@ -139,8 +139,19 @@ bm_view_mounts() {   # inside a private mount namespace: every snapshot at its d
             mount -t zfs -o ro "$N@$BM_VIEW_TAG" "$D" || { echo "Couldn't show the snapshot of $N - nothing was backed up." >&2; return 97; }
             SEEN[$N]="$D"
         fi
-        [ -d "$D/$L" ] && mount --bind "$D/$L" "$M" \
-            || { echo "Couldn't show the snapshot of $N at $M - nothing was backed up." >&2; return 97; }
+        # (the folder's part of the snapshot, with no link on the way: a link planted in it can't point the view
+        # at /root or /etc)
+        if [ -n "$L" ] && [ "$(realpath -e -- "$D/$L" 2>/dev/null)" != "$D/$L" ]; then
+            echo "Couldn't show the snapshot of $N at $M: $L in it leads elsewhere (a link?) - nothing was backed up." >&2
+            return 97
+        fi
+        # (both ends held open and checked, then mounted as they are (-c): the folder of yours this is laid over (M) can't
+        # be swapped for a link — to /etc, say — between the snapshot and the mount)
+        exec 8<"$D/$L/." 9<"$M/." 2>/dev/null \
+            && [ "$(readlink /proc/self/fd/8)" = "$(realpath -m -- "$D/$L")" ] && [ "$(readlink /proc/self/fd/9)" = "$M" ] \
+            && mount -c --bind /proc/self/fd/8 /proc/self/fd/9 \
+            || { exec 8<&- 9<&-; echo "Couldn't show the snapshot of $N at $M (it leads elsewhere now?) - nothing was backed up." >&2; return 97; }
+        exec 8<&- 9<&-
     done < "$BM_VIEW_LIST" || { echo "The snapshot list couldn't be read - nothing was backed up." >&2; return 97; }
     [ "$NM" -gt 0 ] || { echo "No snapshot was shown - nothing was backed up." >&2; return 97; }
     return 0
@@ -276,3 +287,22 @@ def snapview_pause_tip(job: dict, live: list[str]) -> str:
             "after them, usually a second or two. (If a snapshot can't be taken at some run, the live files are backed "
             "up and the app stays paused until that backup ends, as without 📸.) No app writes to both? Tick 'no app "
             "writes to both pools' in ✏️ Edit.")
+
+
+PLACE_SYSTEM_RE = re.compile(r"^/(root|etc|boot|usr|bin|sbin|lib|lib32|lib64|proc|sys|dev|run|"
+                             r"var/(lib|backups|spool|log|mail|cache|tmp|db))(/|$)")
+
+
+def place_first_record_problem(h: str, r: str) -> str:
+    """'' — or why a folder's place, recorded for the first time (a script from before 2026.12.10.220), should be
+    looked at before root trusts it: it leads into the system's own folders, into another person's home, or root
+    sees it somewhere else than you do."""
+    home = str(Path.home()).rstrip("/")
+    mine = (os.path.realpath(home) + "/", home + "/")
+    if PLACE_SYSTEM_RE.match(r):
+        return f"{h}: leads into the system's folders ({r}) - expected?"
+    if r.startswith("/home/") and not r.startswith(mine) and (h.rstrip("/") + "/").startswith(mine):
+        return f"{h}: leads into another person's home ({r}) - expected?"
+    if os.path.realpath(h) != r and os.path.exists(h):
+        return f"{h}: root sees it at {r}, you see it at {os.path.realpath(h)} - expected?"
+    return ""

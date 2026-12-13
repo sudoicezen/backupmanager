@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.219"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.220"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -623,7 +623,7 @@ def excl_text(items) -> str:
 # Format 16 (2026.12.10.190): sync skip lists with [ ] { } in names, the emptied-source hold for mirrors, no rclone
 #   password questions (RCLONE_ASK_PASSWORD=false), rclone mount units read a stored config password.
 # Format 17 (2026.12.10.191): borg/kopia/tar keep old archives while every source is empty.
-SETTINGS_FORMAT = 24
+SETTINGS_FORMAT = 25
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -4053,8 +4053,19 @@ def br_script(job: dict) -> str:
             # empty, without a word. Docker's own mounts are recursive, so Backrest itself saw them. What isn't your
             # files — network / cloud mounts, system and temporary filesystems, automount points, someone's own FUSE
             # mounts (a locked vault) — is left out below. Read-only on top: restic only reads.)
+            # (and only the folder it was when the plan was saved: root opens that exact place, checks what it really
+            # opened — a folder of yours swapped for a link to /root or /etc shows up here — and mounts THAT, so nothing
+            # can be swapped between the check and the mount)
+            places = br_places({"maps": d.get("maps") or []}, single=True)
             inner_cases.append(f"      {i})\n" + "\n".join(
-                f"        mount --rbind {q(m['host'])} {q(m['snap'])} || exit 21\n"
+                # (REAL/. — a directory and nothing else: a planted pipe or device can't hang or poke the root job)
+                f"        exec 7<{q(places[m['host']] + '/.')} || {{ echo \"REFUSED: {_bash_dq(m['host'])} isn't a folder there now - not backed up\"; exit 22; }}\n"
+                f"        [ \"$(readlink /proc/self/fd/7)\" = {q(places[m['host']])} ] || {{ echo \"REFUSED: "
+                f"{_bash_dq(m['host'])} now leads to $(readlink /proc/self/fd/7), not where it did when the plan was saved "
+                f"({_bash_dq(places[m['host']])}) - a folder swapped for a link? Not backed up.\"; exit 22; }}\n"
+                # (-c: the opened folder itself is mounted — without it, mount turns it back into a path, looked up again)
+                f"        mount -c --rbind /proc/self/fd/7 {q(m['snap'])} || exit 21\n"
+                f"        exec 7<&-\n"
                 f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true" for m in d.get("maps") or []) +
                 " ;;")
             snapdirs += [m["snap"] for m in d.get("maps") or [] if m["snap"] not in snapdirs]
@@ -4094,8 +4105,11 @@ def br_script(job: dict) -> str:
        BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
+       SAVED=({' '.join(q(x + '::' + r) for x, r in (br_places(d, single=True).items() if d_real else []))})
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
+                  # (the real folders: each still where it was when the plan was saved — not a link to /root or /etc)
+                  '        bm_same_place "${SAVED[@]}" || exit 22\n'
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
                   'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
@@ -4112,7 +4126,8 @@ def br_script(job: dict) -> str:
         # destination frozen at one moment; when it can't be, the live files are backed up and the alert says why)
         live = list(dict.fromkeys(p for d in dests for p in br_live_paths(d)))
         view_start = ('\nVIEWRUN=""\nif [ -z "$DRY" ]; then\n'
-                      '    if bm_view_start ' + q(snapview_tag("backrest", job["name"])) + ' ' + " ".join(q(x) for x in live) + '; then\n'
+                      '    if BM_VIEW_WHY=$(bm_same_place ' + " ".join(q(x + "::" + br_places(job).get(x, root_realpath(x))) for x in live) +
+                      ') && bm_view_start ' + q(snapview_tag("backrest", job["name"])) + ' ' + " ".join(q(x) for x in live) + '; then\n'
                       # (chained: the pre-backup steps' own EXIT trap — what starts paused containers again — still runs)
                       '        _bm_view_prev() { _BM_VIEW_PREV=$1; }; _BM_VIEW_PREV=""; _BM_T="$(trap -p EXIT)"\n'
                       '        [[ -n "$_BM_T" ]] && eval "_bm_view_prev ${_BM_T#trap -- }"\n'
@@ -4141,6 +4156,7 @@ def br_script(job: dict) -> str:
 # folders are shown at Backrest's container paths in a private mount namespace that exists only for
 # the backup, so restic continues Backrest's history incrementally (nothing is uploaded twice).
 # Destinations: {len(dests)} — {'; '.join(_no_login(d['uri']) for d in dests)}
+{br_places_comment(job)}
 # Usage: {base}.sh [--dry-run | --snapshots | --prune | --restore SNAPSHOT TARGET [INCLUDE]]
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
@@ -4183,6 +4199,15 @@ bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / 
         local S
         for S in "$@"; do S="${{S%/}}"; [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"; done
     done | sort -u
+}}
+bm_same_place() {{   # PATH::REAL… — each folder still resolves to where it did when the plan was saved
+    local P R
+    for P in "$@"; do
+        R=$(realpath -e -- "${{P%%::*}}" 2>/dev/null)
+        [ "$R" = "${{P#*::}}" ] && continue
+        echo "REFUSED: ${{P%%::*}} now leads to ${{R:-nothing}}, not where it did when the plan was saved (${{P#*::}}) - a folder swapped for a link? Not backed up."
+        return 1
+    done
 }}
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
@@ -4375,9 +4400,53 @@ def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     return True, ""
 
 
+def root_realpath(p: str) -> str:
+    """Where a path really leads — as ROOT sees it (root checks it at every run: a folder under one you can't enter
+    resolves differently for you); your own view when sudo isn't at hand right now."""
+    rc, out = _run_quiet(["sudo", "-n", "realpath", "-m", "--", p], timeout=10)
+    out = (out or "").strip().splitlines()
+    return out[-1] if rc == 0 and out and out[-1].startswith("/") else os.path.realpath(p)
+
+
+def br_places(job: dict, single: bool = False) -> dict[str, str]:
+    """Each folder the plan reads → where it really is now (what root checks at every run). single: just this
+    destination, not the plans merged into it."""
+    out = {}
+    for d in ([job] if single else br_dests(job)):
+        for h in [m["host"] for m in d.get("maps") or []] + (br_live_paths(d) if d.get("real_paths") else []):
+            out[h] = root_realpath(h)
+    return out
+
+
+def br_places_comment(job: dict) -> str:
+    return "\n".join(f"# bm-place: {h} -> {r}" for h, r in sorted(br_places(job).items())) or "# bm-place: (none)"
+
+
+def br_place_changes(job: dict) -> list[str]:
+    """Folders whose real place differs from what the plan's installed script recorded (a folder you moved — or one
+    swapped for a link by something running as you). Read from root's copy; [] when it can't be read or recorded none."""
+    rc, old = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=15)
+    was = dict(re.findall(r"^# bm-place: (.+?) -> (.+)$", old, re.M)) if rc == 0 else {}
+    now = br_places(job)
+    out = [f"{h}: was {was[h]}, now {r}" for h, r in sorted(now.items()) if h in was and was[h] != r]
+    # (nothing recorded yet — a script from before 2026.12.10.220: the place found now becomes the record; one leading
+    # into the system's folders, another person's home, or that root sees elsewhere than you, is shown first)
+    for h, r in sorted(now.items()):
+        if h not in was and place_first_record_problem(h, r):
+            out.append(place_first_record_problem(h, r))
+    return out
+
+
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     """Root files: secrets (0600), script, service, timer — and the drill script, which has the plan's destinations
     written into it. Needs cached sudo."""
+    changed = br_place_changes(job)
+    if changed and not job.pop("_places_ok", False):
+        # (root would back up whatever is there now: never recorded without you looking first)
+        return False, ("Not rewritten: these folders now lead somewhere else than when the plan was last saved —\n  "
+                       + "\n  ".join(changed) + "\nIf you moved them, open the plan (✏️ Edit) and save it: you'll be "
+                       "asked to confirm. If you didn't, something may have swapped them for links: look before saving.")
+    job.pop("_places_ok", None)
     ok, msg = _install_br_job(job, password)
     if ok:
         oko, err = install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
@@ -8774,8 +8843,18 @@ acquire_slot() {
 # A root run reads only folders root alone controls — unless you agreed, when saving, to let it read one of yours:
 # a user could swap a folder on the way for a link to /etc or /root, and root would copy those files out.
 bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own, none a link, none writable by others
-    local P D
-    [[ "$1" == *:* || "@@ROOT_READ_USER@@" == 1 || $EUID -ne 0 ]] && return 0
+    local P D W
+    [[ "$1" == *:* || $EUID -ne 0 ]] && return 0
+    if [[ "@@ROOT_READ_USER@@" == 1 ]]; then
+        # (you agreed root may read this folder of yours — still only the place it was when the job was saved: a
+        # folder swapped for a link to /root or /etc by something running as you is refused)
+        case "$1" in
+@@SAVED_PLACES@@
+            *) W="" ;;
+        esac
+        [[ -z "$W" || "$(realpath -e -- "$1" 2>/dev/null)" == "$W" ]]
+        return
+    fi
     P=$(realpath -ms -- "$1") || return 1     # (links NOT followed: each part of the path is checked as it is)
     D="$P"
     while :; do
@@ -8834,8 +8913,14 @@ keep_private() {
 sync_worker() {
     local DEST="$1" FORCE_RESYNC="${2:-0}"
     if ! bm_root_read_ok "$SOURCE" || { [[ "$SYNC_MODE" == bisync ]] && ! bm_root_read_ok "$DEST"; }; then
-        log_msg "REFUSED: this job runs as root and reads a folder a regular user controls ($SOURCE${DEST:+ / $DEST}) - that user could swap a folder there for a link and make root copy root-only files out. Run the job as that user (Edit › 🕒 your own crontab), or agree to it when saving the job."
-        local RL; RL=$(mktemp); echo "REFUSED: runs as root on a folder a regular user controls - run it as that user, or agree when saving the job" > "$RL"
+        local RL; RL=$(mktemp)
+        if [[ "@@ROOT_READ_USER@@" == 1 ]]; then
+            log_msg "REFUSED: $SOURCE${DEST:+ / $DEST} now leads somewhere else than when the job was saved - a folder swapped for a link (to /root or /etc, say)? Not synced. If you moved it yourself, open the job (✏️ Edit) and save it again."
+            echo "REFUSED: a folder now leads somewhere else than when the job was saved (swapped for a link?) - not synced; if you moved it, save the job again" > "$RL"
+        else
+            log_msg "REFUSED: this job runs as root and reads a folder a regular user controls ($SOURCE${DEST:+ / $DEST}) - that user could swap a folder there for a link and make root copy root-only files out. Run the job as that user (Edit › 🕒 your own crontab), or agree to it when saving the job."
+            echo "REFUSED: runs as root on a folder a regular user controls - run it as that user, or agree when saving the job" > "$RL"
+        fi
         send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" 9 "$RL"; rm -f "$RL"
         return 9
     fi
@@ -10280,7 +10365,10 @@ def sync_view_vals(job: dict, on: bool) -> dict:
         # snapshot can be taken, the live files are synced and the alert says why)
         "RUN_ONCE": f"""        VIEWRUN=""
         if [[ $EUID -eq 0 ]]; then
-            if bm_view_start {shlex.quote(tag)} "$SOURCE"; then
+            # (the folder is checked BEFORE the snapshot: a folder of yours swapped for a link never gets near a view)
+            if ! bm_root_read_ok "$SOURCE"; then
+                log_msg "WARNING: no snapshot - $SOURCE is refused for root (see below)"
+            elif bm_view_start {shlex.quote(tag)} "$SOURCE"; then
                 VIEWRUN=bm_view_run
                 log_msg "📸 Syncing from a snapshot of $SOURCE taken at $(date +%H:%M:%S)$BM_VIEW_NOTE"
                 if [[ -n "${{PRE_HOOK:-}}" && -s "${{PRE_HOOK%.pre.sh}}.resume" ]]; then
@@ -10337,6 +10425,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
+        "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
+                                   for x in [job.get("source", "")] + sync_dests(job) if str(x).startswith("/"))
+                        or "            '') W='' ;;",
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         # root cron: root's own copy (made when the job is saved) — your copy is yours to change, root's isn't
         "RCLONE_CONFIG": str(ROOT_RCLONE_CONFIG if job.get("trigger") == "cron-root" else rclone_config_path()),
@@ -10364,7 +10455,7 @@ def render_sync_script(state: dict, job: dict) -> str:
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
         safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
-                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE") else _bash_dq(val)
+                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
 
@@ -10594,8 +10685,42 @@ def root_teardown_failed(notes: list[str]) -> bool:
 SYNC_TORN_DOWN: set[str] = set()   # jobs whose last apply_sync_job took the old setup down
 
 
+SYNC_PLACES_OK: set[str] = set()   # (job ids whose changed places you just confirmed — used once)
+
+
+def sync_place_changes(state: dict, job: dict) -> list[str]:
+    """A root sync you agreed may read your folders: places that differ from what its installed script recorded
+    (a folder you moved — or one swapped for a link), or a first record that should be looked at. [] = fine."""
+    if job.get("trigger") != "cron-root" or not job.get("root_reads_user"):
+        return []
+    rc, old = _run_quiet(["sudo", "-n", "cat", str(sync_script_path(state, job))], timeout=15)
+    was = {_bash_unq(a): _bash_unq(b) for a, b in re.findall(r'^\s+"(.+?)"\) W="(.*?)" ;;$', old, re.M)} \
+        if rc == 0 else {}
+    out = []
+    for x in [job.get("source", "")] + sync_dests(job):
+        if not str(x).startswith("/"):
+            continue
+        r = root_realpath(x)
+        if x in was and was[x] != r:
+            out.append(f"{x}: was {was[x]}, now {r}")
+        elif x not in was and place_first_record_problem(x, r):
+            out.append(place_first_record_problem(x, r))
+    return out
+
+
+def _bash_unq(s: str) -> str:
+    return s.replace('\\"', '"').replace("\\$", "$").replace("\\`", "`").replace("\\\\", "\\")
+
+
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    changed = sync_place_changes(state, job)
+    if changed and job.get("id") not in SYNC_PLACES_OK:
+        # (root would read whatever is there now: never recorded without you looking first)
+        return False, ("Not written: this root sync's folders lead somewhere else than when it was last saved —\n  "
+                       + "\n  ".join(changed) + "\nIf you moved them, edit the job and save it: you'll be asked to "
+                       "confirm. If you didn't, something may have swapped them for links: look before saving.")
+    SYNC_PLACES_OK.discard(job.get("id"))
     SYNC_TORN_DOWN.discard(job.get("id", ""))
     if old and (old.get("source"), old.get("dest"), old.get("mode")) != (job.get("source"), job.get("dest"),
                                                                        job.get("mode")):
@@ -14255,8 +14380,19 @@ bm_view_mounts() {   # inside a private mount namespace: every snapshot at its d
             mount -t zfs -o ro "$N@$BM_VIEW_TAG" "$D" || { echo "Couldn't show the snapshot of $N - nothing was backed up." >&2; return 97; }
             SEEN[$N]="$D"
         fi
-        [ -d "$D/$L" ] && mount --bind "$D/$L" "$M" \
-            || { echo "Couldn't show the snapshot of $N at $M - nothing was backed up." >&2; return 97; }
+        # (the folder's part of the snapshot, with no link on the way: a link planted in it can't point the view
+        # at /root or /etc)
+        if [ -n "$L" ] && [ "$(realpath -e -- "$D/$L" 2>/dev/null)" != "$D/$L" ]; then
+            echo "Couldn't show the snapshot of $N at $M: $L in it leads elsewhere (a link?) - nothing was backed up." >&2
+            return 97
+        fi
+        # (both ends held open and checked, then mounted as they are (-c): the folder of yours this is laid over (M) can't
+        # be swapped for a link — to /etc, say — between the snapshot and the mount)
+        exec 8<"$D/$L/." 9<"$M/." 2>/dev/null \
+            && [ "$(readlink /proc/self/fd/8)" = "$(realpath -m -- "$D/$L")" ] && [ "$(readlink /proc/self/fd/9)" = "$M" ] \
+            && mount -c --bind /proc/self/fd/8 /proc/self/fd/9 \
+            || { exec 8<&- 9<&-; echo "Couldn't show the snapshot of $N at $M (it leads elsewhere now?) - nothing was backed up." >&2; return 97; }
+        exec 8<&- 9<&-
     done < "$BM_VIEW_LIST" || { echo "The snapshot list couldn't be read - nothing was backed up." >&2; return 97; }
     [ "$NM" -gt 0 ] || { echo "No snapshot was shown - nothing was backed up." >&2; return 97; }
     return 0
@@ -14392,6 +14528,25 @@ def snapview_pause_tip(job: dict, live: list[str]) -> str:
             "after them, usually a second or two. (If a snapshot can't be taken at some run, the live files are backed "
             "up and the app stays paused until that backup ends, as without 📸.) No app writes to both? Tick 'no app "
             "writes to both pools' in ✏️ Edit.")
+
+
+PLACE_SYSTEM_RE = re.compile(r"^/(root|etc|boot|usr|bin|sbin|lib|lib32|lib64|proc|sys|dev|run|"
+                             r"var/(lib|backups|spool|log|mail|cache|tmp|db))(/|$)")
+
+
+def place_first_record_problem(h: str, r: str) -> str:
+    """'' — or why a folder's place, recorded for the first time (a script from before 2026.12.10.220), should be
+    looked at before root trusts it: it leads into the system's own folders, into another person's home, or root
+    sees it somewhere else than you do."""
+    home = str(Path.home()).rstrip("/")
+    mine = (os.path.realpath(home) + "/", home + "/")
+    if PLACE_SYSTEM_RE.match(r):
+        return f"{h}: leads into the system's folders ({r}) - expected?"
+    if r.startswith("/home/") and not r.startswith(mine) and (h.rstrip("/") + "/").startswith(mine):
+        return f"{h}: leads into another person's home ({r}) - expected?"
+    if os.path.realpath(h) != r and os.path.exists(h):
+        return f"{h}: root sees it at {r}, you see it at {os.path.realpath(h)} - expected?"
+    return ""
 # --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
 NETSCAN_MAX_HOSTS = 4096
 CUSTOM_CHOICE = "__custom__"
@@ -39645,6 +39800,19 @@ class BackupManagerApp(App):
                     lambda: self._save_sync_job({**res, "_root_ok": True, "create_marker": create_marker}, existing),
                     "warning")
                 return
+        places_ok_now = bool(res.pop("_places_ok", False))
+        if res.get("trigger") == "cron-root" and res.get("root_reads_user") and not places_ok_now:
+            changed = sync_place_changes(self.state, {**(existing or {}), **res, "id": (existing or {}).get("id", "")})
+            if changed:   # (a folder now leads elsewhere than when saved: you look first, typed)
+                self._confirm("⚠️ Folders lead somewhere else now", "This root sync reads folders of yours, and since it "
+                              "was last saved they lead somewhere else:\n  " + "\n  ".join(changed) + "\n\nIf you "
+                              "moved them, that's expected: confirm, and root syncs the new place from now on. If you "
+                              "didn't, something running as you may have swapped a folder for a link — cancel and look "
+                              "first.", "They're mine, sync the new place",
+                              lambda: self._save_sync_job({**res, "_places_ok": True, "create_marker": create_marker},
+                                                          existing), "error")
+                return
+            places_ok_now = True
         res.pop("_unsafe_ok", None)
         res.pop("_root_ok", None)
         res.pop("_crypt_asked", None)
@@ -39661,6 +39829,8 @@ class BackupManagerApp(App):
             job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
             self.state["syncs"].append(job)
             self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
+        if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
+            SYNC_PLACES_OK.add(job["id"])
         save_state(self.state)
         self.set_status(f"⏳ Saving sync job {job['id']}…")
         self._sync_save_worker(job, old, create_marker, note)
@@ -52519,6 +52689,21 @@ class BackupManagerApp(App):
                 lim["auto_unlock"] = bool(v.get("auto_unlock"))
                 install_limits("backrest", job)
             install_pre_hook("backrest", job)
+            changed = br_place_changes(job)
+            if changed:   # (a folder now leads elsewhere than when last saved: you look first, typed)
+                def go_on() -> None:
+                    job["_places_ok"] = True
+                    ok2, msg2 = install_br_job(job, None)
+                    save_state(self.state)
+                    self.refresh_backrest_page()
+                    self.set_status(("✅ " if ok2 else "❌ ") + msg2)
+                self._confirm("⚠️ Folders lead somewhere else now", "Since this plan was last saved, these folders lead "
+                              "to a different place:\n  " + "\n  ".join(changed) + "\n\nIf you moved them, that's "
+                              "expected: confirm, and root backs up the new place from now on. If you didn't, something "
+                              "running as you may have swapped a folder for a link (to /root or /etc, say) — cancel and "
+                              "look first.", "They're mine, back up the new place", go_on, "error")
+                save_state(self.state)
+                return
             ok, msg = install_br_job(job, None)
             save_state(self.state)
             self.refresh_backrest_page()

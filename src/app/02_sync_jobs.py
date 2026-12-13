@@ -235,6 +235,19 @@
                     lambda: self._save_sync_job({**res, "_root_ok": True, "create_marker": create_marker}, existing),
                     "warning")
                 return
+        places_ok_now = bool(res.pop("_places_ok", False))
+        if res.get("trigger") == "cron-root" and res.get("root_reads_user") and not places_ok_now:
+            changed = sync_place_changes(self.state, {**(existing or {}), **res, "id": (existing or {}).get("id", "")})
+            if changed:   # (a folder now leads elsewhere than when saved: you look first, typed)
+                self._confirm("⚠️ Folders lead somewhere else now", "This root sync reads folders of yours, and since it "
+                              "was last saved they lead somewhere else:\n  " + "\n  ".join(changed) + "\n\nIf you "
+                              "moved them, that's expected: confirm, and root syncs the new place from now on. If you "
+                              "didn't, something running as you may have swapped a folder for a link — cancel and look "
+                              "first.", "They're mine, sync the new place",
+                              lambda: self._save_sync_job({**res, "_places_ok": True, "create_marker": create_marker},
+                                                          existing), "error")
+                return
+            places_ok_now = True
         res.pop("_unsafe_ok", None)
         res.pop("_root_ok", None)
         res.pop("_crypt_asked", None)
@@ -251,6 +264,8 @@
             job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
             self.state["syncs"].append(job)
             self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
+        if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
+            SYNC_PLACES_OK.add(job["id"])
         save_state(self.state)
         self.set_status(f"⏳ Saving sync job {job['id']}…")
         self._sync_save_worker(job, old, create_marker, note)

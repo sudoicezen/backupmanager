@@ -366,6 +366,20 @@ PYEOF
         [[ -z "$(zfs list -H -t snapshot -o name | grep -F "@$VT-")" ]] || bad "two folders of one dataset: snapshot left"
         zfs destroy -r "$P1/up"
     fi
+    # (review of .220 — it existed since .217) the folder a snapshot is laid over, swapped for a link to a root-only folder
+    # BETWEEN the snapshot and the view: the view must refuse, never lay the snapshot over the other folder
+    mkdir -p "$WORK/rootonly"; chmod 700 "$WORK/rootonly"; echo keep > "$WORK/rootonly/k.txt"
+    zfs create -o mountpoint="$WORK/tg" "$P1/tg"; mkdir -p "$WORK/tg/folder"; echo mine > "$WORK/tg/folder/m.txt"
+    (   . "$WORK/view.sh"
+        _bm_view_start "$VT" "$WORK/tg/folder" || { echo "START-FAILED $BM_VIEW_WHY"; exit 1; }
+        mv "$WORK/tg/folder" "$WORK/tg/folder.moved"; ln -s "$WORK/rootonly" "$WORK/tg/folder"   # (the swap)
+        if _bm_view_hold; then echo "VIEW-MADE"; bm_view_run cat "$WORK/rootonly/k.txt"; else echo "REFUSED: $BM_VIEW_WHY"; fi
+        bm_view_end ) > "$WORK/tg.out" 2>&1
+    grep -q "^REFUSED: " "$WORK/tg.out" && ! grep -q "VIEW-MADE" "$WORK/tg.out" && [[ "$(cat "$WORK/rootonly/k.txt")" == keep ]] \
+        && ok "📸: a folder swapped for a link between the snapshot and the view is refused (the view never lands on the other folder)" \
+        || { bad "📸 target swap"; sed 's/^/      /' "$WORK/tg.out"; }
+    [[ -z "$(zfs list -H -t snapshot -o name | grep -F "@$VT-")" ]] || bad "target swap: snapshot left"
+    rm -f "$WORK/tg/folder"; zfs destroy -r "$P1/tg"
     # refused, never half-done: a folder not on ZFS, and another kind of disk mounted inside
     mkdir -p "$WORK/plainfs"
     R=$( . "$WORK/view.sh"; bm_view_start "$VT" "$WORK/plainfs" && echo ACCEPTED; echo "$BM_VIEW_WHY" )
@@ -504,6 +518,78 @@ PYEOF
     zfs destroy -r "$P1/owncore"; zfs destroy -r "$P2/ownup"
 else
     echo; echo "--- The owner's plan shape: skipped (needs zfs, restic and both test pools) ---"
+fi
+
+# --- A folder swapped for a link (2026.12.10.220): something running as you replaces a plan's (or an agreed root
+# sync's) folder with a link to a root-only folder — root refuses it, nothing of the secret reaches the repository,
+# and the reason is said. A folder that was ALREADY reached through a link when the plan was saved keeps working. ---
+if command -v restic >/dev/null 2>&1; then
+    echo; echo "--- A folder swapped for a link (plans, both modes; an agreed root sync) ---"
+    G="$WORK/guard"; mkdir -p "$G/secret" "$G/realhome/data" "$G/etc/backrest"; chmod 700 "$G/secret"
+    echo TOP-SECRET > "$G/secret/shadow-copy.txt"; echo mine > "$G/realhome/data/f.txt"
+    ln -s "$G/realhome" "$G/linkhome"            # (a home reached through a link — fine, it was so when saved)
+    for MODE in maps real; do
+        rm -rf "$G/repo"; echo "test-only-pw" > "$G/etc/backrest/bmguard.pass"; chmod 600 "$G/etc/backrest/bmguard.pass"
+        RESTIC_PASSWORD_FILE="$G/etc/backrest/bmguard.pass" restic init -r "$G/repo" >/dev/null 2>&1
+        [[ -L "$G/realhome/data" ]] && { rm "$G/realhome/data"; mv "$G/realhome/data.moved" "$G/realhome/data"; }
+        HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$G" "$MODE" <<'PYEOF'
+import importlib.util, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
+g, mode = sys.argv[2], sys.argv[3]
+sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
+job = {"name": "bmguard", "plan_id": "bmguard", "uri": f"{g}/repo", "env": {}, "rclone_conf": "",
+       "paths": ["/bmguard"], "maps": [{"host": f"{g}/linkhome/data", "snap": "/bmguard"}], "tags": ["plan:bmguard"],
+       "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [], "retention": {}, "host": "bmguard", "webhook": "",
+       "real_paths": mode == "real"}
+open(f"{g}/plan.sh", "w").write(bm.br_script(job))
+PYEOF
+        sed -i -e "s|/etc/backupmanager|$G/etc|g" -e "s|/var/log/backupmanager|$G/log|g" \
+               -e "s|/var/cache/backupmanager|$G/cache|g" -e "s|/var/lib/backupmanager|$G/varlib|g" "$G/plan.sh"
+        chmod 700 "$G/plan.sh"
+        bash "$G/plan.sh" > "$G/run1.log" 2>&1; R1=$?
+        # something running as you swaps the folder for a link to the root-only one
+        mv "$G/realhome/data" "$G/realhome/data.moved"; ln -s "$G/secret" "$G/realhome/data"
+        bash "$G/plan.sh" > "$G/run2.log" 2>&1; R2=$?
+        LS=$(RESTIC_PASSWORD_FILE="$G/etc/backrest/bmguard.pass" restic -r "$G/repo" ls latest 2>/dev/null)
+        [[ $R1 == 0 ]] && ok "guard ($MODE): a folder reached through a link since it was saved still backs up" \
+            || { bad "guard ($MODE): the normal run failed"; tail -n 8 "$G/run1.log" | sed 's/^/      /'; }
+        [[ $R2 != 0 ]] && grep -q "REFUSED: .* now leads to" "$G/run2.log" && ! grep -q "shadow-copy" <<<"$LS" \
+            && ! RESTIC_PASSWORD_FILE="$G/etc/backrest/bmguard.pass" restic -r "$G/repo" ls --json latest 2>/dev/null | grep -q TOP-SECRET \
+            && ok "guard ($MODE): the swapped folder is refused, the secret never reaches the repository, the reason is said" \
+            || { bad "guard ($MODE): swapped folder (rc=$R2)"; tail -n 10 "$G/run2.log" | sed 's/^/      /'; grep shadow <<<"$LS" | sed 's/^/      LEAKED: /'; }
+        rm "$G/realhome/data"; mv "$G/realhome/data.moved" "$G/realhome/data"
+        rmdir /bmguard 2>/dev/null || true
+    done
+    # an agreed root sync (root_reads_user) whose source is swapped for a link: refused, nothing copied
+    if command -v rclone >/dev/null 2>&1; then
+        mkdir -p "$G/sdst"
+        HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$G" <<'PYEOF'
+import importlib.util, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
+g = sys.argv[2]
+sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
+for p in (f"{g}/realhome/data", f"{g}/sdst"):
+    bm.write_marker(p, bm.new_marker_info(p))
+job = {"id": "bmguardsync", "label": "bmguardsync", "source": f"{g}/realhome/data", "dest": f"{g}/sdst",
+       "mode": "oneway", "trigger": "cron-root", "root_reads_user": True}
+open(f"{g}/sync.sh", "w").write(bm.render_sync_script({"syncs": [job]}, job))
+PYEOF
+        sed -i -e "s|/var/lib/backupmanager|$G/varlib|g" -e "s|/var/log/backupmanager|$G/log|g" \
+               -e "s|/usr/local/lib/backupmanager|$G/usrlib|g" -e "s|/run/backupmanager|$G/run-bm|g" "$G/sync.sh"
+        chmod 700 "$G/sync.sh"
+        cp "$G/realhome/data/.sync" "$G/secret/.sync" 2>/dev/null
+        mv "$G/realhome/data" "$G/realhome/data.moved"; ln -s "$G/secret" "$G/realhome/data"
+        bash "$G/sync.sh" > "$G/sync.out" 2>&1
+        SLOG=$(find "$G/log" -name '*.log' -type f -exec cat {} + 2>/dev/null)
+        [[ ! -e "$G/sdst/shadow-copy.txt" ]] && grep -q "REFUSED: .* now leads somewhere else" <<<"$SLOG$(cat "$G/sync.out")" \
+            && ok "guard (agreed root sync): the swapped source is refused, nothing of the secret copied" \
+            || { bad "guard (agreed root sync)"; tail -n 10 "$G/sync.out" | sed 's/^/      /'; ls "$G/sdst" | sed 's/^/      dest: /'; }
+        rm "$G/realhome/data"; mv "$G/realhome/data.moved" "$G/realhome/data"
+    fi
+else
+    echo; echo "--- A folder swapped for a link: skipped (needs restic) ---"
 fi
 
 # --- 🏠 Back Up Someone Else Here is retired (.189): a guest left from .176–.188 can still be revoked — for real, on a

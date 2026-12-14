@@ -64,6 +64,18 @@ the report travels with the 📮 outbox note), the config backup and before-back
 (below). Order of the rest, owner-approved 2026-12-14: Backrest "convert" (check first) → a check of a stack's compose
 file → the read-any-file job last.
 
+**The read-any-file job: shelved (owner, 2026-12-14).** Weighed again after the rest shipped: most data is in home
+folders (a normal job reads it); Docker set up the recommended way (PUID/PGID, folders made by you, bind mounts) writes
+readable files; the owner's own main plan turned out readable as him but for one cache folder; the root-owned leftovers
+have better fixes the 🔍 check already explains (`chown` once, PUID / `user:`, a dump step for databases — a live
+database's files aren't a reliable backup even with full access — bind mounts instead of named volumes). Imported
+Backrest plans keep running as sealed root jobs and read everything; a plan the convert can't turn into a job that
+runs as you simply stays a plan. The tested design (system job as you, only `CAP_DAC_READ_SEARCH`, root-owned script,
+`ProtectHome=yes`, nothing it runs taken from your home folder — 10/10 in a VM) stays here, and if real demand shows,
+the first step would rather be "a backup that runs as root" from the plan engine (📸, dumps and SFTP included). Why
+not now: it adds a second privileged job type to keep safe for a small group of users — too much complication for
+what the app is for.
+
 ### Background
 
 Every regular job runs as you. A file only root may read (common: Docker containers running as root write their

@@ -83,7 +83,23 @@ export PBS_PASSWORD_FILE={q(job['password_file'])}
 export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
 fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
 echo "=== $(date) — backing up to $PBS_REPOSITORY"
-proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} || fail "backup failed"
+# (proxmox-backup-client never crosses into another filesystem by itself: a disk mounted inside a folder you picked
+# would be skipped without a word. Local disks inside them are included, as restic jobs do; network / cloud
+# mounts stay out — said in the log)
+DEVS=()
+while read -r M T; do
+    M=$(printf '%b' "$M")
+    case "$T" in ext2|ext3|ext4|xfs|btrfs|zfs|vfat|exfat|ntfs|ntfs3|fuseblk|f2fs|jfs|bcachefs) ;; *) continue ;; esac
+    for S in {" ".join(q(x.rstrip("/") or "/") for x in job["sources"])}; do
+        S="${{S%/}}"   # ("/" → "": every disk mounted anywhere counts for a whole-system backup)
+        [[ "$M" == "$S"/* ]] && DEVS+=(--include-dev "$M") && echo "including the disk mounted at $M" && break
+    done
+done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
+OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
+proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
+[ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
+SKIPPED=$(grep -i "skip mount point" "$OUT" | head -n 20); rm -f "$OUT"
+[ -n "$SKIPPED" ] && echo "NOTE: left out (network / cloud / system mounts, not this computer's files): $SKIPPED"
 {f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
 {alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(hostname)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
 echo "=== done"

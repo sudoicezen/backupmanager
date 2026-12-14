@@ -342,10 +342,13 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
     fi
     # (files with a temporary-file name are never synced, by design — said in the log at every run, never silently:
     # a real file that happens to be called "report.part" is in this list too)
-    local SIDE
-    for SIDE in "$SOURCE" $([[ "$SYNC_MODE" == bisync ]] && printf '%s' "$DEST"); do
+    local SIDE SIDES=("$SOURCE"); [[ "$SYNC_MODE" == bisync ]] && SIDES+=("$DEST")
+    local TSTAMP="${STATUS_FILE%.last}.${PAIR_HASH:0:12}.tempnames"
+    [ -n "$(find "$TSTAMP" -mtime -1 2>/dev/null)" ] && return 0   # (once a day: never a walk of a big tree every run)
+    touch "$TSTAMP" 2>/dev/null; give_back "$TSTAMP"
+    for SIDE in "${SIDES[@]}"; do
         [[ "$SIDE" == /* && -d "$SIDE" ]] || continue
-        NAMES=$(timeout 60 find "$SIDE" \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
+        NAMES=$(timeout -k 5 60 find "$SIDE" -xdev \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
             -o -name '*.part' -o -name '*.partial' -o -name '*~' -o -name '~$*' -o -name '.~lock.*#' -o -name '.*.sw[po]' \
             -o -name '.#*' -o -name '*.crdownload' -o -name '.goutputstream-*' \) -print 2>/dev/null | head -n 200)
         N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
@@ -355,6 +358,7 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
 
 post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
+    if [[ -n "${BM_ATTACH:-}" ]]; then bm_discord_post "$1"; return; fi   # (with the 📄 report attached)
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
     HTTP_STATUS=$(curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
@@ -376,8 +380,26 @@ send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
     local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"   # (each destination its own)
-    bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
     LAST_ERR=$(bm_why "$RUN_LOG")
+    # (files it couldn't read: said as that — "not allowed to read or write there" sounded like the destination —
+    # with the 📄 list of which and why: written at every failed run, attached when the alert goes out)
+    # (one report per pair: destinations run side by side, one's success never removes another's report; never for a
+    # failed pre-sync step — that "log" is the whole day's, and the step itself is the cause)
+    if [[ "$MODE" != *pre-sync* ]] && BM_SKIP_UNDER="$SRC"$'\n'"$([[ "$MODE" == *bisync* ]] && printf '%s' "$DST")" \
+            bm_skip_report "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SRC" "$DST" | md5sum | cut -c1-8)" \
+            "Sync '$JOB_ID': $SRC -> $DST" "$RUN_LOG"; then
+        if [[ "$LAST_ERR" == "not allowed to"* || "$LAST_ERR" == "see the log"* ]]; then
+            LAST_ERR="$BM_SKIP_N item(s) in Path 1 couldn't be read"
+        else   # (another cause too — the destination unreachable, full… — stays first)
+            LAST_ERR+=" - and $BM_SKIP_N item(s) in Path 1 couldn't be read"
+        fi
+        LAST_ERR+=" - the list and why: $BM_SKIP_FILE$([[ $EUID -eq 0 ]] && echo ' (root'"'"'s: read it with sudo)')"
+        [[ $EUID -ne 0 ]] && export BM_ATTACH="$BM_SKIP_FILE"
+    fi
+    grep -q "not deleting files as there were IO errors" "$RUN_LOG" 2>/dev/null && \
+        LAST_ERR+=" - and because of it nothing was removed in Path 2 this run (rclone's own safety: the mirror catches up once every file can be read)"
+    log_msg "$LAST_ERR"
+    bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
     HOST=$(hostname)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
@@ -869,6 +891,7 @@ sync_worker() {
             else
                 log_msg "Finished rsync $SOURCE -> $DEST"
                 send_discord_success "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$RUN_LOG"
+                bm_skip_clear "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SOURCE" "$DEST" | md5sum | cut -c1-8)"
             fi
             rm -f "$RUN_LOG"
             tool_exit $EXIT_CODE
@@ -1196,6 +1219,7 @@ sync_worker() {
             fi
             log_msg "Finished syncing ($SYNC_MODE) $SOURCE <-> $DEST"
             send_discord_success "$SOURCE" "$DEST" "$SYNC_MODE" "$RUN_LOG"
+            bm_skip_clear "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SOURCE" "$DEST" | md5sum | cut -c1-8)"   # (it read everything: its 📄 reports go)
             after_sync_notes "$RUN_LOG"
         fi
         rm -f "$RUN_LOG"
@@ -2258,7 +2282,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "WATCH_EXCLUDE": watch_exclude_regex(job),
         "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
         "SKIP_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in skip_patterns(job)),
-        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip() + "\n" + WHY_BASH.strip(),
+        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip() + "\n" + WHY_BASH.strip() + "\n" + SKIP_REPORT_BASH.strip() +
+                         "\n# 📄 what a run couldn't read, and why (root's syncs keep theirs in root's own folder)\n"
+                         f"SKIP_DIR={shlex.quote(str(BR_SKIPPED_DIR if root else SKIPPED_DIR))}",   # (root: never your folder)
         "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]) if root else ":"),
         # (root's own schedule: the run-as-you branch is never taken — your home folder isn't written into it)

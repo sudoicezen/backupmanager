@@ -177,8 +177,10 @@ SKIP_REPORT_BASH = r"""
 bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per item the tool left out
     # (BM_SKIP_BASE: the folder tar's relative names start from; a source folder itself gone = "missing", not "harmless")
     local SRCS=""; [[ -n "${SOURCE_DIRS[*]:-}" ]] && SRCS=$(printf '%s\n' "${SOURCE_DIRS[@]}")
-    awk -v OFS='\t' -v base="${BM_SKIP_BASE:-}" -v srcs="$SRCS" '
-    BEGIN { n = split(srcs, a, "\n"); for (k = 1; k <= n; k++) if (a[k] != "") { q = a[k]; sub(/\/+$/, "", q); SRC[q] = 1 } }
+    awk -v OFS='\t' -v base="${BM_SKIP_BASE:-}" -v srcs="$SRCS" -v under="${BM_SKIP_UNDER:-}" '
+    BEGIN { n = split(srcs, a, "\n"); for (k = 1; k <= n; k++) if (a[k] != "") { q = a[k]; sub(/\/+$/, "", q); SRC[q] = 1 }
+            nu = split(under, u, "\n"); for (k = 1; k <= nu; k++) { q = u[k]; sub(/\/+$/, "", q); if (q != "") UND[++nund] = q } }
+    function inside(p,  k) { if (!nund) return 1; for (k = 1; k <= nund; k++) if (p == UND[k] || index(p, UND[k] "/") == 1) return 1; return 0 }
     function cls(m,  l) { l = tolower(m)
         if (l ~ /does not exist, skipping|cannot be accessed, skipping/) return "missing"
         if (l ~ /permission denied|operation not permitted|errno 13\]|errno 1\]/) return "denied"
@@ -188,6 +190,7 @@ bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per ite
         return "other" }
     function out(p, m,  c) { gsub(/\t/, " ", p); gsub(/\t/, " ", m); if (p != "" && p !~ /^\//) p = base "/" p
         if (p == "") return
+        if (!inside(p)) return     # (a sync: only its source side — a write error at the destination is no unreadable source file)
         c = cls(m); if (c == "gone" && (p in SRC)) c = "missing"
         print c, p, m }
     # restic: "error: <what it did> /path: <why>" — the wording of <what> changes between versions ("open", "lstat",
@@ -202,6 +205,17 @@ bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per ite
         j = match(r, /: (Warning: )?Cannot [a-z]+: /); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
     /^tar: .*: file (changed|removed before we read it)/ { r = $0; sub(/^tar: /, "", r); j = match(r, /: file /)
         out(substr(r, 1, j - 1), substr(r, j + 2)); next }
+    # rclone: "ERROR : name: Failed to copy: failed to open source object: open /full/path: permission denied"
+    # (and a folder it cannot open: "ERROR : dir: failed to open directory "dir": open /full/dir: permission denied";
+    # the path runs to the LAST ": " — a name may hold one)
+    / ERROR : .*(: Failed to (copy|move|sync|read)|failed to open directory|error reading source directory).* open \/.*: / {
+        r = $0; sub(/^.* open \//, "/", r); i = 0; t = r
+        while ((j = index(t, ": ")) > 0) { i += j; t = substr(t, j + 1) }
+        out(substr(r, 1, i - 1), substr(r, i + 2)); next }
+    # rsync: send_files failed to open "/full/path": Permission denied (13) / opendir "/x" failed: …
+    /^rsync: .*(failed to open|opendir|readlink|readdir|link_stat) "\/[^"]*"/ { j = match($0, /"\/[^"]*"/)
+        q = substr($0, RSTART + 1, RLENGTH - 2); r = substr($0, RSTART + RLENGTH); sub(/^( failed)?: */, "", r)
+        out(q, r); next }
     /^E [^ ]+: .*(denied|error)/ { r = $0; sub(/^E /, "", r); j = index(r, ": "); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
     '
 }

@@ -4,6 +4,28 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.239
+
+**The last quiet gaps: syncs, Syncthing and Proxmox Backup Server.**
+- **A sync that can't read a file now says which and why.** It fails as before, but the alert names the real cause
+  ("N items in Path 1 couldn't be read", not a vague "not allowed to read or write there", which sounded like the
+  destination) with the 📄 list attached, as backups do, and under Logs › 📄 Skipped Files; a run that reads
+  everything clears it. An rclone mirror that hits such a file also says it removed nothing at the destination that
+  run (rclone's own safety), so deleted files piling up there are no longer a mystery.
+- **Syncthing folders with files that don't sync now show it:** ⚠️ on the 🔄 Syncthing page (and a row in the
+  Doctor), and Enter on the folder › "What didn't sync, and why" lists each file with Syncthing's own reason (a file
+  only root may read, a name the other system doesn't allow…). Read from Syncthing on this computer; nothing changes
+  in its settings.
+- **Proxmox Backup Server jobs back up disks mounted inside your folders.** Its client never crosses into another
+  filesystem by itself, so such a disk was skipped without a word. Local disks are now included (as restic jobs do);
+  network and cloud mounts stay out, and the run's log names them.
+- **Borg, Kopia and tar jobs get the stuck-job watchdog** restic jobs and syncs already have: a step where nothing is
+  read or computed for 30 minutes (a hung network share or disk) is stopped and the run reports it, instead of
+  hanging until the next one. A long backup that's moving is never touched. A stopped tar run now says a step was
+  stopped, not "is the destination full?".
+- Settings format 39: existing jobs are asked once to have their files rewritten (syncs pick up the report);
+  PBS scripts are written again when the job is saved.
+
 ### 2026.12.10.238
 
 **🐳 The permissions check names the container behind a file you can't read.**

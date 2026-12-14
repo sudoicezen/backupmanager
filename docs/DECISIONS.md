@@ -125,6 +125,26 @@ unless `create_host_path: false`); a plain `docker exec`; containers without PUI
 folder only root may open). A database's folder (its own user, mode 700) is the real exception: those are backed up
 through a dump, not as files.
 
+### The last quiet gaps from the audit (2026.12.10.239)
+
+- **Syncs** that can't read a file already failed visibly (rclone exit 1, rsync 23), but said "not allowed to read or
+  write there" and listed nothing. They now get the same 📄 report as backups (written at every failed run, attached
+  when the alert goes out, cleared by a clean run). Found in a real test: an rclone mirror then also deletes nothing at
+  the destination ("not deleting files as there were IO errors"), so the alert says that too.
+- **The stuck-job watchdog now covers Borg, Kopia and tar jobs** (it was restic, syncs, plans and replication). Safe
+  there: Borg waits for a lock 10 minutes at most, and a waiting program isn't a stuck one. Proven on a hung
+  compressor in a real tar job.
+- **Syncthing's API key never leaves this computer:** the app only asks Syncthing at an address this computer holds
+  (a GUI address that moved or a name DNS points elsewhere is skipped), with one time limit for the whole check.
+
+- **Syncthing** never told the app about files it couldn't sync. Its page and the Doctor now read each folder's
+  errors from Syncthing's own REST API on this computer (its key from its own settings, sent in a header, never
+  shown): ⚠️ on the folder, and what didn't sync, and why, from its menu. Checked against a real Syncthing.
+- **Proxmox Backup Server** jobs: `proxmox-backup-client` never crosses into another filesystem by itself (its docs:
+  "does not automatically include mount points"), so a disk mounted inside a chosen folder was skipped without a
+  word. Local disks inside the folders are now passed with `--include-dev`, as restic backs them up; network and
+  cloud mounts stay out, and the log says which.
+
 ### The 🔍 check names the container (2026.12.10.238; replaces the separate compose-file check)
 
 Instead of a separate page that reads compose files, the 🔍 check looks at the running containers (`docker` /

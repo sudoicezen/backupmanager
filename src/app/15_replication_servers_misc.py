@@ -260,7 +260,18 @@
                                       if rc == 0 else out.strip()[-400:])
                 self.call_from_thread(self._st_refresh)
             self.run_worker(work, thread=True, group="st-folder")
-        return [(("▶ Resume syncing this folder" if paused else "⏸ Pause syncing this folder (here)"), toggle),
+        pr = ((getattr(self, "st_status", None) or {}).get("problems") or {}).get(x["id"])
+
+        def problems() -> None:
+            lines = [f"State: {pr['state'] or '?'} · {pr['pull_errors']} file(s) failed to sync · {pr['need']} still "
+                     "to fetch", ""] + [f"  {p_}\n      {why}" for p_, why in pr["errors"]]
+            if len(pr["errors"]) >= 50:
+                lines.append("  … (the first 50)")
+            lines += ["", "Often: a file only another user (root) may read or write here, a name another system "
+                          "doesn't allow, or a full disk. Syncthing tries again on its own."]
+            self._show_text(f"⚠️ {x.get('label') or x['id']} — what didn't sync, and why", "\n".join(lines))
+        return ([("⚠️ What didn't sync, and why", problems)] if pr else []) + [
+                (("▶ Resume syncing this folder" if paused else "⏸ Pause syncing this folder (here)"), toggle),
                 ("➕ Share it with another device…", lambda: press("btn-st-share")),
                 ("🌐 More (versions, ignore patterns…) in Syncthing's web page", lambda: press("btn-st-web"))]
 
@@ -488,8 +499,11 @@
             t = self.query_one("#st-table", DataTable)
         except Exception:
             return
+        probs = st.get("problems") or {}
         lab.update(("❌ Syncthing isn't installed — ▶ Install & Start" if not st["installed"] else
                     "⏸ Syncthing isn't running — ▶ Install & Start" if not st["running"] else
+                    f"⚠️ {len(probs)} folder(s) have files that don't sync — Enter on the folder shows which and why · "
+                    f"this device's ID: {st['id']}" if probs else
                     f"✅ Running · this device's ID: {st['id']}"))
         t.clear()
         names = {d["deviceID"]: d.get("name") or d["deviceID"][:7] for d in st["devices"]}
@@ -498,7 +512,11 @@
             shared = [names.get(d.get("deviceID"), d.get("deviceID", "")[:7]) for d in f.get("devices") or []
                       if d.get("deviceID") != st["id"]]
             ver = (f.get("versioning") or {}).get("type") or "—"
-            t.add_row("⏸" if f.get("paused") else "📁", f.get("label") or f["id"], f.get("path", ""),
+            pr = probs.get(f["id"])
+            t.add_row("⏸" if f.get("paused") else "⚠️" if pr else "📁",
+                      (f.get("label") or f["id"]) + ((f" — {max(pr['pull_errors'], len(pr['errors']))} not synced"
+                                                      if pr['pull_errors'] or pr['errors'] else " — stopped (error)")
+                                                     if pr else ""), f.get("path", ""),
                       ", ".join(shared) or "(not shared yet)", ver)
         for d in st["devices"]:
             t.add_row("💻", d.get("name") or "", d["deviceID"], ", ".join(d.get("addresses") or []), "")

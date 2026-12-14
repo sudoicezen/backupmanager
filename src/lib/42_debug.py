@@ -1380,6 +1380,18 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    if shutil.which("syncthing") and ((HOME / ".local" / "state" / "syncthing").exists() or
+                                      (HOME / ".config" / "syncthing").exists()):   # (only where it's set up)
+        with contextlib.suppress(Exception):
+            st = syncthing_status()
+            for fid, pr in (st.get("problems") or {}).items():
+                label = next((f.get("label") or fid for f in st.get("folders") or [] if f.get("id") == fid), fid)
+                out.append({"sev": "⚠️", "job": f"Syncthing folder {label}", "kind": "all", "ref": {}, "action": "",
+                            "problem": (f"{max(pr['pull_errors'], len(pr['errors']))} file(s) don't sync "
+                                        f"({(pr['errors'] or [('', pr['state'])])[0][1][:120]})" if pr['pull_errors'] or
+                                        pr['errors'] else "the whole folder has stopped (Syncthing reports an error: a "
+                                        "missing folder or its .stfolder marker?) — see Syncthing's own page"),
+                            "fix": "🔄 Syncthing page › Enter on the folder › What didn't sync, and why"})
     for mod in list(LOCAL_PLUGINS.values()):   # (your plugins' own checks — their mistakes never stop the Doctor)
         out.extend(plugin_doctor_rows(mod, state))
     # the 📮 outbox carries every alert from a job root runs: when its watcher isn't running they never reach you (a

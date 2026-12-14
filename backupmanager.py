@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.238"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.239"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -631,7 +631,7 @@ def excl_text(items) -> str:
 #   restic over SFTP and for replication.
 # Format 32 (2026.12.10.230): a restic lock from before this boot is removed even while another user's restic runs.
 # Format 33 (2026.12.10.231): the stuck-job watchdog in restic, Backrest, sync and replication scripts.
-SETTINGS_FORMAT = 38
+SETTINGS_FORMAT = 39
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -8624,10 +8624,13 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
     fi
     # (files with a temporary-file name are never synced, by design — said in the log at every run, never silently:
     # a real file that happens to be called "report.part" is in this list too)
-    local SIDE
-    for SIDE in "$SOURCE" $([[ "$SYNC_MODE" == bisync ]] && printf '%s' "$DEST"); do
+    local SIDE SIDES=("$SOURCE"); [[ "$SYNC_MODE" == bisync ]] && SIDES+=("$DEST")
+    local TSTAMP="${STATUS_FILE%.last}.${PAIR_HASH:0:12}.tempnames"
+    [ -n "$(find "$TSTAMP" -mtime -1 2>/dev/null)" ] && return 0   # (once a day: never a walk of a big tree every run)
+    touch "$TSTAMP" 2>/dev/null; give_back "$TSTAMP"
+    for SIDE in "${SIDES[@]}"; do
         [[ "$SIDE" == /* && -d "$SIDE" ]] || continue
-        NAMES=$(timeout 60 find "$SIDE" \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
+        NAMES=$(timeout -k 5 60 find "$SIDE" -xdev \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
             -o -name '*.part' -o -name '*.partial' -o -name '*~' -o -name '~$*' -o -name '.~lock.*#' -o -name '.*.sw[po]' \
             -o -name '.#*' -o -name '*.crdownload' -o -name '.goutputstream-*' \) -print 2>/dev/null | head -n 200)
         N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
@@ -8637,6 +8640,7 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
 
 post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
+    if [[ -n "${BM_ATTACH:-}" ]]; then bm_discord_post "$1"; return; fi   # (with the 📄 report attached)
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
     HTTP_STATUS=$(curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
@@ -8658,8 +8662,26 @@ send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
     local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"   # (each destination its own)
-    bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
     LAST_ERR=$(bm_why "$RUN_LOG")
+    # (files it couldn't read: said as that — "not allowed to read or write there" sounded like the destination —
+    # with the 📄 list of which and why: written at every failed run, attached when the alert goes out)
+    # (one report per pair: destinations run side by side, one's success never removes another's report; never for a
+    # failed pre-sync step — that "log" is the whole day's, and the step itself is the cause)
+    if [[ "$MODE" != *pre-sync* ]] && BM_SKIP_UNDER="$SRC"$'\n'"$([[ "$MODE" == *bisync* ]] && printf '%s' "$DST")" \
+            bm_skip_report "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SRC" "$DST" | md5sum | cut -c1-8)" \
+            "Sync '$JOB_ID': $SRC -> $DST" "$RUN_LOG"; then
+        if [[ "$LAST_ERR" == "not allowed to"* || "$LAST_ERR" == "see the log"* ]]; then
+            LAST_ERR="$BM_SKIP_N item(s) in Path 1 couldn't be read"
+        else   # (another cause too — the destination unreachable, full… — stays first)
+            LAST_ERR+=" - and $BM_SKIP_N item(s) in Path 1 couldn't be read"
+        fi
+        LAST_ERR+=" - the list and why: $BM_SKIP_FILE$([[ $EUID -eq 0 ]] && echo ' (root'"'"'s: read it with sudo)')"
+        [[ $EUID -ne 0 ]] && export BM_ATTACH="$BM_SKIP_FILE"
+    fi
+    grep -q "not deleting files as there were IO errors" "$RUN_LOG" 2>/dev/null && \
+        LAST_ERR+=" - and because of it nothing was removed in Path 2 this run (rclone's own safety: the mirror catches up once every file can be read)"
+    log_msg "$LAST_ERR"
+    bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
     HOST=$(hostname)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
@@ -9151,6 +9173,7 @@ sync_worker() {
             else
                 log_msg "Finished rsync $SOURCE -> $DEST"
                 send_discord_success "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$RUN_LOG"
+                bm_skip_clear "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SOURCE" "$DEST" | md5sum | cut -c1-8)"
             fi
             rm -f "$RUN_LOG"
             tool_exit $EXIT_CODE
@@ -9478,6 +9501,7 @@ sync_worker() {
             fi
             log_msg "Finished syncing ($SYNC_MODE) $SOURCE <-> $DEST"
             send_discord_success "$SOURCE" "$DEST" "$SYNC_MODE" "$RUN_LOG"
+            bm_skip_clear "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SOURCE" "$DEST" | md5sum | cut -c1-8)"   # (it read everything: its 📄 reports go)
             after_sync_notes "$RUN_LOG"
         fi
         rm -f "$RUN_LOG"
@@ -10540,7 +10564,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "WATCH_EXCLUDE": watch_exclude_regex(job),
         "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
         "SKIP_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in skip_patterns(job)),
-        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip() + "\n" + WHY_BASH.strip(),
+        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip() + "\n" + WHY_BASH.strip() + "\n" + SKIP_REPORT_BASH.strip() +
+                         "\n# 📄 what a run couldn't read, and why (root's syncs keep theirs in root's own folder)\n"
+                         f"SKIP_DIR={shlex.quote(str(BR_SKIPPED_DIR if root else SKIPPED_DIR))}",   # (root: never your folder)
         "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]) if root else ":"),
         # (root's own schedule: the run-as-you branch is never taken — your home folder isn't written into it)
@@ -12811,8 +12837,10 @@ SKIP_REPORT_BASH = r"""
 bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per item the tool left out
     # (BM_SKIP_BASE: the folder tar's relative names start from; a source folder itself gone = "missing", not "harmless")
     local SRCS=""; [[ -n "${SOURCE_DIRS[*]:-}" ]] && SRCS=$(printf '%s\n' "${SOURCE_DIRS[@]}")
-    awk -v OFS='\t' -v base="${BM_SKIP_BASE:-}" -v srcs="$SRCS" '
-    BEGIN { n = split(srcs, a, "\n"); for (k = 1; k <= n; k++) if (a[k] != "") { q = a[k]; sub(/\/+$/, "", q); SRC[q] = 1 } }
+    awk -v OFS='\t' -v base="${BM_SKIP_BASE:-}" -v srcs="$SRCS" -v under="${BM_SKIP_UNDER:-}" '
+    BEGIN { n = split(srcs, a, "\n"); for (k = 1; k <= n; k++) if (a[k] != "") { q = a[k]; sub(/\/+$/, "", q); SRC[q] = 1 }
+            nu = split(under, u, "\n"); for (k = 1; k <= nu; k++) { q = u[k]; sub(/\/+$/, "", q); if (q != "") UND[++nund] = q } }
+    function inside(p,  k) { if (!nund) return 1; for (k = 1; k <= nund; k++) if (p == UND[k] || index(p, UND[k] "/") == 1) return 1; return 0 }
     function cls(m,  l) { l = tolower(m)
         if (l ~ /does not exist, skipping|cannot be accessed, skipping/) return "missing"
         if (l ~ /permission denied|operation not permitted|errno 13\]|errno 1\]/) return "denied"
@@ -12822,6 +12850,7 @@ bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per ite
         return "other" }
     function out(p, m,  c) { gsub(/\t/, " ", p); gsub(/\t/, " ", m); if (p != "" && p !~ /^\//) p = base "/" p
         if (p == "") return
+        if (!inside(p)) return     # (a sync: only its source side — a write error at the destination is no unreadable source file)
         c = cls(m); if (c == "gone" && (p in SRC)) c = "missing"
         print c, p, m }
     # restic: "error: <what it did> /path: <why>" — the wording of <what> changes between versions ("open", "lstat",
@@ -12836,6 +12865,17 @@ bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per ite
         j = match(r, /: (Warning: )?Cannot [a-z]+: /); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
     /^tar: .*: file (changed|removed before we read it)/ { r = $0; sub(/^tar: /, "", r); j = match(r, /: file /)
         out(substr(r, 1, j - 1), substr(r, j + 2)); next }
+    # rclone: "ERROR : name: Failed to copy: failed to open source object: open /full/path: permission denied"
+    # (and a folder it cannot open: "ERROR : dir: failed to open directory "dir": open /full/dir: permission denied";
+    # the path runs to the LAST ": " — a name may hold one)
+    / ERROR : .*(: Failed to (copy|move|sync|read)|failed to open directory|error reading source directory).* open \/.*: / {
+        r = $0; sub(/^.* open \//, "/", r); i = 0; t = r
+        while ((j = index(t, ": ")) > 0) { i += j; t = substr(t, j + 1) }
+        out(substr(r, 1, i - 1), substr(r, i + 2)); next }
+    # rsync: send_files failed to open "/full/path": Permission denied (13) / opendir "/x" failed: …
+    /^rsync: .*(failed to open|opendir|readlink|readdir|link_stat) "\/[^"]*"/ { j = match($0, /"\/[^"]*"/)
+        q = substr($0, RSTART + 1, RLENGTH - 2); r = substr($0, RSTART + RLENGTH); sub(/^( failed)?: */, "", r)
+        out(q, r); next }
     /^E [^ ]+: .*(denied|error)/ { r = $0; sub(/^E /, "", r); j = index(r, ": "); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
     '
 }
@@ -13881,6 +13921,8 @@ RUN_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))   # (this run's f
 log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
+{WATCHDOG_BASH}
+bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 {NET_MOUNTS_BASH}
 {WHY_BASH}
 SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}; SKIP_KEY={shlex.quote(unit_base)}   # 📄 what a run didn't back up, and why
@@ -14684,7 +14726,11 @@ backup_current() {{
     for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
     # GNU tar: 1 = some files changed while being archived (archive still usable), 2 = fatal
     if (( TAR_RC > 1 || PIPE_FAIL )); then
-        log_line "ERROR: the archive couldn't be made (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — is the destination full or read-only?"
+        if [[ " ${{RCS[*]}} " == *" 143 "* || " ${{RCS[*]}} " == *" 137 "* ]]; then   # (stopped: the watchdog said why, just above)
+            log_line "ERROR: the archive couldn't be made: a step was stopped (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — see the line above"
+        else
+            log_line "ERROR: the archive couldn't be made (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — is the destination full or read-only?"
+        fi
         if is_remote; then rclone deletefile "$TARGET.partial" >/dev/null 2>&1; else rm -f "$TARGET.partial"; fi
         return 1
     fi
@@ -18170,7 +18216,23 @@ export PBS_PASSWORD_FILE={q(job['password_file'])}
 export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
 fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
 echo "=== $(date) — backing up to $PBS_REPOSITORY"
-proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} || fail "backup failed"
+# (proxmox-backup-client never crosses into another filesystem by itself: a disk mounted inside a folder you picked
+# would be skipped without a word. Local disks inside them are included, as restic jobs do; network / cloud
+# mounts stay out — said in the log)
+DEVS=()
+while read -r M T; do
+    M=$(printf '%b' "$M")
+    case "$T" in ext2|ext3|ext4|xfs|btrfs|zfs|vfat|exfat|ntfs|ntfs3|fuseblk|f2fs|jfs|bcachefs) ;; *) continue ;; esac
+    for S in {" ".join(q(x.rstrip("/") or "/") for x in job["sources"])}; do
+        S="${{S%/}}"   # ("/" → "": every disk mounted anywhere counts for a whole-system backup)
+        [[ "$M" == "$S"/* ]] && DEVS+=(--include-dev "$M") && echo "including the disk mounted at $M" && break
+    done
+done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
+OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
+proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
+[ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
+SKIPPED=$(grep -i "skip mount point" "$OUT" | head -n 20); rm -f "$OUT"
+[ -n "$SKIPPED" ] && echo "NOTE: left out (network / cloud / system mounts, not this computer's files): $SKIPPED"
 {f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
 {alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(hostname)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
 echo "=== done"
@@ -37267,6 +37329,18 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    if shutil.which("syncthing") and ((HOME / ".local" / "state" / "syncthing").exists() or
+                                      (HOME / ".config" / "syncthing").exists()):   # (only where it's set up)
+        with contextlib.suppress(Exception):
+            st = syncthing_status()
+            for fid, pr in (st.get("problems") or {}).items():
+                label = next((f.get("label") or fid for f in st.get("folders") or [] if f.get("id") == fid), fid)
+                out.append({"sev": "⚠️", "job": f"Syncthing folder {label}", "kind": "all", "ref": {}, "action": "",
+                            "problem": (f"{max(pr['pull_errors'], len(pr['errors']))} file(s) don't sync "
+                                        f"({(pr['errors'] or [('', pr['state'])])[0][1][:120]})" if pr['pull_errors'] or
+                                        pr['errors'] else "the whole folder has stopped (Syncthing reports an error: a "
+                                        "missing folder or its .stfolder marker?) — see Syncthing's own page"),
+                            "fix": "🔄 Syncthing page › Enter on the folder › What didn't sync, and why"})
     for mod in list(LOCAL_PLUGINS.values()):   # (your plugins' own checks — their mistakes never stop the Doctor)
         out.extend(plugin_doctor_rows(mod, state))
     # the 📮 outbox carries every alert from a job root runs: when its watcher isn't running they never reach you (a
@@ -38025,7 +38099,58 @@ def syncthing_status() -> dict:
             cfg = {}
         st["folders"] = cfg.get("folders") or []
         st["devices"] = [d for d in cfg.get("devices") or [] if d.get("deviceID") != st["id"]]
+        st["problems"] = syncthing_folder_problems(st["folders"], cfg.get("gui") or {})
     return st
+
+
+def syncthing_folder_problems(folders: list[dict], gui: dict) -> dict:
+    """Per folder: files that didn't sync, and why — {folder id: {"state", "pull_errors", "need", "errors":
+    [(path, why)]}}, from Syncthing's own REST API on this computer (its key from its own settings, sent in a header,
+    never shown). Folders without a problem are left out; {} when Syncthing can't be asked."""
+    import urllib.request
+    import socket as _so
+    import time as _t
+    key = str(gui.get("apiKey") or "")
+    addr = str(gui.get("address") or "127.0.0.1:8384")
+    if not key or addr.startswith(("/", "unix")) or ":" not in addr:
+        return {}
+    host, _sep, port = addr.rpartition(":")
+    if not port.isdigit():
+        return {}
+    if host in ("", "0.0.0.0", "[::]", "::"):
+        host = "127.0.0.1"
+    try:   # (this computer only: the key never goes to an address this computer doesn't hold — a LAN IP that moved,
+        fam = _so.AF_INET6 if host.startswith("[") else _so.AF_INET   # a name DNS points elsewhere)
+        with _so.socket(fam, _so.SOCK_STREAM) as t_:
+            t_.bind((host.strip("[]"), 0))
+    except OSError:
+        return {}
+    deadline = _t.monotonic() + 15   # (the whole check: a slow Syncthing never holds the Doctor for minutes)
+    base = f"{'https' if gui.get('useTLS') else 'http'}://{host}:{port}"
+    import ssl
+    ctx = ssl._create_unverified_context() if gui.get("useTLS") else None   # (its own certificate, on this computer)
+
+    def get(path: str):
+        req = urllib.request.Request(base + path, headers={"X-API-Key": key, "User-Agent": "backupmanager"})
+        with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
+            return json.loads(r.read(2_000_000) or b"null")
+    out: dict = {}
+    for f in folders:
+        fid = urllib.parse.quote(str(f.get("id") or ""))
+        if not fid or f.get("paused"):
+            continue
+        if _t.monotonic() > deadline:
+            break
+        try:
+            stat = get(f"/rest/db/status?folder={fid}") or {}
+            errs = (get(f"/rest/folder/errors?folder={fid}&perpage=50") or {}).get("errors") or []
+        except Exception:   # noqa: BLE001 — (not reachable now: nothing said rather than a wrong "all fine")
+            return {}
+        pe, state = int(stat.get("pullErrors") or 0), str(stat.get("state") or "")
+        if pe or errs or state == "error":
+            out[f["id"]] = {"state": state, "pull_errors": pe, "need": int(stat.get("needTotalItems") or 0),
+                            "errors": [(str(e.get("path") or ""), str(e.get("error") or ""))[:2] for e in errs]}
+    return out
 
 # ✋ Hand-edit protection around every generator that writes a job's script / units
 generate_restic_backup_files = _guard(lambda job, state, *a, **k: ("restic", job, state), generate_restic_backup_files)
@@ -50805,7 +50930,18 @@ class BackupManagerApp(App):
                                       if rc == 0 else out.strip()[-400:])
                 self.call_from_thread(self._st_refresh)
             self.run_worker(work, thread=True, group="st-folder")
-        return [(("▶ Resume syncing this folder" if paused else "⏸ Pause syncing this folder (here)"), toggle),
+        pr = ((getattr(self, "st_status", None) or {}).get("problems") or {}).get(x["id"])
+
+        def problems() -> None:
+            lines = [f"State: {pr['state'] or '?'} · {pr['pull_errors']} file(s) failed to sync · {pr['need']} still "
+                     "to fetch", ""] + [f"  {p_}\n      {why}" for p_, why in pr["errors"]]
+            if len(pr["errors"]) >= 50:
+                lines.append("  … (the first 50)")
+            lines += ["", "Often: a file only another user (root) may read or write here, a name another system "
+                          "doesn't allow, or a full disk. Syncthing tries again on its own."]
+            self._show_text(f"⚠️ {x.get('label') or x['id']} — what didn't sync, and why", "\n".join(lines))
+        return ([("⚠️ What didn't sync, and why", problems)] if pr else []) + [
+                (("▶ Resume syncing this folder" if paused else "⏸ Pause syncing this folder (here)"), toggle),
                 ("➕ Share it with another device…", lambda: press("btn-st-share")),
                 ("🌐 More (versions, ignore patterns…) in Syncthing's web page", lambda: press("btn-st-web"))]
 
@@ -51033,8 +51169,11 @@ class BackupManagerApp(App):
             t = self.query_one("#st-table", DataTable)
         except Exception:
             return
+        probs = st.get("problems") or {}
         lab.update(("❌ Syncthing isn't installed — ▶ Install & Start" if not st["installed"] else
                     "⏸ Syncthing isn't running — ▶ Install & Start" if not st["running"] else
+                    f"⚠️ {len(probs)} folder(s) have files that don't sync — Enter on the folder shows which and why · "
+                    f"this device's ID: {st['id']}" if probs else
                     f"✅ Running · this device's ID: {st['id']}"))
         t.clear()
         names = {d["deviceID"]: d.get("name") or d["deviceID"][:7] for d in st["devices"]}
@@ -51043,7 +51182,11 @@ class BackupManagerApp(App):
             shared = [names.get(d.get("deviceID"), d.get("deviceID", "")[:7]) for d in f.get("devices") or []
                       if d.get("deviceID") != st["id"]]
             ver = (f.get("versioning") or {}).get("type") or "—"
-            t.add_row("⏸" if f.get("paused") else "📁", f.get("label") or f["id"], f.get("path", ""),
+            pr = probs.get(f["id"])
+            t.add_row("⏸" if f.get("paused") else "⚠️" if pr else "📁",
+                      (f.get("label") or f["id"]) + ((f" — {max(pr['pull_errors'], len(pr['errors']))} not synced"
+                                                      if pr['pull_errors'] or pr['errors'] else " — stopped (error)")
+                                                     if pr else ""), f.get("path", ""),
                       ", ".join(shared) or "(not shared yet)", ver)
         for d in st["devices"]:
             t.add_row("💻", d.get("name") or "", d["deviceID"], ", ".join(d.get("addresses") or []), "")

@@ -311,6 +311,8 @@ RUN_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))   # (this run's f
 log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
+{WATCHDOG_BASH}
+bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 {NET_MOUNTS_BASH}
 {WHY_BASH}
 SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}; SKIP_KEY={shlex.quote(unit_base)}   # 📄 what a run didn't back up, and why
@@ -1114,7 +1116,11 @@ backup_current() {{
     for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
     # GNU tar: 1 = some files changed while being archived (archive still usable), 2 = fatal
     if (( TAR_RC > 1 || PIPE_FAIL )); then
-        log_line "ERROR: the archive couldn't be made (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — is the destination full or read-only?"
+        if [[ " ${{RCS[*]}} " == *" 143 "* || " ${{RCS[*]}} " == *" 137 "* ]]; then   # (stopped: the watchdog said why, just above)
+            log_line "ERROR: the archive couldn't be made: a step was stopped (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — see the line above"
+        else
+            log_line "ERROR: the archive couldn't be made (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — is the destination full or read-only?"
+        fi
         if is_remote; then rclone deletefile "$TARGET.partial" >/dev/null 2>&1; else rm -f "$TARGET.partial"; fi
         return 1
     fi

@@ -340,7 +340,58 @@ def syncthing_status() -> dict:
             cfg = {}
         st["folders"] = cfg.get("folders") or []
         st["devices"] = [d for d in cfg.get("devices") or [] if d.get("deviceID") != st["id"]]
+        st["problems"] = syncthing_folder_problems(st["folders"], cfg.get("gui") or {})
     return st
+
+
+def syncthing_folder_problems(folders: list[dict], gui: dict) -> dict:
+    """Per folder: files that didn't sync, and why — {folder id: {"state", "pull_errors", "need", "errors":
+    [(path, why)]}}, from Syncthing's own REST API on this computer (its key from its own settings, sent in a header,
+    never shown). Folders without a problem are left out; {} when Syncthing can't be asked."""
+    import urllib.request
+    import socket as _so
+    import time as _t
+    key = str(gui.get("apiKey") or "")
+    addr = str(gui.get("address") or "127.0.0.1:8384")
+    if not key or addr.startswith(("/", "unix")) or ":" not in addr:
+        return {}
+    host, _sep, port = addr.rpartition(":")
+    if not port.isdigit():
+        return {}
+    if host in ("", "0.0.0.0", "[::]", "::"):
+        host = "127.0.0.1"
+    try:   # (this computer only: the key never goes to an address this computer doesn't hold — a LAN IP that moved,
+        fam = _so.AF_INET6 if host.startswith("[") else _so.AF_INET   # a name DNS points elsewhere)
+        with _so.socket(fam, _so.SOCK_STREAM) as t_:
+            t_.bind((host.strip("[]"), 0))
+    except OSError:
+        return {}
+    deadline = _t.monotonic() + 15   # (the whole check: a slow Syncthing never holds the Doctor for minutes)
+    base = f"{'https' if gui.get('useTLS') else 'http'}://{host}:{port}"
+    import ssl
+    ctx = ssl._create_unverified_context() if gui.get("useTLS") else None   # (its own certificate, on this computer)
+
+    def get(path: str):
+        req = urllib.request.Request(base + path, headers={"X-API-Key": key, "User-Agent": "backupmanager"})
+        with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
+            return json.loads(r.read(2_000_000) or b"null")
+    out: dict = {}
+    for f in folders:
+        fid = urllib.parse.quote(str(f.get("id") or ""))
+        if not fid or f.get("paused"):
+            continue
+        if _t.monotonic() > deadline:
+            break
+        try:
+            stat = get(f"/rest/db/status?folder={fid}") or {}
+            errs = (get(f"/rest/folder/errors?folder={fid}&perpage=50") or {}).get("errors") or []
+        except Exception:   # noqa: BLE001 — (not reachable now: nothing said rather than a wrong "all fine")
+            return {}
+        pe, state = int(stat.get("pullErrors") or 0), str(stat.get("state") or "")
+        if pe or errs or state == "error":
+            out[f["id"]] = {"state": state, "pull_errors": pe, "need": int(stat.get("needTotalItems") or 0),
+                            "errors": [(str(e.get("path") or ""), str(e.get("error") or ""))[:2] for e in errs]}
+    return out
 
 # ✋ Hand-edit protection around every generator that writes a job's script / units
 generate_restic_backup_files = _guard(lambda job, state, *a, **k: ("restic", job, state), generate_restic_backup_files)

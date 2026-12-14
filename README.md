@@ -335,6 +335,28 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.239
+
+**The last quiet gaps: syncs, Syncthing and Proxmox Backup Server.**
+- **A sync that can't read a file now says which and why.** It fails as before, but the alert names the real cause
+  ("N items in Path 1 couldn't be read", not a vague "not allowed to read or write there", which sounded like the
+  destination) with the 📄 list attached, as backups do, and under Logs › 📄 Skipped Files; a run that reads
+  everything clears it. An rclone mirror that hits such a file also says it removed nothing at the destination that
+  run (rclone's own safety), so deleted files piling up there are no longer a mystery.
+- **Syncthing folders with files that don't sync now show it:** ⚠️ on the 🔄 Syncthing page (and a row in the
+  Doctor), and Enter on the folder › "What didn't sync, and why" lists each file with Syncthing's own reason (a file
+  only root may read, a name the other system doesn't allow…). Read from Syncthing on this computer; nothing changes
+  in its settings.
+- **Proxmox Backup Server jobs back up disks mounted inside your folders.** Its client never crosses into another
+  filesystem by itself, so such a disk was skipped without a word. Local disks are now included (as restic jobs do);
+  network and cloud mounts stay out, and the run's log names them.
+- **Borg, Kopia and tar jobs get the stuck-job watchdog** restic jobs and syncs already have: a step where nothing is
+  read or computed for 30 minutes (a hung network share or disk) is stopped and the run reports it, instead of
+  hanging until the next one. A long backup that's moving is never touched. A stopped tar run now says a step was
+  stopped, not "is the destination full?".
+- Settings format 39: existing jobs are asked once to have their files rewritten (syncs pick up the report);
+  PBS scripts are written again when the job is saved.
+
 ### 2026.12.10.238
 
 **🐳 The permissions check names the container behind a file you can't read.**
@@ -401,25 +423,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   instead of a quiet "ok": the restore kit would have lacked them.
 - Fix: the report attached on Discord was named `….txt_`, so Discord didn't show it as text. It's `….txt` now.
 - Settings format 35: existing jobs are asked once to have their files rewritten.
-
-### 2026.12.10.234
-
-**Backups no longer leave files out quietly.**
-- **A run that made its backup but couldn't read some files now says so with ⚠️**, as its own warning alert, instead
-  of a note tucked inside the green "completed" message (which you never saw if you'd switched success alerts off).
-  The job tables, the Home health list and the health report show it as ⚠️ too. Restic, Borg, Kopia and tar jobs.
-- **📄 A report of what wasn't backed up, and why**, attached to that alert (Discord, email, ntfy, Apprise) and under
-  Logs › 📄 Skipped Files. Each item is sorted by reason in plain words (only another user, often root, may read it;
-  the disk couldn't read it; a folder isn't there; it changed or vanished during the run) with what to do about it.
-- **The reports clean up after themselves:** the newest 5 per job, none older than 30 days, and all of a job's
-  reports are removed as soon as a run of it skips nothing.
-- **A restic run that exits with "some files couldn't be read" is always reported**, even when restic words it in a
-  way the app didn't recognise.
-- **File history fix:** a file that was there but couldn't be read (root-only) was recorded as one backupmanager had
-  made, so putting "the original" back would have deleted it. It isn't recorded any more.
-- Why: see [docs/DECISIONS.md](docs/DECISIONS.md), "Files a backup can't read". Next in the same direction: imported
-  Backrest plans, the config backup and syncs; a check when a job is saved; and a way to read root-owned files.
-- Settings format 34: existing jobs are asked once to have their files rewritten.
 <!-- recent-changes:end -->
 
 ## License

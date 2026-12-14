@@ -1843,6 +1843,15 @@ def test_alert_attaches_the_report_on_discord(tmp_path):
             assert f"filename={rep.name}\n" in args, args            # (the name as it is: .txt, so Discord shows it)
 
 
+def test_skip_parser_has_no_quote_that_ends_it():
+    """The parser is an awk program in single quotes inside bash: one apostrophe in it (a comment's "can't") ends it
+    and breaks every script that carries it — it happened three times."""
+    s = BM.SKIP_REPORT_BASH
+    a = s.index("awk ", s.index("bm_skip_items() {"))
+    prog = s[s.index("'", s.index("under=", a)) + 1:s.index("\n    '\n}", a)]
+    assert "'" not in prog, prog[max(0, prog.index("'") - 80):prog.index("'") + 20]
+
+
 def test_skip_parser_reads_only_the_tools_own_lines(tmp_path):
     """The report lists what the TOOL couldn't read: never the script's own log lines quoting it; restic's
     "Readdirnames X failed" gives X; a source folder itself gone is "missing", not "harmless"."""
@@ -1856,13 +1865,20 @@ def test_skip_parser_reads_only_the_tools_own_lines(tmp_path):
         "error: openfile for readdirnames failed: open /data/private: permission denied\n"
         "error: open /data/x.txt: permission denied\n"
         "error: lstat /data/tmp.part: no such file or directory\n"
+        "2026/12/14 11:21:57 ERROR : priv: failed to open directory \"priv\": open /data/priv: permission denied\n"
+        "2026/12/14 11:21:57 ERROR : x: Failed to copy: open /dest/x.partial: permission denied\n"
         "/home/alex/gone does not exist, skipping\n")
     script = BM.SKIP_REPORT_BASH + f'\nSOURCE_DIRS=(/home/alex/missing /srv)\nbm_skip_items < {log}\n'
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60).stdout
     rows = sorted(tuple(line.split("\t")[:2]) for line in out.splitlines())
-    assert rows == [("denied", "/data/private"), ("denied", "/data/x.txt"), ("denied", "/home/alex/d"),
+    assert rows == [("denied", "/data/priv"), ("denied", "/data/private"), ("denied", "/data/x.txt"),
+                    ("denied", "/dest/x.partial"), ("denied", "/home/alex/d"),
                     ("denied", "/srv/a"), ("gone", "/data/tmp.part"), ("missing", "/home/alex/gone"),
                     ("missing", "/home/alex/missing")], out   # (restic 0.16 to 0.18 wordings)
+    # a sync: only its source side counts (a write error at the destination is no unreadable source file)
+    out2 = subprocess.run(["bash", "-c", BM.SKIP_REPORT_BASH + f'\nBM_SKIP_UNDER=/data bm_skip_items < {log}\n'],
+                          capture_output=True, text=True, timeout=60).stdout
+    assert "/dest/x.partial" not in out2 and "/data/priv" in out2 and "/home/alex" not in out2, out2
 
 
 def test_a_completed_run_with_warnings_resets_the_repeat_rule(tmp_path):
@@ -2118,3 +2134,145 @@ def test_convert_an_imported_plan_into_a_normal_job(home, monkeypatch):
                                         job["tag"], "--group-by", "host,tags", "--keep-last", "5"], env=env,
                                        capture_output=True, text=True, timeout=60).stdout)
     assert len(groups) == 1, groups                     # (one history: retention thins old and new together)
+
+
+def test_syncthing_folder_problems_read_for_real(tmp_path):
+    """A Syncthing folder with a file it can't read: its per-folder errors come from Syncthing's own REST API (the
+    key from its settings, in a header) — real Syncthing, started for this test in a throw-away folder."""
+    import json
+    import socket
+    import time
+    if not shutil.which("syncthing") or os.geteuid() == 0:
+        pytest.skip("syncthing isn't installed (or root reads everything)")
+    with socket.socket() as s_:
+        s_.bind(("127.0.0.1", 0))
+        port = s_.getsockname()[1]
+    home, data = tmp_path / "st", tmp_path / "data"
+    data.mkdir()
+    (data / "ok.txt").write_text("x")
+    (data / "locked.txt").write_text("secret")
+    (data / "locked.txt").chmod(0)
+    key = "test-api-key-123"
+    p = subprocess.Popen(["syncthing", "serve", f"--home={home}", "--no-browser", "--no-default-folder",
+                          f"--gui-address=127.0.0.1:{port}", f"--gui-apikey={key}", "--skip-port-probing",
+                          "--no-upgrade"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        cfg = None
+        for _ in range(60):
+            r = subprocess.run(["syncthing", "cli", f"--home={home}", f"--gui-address=127.0.0.1:{port}", f"--gui-apikey={key}", "config",
+                                "dump-json"], capture_output=True,
+                               text=True, timeout=20)
+            if r.returncode == 0:
+                cfg = json.loads(r.stdout)
+                break
+            time.sleep(0.5)
+        assert cfg, "syncthing didn't start"
+        subprocess.run(["syncthing", "cli", f"--home={home}", f"--gui-address=127.0.0.1:{port}", f"--gui-apikey={key}", "config",
+                        "folders", "add", "--id", "f1", "--label",
+                        "Docs", "--path", str(data)], capture_output=True, check=True, timeout=20)
+        probs = {}
+        for _ in range(40):
+            probs = BM.syncthing_folder_problems([{"id": "f1"}], {**cfg["gui"], "address": f"127.0.0.1:{port}", "apiKey": key})
+            if probs:
+                break
+            time.sleep(0.5)
+        assert "f1" in probs and any("locked.txt" in p_ for p_, _w in probs["f1"]["errors"]), probs
+        assert key not in json.dumps(probs)            # (the key is never part of what's shown)
+        # (an address this computer doesn't hold — a LAN IP that moved: the key is never sent there)
+        assert BM.syncthing_folder_problems([{"id": "f1"}], {**cfg["gui"], "address": "192.0.2.77:8384",
+                                                               "apiKey": key}) == {}
+    finally:
+        (data / "locked.txt").chmod(0o644)
+        os.killpg(p.pid, 15)
+        p.wait(timeout=20)
+
+
+def test_pbs_job_includes_disks_mounted_inside_its_folders(tmp_path):
+    """proxmox-backup-client never crosses into another filesystem by itself: a disk mounted inside a chosen folder is
+    passed with --include-dev (as restic jobs back it up); a network mount isn't, and what stays out is logged."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "findmnt").write_text("#!/bin/sh\nprintf '/srv/data/photos ext4\\n/srv/data/nas nfs4\\n/other xfs\\n'\n")
+    (fake / "proxmox-backup-client").write_text('#!/bin/sh\necho "$@" > "$ARGS"\necho "skip mount point: /srv/data/nas"\n')
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    s = BM.pbs_script({"name": "x", "sources": ["/srv/data/"], "repository": "u@pbs@h:ds", "password_file": "/p"})
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "ARGS": str(tmp_path / "args")}
+    r = subprocess.run(["bash", "-c", s], env=env, capture_output=True, text=True, timeout=60)
+    args = (tmp_path / "args").read_text()
+    assert "--include-dev /srv/data/photos" in args and "nas" not in args and "/other" not in args, args
+    assert "left out" in r.stdout and "/srv/data/nas" in r.stdout, r.stdout
+    whole = BM.pbs_script({"name": "x", "sources": ["/"], "repository": "u@pbs@h:ds", "password_file": "/p"})
+    subprocess.run(["bash", "-c", whole], env=env, capture_output=True, text=True, timeout=60)
+    args = (tmp_path / "args").read_text()                 # (a whole-system backup: every disk mounted anywhere)
+    assert "--include-dev /srv/data/photos" in args and "--include-dev /other" in args, args
+    (fake / "proxmox-backup-client").write_text('#!/bin/sh\necho "connection refused"\nexit 1\n')
+    r = subprocess.run(["bash", "-c", s], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "FAILED" in r.stdout
+
+
+@pytest.mark.parametrize("tool", ["rclone", "rsync"])
+def test_a_sync_that_cant_read_a_file_says_which_and_why(home, tool):
+    """A sync that can't read a file in its source fails (as before), but now says so as that — with the 📄 list of
+    which and why — instead of a vague "not allowed to read or write there"; an rclone mirror also says it removed
+    nothing this run (rclone's own safety). A run that reads everything clears the report."""
+    if not shutil.which(tool) or os.geteuid() == 0:
+        pytest.skip(f"{tool} isn't installed (or root reads everything)")
+    tmp_path, src, _pw = home
+    dest = tmp_path / "mirror"
+    dest.mkdir()
+    BM.ensure_sync_marker(str(dest))
+    (dest / "stale.txt").write_text("deleted at the source long ago")
+    locked = src / "locked.txt"
+    locked.write_text("x")
+    locked.chmod(0)
+    job = {"id": f"m-{tool}", "label": "mirror", "source": str(src), "dest": str(dest), "mode": "oneway",
+           "trigger": "manual", "tool": tool}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    ok, msg = BM.apply_sync_job(st, job)
+    assert ok, msg
+    try:
+        p = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300,
+                           env={**os.environ, "HOME": os.environ["HOME"]}, start_new_session=True)
+        assert p.returncode != 0
+        reps = [f for f in BM.skipped_reports() if f.name.startswith(f"sync-m-{tool}-")]   # (one per pair)
+        assert len(reps) == 1 and str(locked) in reps[0].read_text(), (p.stdout[-1500:], p.stderr[-1500:])
+        logs = "\n".join(f.read_text() for f in BM.SYNC_LOGS_DIR.glob("*.log")) if BM.SYNC_LOGS_DIR.exists() else ""
+        if tool == "rclone":
+            assert (dest / "stale.txt").exists()          # (rclone removed nothing: said in the alert's text)
+        locked.chmod(0o644)
+        _run(Path(job["script_path"]))
+        assert not [f for f in BM.skipped_reports() if f.name.startswith(f"sync-m-{tool}-")]
+    finally:
+        locked.chmod(0o644)
+
+
+def test_tar_job_watchdog_stops_a_stuck_step(home, tmp_path):
+    """Borg, Kopia and tar jobs have the stuck-job watchdog too (2026.12.10.239): a step where nothing moves (here a
+    compressor that hangs) is stopped, the run reports it as failed instead of hanging for ever — real bash, a
+    20-second limit checked every 2 seconds."""
+    import time
+    tmp, src, pw = home
+    dest = tmp / "archives"
+    dest.mkdir()
+    BM.ensure_sync_marker(str(dest))
+    job = _job(tmp, src, pw, repo=str(dest), engine="tar", tar_encrypt=False, compression="zstd")
+    st = {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []}
+    BM.generate_engine_backup_files(job, st)
+    script = next(BM.SCRIPTS_DIR.glob("tar-backup-home*.sh"))
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for tool in ("zstd", "gzip"):                      # (a compressor that hangs: nothing read, nothing computed)
+        (fake / tool).write_text("#!/bin/sh\nexec python3 -c 'import time; time.sleep(300)'\n")
+        (fake / tool).chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "BM_WATCHDOG_MIN": "1", "BM_WATCHDOG_SECS": "20",
+           "BM_WATCHDOG_TICK": "2"}
+    t = time.time()
+    p = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=200,
+                       start_new_session=True)
+    took = time.time() - t
+    log = max(BM.job_log_files("tar", job), key=lambda f: f.stat().st_mtime).read_text()
+    assert p.returncode != 0 and took < 150, (took, p.stdout[-800:])
+    assert "no progress for 1 minutes" in log and "a step was stopped" in log, log[-1500:]
+    assert "destination full" not in log                       # (not blamed on the destination)

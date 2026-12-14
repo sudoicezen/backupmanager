@@ -910,10 +910,11 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                                                         r.get("tag", ""))))
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-            self.call_from_thread(self._br_convert_review, job, draft, res, probes)
+            report = access_report_text("restic", {"name": job.get("plan_id") or job["name"]}, res)   # (reads containers)
+            self.call_from_thread(self._br_convert_review, job, draft, res, probes, report)
         self.run_worker(work_, thread=True, group="br-convert", exclusive=True)
 
-    def _br_convert_review(self, job: dict, draft: dict, res: dict, probes: list) -> None:
+    def _br_convert_review(self, job: dict, draft: dict, res: dict, probes: list, report: tuple) -> None:
         name = job.get("plan_id") or job["name"]
         self.set_status("")
         bad = [p for p in probes if not p[1]]
@@ -923,7 +924,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                                 f"• {d['uri']}: {why}" for d, _ok, why, _p in bad) + "\n\nOften: an SSH key only "
                             "root has, or a login file only root can read. Nothing was changed.")
             return
-        text, n = access_report_text("restic", {"name": name}, res)
+        text, n = report
         if n < 0:
             self._result("🔄 Convert", False, text)
             return

@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.238
+
+**🐳 The permissions check names the container behind a file you can't read.**
+- When something a backup or sync can't read sits in a folder a running container uses, the 🔍 check says which
+  container and why its files aren't yours: it runs as root (no PUID, no `user:`), its PUID isn't you (the fix: your
+  id), it keeps the data in a named volume (a folder only root may open), or its PUID is you and the file still
+  isn't (the image ignores PUID, or a plain `docker exec` made it: use `docker exec -u`).
+- It reads the containers as they really run (`docker` / `podman inspect`, where you can use them without sudo), not
+  their compose files: those don't show an image that ignores its PUID.
+- **Syncs say what they skip by name.** Files with a temporary-file name (`*.tmp`, `*.part`, `*~`, `~$*`,
+  `*.crdownload`…) are never synced, on purpose; a run now names them in its log (a real file that happens to be
+  called `report.part` used to be left out without a word).
+- Settings format 38: existing jobs are asked once to have their files rewritten (syncs pick up the note).
+
 ### 2026.12.10.237
 
 **🔄 Convert an imported Backrest plan into a normal job that runs as you**, keeping its history.

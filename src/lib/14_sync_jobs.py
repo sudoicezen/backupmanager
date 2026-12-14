@@ -340,6 +340,17 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
         log_msg "NOTE: $N link(s) were left out (rclone doesn't follow links): $(printf '%s' "$NAMES" | head -n 5 | paste -sd ',' | cut -c1-300)"
         send_sync_warning "Sync $JOB_ID: $N link(s) left out" "rclone doesn't copy links (shortcuts) by default, so these aren't in $DEST. If they matter, copy what they point to instead. (Said once a week.)" "$(printf '%s' "$NAMES" | head -n 5)"
     fi
+    # (files with a temporary-file name are never synced, by design — said in the log at every run, never silently:
+    # a real file that happens to be called "report.part" is in this list too)
+    local SIDE
+    for SIDE in "$SOURCE" $([[ "$SYNC_MODE" == bisync ]] && printf '%s' "$DEST"); do
+        [[ "$SIDE" == /* && -d "$SIDE" ]] || continue
+        NAMES=$(timeout 60 find "$SIDE" \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
+            -o -name '*.part' -o -name '*.partial' -o -name '*~' -o -name '~$*' -o -name '.~lock.*#' -o -name '.*.sw[po]' \
+            -o -name '.#*' -o -name '*.crdownload' -o -name '.goutputstream-*' \) -print 2>/dev/null | head -n 200)
+        N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
+        (( ${N:-0} > 0 )) && log_msg "NOTE: $N file(s) in $SIDE have a temporary-file name (*.tmp, *.part, *~, ~\$*, *.crdownload…) and are never synced, on purpose: $(printf '%s' "$NAMES" | head -n 5 | paste -sd ',' | cut -c1-300)"
+    done
 }
 
 post_to_discord() {

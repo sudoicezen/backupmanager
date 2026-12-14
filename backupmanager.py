@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.237"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.238"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -631,7 +631,7 @@ def excl_text(items) -> str:
 #   restic over SFTP and for replication.
 # Format 32 (2026.12.10.230): a restic lock from before this boot is removed even while another user's restic runs.
 # Format 33 (2026.12.10.231): the stuck-job watchdog in restic, Backrest, sync and replication scripts.
-SETTINGS_FORMAT = 37
+SETTINGS_FORMAT = 38
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -8622,6 +8622,17 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
         log_msg "NOTE: $N link(s) were left out (rclone doesn't follow links): $(printf '%s' "$NAMES" | head -n 5 | paste -sd ',' | cut -c1-300)"
         send_sync_warning "Sync $JOB_ID: $N link(s) left out" "rclone doesn't copy links (shortcuts) by default, so these aren't in $DEST. If they matter, copy what they point to instead. (Said once a week.)" "$(printf '%s' "$NAMES" | head -n 5)"
     fi
+    # (files with a temporary-file name are never synced, by design — said in the log at every run, never silently:
+    # a real file that happens to be called "report.part" is in this list too)
+    local SIDE
+    for SIDE in "$SOURCE" $([[ "$SYNC_MODE" == bisync ]] && printf '%s' "$DEST"); do
+        [[ "$SIDE" == /* && -d "$SIDE" ]] || continue
+        NAMES=$(timeout 60 find "$SIDE" \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
+            -o -name '*.part' -o -name '*.partial' -o -name '*~' -o -name '~$*' -o -name '.~lock.*#' -o -name '.*.sw[po]' \
+            -o -name '.#*' -o -name '*.crdownload' -o -name '.goutputstream-*' \) -print 2>/dev/null | head -n 200)
+        N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
+        (( ${N:-0} > 0 )) && log_msg "NOTE: $N file(s) in $SIDE have a temporary-file name (*.tmp, *.part, *~, ~\$*, *.crdownload…) and are never synced, on purpose: $(printf '%s' "$NAMES" | head -n 5 | paste -sd ',' | cut -c1-300)"
+    done
 }
 
 post_to_discord() {
@@ -15489,6 +15500,7 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
     if res["path"]:
         lines += ["== A folder on the way can't be opened (it needs x) - everything below it is out of reach =="] + \
                  [f"  {p}" for p in res["path"]] + [""]
+    mounts = container_mounts() if any(i["uid"] != res["uid"] for i in res["items"]) else []
     for need, title in (("read", f"== Can't be read: they'd be left out of every run ({{}}) =="),
                         ("write", "== Can't be changed here: the sync would fail on these ({}) ==")):
         its = [i for i in res["items"] if i["need"] == need]
@@ -15498,6 +15510,9 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
         for it in its[:2000]:
             why, fix = access_why(it, res["uid"], res["gids"])
             lines += [f"  {it['path']}{'/' if it['type'] == 'd' else ''}", f"      why: {why}", f"      fix: {fix}"]
+            cw = container_why(it["path"], mounts, res["uid"], it["uid"], it["user"]) if it["uid"] != res["uid"] else ""
+            if cw:
+                lines.append(f"      🐳 {cw}")
         if len(its) > 2000:
             lines.append(f"  … and {len(its) - 2000} more")
         lines.append("")
@@ -15508,6 +15523,94 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
     lines += ["A folder listed is left out with everything in it. Files made later (a container writing as root next",
               "week) show up in the run's own ⚠️ report (Logs › 📄 Skipped Files)."]
     return "\n".join(lines), n
+
+
+def container_mounts() -> list[dict]:
+    """Running containers (docker / podman you can use without sudo) and what they mount WRITABLE: [{"name", "engine",
+    "rootless", "user" (Config.User: its user: setting or the image's own USER), "puid", "pgid", "src", "dst",
+    "type", "volume"}] — one per mount. [] when none can be read. Only those fields are kept (never the rest of a
+    container's environment: passwords live there). For the 🔍 check: a file you can't read, inside a folder a
+    container writes to, is explained by that container."""
+    out: list[dict] = []
+    for eng in ("docker", "podman"):
+        if not shutil.which(eng):
+            continue
+        if eng == "podman" and not (HOME / ".local" / "share" / "containers").is_dir():
+            continue   # (never set podman up for someone who doesn't use it — Fedora ships it)
+        rc, ids = _run_quiet([eng, "ps", "-q"], timeout=15)
+        if rc != 0 or not ids.split():
+            continue
+        try:   # (stdout alone, whatever the exit code: a container that stopped meanwhile mustn't hide the others)
+            r = subprocess.run([eng, "inspect", *ids.split()], capture_output=True, text=True, timeout=30,
+                               stdin=subprocess.DEVNULL)
+            items = json.loads(r.stdout or "[]")
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            continue
+        rootless = eng == "podman"
+        if eng == "docker":
+            rc, info = _run_quiet(["docker", "info", "--format", "{{json .SecurityOptions}}"], timeout=15)
+            rootless = rc == 0 and "rootless" in info
+        for c in items or []:
+            env = {k: v for k, _s, v in (e.partition("=") for e in (c.get("Config") or {}).get("Env") or [])
+                   if k in ("PUID", "PGID", "PLEX_UID", "PLEX_GID")}
+            base = {"name": (c.get("Name") or "").lstrip("/"), "engine": eng, "rootless": rootless,
+                    "user": str((c.get("Config") or {}).get("User") or ""),
+                    "puid": env.get("PUID", env.get("PLEX_UID", "")), "pgid": env.get("PGID", env.get("PLEX_GID", ""))}
+            for m in c.get("Mounts") or []:
+                src = str(m.get("Source") or "")
+                if src.startswith("/") and m.get("Type") in ("bind", "volume") and not src.endswith(".sock") \
+                        and m.get("RW") is not False:   # (a read-only mount can't have written anything)
+                    out.append({**base, "src": os.path.realpath(src), "dst": str(m.get("Destination") or ""),
+                                "type": m.get("Type"), "volume": str(m.get("Name") or "")})
+    return out
+
+
+def container_why(path: str, mounts: list[dict], uid: int, owner_uid: int | None = None, owner: str = "") -> str:
+    """Which running container writes where this path is, and why its files aren't yours ('' = none does).
+    owner_uid / owner: who the file belongs to (a database image starts as root, then writes as its own user)."""
+    real = os.path.realpath(path)
+    hits = [m for m in mounts if real == m["src"] or real.startswith(m["src"].rstrip("/") + "/")]
+    if not hits:
+        return ""
+    longest = max(len(m["src"]) for m in hits)
+    hits = [m for m in hits if len(m["src"]) == longest]
+    # (several mount the same folder: the one that explains it first — not one that runs as you)
+    hits.sort(key=lambda m: (m["puid"] == str(uid) or m["user"].split(":")[0] == str(uid)))
+    best = hits[0]
+    who = f"container {best['name']} ({best['engine']})" + \
+        (f" (and {', '.join(m['name'] for m in hits[1:])})" if len(hits) > 1 else "")
+    if best["type"] == "volume":
+        return (f"{who} keeps it in a named volume ({best['volume'] or '?'}), in a folder only root may open. Mount a "
+                "folder of yours instead (a bind mount), or back the volume up with a dump / root job")
+    if best.get("rootless"):
+        fix = ("podman unshare chown -R 0:0 <folder>" if best["engine"] == "podman" else
+               "docker run --rm -v <folder>:/x alpine chown -R 0:0 /x")
+        return (f"{who} is rootless: its own users are 'sub-ids' on this computer ({owner or owner_uid}), neither "
+                "you nor root - a PUID won't fix that. Run it so its user is you (podman: userns_mode: keep-id), or "
+                f"give the files back to you once: {fix}")
+    gid = os.getgid()
+    owner = owner or (str(owner_uid) if owner_uid is not None else "another user")
+    if best["user"]:
+        u = best["user"].split(":")[0]
+        if u in ("0", "root"):
+            return f"{who} runs as root (user: {best['user']}): set user: \"{uid}:{gid}\" if the image allows it"
+        if u != str(uid):
+            return (f"{who} runs as user {best['user']} (its user: setting, or the image's own USER), not you "
+                    f"({uid}): set user: \"{uid}:{gid}\" if the image allows it")
+        return f"{who} runs as you, but this was written as {owner}: made by a plain 'docker exec' (root)?"
+    if best["puid"]:
+        if best["puid"] != str(uid):
+            return (f"{who} has PUID={best['puid']}, not you ({uid}) - set PUID={uid} / PGID={gid}, then restart it "
+                    "(its files need a chown once)")
+        return (f"{who} has PUID={best['puid']} (you), but this was still written as {owner}: made before "
+                "PUID was set (chown it once), the image ignores PUID, or a plain 'docker exec' (root) made it - use "
+                "docker exec -u")
+    if owner_uid not in (None, 0):
+        return (f"{who} starts as root and writes as its own user ({owner or owner_uid}) - usual for database images "
+                f"(postgres, mariadb, redis). Back the database up with a dump step instead, or run it with "
+                f"user: \"{uid}:{gid}\" where the image supports that")
+    return (f"{who} runs as root (no user: and no PUID): files it writes are root's. Set PUID={uid} / PGID={gid} "
+            f"(LinuxServer, hotio images) or user: \"{uid}:{gid}\", then chown its folder once")
 # --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
 NETSCAN_MAX_HOSTS = 4096
 CUSTOM_CHOICE = "__custom__"
@@ -20008,7 +20111,7 @@ MODULE_INDEX: dict[str, dict] = {
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
     "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
-                       "sha256": "fad631decbaf359c9166552a7015789947ee364b6ea65c0a2450a4c7ff7fec53", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "sha256": "e978b1d5a669a3ba1c4187fe251bf23b9ae38d62841efad656afc4cd4b6e9f4b", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},

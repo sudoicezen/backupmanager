@@ -10697,3 +10697,56 @@ async def test_restic_editor_shows_hourly_and_last_for_a_converted_job(bm):
         app.push_screen(bm.ResticJobModal(existing={**conv, "keep_hourly": 0, "keep_last": 0, "converted_from": ""}))
         await pilot.pause()
         assert not app.screen.query("#r-hourly")
+
+
+def test_permissions_check_names_the_container_that_writes_there():
+    """🔍 A file you can't read, inside a folder a running container writes to, is explained by that container: root
+    with no PUID / user:, a PUID that isn't you, a named volume, an image that ignores PUID (or docker exec)."""
+    me = 1000
+    base = {"engine": "docker", "type": "bind", "volume": "", "dst": "/data"}
+    mounts = [{**base, "name": "immich", "user": "", "puid": "", "pgid": "", "src": "/srv/immich"},
+              {**base, "name": "dockhand", "user": "", "puid": "1001", "pgid": "1001", "src": "/srv/dockhand"},
+              {**base, "name": "sonarr", "user": "", "puid": "1000", "pgid": "1000", "src": "/srv/sonarr"},
+              {**base, "name": "jelly", "user": "0:0", "puid": "", "pgid": "", "src": "/srv/jelly"},
+              {**base, "name": "db", "user": "", "puid": "", "pgid": "", "src": "/var/lib/docker/volumes/pg/_data",
+               "type": "volume", "volume": "pg"},
+              {**base, "name": "outer", "user": "", "puid": "1000", "pgid": "1000", "src": "/srv"}]
+    w = lambda p: BM.container_why(p, mounts, me)  # noqa: E731
+    assert "runs as root (no user: and no PUID)" in w("/srv/immich/x.jpg")
+    assert "PUID=1001, not you (1000)" in w("/srv/dockhand/.encryption_key")
+    assert "ignores PUID" in w("/srv/sonarr/config.xml") and "made before PUID was set" in w("/srv/sonarr/x") and "docker exec -u" in w("/srv/sonarr/config.xml")
+    assert "runs as root (user: 0:0)" in w("/srv/jelly/x")
+    assert "named volume (pg)" in w("/var/lib/docker/volumes/pg/_data/base")
+    assert "container sonarr" in w("/srv/sonarr/x")          # (the closest mount wins over /srv)
+    assert w("/home/alex/x") == ""
+    # a database image: starts as root, writes as its own user (999) — not "root", and a dump is the way
+    pg = [{**base, "name": "pg", "user": "", "puid": "", "pgid": "", "src": "/srv/pg"}]
+    assert "writes as its own user (999)" in BM.container_why("/srv/pg/base", pg, me, 999, "999")
+    # rootless: sub-ids, where a PUID won't help
+    rl = [{**base, "name": "app", "user": "", "puid": "1000", "pgid": "", "src": "/srv/app", "rootless": True,
+           "engine": "podman"}]
+    assert "rootless" in BM.container_why("/srv/app/f", rl, me, 100999, "100999") and "podman unshare" in \
+        BM.container_why("/srv/app/f", rl, me, 100999, "100999")
+    # two containers on one folder: the one that explains it wins (not the one running as you)
+    two = [{**base, "name": "ok", "user": "", "puid": "1000", "pgid": "", "src": "/srv/s"},
+           {**base, "name": "rooty", "user": "", "puid": "", "pgid": "", "src": "/srv/s"}]
+    assert BM.container_why("/srv/s/x", two, me, 0, "root").startswith("container rooty")
+
+
+def test_container_mounts_reads_docker_inspect(monkeypatch):
+    """The containers' own settings, read from `docker inspect` (the shape Docker writes)."""
+    inspect = json.dumps([{"Name": "/sonarr", "Config": {"User": "", "Env": ["PUID=1000", "PGID=1000", "TZ=Etc/UTC"]},
+                           "Mounts": [{"Type": "bind", "Source": "/srv/sonarr/", "Destination": "/config"},
+                                      {"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/x"}]},
+                          {"Name": "/ro", "Config": {"User": "", "Env": ["DB_PASSWORD=s3cret-x"]},
+                           "Mounts": [{"Type": "bind", "Source": "/srv/ro", "Destination": "/r", "RW": False}]},
+                          {"Name": "/db", "Config": {"User": "999", "Env": None},
+                           "Mounts": [{"Type": "volume", "Name": "pg", "Source": "/var/lib/docker/volumes/pg/_data",
+                                       "Destination": "/var/lib/postgresql/data"}]}])
+    monkeypatch.setattr(BM.shutil, "which", lambda t: "/usr/bin/docker" if t == "docker" else None)
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (0, "a1 b2") if cmd[1] == "ps" else (0, "[]"))
+    monkeypatch.setattr(BM.subprocess, "run", lambda cmd, **k: BM.subprocess.CompletedProcess(cmd, 1, inspect, "gone"))
+    m = BM.container_mounts()                                   # (a stopped container: exit 1, the rest still read)
+    assert "s3cret" not in json.dumps(m)                        # (a container's other settings never kept)
+    assert [(x["name"], x["src"], x["puid"], x["user"], x["type"]) for x in m] == [
+        ("sonarr", "/srv/sonarr", "1000", "", "bind"), ("db", "/var/lib/docker/volumes/pg/_data", "", "999", "volume")]

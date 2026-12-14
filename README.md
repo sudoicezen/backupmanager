@@ -335,6 +335,20 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.238
+
+**🐳 The permissions check names the container behind a file you can't read.**
+- When something a backup or sync can't read sits in a folder a running container uses, the 🔍 check says which
+  container and why its files aren't yours: it runs as root (no PUID, no `user:`), its PUID isn't you (the fix: your
+  id), it keeps the data in a named volume (a folder only root may open), or its PUID is you and the file still
+  isn't (the image ignores PUID, or a plain `docker exec` made it: use `docker exec -u`).
+- It reads the containers as they really run (`docker` / `podman inspect`, where you can use them without sudo), not
+  their compose files: those don't show an image that ignores its PUID.
+- **Syncs say what they skip by name.** Files with a temporary-file name (`*.tmp`, `*.part`, `*~`, `~$*`,
+  `*.crdownload`…) are never synced, on purpose; a run now names them in its log (a real file that happens to be
+  called `report.part` used to be left out without a word).
+- Settings format 38: existing jobs are asked once to have their files rewritten (syncs pick up the note).
+
 ### 2026.12.10.237
 
 **🔄 Convert an imported Backrest plan into a normal job that runs as you**, keeping its history.
@@ -406,19 +420,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
 - Why: see [docs/DECISIONS.md](docs/DECISIONS.md), "Files a backup can't read". Next in the same direction: imported
   Backrest plans, the config backup and syncs; a check when a job is saved; and a way to read root-owned files.
 - Settings format 34: existing jobs are asked once to have their files rewritten.
-
-### 2026.12.10.233
-
-The README and the screenshots, made easier to read.
-- **Screenshots show again.** The pictures had no size of their own, so GitHub showed them as tiny boxes (or not at
-  all in the README's table). Each now carries its real size, the README shows four key screens one per row, and the
-  screenshots branch has a gallery page with every screen, large.
-- **The README starts with what a newcomer needs:** why backups matter, ten reasons, a fit check, what it does and
-  the quick start, which used to sit two-thirds of the way down. It now also mentions surviving power cuts and hangs.
-  The technical details (what it adds on top of the tools, the full feature list, where every file goes, signed
-  releases, working on the code) moved to [docs/TECHNICAL.md](docs/TECHNICAL.md).
-- Out-of-date lines corrected: schedules are systemd timers (cron only for older syncs), the Backrest importer is an
-  add-on, 400+ tests.
 <!-- recent-changes:end -->
 
 ## License

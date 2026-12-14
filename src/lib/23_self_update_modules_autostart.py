@@ -75,7 +75,7 @@ MODULE_INDEX: dict[str, dict] = {
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
     "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
-                       "sha256": "fad631decbaf359c9166552a7015789947ee364b6ea65c0a2450a4c7ff7fec53", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "sha256": "e978b1d5a669a3ba1c4187fe251bf23b9ae38d62841efad656afc4cd4b6e9f4b", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},

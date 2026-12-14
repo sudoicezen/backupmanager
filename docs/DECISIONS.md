@@ -125,6 +125,17 @@ unless `create_host_path: false`); a plain `docker exec`; containers without PUI
 folder only root may open). A database's folder (its own user, mode 700) is the real exception: those are backed up
 through a dump, not as files.
 
+### The 🔍 check names the container (2026.12.10.238; replaces the separate compose-file check)
+
+Instead of a separate page that reads compose files, the 🔍 check looks at the running containers (`docker` /
+`podman inspect`, only where you can run them without sudo) when something can't be read: a file inside a folder a
+container mounts is explained by that container — it runs as root (no PUID, no `user:`), its PUID isn't you, it
+keeps the data in a named volume, or its PUID is you and the file still isn't (the image ignores PUID, or a plain
+`docker exec` made it) — with the setting that fixes it. Why not read compose files: they don't say what really runs
+(images that ignore PUID, Dockhand's case), and reading them needs to know where each stack lives; the running
+container is the truth, and the check already has the file that's wrong. Folders Docker would make as root on the
+next `compose up` aren't predicted; once made, the check and the run's report catch them.
+
 ### Imported Backrest plans: check first, then the least power that works (owner, 2026-12-14)
 
 "Convert to a regular job" runs the permissions check on the plan's folders as you. Everything readable: it becomes a

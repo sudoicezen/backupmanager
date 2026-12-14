@@ -16,14 +16,14 @@ to run or restore their backups.
   `python3 tools/build.py --split` → update `src/` after editing the big file or a built module.
   `python3 tools/build.py --check` → CI fails if they differ. **Always commit src/, backupmanager.py and modules/.**
 - **Built modules:** pieces after `@module <name> …` in `src/PARTS` go into `modules/<name>.py`. Today: `vmlab`
-  (lib 44–47 lab/rehearsal pieces + app/14, app/18_rehearsal) `wireguard` (lib/07 + app/23_wireguard; the page
+  (lib 44–47 rehearsal pieces: cloud images, VM storage, rehearsal, gateway + app/18_rehearsal) `wireguard` (lib/07 + app/23_wireguard; the page
   layout is in app/22, remote health stays core in app/23_remote_health) and `firewall` (lib/11b + app/22b; the
   shared helpers — settings file, systemctl, clipboard — stay core in lib/11) and `backrestimport` (lib/10b + app/08b: the Backrest importer; imported plans run without it) and `sharing` (lib/11c + app/26b: Samba shares / NFS exports from
   this computer; mounting other computers' shares (fstab page) and Syncthing stay core). They're "namespace" modules: exec'd in the main
   script's globals after the SHA-256 check (`load_namespace_module`), their app/ methods copied onto
   BackupManagerApp. Page *layouts* stay in core (`src/app/00_app_core.py`; WireGuard's and the firewall's in
   `src/app/22_ssh_firewall.py`), with `ns-needs` / `ns-install` classes and `_ns_page_ready`; core code calling into a module must check `"vmlab" in NS_LOADED` (or `self._ns_offer`).
-  Core keeps what other pages need: `47_lab_core.py` (LAB_MODE, lab password, `lab_env_ok`, `menu_path`),
+  Core keeps what other pages need: `47_lab_core.py` (`menu_path`, and `lab_leftovers` for the retired lab's Doctor row),
   `dr_host_stacks` (in 10_backrest). Tests load the module in `conftest.py`.
 - A new piece: add the file under `src/lib` or `src/app` and a line in `src/PARTS` (file, TAB, its first
   line with letters in it). App pieces go before `main.py`, after the last `src/app/` piece; a piece for a
@@ -75,7 +75,7 @@ to run or restore their backups.
    (`git tag -a vYYYY.MM.DD.N -m "Release YYYY.MM.DD.N"`) and push both (`git push && git push origin vYYYY.MM.DD.N`);
    check CI went green. Every release since the first has a `v…` tag (backfilled 2026-12-10; a version number used
    twice got the newer commit). No GitHub release pages (the owner's choice: CHANGELOG.md is the notes).
-5. Keep the practice lab (exercises, `@@MENU:view-…@@` tokens) and demo mode in step with menu/feature changes.
+5. Keep demo mode (and any `@@MENU:view-…@@` tokens) in step with menu/feature changes.
 
 ## Design decisions record
 
@@ -124,7 +124,7 @@ to run or restore their backups.
   them: sealed root jobs, the 📮 outbox and `bm-alert.py`, the restore kit and config backup, disk health, restore
   drills, the recovery scorecard and ransomware check, remote logins (SSH keys) and the disks page's read-only views.
 - **Everything else is an optional module, off by default** (built modules, turned on under 🧩 Plugins): firewall,
-  WireGuard, sharing folders from this computer (Samba/NFS), Docker/Podman, the practice lab and rehearsal.
+  WireGuard, sharing folders from this computer (Samba/NFS), Docker/Podman and the rehearsal.
 - **Stayed core after weighing it (2026.12.10.119):** the Virtual machines page (it's VM *backup & restore*, and the
   recovery scorecard warns about unprotected VMs with its code), Syncthing (a way of syncing, small, used by the lab),
   mounting other computers' shares (a common backup destination) and the disk tools (guided partitioning, bootable
@@ -153,7 +153,7 @@ to run or restore their backups.
   Next: "Convert to a standard backup job" goes INTO this add-on (the owner: that was the importer's whole point —
   as if the plan had always been here, no re-upload).
 - **Retired:** Back Up Someone Else Here (.189 — a security risk; only revoking guests left from .176–.188 remains),
-  the practice lab (→ learn-linux-101, or ends) and the AI assistant (done in 2026.12.10.241: `retire_ai_assistant` removes its key file once). Retiring something never leaves access or
+  the practice lab (done in 2026.12.10.242: a Doctor row removes its exact VMs/network, typed; its folder only listed) and the AI assistant (done in 2026.12.10.241: `retire_ai_assistant` removes its key file once). Retiring something never leaves access or
   running pieces behind: what it set up on the computer is undone, or listed with how to remove it by hand.
 - The plan and its reasons: the owner's Claude Doc "Backupmanager: what stays core, what becomes an add-on, what goes".
 
@@ -216,10 +216,8 @@ to run or restore their backups.
 
 ## Big features (where to look)
 
-- Practice lab (throw-away libvirt VMs; built into `modules/vmlab.py`): `src/lib/44_practice_lab.py` (cloud-init, packages, apt cache on
-  lab-cloud), `45_vm_storage.py` (dir / ZFS zvol / Btrfs storage, `lab-up.sh`), `47_rehearsal_gateway.py`
-  + `47_lab_exercises.py` (exercises `LAB_EXERCISES`, faults, README-LAB). Lab password `backuplab123`. The disk location is asked every
-  time. `src/app/14_practice_lab.py` is the page.
+- The practice lab was retired (.242); its cloud-image/libvirt code (`44_practice_lab.py`, `45_vm_storage.py`) stays for
+  the rehearsal.
 - Recovery rehearsal (rebuild in a sandbox VM; also in `vmlab`): `46_rehearsal.py`, `47_rehearsal_gateway.py`,
   `app/18_rehearsal.py`. Debug report + breadcrumbs app code: `app/18_debug_breadcrumbs.py` (core).
 - Virtual machines page: `src/lib/49_virtual_machines.py`, `src/app/33_virtual_machines.py`.
@@ -233,5 +231,3 @@ to run or restore their backups.
   `vm_unprotected`). The uptime monitor becomes an add-on (the trim, below the core list): its every-minute
   `--watch` timer runs from the local add-on file, never a download. `10_backrest.py`/`11_firewall.py` hold shared helpers (trash, activity log,
   systemctl, state), so only their feature parts could move.
-- Share the lab engine with the sister project `learn-linux-101` later (it started as a copy).
-- The lab's package cache and lighter package list (2026.12.07.55) haven't been through a real full build yet.

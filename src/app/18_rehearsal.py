@@ -324,10 +324,10 @@
                               f"({human_size(free or 0)} free)" + (f" and {human_size(need_tmp)} in /var/tmp "
                                                                    f"({human_size(free_tmp or 0)} free)" if need_tmp else "")
                               + ". It would fill it up and stop half-way — and a full disk disturbs everything else on "
-                              "it.", "Run it anyway", lambda: self._lab_preflight(lambda: go()), variant="error",
+                              "it.", "Run it anyway", lambda: self._vm_preflight(lambda: go()), variant="error",
                               footer="Make room or re-plan with fewer folders copied instead.")
             else:
-                self._lab_preflight(lambda: go())
+                self._vm_preflight(lambda: go())
 
         def go() -> None:
             ok = self._run_terminal_steps([lab_cmd(["bash", str(d / "rehearse.sh"), "all"])],
@@ -443,3 +443,55 @@
                     f"🗑 Remove '{r['name']}'?", f"Ends it if it's running and deletes {r['dir']}. Your backups aren't "
                     "touched.", "Remove", remove, variant="warning"))]
 
+    def _vm_preflight(self, then) -> None:
+        """Before a throw-away VM is built: tools installed (offers to install them), libvirt running, you allowed to use it, KVM."""
+        deps = ["libvirt", "virtinst", "qemu-img", "curl", "ssh"]
+        if not self.require_dep_ids(deps, "A throw-away VM for the recovery rehearsal"):
+            return
+        self._vm_preflight_check(then)
+
+    @work(thread=True, exclusive=True, group="vm-preflight")
+    def _vm_preflight_check(self, then) -> None:
+        rc, out = _run_quiet(lab_cmd(["virsh", "-c", "qemu:///system", "list", "--all"]), timeout=30)
+        kvm = os.path.exists("/dev/kvm")
+        if rc == 0:
+            if not kvm:
+                self.call_from_thread(self._confirm, "🐢 No hardware virtualization",
+                                      "/dev/kvm doesn't exist: virtualization is off in the BIOS/UEFI (Intel VT-x / "
+                                      "AMD-V), or this is itself a VM without nested virtualization. It still "
+                                      "works, but very slowly (software emulation).", "Build it anyway", then, "warning")
+            else:
+                self.call_from_thread(then)
+            return
+        user = getpass_user()
+        groups = _run_quiet(["id", "-nG", user], timeout=10)[1].split()
+        in_group = "libvirt" in groups or os.geteuid() == 0 or lab_cmd(["x"]) != ["x"]
+        has_group = _run_quiet(["getent", "group", "libvirt"], timeout=10)[0] == 0
+        svc = next((u for u in ("libvirtd", "virtqemud") if _run_quiet(
+            ["systemctl", "list-unit-files", f"{u}.service"], timeout=10)[1].count(f"{u}.service")), "libvirtd")
+        active = _run_quiet(["systemctl", "is-active", f"{svc}.service"], timeout=10)[1].strip() == "active" or \
+            _run_quiet(["systemctl", "is-active", f"{svc}.socket"], timeout=10)[1].strip() == "active"
+        steps: list[list[str]] = []
+        why = []
+        if not active:
+            steps.append(["sudo", "systemctl", "enable", "--now", f"{svc}.socket" if svc == "virtqemud"
+                          else f"{svc}.service"])
+            why.append(f"• start the libvirt service ({svc}) and start it at boot")
+        if has_group and not in_group:
+            steps.append(["sudo", "usermod", "-aG", "libvirt", user])
+            why.append(f"• add you ({user}) to the 'libvirt' group, so its VMs run without root — this applies "
+                       "to new logins; this time it starts with it already (sg libvirt)")
+        if not steps:
+            self.call_from_thread(self._result, "🔁 Recovery rehearsal", False,
+                                  f"libvirt is installed but doesn't answer:\n{out.strip()[-600:]}\n\nTry: "
+                                  f"sudo systemctl restart {svc} — then try again.")
+            return
+
+        def go() -> None:
+            self._run_terminal_steps(steps, "Getting libvirt ready for the recovery rehearsal")
+            self._vm_preflight_check(then)   # check again (and build) once it answers
+        self.call_from_thread(
+            self._confirm, "libvirt needs two settings", "To run the rehearsal's VM, these system settings change:\n"
+            + "\n".join(why) + "\n\nCommands:\n" + "\n".join("  " + shlex.join(c) for c in steps) +
+            "\n\nUndo later: sudo gpasswd -d " + user + " libvirt ; sudo systemctl disable --now " + svc,
+            "Do it", go, "warning")

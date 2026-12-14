@@ -40,7 +40,7 @@ The [README](../README.md) is the place to start; this page is for the technical
   SFTP, Borg, rsync and replication; two syncs never write into the same folder at once (flock); a sync is skipped with an alert when the disk is almost
   full, runs at low priority and can have its own speed limit; a two-way sync is held when many files change on one
   side at once (what ransomware looks like).
-- **Verified updates and modules.** Optional pages (practice lab, WireGuard, firewall, Samba/NFS sharing, the
+- **Verified updates and modules.** Optional pages (recovery rehearsal, WireGuard, firewall, Samba/NFS sharing, the
   Backrest importer, Docker, Podman) are downloaded as
   modules pinned by SHA-256 and run only if the fingerprint matches; the self-updater checks what it downloads
   before swapping the one-file script.

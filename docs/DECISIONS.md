@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [The practice lab is retired: its VMs removed on request, its folder only listed (decided 2026-12-14)](#the-practice-lab-is-retired-its-vms-removed-on-request-its-folder-only-listed-decided-2026-12-14)
 - [Syncs root runs get ProtectHome= (decided 2026-12-14)](#syncs-root-runs-get-protecthome-decided-2026-12-14)
 - [Files a backup can't read: never silent, a report of what and why, then a way to read them (decided 2026-12-14)](#files-a-backup-cant-read-never-silent-a-report-of-what-and-why-then-a-way-to-read-them-decided-2026-12-14)
 - [Source folders keep their real paths in backups; a moved folder is handled, not translated (decided 2026-12-13)](#source-folders-keep-their-real-paths-in-backups-a-moved-folder-is-handled-not-translated-decided-2026-12-13)
@@ -57,6 +58,32 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## The practice lab is retired: its VMs removed on request, its folder only listed (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.242.
+
+The trim retired the practice lab. Retiring must never leave running pieces behind, but the lab's leftovers are
+whole virtual machines and a folder the user picked, so neither is removed silently.
+
+### What was chosen
+
+- **VMs and network:** a ⚠️ Setup Doctor row while any are there; its fix runs the lab's own `lab-down.sh --all`
+  (or the same `virsh` destroy/undefine/net-destroy commands, visible in the terminal) after a typed "I agree".
+- **Only the lab's exact names** (lab-main, lab-nas, lab-cloud, lab-desktop, network `bmlab`). A pattern like
+  `lab-*` was rejected: a user's own VM called `lab-web` would have lost its disks (`--remove-all-storage`).
+- **The folder is never deleted for you:** it's a place the user chose and may have put things in; the Doctor lists
+  it with the `rm -r` command to run by hand.
+- **`backupmanager-lab` / `--lab`** prints that the lab was retired and exits, rather than disappearing silently.
+- The recovery rehearsal stays in the `vmlab` add-on (it shares the cloud-image and VM-storage code).
+- Passwords: the "lab password inside a lab VM" shortcut went with the lab; new passwords are always random.
+
+### What it means for existing users
+
+Anyone who never built the lab sees nothing. Anyone who did gets one Doctor row until the VMs are gone; their
+backups and jobs are unaffected (lab VMs were never backup targets).
+
+---
 
 ## Syncs root runs get ProtectHome= (decided 2026-12-14)
 
@@ -888,8 +915,9 @@ When the move happens.
 
 ## The trim: a feature freeze, a short home page, add-ons and retirements (decided 2026-12-11)
 
-**Status:** decided. Done so far: the freeze and this plan written down, and "Back Up Someone Else Here" retired
-(2026.12.10.189). Planned: moving the areas below into add-ons, and retiring the practice lab and the AI assistant.
+**Status:** decided. Done so far: the freeze and this plan written down, "Back Up Someone Else Here" retired
+(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242). Planned: moving
+the areas below into add-ons.
 
 ### Background
 
@@ -909,7 +937,7 @@ exists.
   add-on file, never a download at run time.
 - **If you already use one,** it stays on for you, with a one-time note.
 - **Immich** stays an official add-on; setting up a new Immich is kept but not extended.
-- **Retired:** the practice lab (it may continue in a separate learning project) and the AI assistant. (The AI assistant went in 2026.12.10.241: its key file deleted and its settings dropped at the next start, with a reminder to revoke the key at the provider.)
+- **Retired:** the practice lab (it may continue in a separate learning project; gone in 2026.12.10.242, see its own entry) and the AI assistant. (The AI assistant went in 2026.12.10.241: its key file deleted and its settings dropped at the next start, with a reminder to revoke the key at the provider.)
 - **Retiring never leaves anything behind:** what a retired feature set up on the computer is undone, or listed with
   how to remove it by hand.
 

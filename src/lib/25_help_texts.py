@@ -166,19 +166,6 @@ list. The rest open the right place (Destinations, Notifications, Config Backup�
 An **undeletable (append-only) copy** is listed only as 💡 optional: nothing can be pruned there, so it suits an
 extra copy, not everyday backups — and it needs a change in the cloud account.
 """,
-    "view-lab": """
-# 🧪 Practice Lab
-
-Learn the whole tool on throw-away machines instead of your real ones.
-
-**🏗 Create the Lab** writes a folder of plain scripts (default `~/backupmanager-lab`): `lab-up.sh` builds three
-VMs with libvirt/KVM — **lab-main** (3 blank disks), **lab-nas** (2) and **lab-cloud** (MinIO, a pretend S3
-cloud with a normal and an Object-Lock bucket) — on a private network 192.168.123.0/24. `lab-ssh.sh`,
-`lab-snapshot.sh`, `lab-rebuild.sh` (wipe one VM: the disaster) and `lab-down.sh` (remove it all) come with it.
-The folder's README-LAB.md has the same exercises and steps for VirtualBox, Proxmox and other hypervisors.
-
-The exercises go from a fresh system to a full disaster recovery. Enter on one for its steps and to tick it off.
-""",
     "view-findfile": """
 # Find a File in Any Backup
 

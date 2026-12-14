@@ -211,6 +211,9 @@
             if other:
                 self._merge_dialog(job, other, mk)
             return
+        if act == "labdown":
+            self._lab_leftovers_remove()
+            return
         if act == "crumbfind":
             self._crumb_find()
             return
@@ -906,3 +909,37 @@
                               + ("\n(Needs sudo.)" if need_root else ""), "Restore", go, "success")
         return True
 
+    def _lab_leftovers_remove(self) -> None:
+        """🧹 What the retired practice lab left: its own remove script (VMs, disks, snapshots, network) — typed. Its
+        folder is never deleted for you (a folder you chose): listed, with the command."""
+        def work_() -> None:
+            lo = lab_leftovers(self.state)
+            self.call_from_thread(show, lo)
+
+        def show(lo: dict) -> None:
+            text = lab_leftovers_text(lo)
+            if not (lo["vms"] or lo["net"]):
+                self.state.pop("lab", None)
+                save_state(self.state)
+                self._show_text("🧹 Practice lab", text + "\n\n(Its VMs and network are already gone.)"
+                                if lo["dir"] else "Nothing of the practice lab is left on this computer.")
+                return
+            if lo["down"]:
+                steps = [["bash", "-c", f"cd {shlex.quote(lo['dir'])} && ./lab-down.sh --all"]]
+            else:
+                v = ["virsh", "-c", "qemu:///system"]
+                steps = [[*v, "destroy", n] for n in lo["vms"]] + \
+                    [[*v, "undefine", n, "--remove-all-storage", "--snapshots-metadata", "--nvram"] for n in lo["vms"]] + \
+                    ([[*v, "net-destroy", "bmlab"], [*v, "net-undefine", "bmlab"]] if lo["net"] else [])
+
+            def go() -> None:
+                self._run_terminal_steps(steps, "🧹 Removing what the practice lab left (its VMs, their disks, its network)")
+                if not (lab_leftovers(self.state)["vms"] or lab_leftovers(self.state)["net"]):
+                    self.state.pop("lab", None)
+                    save_state(self.state)
+                    log_activity("Retired", "Practice lab: its VMs and network removed")
+                self._doctor_refresh_safe()
+            self._confirm("🧹 Remove the practice lab's VMs?", text + "\n\nDeletes those VMs, their disks and snapshots, "
+                          "and the lab's network. Nothing else on this computer; your folder stays (listed above).",
+                          "🧹 Remove them", go, variant="error")
+        self.run_worker(work_, thread=True, group="lab-leftovers", exclusive=True)

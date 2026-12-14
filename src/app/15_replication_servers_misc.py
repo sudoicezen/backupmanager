@@ -185,7 +185,7 @@
                 return
             h = hosts[int(v["host"])]
             user, port, data, ao = v["user"].strip(), int(v["port"]), v["data"].strip().rstrip("/"), bool(v["ao"])
-            pw = lab_or_random()
+            pw = secrets.token_urlsafe()
             ssh = ["-i", os.path.expanduser(h["key_file"]), "-o", "StrictHostKeyChecking=accept-new"]
             tmpd = tempfile.mkdtemp(prefix="bm-rest-")
             (Path(tmpd) / "setup.sh").write_text(rest_server_setup_sh(user, data, port, ao))

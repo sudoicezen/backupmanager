@@ -402,7 +402,7 @@ SCREENSHOTS = [
     ("snapshot-browser", "view-restic", "snapshots"), ("rclone-remotes", "view-remotes", None),
     ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None),
     ("docker", "view-docker", None),
-    ("practice-lab", "view-lab", None), ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
+    ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
     ("home-windows95", "view-home", "win95"), ("virtual-machines", "view-vms", None),
     ("changed-files", "view-files", None),
 ]

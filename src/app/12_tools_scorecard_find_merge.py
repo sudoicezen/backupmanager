@@ -710,8 +710,8 @@
                 return
             n = v["name"].strip().rstrip(":")
             target = f"{r}:" + (v["folder"].strip().strip("/") if v["where"] == "folder" else "")
-            pw1 = v["pw1"] if v["pw"] == "mine" else lab_or_random()
-            pw2 = v["pw2"] if v["pw"] == "mine" else lab_or_random()
+            pw1 = v["pw1"] if v["pw"] == "mine" else secrets.token_urlsafe()
+            pw2 = v["pw2"] if v["pw"] == "mine" else secrets.token_urlsafe()
             ok, msg = create_crypt_remote(n, target, pw1, pw2)
             if not ok:
                 self._result("🔐 Encrypted remote", False, f"rclone couldn't create it:\n{msg}" +

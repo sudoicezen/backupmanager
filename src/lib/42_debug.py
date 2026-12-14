@@ -1380,6 +1380,15 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    if state.get("lab") or (LAB_DIR_DEFAULT / "lab-up.sh").exists():   # (the retired practice lab: what it left)
+        with contextlib.suppress(Exception):
+            lo = lab_leftovers(state)
+            if lo["vms"] or lo["net"] or lo["dir"]:
+                out.append({"sev": "⚠️", "job": "practice lab (retired)", "kind": "all", "ref": {}, "action": "labdown",
+                            "problem": "the retired practice lab left " + ", ".join(x for x in (
+                                f"{len(lo['vms'])} VM(s)" if lo["vms"] else "", "its network" if lo["net"] else "",
+                                "its folder" if lo["dir"] else "") if x) + " on this computer",
+                            "fix": "Remove them (the lab's own remove script; your folder is only listed)"})
     if shutil.which("syncthing") and ((HOME / ".local" / "state" / "syncthing").exists() or
                                       (HOME / ".config" / "syncthing").exists()):   # (only where it's set up)
         with contextlib.suppress(Exception):

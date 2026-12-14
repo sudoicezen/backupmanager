@@ -411,24 +411,10 @@ class BackupManagerApp(App):
     .hidden {
         display: none;
     }
-    #lab-tutor {
-        dock: right;
-        width: 50;
-        border-left: thick $warning;
-        background: $boost;
-        padding: 0 1;
-        overflow-x: auto;       /* a narrow terminal: scroll sideways instead of cutting the panel off */
-        overflow-y: auto;
-    }
     .form-browse-row { height: auto; }
     .form-browse-row Input { width: 1fr; }
     .form-browse-row Button { width: auto; min-width: 12; }
     .ns-install { height: auto; }
-    #lab-tutor.wide { width: 75; }
-    #lab-tutor.wider { width: 100; }
-    #lab-tutor-text { width: 1fr; min-width: 40; }
-    .lab-tutor-bar { height: auto; width: auto; min-width: 100%; }
-    .lab-tutor-bar Button { min-width: 5; margin-right: 1; }
     #status-bar {
         dock: bottom;
         height: 1;
@@ -811,7 +797,6 @@ class BackupManagerApp(App):
         Binding("f1", "show_help", "Help"),
         # (Textual's own "palette" hint means nothing to most people: it finds any page or action by typing)
         Binding("ctrl+p", "command_palette", "Search actions", priority=True),
-        Binding("f2", "toggle_tutor", "Lab guide", show=False),
         Binding("r", "refresh_all", "Refresh"),
         Binding("slash", "find_in_table", "Find", show=False),
         Binding("p", "show_progress", "Progress", show=False),
@@ -1121,18 +1106,6 @@ class BackupManagerApp(App):
             yield Button("❓ Help", id="btn-help")
             yield Button("📘 About", id="btn-about")
 
-        if LAB_MODE:
-            with VerticalScroll(id="lab-tutor"):
-                yield Static("", id="lab-tutor-text")
-                with Horizontal(id="lab-tutor-bar", classes="lab-tutor-bar"):
-                    yield Button("◀", id="btn-tutor-prev")
-                    yield Button("▶ Take me there", variant="primary", id="btn-tutor-go")
-                    yield Button("✔", variant="success", id="btn-tutor-tick")
-                    yield Button("▶▶", id="btn-tutor-next")
-                with Horizontal(id="lab-tutor-bar2", classes="lab-tutor-bar"):
-                    yield Button("💥", variant="error", id="btn-tutor-break")
-                    yield Button("📖 Read in full", id="btn-tutor-full")
-                    yield Button("⇔ Wider", id="btn-tutor-wider")
         with ContentSwitcher(initial="view-home", id="content-switcher"):
             with LazyPane(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
@@ -1383,22 +1356,6 @@ class BackupManagerApp(App):
                     yield Button("🔍 Scan All Jobs", variant="primary", id="btn-ex-scan")
                     yield Button("⏹ Stop", id="btn-ex-stop")
                 yield DataTable(id="ex-table")
-            with LazyPane(id="view-lab", classes="view-pane"):
-                yield Label("[bold]🧪 Practice lab[/bold] — three throw-away virtual machines with blank disks and a "
-                            "pretend cloud (MinIO), to set up a system from scratch: ZFS / Btrfs, snapshots, SSH and "
-                            "remote systems, rclone remotes, mounts, syncs, backups — then move things around and "
-                            "do a full disaster recovery. Enter on an exercise for its steps.", classes="hint")
-                yield from self._ns_install_note("lab")
-                yield Label("", id="lab-summary", classes="ns-needs")
-                with Horizontal(classes="toolbar ns-needs"):
-                    yield Button("🏗 Create the Lab…", variant="success", id="btn-lab-create")
-                    yield Button("▶ Build / Start It", variant="primary", id="btn-lab-up")
-                    yield Button("🖥 Open lab-main", variant="success", id="btn-lab-open")
-                    yield Button("🪟 Re-open the Instructions Window", id="btn-lab-window")
-                    yield Button("📖 Lab Guide (also VirtualBox, Proxmox…)", id="btn-lab-guide")
-                    yield Button("🔑 Connection Details", id="btn-lab-info")
-                    yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
-                yield DataTable(id="lab-table", classes="ns-needs")
             with LazyPane(id="view-debug", classes="view-pane"):
                 yield Label("[bold]🐞 Debug report & debug mode[/bold] — when something goes wrong: one text file with "
                             "what's needed to find it, with your personal details taken out.\n\n"
@@ -1679,7 +1636,6 @@ class BackupManagerApp(App):
         self.module_row_menus["vm-table"] = self._vm_row_menu
         self.module_row_menus["dr-table"] = lambda: self._dr_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu
-        self.module_row_menus["lab-table"] = lambda: self._lab_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["zfs-pools-table"] = self._zpool_row_menu
         self.module_row_menus["zfs-datasets-table"] = self._zds_row_menu
@@ -1734,14 +1690,7 @@ class BackupManagerApp(App):
         self.set_interval(4.0, self._tasks_badge)
         self.set_interval(60.0, lambda: self._home_health_refresh() if getattr(self, "current_view", "") == "view-home" else None)
         self.call_after_refresh(self._home_health_refresh)
-        if LAB_MODE:
-            self.title = "Backup Manager — 🧪 PRACTICE LAB"
-            self.sub_title = "backupmanager-lab · a throw-away VM · F2 shows / hides the guide"
-            self._tutor_render()
-            self._tutor_check()
-            self.set_interval(15.0, self._tutor_check)
-        else:
-            self.set_timer(1.5, self._firstrun_maybe_offer)
+        self.set_timer(1.5, self._firstrun_maybe_offer)
         self.set_interval(2.0, self._restic_live_tick)
         self.set_interval(2.0, self._engine_live_tick)
         self.set_timer(3.0, self._br_conf_startup_check)
@@ -1788,7 +1737,7 @@ class BackupManagerApp(App):
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
         self._startup_sync_and_mount_fixes()
-        if not LAB_MODE and not all_jobs(self.state):
+        if not all_jobs(self.state):
             # (no backups yet: the first thing to do has the focus — Enter starts it, no Tab needed)
             self.set_timer(0.5, self._focus_firstrun)
         if not DEMO:   # (the retired AI assistant: its key and settings removed once, said once)
@@ -1799,13 +1748,12 @@ class BackupManagerApp(App):
                     log_activity("Retired", "AI assistant: its settings (and key file, if any) removed")
                 if _note:
                     self.set_timer(3.0, lambda: self._result("🤖 AI assistant retired", True, _note))
-        if not LAB_MODE:
-            self.set_timer(2.5, self._settings_format_check)
-            if not DEMO:
-                _pi = platform_issue()
-                if _pi:   # (no systemd / an image-based system: said once at start, and in the Doctor)
-                    self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
-                                                             timeout=25))
+        self.set_timer(2.5, self._settings_format_check)
+        if not DEMO:
+            _pi = platform_issue()
+            if _pi:   # (no systemd / an image-based system: said once at start, and in the Doctor)
+                self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
+                                                         timeout=25))
         self._setup_themes()
         self._maybe_auto_check_updates()
         self._watch_script_file()

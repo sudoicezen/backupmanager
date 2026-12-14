@@ -4,6 +4,19 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.242
+
+**The trim, part 2: the practice lab is retired** (as decided in the trim: it taught the app, it didn't back
+anything up, and its throw-away VMs were a lot to keep safe). It may carry on in a separate learning project.
+- Gone: the 🧪 Practice Lab page, its exercises and guide window, and `backupmanager-lab` (it now only says the lab
+  was retired). The recovery rehearsal stays: it's still in the same add-on.
+- **Nothing is left running behind your back:** if the lab's VMs or network are still on this computer, 🩺 Setup
+  Doctor shows a ⚠️ row. Its fix runs the lab's own remove script (or the same `virsh` commands, shown) after you type
+  "I agree". Only the lab's own VMs (lab-main, lab-nas, lab-cloud, lab-desktop) and its `bmlab` network are touched.
+- The lab's folder (default `~/backupmanager-lab`) is **never deleted for you**: it's a folder you chose, so the
+  Doctor lists it with the command to remove it yourself.
+- New passwords the app makes are always strong random ones now (inside a lab VM they used to be the lab password).
+
 ### 2026.12.10.241
 
 **The trim, part 1: the AI assistant is retired** (as decided in the trim: it wasn't part of what this app is for).

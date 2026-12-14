@@ -68,9 +68,8 @@ working even if you remove backupmanager.
 | 🧰 **Rebuilding a computer** | Saves its own settings, and a stand-alone restore script, so a new or repaired computer can be set up again — with or without backupmanager. | After a disk failure: one script brings your jobs and your data back. |
 
 **Optional extras** (turn on only what you need under 🧩 Plugins): a firewall helper, WireGuard VPN, virtual
-machines, an uptime monitor for websites and services, Samba / NFS sharing, Syncthing, Docker and Podman, a
-**practice lab** with throw-away virtual machines to learn on safely, and a **recovery rehearsal** that rebuilds
-your setup in a sandbox to prove your backups work.
+machines, an uptime monitor for websites and services, Samba / NFS sharing, Syncthing, Docker and Podman, and a
+**recovery rehearsal** that rebuilds your setup in a sandbox to prove your backups work.
 
 ### What's at its heart
 
@@ -124,7 +123,7 @@ On first run the script creates a private virtual environment in `~/.config/back
 installs Textual there. It asks before running anything with `sudo`.
 
 Then **🚀 Guided Setup** asks what the computer is for — backups, cloud & sync, storage, network, containers,
-monitoring, the practice lab and recovery rehearsal — with whatever it finds installed already ticked. Only what you
+monitoring, the recovery rehearsal — with whatever it finds installed already ticked. Only what you
 pick goes in the menu; change it any time under *🧩 Plugins › 🚀 Guided Setup*.
 
 ### Keys
@@ -335,6 +334,19 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.242
+
+**The trim, part 2: the practice lab is retired** (as decided in the trim: it taught the app, it didn't back
+anything up, and its throw-away VMs were a lot to keep safe). It may carry on in a separate learning project.
+- Gone: the 🧪 Practice Lab page, its exercises and guide window, and `backupmanager-lab` (it now only says the lab
+  was retired). The recovery rehearsal stays: it's still in the same add-on.
+- **Nothing is left running behind your back:** if the lab's VMs or network are still on this computer, 🩺 Setup
+  Doctor shows a ⚠️ row. Its fix runs the lab's own remove script (or the same `virsh` commands, shown) after you type
+  "I agree". Only the lab's own VMs (lab-main, lab-nas, lab-cloud, lab-desktop) and its `bmlab` network are touched.
+- The lab's folder (default `~/backupmanager-lab`) is **never deleted for you**: it's a folder you chose, so the
+  Doctor lists it with the command to remove it yourself.
+- New passwords the app makes are always strong random ones now (inside a lab VM they used to be the lab password).
+
 ### 2026.12.10.241
 
 **The trim, part 1: the AI assistant is retired** (as decided in the trim: it wasn't part of what this app is for).
@@ -393,23 +405,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   `*.crdownload`…) are never synced, on purpose; a run now names them in its log (a real file that happens to be
   called `report.part` used to be left out without a word).
 - Settings format 38: existing jobs are asked once to have their files rewritten (syncs pick up the note).
-
-### 2026.12.10.237
-
-**🔄 Convert an imported Backrest plan into a normal job that runs as you**, keeping its history.
-- Backrest page › 🔄 Convert to a Normal Job: same repositories, passwords, host name, tags and retention, so the
-  plan's history goes on and nothing is uploaded again. The old snapshots get the app's tag, so they're thinned with
-  the new ones, by the plan's own rules.
-- **It checks first.** It refuses, with the reason and what to do instead, when the plan would lose something: a
-  ZFS snapshot backup (📸 needs root), Backrest's own restic options, case-insensitive excludes, destinations that
-  back up different folders, an rclone remote only Backrest's config has. It opens every destination as you before
-  anything changes, lists what you can't read (🔍), and says whether the first run is quick or reads everything once.
-- **The plan is switched off, not removed:** turning it back on undoes the convert. You confirm by typing.
-- Normal restic jobs can now keep hourly backups and "the last N", and carry a host name per destination (what a
-  converted plan needs). A converted job's editor shows those two rules, so they can be seen and changed.
-- The migration-cleanup reminder is retired: the old patch-in-place code went in .132; the two pieces left are kept
-  on purpose, and their comments say why.
-- Settings format 37: existing jobs are asked once to have their files rewritten.
 <!-- recent-changes:end -->
 
 ## License

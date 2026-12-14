@@ -289,7 +289,6 @@ async def test_firewall_and_scp_checks_dont_freeze_the_screen(bm, monkeypatch):
         assert len(app.screen_stack) > 1                       # "Overwrite?" asked once the answer came back
 
 
-
 def test_tier3_improvements(tmp_path, monkeypatch):
     """Mirror deletion limit; opposing syncs refused; root-cron syncs keep their run files in root-owned folders;
     redaction catches IPv6 / JSON passwords / host names; the every-minute timer keeps its compiled copy; the rclone
@@ -338,7 +337,6 @@ def test_tier3_improvements(tmp_path, monkeypatch):
             assert "INSTALLED" in good.stdout, good.stdout + good.stderr
             assert "INSTALLED" not in bad.stdout and bad.returncode != 0
     assert "BACKUPMANAGER_RUNNING" in BM.autostart_block("all", True, "/x/backupmanager.py")
-
 
 
 def test_review2_tier1(tmp_path, monkeypatch):
@@ -759,7 +757,6 @@ def test_tier2_silent_failures(tmp_path, monkeypatch):
     assert "grep -Fxf" in rep
 
 
-
 def test_tier1_ssh_firewall_fstab_cfgbak(tmp_path, monkeypatch):
     """SSH port from the live connection (no guessing 22); SSH rules recognised; the shared-connection socket is
     never in /tmp; an fstab edit made from an outdated copy is refused; Backrest secrets come back on restore."""
@@ -780,7 +777,6 @@ def test_tier1_ssh_firewall_fstab_cfgbak(tmp_path, monkeypatch):
     assert BM._cfgbak_allowed_dest("secrets", BM.BR_SECRET_DIR / "plan.env")
     assert not BM._cfgbak_allowed_dest("secrets", BM.BR_SECRET_DIR / ".." / "shadow")
     assert not BM._cfgbak_allowed_dest("secrets", BM.Path("/etc/backupmanager/other/plan.pass"))
-
 
 
 def test_restore_kit_restore_commands(tmp_path):
@@ -818,7 +814,6 @@ def test_restore_kit_restore_commands(tmp_path):
     assert "b2:c" in cmd[("backrest:p0", "2")] and "p1.pass" in cmd[("backrest:p0", "2")]
     for c in cmd.values():
         assert subprocess.run(["bash", "-n", "-c", c]).returncode == 0, c
-
 
 
 def test_restore_kit_embedded_matches_tools_copy():
@@ -1400,7 +1395,6 @@ def test_remote_names_without_their_colon(monkeypatch):
     monkeypatch.setattr(BM, "get_rclone_remotes_detailed", lambda: [{"name": "johnsdrive:", "type": "drive"}])
     assert "johnsdrive" not in BM.Redactor()("rclone sync johnsdrive:Photos /x")
     monkeypatch.setattr(BM, "get_rclone_remotes_detailed", lambda: [{"name": "lab-sftp:", "type": "sftp"}])
-    assert BM.lab_check("remote:lab-sftp", {})
 
 
 def test_two_way_sync_with_an_empty_side(tmp_path):
@@ -1887,7 +1881,6 @@ def test_breadcrumbs(tmp_path):
     assert str(new) in [f["path"] for f in BM.crumb_scan([str(tmp_path)])[sid]]
 
 
-
 def test_repository_busy_detection(tmp_path):
     import json
     import os
@@ -1993,110 +1986,17 @@ def test_security_check_and_simple_fixes(tmp_path):
     assert not any("same disk" in r["what"] for r in gone)
 
 
-def test_lab_files():
-    import subprocess
-    for distro in BM.LAB_IMAGES:
-        f = BM.lab_files(distro, 2048, 20, 5, "/somewhere/backupmanager.py")
-        assert {"lab-up.sh", "lab-down.sh", "lab-rebuild.sh", "lab-snapshot.sh", "lab-ssh.sh", "network.xml",
-                "README-LAB.md", "user-data-main.yaml", "user-data-nas.yaml", "user-data-cloud.yaml"} <= set(f)
-        for n, t in f.items():
-            if n.endswith(".sh"):
-                assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0, n
-        up = f["lab-up.sh"]
-        assert "@@" not in up.replace("@@PUBKEY@@", "").replace("@@PW@@", "")
-        assert "minio" in f["user-data-cloud.yaml"] and "--with-lock" in f["user-data-cloud.yaml"]
-        assert "192.168.123.12" in f["network.xml"]
-    assert len(BM.LAB_EXERCISES) == len({e["id"] for e in BM.LAB_EXERCISES})
-
-
-async def test_seccheck_and_lab_pages(bm):
+async def test_seccheck_page(bm):
     app = bm.BackupManagerApp()
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.5)
         await close_popups(app, pilot)
-        app._switch_to_view("view-lab")
-        await pilot.pause(0.3)
-        assert app.query_one("#lab-table").row_count == len(bm.LAB_EXERCISES)
         app._switch_to_view("view-seccheck")
         for _ in range(30):
             await pilot.pause(0.2)
             if app.query_one("#sec-table").row_count:
                 break
         assert app.query_one("#sec-table").row_count >= 1
-
-
-def test_lab_dependencies_registered():
-    for d in ("libvirt", "virtinst", "qemu-img"):
-        dep = BM.DEPENDENCY_BY_ID[d]
-        assert {"apt", "dnf", "pacman"} <= set(dep["packages"])
-    assert set(BM.VIEW_TO_DEPS["view-lab"]) >= {"libvirt", "virtinst", "qemu-img"}
-    assert BM.lab_cmd(["true"])[-1].endswith("true")
-
-
-def test_lab_version_refuses_outside_a_lab_vm():
-    import subprocess
-    import sys
-    ok, why = BM.lab_env_ok()
-    assert not ok and why                      # CI: real hardware or a VM without the lab marker
-    r = subprocess.run([sys.executable, str(BM.Path(BM.__file__)), "--lab"], capture_output=True, text=True,
-                       timeout=120)
-    assert r.returncode == 2 and "refuses to start" in r.stderr
-    assert all(len(e["tasks"]) >= 1 and all(len(t) == 3 for t in e["tasks"]) for e in BM.LAB_EXERCISES)
-    assert BM.LAB_EXERCISES[1]["id"] == "ssh" and BM.LAB_EXERCISES[2]["id"] == "rclone"
-    assert all(t[1] in BM.LAB_VIEWS for e in BM.LAB_EXERCISES for t in e["tasks"])
-    assert BM.lab_check("started", {}) is True and BM.lab_check("remote:nope", {}) is False
-
-
-async def test_lab_guide_panel(bm):
-    bm.LAB_MODE = True
-    try:
-        bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
-        assert "view-wg" in bm.HIDDEN_VIEWS and "view-ssh" not in bm.HIDDEN_VIEWS
-        app = bm.BackupManagerApp()
-        async with app.run_test(size=(200, 55)) as pilot:
-            await pilot.pause(0.5)
-            await close_popups(app, pilot)
-            app.state["lab_pos"], app.state["lab_ticks"], app.state["lab_done"] = 0, [], []
-            assert app.query_one("#lab-tutor")
-            app._tutor_check()
-            for _ in range(20):
-                await pilot.pause(0.1)
-                if app._tutor_current()[1] == 1:
-                    break
-            assert app._tutor_current()[1] == 1          # step 1 ticked itself, step 2 is manual
-            app._tutor_button("tick")
-            for _ in range(20):
-                await pilot.pause(0.1)
-                if "start" in (app.state.get("lab_done") or []):
-                    break
-            assert "start" in app.state["lab_done"]
-            import json
-            prog = json.loads(bm.LAB_PROGRESS.read_text())
-            assert prog["title"] and prog["steps"]
-            app._tutor_button("next")
-            app._tutor_button("go")
-            await pilot.pause(0.2)
-            assert app.current_view == "view-ssh"
-            app._tutor_render()
-            prog = json.loads(bm.LAB_PROGRESS.read_text())
-            assert prog["terminals"] and prog["terminals"][0][0] == "nas"     # the SSH phase opens lab-nas
-    finally:
-        bm.LAB_MODE = False
-        bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
-
-
-def test_lab_faults():
-    import subprocess
-    assert subprocess.run(["bash", "-n", "-c", BM.LAB_FAULT_SH]).returncode == 0
-    ok, why = BM.lab_fault_run("usb-pull")
-    assert not ok and "only run" in why                       # never outside lab-main in lab mode
-    assert {a for a, _t, _d in BM.LAB_FAULTS} >= {"usb-pull", "disk-fail", "corrupt", "cloud-down", "nas-down",
-                                                  "disk-full", "heal"}
-    y = BM.lab_user_data("cloud", "ubuntu")
-    assert "ntfy-lab" in y and BM.LAB_NTFY_VERSION in y
-    assert "iptables" in BM.LAB_PACKAGES["ubuntu"]
-    st = {"notify": {"ntfy_url": "http://lab-cloud:8080/lab-alerts"}}
-    assert BM.lab_check("ntfy", st) and not BM.lab_check("ntfy", {})
 
 
 def test_os_alerts_forward_to_other_channels():
@@ -2132,41 +2032,6 @@ def test_merge_groups_and_plan(tmp_path):
     for o in others:
         BM.merge_jobs(keep, o, sched, "common", "backup", "restic")
     assert len(BM.restic_repos(keep)) == 3 and BM.excl_list(keep["excludes"]) == ["*.tmp"]
-
-
-def test_lab_guide_window_and_desktop(tmp_path):
-    import subprocess
-    import sys
-    f = BM.lab_files("ubuntu", 2048, 20, 5, "", desktop=True)
-    assert "user-data-desktop.yaml" in f and "build_vm desktop 0d 0 gui" in f["lab-up.sh"]
-    assert "autologin-user=lab" in f["user-data-desktop.yaml"] and "desktop=1" in f["user-data-main.yaml"]
-    assert subprocess.run(["bash", "-n", "-c", f["lab-up.sh"]]).returncode == 0
-    g = tmp_path / "lab-guide.py"
-    g.write_text(f["lab-guide.py"])
-    assert subprocess.run([sys.executable, "-m", "py_compile", str(g)]).returncode == 0
-    assert "user-data-desktop.yaml" not in BM.lab_files("ubuntu")          # only when asked for
-    ids = [e["id"] for e in BM.LAB_EXERCISES]
-    assert all(k in ids for k in BM.LAB_PHASE_WINDOWS)
-    assert BM.LAB_PHASE_WINDOWS["ssh"]["terminals"][0][0] == "nas" and BM.LAB_PHASE_WINDOWS["desktop"]["gui"]
-    import os
-    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
-    old = dict(os.environ)
-    os.environ.clear()
-    os.environ.update(env)
-    try:
-        assert BM.term_cmd("x", ["true"]) is None                          # no screen: no windows
-    finally:
-        os.environ.clear()
-        os.environ.update(old)
-
-
-def test_lab_steps_show_the_password():
-    ssh = next(e for e in BM.LAB_EXERCISES if e["id"] == "ssh")
-    assert "@@LABPW@@" in ssh["tasks"][0][0]
-    assert "lab-password" in BM.lab_text(ssh["tasks"][0][0])        # outside a lab VM: where to find it
-    assert "@@LABPW@@" not in ssh["steps"]
-    y = BM.lab_user_data("main", "ubuntu")
-    assert str(BM.LAB_PW_FILE) in y and "@@PW@@" in y                # filled in by lab-up.sh
 
 
 async def test_merge_all_removes_the_merged_jobs(bm, tmp_path):
@@ -2320,22 +2185,6 @@ def test_job_copy_password_page_syncthing(tmp_path):
     assert set(s) >= {"installed", "running", "id", "folders", "devices"}
 
 
-def test_lab_covers_new_features():
-    ids = [e["id"] for e in BM.LAB_EXERCISES]
-    for x in ("syncthing", "replicate", "restserver", "uninstall"):
-        assert x in ids
-    assert ids.index("deploy") < ids.index("replicate") < ids.index("dr") < ids.index("uninstall")
-    assert dict((n, d) for n, _i, d in BM.LAB_VMS)["nas"] == 3          # the replication pool's disk
-    st = next(e for e in BM.LAB_EXERCISES if e["id"] == "syncthing")
-    assert any("apt install -y syncthing" in t for t, _v, _c in st["tasks"])   # installed by its exercise
-    for e in BM.LAB_EXERCISES:                                              # every automatic check runs
-        for _t, view, cid in e["tasks"]:
-            assert view in BM.LAB_VIEWS
-            if cid and not cid.startswith(("ssh:", "nas")):
-                assert BM.lab_check(cid, {}) in (True, False)
-    assert "@@" not in BM.lab_readme()
-
-
 def _br_plan(name, uri, sched="*-*-* 02:00:00"):
     return {"name": name, "plan_id": name, "uri": uri, "env": {}, "rclone_conf": "", "paths": ["/data"],
             "maps": [{"host": "/srv/data", "snap": "/data"}], "tags": [f"plan:{name}"], "excludes": ["*.tmp"],
@@ -2392,7 +2241,6 @@ def test_always_unlock_survives_a_merge_and_covers_every_destination(tmp_path):
     assert BM.job_repo_set({}, "backrest", keep) == {BM._norm_repo(f"/repos/r{i}") for i in range(3)}
 
 
-
 def test_scorecard_counts_every_merged_destination_and_parent_folders(tmp_path):
     """A merged Backrest plan is one copy per destination, and a folder synced inside a backed-up folder also
     counts that backup (with its history and drills) — unless the backup excludes it."""
@@ -2416,7 +2264,6 @@ def test_scorecard_counts_every_merged_destination_and_parent_folders(tmp_path):
     assert out["total"] == 2 and "only mirrored (no history)" in out["problems"]
 
 
-
 def test_rewrite_all_job_files_writes_drills_limits_and_scripts(tmp_path, monkeypatch):
     """🩺 Setup Doctor › 🔄 Rewrite All Job Files: scripts, restore-drill timers and limits files from the settings."""
     monkeypatch.setattr(BM, "install_job_script_copy", lambda: (True, ""))
@@ -2434,7 +2281,6 @@ def test_rewrite_all_job_files_writes_drills_limits_and_scripts(tmp_path, monkey
     assert BM.limits_path("restic", job).exists() and BM.unlock_flag_path("restic", job).exists()
     base = BM.drill_unit_base("restic", job)
     assert (BM.SYSTEMD_USER_DIR / f"{base}.service").exists() and (BM.SYSTEMD_USER_DIR / f"{base}.timer").exists()
-
 
 
 def test_tier1_backup_job_fixes(tmp_path, monkeypatch):
@@ -2493,7 +2339,6 @@ def test_tier1_backup_job_fixes(tmp_path, monkeypatch):
     assert not ok and "Split" in notes[0]
 
 
-
 def test_sync_safety_source_override_and_root_hook(tmp_path):
     """Tier 1 sync fixes: a missing / empty Path 1 of a mirror is refused (never created); a protected-place
     override covers only the places it was given for; a root-cron sync runs its steps from a root-owned file."""
@@ -2518,7 +2363,6 @@ def test_sync_safety_source_override_and_root_hook(tmp_path):
     job = {"id": "rootsync", "source": "/data", "dest": "gd:x", "mode": "oneway", "trigger": "cron-root"}
     assert BM.pre_hook_path("sync", job) == BM.ROOT_LIB_DIR / "sync-rootsync.pre.sh"
     assert BM.pre_hook_path("sync", {**job, "trigger": "timer"}) == BM.HOOKS_DIR / "sync-rootsync.pre.sh"
-
 
 
 def test_checks_and_drills_cover_every_destination(tmp_path, monkeypatch):
@@ -2570,7 +2414,6 @@ def test_checks_and_drills_cover_every_destination(tmp_path, monkeypatch):
     assert seen[:3] == ["/r/a", "/r/b", "/r/c"] and "/r/b" in seen[3][1] and "/r/a" not in seen[3][1]
     text = "\n".join(out)
     assert "RESULT: 7 identical, 0 changed since the backup, 2 failed" in text and "❌ /r/b: 1 identical" in text
-
 
 
 def test_merged_backrest_alert_lists_every_destination(tmp_path):
@@ -2817,27 +2660,14 @@ async def test_all_my_backups_page(bm, tmp_path):
         assert app.current_view == "view-restic"
 
 
-def test_lab_and_messages_follow_the_menu():
-    """The lab's steps point at pages through the live menu (@@MENU:view-…@@), so a menu change can't leave
-    them behind; and no text anywhere still names a menu section that no longer exists."""
-    import re
-    texts = [t for e in BM.LAB_EXERCISES for t, _v, _c in e["tasks"]]
-    tokens = {v for t in texts for v in re.findall(r"@@MENU:(view-[a-z0-9-]+)@@", t)}
-    assert len(tokens) >= 15
-    menu_views = {v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items}
-    for v in tokens:
-        assert v in menu_views, f"a lab step points at {v}, which isn't in the menu"
-        assert " › " in BM.menu_path(v)
-    cats = [lbl for lbl, _c in BM.MENU_CATEGORIES]
-    for t in texts:
-        r = BM.lab_text(t)
-        assert "@@" not in r
+def test_messages_follow_the_menu():
+    """Texts point at pages through the live menu (menu_path), and no text anywhere still names a menu section that no
+    longer exists."""
     assert BM.menu_path("view-restic").startswith("🧰 Backup Tools › Restic")
     src = BM.Path(BM.__file__).read_text()
     for old in ("Logs & System", "Rclone / Rsync", "Filesystems & Volumes →", "Network Shares →",
                 "Filesystems ›", "Rclone ›"):
         assert old not in src, f"'{old}' — that menu section doesn't exist any more"
-    assert "@@MENU" not in BM.lab_readme()
 
 
 def test_merge_keeps_the_timer_on_if_any_was_on():
@@ -2963,7 +2793,6 @@ async def test_editing_a_job_keeps_its_other_settings_and_sets_always_unlock(bm,
         assert b["limits"] == {"window": "22-6", "auto_unlock": True}
 
 
-
 def test_backupmanager_command_install_refresh_and_autostart(monkeypatch):
     """📌 One installed copy in ~/.local/bin with a `backupmanager` command; an older installed copy is brought up to
     date, a newer one is kept; autostart is rewritten to open the installed copy and wait 30 s; uninstall removes it."""
@@ -3001,7 +2830,6 @@ def test_backupmanager_command_install_refresh_and_autostart(monkeypatch):
             if p.is_symlink() or p.exists():
                 p.unlink()
         rc.unlink(missing_ok=True)
-
 
 
 def test_debug_report_shows_why_backups_and_syncs_failed():
@@ -3045,7 +2873,6 @@ def test_debug_report_shows_why_backups_and_syncs_failed():
     sync = rep[rep.index("== sync runs"):]
     assert "1 finished, 1 failed" in sync and "ERROR syncing" in sync and "quota exceeded" in sync
     assert "newest success:" in sync and "no finished or failed run" in sync     # 'quiet' never ran
-
 
 
 def test_debug_report_hides_personal_details(tmp_path):
@@ -3255,14 +3082,8 @@ def test_vm_storage_zvol_btrfs_and_full_restore(tmp_path):
     for kind, where in (("zvol", "tank/bmlab"), ("btrfs", "/data/bmlab-vms"), ("dir", "/var/lib/libvirt/images/bmlab")):
         sh = BM.vm_store_sh(kind, where)
         assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
-        f = BM.lab_files("ubuntu", 2048, 20, 5, "", False, kind, where)
-        for n, t in f.items():
-            if n.endswith(".sh"):
-                assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0, (kind, n)
-        assert "disk_root \"lab-$n\"" in f["lab-up.sh"] and "$POOL/lab" not in f["lab-up.sh"]
     sh = BM.vm_store_sh("zvol", "tank/bmdr")
     assert "volmode=dev" in sh and "volblocksize=16K" in sh and "zfs create -s -V" in sh       # thin, tuned for VMs
-    assert "zfs snapshot -r" in BM.lab_files("ubuntu", store_kind="zvol", store="tank/bmlab")["lab-snapshot.sh"]
     assert BM.vm_store_problem("zvol", "tank/bmdr") is None and BM.vm_store_problem("zvol", "not a name!")
     locked = tmp_path / "private"
     locked.mkdir(mode=0o700)
@@ -3467,14 +3288,15 @@ async def test_guided_setup_on_first_start(bm):
         app._guided_done(["restic", "uptime"], first=True)
         await pilot.pause(0.3)
         assert set(app.state["plugins_enabled"]) == {"restic", "uptime"}
-        assert "view-lab" in bm.HIDDEN_VIEWS and "view-uptime" not in bm.HIDDEN_VIEWS
+        assert "view-rehearsal" in bm.HIDDEN_VIEWS and "view-uptime" not in bm.HIDDEN_VIEWS
     st = bm.load_state()
     st["plugins_known"] = list(bm.LEGACY_PLUGINS); st["plugins_enabled"] = ["restic"]
     bm.save_state(st)
     app = bm.BackupManagerApp()
     async with app.run_test(size=(220, 70)) as pilot:
         await pilot.pause(0.5)
-        assert {"lab", "rehearsal", "uptime", "restic"} <= set(app.state["plugins_enabled"])   # upgrade: pages stay
+        assert {"rehearsal", "uptime", "restic"} <= set(app.state["plugins_enabled"])   # upgrade: pages stay
+        assert "lab" not in app.state["plugins_enabled"]   # (the practice lab was retired in .242)
     # 2026.12.10.232: the Backrest importer became an add-on — a setup with imported plans keeps it on (once);
     # one without them doesn't get it
     for plans, want in (([_br_plan("p", "/repos/p")], True), ([], False)):
@@ -3494,22 +3316,6 @@ async def test_guided_setup_on_first_start(bm):
     st["backrest_jobs"] = []
     bm.save_state(st)
     bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
-
-
-def test_lab_is_beginner_friendly():
-    files = BM.lab_files()
-    up = next(v for k, v in files.items() if k.startswith("lab-up"))
-    assert BM.LAB_PASSWORD in up and "urandom" not in up                  # one simple lab password
-    assert "-C -" in up and "--speed-limit" in up and "LAB_IMAGE" in up    # a slow download resumes / restarts
-    assert "--graphics none" not in up and "listen=127.0.0.1" in up        # a screen in virt-manager, local only
-    assert up.index("build_vm cloud") < up.index("build_vm main") and "wait_cache" in up and "@@CACHE@@" not in up
-    assert "apt-cacher-ng" in files["user-data-cloud.yaml"] and "Proxy-Auto-Detect" in files["user-data-main.yaml"]
-    assert "docker.io" not in files["user-data-main.yaml"]                 # heavy extras come with their exercise
-    assert all(e.get("intro") for e in BM.LAB_EXERCISES)                   # every exercise says what it's about
-    rc = next(e for e in BM.LAB_EXERCISES if e["id"] == "rclone")
-    assert "REMOTE" in rc["intro"] and all("Name:" in t[0] or "Name of" in t[0] for t in rc["tasks"])
-    assert BM.lab_or_random() != BM.lab_or_random()                         # outside the lab: random
-    assert "_" + rc["intro"][:20] in BM.lab_readme()
 
 
 def test_vm_status_and_restore_script(monkeypatch):
@@ -3541,27 +3347,6 @@ def test_vm_disk_place_is_always_asked():
     assert BM.vm_store_choice(opts, {"store": ""}) == ("", "", None)
     last = str(len(opts) - 2)                                          # libvirt's folder
     assert BM.vm_store_choice(opts, {"store": last})[0] == "dir"
-
-
-async def test_lab_build_button_builds(bm):
-    """▶ Build / Start It is on the page itself and never asks 'which exercise?' — it opens the lab form."""
-    app = bm.BackupManagerApp()
-    async with app.run_test(size=(172, 50)) as pilot:
-        await pilot.pause(0.3)
-        await close_popups(app, pilot)
-        app._switch_to_view("view-lab")
-        await pilot.pause(0.3)
-        await close_popups(app, pilot)          # a start-up notice can pop up late on a slow machine
-        btn = app.query_one("#btn-lab-up", bm.Button)
-        assert btn.display                                               # pinned, not hidden in ≡ Actions
-        for pid, bid in (("view-lab", "btn-lab-info"), ("view-lab", "btn-lab-down"), ("view-uptime", "btn-up-start"),
-                         ("view-findfile", "btn-ff-stop")):
-            assert not app._needs_row_pick(pid, app.query_one(f"#{bid}", bm.Button)), bid
-        assert not app._needs_row_pick("view-lab", btn)
-        await close_popups(app, pilot)
-        await pilot.click("#btn-lab-up")
-        await pilot.pause(0.5)
-        assert isinstance(app.screen, bm.FormModal), type(app.screen)
 
 
 async def test_sftp_host_picker_key_browse_and_remote_browser(bm, tmp_path):
@@ -3618,44 +3403,8 @@ async def test_sftp_host_picker_key_browse_and_remote_browser(bm, tmp_path):
     assert not err and entries[0][0] in ("id_ed25519", "id_ed25519.pub")
 
 
-def test_lab_ssh_uses_both_ways_and_remote_names_are_clear():
-    ssh = next(e for e in BM.LAB_EXERCISES if e["id"] == "ssh")
-    text = " ".join(t[0] for t in ssh["tasks"])
-    assert "➕ Add Host… › ✏️ Type the address" in text and "➕ Add Host… › 🔍 Scan my network" in text
-    assert "Cancel" in text and "Create the SFTP remote automatically" in text
-    rc = next(e for e in BM.LAB_EXERCISES if e["id"] == "rclone")
-    text = " ".join(t[0] for t in rc["tasks"])
-    assert "Pick a host you've already set up" in text and "✖ No — keep lab-sftp: plain" in text
-    assert "Name: lab-local" in text and "It works" in text
-    assert BM.lab_check("sftp:lab-nowhere", {}) is False
-
-
-async def test_lab_panel_scrolls_widens_and_reads_in_full(bm):
-    bm.LAB_MODE = True
-    try:
-        app = bm.BackupManagerApp()
-        async with app.run_test(size=(120, 45)) as pilot:
-            await pilot.pause(0.5)
-            await close_popups(app, pilot)
-            p = app.query_one("#lab-tutor")
-            assert str(p.styles.overflow_x) == "auto"
-            app._tutor_button("wider")
-            assert p.has_class("wide")
-            app._tutor_button("wider")
-            assert p.has_class("wider") and not p.has_class("wide")
-            app._tutor_button("wider")
-            assert not p.has_class("wide") and not p.has_class("wider")
-            app._tutor_button("full")
-            await pilot.pause(0.2)
-            assert len(app.screen_stack) > 1
-            await close_popups(app, pilot)
-    finally:
-        bm.LAB_MODE = False
-        bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
-
-
 def test_vmlab_is_a_built_module(tmp_path):
-    """The lab & rehearsal code is built into modules/vmlab.py, pinned by its fingerprint; the main file
+    """The rehearsal code is built into modules/vmlab.py, pinned by its fingerprint; the main file
     works without it (and says what to do)."""
     import hashlib
     import shutil
@@ -3666,44 +3415,15 @@ def test_vmlab_is_a_built_module(tmp_path):
     data = (root / "modules" / "vmlab.py").read_bytes()
     assert BM.MODULE_INDEX["vmlab"]["sha256"] == hashlib.sha256(data).hexdigest()
     core = (root / "backupmanager.py").read_text()
-    assert "LAB_EXERCISES: list" not in core and "def dr_stage(" not in core     # really moved out
-    assert "LAB_EXERCISES: list" in data.decode() and "def lab_env_ok(" in core   # the safety check stays
-    assert {"lab", "rehearsal"} <= set(BM.MODULE_INDEX["vmlab"]["plugins"])
+    assert "def dr_stage(" not in core and "def dr_stage(" in data.decode()     # really moved out
+    assert BM.MODULE_INDEX["vmlab"]["plugins"] == ["rehearsal"]                 # (the practice lab: retired, .242)
     alone = tmp_path / "alone"
     alone.mkdir()
     shutil.copy(root / "backupmanager.py", alone)
     env = dict(BM.os.environ, HOME=str(tmp_path))
     r = subprocess.run([sys.executable, str(alone / "backupmanager.py"), "--dr-report", str(tmp_path)],
                        capture_output=True, text=True, timeout=120, env=env)
-    assert r.returncode == 2 and "needs the Practice lab" in r.stderr
-
-
-async def test_lab_page_without_its_module_offers_to_install_it(bm):
-    app = bm.BackupManagerApp()
-    async with app.run_test(size=(180, 55)) as pilot:
-        await pilot.pause(0.3)
-        await close_popups(app, pilot)
-        bm.NS_LOADED.discard("vmlab")
-        try:
-            app._switch_to_view("view-lab")
-            await pilot.pause(0.3)
-            pane = app.query_one("#view-lab")
-            assert all(w.display for w in pane.query(".ns-install"))
-            assert not any(w.display for w in pane.query(".ns-needs"))
-            assert app.module_row_menus["lab-table"]() == []
-            app.query_one("#btn-mod-install-lab", bm.Button).press()   # the file is here: just turns it on
-            for _ in range(20):
-                await pilot.pause(0.1)
-                if "vmlab" in bm.NS_LOADED:
-                    break
-            await close_popups(app, pilot)
-            assert "vmlab" in bm.NS_LOADED and "lab" in app.state["plugins_enabled"]
-            assert "vmlab" in app.state["modules_enabled"]
-            assert app._ns_page_ready("view-lab") and not any(w.display for w in pane.query(".ns-install"))
-            app._plugin_off("lab")
-            assert "vmlab" in app.state["modules_enabled"] or "rehearsal" not in app.state["plugins_enabled"]
-        finally:
-            bm.NS_LOADED.add("vmlab")
+    assert r.returncode == 2 and "needs the Recovery rehearsal" in r.stderr
 
 
 async def test_pages_are_built_when_first_opened(bm):
@@ -3718,7 +3438,7 @@ async def test_pages_are_built_when_first_opened(bm):
         assert app.query_one("#view-home").built and app.query_one("#view-docker").built
         t = app.query_one("#restic-table", bm.DataTable)           # found before the page exists
         assert len(t.columns) >= 5 and not t.is_mounted
-        app.query_one("#lab-summary", bm.Label).update("set early")
+        app.query_one("#dr-summary", bm.Label).update("set early")
         texts = [x[0] for x in bm.palette_entries(app)]
         assert any("(Restic" in x or "Restic" in x and "Backup Now" in x for x in texts)
         assert "view-restic" in app.action_menus and app.action_menus["view-restic"]
@@ -3732,13 +3452,13 @@ async def test_pages_are_built_when_first_opened(bm):
         assert act.is_mounted and act.display
         hidden = app.query_one(f"#{app.action_menus['view-restic'][0]}", bm.Button)
         assert not hidden.display                                    # moved into ≡ Actions, no flicker
-        app._switch_to_view("view-lab")
+        app._switch_to_view("view-rehearsal")
         for _ in range(30):
             await pilot.pause(0.1)
-            if app.query_one("#view-lab").ready:
+            if app.query_one("#view-rehearsal").ready:
                 break
-        assert "set early" in str(app.query_one("#lab-summary", bm.Label).render()) or \
-            app.query_one("#lab-summary", bm.Label).is_mounted
+        assert "set early" in str(app.query_one("#dr-summary", bm.Label).render()) or \
+            app.query_one("#dr-summary", bm.Label).is_mounted
         app._switch_to_view("view-discover")                          # a Select filled before the page existed
         for _ in range(30):
             await pilot.pause(0.1)
@@ -7509,7 +7229,6 @@ def test_runs_on_python_310():
     assert not bad, "f-strings Python 3.10 can't read: " + ", ".join(sorted(set(bad)))
 
 
-
 def test_late_background_result_while_closing():
     """A background check that reports back while the app is closing (its page and the status bar already being
     taken down) is dropped instead of crashing the app on its way out (2026.12.10.169: seen in CI as NoMatches for
@@ -8926,7 +8645,6 @@ def test_plugin_mistakes_never_stop_the_app_and_safe_mode(monkeypatch):
     assert "off for this start" in " ".join(BM.load_local_plugins({}))
 
 
-
 async def test_sys_exit_in_an_addon_action_never_closes_the_app(bm, monkeypatch):
     """Review of .191: the guard around an add-on's menu actions caught Exception only — sys.exit() in one closed the
     app."""
@@ -9223,7 +8941,6 @@ def test_stack_names_one_rule_and_never_two_stacks_under_one(tmp_path):
     cls = next(v for v in vars(cc).values() if isinstance(v, type) and "_create_stack" in vars(v))
     assert cls._create_stack(page, "my.app", str(tmp_path / "my.app"), "services: {}\n", "", False) == ""
     assert said and "exists already" in said[0] and not (tmp_path / "my.app").exists()
-
 
 
 def test_testing_report_is_for_this_version():
@@ -10124,7 +9841,6 @@ def test_jobs_on_one_folder_scheduled_close_together_get_a_note():
     assert BM.oncalendar_day_minutes("*-*-* 00/6:00:00") == {0, 360, 720, 1080}
     assert BM.oncalendar_day_minutes("Mon *-*-* 03,15:30") == {210, 930}
     assert len(BM.oncalendar_day_minutes("hourly")) == 24 and BM.oncalendar_day_minutes("garbage") is None
-
 
 
 def test_space_check_counts_what_a_sync_destination_already_holds(tmp_path):

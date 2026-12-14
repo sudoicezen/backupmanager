@@ -51,11 +51,11 @@ MODULE_INDEX: dict[str, dict] = {
     # A built module (tools/build.py writes it from src/ and keeps this fingerprint right): it runs inside this
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
-    "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "cfa03b0d455fc78b513d03060ac2ba02f657b6484709675539931e6a70846a9a", "requires": [], "view": "",
-              "kind": "namespace", "plugins": ["lab", "rehearsal"],
-              "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
-                       "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
+    "vmlab": {"title": "Recovery rehearsal", "file": "vmlab.py",
+              "sha256": "289662457177752f6dc953934395d4241640444fe11c78a7bc88eb76aa8c6777", "requires": [], "view": "",
+              "kind": "namespace", "plugins": ["rehearsal"],
+              "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
+                       "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
                   "sha256": "e24953db5a1d4d923b7223f99acef4f034984ea785125166b8c136b055ba1f9e", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],

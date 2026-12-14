@@ -7,7 +7,7 @@
             self.state["plugins_known"] = list(PLUGINS)
             save_state(self.state)
             refresh_hidden_views(self.state)
-            if not LAB_MODE and not DEMO:
+            if not DEMO:
                 self._welcome_pending = True
                 self._guided_setup(first=True)
             return
@@ -33,9 +33,9 @@
                 self.state["modules_enabled"].append(mid)
         save_state(self.state)
         refresh_hidden_views(self.state)
-        if kept and not LAB_MODE and not DEMO:
+        if kept and not DEMO:
             self._addons_kept_on(kept)
-        if not LAB_MODE and not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+        if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
             self._plugins_offer_found()
 
     @work(thread=True, group="addons-kept")
@@ -360,8 +360,6 @@
             self._srv_show()
         if view_id == "view-syncthing":
             self._st_refresh()
-        if view_id == "view-lab" and self._ns_page_ready(view_id):
-            self._lab_show()
         if view_id == "view-schedule":
             self._sched_refresh()
         if view_id == "view-diskhealth":

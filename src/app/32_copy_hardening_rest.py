@@ -505,7 +505,7 @@
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ≡ Actions — none: pages are for monitoring
-    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"]}
+    COMPACT_PINNED: dict[str, list[str]] = {}
 
     def _compact_toolbars(self) -> None:
         """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons.
@@ -701,7 +701,7 @@
 
     # Actions that work on "the selected row" ask which row first when chosen from ≡ Actions (from a row's own
     # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
-    ROW_PICK_SKIP = {"btn-fh-trash", "btn-trash-files", "btn-lab-up", "btn-lab-info", "btn-lab-down", "btn-lab-window",            # the lab table lists exercises, not labs
+    ROW_PICK_SKIP = {"btn-fh-trash", "btn-trash-files",
                      "btn-ff-stop", "btn-ex-stop", "btn-up-start", "btn-up-web", "btn-hub-find",   # whole-page actions
                      "btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
                      "btn-tar-run", "btn-borg-progress", "btn-kopia-progress", "btn-tar-progress"}
@@ -1215,9 +1215,6 @@
                 {"btn-hub-new": self._hub_new, "btn-hub-merge": self._merge_all,
                  "btn-hub-refresh": self._hub_refresh}[bid]()
             return
-        if bid.startswith("btn-tutor-"):
-            self._tutor_button(bid[len("btn-tutor-"):])
-            return
         if bid in ("btn-dbg-toggle", "btn-dbg-report", "btn-dbg-clear"):
             if bid == "btn-dbg-toggle":
                 on = debug_on()
@@ -1238,18 +1235,6 @@
                 return
             {"new": self._dr_new, "run": self._dr_run, "report": self._dr_report, "ssh": self._dr_ssh,
              "down": self._dr_down}.get(bid[len("btn-dr-"):], lambda: None)()
-            return
-        if bid.startswith("btn-lab-"):
-            if not self._ns_offer("vmlab"):
-                return
-            act = bid[len("btn-lab-"):]
-            if act == "guide":
-                d = self._lab_dir() / "README-LAB.md"
-                self._show_text("🧪 Practice lab", d.read_text() if d.exists() else lab_readme(
-                    (self.state.get("lab") or {}).get("distro", "ubuntu")))
-            else:
-                {"create": self._lab_create, "up": self._lab_up, "info": self._lab_info, "open": self._lab_open,
-                 "window": self._lab_guide_window, "down": self._lab_down}.get(act, lambda: None)()
             return
         if bid in ("btn-sec-refresh", "btn-sec-fix"):
             self._sec_refresh() if bid == "btn-sec-refresh" else self._sec_fix_simple()

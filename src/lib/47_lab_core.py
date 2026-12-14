@@ -1,63 +1,4 @@
-# --- 🧪 PRACTICE LAB (core part): lab mode, the lab password, and the check that this is a lab VM ---
-LAB_MARKER = Path("/etc/backupmanager-lab")
-LAB_MODE = False          # set by --lab (backupmanager-lab) after lab_env_ok() passed
-LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-disks", "view-fstab",
-             "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
-             "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
-             "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
-             "view-osalerts", "view-diskhealth", "view-servers", "view-syncthing", "view-updates", "view-backups",
-             "view-uptime", "view-debug"}
-
-# Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
-
-LAB_PW_FILE = Path("/etc/backupmanager-lab-password")   # lab VMs only: the throw-away lab password, for the steps
-
-
-def lab_password() -> str:
-    try:
-        return LAB_PW_FILE.read_text().strip() if LAB_MARKER.exists() else ""
-    except OSError:
-        return ""
-
-
-def lab_or_random(n: int = 24) -> str:
-    """A new password: inside the practice lab, simply the lab password (easy to type, nothing real to protect);
-    everywhere else a strong random one."""
-    return (lab_password() if LAB_MODE else "") or secrets.token_urlsafe(n)
-
-
-
-def lab_env_ok() -> tuple[bool, str]:
-    """backupmanager-lab only runs inside a practice-lab VM: a virtual machine (not a container, not real
-    hardware) that carries the lab marker. Both must be true; there's no override."""
-    virt = ""
-    if shutil.which("systemd-detect-virt"):
-        try:
-            r = subprocess.run(["systemd-detect-virt", "--vm"], capture_output=True, text=True, timeout=10)
-            virt = r.stdout.strip() if r.returncode == 0 else ""
-        except (OSError, subprocess.TimeoutExpired):
-            virt = ""
-    if not virt:
-        try:
-            flags = "hypervisor" in Path("/proc/cpuinfo").read_text()
-        except OSError:
-            flags = False
-        try:
-            vendor = (Path("/sys/class/dmi/id/sys_vendor").read_text() + " " +
-                      Path("/sys/class/dmi/id/product_name").read_text()).lower()
-        except OSError:
-            vendor = ""
-        if flags and any(v in vendor for v in ("qemu", "kvm", "innotek", "virtualbox", "vmware", "microsoft",
-                                                "xen", "parallels", "bochs", "red hat", "proxmox")):
-            virt = vendor.split()[0]
-    if not virt or virt == "none":
-        return False, "this isn't a virtual machine (real hardware, or a container)"
-    if not LAB_MARKER.exists():
-        return False, (f"this virtual machine isn't a practice-lab VM ({LAB_MARKER} is missing — the lab's own "
-                       "VMs have it; for a VM you made by hand see README-LAB.md)")
-    return True, f"practice-lab VM ({virt}, {(LAB_MARKER.read_text().split() or ['lab'])[0]})"
-
-
+# --- 🧭 Menu paths ("Backups › Restic"), and the retired practice lab's leftovers (found and removed) ---
 def menu_path(view_id: str) -> str:
     """Where a page is in the menu right now, e.g. '🧰 Backup Tools › Restic' — so texts that point at a page
     (the lab's steps) follow the menu whenever it changes."""
@@ -73,3 +14,47 @@ def menu_paths_in(text: str) -> str:
     return re.sub(r"@@MENU:(view-[a-z0-9-]+)@@", lambda m: menu_path(m.group(1)), text)
 
 
+
+
+# ── The practice lab was retired (2026.12.10.242, the trim): what it set up on a computer is found and removed ──────
+LAB_DIR_DEFAULT = Path.home() / "backupmanager-lab"
+
+
+def lab_leftovers(state: dict) -> dict:
+    """What a practice lab set up and left on this computer: {"dir": its folder ('' = none), "down": its own remove
+    script ('' = none), "vms": [lab-… VMs], "net": the bmlab network is there}. Only reads (virsh as you)."""
+    d = Path(os.path.expanduser((state.get("lab") or {}).get("dir") or str(LAB_DIR_DEFAULT)))
+    out = {"dir": str(d) if d.is_dir() and (d / "lab-up.sh").exists() else "", "down": "", "vms": [], "net": False}
+    if out["dir"] and (d / "lab-down.sh").is_file():
+        out["down"] = str(d / "lab-down.sh")
+    if shutil.which("virsh"):
+        rc, names = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=15)
+        if rc == 0:
+            out["vms"] = [n.strip() for n in names.splitlines()
+                          if n.strip() in ("lab-main", "lab-nas", "lab-cloud", "lab-desktop")]
+        rc, _o = _run_quiet(["virsh", "-c", "qemu:///system", "net-info", "bmlab"], timeout=15)
+        out["net"] = rc == 0
+    return out
+
+
+def lab_leftovers_text(lo: dict) -> str:
+    """What's left and how to remove it by hand (the folder is never deleted for you: it's a folder you chose)."""
+    v = "virsh -c qemu:///system"
+    lines = ["The practice lab was retired (a separate learning project may carry it on). It left this behind:"]
+    if lo["vms"]:
+        lines.append("  • virtual machines: " + ", ".join(lo["vms"]))
+    if lo["net"]:
+        lines.append("  • the lab's network: bmlab")
+    if lo["dir"]:
+        lines.append(f"  • its folder: {lo['dir']} (scripts, keys, a downloaded system image)")
+    lines += ["", "By hand:"]
+    if lo["down"]:
+        lines.append(f"  cd {shlex.quote(lo['dir'])} && ./lab-down.sh --all")
+    else:
+        lines += [f"  {v} destroy {n}; {v} undefine {n} --remove-all-storage --snapshots-metadata --nvram"
+                  for n in lo["vms"]]
+        if lo["net"]:
+            lines.append(f"  {v} net-destroy bmlab; {v} net-undefine bmlab")
+    if lo["dir"]:
+        lines.append(f"  then, when you're sure nothing in it is yours: rm -r {shlex.quote(lo['dir'])}")
+    return "\n".join(lines)

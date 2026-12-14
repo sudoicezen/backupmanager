@@ -201,7 +201,6 @@
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
-            "lab-table": ("", "#", "Exercise", "Where"),
             "sched-table": ("", "Next run", "What", "Kind", "Schedule", "Usually takes", "Clash"),
             "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
             "dh-scrubs": ("", "Kind", "Pool / filesystem", "Last scrub", "Scheduled"),

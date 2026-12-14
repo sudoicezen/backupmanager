@@ -48,7 +48,7 @@ lib/41_job_files_merge_rename.py	# --- MAIN TUI APP ---
 lib/41_file_history.py	# --- 🗂 CHANGED FILES: originals & earlier versions of every file backupmanager changes ---
 lib/42_debug.py	# --- 🐞 DEBUG MODE & REPORT: what was done, as one text file — with everything personal taken out ---
 lib/43_security_check.py	# --- 🔐 BACKUP SECURITY CHECK: recommended safeguards, fixed from here where possible ---
-lib/47_lab_core.py	# --- 🧪 PRACTICE LAB (core part): lab mode, the lab password, and the check that this is a lab VM ---
+lib/47_lab_core.py	# --- 🧭 Menu paths ("Backups › Restic"), and the retired practice lab's leftovers (found and removed) ---
 lib/48_uninstall_share_syncthing.py	# --- 🧹 CLEAN UNINSTALL: remove everything backupmanager set up — never your backups ---
 lib/49_virtual_machines.py	# --- 🖥 VIRTUAL MACHINES: which VMs there are, which job protects each, and how to get one back ---
 lib/50_first_backup_guide.py	# --- 🚀 FIRST-BACKUP GUIDE: what → where → set that place up → which engine → how often → password → summary ---
@@ -98,13 +98,11 @@ main.py	def run_self_test() -> int:
 
 # Built modules: the pieces after '@module <name> <what it is>' go into modules/<name>.py (lib/ pieces first,
 # then app/ pieces). The app downloads such a module only when one of its plugins is turned on.
-@module vmlab the practice lab and the recovery rehearsal (throw-away VMs)
-lib/44_practice_lab.py	# --- 🧪 PRACTICE LAB: throw-away VMs to learn on (libvirt script + manual guide + exercises) ---
+@module vmlab the recovery rehearsal (a throw-away VM)
+lib/44_practice_lab.py	# --- 💽 Cloud images and libvirt access for the recovery rehearsal's throw-away VMs (the practice lab that also used
 lib/45_vm_storage.py	# --- 💽 where VMs' disks live (practice lab, recovery rehearsal): a folder, a ZFS pool (zvols) or Btrfs ---
 lib/46_rehearsal.py	# --- 🚑 DISASTER-RECOVERY REHEARSAL: a throw-away VM rebuilt from your backups, cut off from your network ---
 lib/47_rehearsal_gateway.py	# --- 🔑 restore from scratch: a READ-ONLY gateway to your real repositories (your logins stay on this computer) ---
-lib/47_lab_exercises.py	# --- 🧪 PRACTICE LAB EXERCISES: the steps, their checks, the guide window, the faults ---
-app/14_practice_lab.py	    # ----- 🧪 practice lab -----
 app/18_rehearsal.py	    # ----- 🚑 disaster-recovery rehearsal -----
 @module wireguard WireGuard VPN tunnels (server, clients, devices, deploy, routing)
 lib/07_wireguard.py	# --- WIREGUARD: tunnels, peers, per-user / per-network routing, deploy to hosts ---

@@ -61,24 +61,9 @@ def run_self_test() -> int:
 
 if __name__ == "__main__":
     if "--lab" in sys.argv[1:] or Path(sys.argv[0]).name.startswith("backupmanager-lab"):
-        _ok, _why = lab_env_ok()
-        if not _ok:
-            print(f"🧪 backupmanager-lab refuses to start: {_why}.\n\nThe practice-lab version only runs inside the "
-                  "lab's throw-away virtual machines, so its exercises (formatting disks, making pools, wiping "
-                  "machines) can never reach a real computer.\nTo build the lab: run backupmanager normally and "
-                  "open 🧪 Practice Lab.", file=sys.stderr)
-            sys.exit(2)
-        _ok, _why = load_namespace_module("vmlab")
-        if not _ok:
-            print(f"🧪 backupmanager-lab needs its module next to it ({_why}). 🖥 Open lab-main on your computer copies "
-                  "it over (into ~/modules/).", file=sys.stderr)
-            sys.exit(2)
-        LAB_MODE = True
-        _st = load_state()
-        _st["plugins_enabled"] = sorted(set(_st.get("plugins_enabled") or []) | {
-            "rclone", "restic", "borg", "ssh", "zfs", "btrfs", "disks", "docker"})
-        save_state(_st)
-        refresh_hidden_views(_st)
+        print("🧪 The practice lab was retired (2026.12.10.242). Its VMs can be removed from 🩺 Setup Doctor in "
+              "backupmanager.", file=sys.stderr)
+        sys.exit(2)
     # Built modules that are turned on (or that a command below needs) load now, before any page is made
     _ns_also = (tuple(m for m, i in MODULE_INDEX.items() if i.get("kind") == "namespace") if DEMO else
                 ("vmlab",) if any(a.startswith("--dr-") for a in sys.argv[1:]) else ())

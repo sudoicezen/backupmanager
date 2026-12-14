@@ -37,7 +37,6 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-home": [
         ("Welcome & Overview", "view-home"),
-        ("🧪 Practice Lab: Learn on Throw-away VMs", "view-lab"),
     ],
     # everything about your backups, whatever tool makes them
     "cat-backup": [
@@ -181,15 +180,13 @@ PLUGINS: dict[str, dict] = {
     "rehearsal": {"title": "Disaster-recovery rehearsal (sandbox VM)", "tools": ["libvirt"], "views": ["view-rehearsal"],
                   "module": "vmlab",
                   "group": "🧪 Learn & test", "goal": "Prove my backups really restore — rebuilt in a sandbox VM"},
-    "lab": {"title": "Practice lab (throw-away VMs)", "tools": ["libvirt"], "views": ["view-lab"], "module": "vmlab",
-            "group": "🧪 Learn & test", "goal": "Practice lab: learn backups, ZFS and disks on throw-away VMs"},
 }
 PLUGIN_OF_VIEW = {v: pid for pid, p in PLUGINS.items() for v in p["views"]}
 # Plugins that existed before "plugins_known" was kept; anything newer is switched on ONCE for setups that
 # had it as a built-in page, so an update never makes a page disappear (they can be turned off under 🧩 Plugins).
 LEGACY_PLUGINS = ("rclone", "rsync", "restic", "borg", "kopia", "tar", "clonezilla", "ssh", "wireguard", "zfs",
                   "btrfs", "disks", "shares", "docker", "podman")
-NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "uptime", "osalerts", "rehearsal", "lab")
+NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "uptime", "osalerts", "rehearsal")
 HIDDEN_VIEWS: set[str] = {"view-k8s"}      # pages of plugins that are off (kept up to date by the app)
 
 
@@ -240,8 +237,6 @@ def plugins_in_use(state: dict) -> set[str]:
         used.add("osalerts")
     if state.get("rehearsals"):
         used.add("rehearsal")
-    if state.get("lab"):
-        used.add("lab")
     if any(st.get("type") == "vm" for _k, j in all_jobs(state) for st in j.get("pre_steps") or []):
         used.add("vms")
     return used
@@ -277,7 +272,7 @@ def plugin_detect(state: dict) -> dict[str, str]:
                 found["ssh"] = "you've connected to other machines over SSH"
         except OSError:
             pass
-    if "uptime" not in found and any(x in found for x in ("docker", "podman", "lab", "rehearsal")):
+    if "uptime" not in found and any(x in found for x in ("docker", "podman", "rehearsal")):
         found["uptime"] = "there are containers or VMs here to watch"
     return found
 
@@ -296,8 +291,6 @@ def refresh_hidden_views(state: dict) -> None:
     for pid, p in PLUGINS.items():
         if pid not in on:
             HIDDEN_VIEWS.update(p["views"])
-    if LAB_MODE:   # backupmanager-lab: only the pages the exercises use
-        HIDDEN_VIEWS.update(v for items in CATEGORY_UTILITIES.values() for _l, v in items if v not in LAB_VIEWS)
 
 
 VIEW_TO_CATEGORY: dict[str, str] = {}
@@ -319,7 +312,6 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-home": [],
-    "view-lab": ["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
     "view-vms": ["libvirt"],
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],

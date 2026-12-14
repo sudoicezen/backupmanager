@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.241"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.242"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -705,7 +705,6 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-home": [
         ("Welcome & Overview", "view-home"),
-        ("🧪 Practice Lab: Learn on Throw-away VMs", "view-lab"),
     ],
     # everything about your backups, whatever tool makes them
     "cat-backup": [
@@ -849,15 +848,13 @@ PLUGINS: dict[str, dict] = {
     "rehearsal": {"title": "Disaster-recovery rehearsal (sandbox VM)", "tools": ["libvirt"], "views": ["view-rehearsal"],
                   "module": "vmlab",
                   "group": "🧪 Learn & test", "goal": "Prove my backups really restore — rebuilt in a sandbox VM"},
-    "lab": {"title": "Practice lab (throw-away VMs)", "tools": ["libvirt"], "views": ["view-lab"], "module": "vmlab",
-            "group": "🧪 Learn & test", "goal": "Practice lab: learn backups, ZFS and disks on throw-away VMs"},
 }
 PLUGIN_OF_VIEW = {v: pid for pid, p in PLUGINS.items() for v in p["views"]}
 # Plugins that existed before "plugins_known" was kept; anything newer is switched on ONCE for setups that
 # had it as a built-in page, so an update never makes a page disappear (they can be turned off under 🧩 Plugins).
 LEGACY_PLUGINS = ("rclone", "rsync", "restic", "borg", "kopia", "tar", "clonezilla", "ssh", "wireguard", "zfs",
                   "btrfs", "disks", "shares", "docker", "podman")
-NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "uptime", "osalerts", "rehearsal", "lab")
+NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "uptime", "osalerts", "rehearsal")
 HIDDEN_VIEWS: set[str] = {"view-k8s"}      # pages of plugins that are off (kept up to date by the app)
 
 
@@ -908,8 +905,6 @@ def plugins_in_use(state: dict) -> set[str]:
         used.add("osalerts")
     if state.get("rehearsals"):
         used.add("rehearsal")
-    if state.get("lab"):
-        used.add("lab")
     if any(st.get("type") == "vm" for _k, j in all_jobs(state) for st in j.get("pre_steps") or []):
         used.add("vms")
     return used
@@ -945,7 +940,7 @@ def plugin_detect(state: dict) -> dict[str, str]:
                 found["ssh"] = "you've connected to other machines over SSH"
         except OSError:
             pass
-    if "uptime" not in found and any(x in found for x in ("docker", "podman", "lab", "rehearsal")):
+    if "uptime" not in found and any(x in found for x in ("docker", "podman", "rehearsal")):
         found["uptime"] = "there are containers or VMs here to watch"
     return found
 
@@ -964,8 +959,6 @@ def refresh_hidden_views(state: dict) -> None:
     for pid, p in PLUGINS.items():
         if pid not in on:
             HIDDEN_VIEWS.update(p["views"])
-    if LAB_MODE:   # backupmanager-lab: only the pages the exercises use
-        HIDDEN_VIEWS.update(v for items in CATEGORY_UTILITIES.values() for _l, v in items if v not in LAB_VIEWS)
 
 
 VIEW_TO_CATEGORY: dict[str, str] = {}
@@ -987,7 +980,6 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-home": [],
-    "view-lab": ["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
     "view-vms": ["libvirt"],
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
@@ -12729,7 +12721,7 @@ def ensure_restic_password_file(
             # A custom path that doesn't exist yet would make every restic call fail.
             p.parent.mkdir(parents=True, exist_ok=True)
             keep_old_password(p, raw_password)
-            p.write_text((raw_password or lab_or_random(32)) + "\n")
+            p.write_text((raw_password or secrets.token_urlsafe(32)) + "\n")
             p.chmod(0o600)
         return p
 
@@ -12739,7 +12731,7 @@ def ensure_restic_password_file(
         pass_path.write_text(raw_password + "\n")
         pass_path.chmod(0o600)
     elif not pass_path.exists() and generate_if_missing:
-        pass_path.write_text(lab_or_random(32) + "\n")
+        pass_path.write_text(secrets.token_urlsafe(32) + "\n")
         pass_path.chmod(0o600)
     return pass_path
 
@@ -20184,11 +20176,11 @@ MODULE_INDEX: dict[str, dict] = {
     # A built module (tools/build.py writes it from src/ and keeps this fingerprint right): it runs inside this
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
-    "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "cfa03b0d455fc78b513d03060ac2ba02f657b6484709675539931e6a70846a9a", "requires": [], "view": "",
-              "kind": "namespace", "plugins": ["lab", "rehearsal"],
-              "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
-                       "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
+    "vmlab": {"title": "Recovery rehearsal", "file": "vmlab.py",
+              "sha256": "289662457177752f6dc953934395d4241640444fe11c78a7bc88eb76aa8c6777", "requires": [], "view": "",
+              "kind": "namespace", "plugins": ["rehearsal"],
+              "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
+                       "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
                   "sha256": "e24953db5a1d4d923b7223f99acef4f034984ea785125166b8c136b055ba1f9e", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
@@ -21922,19 +21914,6 @@ list. The rest open the right place (Destinations, Notifications, Config Backup�
 
 An **undeletable (append-only) copy** is listed only as 💡 optional: nothing can be pruned there, so it suits an
 extra copy, not everyday backups — and it needs a change in the cloud account.
-""",
-    "view-lab": """
-# 🧪 Practice Lab
-
-Learn the whole tool on throw-away machines instead of your real ones.
-
-**🏗 Create the Lab** writes a folder of plain scripts (default `~/backupmanager-lab`): `lab-up.sh` builds three
-VMs with libvirt/KVM — **lab-main** (3 blank disks), **lab-nas** (2) and **lab-cloud** (MinIO, a pretend S3
-cloud with a normal and an Object-Lock bucket) — on a private network 192.168.123.0/24. `lab-ssh.sh`,
-`lab-snapshot.sh`, `lab-rebuild.sh` (wipe one VM: the disaster) and `lab-down.sh` (remove it all) come with it.
-The folder's README-LAB.md has the same exercises and steps for VirtualBox, Proxmox and other hypervisors.
-
-The exercises go from a fresh system to a full disaster recovery. Enter on one for its steps and to tick it off.
 """,
     "view-findfile": """
 # Find a File in Any Backup
@@ -27501,7 +27480,7 @@ def status_password(new: bool = False, path: Path | None = None) -> str:
                 return k
         except OSError:
             pass
-    k = lab_or_random(15) if path == STATUS_KEY else secrets.token_urlsafe(24)
+    k = secrets.token_urlsafe(15) if path == STATUS_KEY else secrets.token_urlsafe(24)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
@@ -28619,7 +28598,7 @@ SCREENSHOTS = [
     ("snapshot-browser", "view-restic", "snapshots"), ("rclone-remotes", "view-remotes", None),
     ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None),
     ("docker", "view-docker", None),
-    ("practice-lab", "view-lab", None), ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
+    ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
     ("home-windows95", "view-home", "win95"), ("virtual-machines", "view-vms", None),
     ("changed-files", "view-files", None),
 ]
@@ -37193,6 +37172,15 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    if state.get("lab") or (LAB_DIR_DEFAULT / "lab-up.sh").exists():   # (the retired practice lab: what it left)
+        with contextlib.suppress(Exception):
+            lo = lab_leftovers(state)
+            if lo["vms"] or lo["net"] or lo["dir"]:
+                out.append({"sev": "⚠️", "job": "practice lab (retired)", "kind": "all", "ref": {}, "action": "labdown",
+                            "problem": "the retired practice lab left " + ", ".join(x for x in (
+                                f"{len(lo['vms'])} VM(s)" if lo["vms"] else "", "its network" if lo["net"] else "",
+                                "its folder" if lo["dir"] else "") if x) + " on this computer",
+                            "fix": "Remove them (the lab's own remove script; your folder is only listed)"})
     if shutil.which("syncthing") and ((HOME / ".local" / "state" / "syncthing").exists() or
                                       (HOME / ".config" / "syncthing").exists()):   # (only where it's set up)
         with contextlib.suppress(Exception):
@@ -37546,66 +37534,7 @@ RCLONE_ENCRYPT_GUIDE = """Encrypting rclone.conf (optional)
 To undo: rclone config → s → u (remove the password)."""
 
 
-# --- 🧪 PRACTICE LAB (core part): lab mode, the lab password, and the check that this is a lab VM ---
-LAB_MARKER = Path("/etc/backupmanager-lab")
-LAB_MODE = False          # set by --lab (backupmanager-lab) after lab_env_ok() passed
-LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-disks", "view-fstab",
-             "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
-             "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
-             "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
-             "view-osalerts", "view-diskhealth", "view-servers", "view-syncthing", "view-updates", "view-backups",
-             "view-uptime", "view-debug"}
-
-# Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
-
-LAB_PW_FILE = Path("/etc/backupmanager-lab-password")   # lab VMs only: the throw-away lab password, for the steps
-
-
-def lab_password() -> str:
-    try:
-        return LAB_PW_FILE.read_text().strip() if LAB_MARKER.exists() else ""
-    except OSError:
-        return ""
-
-
-def lab_or_random(n: int = 24) -> str:
-    """A new password: inside the practice lab, simply the lab password (easy to type, nothing real to protect);
-    everywhere else a strong random one."""
-    return (lab_password() if LAB_MODE else "") or secrets.token_urlsafe(n)
-
-
-
-def lab_env_ok() -> tuple[bool, str]:
-    """backupmanager-lab only runs inside a practice-lab VM: a virtual machine (not a container, not real
-    hardware) that carries the lab marker. Both must be true; there's no override."""
-    virt = ""
-    if shutil.which("systemd-detect-virt"):
-        try:
-            r = subprocess.run(["systemd-detect-virt", "--vm"], capture_output=True, text=True, timeout=10)
-            virt = r.stdout.strip() if r.returncode == 0 else ""
-        except (OSError, subprocess.TimeoutExpired):
-            virt = ""
-    if not virt:
-        try:
-            flags = "hypervisor" in Path("/proc/cpuinfo").read_text()
-        except OSError:
-            flags = False
-        try:
-            vendor = (Path("/sys/class/dmi/id/sys_vendor").read_text() + " " +
-                      Path("/sys/class/dmi/id/product_name").read_text()).lower()
-        except OSError:
-            vendor = ""
-        if flags and any(v in vendor for v in ("qemu", "kvm", "innotek", "virtualbox", "vmware", "microsoft",
-                                                "xen", "parallels", "bochs", "red hat", "proxmox")):
-            virt = vendor.split()[0]
-    if not virt or virt == "none":
-        return False, "this isn't a virtual machine (real hardware, or a container)"
-    if not LAB_MARKER.exists():
-        return False, (f"this virtual machine isn't a practice-lab VM ({LAB_MARKER} is missing — the lab's own "
-                       "VMs have it; for a VM you made by hand see README-LAB.md)")
-    return True, f"practice-lab VM ({virt}, {(LAB_MARKER.read_text().split() or ['lab'])[0]})"
-
-
+# --- 🧭 Menu paths ("Backups › Restic"), and the retired practice lab's leftovers (found and removed) ---
 def menu_path(view_id: str) -> str:
     """Where a page is in the menu right now, e.g. '🧰 Backup Tools › Restic' — so texts that point at a page
     (the lab's steps) follow the menu whenever it changes."""
@@ -37621,6 +37550,50 @@ def menu_paths_in(text: str) -> str:
     return re.sub(r"@@MENU:(view-[a-z0-9-]+)@@", lambda m: menu_path(m.group(1)), text)
 
 
+
+
+# ── The practice lab was retired (2026.12.10.242, the trim): what it set up on a computer is found and removed ──────
+LAB_DIR_DEFAULT = Path.home() / "backupmanager-lab"
+
+
+def lab_leftovers(state: dict) -> dict:
+    """What a practice lab set up and left on this computer: {"dir": its folder ('' = none), "down": its own remove
+    script ('' = none), "vms": [lab-… VMs], "net": the bmlab network is there}. Only reads (virsh as you)."""
+    d = Path(os.path.expanduser((state.get("lab") or {}).get("dir") or str(LAB_DIR_DEFAULT)))
+    out = {"dir": str(d) if d.is_dir() and (d / "lab-up.sh").exists() else "", "down": "", "vms": [], "net": False}
+    if out["dir"] and (d / "lab-down.sh").is_file():
+        out["down"] = str(d / "lab-down.sh")
+    if shutil.which("virsh"):
+        rc, names = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=15)
+        if rc == 0:
+            out["vms"] = [n.strip() for n in names.splitlines()
+                          if n.strip() in ("lab-main", "lab-nas", "lab-cloud", "lab-desktop")]
+        rc, _o = _run_quiet(["virsh", "-c", "qemu:///system", "net-info", "bmlab"], timeout=15)
+        out["net"] = rc == 0
+    return out
+
+
+def lab_leftovers_text(lo: dict) -> str:
+    """What's left and how to remove it by hand (the folder is never deleted for you: it's a folder you chose)."""
+    v = "virsh -c qemu:///system"
+    lines = ["The practice lab was retired (a separate learning project may carry it on). It left this behind:"]
+    if lo["vms"]:
+        lines.append("  • virtual machines: " + ", ".join(lo["vms"]))
+    if lo["net"]:
+        lines.append("  • the lab's network: bmlab")
+    if lo["dir"]:
+        lines.append(f"  • its folder: {lo['dir']} (scripts, keys, a downloaded system image)")
+    lines += ["", "By hand:"]
+    if lo["down"]:
+        lines.append(f"  cd {shlex.quote(lo['dir'])} && ./lab-down.sh --all")
+    else:
+        lines += [f"  {v} destroy {n}; {v} undefine {n} --remove-all-storage --snapshots-metadata --nvram"
+                  for n in lo["vms"]]
+        if lo["net"]:
+            lines.append(f"  {v} net-destroy bmlab; {v} net-undefine bmlab")
+    if lo["dir"]:
+        lines.append(f"  then, when you're sure nothing in it is yours: rm -r {shlex.quote(lo['dir'])}")
+    return "\n".join(lines)
 # =========================================================================================
 # --- 🧹 CLEAN UNINSTALL: remove everything backupmanager set up — never your backups ---
 # =========================================================================================
@@ -39301,24 +39274,10 @@ class BackupManagerApp(App):
     .hidden {
         display: none;
     }
-    #lab-tutor {
-        dock: right;
-        width: 50;
-        border-left: thick $warning;
-        background: $boost;
-        padding: 0 1;
-        overflow-x: auto;       /* a narrow terminal: scroll sideways instead of cutting the panel off */
-        overflow-y: auto;
-    }
     .form-browse-row { height: auto; }
     .form-browse-row Input { width: 1fr; }
     .form-browse-row Button { width: auto; min-width: 12; }
     .ns-install { height: auto; }
-    #lab-tutor.wide { width: 75; }
-    #lab-tutor.wider { width: 100; }
-    #lab-tutor-text { width: 1fr; min-width: 40; }
-    .lab-tutor-bar { height: auto; width: auto; min-width: 100%; }
-    .lab-tutor-bar Button { min-width: 5; margin-right: 1; }
     #status-bar {
         dock: bottom;
         height: 1;
@@ -39701,7 +39660,6 @@ class BackupManagerApp(App):
         Binding("f1", "show_help", "Help"),
         # (Textual's own "palette" hint means nothing to most people: it finds any page or action by typing)
         Binding("ctrl+p", "command_palette", "Search actions", priority=True),
-        Binding("f2", "toggle_tutor", "Lab guide", show=False),
         Binding("r", "refresh_all", "Refresh"),
         Binding("slash", "find_in_table", "Find", show=False),
         Binding("p", "show_progress", "Progress", show=False),
@@ -40011,18 +39969,6 @@ class BackupManagerApp(App):
             yield Button("❓ Help", id="btn-help")
             yield Button("📘 About", id="btn-about")
 
-        if LAB_MODE:
-            with VerticalScroll(id="lab-tutor"):
-                yield Static("", id="lab-tutor-text")
-                with Horizontal(id="lab-tutor-bar", classes="lab-tutor-bar"):
-                    yield Button("◀", id="btn-tutor-prev")
-                    yield Button("▶ Take me there", variant="primary", id="btn-tutor-go")
-                    yield Button("✔", variant="success", id="btn-tutor-tick")
-                    yield Button("▶▶", id="btn-tutor-next")
-                with Horizontal(id="lab-tutor-bar2", classes="lab-tutor-bar"):
-                    yield Button("💥", variant="error", id="btn-tutor-break")
-                    yield Button("📖 Read in full", id="btn-tutor-full")
-                    yield Button("⇔ Wider", id="btn-tutor-wider")
         with ContentSwitcher(initial="view-home", id="content-switcher"):
             with LazyPane(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
@@ -40273,22 +40219,6 @@ class BackupManagerApp(App):
                     yield Button("🔍 Scan All Jobs", variant="primary", id="btn-ex-scan")
                     yield Button("⏹ Stop", id="btn-ex-stop")
                 yield DataTable(id="ex-table")
-            with LazyPane(id="view-lab", classes="view-pane"):
-                yield Label("[bold]🧪 Practice lab[/bold] — three throw-away virtual machines with blank disks and a "
-                            "pretend cloud (MinIO), to set up a system from scratch: ZFS / Btrfs, snapshots, SSH and "
-                            "remote systems, rclone remotes, mounts, syncs, backups — then move things around and "
-                            "do a full disaster recovery. Enter on an exercise for its steps.", classes="hint")
-                yield from self._ns_install_note("lab")
-                yield Label("", id="lab-summary", classes="ns-needs")
-                with Horizontal(classes="toolbar ns-needs"):
-                    yield Button("🏗 Create the Lab…", variant="success", id="btn-lab-create")
-                    yield Button("▶ Build / Start It", variant="primary", id="btn-lab-up")
-                    yield Button("🖥 Open lab-main", variant="success", id="btn-lab-open")
-                    yield Button("🪟 Re-open the Instructions Window", id="btn-lab-window")
-                    yield Button("📖 Lab Guide (also VirtualBox, Proxmox…)", id="btn-lab-guide")
-                    yield Button("🔑 Connection Details", id="btn-lab-info")
-                    yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
-                yield DataTable(id="lab-table", classes="ns-needs")
             with LazyPane(id="view-debug", classes="view-pane"):
                 yield Label("[bold]🐞 Debug report & debug mode[/bold] — when something goes wrong: one text file with "
                             "what's needed to find it, with your personal details taken out.\n\n"
@@ -40569,7 +40499,6 @@ class BackupManagerApp(App):
         self.module_row_menus["vm-table"] = self._vm_row_menu
         self.module_row_menus["dr-table"] = lambda: self._dr_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu
-        self.module_row_menus["lab-table"] = lambda: self._lab_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["zfs-pools-table"] = self._zpool_row_menu
         self.module_row_menus["zfs-datasets-table"] = self._zds_row_menu
@@ -40624,14 +40553,7 @@ class BackupManagerApp(App):
         self.set_interval(4.0, self._tasks_badge)
         self.set_interval(60.0, lambda: self._home_health_refresh() if getattr(self, "current_view", "") == "view-home" else None)
         self.call_after_refresh(self._home_health_refresh)
-        if LAB_MODE:
-            self.title = "Backup Manager — 🧪 PRACTICE LAB"
-            self.sub_title = "backupmanager-lab · a throw-away VM · F2 shows / hides the guide"
-            self._tutor_render()
-            self._tutor_check()
-            self.set_interval(15.0, self._tutor_check)
-        else:
-            self.set_timer(1.5, self._firstrun_maybe_offer)
+        self.set_timer(1.5, self._firstrun_maybe_offer)
         self.set_interval(2.0, self._restic_live_tick)
         self.set_interval(2.0, self._engine_live_tick)
         self.set_timer(3.0, self._br_conf_startup_check)
@@ -40678,7 +40600,7 @@ class BackupManagerApp(App):
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
         self._startup_sync_and_mount_fixes()
-        if not LAB_MODE and not all_jobs(self.state):
+        if not all_jobs(self.state):
             # (no backups yet: the first thing to do has the focus — Enter starts it, no Tab needed)
             self.set_timer(0.5, self._focus_firstrun)
         if not DEMO:   # (the retired AI assistant: its key and settings removed once, said once)
@@ -40689,13 +40611,12 @@ class BackupManagerApp(App):
                     log_activity("Retired", "AI assistant: its settings (and key file, if any) removed")
                 if _note:
                     self.set_timer(3.0, lambda: self._result("🤖 AI assistant retired", True, _note))
-        if not LAB_MODE:
-            self.set_timer(2.5, self._settings_format_check)
-            if not DEMO:
-                _pi = platform_issue()
-                if _pi:   # (no systemd / an image-based system: said once at start, and in the Doctor)
-                    self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
-                                                             timeout=25))
+        self.set_timer(2.5, self._settings_format_check)
+        if not DEMO:
+            _pi = platform_issue()
+            if _pi:   # (no systemd / an image-based system: said once at start, and in the Doctor)
+                self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
+                                                         timeout=25))
         self._setup_themes()
         self._maybe_auto_check_updates()
         self._watch_script_file()
@@ -43540,7 +43461,6 @@ class BackupManagerApp(App):
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
-            "lab-table": ("", "#", "Exercise", "Where"),
             "sched-table": ("", "Next run", "What", "Kind", "Schedule", "Usually takes", "Clash"),
             "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
             "dh-scrubs": ("", "Kind", "Pool / filesystem", "Last scrub", "Scheduled"),
@@ -49144,8 +49064,8 @@ class BackupManagerApp(App):
                 return
             n = v["name"].strip().rstrip(":")
             target = f"{r}:" + (v["folder"].strip().strip("/") if v["where"] == "folder" else "")
-            pw1 = v["pw1"] if v["pw"] == "mine" else lab_or_random()
-            pw2 = v["pw2"] if v["pw"] == "mine" else lab_or_random()
+            pw1 = v["pw1"] if v["pw"] == "mine" else secrets.token_urlsafe()
+            pw2 = v["pw2"] if v["pw"] == "mine" else secrets.token_urlsafe()
             ok, msg = create_crypt_remote(n, target, pw1, pw2)
             if not ok:
                 self._result("🔐 Encrypted remote", False, f"rclone couldn't create it:\n{msg}" +
@@ -50726,7 +50646,7 @@ class BackupManagerApp(App):
                 return
             h = hosts[int(v["host"])]
             user, port, data, ao = v["user"].strip(), int(v["port"]), v["data"].strip().rstrip("/"), bool(v["ao"])
-            pw = lab_or_random()
+            pw = secrets.token_urlsafe()
             ssh = ["-i", os.path.expanduser(h["key_file"]), "-o", "StrictHostKeyChecking=accept-new"]
             tmpd = tempfile.mkdtemp(prefix="bm-rest-")
             (Path(tmpd) / "setup.sh").write_text(rest_server_setup_sh(user, data, port, ao))
@@ -52375,6 +52295,9 @@ class BackupManagerApp(App):
             if other:
                 self._merge_dialog(job, other, mk)
             return
+        if act == "labdown":
+            self._lab_leftovers_remove()
+            return
         if act == "crumbfind":
             self._crumb_find()
             return
@@ -53070,6 +52993,40 @@ class BackupManagerApp(App):
                               + ("\n(Needs sudo.)" if need_root else ""), "Restore", go, "success")
         return True
 
+    def _lab_leftovers_remove(self) -> None:
+        """🧹 What the retired practice lab left: its own remove script (VMs, disks, snapshots, network) — typed. Its
+        folder is never deleted for you (a folder you chose): listed, with the command."""
+        def work_() -> None:
+            lo = lab_leftovers(self.state)
+            self.call_from_thread(show, lo)
+
+        def show(lo: dict) -> None:
+            text = lab_leftovers_text(lo)
+            if not (lo["vms"] or lo["net"]):
+                self.state.pop("lab", None)
+                save_state(self.state)
+                self._show_text("🧹 Practice lab", text + "\n\n(Its VMs and network are already gone.)"
+                                if lo["dir"] else "Nothing of the practice lab is left on this computer.")
+                return
+            if lo["down"]:
+                steps = [["bash", "-c", f"cd {shlex.quote(lo['dir'])} && ./lab-down.sh --all"]]
+            else:
+                v = ["virsh", "-c", "qemu:///system"]
+                steps = [[*v, "destroy", n] for n in lo["vms"]] + \
+                    [[*v, "undefine", n, "--remove-all-storage", "--snapshots-metadata", "--nvram"] for n in lo["vms"]] + \
+                    ([[*v, "net-destroy", "bmlab"], [*v, "net-undefine", "bmlab"]] if lo["net"] else [])
+
+            def go() -> None:
+                self._run_terminal_steps(steps, "🧹 Removing what the practice lab left (its VMs, their disks, its network)")
+                if not (lab_leftovers(self.state)["vms"] or lab_leftovers(self.state)["net"]):
+                    self.state.pop("lab", None)
+                    save_state(self.state)
+                    log_activity("Retired", "Practice lab: its VMs and network removed")
+                self._doctor_refresh_safe()
+            self._confirm("🧹 Remove the practice lab's VMs?", text + "\n\nDeletes those VMs, their disks and snapshots, "
+                          "and the lab's network. Nothing else on this computer; your folder stays (listed above).",
+                          "🧹 Remove them", go, variant="error")
+        self.run_worker(work_, thread=True, group="lab-leftovers", exclusive=True)
     # ----- plugins -----
     def _plugins_startup(self) -> None:
         """First start: the guided setup asks what this computer is for (things it finds here are pre-ticked).
@@ -53079,7 +53036,7 @@ class BackupManagerApp(App):
             self.state["plugins_known"] = list(PLUGINS)
             save_state(self.state)
             refresh_hidden_views(self.state)
-            if not LAB_MODE and not DEMO:
+            if not DEMO:
                 self._welcome_pending = True
                 self._guided_setup(first=True)
             return
@@ -53105,9 +53062,9 @@ class BackupManagerApp(App):
                 self.state["modules_enabled"].append(mid)
         save_state(self.state)
         refresh_hidden_views(self.state)
-        if kept and not LAB_MODE and not DEMO:
+        if kept and not DEMO:
             self._addons_kept_on(kept)
-        if not LAB_MODE and not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+        if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
             self._plugins_offer_found()
 
     @work(thread=True, group="addons-kept")
@@ -53432,8 +53389,6 @@ class BackupManagerApp(App):
             self._srv_show()
         if view_id == "view-syncthing":
             self._st_refresh()
-        if view_id == "view-lab" and self._ns_page_ready(view_id):
-            self._lab_show()
         if view_id == "view-schedule":
             self._sched_refresh()
         if view_id == "view-diskhealth":
@@ -61967,7 +61922,7 @@ class BackupManagerApp(App):
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ≡ Actions — none: pages are for monitoring
-    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"]}
+    COMPACT_PINNED: dict[str, list[str]] = {}
 
     def _compact_toolbars(self) -> None:
         """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons.
@@ -62163,7 +62118,7 @@ class BackupManagerApp(App):
 
     # Actions that work on "the selected row" ask which row first when chosen from ≡ Actions (from a row's own
     # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
-    ROW_PICK_SKIP = {"btn-fh-trash", "btn-trash-files", "btn-lab-up", "btn-lab-info", "btn-lab-down", "btn-lab-window",            # the lab table lists exercises, not labs
+    ROW_PICK_SKIP = {"btn-fh-trash", "btn-trash-files",
                      "btn-ff-stop", "btn-ex-stop", "btn-up-start", "btn-up-web", "btn-hub-find",   # whole-page actions
                      "btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
                      "btn-tar-run", "btn-borg-progress", "btn-kopia-progress", "btn-tar-progress"}
@@ -62677,9 +62632,6 @@ class BackupManagerApp(App):
                 {"btn-hub-new": self._hub_new, "btn-hub-merge": self._merge_all,
                  "btn-hub-refresh": self._hub_refresh}[bid]()
             return
-        if bid.startswith("btn-tutor-"):
-            self._tutor_button(bid[len("btn-tutor-"):])
-            return
         if bid in ("btn-dbg-toggle", "btn-dbg-report", "btn-dbg-clear"):
             if bid == "btn-dbg-toggle":
                 on = debug_on()
@@ -62700,18 +62652,6 @@ class BackupManagerApp(App):
                 return
             {"new": self._dr_new, "run": self._dr_run, "report": self._dr_report, "ssh": self._dr_ssh,
              "down": self._dr_down}.get(bid[len("btn-dr-"):], lambda: None)()
-            return
-        if bid.startswith("btn-lab-"):
-            if not self._ns_offer("vmlab"):
-                return
-            act = bid[len("btn-lab-"):]
-            if act == "guide":
-                d = self._lab_dir() / "README-LAB.md"
-                self._show_text("🧪 Practice lab", d.read_text() if d.exists() else lab_readme(
-                    (self.state.get("lab") or {}).get("distro", "ubuntu")))
-            else:
-                {"create": self._lab_create, "up": self._lab_up, "info": self._lab_info, "open": self._lab_open,
-                 "window": self._lab_guide_window, "down": self._lab_down}.get(act, lambda: None)()
             return
         if bid in ("btn-sec-refresh", "btn-sec-fix"):
             self._sec_refresh() if bid == "btn-sec-refresh" else self._sec_fix_simple()
@@ -65604,24 +65544,9 @@ def run_self_test() -> int:
 
 if __name__ == "__main__":
     if "--lab" in sys.argv[1:] or Path(sys.argv[0]).name.startswith("backupmanager-lab"):
-        _ok, _why = lab_env_ok()
-        if not _ok:
-            print(f"🧪 backupmanager-lab refuses to start: {_why}.\n\nThe practice-lab version only runs inside the "
-                  "lab's throw-away virtual machines, so its exercises (formatting disks, making pools, wiping "
-                  "machines) can never reach a real computer.\nTo build the lab: run backupmanager normally and "
-                  "open 🧪 Practice Lab.", file=sys.stderr)
-            sys.exit(2)
-        _ok, _why = load_namespace_module("vmlab")
-        if not _ok:
-            print(f"🧪 backupmanager-lab needs its module next to it ({_why}). 🖥 Open lab-main on your computer copies "
-                  "it over (into ~/modules/).", file=sys.stderr)
-            sys.exit(2)
-        LAB_MODE = True
-        _st = load_state()
-        _st["plugins_enabled"] = sorted(set(_st.get("plugins_enabled") or []) | {
-            "rclone", "restic", "borg", "ssh", "zfs", "btrfs", "disks", "docker"})
-        save_state(_st)
-        refresh_hidden_views(_st)
+        print("🧪 The practice lab was retired (2026.12.10.242). Its VMs can be removed from 🩺 Setup Doctor in "
+              "backupmanager.", file=sys.stderr)
+        sys.exit(2)
     # Built modules that are turned on (or that a command below needs) load now, before any page is made
     _ns_also = (tuple(m for m, i in MODULE_INDEX.items() if i.get("kind") == "namespace") if DEMO else
                 ("vmlab",) if any(a.startswith("--dr-") for a in sys.argv[1:]) else ())

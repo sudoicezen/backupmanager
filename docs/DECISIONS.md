@@ -178,7 +178,8 @@ choice, not as the default.
 
 ## A stuck job is noticed by its lack of progress, never by a fixed time limit (decided 2026-12-13)
 
-**Status:** planned. Nothing of this is in a release yet; the details are still open.
+**Status:** shipped in 2026.12.10.231 for your own restic backups, imported Backrest plans, syncs and replication.
+Not yet for Borg, Kopia and tar backups.
 
 ### Background
 
@@ -201,15 +202,36 @@ terabytes over a home internet line.
 ### What it means
 
 - A job that is still copying is never stopped for taking long.
-- A job that has made no progress for a while is treated as stuck. What happens then (stop it, alert, both) is
-  part of the details still open.
+- **Progress** is anything the job's working programs read (files, pipes and network replies alike), any CPU they
+  use, or a new step starting, as the kernel counts it (`/proc/<pid>/io` rchar, `/proc/<pid>/stat`). It works the same
+  for every tool, with no need to understand each one's output. Writes don't count: a hung restic or rclone keeps
+  printing progress lines and ssh keeps sending keepalives (found in the review, measured with real restic and
+  rclone). Only the working programs are judged: never the script's own shells, its log's `tee`, or lock and timer
+  waits (`flock`, `sleep`), so waiting for another job's lock is never stuck. Unverified so far: that every upload
+  phase reads or computes something within 30 minutes; a real run that's stopped while working would show it.
+- **Stuck** = nothing at all moved for 30 minutes. A transfer that's alive keeps reading and writing even when it's
+  slow, so a long first copy is never touched. The 30 minutes is longer than restic's own 10-minute wait for a lock.
+  `BM_WATCHDOG_MIN` in the job's environment changes it; 0 turns it off.
+- **Then** only the stuck program is stopped (TERM, then KILL a minute later if it's still the same process). The
+  script itself carries on, reports the step as failed and alerts as usual, so the next run starts afresh instead of
+  being blocked by the hung one's lock. A Backrest destination that ends any unusual way counts as failed. The power-cut test
+  showed restic, rclone one-way, rsync and ZFS replication all cope with being cut off mid-run.
+- **Also counted as stuck:** a pre-backup step silent for 30 minutes (a database dump blocked on a lock, a scrub
+  that waits) and a restore that hangs for 30 minutes (what it already wrote stays in the target folder). Stopping
+  those is safe; the job reports it.
+- **Not seen (it then does nothing, the safe side):** the script's own shell stuck on a dead network mount, or a
+  process that left the job's process tree.
+- **Only a message, never stopped,** for two-way syncs and Btrfs replication: being cut off mid-run hasn't been
+  proven safe for them yet. The log and the failure alert say it's stuck; you stop it by hand.
+- Chosen over a log-line check (a tool can be silent for hours while working) and over per-tool progress output
+  (each tool's format differs and changes between versions).
 - The same idea already guides the preview a new mirror runs before it's saved (2026.12.10.223): it lost its
   10-minute limit and got a ⏹ Cancel button instead.
 
 ### When to look at this again
 
-When it's built: how "progress" is measured for each tool (bytes written, files done, log lines) has to be checked
-with real runs of each tool first.
+When Borg, Kopia and tar get it (their scripts are next), and if a real job is ever stopped while it was working:
+the 30 minutes then needs to be longer, or that tool's quiet phase needs to count as progress.
 
 ---
 

@@ -69,7 +69,8 @@ def excl_text(items) -> str:
 # Format 31 (2026.12.10.228): leftover restic locks (power cut, killed run) removed on their own; SSH keepalive for
 #   restic over SFTP and for replication.
 # Format 32 (2026.12.10.230): a restic lock from before this boot is removed even while another user's restic runs.
-SETTINGS_FORMAT = 32
+# Format 33 (2026.12.10.231): the stuck-job watchdog in restic, Backrest, sync and replication scripts.
+SETTINGS_FORMAT = 33
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

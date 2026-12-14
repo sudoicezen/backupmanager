@@ -206,6 +206,7 @@ lock_file() {
 
 say() { [[ -t 1 ]] && echo "$1"; return 0; }
 
+@@WATCHDOG_FN@@
 log_msg() {
     local F="$LOG_DIR/sync-$(date +%Y-%m-%d).log"
     lock_file "$LOCK_DIR/main_log.lock"
@@ -1299,6 +1300,8 @@ case "$1" in
         ;;
     *)
         log_msg "Run started (${1:-manual})"
+        # ⏱ a step where nothing moves for 30 minutes is stopped (a two-way sync: only said — not proven safe yet)
+        bm_watchdog log_msg $([[ "$SYNC_MODE" == bisync ]] && echo say-only)
         # (two-way syncs on a schedule: computers on the same schedule start at the same minute — a moment apart)
         [[ "${1:-}" == --cron && "$SYNC_MODE" == bisync && -z "${BM_NO_JITTER:-}" ]] && sleep $((RANDOM % 90))
         # Steps before the sync (database dumps…) — backupmanager: the job's Edit form → Pre-sync Steps.
@@ -2251,7 +2254,8 @@ def render_sync_script(state: dict, job: dict) -> str:
         **({**_owner_vals(), "OWNER_HOME": "/nonexistent"} if job.get("trigger") == "cron-root" else _owner_vals()),
     }
     # root's runs keep their .sync marker records in root's own folder (never in yours)
-    out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash(ROOT_MARKER_PIN_DIR if root else None)).replace(
+    out = SYNC_SCRIPT_TEMPLATE.replace("@@WATCHDOG_FN@@", WATCHDOG_BASH).replace(
+        "@@MARKER_FUNCS@@", marker_check_bash(ROOT_MARKER_PIN_DIR if root else None)).replace(
         "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]))
     for key, val in vals.items():

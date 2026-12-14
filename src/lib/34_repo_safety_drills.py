@@ -116,6 +116,73 @@ def unlock_flag_path(kind: str, job: dict) -> Path:
     return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".unlock")
 
 
+# --- the stuck-job watchdog (2026.12.10.231; docs/DECISIONS.md: "noticed by its lack of progress, never by a fixed
+#     time limit") ---
+# A background loop beside the job's script watches the WORK steps the script started (leaf processes — never the
+# script's shells, its log tee, lock waits). Progress = anything read (rchar: files, pipes AND network replies), any
+# CPU used, or a new step started; writes don't count (a hung restic / rclone / ssh still prints progress lines and
+# keepalives — review of .231). A job copying 26 TB
+# for days is never touched; one where NOTHING moved for BM_WATCHDOG_MIN minutes (default 30; 0 = off) is stuck — a
+# hung network share, a dead connection, a disk that stopped answering. Waiting for a lock (flock, sleep) is waiting,
+# not stuck. Then only those stuck steps are stopped (TERM, KILL a minute later if still the same process) and the
+# script goes on to its usual failure alert — every tool here copes with being stopped (power-cut test, 2026-12-13); for a two-way sync and a Btrfs
+# replication (not proven yet) it only says so in the log and the alert. The script itself is never killed.
+WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
+    local min="${BM_WATCHDOG_MIN:-30}" logf="$1" soft="${2:-}" main=$$ tick="${BM_WATCHDOG_TICK:-60}" limit
+    [[ "$min" =~ ^[0-9]+$ && "$tick" =~ ^[0-9]+$ ]] && (( min > 0 && tick > 0 )) && command -v ps >/dev/null 2>&1 || return 0
+    limit=$(( min * 60 )); [[ "${BM_WATCHDOG_SECS:-}" =~ ^[0-9]+$ ]] && limit=$BM_WATCHDOG_SECS   # (tests)
+    (
+        set +e +u; trap - EXIT INT TERM
+        me=$BASHPID last="" idle=0 told=0
+        # the job's WORK steps: descendants with no children of their own that aren't its own plumbing (the shell
+        # and its subshells, the log's tee, waiting on a lock or a timer — the 📸 view holder is a sleep)
+        # every descendant that isn't the job's own plumbing (the shell and its subshells, the log's tee, waiting on
+        # a lock or a timer — the 📸 view holder is a sleep): "pid leaf comm" (leaf: 1 = no children of its own)
+        # (LC_ALL=C, and no date column: a language whose dates have spaces moved the columns — review of .231)
+        work() {
+            LC_ALL=C ps -e -o pid=,ppid=,comm= 2>/dev/null | awk -v r="$main" -v me="$me" '
+                { par[$1] = $2; comm[$1] = $3; kid[$2] = 1 }
+                END { for (p in par) { q = p; while (q in par && q != r && q != me && q > 1) q = par[q]
+                      if (q == r && p != r && comm[p] !~ /^(bash|sh|tee|flock|sleep|inotifywait|logger)$/)
+                          print p, (p in kid) ? 0 : 1, comm[p] } }'
+        }
+        started() { awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null; }   # (since boot, in ticks)
+        while kill -0 "$main" 2>/dev/null; do
+            sleep "$tick" & wait $!
+            steps=$(work)
+            [[ -n "$steps" ]] && grep -q ' 1 ' <<<"$steps" || { idle=0; last=""; continue; }   # (only waiting)
+            sig=""
+            # progress = reading (files, network replies) or computing, by ANY of them (a busy parent counts); a hung
+            # tool may still WRITE (progress lines, keepalives), so writes don't count
+            while read -r p leaf c; do
+                io=$(awk '/^rchar:/ { print $2 }' "/proc/$p/io" 2>/dev/null)
+                cpu=$(awk '{ sub(/.*\) /, ""); print $12 + $13 }' "/proc/$p/stat" 2>/dev/null)
+                sig+="$p:$(started "$p"):${io:-?}:${cpu:-?} "
+            done <<<"$steps"
+            if [[ "$sig" != "$last" ]]; then last="$sig"; idle=0; told=0; continue; fi
+            idle=$((idle + tick))
+            (( idle < limit )) && continue
+            leaves=$(awk '$2 == 1' <<<"$steps")
+            names=$(awk '{ print $3 }' <<<"$leaves" | sort -u | tr '\n' ' ')
+            if [[ -n "$soft" ]]; then
+                (( told )) || "$logf" "ERROR: no progress for $min minutes in ${names% } - nothing read or computed (a hung network connection, share or disk?). Not stopped: stop it by hand if it stays stuck."
+                told=1; continue
+            fi
+            "$logf" "ERROR: no progress for $min minutes in ${names% } - nothing read or computed (a hung network connection, share or disk?). Stopping that step; the job reports it and the next run starts afresh."
+            # (only the stuck working programs — never a parent: it sees its step end and reports it)
+            ids=""
+            while read -r p leaf c; do ids+="$p:$(started "$p") "; done <<<"$leaves"
+            kill -TERM $(awk '{ print $1 }' <<<"$leaves") 2>/dev/null
+            sleep "$tick" & wait $!
+            for x in $ids; do   # (only what is still that same process: a number reused meanwhile is never touched)
+                [[ "$(started "${x%%:*}")" == "${x#*:}" ]] && kill -KILL "${x%%:*}" 2>/dev/null
+            done
+            idle=0; last=""
+        done
+    ) </dev/null >/dev/null 2>&1 &   # (holds none of the script's outputs open: whoever reads them isn't kept waiting)
+}"""
+
+
 # A restic lock is left over (power cut, reboot, a killed run) when it was made on THIS computer and: it's over 30
 # minutes old (a run still going renews its lock every 5 minutes), or its process is no restic any more and it was made
 # before this boot or no restic runs here at all (a restic in a container shows other process numbers to us). Never

@@ -255,6 +255,8 @@ bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"
 log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
 }}
+{WATCHDOG_BASH}
+bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 {NET_MOUNTS_BASH}
 {WHY_BASH}
 

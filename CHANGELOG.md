@@ -4,6 +4,26 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.231
+
+**A stuck job is now noticed and stopped, and a long one never is.** A job could hang (a network share that stopped
+answering, a connection that died without closing, a disk that stopped responding) and keep its lock, so every later
+run was skipped until someone noticed. Now a watchdog runs beside each of your restic backups, imported Backrest plans,
+syncs and replications:
+- It watches the job's working programs (restic, rclone, rsync, zfs, a database dump…): what they read (files and
+  network replies alike) and the CPU they use. As long as anything moves, the job runs, for days if it has to (a
+  first copy of tens of terabytes is never cut short). What they write doesn't count: a hung restic or rclone still
+  prints progress lines, and ssh still sends keepalives.
+- If nothing at all moves for 30 minutes, only that stuck program is stopped. The job itself carries on: it reports
+  the step as failed (a Backrest destination stopped part-way can never pass for a success), you get the usual alert
+  with "no progress for 30 minutes in <program>" as the reason, and the next run starts afresh. Waiting for another
+  job's lock is waiting, not stuck: it's never stopped. A pre-backup step that sits silent for 30 minutes (a database
+  dump blocked on a lock) counts as stuck too.
+- Two-way syncs and Btrfs replication are only reported, not stopped: stopping them mid-run hasn't been proven safe
+  yet.
+- Why this way and not a time limit: [docs/DECISIONS.md](docs/DECISIONS.md). Borg, Kopia and tar backups get it next.
+- Settings format 33: your job files are written again once, so existing jobs get the watchdog.
+
 ### 2026.12.10.230
 
 The power-cut test again, this time with scheduled syncs on systemd timers (2026.12.10.229): the timer syncs, as you and

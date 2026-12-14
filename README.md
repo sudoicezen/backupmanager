@@ -547,6 +547,26 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.231
+
+**A stuck job is now noticed and stopped, and a long one never is.** A job could hang (a network share that stopped
+answering, a connection that died without closing, a disk that stopped responding) and keep its lock, so every later
+run was skipped until someone noticed. Now a watchdog runs beside each of your restic backups, imported Backrest plans,
+syncs and replications:
+- It watches the job's working programs (restic, rclone, rsync, zfs, a database dump…): what they read (files and
+  network replies alike) and the CPU they use. As long as anything moves, the job runs, for days if it has to (a
+  first copy of tens of terabytes is never cut short). What they write doesn't count: a hung restic or rclone still
+  prints progress lines, and ssh still sends keepalives.
+- If nothing at all moves for 30 minutes, only that stuck program is stopped. The job itself carries on: it reports
+  the step as failed (a Backrest destination stopped part-way can never pass for a success), you get the usual alert
+  with "no progress for 30 minutes in <program>" as the reason, and the next run starts afresh. Waiting for another
+  job's lock is waiting, not stuck: it's never stopped. A pre-backup step that sits silent for 30 minutes (a database
+  dump blocked on a lock) counts as stuck too.
+- Two-way syncs and Btrfs replication are only reported, not stopped: stopping them mid-run hasn't been proven safe
+  yet.
+- Why this way and not a time limit: [docs/DECISIONS.md](docs/DECISIONS.md). Borg, Kopia and tar backups get it next.
+- Settings format 33: your job files are written again once, so existing jobs get the watchdog.
+
 ### 2026.12.10.230
 
 The power-cut test again, this time with scheduled syncs on systemd timers (2026.12.10.229): the timer syncs, as you and
@@ -645,31 +665,6 @@ their scripts changes, so no rewrite is asked for.
   plan now running every 6 hours keeps a quarter of the history) and the number that keeps the same history.
 - **Splitting a merged plan brings back its repository check** (the merge had taken its timer away); a note says the
   pre-backup steps stay on the plan it was merged into.
-
-### 2026.12.10.226
-
-Backrest import fixes (from the import test campaign). Plans imported earlier keep working as they are; only the
-weekly prune marker of their scripts changes (see the last point).
-- **Schedules systemd refused are converted right:** every 2 days (`*/2` in the day of the month), every 3 months,
-  "every 48 hours", "every 40 days" made timers systemd won't run. Days and months now count from 1, 24-hour steps
-  become days, longer gaps become monthly or daily, and every result is checked with `systemd-analyze calendar`
-  first — anything it wouldn't take becomes daily, with a note. Where that runs more often than Backrest did, "keep the
-  last N" is raised so the same stretch of time is kept (36 hours with keep-last 30 → keep-last 45).
-  A cron that says "the 1st OR Mondays" (cron's rule when both are set) isn't squeezed into "Mondays that are the 1st"
-  any more. A plan whose clock is UTC in Backrest runs at that same moment here.
-- **A repository's own thinning rule is used:** in Backrest it overrides the plans' (the plan's own rule was never
-  used then), so the importer took the wrong one — e.g. "keep the last 3" where Backrest kept everything. Only when
-  Backrest really runs it (a cron or a frequency set) — a rule it has switched off isn't used.
-- **Odd configs never crash the import:** a plan that can't be read is named and left out; one path written as text,
-  hooks that aren't objects, numbers written as text, `null` rules — all read safely (an unreadable rule keeps
-  everything). A second Discord hook, repository hooks, `skipIfUnchanged` and `commandPrefix` are listed as not
-  migrated; a Docker-volume plan without folders is refused (nothing to back up), not saved to fail at every run.
-- **Cache folders stay out, as in Backrest:** Backrest always passes `--exclude-caches`; newly imported plans do too.
-  (Plans imported earlier are left as they are — add it under their flags if you like.)
-- **A check that reads 0.5% of the data reads 1%** (it was cut to none).
-- **Each plan prunes on its own schedule marker:** two plans with the same Backrest id (two Backrest setups) shared
-  one, so only one of them was ever pruned. Settings format 30: plan scripts are written again once (asks for sudo);
-  the first run after it may prune once more than usual — that only frees space.
 <!-- recent-changes:end -->
 
 ## License

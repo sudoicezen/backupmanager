@@ -665,6 +665,9 @@ mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
 LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
+{WATCHDOG_BASH}
+bm_wd_log() {{ echo "$(date): $*" >> "$LOG"; }}
+bm_watchdog bm_wd_log   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
 echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['plan_id'])}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
@@ -725,7 +728,11 @@ for D in $(seq 0 $((NDEST - 1))); do
     fi
     exit $RES_RC
   )
-  case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; esac
+  DRC=$?
+  # (any other ending is a failure too: a destination stopped part-way — the stuck-job watchdog, a refused folder —
+  # must never pass for a success)
+  case $DRC in 0) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; 1) FAILED=$((FAILED + 1)) ;;
+      *) FAILED=$((FAILED + 1)); echo "❌ destination $((D + 1)): stopped before it finished (exit $DRC)" >> "$RES" ;; esac
 done{view_end}
 ALL=$(cat "$RES"); rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0

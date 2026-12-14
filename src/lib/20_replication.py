@@ -39,6 +39,10 @@ if RXERR=$(mktemp 2>/dev/null); then
 else
     RXERR=/dev/null
 fi
+{WATCHDOG_BASH}
+bm_wd_log() {{ logger -t {q(rep_unit_base(job))} -- "$*" 2>/dev/null; }}   # (its own output is closed: the journal)
+# ⏱ a step where nothing moves for 30 minutes is stopped (ZFS keeps where it got to; Btrfs: only said — not proven yet)
+bm_watchdog bm_wd_log {'say-only' if job['fs'] == 'btrfs' else ''}
 rx_why() {{   # its last words — plain text only (it comes from the other computer: no links or markup), and what
     # they mean: a full disk there has its own way out
     local W; W=$(tail -n 4 "$RXERR" 2>/dev/null | tr '\n' ' ' | tr -cd '[:alnum:][:space:].,:;/=_+-' | cut -c1-300)

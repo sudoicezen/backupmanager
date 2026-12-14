@@ -1695,3 +1695,70 @@ def test_stack_move_check_uses_composes_own_paths(tmp_path):
     said.clear()
     pg.move_stack({"name": "app", "dir": str(old), "files": str(old / "compose.yaml"), "containers": [], "running": 0})
     assert said[-1][0] == "ASK", said
+
+
+def test_watchdog_stops_only_a_stuck_step(tmp_path):
+    """The stuck-job watchdog (2026.12.10.231), in the shapes real scripts have (review of .231): only a WORK step
+    where nothing is read or computed is stopped — inside a destination subshell, with the log's tee alive, so the
+    script sees exit 143 and reports it; a lock wait inside a background worker is waiting, never stopped; a step that
+    keeps moving is never stopped; "say-only" (two-way syncs, Btrfs replication) only logs. Real bash, a 20-second
+    limit checked every 2 seconds."""
+    import time
+    fifo = tmp_path / "f"
+    os.mkfifo(fifo)
+    log, lock = tmp_path / "log", tmp_path / "lock"
+    body = BM.WATCHDOG_BASH + f"""
+exec > >(tee -a {log}) 2>&1
+say() {{ echo "WD: $*" >> {log}; }}   # (into the log file, as the real scripts' log functions do)
+bm_watchdog say "$MODE"
+case "$STEP" in
+  stuck) ( cat {fifo} >/dev/null ); echo "dest rc=$?" ;;
+  lockwait) ( ( flock -w 32 9 || echo "lock wait ended by itself" ) 9>{lock} ) & wait $!; echo "worker rc=$?" ;;
+  busy)  for i in $(seq 1 20); do head -c 50000 /dev/zero >/dev/null; sleep 2; done; echo "busy done" ;;
+  parent) python3 -c "import subprocess, time; c = subprocess.Popen(['sleep', '0']); c.wait(); k = subprocess.Popen(['tail', '-f', '/dev/null']); t = time.time()
+while time.time() - t < 36: pass
+k.kill(); print('parent done', k.wait())" ;;
+esac
+echo "after the step"
+"""
+    env = {**os.environ, "BM_WATCHDOG_MIN": "1", "BM_WATCHDOG_SECS": "20", "BM_WATCHDOG_TICK": "2"}
+
+    def run(step, mode=""):
+        log.write_text("")
+        t = time.time()
+        subprocess.run(["bash", "-c", body], env={**env, "STEP": step, "MODE": mode}, capture_output=True,
+                       text=True, timeout=90)
+        time.sleep(0.5)
+        return time.time() - t, log.read_text()
+    took, said = run("stuck")
+    assert 18 < took < 80 and "WD: ERROR: no progress" in said and "in cat" in said and "dest rc=143" in said \
+        and "after the step" in said, (took, said)             # (stopped, reported, and the log kept working)
+    holder = subprocess.Popen(["flock", str(lock), "sleep", "40"], start_new_session=True)
+    try:
+        for _ in range(100):      # (until it really holds the lock — a busy machine starts it late)
+            if subprocess.run(["flock", "-n", str(lock), "true"]).returncode != 0:
+                break
+            time.sleep(0.1)
+        took, said = run("lockwait")
+    finally:
+        os.killpg(holder.pid, 9)   # (flock and its sleep: the lock is free again)
+    assert took >= 30 and "WD:" not in said and "lock wait ended by itself" in said, (took, said)
+    took, said = run("busy")
+    assert took >= 38 and "WD:" not in said and "busy done" in said, (took, said)
+    # a busy parent with an idle child: the parent's work counts — the child is never stopped (review of .231)
+    took, said = run("parent")
+    assert took >= 34 and "WD:" not in said and "parent done -9" in said, (took, said)
+    # the program names never depend on the language (a date with spaces moved ps's columns): no date column
+    assert "lstart" not in BM.WATCHDOG_BASH and "LC_ALL=C ps" in BM.WATCHDOG_BASH
+
+    def release():                                # (never blocks: nobody may be reading any more)
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+    import threading
+    t = threading.Timer(35, release)
+    t.daemon = True
+    t.start()
+    took, said = run("stuck", "say-only")
+    assert took >= 33 and said.count("no progress") == 1 and "Not stopped" in said and "dest rc=0" in said, (took, said)

@@ -153,7 +153,7 @@ to run or restore their backups.
   Next: "Convert to a standard backup job" goes INTO this add-on (the owner: that was the importer's whole point —
   as if the plan had always been here, no re-upload).
 - **Retired:** Back Up Someone Else Here (.189 — a security risk; only revoking guests left from .176–.188 remains),
-  the practice lab (→ learn-linux-101, or ends) and the AI assistant. Retiring something never leaves access or
+  the practice lab (→ learn-linux-101, or ends) and the AI assistant (done in 2026.12.10.241: `retire_ai_assistant` removes its key file once). Retiring something never leaves access or
   running pieces behind: what it set up on the computer is undone, or listed with how to remove it by hand.
 - The plan and its reasons: the owner's Claude Doc "Backupmanager: what stays core, what becomes an add-on, what goes".
 
@@ -230,7 +230,7 @@ to run or restore their backups.
 ## Ideas not done yet
 
 - More built modules: what's left is either small or tangled — Virtual machines (Doctor uses `vm_rows`/
-  `vm_unprotected`), the AI assistant. The uptime monitor becomes an add-on (the trim, below the core list): its every-minute
+  `vm_unprotected`). The uptime monitor becomes an add-on (the trim, below the core list): its every-minute
   `--watch` timer runs from the local add-on file, never a download. `10_backrest.py`/`11_firewall.py` hold shared helpers (trash, activity log,
   systemctl, state), so only their feature parts could move.
 - Share the lab engine with the sister project `learn-linux-101` later (it started as a copy).

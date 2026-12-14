@@ -132,8 +132,6 @@ The status page can also take **actions** (opt-in, its own token): `POST /api/ac
 ones), suggest a free one that isn't the usual port of a popular app (n8n, Uptime Kuma, Home Assistant…), and refuse
 a taken one.
 
-**🤖 Explain why it's down** (Enter on a monitor) — the AI assistant (opt-in, 🩺 Setup Doctor) reads its state and
-logs, cleaned of personal details, and explains. It never runs anything.
 """,
     "view-backups": """
 # 📋 All My Backups

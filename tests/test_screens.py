@@ -1282,7 +1282,10 @@ async def test_first_backup_guide_cloud_and_remote(bm, monkeypatch, tmp_path):
         await _fb_step(app, pilot)
         await _fb_step(app, pilot, {"kind": "remote"})
         await pilot.click("#f-path-browse")
-        await pilot.pause(0.4)
+        for _ in range(40):   # (the browser opens after the remote's folders are read: waited for, not a fixed pause)
+            await pilot.pause(0.1)
+            if isinstance(app.screen, bm.FolderBrowserModal):
+                break
         fb = app.screen
         assert isinstance(fb, bm.FolderBrowserModal) and not fb.local and fb.source == "seafile:"
 
@@ -3156,42 +3159,18 @@ def test_unusual_backup_detection():
     assert any("only 1000 files" in w for w in BM.run_anomaly(few, prev))
 
 
-def test_ai_assistant_providers(monkeypatch, tmp_path):
-    import urllib.request
-    sent = []
-
-    class R:
-        def __init__(self, body):
-            self.body = body
-
-        def read(self):
-            return BM.json.dumps(self.body).encode()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-    answers = {"/api/chat": {"message": {"content": "disk full"}},
-               "/v1/messages": {"content": [{"type": "text", "text": "disk full"}]},
-               "/chat/completions": {"choices": [{"message": {"content": "disk full"}}]}}
-
-    def fake(req, timeout=0):
-        sent.append(req)
-        return R(next(v for k, v in answers.items() if req.full_url.endswith(k)))
-    monkeypatch.setattr(urllib.request, "urlopen", fake)
-    monkeypatch.setattr(BM, "AI_KEY_FILE", tmp_path / "k")
-    (tmp_path / "k").write_text("sk-test\n")
-    data = BM.ai_prepare("restic failed for /home/" + BM.getpass_user() + " at 192.168.1.9")
-    assert "192.168.1.9" not in data
-    for prov in ("ollama", "anthropic", "openai"):
-        ok, ans = BM.ai_ask({"ai": {"provider": prov, "model": "m"}}, "why?", data)
-        assert ok and ans == "disk full", (prov, ans)
-        body = BM.json.loads(sent[-1].data)
-        assert "192.168.1.9" not in BM.json.dumps(body)
-    assert sent[1].headers.get("X-api-key") == "sk-test"
-    assert BM.ai_ask({}, "x", "y")[0] is False                             # off unless chosen
-    assert BM.ai_is_local({"url": "http://localhost:11434"}) and not BM.ai_is_local({"url": "https://api.anthropic.com"})
+def test_retired_ai_assistant_leaves_nothing_behind():
+    """The AI assistant was retired (2026.12.10.241, the trim): at the next start its key file is deleted and its
+    settings dropped, said once — with the reminder that the key may still work at the provider. Nothing to do: no note."""
+    BM.AI_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    BM.AI_KEY_FILE.write_text("sk-test-not-real\n")
+    st = {"ai": {"provider": "anthropic", "model": "m"}, "restic_jobs": []}
+    chg, note = BM.retire_ai_assistant(st)
+    assert chg and not BM.AI_KEY_FILE.exists() and "ai" not in st
+    assert "revoke it there" in note
+    assert BM.retire_ai_assistant(st) == (False, "")                         # (once)
+    assert BM.retire_ai_assistant({"ai": {"provider": "off"}}) == (True, "")  # (never turned on: saved, nothing to say)
+    assert not hasattr(BM, "ai_ask") and not hasattr(BM, "AI_PROVIDERS")
 
 
 def test_status_actions_need_their_own_token(monkeypatch):

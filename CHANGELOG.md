@@ -4,6 +4,16 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.241
+
+**The trim, part 1: the AI assistant is retired** (as decided in the trim: it wasn't part of what this app is for).
+- Gone: its settings (🩺 Setup Doctor › 🤖 AI Assistant), the "🤖 Explain…" entries on jobs, monitors and the health
+  report, the automatic explanations after a failure, and the AI summary in the weekly report.
+- **Nothing is left behind:** at the next start the app deletes its API key file from this computer and drops its
+  settings, and says so once. The key may still work at your AI provider: if you made it for backupmanager, revoke it
+  there.
+- Everything else works as before.
+
 ### 2026.12.10.240
 
 **An extra wall around syncs root runs: your home folders hidden from them, or read-only.**

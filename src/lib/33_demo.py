@@ -515,13 +515,6 @@ def run_health_alerts() -> int:
     anomaly_alerts(state)
     if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
         text, nbad = everything_report(state)
-        ac = ai_cfg(state)
-        if ac["provider"] in AI_PROVIDERS and ac.get("ai_digest"):
-            ok_ai, ans = ai_ask(state, "This is this week's health report. In a few short lines: what needs attention "
-                                       "first, in order of importance? If all is well, say so in one line.",
-                                ai_prepare(text))
-            if ok_ai and ans:
-                text = "🤖 " + ans.strip() + "\n(AI summary — the full report follows)\n\n" + text
         send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
                            text, ok=not nbad, source="Weekly summary")
     if cfg.get("monthly") and time.strftime("%d") == "01":

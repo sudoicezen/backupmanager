@@ -1534,7 +1534,6 @@ class BackupManagerApp(App):
                     yield Button("🔀 Merge All Duplicate Jobs…", id="btn-doctor-mergeall")
                     yield Button("🔄 Rewrite All Job Files…", id="btn-doctor-rewrite")
                     yield Button("🐞 Debug Report / Debug Mode…", id="btn-doctor-debug")
-                    yield Button("🤖 AI Assistant (opt-in)…", id="btn-doctor-ai")
                 yield DataTable(id="doctor-table")
             with LazyPane(id="view-activity", classes="view-pane"):
                 yield Label("[bold]🕘 Activity log[/bold] — every change made with this tool: jobs added, edited or "
@@ -1792,6 +1791,14 @@ class BackupManagerApp(App):
         if not LAB_MODE and not all_jobs(self.state):
             # (no backups yet: the first thing to do has the focus — Enter starts it, no Tab needed)
             self.set_timer(0.5, self._focus_firstrun)
+        if not DEMO:   # (the retired AI assistant: its key and settings removed once, said once)
+            with contextlib.suppress(Exception):
+                _chg, _note = retire_ai_assistant(self.state)
+                if _chg:
+                    save_state(self.state)
+                    log_activity("Retired", "AI assistant: its settings (and key file, if any) removed")
+                if _note:
+                    self.set_timer(3.0, lambda: self._result("🤖 AI assistant retired", True, _note))
         if not LAB_MODE:
             self.set_timer(2.5, self._settings_format_check)
             if not DEMO:

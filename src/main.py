@@ -132,12 +132,7 @@ if __name__ == "__main__":
             _fn = globals()[_fn]
             _i = sys.argv.index(_flag)
             sys.exit(_fn(Path(os.path.abspath((sys.argv[_i + 1:] + ["."])[0]))))
-    if "--ai-explain-monitor" in sys.argv[1:]:
-        _st = load_state()
-        _m = next((x for x in _st.get("monitors", []) if x["id"] == (sys.argv[sys.argv.index("--ai-explain-monitor") + 1:]
-                                                                    + [""])[0]), None)
-        if _m:
-            ai_auto_explain(_st, f"{_m['name']} is down", ai_monitor_context(_m))
+    if "--ai-explain-monitor" in sys.argv[1:]:   # (retired in .241: an older version's monitor may still call it)
         sys.exit(0)
     if "--deliver-outbox" in sys.argv[1:]:   # the outbox service (runs as you): send on what root's jobs reported
         deliver_outbox(load_state())
@@ -180,12 +175,6 @@ if __name__ == "__main__":
             write_prom_metrics(_st)
         with contextlib.suppress(Exception):
             anomaly_alerts(_st)
-        # a failed backup job: the AI may explain it (not for alerts that aren't about one job — disk health…)
-        if _a[1] == "15158332" and _a[3] not in ("Disk health", "Replication", "Uptime Monitor"):
-            with contextlib.suppress(Exception):
-                _hit = find_job_by_detail(_st, f"{_a[0]} {_a[4]}")
-                if _hit:
-                    ai_auto_explain(_st, _hit[1].get("plan_id") or _hit[1]["name"], ai_job_context(*_hit))
         sys.exit(_rc)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")

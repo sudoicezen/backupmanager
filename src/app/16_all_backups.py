@@ -115,10 +115,6 @@
             if kind in JOB_EXPORT_KINDS:
                 items.append(("📤 Copy this job to another computer…", lambda: self._job_export(kind, job)))
             items.append(("📄 What this made — its files & how to run it by hand", lambda: self._show_made(kind, job)))
-            items.append(("🤖 Explain its last run (AI)…", lambda: self._ai_run(
-                f"its last run — {job.get('plan_id') or job['name']}",
-                "This is the end of a backup job's newest log. Did it work? If not, what most likely went wrong and "
-                "what should be checked first?", lambda: ai_job_context(kind, job))))
         elif kind == "replication":
             items.append(("🔁 Run / script / remove…", lambda: self._rep_actions(job)))
             items.append(("✏️ Rename…", lambda: self._rename_job(kind, job)))

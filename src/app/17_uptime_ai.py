@@ -175,9 +175,6 @@
                             f"{bars or '—'}\n\nUptime: {100 * h.count('1') / len(h):.2f}%\n" if h else "Not checked yet.")
         return [("▶ Check it now", lambda: self._up_check_now([m])), ("✏️ Edit…", lambda: self._up_form(m)),
                 ("📈 Its last checks", history),
-                ("🤖 Explain why it's down (AI)…", lambda: self._ai_run(
-                    f"{m['name']}", "This monitor reports a problem (or flaps). What most likely causes it, and what "
-                    "should be checked first?", lambda: ai_monitor_context(m))),
                 (("▶ Resume watching" if not m.get("enabled", True) else "⏸ Pause (e.g. during maintenance)"), toggle),
                 ("🗑 Remove", lambda: self._confirm(f"Stop watching {m['name']}?", "Its history goes too.", "Remove",
                                                     remove, variant="warning"))]
@@ -276,9 +273,6 @@
         self._menu_fns("📄 Health report — monitors, backups, space", [
             ("👀 Show it", lambda: make(show)), ("💾 Save it to a file in your home folder", lambda: make(save)),
             ("📨 Send it now (🔔 Notifications)", lambda: make(send)),
-            ("🤖 Ask the AI what needs attention first…", lambda: self._ai_run(
-                "the health report", "This is a health report of backups and services. What needs attention first, "
-                "in order of importance, and why? If all is well, say so.", lambda: everything_report(self.state)[0])),
             ("🗓 Send it every week… (🔔 Notifications › Weekly summary)", lambda: self._switch_to_view("view-notify"))])
 
     def _up_web(self) -> None:
@@ -399,115 +393,6 @@
             else:
                 apply(v)
         self.push_screen(FormModal("🌐 Status web page", fields, "Save", "success", validate), go)
-
-    # ----- 🤖 AI assistant -----
-    def _ai_settings(self) -> None:
-        c = ai_cfg(self.state)
-        fields = [
-            {"kind": "note", "value": "Opt-in. The AI reads a log, a monitor's state or the health report — with your "
-                                      "personal details replaced, as in the 🐞 debug report — and explains in plain "
-                                      "words what's wrong and what to check. It never runs or changes anything: any "
-                                      "command it suggests is text for you to read."},
-            {"kind": "select", "id": "provider", "label": "AI:", "value": c["provider"],
-             "options": [("Off", "off")] + [(v[0], k) for k, v in AI_PROVIDERS.items()]},
-            {"kind": "input", "id": "url", "label": "Address (blank = the usual one):",
-             "value": (state_ai := self.state.get("ai") or {}).get("url", ""),
-             "placeholder": "http://localhost:11434 · https://api.anthropic.com · https://api.openai.com/v1"},
-            {"kind": "input", "id": "model", "label": "Model (blank = the usual one):", "value": state_ai.get("model", ""),
-             "placeholder": "llama3.1 · claude-haiku-5-5 · …"},
-            {"kind": "input", "id": "key", "label": "API key (blank = keep; 'off' = remove; Ollama needs none):",
-             "value": "", "password": True},
-            {"kind": "checkbox", "id": "confirm", "value": bool(c["confirm"]),
-             "label": "Show me exactly what's sent before it goes to a cloud AI"},
-            {"kind": "checkbox", "id": "auto_explain", "value": bool(c["auto_explain"]),
-             "label": "When a backup fails or a monitor goes down, send an AI explanation as a second alert "
-                      "(sends the cleaned log without asking)"},
-            {"kind": "checkbox", "id": "ai_digest", "value": bool(c["ai_digest"]),
-             "label": "Put an AI-written 'what needs attention first' on top of the weekly summary"},
-            {"kind": "note", "value": "[dim]Ollama (or LM Studio / llama.cpp on your network) keeps everything at home. "
-                                      "A cloud AI gets the cleaned text and may keep it under its own terms; it costs "
-                                      "a little per question. The key is kept in a file only you can read.[/dim]"},
-        ]
-
-        def validate(v: dict) -> str | None:
-            if v["url"].strip() and not v["url"].strip().startswith(("http://", "https://")):
-                return "The address starts with http:// or https://"
-            if v["provider"] == "openai" and not v["model"].strip() and not c["model"]:
-                return "Name the model (e.g. the one your OpenAI-compatible server offers)."
-            if v["provider"] == "anthropic" and not v["key"].strip() and not ai_key():
-                return "Claude needs an API key (console.anthropic.com)."
-            return None
-
-        def go(v: dict | None) -> None:
-            if not v:
-                return
-            self.state["ai"] = {"provider": v["provider"], "url": v["url"].strip(), "model": v["model"].strip(),
-                                "confirm": bool(v["confirm"]), "auto_explain": bool(v["auto_explain"]),
-                                "ai_digest": bool(v["ai_digest"])}
-            save_state(self.state)
-            k = v["key"].strip()
-            if k.lower() == "off":
-                AI_KEY_FILE.unlink(missing_ok=True)
-            elif k:
-                AI_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(AI_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as fh:
-                    fh.write(k + "\n")
-            log_activity("AI assistant", v["provider"])
-            if v["provider"] == "off":
-                self._result("🤖 AI assistant", True, "Off.")
-                return
-            self.set_status("🤖 Asking the AI a test question…")
-
-            def w() -> None:
-                ok, ans = ai_ask(self.state, "Connection test: reply with one short friendly sentence.", "(none)",
-                                 max_tokens=60)
-                c2 = ai_cfg(self.state)
-                self.call_from_thread(self._result, "🤖 AI assistant", ok,
-                                      (f"It answers ({c2['model']}, {'on your network' if ai_is_local(c2) else 'in the cloud'})"
-                                       f":\n\n{ans}\n\nAsk it from: 📋 All My Backups › Enter on a job › 🤖 Explain its last "
-                                       "run · 🚦 Uptime Monitor › Enter on a monitor · 📄 Health Report.") if ok else ans)
-            self.run_worker(w, thread=True, group="ai")
-        self.push_screen(FormModal("🤖 AI assistant", fields, "Save & test", "success", validate), go)
-
-    def _ai_run(self, what: str, task: str, build) -> None:
-        """Ask the AI about something: gather it, clean it, show what goes (cloud), ask, show the answer."""
-        c = ai_cfg(self.state)
-        if c["provider"] not in AI_PROVIDERS:
-            self._menu_fns("🤖 The AI assistant is off", [("⚙️ Set it up (opt-in)…", self._ai_settings)])
-            return
-        self.set_status("🤖 Gathering what the AI should read…")
-
-        def ask(data: str) -> None:
-            self.set_status(f"🤖 Asking the AI about {what}…")
-
-            def w() -> None:
-                ok, ans = ai_ask(self.state, task, data)
-                self.call_from_thread(self.set_status, "")
-                if ok:
-                    self.call_from_thread(self._show_text, f"🤖 {what}", ans + AI_FOOTER)
-                else:
-                    self.call_from_thread(self._result, "🤖 AI assistant", False, ans)
-            self.run_worker(w, thread=True, group="ai")
-
-        def gathered(data: str) -> None:
-            self.set_status("")
-            if c["confirm"] and not ai_is_local(c):
-                prev = data if len(data) < 2500 else "…" + data[-2500:]
-                self._confirm(f"🤖 Send this to {AI_PROVIDERS[c['provider']][0].split(' (')[0]}?",
-                              "Personal details are already replaced. Exactly this goes "
-                              f"({len(data)} characters, the end shown):\n\n" + prev.replace("[", "\\["),
-                              "Send it", lambda: ask(data), variant="primary")
-            else:
-                ask(data)
-
-        def w0() -> None:
-            try:
-                raw = build()
-            except Exception as e:  # noqa: BLE001
-                raw = f"(couldn't gather it: {e})"
-            self.call_from_thread(gathered, ai_prepare(raw))
-        self.run_worker(w0, thread=True, group="ai-gather")
 
     def _dbg_show(self) -> None:
         try:

@@ -1274,9 +1274,6 @@
                     ev.set()
                     self.set_status("⏹ Stopping after the current job…")
             return
-        if bid == "btn-doctor-ai":
-            self._ai_settings()
-            return
         if bid == "btn-doctor-debug":
             self._debug_menu()
             return

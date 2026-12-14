@@ -172,7 +172,7 @@ PLUGINS: dict[str, dict] = {
     "vms": {"title": "Virtual machines: backup & restore (libvirt / KVM)", "tools": ["libvirt"], "views": ["view-vms"],
             "group": "🐳 Containers & VMs", "goal": "Back up my virtual machines (libvirt / KVM): which are protected, "
                                                    "back them up consistently, restore one"},
-    "uptime": {"title": "Uptime monitor, status page & AI explanations", "tools": [], "views": ["view-uptime"],
+    "uptime": {"title": "Uptime monitor & status page", "tools": [], "views": ["view-uptime"],
                "group": "🚦 Monitoring", "goal": "Watch containers, VMs, services and websites — alerts when one stays "
                                                 "down, optional status web page"},
     "osalerts": {"title": "OS error alerts (disks, pools, services)", "tools": [], "views": ["view-osalerts"],

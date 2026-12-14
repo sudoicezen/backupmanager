@@ -909,7 +909,7 @@ exists.
   add-on file, never a download at run time.
 - **If you already use one,** it stays on for you, with a one-time note.
 - **Immich** stays an official add-on; setting up a new Immich is kept but not extended.
-- **Retired:** the practice lab (it may continue in a separate learning project) and the AI assistant.
+- **Retired:** the practice lab (it may continue in a separate learning project) and the AI assistant. (The AI assistant went in 2026.12.10.241: its key file deleted and its settings dropped at the next start, with a reminder to revoke the key at the provider.)
 - **Retiring never leaves anything behind:** what a retired feature set up on the computer is undone, or listed with
   how to remove it by hand.
 

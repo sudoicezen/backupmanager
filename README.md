@@ -176,7 +176,7 @@ encrypted archives).
 |---|---|
 | Your backup jobs (restic, Borg, Kopia, tar), syncs, snapshot schedules and replication: plain scripts + systemd timers (older syncs: cron) | Scheduled **config backups** and **restore drills** (their timers run that copy) |
 | **Every alert:** Discord, ntfy, Gotify, email, the JSON webhook and Apprise (when it's installed), from your own jobs **and** from jobs root runs (the 📮 outbox), sent by `bm-alert.py`, a small helper in plain Python | The uptime monitor, "a backup is overdue" alerts and the status web page |
-| Check-ins to a monitoring service (`bm-checkin.sh`) | Extras on top of an alert: Prometheus metrics, the "unusual backup size" check, the AI explanation of a failure |
+| Check-ins to a monitoring service (`bm-checkin.sh`) | Extras on top of an alert: Prometheus metrics and the "unusual backup size" check |
 | Logs and status files, and the restore kit (`backupmanager-restore.sh`) | |
 
 `bm-alert.py` is written by backupmanager from its own alert code (one implementation, not a copy that can drift),
@@ -335,6 +335,16 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.241
+
+**The trim, part 1: the AI assistant is retired** (as decided in the trim: it wasn't part of what this app is for).
+- Gone: its settings (🩺 Setup Doctor › 🤖 AI Assistant), the "🤖 Explain…" entries on jobs, monitors and the health
+  report, the automatic explanations after a failure, and the AI summary in the weekly report.
+- **Nothing is left behind:** at the next start the app deletes its API key file from this computer and drops its
+  settings, and says so once. The key may still work at your AI provider: if you made it for backupmanager, revoke it
+  there.
+- Everything else works as before.
+
 ### 2026.12.10.240
 
 **An extra wall around syncs root runs: your home folders hidden from them, or read-only.**
@@ -400,23 +410,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
 - The migration-cleanup reminder is retired: the old patch-in-place code went in .132; the two pieces left are kept
   on purpose, and their comments say why.
 - Settings format 37: existing jobs are asked once to have their files rewritten.
-
-### 2026.12.10.236
-
-**➕ Add folders to an imported Backrest plan**, without making a new job.
-- ✏️ Edit the plan › **➕ Added folders**: real folders on this computer, one per line. They're backed up to every
-  destination of the plan, after the plan's own folders, which stay exactly as they were, so their history goes on.
-- **Adding a folder doesn't read everything again.** Each run now continues from the plan's newest snapshot, so the
-  next run reads only the new folder; nothing already stored is uploaded again either way.
-- The plan keeps running as root, from a ZFS snapshot (📸) if it does, behind the same safeguards. Added folders need
-  the plan to read the real folders (🔁 Switch to Real Paths); a folder over one of Backrest's container paths, one
-  that isn't there, or one that's already the plan's own is refused with the reason.
-- Why not "convert the plan to a normal job" first: a job running as you can't back up from a ZFS snapshot, so a plan
-  using 📸 would lose that. See [docs/DECISIONS.md](docs/DECISIONS.md).
-- New guide, [docs/BACKREST.md](docs/BACKREST.md): what carries over from Backrest, what doesn't, and whether to
-  keep an imported plan or start over (linked from the README's "Coming from Backrest?").
-- Settings format 36: existing jobs are asked once to have their files rewritten (plans pick up the "continue from
-  the newest snapshot" step).
 <!-- recent-changes:end -->
 
 ## License

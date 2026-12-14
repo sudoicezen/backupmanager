@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Home shows three things: get a file back, set up a backup, am I protected? (decided 2026-12-14)](#home-shows-three-things-get-a-file-back-set-up-a-backup-am-i-protected-decided-2026-12-14)
 - [Partitioning and secure wipe: an add-on, but what a recovery needs stays built in (decided 2026-12-14)](#partitioning-and-secure-wipe-an-add-on-but-what-a-recovery-needs-stays-built-in-decided-2026-12-14)
 - [The remote health monitor is its own add-on; its SSH tab stays, offering it (decided 2026-12-14)](#the-remote-health-monitor-is-its-own-add-on-its-ssh-tab-stays-offering-it-decided-2026-12-14)
 - [The uptime monitor is an add-on; its timer never downloads, and is never silent when it can't run (decided 2026-12-14)](#the-uptime-monitor-is-an-add-on-its-timer-never-downloads-and-is-never-silent-when-it-cant-run-decided-2026-12-14)
@@ -61,6 +62,26 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Home shows three things: get a file back, set up a backup, am I protected? (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.246 — the last step of the trim.
+
+### What was chosen
+
+- **Three buttons**, in this order: ♻️ Get a File Back (what people come for under stress: first), 🚀 Set Up a Backup,
+  🛟 Am I Protected? (the Recovery Scorecard, until now only a menu path).
+- **What stays listed under them:** backup health and sync jobs — they *are* the short answer to "am I protected?";
+  "Running now" only while something runs (so a runaway job can still be stopped from Home).
+- **Moved off Home:** the mounts and remotes tables (their own pages show the same, and the remotes table made a
+  network check of every remote every 5 minutes just for Home) and the 🔔 Notifications button (menu).
+- Kept: the label's scorecard summary (🔴/🟡 counts) now points at the 🛟 button below.
+
+### What it means for existing users
+
+Nothing they set up changes; three things they glanced at on Home are one level deeper (≡ Menu), as the trim asked.
+
+---
 
 ## Partitioning and secure wipe: an add-on, but what a recovery needs stays built in (decided 2026-12-14)
 
@@ -1000,8 +1021,7 @@ When the move happens.
 ## The trim: a feature freeze, a short home page, add-ons and retirements (decided 2026-12-11)
 
 **Status:** decided. Done so far: the freeze and this plan written down, "Back Up Someone Else Here" retired
-(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242), the uptime monitor an add-on (2026.12.10.243), the remote health monitor an add-on (2026.12.10.244), partitioning + wipe an add-on (2026.12.10.245).
-Planned: the short Home page.
+(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242), the uptime monitor an add-on (2026.12.10.243), the remote health monitor an add-on (2026.12.10.244), partitioning + wipe an add-on (2026.12.10.245), Home shows three things (2026.12.10.246). The trim is done.
 
 ### Background
 

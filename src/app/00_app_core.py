@@ -327,7 +327,7 @@ class BackupManagerApp(App):
         height: 1fr;
         overflow-y: auto;
     }
-    #home-health, #home-syncs, #home-mounts, #home-remotes {
+    #home-health, #home-syncs {
         height: auto;
     }
     #notify-info {
@@ -1120,15 +1120,12 @@ class BackupManagerApp(App):
                     yield DataTable(id="home-health")
                     yield Label("🔁 Sync jobs", id="home-syncs-label", classes="section-header")
                     yield DataTable(id="home-syncs")
-                    yield Label("🗂️ Mounts", id="home-mounts-label", classes="section-header")
-                    yield DataTable(id="home-mounts")
-                    yield Label("☁️ Remotes", id="home-remotes-label", classes="section-header")
-                    yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
-                    # (getting a file back is what people come here for under stress: first, one press away)
+                    # The three things Home is for (the trim): getting a file back is what people come here for
+                    # under stress — first, one press away. Everything else is in ≡ Menu.
                     yield Button("♻️ Get a File Back…", variant="success", id="btn-home-restore")
-                    yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
-                    yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
+                    yield Button("🚀 Set Up a Backup…", id="btn-home-firstrun")
+                    yield Button("🛟 Am I Protected?", variant="primary", id="btn-home-protected")
             with LazyPane(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("⚙️ Remote Setup — add / edit / rename / classic rclone config…", variant="primary",

@@ -114,10 +114,10 @@
         n_jobs = len(all_jobs(self.state))
         bad = sum(1 for r in rows if r["sev"] in ("❌", "⚠️"))
         if not rows:
-            t.add_row("○" if not n_jobs else "✅", "", "No backups yet — 🚀 Set Up My First Backup (Home)" if not n_jobs
+            t.add_row("○" if not n_jobs else "✅", "", "No backups yet — 🚀 Set Up a Backup (Home)" if not n_jobs
                       else f"All {n_jobs} job(s) check out.", "")
         self.query_one("#doctor-summary", Label).update(
-            ("No backups yet — nothing to check. 🚀 Set Up My First Backup is on the Home page" if not n_jobs and not bad
+            ("No backups yet — nothing to check. 🚀 Set Up a Backup is on the Home page" if not n_jobs and not bad
              else f"✅ All {n_jobs} job(s) check out" if not bad else f"{bad} problem(s) across {n_jobs} job(s)")
             + (f" · ✋ {sum(1 for r in rows if r['sev'] == '✋')} file(s) edited by hand" if any(
                 r["sev"] == "✋" for r in rows) else "") + f" — checked {time.strftime('%H:%M')}.")

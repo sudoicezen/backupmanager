@@ -20,10 +20,6 @@
                     status, last = "?", "—"
                 syncs.append((j, status, last))
             self.call_from_thread(self._home_syncs_render, syncs)
-            self.call_from_thread(self._home_mounts_render, self._home_mount_rows())
-            if time.time() - getattr(self, "_remote_check_at", 0) > 300:   # remotes: every 5 minutes
-                self._remote_check_at = time.time()
-                self._home_remote_check()
 
         self.run_worker(work_, thread=True, group="home-health", exclusive=True)
 
@@ -54,7 +50,7 @@
         # from "you're protected", which the scorecard says)
         red = rec[2] if rec else 0
         if not rows:
-            head = "📋 Backups — none yet: 🚀 Set Up My First Backup"
+            head = "📋 Backups — none yet: 🚀 Set Up a Backup (below)"
         elif nbad:
             head = f"📋 Backups — {len(rows)} job(s), [bold]{nbad} need attention[/bold]"
         elif nok == len(rows):
@@ -62,113 +58,12 @@
         else:      # (jobs not run yet, or switched off: never "ran fine")
             head = f"📋 Backups — {len(rows)} job(s): {nok} ran fine, {len(rows) - nok} not run yet or switched off"
         if red:
-            head += f"   ·   🔴 {red} thing(s) not protected yet — 🛟 Am I protected? (Backups › Recovery Scorecard)"
+            head += f"   ·   🔴 {red} thing(s) not protected yet — 🛟 Am I Protected? (below)"
         elif rec and rec[1]:
-            head += f"   ·   🟡 {rec[1]} could be safer — 🛟 Recovery Scorecard"
+            head += f"   ·   🟡 {rec[1]} could be safer — 🛟 Am I Protected? (below)"
         elif rows and not nbad and nok == len(rows) and rec and any(rec):
             head += "   ·   🛟 protected"
         lbl.update(head)
-
-    def _home_mount_rows(self) -> list[tuple]:
-        """rclone mounts and network / extra fstab mounts, with whether they're mounted right now."""
-        mounted = {os.path.normpath(mp): src for src, mp, _t in _proc_mounts()}
-        rows = []
-        for m in self.state.get("mounts", []):
-            mp = os.path.normpath(os.path.expanduser(m.get("mount_point", "")))
-            unit = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
-            ok_u, active = run_systemctl_user("is-active", unit)
-            active = (active or "").strip() or "unknown"
-            if mp in mounted:
-                flag, st = "✅", "mounted"
-            elif not m.get("enable", True):
-                flag, st = "○", "off"
-            else:
-                flag, st = "❌", f"not mounted (service {active})"
-            rows.append((flag, m["name"], m.get("remote", ""), mp, "rclone (systemd user)", st))
-        try:
-            fst = parse_fstab(FSTAB_PATH.read_text()) if FSTAB_PATH.exists() else []
-        except OSError:
-            fst = []
-        net = ("cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fuse.rclone", "davfs")
-        for e in fst:
-            if e["disabled"] or e["file"] in ("none", "swap", "/") or e["file"].startswith(("/boot", "/proc", "/sys")):
-                continue
-            if e["type"] not in net and "backupmanager" not in (e.get("label") or ""):
-                continue   # the system's own disks stay on the fstab page
-            fp = os.path.normpath(e["file"])
-            on_demand = "noauto" in e["options"] or "x-systemd.automount" in e["options"]
-            if fp in mounted:
-                flag, st = "✅", "mounted"
-            elif on_demand:
-                flag, st = "○", "mounts when used" if "automount" in e["options"] else "not mounted (noauto)"
-            else:
-                flag, st = "❌", "not mounted"
-            rows.append((flag, e.get("label") or fp.rsplit("/", 1)[-1], e["spec"], fp, f"fstab ({e['type']})", st))
-        return rows
-
-    def _home_mounts_render(self, rows: list[tuple]) -> None:
-        try:
-            t = self.query_one("#home-mounts", DataTable)
-            lbl = self.query_one("#home-mounts-label", Label)
-        except Exception:
-            return
-        t.clear()
-        for r in rows:
-            t.add_row(*r)
-        t.display = bool(rows)
-        bad = sum(r[0] == "❌" for r in rows)
-        lbl.update(f"🗂️ Mounts — {len(rows)}" + (f", [bold]{bad} not mounted[/bold]" if bad else ", all fine")
-                   if rows else "🗂️ Mounts — none")
-
-    def _home_remote_check(self) -> None:
-        remotes = [r for r in getattr(self, "remotes_list", [])]
-        if not remotes or not shutil.which("rclone"):
-            self.call_from_thread(self._home_remotes_render, remotes, {})
-            return
-        res: dict[str, tuple[bool, str, float]] = dict(getattr(self, "_remote_status", {}))
-        self.call_from_thread(self._home_remotes_render, remotes, res, True)
-        lock = threading.Lock()
-
-        def one(r: dict) -> None:
-            try:
-                p = subprocess.run(["rclone", "lsd", "--max-depth", "1", "--contimeout", "10s", "--timeout", "20s",
-                                    "--low-level-retries", "1", "--retries", "1", r["name"]],
-                                   capture_output=True, text=True, timeout=45)
-                ok = p.returncode == 0
-                msg = "connected" if ok else ((p.stderr or "").strip().splitlines()[-1:] or ["failed"])[0][-90:]
-            except subprocess.TimeoutExpired:
-                ok, msg = False, "no answer within 45 s"
-            with lock:
-                res[r["name"]] = (ok, msg, time.time())
-
-        ths = [threading.Thread(target=one, args=(r,), daemon=True) for r in remotes]
-        for th in ths:
-            th.start()
-        for th in ths:
-            th.join(60)
-        self._remote_status = res
-        self.call_from_thread(self._home_remotes_render, remotes, res)
-
-    def _home_remotes_render(self, remotes: list[dict], res: dict, checking: bool = False) -> None:
-        try:
-            t = self.query_one("#home-remotes", DataTable)
-            lbl = self.query_one("#home-remotes-label", Label)
-        except Exception:
-            return
-        t.clear()
-        bad = 0
-        for r in remotes:
-            st = res.get(r["name"])
-            if st is None:
-                t.add_row("…", r["name"], r.get("type", ""), "checking…", "")
-                continue
-            bad += not st[0]
-            t.add_row("✅" if st[0] else "❌", r["name"], r.get("type", ""), st[1],
-                      time.strftime("%H:%M", time.localtime(st[2])))
-        t.display = bool(remotes)
-        lbl.update(f"☁️ Remotes — {len(remotes)}" + (" (checking…)" if checking else "") +
-                   (f", [bold]{bad} not reachable[/bold]" if bad else (", all connected" if res and not checking else ""))
-                   if remotes else "☁️ Remotes — none set up")
 
     def _home_syncs_render(self, syncs: list) -> None:
         try:
@@ -766,7 +661,7 @@
             t.add_row(r["label"], r["source"], el, bar, r["latest"])
         lbl.update(f"⚡ Running now: {len(rows)} job(s) — select one, then 📈 Show Progress" if rows else
                    "⚡ Running now: nothing")
-        t.display = bool(rows)
+        t.display = lbl.display = bool(rows)   # (Home: only while something runs)
         try:
             self.query_one("#home-running-bar").display = bool(rows)
         except Exception:
@@ -857,8 +752,8 @@
         if bid == "btn-home-restore":    # (find it by name in every backup; or a backup by date from there)
             self._switch_to_view("view-findfile")
             return True
-        if bid == "btn-home-notify":
-            self._switch_to_view("view-notify")
+        if bid == "btn-home-protected":
+            self._switch_to_view("view-recovery")
             return True
         if bid == "btn-notify-apply":
             self._notify_apply_all()

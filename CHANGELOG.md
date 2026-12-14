@@ -4,6 +4,16 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.246
+
+**The trim, part 6 (the last): Home shows three things.**
+- Three buttons: **♻️ Get a File Back**, **🚀 Set Up a Backup** and **🛟 Am I Protected?** (new: it opens the Recovery
+  Scorecard; before, it was only a menu path). Your backups and sync jobs are listed under them, and "Running now"
+  shows only while something runs.
+- Moved off Home (still in ≡ Menu, unchanged): the mounts and remotes lists and the 🔔 Notifications button. Home no
+  longer checks every remote over the network every 5 minutes.
+- The welcome text is shorter.
+
 ### 2026.12.10.245
 
 **The trim, part 5: partitioning, Wipe and NUKE are an add-on** (🧩 disk tools).

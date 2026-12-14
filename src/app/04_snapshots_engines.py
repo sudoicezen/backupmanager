@@ -179,8 +179,6 @@
             "home-running": ("Job", "Started by", "Running for", "Progress", "Latest"),
             "home-health": ("", "Job", "Kind", "Last success", "Last run", "Repository check", "Size (growth)"),
             "home-syncs": ("", "Sync job", "Mode", "From", "To", "Runs", "Status", "Last run"),
-            "home-mounts": ("", "Mount", "What", "Mounted at", "Kind", "Status"),
-            "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
             "fh-table": ("File", "What it is / used by", "Original (before backupmanager)", "Copies", "Last copy"),

@@ -51,7 +51,7 @@
             self._append_log_entry("[journald] nothing to follow yet", (
                 "[dim]Your jobs here run on a schedule (cron) or as root — their runs are in each job's own log: "
                 "Enter on the job › 📜 Last log.[/dim]" if anyjob else
-                "[dim]No jobs yet — their logs appear here once you have some (🚀 Set Up My First Backup on Home)."
+                "[dim]No jobs yet — their logs appear here once you have some (🚀 Set Up a Backup on Home)."
                 "[/dim]"))
             return
 

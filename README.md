@@ -334,6 +334,16 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.246
+
+**The trim, part 6 (the last): Home shows three things.**
+- Three buttons: **♻️ Get a File Back**, **🚀 Set Up a Backup** and **🛟 Am I Protected?** (new: it opens the Recovery
+  Scorecard; before, it was only a menu path). Your backups and sync jobs are listed under them, and "Running now"
+  shows only while something runs.
+- Moved off Home (still in ≡ Menu, unchanged): the mounts and remotes lists and the 🔔 Notifications button. Home no
+  longer checks every remote over the network every 5 minutes.
+- The welcome text is shorter.
+
 ### 2026.12.10.245
 
 **The trim, part 5: partitioning, Wipe and NUKE are an add-on** (🧩 disk tools).
@@ -386,16 +396,6 @@ anything up, and its throw-away VMs were a lot to keep safe). It may carry on in
 - The lab's folder (default `~/backupmanager-lab`) is **never deleted for you**: it's a folder you chose, so the
   Doctor lists it with the command to remove it yourself.
 - New passwords the app makes are always strong random ones now (inside a lab VM they used to be the lab password).
-
-### 2026.12.10.241
-
-**The trim, part 1: the AI assistant is retired** (as decided in the trim: it wasn't part of what this app is for).
-- Gone: its settings (🩺 Setup Doctor › 🤖 AI Assistant), the "🤖 Explain…" entries on jobs, monitors and the health
-  report, the automatic explanations after a failure, and the AI summary in the weekly report.
-- **Nothing is left behind:** at the next start the app deletes its API key file from this computer and drops its
-  settings, and says so once. The key may still work at your AI provider: if you made it for backupmanager, revoke it
-  there.
-- Everything else works as before.
 <!-- recent-changes:end -->
 
 ## License

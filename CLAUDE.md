@@ -138,7 +138,8 @@ to run or restore their backups.
 ## The trim (decided 2026-12-11 — the owner ticked each line; supersedes the lists above where they differ)
 
 - **Feature freeze:** nothing new outside the core unless the owner asks for it.
-- **Home shows three things:** set up a backup, get a file back, am I protected? Everything else one level deeper.
+- **Home shows three things** (done in .246): ♻️ Get a File Back, 🚀 Set Up a Backup, 🛟 Am I Protected? (→ view-recovery), with
+  backup health + syncs under them; everything else one level deeper.
 - **Become add-ons** (off and out of the menu until turned on; anyone already using one keeps it on, with a one-time
   note): Docker/Podman, firewall, WireGuard, sharing (Samba/NFS), the Remote Health monitor, the uptime monitor (its
   timer works from the local add-on file — never a download at run time), partitioning + secure wipe (the read-only

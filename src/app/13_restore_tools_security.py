@@ -736,7 +736,7 @@
             mark = "  🔧" if r["action"].split(":")[0] in SEC_SAFE_ACTIONS else ""
             t.add_row(r["sev"], r["job"][:34], r["what"][:80], r["fix"][:70] + mark)
         if not rows:
-            t.add_row(*(("○", "", "No backups yet — 🚀 Set Up My First Backup (Home page) — then this checks it.", "")
+            t.add_row(*(("○", "", "No backups yet — 🚀 Set Up a Backup (Home page) — then this checks it.", "")
                         if not all_jobs(self.state) else
                         ("✅", "", "Nothing missing — every recommended safeguard is in place.", "")))
         n = {k: sum(r["sev"] == k for r in rows) for k in ("❌", "⚠️", "ℹ️", "💡")}

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.245"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.246"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -22183,24 +22183,20 @@ what your distro offers and with the newest upstream release.
 **Back up your files, get them back, and know they're safe.** It sets up trusted backup tools for you, checks they
 work, and tells you when something goes wrong. Everything it makes keeps working without it.
 
-## Three steps
-1. **🚀 Set Up My First Backup** (button below): what to back up, where to, and how often — it walks you through.
-2. **♻️ Get a File Back** (button below): find a lost or older file in any backup, and put it back.
-3. **🛟 Am I protected?** (≡ Menu › 🛟 Backups › Recovery Scorecard): what's safe, and what isn't yet.
+## The three buttons below
+1. **♻️ Get a File Back**: find a lost or older file in any backup, and put it back.
+2. **🚀 Set Up a Backup**: what to back up, where to, and how often — it walks you through.
+3. **🛟 Am I Protected?**: what's safe, and what isn't yet (the Recovery Scorecard).
 
-## Getting around
-- **≡ Menu** (or `m`): everything else, by topic. The box at the top shows where you are.
-- **❓ Help** (or `F1`): explains the page you're on.
+Your backups and syncs are listed under them; something running shows on top.
+
+## Everything else
+- **≡ Menu** (or `m`), by topic: alerts, syncs, snapshots, disks, add-ons… **❓ Help** (`F1`) explains any page.
 - **Ctrl+P**: type a few letters of anything (a page, a button, a job) and go straight there.
-- **Enter on a row** of any table: what you can do with that item. **≡ Actions**: what works on the whole page.
-- `h` comes back here, `Esc` closes a window or leaves a text box, `q` quits.
-- The button at the top turns red when a program a page needs is missing: click it to install it.
+- **Enter on a row**: what you can do with that item. `h` comes back here, `Esc` closes a window, `q` quits.
 - Emoji showing as boxes (over SSH, or the Linux console)? 🎨 Theme → plain symbols.
 
-## How it keeps you safe
-- **It never removes or overwrites without asking** — and for anything that can't be undone, you type "I agree".
-- **A backup never runs from the wrong place:** each folder it backs up has a small `.sync` file. If a drive isn't
-  plugged in, the backup stops and tells you, rather than saving an empty folder or wiping your copies.
+**It never removes or overwrites without asking** — and for anything that can't be undone, you type "I agree".
 """,
     "view-remotes": """
 # Rclone: Remotes & Discovery
@@ -38488,7 +38484,7 @@ class BackupManagerApp(App):
         height: 1fr;
         overflow-y: auto;
     }
-    #home-health, #home-syncs, #home-mounts, #home-remotes {
+    #home-health, #home-syncs {
         height: auto;
     }
     #notify-info {
@@ -39281,15 +39277,12 @@ class BackupManagerApp(App):
                     yield DataTable(id="home-health")
                     yield Label("🔁 Sync jobs", id="home-syncs-label", classes="section-header")
                     yield DataTable(id="home-syncs")
-                    yield Label("🗂️ Mounts", id="home-mounts-label", classes="section-header")
-                    yield DataTable(id="home-mounts")
-                    yield Label("☁️ Remotes", id="home-remotes-label", classes="section-header")
-                    yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
-                    # (getting a file back is what people come here for under stress: first, one press away)
+                    # The three things Home is for (the trim): getting a file back is what people come here for
+                    # under stress — first, one press away. Everything else is in ≡ Menu.
                     yield Button("♻️ Get a File Back…", variant="success", id="btn-home-restore")
-                    yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
-                    yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
+                    yield Button("🚀 Set Up a Backup…", id="btn-home-firstrun")
+                    yield Button("🛟 Am I Protected?", variant="primary", id="btn-home-protected")
             with LazyPane(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("⚙️ Remote Setup — add / edit / rename / classic rclone config…", variant="primary",
@@ -42095,7 +42088,7 @@ class BackupManagerApp(App):
             self._append_log_entry("[journald] nothing to follow yet", (
                 "[dim]Your jobs here run on a schedule (cron) or as root — their runs are in each job's own log: "
                 "Enter on the job › 📜 Last log.[/dim]" if anyjob else
-                "[dim]No jobs yet — their logs appear here once you have some (🚀 Set Up My First Backup on Home)."
+                "[dim]No jobs yet — their logs appear here once you have some (🚀 Set Up a Backup on Home)."
                 "[/dim]"))
             return
 
@@ -42738,8 +42731,6 @@ class BackupManagerApp(App):
             "home-running": ("Job", "Started by", "Running for", "Progress", "Latest"),
             "home-health": ("", "Job", "Kind", "Last success", "Last run", "Repository check", "Size (growth)"),
             "home-syncs": ("", "Sync job", "Mode", "From", "To", "Runs", "Status", "Last run"),
-            "home-mounts": ("", "Mount", "What", "Mounted at", "Kind", "Status"),
-            "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
             "fh-table": ("File", "What it is / used by", "Original (before backupmanager)", "Copies", "Last copy"),
@@ -45550,10 +45541,6 @@ class BackupManagerApp(App):
                     status, last = "?", "—"
                 syncs.append((j, status, last))
             self.call_from_thread(self._home_syncs_render, syncs)
-            self.call_from_thread(self._home_mounts_render, self._home_mount_rows())
-            if time.time() - getattr(self, "_remote_check_at", 0) > 300:   # remotes: every 5 minutes
-                self._remote_check_at = time.time()
-                self._home_remote_check()
 
         self.run_worker(work_, thread=True, group="home-health", exclusive=True)
 
@@ -45584,7 +45571,7 @@ class BackupManagerApp(App):
         # from "you're protected", which the scorecard says)
         red = rec[2] if rec else 0
         if not rows:
-            head = "📋 Backups — none yet: 🚀 Set Up My First Backup"
+            head = "📋 Backups — none yet: 🚀 Set Up a Backup (below)"
         elif nbad:
             head = f"📋 Backups — {len(rows)} job(s), [bold]{nbad} need attention[/bold]"
         elif nok == len(rows):
@@ -45592,113 +45579,12 @@ class BackupManagerApp(App):
         else:      # (jobs not run yet, or switched off: never "ran fine")
             head = f"📋 Backups — {len(rows)} job(s): {nok} ran fine, {len(rows) - nok} not run yet or switched off"
         if red:
-            head += f"   ·   🔴 {red} thing(s) not protected yet — 🛟 Am I protected? (Backups › Recovery Scorecard)"
+            head += f"   ·   🔴 {red} thing(s) not protected yet — 🛟 Am I Protected? (below)"
         elif rec and rec[1]:
-            head += f"   ·   🟡 {rec[1]} could be safer — 🛟 Recovery Scorecard"
+            head += f"   ·   🟡 {rec[1]} could be safer — 🛟 Am I Protected? (below)"
         elif rows and not nbad and nok == len(rows) and rec and any(rec):
             head += "   ·   🛟 protected"
         lbl.update(head)
-
-    def _home_mount_rows(self) -> list[tuple]:
-        """rclone mounts and network / extra fstab mounts, with whether they're mounted right now."""
-        mounted = {os.path.normpath(mp): src for src, mp, _t in _proc_mounts()}
-        rows = []
-        for m in self.state.get("mounts", []):
-            mp = os.path.normpath(os.path.expanduser(m.get("mount_point", "")))
-            unit = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
-            ok_u, active = run_systemctl_user("is-active", unit)
-            active = (active or "").strip() or "unknown"
-            if mp in mounted:
-                flag, st = "✅", "mounted"
-            elif not m.get("enable", True):
-                flag, st = "○", "off"
-            else:
-                flag, st = "❌", f"not mounted (service {active})"
-            rows.append((flag, m["name"], m.get("remote", ""), mp, "rclone (systemd user)", st))
-        try:
-            fst = parse_fstab(FSTAB_PATH.read_text()) if FSTAB_PATH.exists() else []
-        except OSError:
-            fst = []
-        net = ("cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fuse.rclone", "davfs")
-        for e in fst:
-            if e["disabled"] or e["file"] in ("none", "swap", "/") or e["file"].startswith(("/boot", "/proc", "/sys")):
-                continue
-            if e["type"] not in net and "backupmanager" not in (e.get("label") or ""):
-                continue   # the system's own disks stay on the fstab page
-            fp = os.path.normpath(e["file"])
-            on_demand = "noauto" in e["options"] or "x-systemd.automount" in e["options"]
-            if fp in mounted:
-                flag, st = "✅", "mounted"
-            elif on_demand:
-                flag, st = "○", "mounts when used" if "automount" in e["options"] else "not mounted (noauto)"
-            else:
-                flag, st = "❌", "not mounted"
-            rows.append((flag, e.get("label") or fp.rsplit("/", 1)[-1], e["spec"], fp, f"fstab ({e['type']})", st))
-        return rows
-
-    def _home_mounts_render(self, rows: list[tuple]) -> None:
-        try:
-            t = self.query_one("#home-mounts", DataTable)
-            lbl = self.query_one("#home-mounts-label", Label)
-        except Exception:
-            return
-        t.clear()
-        for r in rows:
-            t.add_row(*r)
-        t.display = bool(rows)
-        bad = sum(r[0] == "❌" for r in rows)
-        lbl.update(f"🗂️ Mounts — {len(rows)}" + (f", [bold]{bad} not mounted[/bold]" if bad else ", all fine")
-                   if rows else "🗂️ Mounts — none")
-
-    def _home_remote_check(self) -> None:
-        remotes = [r for r in getattr(self, "remotes_list", [])]
-        if not remotes or not shutil.which("rclone"):
-            self.call_from_thread(self._home_remotes_render, remotes, {})
-            return
-        res: dict[str, tuple[bool, str, float]] = dict(getattr(self, "_remote_status", {}))
-        self.call_from_thread(self._home_remotes_render, remotes, res, True)
-        lock = threading.Lock()
-
-        def one(r: dict) -> None:
-            try:
-                p = subprocess.run(["rclone", "lsd", "--max-depth", "1", "--contimeout", "10s", "--timeout", "20s",
-                                    "--low-level-retries", "1", "--retries", "1", r["name"]],
-                                   capture_output=True, text=True, timeout=45)
-                ok = p.returncode == 0
-                msg = "connected" if ok else ((p.stderr or "").strip().splitlines()[-1:] or ["failed"])[0][-90:]
-            except subprocess.TimeoutExpired:
-                ok, msg = False, "no answer within 45 s"
-            with lock:
-                res[r["name"]] = (ok, msg, time.time())
-
-        ths = [threading.Thread(target=one, args=(r,), daemon=True) for r in remotes]
-        for th in ths:
-            th.start()
-        for th in ths:
-            th.join(60)
-        self._remote_status = res
-        self.call_from_thread(self._home_remotes_render, remotes, res)
-
-    def _home_remotes_render(self, remotes: list[dict], res: dict, checking: bool = False) -> None:
-        try:
-            t = self.query_one("#home-remotes", DataTable)
-            lbl = self.query_one("#home-remotes-label", Label)
-        except Exception:
-            return
-        t.clear()
-        bad = 0
-        for r in remotes:
-            st = res.get(r["name"])
-            if st is None:
-                t.add_row("…", r["name"], r.get("type", ""), "checking…", "")
-                continue
-            bad += not st[0]
-            t.add_row("✅" if st[0] else "❌", r["name"], r.get("type", ""), st[1],
-                      time.strftime("%H:%M", time.localtime(st[2])))
-        t.display = bool(remotes)
-        lbl.update(f"☁️ Remotes — {len(remotes)}" + (" (checking…)" if checking else "") +
-                   (f", [bold]{bad} not reachable[/bold]" if bad else (", all connected" if res and not checking else ""))
-                   if remotes else "☁️ Remotes — none set up")
 
     def _home_syncs_render(self, syncs: list) -> None:
         try:
@@ -46296,7 +46182,7 @@ class BackupManagerApp(App):
             t.add_row(r["label"], r["source"], el, bar, r["latest"])
         lbl.update(f"⚡ Running now: {len(rows)} job(s) — select one, then 📈 Show Progress" if rows else
                    "⚡ Running now: nothing")
-        t.display = bool(rows)
+        t.display = lbl.display = bool(rows)   # (Home: only while something runs)
         try:
             self.query_one("#home-running-bar").display = bool(rows)
         except Exception:
@@ -46387,8 +46273,8 @@ class BackupManagerApp(App):
         if bid == "btn-home-restore":    # (find it by name in every backup; or a backup by date from there)
             self._switch_to_view("view-findfile")
             return True
-        if bid == "btn-home-notify":
-            self._switch_to_view("view-notify")
+        if bid == "btn-home-protected":
+            self._switch_to_view("view-recovery")
             return True
         if bid == "btn-notify-apply":
             self._notify_apply_all()
@@ -49682,7 +49568,7 @@ class BackupManagerApp(App):
             mark = "  🔧" if r["action"].split(":")[0] in SEC_SAFE_ACTIONS else ""
             t.add_row(r["sev"], r["job"][:34], r["what"][:80], r["fix"][:70] + mark)
         if not rows:
-            t.add_row(*(("○", "", "No backups yet — 🚀 Set Up My First Backup (Home page) — then this checks it.", "")
+            t.add_row(*(("○", "", "No backups yet — 🚀 Set Up a Backup (Home page) — then this checks it.", "")
                         if not all_jobs(self.state) else
                         ("✅", "", "Nothing missing — every recommended safeguard is in place.", "")))
         n = {k: sum(r["sev"] == k for r in rows) for k in ("❌", "⚠️", "ℹ️", "💡")}
@@ -51103,10 +50989,10 @@ class BackupManagerApp(App):
         n_jobs = len(all_jobs(self.state))
         bad = sum(1 for r in rows if r["sev"] in ("❌", "⚠️"))
         if not rows:
-            t.add_row("○" if not n_jobs else "✅", "", "No backups yet — 🚀 Set Up My First Backup (Home)" if not n_jobs
+            t.add_row("○" if not n_jobs else "✅", "", "No backups yet — 🚀 Set Up a Backup (Home)" if not n_jobs
                       else f"All {n_jobs} job(s) check out.", "")
         self.query_one("#doctor-summary", Label).update(
-            ("No backups yet — nothing to check. 🚀 Set Up My First Backup is on the Home page" if not n_jobs and not bad
+            ("No backups yet — nothing to check. 🚀 Set Up a Backup is on the Home page" if not n_jobs and not bad
              else f"✅ All {n_jobs} job(s) check out" if not bad else f"{bad} problem(s) across {n_jobs} job(s)")
             + (f" · ✋ {sum(1 for r in rows if r['sev'] == '✋')} file(s) edited by hand" if any(
                 r["sev"] == "✋" for r in rows) else "") + f" — checked {time.strftime('%H:%M')}.")

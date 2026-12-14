@@ -560,24 +560,20 @@ what your distro offers and with the newest upstream release.
 **Back up your files, get them back, and know they're safe.** It sets up trusted backup tools for you, checks they
 work, and tells you when something goes wrong. Everything it makes keeps working without it.
 
-## Three steps
-1. **🚀 Set Up My First Backup** (button below): what to back up, where to, and how often — it walks you through.
-2. **♻️ Get a File Back** (button below): find a lost or older file in any backup, and put it back.
-3. **🛟 Am I protected?** (≡ Menu › 🛟 Backups › Recovery Scorecard): what's safe, and what isn't yet.
+## The three buttons below
+1. **♻️ Get a File Back**: find a lost or older file in any backup, and put it back.
+2. **🚀 Set Up a Backup**: what to back up, where to, and how often — it walks you through.
+3. **🛟 Am I Protected?**: what's safe, and what isn't yet (the Recovery Scorecard).
 
-## Getting around
-- **≡ Menu** (or `m`): everything else, by topic. The box at the top shows where you are.
-- **❓ Help** (or `F1`): explains the page you're on.
+Your backups and syncs are listed under them; something running shows on top.
+
+## Everything else
+- **≡ Menu** (or `m`), by topic: alerts, syncs, snapshots, disks, add-ons… **❓ Help** (`F1`) explains any page.
 - **Ctrl+P**: type a few letters of anything (a page, a button, a job) and go straight there.
-- **Enter on a row** of any table: what you can do with that item. **≡ Actions**: what works on the whole page.
-- `h` comes back here, `Esc` closes a window or leaves a text box, `q` quits.
-- The button at the top turns red when a program a page needs is missing: click it to install it.
+- **Enter on a row**: what you can do with that item. `h` comes back here, `Esc` closes a window, `q` quits.
 - Emoji showing as boxes (over SSH, or the Linux console)? 🎨 Theme → plain symbols.
 
-## How it keeps you safe
-- **It never removes or overwrites without asking** — and for anything that can't be undone, you type "I agree".
-- **A backup never runs from the wrong place:** each folder it backs up has a small `.sync` file. If a drive isn't
-  plugged in, the backup stops and tells you, rather than saving an empty folder or wiping your copies.
+**It never removes or overwrites without asking** — and for anything that can't be undone, you type "I agree".
 """,
     "view-remotes": """
 # Rclone: Remotes & Discovery

@@ -2503,6 +2503,29 @@ async def test_h_goes_home(bm):
         assert app.current_view == "view-home"
 
 
+async def test_home_shows_three_things(bm):
+    """2026.12.10.246 (the trim): Home is for three things — get a file back, set up a backup, am I protected? —
+    with your backups and syncs under them; mounts, remotes and the alerts button live in the menu."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 55)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-home")
+        await pilot.pause(0.3)
+        pane = app.query_one("#view-home")
+        ids = [b.id for b in pane.query(bm.Button) if b.id and b.id.startswith("btn-home-") and
+               b.id not in ("btn-home-progress", "btn-home-stop")]
+        assert ids == ["btn-home-restore", "btn-home-firstrun", "btn-home-protected"], ids
+        assert not pane.query("#home-mounts") and not pane.query("#home-remotes")
+        assert app.query_one("#home-running-label").display is False         # (nothing runs: not shown)
+        assert app._handle_home_running_button("btn-home-protected") is True
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if app.current_view == "view-recovery":
+                break
+        assert app.current_view == "view-recovery"
+
+
 def test_split_restic_destination(tmp_path):
     pw = tmp_path / "p"
     pw.write_text("x\n")

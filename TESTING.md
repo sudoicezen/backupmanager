@@ -1,6 +1,6 @@
 # How backupmanager is tested
 
-Last updated for version 2026.12.10.245.
+Last updated for version 2026.12.10.246.
 
 A backup tool is only worth something if restores work, so most of the testing runs the real tools on real data.
 This page says what's tested, how often, what a dedicated test campaign found, and which release fixed each

@@ -57,6 +57,7 @@ if [[ -x "$PRE_HOOK" ]]; then
         fi
         log_line "WARNING: a pre-backup step failed — backing up anyway."
         notify_discord "⚠️ Pre-backup step failed" 15105570 "$(tail -n 8 "$RUN_LOG")"
+        BM_PRESTEP_WARN="a before-backup step failed (a database dump?) - this backup may not hold what it makes"
     fi
 fi
 """

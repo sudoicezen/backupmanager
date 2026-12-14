@@ -218,10 +218,16 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
             [[ -n "$S" ]] || continue
             echo
             case $C in
-              denied)  echo "== You aren't allowed to read these ($(wc -l <<<"$S")) =="
+              denied)  if [[ $(id -u) == 0 ]]; then
+                       echo "== Even root couldn't read these ($(wc -l <<<"$S")) =="
+                       echo "Usually a network share that treats root as nobody (NFS root_squash) or a FUSE mount. Fix: back"
+                       echo "them up on the computer that holds them, or allow this computer's root there."
+                       else
+                       echo "== You aren't allowed to read these ($(wc -l <<<"$S")) =="
                        echo "They belong to another user - usually root, often a Docker container running as root. A folder"
                        echo "here was left out with everything in it. Fix: run the container as you (user: / PUID), or back"
-                       echo "these folders up with a job that runs as root. Then the next run takes them and this report goes." ;;
+                       echo "these folders up with a job that runs as root. Then the next run takes them and this report goes."
+                       fi ;;
               ioerr)   echo "== The disk couldn't read these ($(wc -l <<<"$S")) =="
                        echo "A read error usually means a failing disk or a damaged file system: look at Disks (health) soon."
                        echo "Keep the backups you have - an older one may still hold a good copy of these files." ;;
@@ -240,7 +246,7 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
                 if [[ $C == denied && $N -le 5000 ]] && I=$(stat -c '%F|%U|%A' -- "$P" 2>/dev/null); then
                     I="${I/regular file/file}"; I="${I/directory/folder}"; O=$(cut -d'|' -f2 <<<"$I")
                     printf '  %s\n      %s, owner %s, permissions %s%s\n' "$P" "${I%%|*}" "$O" "${I##*|}" \
-                        "$([[ $O == "$(id -un)" ]] && echo " - yours, but locked: chmod u+r (folders: u+rx) fixes it")"
+                        "$([[ $O == "$(id -un)" && $(id -u) != 0 ]] && echo " - yours, but locked: chmod u+r (folders: u+rx) fixes it")"
                 else
                     printf '  %s\n      (%s)\n' "$P" "$M"
                 fi
@@ -811,6 +817,7 @@ if (( ${{#OK_REPOS[@]}} == 0 && ${{#FAILED_REPOS[@]}} == 0 )); then
     notify_discord "⚠️ Restic Backup: nothing backed up" 15158332 "Every destination of '{slug}' is switched off."
     exit 1
 fi
+[[ -n "${{BM_PRESTEP_WARN:-}}" ]] && WARN_NOTES+=$'\n'"⚠️ $BM_PRESTEP_WARN"   # (its own ⚠️ went out too; the end isn't ✅)
 # what wasn't backed up, and why: a report, attached to the alert (a run that skipped nothing: this job's reports go)
 if (( ${{#OK_REPOS[@]}} > 0 )); then
     if bm_skip_report "$SKIP_DIR" "restic-{slug}" "Restic job '{slug}': $SOURCE_DIR" "$RUN_LOG" "$RUN_SEG"; then

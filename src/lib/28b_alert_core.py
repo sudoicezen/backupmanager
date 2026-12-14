@@ -516,7 +516,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
     errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok and not force,
                                 source=str(note.get("source") or "backupmanager"),
                                 detail=f"{note.get('job') or host} on {host}", report=rep, webhook=hook or "",
-                                color=color, extras=job_extras(state, job) if job is not None else True, only=only)
+                                color=color, extras=job_extras(state, job) if job is not None else True, only=only,
+                                attach=str(outbox_dir() / os.path.basename(str(note["attach"]))) if note.get("attach") else "")
     if left is not None and rep.get("sent") and errors:
         # (a popup that couldn't show — nobody logged in — isn't tried again later: it'd pop up out of the blue)
         left.extend(sorted({e.split(":", 1)[0] for e in errors} - {"desktop"}))

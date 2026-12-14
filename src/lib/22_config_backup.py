@@ -1013,6 +1013,9 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
         final = enc
     n_ok, n_skip = len(manifest["files"]), len(manifest["skipped"])
     summary = f"{n_ok} file(s)" + (f", {n_skip} unreadable and skipped" if n_skip else "")
+    if n_skip:   # (named: which ones, and why — a scheduled run says it as a ⚠️, never a quiet "ok")
+        summary += ":\n" + "\n".join(f"   ⚠️ {x['path']} — {str(x['error'])[:120]}" for x in manifest["skipped"][:20]) + \
+            (f"\n   … and {n_skip - 20} more" if n_skip > 20 else "")
     return True, summary, final, name
 
 
@@ -1447,6 +1450,12 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                 ok_all = False
             else:
                 say(f"Built {name}: {summary}")
+                if "unreadable and skipped" in summary:
+                    # (root-only files without cached sudo, on a timer: the restore kit would lack them — the run
+                    # still delivers what it has, but it's not "ok": a ⚠️ alert names them)
+                    say("⚠️ Not everything is in it: the files above couldn't be read. Root-only ones need your "
+                        "password: run it once by hand (🛡 Config Backup › Run now), or keep them in a root job.")
+                    ok_all = None
                 for d in job.get("dests", []):
                     label = cfgbak_dest_label(d)
                     if d["source"] == LOCAL_SOURCE and d.get("mount") and not os.path.ismount(d["mount"]):
@@ -1475,7 +1484,9 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                             say(f"   ⚠️ {e}")
     # sync jobs made for this schedule (🛡 Also Back Up / Sync the Archives) run right after it, so the new
     # archive goes out straight away instead of waiting for the sync's own schedule
-    if ok_all is not False:
+    warned = ok_all is None
+    ok_all = ok_all is not False
+    if ok_all:
         for sj in cfgbak_linked_syncs(state, job):
             script = Path(sj.get("script_path") or sync_script_path(state, sj))
             if not script.exists():
@@ -1491,14 +1502,15 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
             except subprocess.TimeoutExpired:
                 say(f"❌ sync '{sj.get('label') or sj['id']}': still running after an hour — stopped waiting")
                 ok_all = False
-    status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "log": lines[-40:]}
+    status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "warned": warned and ok_all, "log": lines[-40:]}
     try:
         CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
         (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(status, indent=1))
     except OSError:
         pass
-    if not ok_all:
-        title = f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems"
+    if not ok_all or warned:
+        title = (f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems" if not ok_all else
+                 f"⚠️ Config backup '{job['name']}' on {socket.gethostname()}: made, but files were left out")
         _post_discord(job_webhook(state, job), title, "\n".join(lines), False)
         if job_extras(state, job):
             with contextlib.suppress(Exception):

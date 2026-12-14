@@ -59,7 +59,7 @@ bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM
     P=$(bm_tag "$1")
     A="${BM_ATTACH:-}"
     if [[ -n "$A" && -f "$A" && ! -L "$A" ]]; then
-        N=$(basename -- "$A" | tr -c 'A-Za-z0-9._-' '_')
+        N=$(basename -- "$A"); N=$(printf '%s' "$N" | tr -c 'A-Za-z0-9._-' '_')   # (no newline turned into _)
         if (( $(stat -c %s -- "$A" 2>/dev/null || echo 0) > 7000000 )); then   # (Discord's limit: ~8 MB a file)
             T=$(mktemp) || T=""
             [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(hostname)" "$A"; } > "$T" && A="$T"
@@ -345,12 +345,17 @@ def skipped_key(kind: str, job: dict) -> str:
 
 def skipped_reports(key: str | None = None) -> list[Path]:
     """The 📄 skipped-files reports (newest first) — all of them, or one job's."""
+    out: list[Path] = []
+    for d in (SKIPPED_DIR, outbox_dir()):   # (yours; and root jobs' — imported Backrest plans — from the 📮 outbox)
+        try:
+            out += [f for f in d.iterdir() if f.is_file() and not f.is_symlink() and
+                    (m := _SKIP_NAME_RE.match(f.name)) and (key is None or m["key"] == key)]
+        except OSError:
+            continue
     try:
-        out = [f for f in SKIPPED_DIR.iterdir() if f.is_file() and not f.is_symlink() and
-               (m := _SKIP_NAME_RE.match(f.name)) and (key is None or m["key"] == key)]
         return sorted(out, key=lambda f: f.stat().st_mtime, reverse=True)
     except OSError:
-        return []
+        return out
 
 
 def skipped_report_info(f: Path) -> tuple[str, int]:

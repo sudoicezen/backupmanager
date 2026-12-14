@@ -104,6 +104,8 @@
     def _job_markers(self, kind: str, job: dict, after_save: bool = False) -> None:
         """Show this job's .sync markers and offer to make / re-establish the ones that block it. after_save:
         only speak up when something's wrong (called right after a job is saved)."""
+        if after_save:
+            self._access_check(kind, job, after_save=True)   # (and what it can't read / write: said now, not at 3 am)
         locs = [loc for loc in job_marker_locations(kind, job)
                 if loc and (shutil.which("rclone") or not is_rclone_remote(loc))]
         if not locs:
@@ -157,3 +159,37 @@
             job = self._table_row(f"{kind}-table", self._engine_jobs(kind))
         if job:
             self._job_markers("sync" if kind == "rsync" else kind, job)
+
+    def _access_check(self, kind: str, job: dict, after_save: bool = False) -> None:
+        """🔍 What a job can and can't read (and, for a sync, write) — asked of the kernel as the job runs, each item
+        explained (owner / group / everyone else) with its fix. after_save: only a short note when something's wrong."""
+        targets = job_access_targets(kind, job)
+        if not targets:
+            if not after_save:
+                self._result("🔍 Permissions check", True, "It runs as root, which reads every file here."
+                             if job.get("trigger") == "cron-root" else "Nothing to check on this computer: its folders "
+                             "are on other computers (their own tools check them).")
+            return
+        if not after_save:
+            self.set_status(f"🔍 Checking what {job_title(kind, job)} can read…")
+
+        def work_() -> None:
+            res = access_scan(targets)
+            text, n = access_report_text(kind, job, res)
+            self.call_from_thread(done, text, n)
+
+        def done(text: str, n: int) -> None:
+            if after_save and n < 0:
+                self.set_status(f"🔍 {job_title(kind, job)}: the permissions check couldn't run now — "
+                                "Enter on the job › 🔍 to try again")
+                return
+            if after_save:
+                if n:
+                    self.notify(f"{n} item(s) it can't {'read or write' if kind == 'sync' else 'read'} — "
+                                "Enter on the job › 🔍 permissions check shows which and why.",
+                                title=f"⚠️ {job_title(kind, job)}", severity="warning", timeout=12)
+                    self.set_status(f"⚠️ {job_title(kind, job)}: {n} item(s) it can't reach — 🔍 permissions check")
+                return
+            self.set_status("")
+            self._show_text(f"🔍 {job_title(kind, job)} — permissions check", text)
+        self.run_worker(work_, thread=True, group="access-check", exclusive=False)

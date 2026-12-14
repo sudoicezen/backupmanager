@@ -479,7 +479,9 @@
 
     def _skipped_reports_menu(self, key: str | None = None) -> None:
         """📄 What backups didn't back up, and why: the reports their runs wrote (newest first)."""
-        reps = skipped_reports(key)
+        live = {f"backrest-{j['name']}" for j in self.state.get("backrest_jobs", [])}
+        reps = [f for f in skipped_reports(key) if f.parent == SKIPPED_DIR or
+                (_SKIP_NAME_RE.match(f.name) or {"key": ""})["key"] in live]   # (a removed plan's: root's to clean up)
         if not reps:
             self._result("📄 Skipped files", True, "Nothing left out: no backup's latest run skipped a file.\n\n"
                          "When a run can't back something up (a file only root may read, a disk read error…), it "

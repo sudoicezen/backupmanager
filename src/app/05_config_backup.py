@@ -555,7 +555,7 @@
         t.clear()
         for j in self._cfgbak_jobs():
             st = read_cfgbak_status(j)
-            last = f"{'✅' if st.get('ok') else '⚠️'} {st['time']}" if st.get("time") else "never"
+            last = f"{'✅' if st.get('ok') and not st.get('warned') else '⚠️'} {st['time']}" if st.get("time") else "never"
             rot = []
             if j.get("keep"):
                 rot.append(f"newest {j['keep']}")

@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.235
+
+**🔍 Know before it runs what a job can't read**, and no more quiet gaps in root jobs, the config backup or dumps.
+- **A permissions check for every backup and sync.** Right after you save a job, and any time from its menu
+  ("🔍 What can it read?"), the app lists what the job won't be able to read (or, for a sync, write), checked the way
+  your scheduled jobs run, and says why for each item in plain words: whether you're the owner, in its group, or
+  neither, and which of the three rules Linux used (it never takes the best one: a file you own with `---rwx---` is
+  closed to you). Each comes with the fix that fits. A group you were just added to that your timers don't have yet is
+  spotted too. It never suggests joining the `docker` group to read files: that group can do anything root can.
+- **Imported Backrest plans** (they run as root) now send the 📄 skipped-files report too: it travels with the plan's
+  ⚠️ alert through the outbox; root keeps its own copy in `/var/log/backupmanager/skipped`. Logs › 📄 Skipped Files
+  lists both.
+- **A failed before-backup step** (a database dump) still lets the backup run, but the run now ends ⚠️ instead of ✅:
+  that backup may not hold the dump.
+- **The scheduled config backup** says when it couldn't read some files (root-only ones on a timer), naming them,
+  instead of a quiet "ok": the restore kit would have lacked them.
+- Fix: the report attached on Discord was named `….txt_`, so Discord didn't show it as text. It's `….txt` now.
+- Settings format 35: existing jobs are asked once to have their files rewritten.
+
 ### 2026.12.10.234
 
 **Backups no longer leave files out quietly.**

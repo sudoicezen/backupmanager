@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.234"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.235"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -631,7 +631,7 @@ def excl_text(items) -> str:
 #   restic over SFTP and for replication.
 # Format 32 (2026.12.10.230): a restic lock from before this boot is removed even while another user's restic runs.
 # Format 33 (2026.12.10.231): the stuck-job watchdog in restic, Backrest, sync and replication scripts.
-SETTINGS_FORMAT = 34
+SETTINGS_FORMAT = 35
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -3730,6 +3730,7 @@ def zpool_importable() -> tuple[list[dict], str]:
 BR_SECRET_DIR = Path("/etc/backupmanager/backrest")
 BR_CACHE_DIR = "/var/cache/backupmanager/restic"
 BR_LOG_DIR = Path("/var/log/backupmanager")
+BR_SKIPPED_DIR = BR_LOG_DIR / "skipped"   # 📄 what a plan's run didn't back up (root's copy; yours comes with the alert)
 
 
 def br_unit_base(job: dict) -> str:
@@ -4028,7 +4029,8 @@ def br_script(job: dict) -> str:
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
 {NET_MOUNTS_BASH}
-{WHY_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}{(chr(10) + SHIELD_BASH) if any(d.get("real_paths") for d in dests) else ""}
+{WHY_BASH}
+{SKIP_REPORT_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}{(chr(10) + SHIELD_BASH) if any(d.get("real_paths") for d in dests) else ""}
 # a login in a repository address (rest:https://user:PASSWORD@host/…) never goes into a result line or an alert
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
@@ -4042,10 +4044,10 @@ use_dest() {{   # the repository, password and settings of destination N
 }}
 :   # (rclone configs in your home folder are used through root's own copies — nothing of yours is changed)
 {outbox_bash("backrest", job['name'], "Backrest plan")}
-notify() {{   # notify TITLE COLOR [DETAIL]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
+notify() {{   # notify TITLE COLOR [DETAIL] [REPORT]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
     local C=""
     case "$2" in 3066993) C=ok ;; 15158332) C=fail ;; esac
-    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C"
+    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C" "${{4:-}}"
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
@@ -4139,6 +4141,7 @@ for D in $(seq 0 $((NDEST - 1))); do
         echo "Some files couldn't be read - the snapshot was still saved."
         UNREAD=$(bm_unreadable "$DLOG")
         [ -n "$UNREAD" ] || UNREAD="some files couldn't be read"
+        cat "$DLOG" >> "$RESD/skipped.log" 2>/dev/null   # (what it couldn't read: the 📄 report below)
         echo "⚠️ $WHERE: $UNREAD${{DONE:+ ($DONE)}}" >> "$RES"
         RES_RC=3   # the snapshot was saved: old ones are still cleaned up below (else the repository only grows)
     elif [ $RC -ne 0 ]; then
@@ -4178,7 +4181,21 @@ for D in $(seq 0 $((NDEST - 1))); do
   case $DRC in 0) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; 1) FAILED=$((FAILED + 1)) ;;
       *) FAILED=$((FAILED + 1)); echo "❌ destination $((D + 1)): stopped before it finished (exit $DRC)" >> "$RES" ;; esac
 done{view_end}
-ALL=$(cat "$RES"); rm -rf -- "$RESD"
+[ -n "${{BM_PRESTEP_WARN:-}}" ] && {{ echo "⚠️ $BM_PRESTEP_WARN" >> "$RES"; WARNED=1; }}   # (the end isn't ✅)
+ALL=$(cat "$RES")
+SKIPF=""
+if [ -z "$DRY" ] && [ $FAILED -lt $NDEST ]; then   # 📄 what wasn't backed up, and why (paths as the plan sees them)
+    if [ -s "$RESD/skipped.log" ] && bm_skip_report {q(str(BR_SKIPPED_DIR))} {q("backrest-" + job["name"])} \
+            {q("Backrest plan '" + str(job.get("plan_id") or job["name"]) + "' (paths as the plan sees them)")} "$RESD/skipped.log"; then
+        SKIPF="$BM_SKIP_FILE"
+        echo "$BM_SKIP_N item(s) were not backed up - the list, and why: $SKIPF"
+        ALL="$ALL"$'\n'"📄 $BM_SKIP_N item(s) not backed up - the full list and why is attached"
+    elif [ $WARNED = 0 ]; then
+        bm_skip_clear {q(str(BR_SKIPPED_DIR))} {q("backrest-" + job["name"])}
+        rm -f -- "$BM_OUTBOX"/{q("backrest-" + job["name"])}--20[0-9][0-9]-*.txt 2>/dev/null
+    fi
+fi
+rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0
 if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
@@ -4193,7 +4210,7 @@ if [ "$OFF" -ge "$NDEST" ]; then   # (nothing was backed up: never a ✅ — nor
 fi
 if [ "$NDEST" -gt 1 ]; then N=" ($NDEST destinations)"; else N=""; fi
 if [ $WARNED = 1 ]; then
-    notify "⚠️ Backup finished with warnings$N" 15105570 "$ALL"
+    notify "⚠️ Backup finished with warnings$N" 15105570 "$ALL" "$SKIPF"
 else
     notify "✅ Backup completed$N" 3066993 "$ALL"
 fi
@@ -12746,10 +12763,16 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
             [[ -n "$S" ]] || continue
             echo
             case $C in
-              denied)  echo "== You aren't allowed to read these ($(wc -l <<<"$S")) =="
+              denied)  if [[ $(id -u) == 0 ]]; then
+                       echo "== Even root couldn't read these ($(wc -l <<<"$S")) =="
+                       echo "Usually a network share that treats root as nobody (NFS root_squash) or a FUSE mount. Fix: back"
+                       echo "them up on the computer that holds them, or allow this computer's root there."
+                       else
+                       echo "== You aren't allowed to read these ($(wc -l <<<"$S")) =="
                        echo "They belong to another user - usually root, often a Docker container running as root. A folder"
                        echo "here was left out with everything in it. Fix: run the container as you (user: / PUID), or back"
-                       echo "these folders up with a job that runs as root. Then the next run takes them and this report goes." ;;
+                       echo "these folders up with a job that runs as root. Then the next run takes them and this report goes."
+                       fi ;;
               ioerr)   echo "== The disk couldn't read these ($(wc -l <<<"$S")) =="
                        echo "A read error usually means a failing disk or a damaged file system: look at Disks (health) soon."
                        echo "Keep the backups you have - an older one may still hold a good copy of these files." ;;
@@ -12768,7 +12791,7 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
                 if [[ $C == denied && $N -le 5000 ]] && I=$(stat -c '%F|%U|%A' -- "$P" 2>/dev/null); then
                     I="${I/regular file/file}"; I="${I/directory/folder}"; O=$(cut -d'|' -f2 <<<"$I")
                     printf '  %s\n      %s, owner %s, permissions %s%s\n' "$P" "${I%%|*}" "$O" "${I##*|}" \
-                        "$([[ $O == "$(id -un)" ]] && echo " - yours, but locked: chmod u+r (folders: u+rx) fixes it")"
+                        "$([[ $O == "$(id -un)" && $(id -u) != 0 ]] && echo " - yours, but locked: chmod u+r (folders: u+rx) fixes it")"
                 else
                     printf '  %s\n      (%s)\n' "$P" "$M"
                 fi
@@ -13339,6 +13362,7 @@ if (( ${{#OK_REPOS[@]}} == 0 && ${{#FAILED_REPOS[@]}} == 0 )); then
     notify_discord "⚠️ Restic Backup: nothing backed up" 15158332 "Every destination of '{slug}' is switched off."
     exit 1
 fi
+[[ -n "${{BM_PRESTEP_WARN:-}}" ]] && WARN_NOTES+=$'\n'"⚠️ $BM_PRESTEP_WARN"   # (its own ⚠️ went out too; the end isn't ✅)
 # what wasn't backed up, and why: a report, attached to the alert (a run that skipped nothing: this job's reports go)
 if (( ${{#OK_REPOS[@]}} > 0 )); then
     if bm_skip_report "$SKIP_DIR" "restic-{slug}" "Restic job '{slug}': $SOURCE_DIR" "$RUN_LOG" "$RUN_SEG"; then
@@ -14003,6 +14027,7 @@ done
 # noticed again)
 (( ${{#FAILED_REPOS[@]}} == 0 )) && rm -f "${{PASS_FILE:-/nonexistent}}.changed" 2>/dev/null
 
+[[ -n "${{BM_PRESTEP_WARN:-}}" ]] && NOTES+=$'\n'"⚠️ $BM_PRESTEP_WARN"   # (its own ⚠️ went out too; the end isn't ✅)
 # what wasn't backed up, and why: a report, attached to the alert (a run that skipped nothing: this job's reports go)
 if (( ${{#OK_REPOS[@]}} > 0 )); then
     if bm_skip_report "$SKIP_DIR" "$SKIP_KEY" "$SKIP_WHAT" "$RUN_LOG" "$RUN_SEG"; then
@@ -15202,6 +15227,197 @@ bm_shield >&2 || exit \$?
 exec \"\$@\"" bm-shield "$@"
 }
 """
+# ── What a job will (and won't) be able to back up or sync: the precheck ─────────────────────────────────────────────
+# A backup only needs to READ each file and to open (read + x) each folder — every folder on the way from / too. A sync
+# also needs to WRITE on the other side (both sides for a two-way sync). The kernel answers (find -readable /
+# -executable / -writable use access(2): ACLs and every group count) — and it's asked AS THE JOB RUNS: through
+# systemd-run --user, so with the groups your timer has (a group you were added to reaches your background services
+# only after a restart), not the app's own. Each item is then explained: which rule applied (owner, group or everyone
+# else — Linux uses the first that fits, never the best of the three) and what fixes it.
+
+ACCESS_SCAN_LIMIT = 20000        # items listed per check (a huge tree: "checked the first N")
+ACCESS_SCAN_SECS = 60            # per folder
+
+ACCESS_SCAN_BASH = r'''
+echo "@ID $(id -u) $(id -G)"
+for P in "$@"; do
+    M="${P%%:*}"; D="${P#*:}"
+    [ -n "$D" ] || continue
+    # every folder on the way there needs x (open); the folder itself must be there
+    A="$D"; while [ "$A" != / ] && [ -n "$A" ]; do A=$(dirname -- "$A"); [ -x "$A" ] || echo "@PATH $A"; done
+    if [ ! -e "$D" ]; then echo "@MISSING $D"; continue; fi
+    if [ "$M" = r ]; then
+        timeout __SECS__ find "$D" \( -type d \( ! -readable -o ! -executable \) -printf '@R %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
+            -o \( ! -type d ! -type l ! -readable -printf '@R %y\t%U\t%G\t%m\t%u\t%g\t%p\n' \) 2>/dev/null | head -n __LIMIT__
+    else
+        timeout __SECS__ find "$D" \( -type d \( ! -readable -o ! -executable -o ! -writable \) -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
+            -o \( ! -type d ! -type l ! -readable -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' \) 2>/dev/null | head -n __LIMIT__
+        # (a file: read is enough — rsync / rclone write a new copy and rename it, which needs the FOLDER writable)
+    fi
+    [ "${PIPESTATUS[0]}" = 124 ] && echo "@TIMEOUT $D"
+done
+exit 0
+'''.replace("__SECS__", str(ACCESS_SCAN_SECS)).replace("__LIMIT__", str(ACCESS_SCAN_LIMIT))
+
+
+def job_access_targets(kind: str, job: dict) -> list[tuple[str, str]]:
+    """(mode, folder) the job needs on THIS computer: r = read (a source), w = read + write (a sync's other side, both
+    sides of a two-way sync). Remotes (rclone, ssh) are checked by their own tools, not here."""
+    out: list[tuple[str, str]] = []
+    if kind == "sync" and job.get("trigger") == "cron-root":
+        return []                  # (runs as root: it reads everything — checking it as you would only mislead)
+    if kind == "sync":
+        two = job.get("mode") in ("bisync", "twoway")
+        src = job.get("source", "")
+        if src.startswith("/"):
+            out.append(("w" if two else "r", src))
+        out += [("w", d) for d in sync_dests(job) if str(d).startswith("/")]
+    elif kind in ("restic", "borg", "kopia", "tar"):
+        out = [("r", s) for s in job_sources(job) if str(s).startswith("/")]
+    return list(dict.fromkeys(out))
+
+
+def access_scan(targets: list[tuple[str, str]]) -> dict:
+    """Ask the kernel what can't be read / written, as the job would run. → {"uid", "gids", "items": [...],
+    "path": [...folders on the way it can't open], "missing": [...], "timeout": [...], "how": str}"""
+    args = [f"{m}:{d}" for m, d in targets]
+    cmd = ["bash", "-c", ACCESS_SCAN_BASH, "bm-access", *args]
+    how = "as this app runs"
+    if shutil.which("systemd-run") and "PYTEST_CURRENT_TEST" not in os.environ and not DEMO:
+        # (as your timers: the user manager's groups — not this window's)
+        cmd = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "-p", "RuntimeMaxSec=600", *cmd]
+        how = "as your scheduled jobs run"
+    res = {"uid": os.getuid(), "gids": list(os.getgroups()), "items": [], "path": [], "missing": [], "timeout": [],
+           "how": how, "error": ""}
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           timeout=ACCESS_SCAN_SECS * max(1, len(args)) + 60)
+        out = p.stdout
+        if p.returncode != 0 and not out.startswith("@ID") and cmd[0] == "systemd-run":
+            # (no user session bus — over ssh without linger): as this app, said so
+            p = subprocess.run(cmd[cmd.index("bash"):], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                               timeout=ACCESS_SCAN_SECS * max(1, len(args)) + 60)
+            out, res["how"] = p.stdout, "as this app runs (your background services couldn't be reached)"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        res["error"] = "it took too long" if isinstance(e, subprocess.TimeoutExpired) else str(e)
+        return res
+    if not out.startswith("@ID"):     # (never an all-clear from a check that didn't run)
+        res["error"] = (p.stderr or "").strip()[-200:] or "the check didn't run"
+        return res
+    for line in out.splitlines():
+        if line.startswith("@ID "):
+            nums = [int(x) for x in line[4:].split() if x.isdigit()]
+            if nums:
+                res["uid"], res["gids"] = nums[0], nums[1:]
+        elif line.startswith(("@R ", "@W ")):
+            f = line[3:].split("\t")
+            if len(f) == 7:
+                y, uid, gid, mode, user, group, path = f
+                res["items"].append({"need": "write" if line[1] == "W" else "read", "type": y, "uid": int(uid),
+                                     "gid": int(gid), "mode": int(mode, 8), "user": user, "group": group, "path": path})
+        elif line.startswith("@PATH "):
+            res["path"].append(line[6:])
+        elif line.startswith("@MISSING "):
+            res["missing"].append(line[9:])
+        elif line.startswith("@TIMEOUT "):
+            res["timeout"].append(line[9:])
+    res["path"] = list(dict.fromkeys(res["path"]))
+    return res
+
+
+def _login_groups(uid: int) -> set[int]:
+    """The groups you're in by /etc/group (what a NEW login gets) — to tell "not in it" from "not in it yet"."""
+    try:
+        import grp
+        import pwd
+        pw = pwd.getpwuid(uid)
+        return {pw.pw_gid} | {g.gr_gid for g in grp.getgrall() if pw.pw_name in g.gr_mem}
+    except (KeyError, ImportError):
+        return set()
+
+
+def access_why(it: dict, uid: int, gids: list[int]) -> tuple[str, str]:
+    """(why, fix) for one item, in plain words — the rule Linux used (owner, else group, else everyone else)."""
+    m, folder = it["mode"], it["type"] == "d"
+    need = "read and open" if folder and it["need"] == "read" else ("change" if it["need"] == "write" else "read")
+    bits = {"r": 4, "w": 2, "x": 1}
+    want = ["r", "x"] if folder else ["r"]
+    if it["need"] == "write":
+        want = want + ["w"]
+
+    def has(shift: int) -> bool:
+        return all((m >> shift) & bits[b] for b in want)
+    perm = stat.filemode(m | (stat.S_IFDIR if folder else stat.S_IFREG))
+    if it["uid"] == uid:
+        if has(6):
+            return (f"yours ({perm}), and its owner permissions allow it - something else blocks it (an ACL, "
+                    "SELinux / AppArmor, or a read-only mount)", "look at: getfacl, and the mount's options")
+        return (f"yours, but the owner permissions ({perm[1:4]}) don't let you {need} it - Linux uses the owner's "
+                "permissions for the owner, even when the group's would allow more",
+                f"chmod u+{''.join(want)} '{it['path']}'" + (" (-R for everything inside)" if folder else ""))
+    if it["gid"] in gids:
+        if has(3):
+            return (f"its group ({it['group']}) is one of yours and allows it ({perm}) - something else blocks it "
+                    "(an ACL, SELinux / AppArmor, or a read-only mount)", "look at: getfacl, and the mount's options")
+        return (f"owned by {it['user']}; you're in its group {it['group']}, but the group may not {need} it "
+                f"({perm[4:7]})", f"its owner (or sudo): chmod g+{''.join(want)} '{it['path']}'")
+    if it["gid"] in _login_groups(uid):
+        return (f"owned by {it['user']}, group {it['group']}: you were added to {it['group']}, but your scheduled "
+                "jobs don't have that group yet (it reaches them only after a restart)",
+                "log out and back in - or restart the computer - then check again")
+    if has(0):
+        return (f"owned by {it['user']}:{it['group']} ({perm}), and everyone may {need} it - something else blocks "
+                "it (an ACL, SELinux / AppArmor, or a read-only mount)", "look at: getfacl, and the mount's options")
+    fix = ("often a Docker container running as root, or a folder Docker made: run the container as you (PUID/PGID or "
+           "user:), make its folders yourself first - then: sudo chown -R you: the folder"
+           if it["user"] == "root" or it["uid"] == 0 else
+           f"belongs to another user ({it['user']}): ask them, or sudo chown / chmod - for a container, set its "
+           "PUID/PGID to yours")
+    if it["group"] == "docker":
+        fix += ". Don't join the docker group for this: that group can do anything root can"
+    return (f"owned by {it['user']}:{it['group']} ({perm}) - you're not the owner, not in group {it['group']}, and "
+            f"everyone else may not {need} it", fix)
+
+
+def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
+    """The precheck as text, and how many problems it found (0 = everything can be read / written; -1 = the check
+    couldn't be done — never an all-clear)."""
+    name = job.get("plan_id") or job.get("name") or "?"
+    if res.get("error"):
+        return (f"🔍 '{name}': the check couldn't be done ({res['error']}).\nNothing is known yet - try again, or "
+                "look at the run's own report after its next run (Logs › 📄 Skipped Files).", -1)
+    n = len(res["items"]) + len(res["path"]) + len(res["missing"])
+    head = [f"🔍 What '{name}' can and can't {'sync' if kind == 'sync' else 'back up'}",
+            f"Checked {res['how']} (user id {res['uid']}, groups {' '.join(map(str, res['gids'])) or '-'}).", ""]
+    if not n and not res["timeout"]:
+        return "\n".join(head + ["✅ Everything is readable" + (" and writable where it needs to be." if kind == "sync"
+                                                              else ".")]), 0
+    lines = head[:]
+    if res["missing"]:
+        lines += ["== Not there (moved, renamed, or a drive that isn't plugged in) =="] + \
+                 [f"  {p}" for p in res["missing"]] + [""]
+    if res["path"]:
+        lines += ["== A folder on the way can't be opened (it needs x) - everything below it is out of reach =="] + \
+                 [f"  {p}" for p in res["path"]] + [""]
+    for need, title in (("read", f"== Can't be read: they'd be left out of every run ({{}}) =="),
+                        ("write", "== Can't be changed here: the sync would fail on these ({}) ==")):
+        its = [i for i in res["items"] if i["need"] == need]
+        if not its:
+            continue
+        lines.append(title.format(len(its)))
+        for it in its[:2000]:
+            why, fix = access_why(it, res["uid"], res["gids"])
+            lines += [f"  {it['path']}{'/' if it['type'] == 'd' else ''}", f"      why: {why}", f"      fix: {fix}"]
+        if len(its) > 2000:
+            lines.append(f"  … and {len(its) - 2000} more")
+        lines.append("")
+    if res["timeout"]:
+        lines += [f"⏱ Only partly checked (over {ACCESS_SCAN_SECS} s): " + ", ".join(res["timeout"]), ""]
+    if len(res["items"]) >= ACCESS_SCAN_LIMIT:
+        lines += [f"(the first {ACCESS_SCAN_LIMIT} are listed)", ""]
+    lines += ["A folder listed is left out with everything in it. Files made later (a container writing as root next",
+              "week) show up in the run's own ⚠️ report (Logs › 📄 Skipped Files)."]
+    return "\n".join(lines), n
 # --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
 NETSCAN_MAX_HOSTS = 4096
 CUSTOM_CHOICE = "__custom__"
@@ -18865,6 +19081,9 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
         final = enc
     n_ok, n_skip = len(manifest["files"]), len(manifest["skipped"])
     summary = f"{n_ok} file(s)" + (f", {n_skip} unreadable and skipped" if n_skip else "")
+    if n_skip:   # (named: which ones, and why — a scheduled run says it as a ⚠️, never a quiet "ok")
+        summary += ":\n" + "\n".join(f"   ⚠️ {x['path']} — {str(x['error'])[:120]}" for x in manifest["skipped"][:20]) + \
+            (f"\n   … and {n_skip - 20} more" if n_skip > 20 else "")
     return True, summary, final, name
 
 
@@ -19299,6 +19518,12 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                 ok_all = False
             else:
                 say(f"Built {name}: {summary}")
+                if "unreadable and skipped" in summary:
+                    # (root-only files without cached sudo, on a timer: the restore kit would lack them — the run
+                    # still delivers what it has, but it's not "ok": a ⚠️ alert names them)
+                    say("⚠️ Not everything is in it: the files above couldn't be read. Root-only ones need your "
+                        "password: run it once by hand (🛡 Config Backup › Run now), or keep them in a root job.")
+                    ok_all = None
                 for d in job.get("dests", []):
                     label = cfgbak_dest_label(d)
                     if d["source"] == LOCAL_SOURCE and d.get("mount") and not os.path.ismount(d["mount"]):
@@ -19327,7 +19552,9 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                             say(f"   ⚠️ {e}")
     # sync jobs made for this schedule (🛡 Also Back Up / Sync the Archives) run right after it, so the new
     # archive goes out straight away instead of waiting for the sync's own schedule
-    if ok_all is not False:
+    warned = ok_all is None
+    ok_all = ok_all is not False
+    if ok_all:
         for sj in cfgbak_linked_syncs(state, job):
             script = Path(sj.get("script_path") or sync_script_path(state, sj))
             if not script.exists():
@@ -19343,14 +19570,15 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
             except subprocess.TimeoutExpired:
                 say(f"❌ sync '{sj.get('label') or sj['id']}': still running after an hour — stopped waiting")
                 ok_all = False
-    status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "log": lines[-40:]}
+    status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "warned": warned and ok_all, "log": lines[-40:]}
     try:
         CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
         (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(status, indent=1))
     except OSError:
         pass
-    if not ok_all:
-        title = f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems"
+    if not ok_all or warned:
+        title = (f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems" if not ok_all else
+                 f"⚠️ Config backup '{job['name']}' on {socket.gethostname()}: made, but files were left out")
         _post_discord(job_webhook(state, job), title, "\n".join(lines), False)
         if job_extras(state, job):
             with contextlib.suppress(Exception):
@@ -22890,6 +23118,7 @@ if [[ -x "$PRE_HOOK" ]]; then
         fi
         log_line "WARNING: a pre-backup step failed — backing up anyway."
         notify_discord "⚠️ Pre-backup step failed" 15105570 "$(tail -n 8 "$RUN_LOG")"
+        BM_PRESTEP_WARN="a before-backup step failed (a database dump?) - this backup may not hold what it makes"
     fi
 fi
 """
@@ -23705,7 +23934,7 @@ bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM
     P=$(bm_tag "$1")
     A="${BM_ATTACH:-}"
     if [[ -n "$A" && -f "$A" && ! -L "$A" ]]; then
-        N=$(basename -- "$A" | tr -c 'A-Za-z0-9._-' '_')
+        N=$(basename -- "$A"); N=$(printf '%s' "$N" | tr -c 'A-Za-z0-9._-' '_')   # (no newline turned into _)
         if (( $(stat -c %s -- "$A" 2>/dev/null || echo 0) > 7000000 )); then   # (Discord's limit: ~8 MB a file)
             T=$(mktemp) || T=""
             [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(hostname)" "$A"; } > "$T" && A="$T"
@@ -23991,12 +24220,17 @@ def skipped_key(kind: str, job: dict) -> str:
 
 def skipped_reports(key: str | None = None) -> list[Path]:
     """The 📄 skipped-files reports (newest first) — all of them, or one job's."""
+    out: list[Path] = []
+    for d in (SKIPPED_DIR, outbox_dir()):   # (yours; and root jobs' — imported Backrest plans — from the 📮 outbox)
+        try:
+            out += [f for f in d.iterdir() if f.is_file() and not f.is_symlink() and
+                    (m := _SKIP_NAME_RE.match(f.name)) and (key is None or m["key"] == key)]
+        except OSError:
+            continue
     try:
-        out = [f for f in SKIPPED_DIR.iterdir() if f.is_file() and not f.is_symlink() and
-               (m := _SKIP_NAME_RE.match(f.name)) and (key is None or m["key"] == key)]
         return sorted(out, key=lambda f: f.stat().st_mtime, reverse=True)
     except OSError:
-        return []
+        return out
 
 
 def skipped_report_info(f: Path) -> tuple[str, int]:
@@ -24151,13 +24385,22 @@ def outbox_bash(kind: str, name: str, source: str, checkin_name: str = "") -> st
     meta = json.dumps({"kind": kind, "job": name, "source": source, "name": checkin_name or name})[1:-1]
     meta_fb = meta.replace("'", "").replace("%", "").replace("\\", "")      # (inside a printf format below)
     return f"""BM_OUTBOX={q(str(outbox_dir()))}   # notes for your backupmanager (it sends them on as you)
-bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail]
+bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail] [REPORT] — REPORT: a 📄 skipped-files report, sent with it
     [[ -d "$BM_OUTBOX" && ! -L "$BM_OUTBOX" ]] || return 1   # (no outbox yet: not handed over)
-    local F="$BM_OUTBOX/$(date +%s%N)-$$-$RANDOM" D
+    local F="$BM_OUTBOX/$(date +%s%N)-$$-$RANDOM" D AN=""
     D=$(printf '%s' "${{3:-}}" | tail -c 4000)
+    if [[ -n "${{5:-}}" && -f "$5" && ! -L "$5" ]]; then   # (a copy beside the note, readable as the note is)
+        AN=$(basename -- "$5"); AN=$(printf '%s' "$AN" | tr -c 'A-Za-z0-9._@-' '_')
+        if cp -- "$5" "$BM_OUTBOX/.$AN.tmp" 2>/dev/null; then
+            # (it names files: your account only — where neither your own group nor an ACL can do that, not sent)
+            {('chgrp ' + str(os.getgid()) + ' "$BM_OUTBOX/.$AN.tmp" 2>/dev/null; chmod 640 "$BM_OUTBOX/.$AN.tmp" 2>/dev/null') if outbox_group_private() else
+             ('chmod 640 "$BM_OUTBOX/.$AN.tmp" 2>/dev/null; setfacl -m u:' + str(os.getuid()) + ':r "$BM_OUTBOX/.$AN.tmp" 2>/dev/null || { rm -f "$BM_OUTBOX/.$AN.tmp"; AN=""; }')}
+            [[ -n "$AN" ]] && {{ mv -f "$BM_OUTBOX/.$AN.tmp" "$BM_OUTBOX/$AN" || AN=""; }}
+        else AN=""; fi
+    fi
     if command -v python3 >/dev/null 2>&1; then
-        python3 -I -c 'import json,sys; a=sys.argv[1:]; d=json.loads(a[4]); d.update(title=a[0], color=a[1], detail=a[2], checkin=a[3], time=a[5]); print(json.dumps(d))' \\
-            "${{1:-}}" "${{2:-}}" "$D" "${{4:-}}" {q("{" + meta + "}")} "$(date +%s)" > "$F.tmp" 2>/dev/null || {{ rm -f "$F.tmp"; return 1; }}
+        python3 -I -c 'import json,sys; a=sys.argv[1:]; d=json.loads(a[4]); d.update(title=a[0], color=a[1], detail=a[2], checkin=a[3], time=a[5]); d.update({{"attach": a[6]}} if a[6] else {{}}); print(json.dumps(d))' \\
+            "${{1:-}}" "${{2:-}}" "$D" "${{4:-}}" {q("{" + meta + "}")} "$(date +%s)" "$AN" > "$F.tmp" 2>/dev/null || {{ rm -f "$F.tmp"; return 1; }}
     else   # (no python3: the title, colour and check-in only)
         local T="${{1:-}}"; T="${{T//[\\"\\\\]/}}"; T=$(printf '%s' "$T" | tr -d '\\000-\\037')
         printf '{{"title":"%s","color":"%s","checkin":"%s","time":"%s",{meta_fb}}}\\n' "$T" "${{2//[^0-9]/}}" \\
@@ -24168,7 +24411,7 @@ bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail]
       + str(os.getgid()) + ' "$F.tmp" 2>/dev/null'
       '   # (your account only: your main group is shared — no ACLs here: your group, as before, never unread)')}
     mv -f "$F.tmp" "$F.json" || return 1
-    find "$BM_OUTBOX" -maxdepth 1 -name '*.json' -type f -mtime +{OUTBOX_KEEP_DAYS} -delete 2>/dev/null
+    find "$BM_OUTBOX" -maxdepth 1 \\( -name '*.json' -o -name '*--20*.txt' \\) -type f -mtime +{OUTBOX_KEEP_DAYS} -delete 2>/dev/null
     return 0
 }}"""
 
@@ -24763,7 +25006,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
     errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok and not force,
                                 source=str(note.get("source") or "backupmanager"),
                                 detail=f"{note.get('job') or host} on {host}", report=rep, webhook=hook or "",
-                                color=color, extras=job_extras(state, job) if job is not None else True, only=only)
+                                color=color, extras=job_extras(state, job) if job is not None else True, only=only,
+                                attach=str(outbox_dir() / os.path.basename(str(note["attach"]))) if note.get("attach") else "")
     if left is not None and rep.get("sent") and errors:
         # (a popup that couldn't show — nobody logged in — isn't tried again later: it'd pop up out of the blue)
         left.extend(sorted({e.split(":", 1)[0] for e in errors} - {"desktop"}))
@@ -42854,7 +43098,9 @@ class BackupManagerApp(App):
 
     def _skipped_reports_menu(self, key: str | None = None) -> None:
         """📄 What backups didn't back up, and why: the reports their runs wrote (newest first)."""
-        reps = skipped_reports(key)
+        live = {f"backrest-{j['name']}" for j in self.state.get("backrest_jobs", [])}
+        reps = [f for f in skipped_reports(key) if f.parent == SKIPPED_DIR or
+                (_SKIP_NAME_RE.match(f.name) or {"key": ""})["key"] in live]   # (a removed plan's: root's to clean up)
         if not reps:
             self._result("📄 Skipped files", True, "Nothing left out: no backup's latest run skipped a file.\n\n"
                          "When a run can't back something up (a file only root may read, a disk read error…), it "
@@ -43732,7 +43978,7 @@ class BackupManagerApp(App):
         t.clear()
         for j in self._cfgbak_jobs():
             st = read_cfgbak_status(j)
-            last = f"{'✅' if st.get('ok') else '⚠️'} {st['time']}" if st.get("time") else "never"
+            last = f"{'✅' if st.get('ok') and not st.get('warned') else '⚠️'} {st['time']}" if st.get("time") else "never"
             rot = []
             if j.get("keep"):
                 rot.append(f"newest {j['keep']}")
@@ -51011,6 +51257,7 @@ class BackupManagerApp(App):
             if kind != "backrest":
                 items.append(("🗂️ Destinations…", lambda: self._hub_goto(r, dests)))
                 items.append(("🧷 .sync markers — check, make or re-establish…", lambda: self._job_markers(kind, job)))
+                items.append(("🔍 What can it read? (permissions check)", lambda: self._access_check(kind, job)))
             if (kind == "restic" and len(restic_repos(job)) > 1) or (kind == "backrest" and job.get("merged_plans")):
                 items.append(("✂️ Split a destination off into its own job…", lambda: self._split_job(kind, job)))
             if kind in ("restic", "borg", "kopia", "backrest"):
@@ -61923,7 +62170,8 @@ class BackupManagerApp(App):
         if job.get("mode") == "bisync":
             items.append(("♻️ Rebuild the two-way baseline…", "btn-bisync-resync"))
             items.append(("🗂 Kept copies — what it didn't throw away (and cleaning old ones)…", "__sync:kept"))
-        items += [("🧷 Its .sync markers (see, check, put back)…", "btn-sync-jobmarkers"),
+        items += [("🔍 What can it read and write? (permissions check)", "__sync:access"),
+                  ("🧷 Its .sync markers (see, check, put back)…", "btn-sync-jobmarkers"),
                   ("🧷 Create this job's missing .sync markers", "btn-sync-markers"),
                   ("📜 View its script", "btn-sync-viewscript"),
                   ("🗑 Remove this job", "btn-del-sync")]
@@ -62155,6 +62403,11 @@ class BackupManagerApp(App):
                 return
             if bid == "__sync:pause":
                 self._sync_pause_toggle()
+                return
+            if bid == "__sync:access":
+                job = self._selected_sync_job()
+                if job:
+                    self._access_check("sync", job)
                 return
             if bid == "__sync:kept":
                 job = self._selected_sync_job()
@@ -63923,6 +64176,8 @@ class BackupManagerApp(App):
     def _job_markers(self, kind: str, job: dict, after_save: bool = False) -> None:
         """Show this job's .sync markers and offer to make / re-establish the ones that block it. after_save:
         only speak up when something's wrong (called right after a job is saved)."""
+        if after_save:
+            self._access_check(kind, job, after_save=True)   # (and what it can't read / write: said now, not at 3 am)
         locs = [loc for loc in job_marker_locations(kind, job)
                 if loc and (shutil.which("rclone") or not is_rclone_remote(loc))]
         if not locs:
@@ -63976,6 +64231,40 @@ class BackupManagerApp(App):
             job = self._table_row(f"{kind}-table", self._engine_jobs(kind))
         if job:
             self._job_markers("sync" if kind == "rsync" else kind, job)
+
+    def _access_check(self, kind: str, job: dict, after_save: bool = False) -> None:
+        """🔍 What a job can and can't read (and, for a sync, write) — asked of the kernel as the job runs, each item
+        explained (owner / group / everyone else) with its fix. after_save: only a short note when something's wrong."""
+        targets = job_access_targets(kind, job)
+        if not targets:
+            if not after_save:
+                self._result("🔍 Permissions check", True, "It runs as root, which reads every file here."
+                             if job.get("trigger") == "cron-root" else "Nothing to check on this computer: its folders "
+                             "are on other computers (their own tools check them).")
+            return
+        if not after_save:
+            self.set_status(f"🔍 Checking what {job_title(kind, job)} can read…")
+
+        def work_() -> None:
+            res = access_scan(targets)
+            text, n = access_report_text(kind, job, res)
+            self.call_from_thread(done, text, n)
+
+        def done(text: str, n: int) -> None:
+            if after_save and n < 0:
+                self.set_status(f"🔍 {job_title(kind, job)}: the permissions check couldn't run now — "
+                                "Enter on the job › 🔍 to try again")
+                return
+            if after_save:
+                if n:
+                    self.notify(f"{n} item(s) it can't {'read or write' if kind == 'sync' else 'read'} — "
+                                "Enter on the job › 🔍 permissions check shows which and why.",
+                                title=f"⚠️ {job_title(kind, job)}", severity="warning", timeout=12)
+                    self.set_status(f"⚠️ {job_title(kind, job)}: {n} item(s) it can't reach — 🔍 permissions check")
+                return
+            self.set_status("")
+            self._show_text(f"🔍 {job_title(kind, job)} — permissions check", text)
+        self.run_worker(work_, thread=True, group="access-check", exclusive=False)
     # ----- 🚀 first-backup guide: what → where → set that place up → which tool → how often → password → summary -----
     # (each step: ❓ Explain opens a short explanation (FB_LEARN), ‹ Back goes one step back; nothing is made until
     # the summary's "Create it")

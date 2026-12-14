@@ -58,10 +58,11 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Files a backup can't read: never silent, a report of what and why, then a way to read them (decided 2026-12-14)
 
-**Status:** the warning level, the skipped-files report and its attachment ship in 2026.12.10.234 for restic, Borg,
-Kopia and tar jobs (plus the file-history fix below). Planned, in this order: the same for imported Backrest plans
-(root, through the 📮 outbox), the config backup, before-backup steps and syncs; a readability check when a job is
-saved; then a way to read root-owned files.
+**Status:** the warning level, the skipped-files report and its attachment shipped in 2026.12.10.234 for restic,
+Borg, Kopia and tar jobs (plus the file-history fix below). 2026.12.10.235: the same for imported Backrest plans (root,
+the report travels with the 📮 outbox note), the config backup and before-backup steps, and the 🔍 permissions check
+(below). Order of the rest, owner-approved 2026-12-14: Backrest "convert" (check first) → a check of a stack's compose
+file → the read-any-file job last.
 
 ### Background
 
@@ -105,6 +106,33 @@ New containers are better run as you (`user:`, PUID/PGID, Podman's `keep-id`): t
 "Rootless" alone doesn't do it: an image that switches to its own user writes files as a sub-uid neither you nor
 root owns. A converter for existing containers is a possible later add-on: one container at a time, old owners saved
 first so it can be undone, typed confirmation.
+
+### The 🔍 permissions check: before a run, not only after (owner, 2026-12-14)
+
+A backup needs to read each file and open (`x`) each folder, every folder on the way from `/` too; a sync also needs to
+write on its other side (both sides for a two-way sync). After a job is saved, and on demand from its menu, the app asks
+the kernel (`find -readable / -executable / -writable`: ACLs and every group count) **as the job runs**, through
+`systemd-run --user`: a group you were added to reaches your background services only after they restart, so the app's
+own window can see more than your timer. Each item is explained by the rule Linux used (owner first, then group, then
+everyone else: it never takes the best of the three, so a file you own with `---rwx---` is closed to you) and the fix
+that fits. It never suggests joining the `docker` group to read files: that group can do anything root can.
+
+### Containers: what makes files root's (tested, 2026-12-14)
+
+Sonarr and Prowlarr (LinuxServer) and hotio's Sonarr with PUID/PGID 1000 wrote nothing as root in their folders. Root's
+files came from around them: Docker making a folder that didn't exist (`-v`, Compose's short syntax, and the long one
+unless `create_host_path: false`); a plain `docker exec`; containers without PUID or `user:`; named volumes (in a
+folder only root may open). A database's folder (its own user, mode 700) is the real exception: those are backed up
+through a dump, not as files.
+
+### Imported Backrest plans: check first, then the least power that works (owner, 2026-12-14)
+
+"Convert to a regular job" runs the permissions check on the plan's folders as you. Everything readable: it becomes a
+normal job that runs as you (no root, no sealed copies; folders under your home are simply read). A few root-owned
+folders: the report names them, and you fix them once (`chown`, typed confirmation) or keep the plan running as root
+for now. Database folders: left out, a dump step instead. Same repository, password and history either way, nothing
+uploaded again; plans that aren't converted keep running exactly as before. The read-any-file job stays planned, for
+data that has to stay root's (`/etc`, named volumes), and comes last.
 
 ### What it means for you
 

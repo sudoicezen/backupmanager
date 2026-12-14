@@ -9,6 +9,7 @@
 BR_SECRET_DIR = Path("/etc/backupmanager/backrest")
 BR_CACHE_DIR = "/var/cache/backupmanager/restic"
 BR_LOG_DIR = Path("/var/log/backupmanager")
+BR_SKIPPED_DIR = BR_LOG_DIR / "skipped"   # 📄 what a plan's run didn't back up (root's copy; yours comes with the alert)
 
 
 def br_unit_base(job: dict) -> str:
@@ -307,7 +308,8 @@ def br_script(job: dict) -> str:
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
 {NET_MOUNTS_BASH}
-{WHY_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}{(chr(10) + SHIELD_BASH) if any(d.get("real_paths") for d in dests) else ""}
+{WHY_BASH}
+{SKIP_REPORT_BASH}{(chr(10) + SNAPVIEW_BASH) if job.get("snap_view") else ""}{(chr(10) + SHIELD_BASH) if any(d.get("real_paths") for d in dests) else ""}
 # a login in a repository address (rest:https://user:PASSWORD@host/…) never goes into a result line or an alert
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
@@ -321,10 +323,10 @@ use_dest() {{   # the repository, password and settings of destination N
 }}
 :   # (rclone configs in your home folder are used through root's own copies — nothing of yours is changed)
 {outbox_bash("backrest", job['name'], "Backrest plan")}
-notify() {{   # notify TITLE COLOR [DETAIL]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
+notify() {{   # notify TITLE COLOR [DETAIL] [REPORT]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
     local C=""
     case "$2" in 3066993) C=ok ;; 15158332) C=fail ;; esac
-    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C"
+    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C" "${{4:-}}"
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
@@ -418,6 +420,7 @@ for D in $(seq 0 $((NDEST - 1))); do
         echo "Some files couldn't be read - the snapshot was still saved."
         UNREAD=$(bm_unreadable "$DLOG")
         [ -n "$UNREAD" ] || UNREAD="some files couldn't be read"
+        cat "$DLOG" >> "$RESD/skipped.log" 2>/dev/null   # (what it couldn't read: the 📄 report below)
         echo "⚠️ $WHERE: $UNREAD${{DONE:+ ($DONE)}}" >> "$RES"
         RES_RC=3   # the snapshot was saved: old ones are still cleaned up below (else the repository only grows)
     elif [ $RC -ne 0 ]; then
@@ -457,7 +460,21 @@ for D in $(seq 0 $((NDEST - 1))); do
   case $DRC in 0) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; 1) FAILED=$((FAILED + 1)) ;;
       *) FAILED=$((FAILED + 1)); echo "❌ destination $((D + 1)): stopped before it finished (exit $DRC)" >> "$RES" ;; esac
 done{view_end}
-ALL=$(cat "$RES"); rm -rf -- "$RESD"
+[ -n "${{BM_PRESTEP_WARN:-}}" ] && {{ echo "⚠️ $BM_PRESTEP_WARN" >> "$RES"; WARNED=1; }}   # (the end isn't ✅)
+ALL=$(cat "$RES")
+SKIPF=""
+if [ -z "$DRY" ] && [ $FAILED -lt $NDEST ]; then   # 📄 what wasn't backed up, and why (paths as the plan sees them)
+    if [ -s "$RESD/skipped.log" ] && bm_skip_report {q(str(BR_SKIPPED_DIR))} {q("backrest-" + job["name"])} \
+            {q("Backrest plan '" + str(job.get("plan_id") or job["name"]) + "' (paths as the plan sees them)")} "$RESD/skipped.log"; then
+        SKIPF="$BM_SKIP_FILE"
+        echo "$BM_SKIP_N item(s) were not backed up - the list, and why: $SKIPF"
+        ALL="$ALL"$'\n'"📄 $BM_SKIP_N item(s) not backed up - the full list and why is attached"
+    elif [ $WARNED = 0 ]; then
+        bm_skip_clear {q(str(BR_SKIPPED_DIR))} {q("backrest-" + job["name"])}
+        rm -f -- "$BM_OUTBOX"/{q("backrest-" + job["name"])}--20[0-9][0-9]-*.txt 2>/dev/null
+    fi
+fi
+rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0
 if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
@@ -472,7 +489,7 @@ if [ "$OFF" -ge "$NDEST" ]; then   # (nothing was backed up: never a ✅ — nor
 fi
 if [ "$NDEST" -gt 1 ]; then N=" ($NDEST destinations)"; else N=""; fi
 if [ $WARNED = 1 ]; then
-    notify "⚠️ Backup finished with warnings$N" 15105570 "$ALL"
+    notify "⚠️ Backup finished with warnings$N" 15105570 "$ALL" "$SKIPF"
 else
     notify "✅ Backup completed$N" 3066993 "$ALL"
 fi

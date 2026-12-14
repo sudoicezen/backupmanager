@@ -1840,6 +1840,7 @@ def test_alert_attaches_the_report_on_discord(tmp_path):
         assert want in args and "discord.invalid" not in args, args
         if attach:
             assert "payload_json=<-" in args and '"title"' in (tmp_path / "i").read_text()
+            assert f"filename={rep.name}\n" in args, args            # (the name as it is: .txt, so Discord shows it)
 
 
 def test_skip_parser_reads_only_the_tools_own_lines(tmp_path):
@@ -1875,3 +1876,137 @@ bm_gate "⚠️ Failed" 15158332 && echo SENT3
     env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path)}
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60).stdout
     assert "SENT1" in out and "SENT2 ✅ Recovered: ⚠️ Completed with Warnings" in out and "SENT3" in out, out
+
+
+def test_permissions_precheck_explains_each_item(tmp_path):
+    """🔍 The precheck asks the kernel what can't be read (and, for a sync, written) and says WHY: your own file whose
+    owner permissions don't allow it (even when the group's would), a folder you can list but not open, someone
+    else's folder; a missing folder; a sync destination you can't write."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    src = tmp_path / "src"
+    (src / "noopen").mkdir(parents=True)
+    (src / "noopen" / "in.txt").write_text("x")
+    (src / "groupwise.txt").write_text("x")
+    (src / "fine.txt").write_text("x")
+    os.chmod(src / "groupwise.txt", 0o070)          # owner: nothing, group: everything — the owner rule wins
+    os.chmod(src / "noopen", 0o644)                 # r but no x: names listable, nothing inside reachable
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    os.chmod(dest, 0o555)
+    try:
+        job = {"name": "home", "sources": [str(src), str(tmp_path / "gone")], "source": str(src)}
+        res = BM.access_scan(BM.job_access_targets("restic", job))
+        text, n = BM.access_report_text("restic", job, res)
+        paths = {i["path"] for i in res["items"]}
+        assert paths == {str(src / "groupwise.txt"), str(src / "noopen")}, res
+        assert str(tmp_path / "gone") in res["missing"] and n == 3
+        assert "owner permissions (---) don't let you read it" in text and "even when the group's would" in text, text
+        assert "chmod u+rx" in text and "fine.txt" not in text
+        sync = {"name": "s", "source": str(src), "dests": [str(dest)], "dest": str(dest), "mode": "oneway"}
+        res = BM.access_scan(BM.job_access_targets("sync", sync))
+        assert any(i["need"] == "write" and i["path"] == str(dest) for i in res["items"]), res
+        if os.path.isdir("/root") and not os.access("/root", os.R_OK):
+            res = BM.access_scan([("r", "/root")])
+            why = BM.access_why(res["items"][0], res["uid"], res["gids"])
+            assert "not the owner" in why[0] and "Docker" in why[1]
+        ok = BM.access_report_text("restic", {"name": "x"}, BM.access_scan([("r", str(src / "fine.txt"))]))
+        assert ok[1] == 0 and "✅" in ok[0]
+    finally:
+        os.chmod(src / "groupwise.txt", 0o644)
+        os.chmod(src / "noopen", 0o755)
+        os.chmod(dest, 0o755)
+
+
+def test_root_jobs_report_travels_with_the_outbox_note(tmp_path, monkeypatch):
+    """An imported Backrest plan runs as root: its 📄 skipped-files report goes with its outbox note (a copy beside it,
+    readable as the note is) and is attached when your backupmanager sends the note on."""
+    box = tmp_path / "outbox"
+    box.mkdir()
+    rep = tmp_path / "backrest-docs--2026-12-14_06-00-00.txt"
+    rep.write_text("report\n")
+    monkeypatch.setattr(BM, "outbox_group_private", lambda: True)   # (your own group: the report may go with it)
+    text = BM.outbox_bash("backrest", "docs", "Backrest plan").replace(BM.shlex.quote(str(BM.outbox_dir())),
+                                                                       BM.shlex.quote(str(box)))
+    r = subprocess.run(["bash", "-c", text + f'\nbm_outbox "⚠️ warned" 15105570 "detail" "" {BM.shlex.quote(str(rep))}'],
+                       capture_output=True, text=True, timeout=30)
+    import json
+    notes = list(box.glob("*.json"))
+    assert r.returncode == 0 and len(notes) == 1, r.stderr
+    note = json.loads(notes[0].read_text())
+    assert note["attach"] == rep.name and (box / rep.name).read_text() == "report\n"
+    assert (box / rep.name).stat().st_mode & 0o777 == 0o640
+    sent = {}
+    monkeypatch.setattr(BM, "outbox_dir", lambda: box)
+    monkeypatch.setattr(BM, "OUTBOX_BASE", tmp_path)          # (root's outbox lives under it)
+    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: sent.update(k) or [])
+    BM.deliver_outbox_note({"notify": {}}, note)
+    assert sent.get("attach") == str(box / rep.name) and BM.report_attachment(sent["attach"])
+    # the plan's script makes the report and hands it on
+    job = {"name": "docs", "plan_id": "docs", "uri": str(tmp_path / "repo"), "env": {}, "rclone_conf": "",
+           "paths": [str(tmp_path / "d")], "maps": [], "tags": ["plan:docs"], "excludes": [], "iexcludes": [],
+           "flags": [], "repo_flags": [], "retention": {}, "host": "backrest", "webhook": ""}
+    s = BM.br_script(job)
+    assert "bm_skip_report /var/log/backupmanager/skipped backrest-docs" in s and '"$ALL" "$SKIPF"' in s
+
+
+def test_a_failed_dump_step_makes_the_run_a_warning(home):
+    """A before-backup step (a database dump) that fails without "strict": the backup goes ahead, but the run ends
+    ⚠️ "with warnings" — never a ✅ for a backup that may lack the dump."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    tmp_path, src, pw = home
+    job = _job(tmp_path, src, pw, repo=str(tmp_path / "repo"))
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    BM.generate_restic_backup_files(job, st)
+    hook = BM.HOOKS_DIR / "restic-backup-home.pre.sh"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text("#!/bin/bash\necho 'pg_dump: connection refused' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    try:
+        _run(BM.SCRIPTS_DIR / "restic-backup-home.sh")
+        log = max(BM.job_log_files("restic", job), key=lambda p: p.stat().st_mtime).read_text()
+        assert "with warnings" in log and "before-backup step failed" in log, log[-1500:]
+        assert BM.last_backup_results("restic", job)["warned"] is True
+    finally:
+        hook.unlink()
+
+
+def test_scheduled_config_backup_says_when_it_left_files_out(tmp_path, monkeypatch):
+    """A scheduled config backup that couldn't read some files (root-only, no cached sudo on a timer) delivers what it
+    has, but says so as a ⚠️ naming them — it used to be a quiet "ok", and the restore kit lacked them."""
+    out = tmp_path / "kit.tar"
+    out.write_text("x")
+    monkeypatch.setattr(BM, "build_config_archive", lambda *a, **k: (
+        True, "12 file(s), 1 unreadable and skipped:\n   ⚠️ /etc/fstab — Permission denied", out, "kit.tar"))
+    monkeypatch.setattr(BM, "collect_config_files", lambda st: [])
+    posted = []
+    monkeypatch.setattr(BM, "_post_discord", lambda hook, title, text, ok: posted.append((title, text)))
+    monkeypatch.setattr(BM, "CFGBAK_STATUS_DIR", tmp_path / "status")
+    ok, lines = BM.run_config_backup_job({"name": "kit", "dests": []}, {"notify": {}}, log=lambda m: None)
+    import json
+    st = json.loads((tmp_path / "status" / "kit.json").read_text())
+    assert ok is True and st["ok"] is True and st["warned"] is True
+    assert posted and "left out" in posted[0][0] and "/etc/fstab" in posted[0][1]
+
+
+def test_permissions_precheck_never_gives_a_false_all_clear(tmp_path, monkeypatch):
+    """A check that couldn't run (timed out, no output) is never "✅ everything is readable"; a sync root runs isn't
+    checked as you; a read-only FILE in a writable folder doesn't fail a sync (it writes a new copy and renames it)."""
+    def boom(*a, **k):
+        raise BM.subprocess.TimeoutExpired("find", 1)
+    monkeypatch.setattr(BM.subprocess, "run", boom)
+    res = BM.access_scan([("r", str(tmp_path))])
+    text, n = BM.access_report_text("restic", {"name": "x"}, res)
+    assert n == -1 and "✅" not in text and "couldn't be done" in text
+    monkeypatch.undo()
+    assert BM.job_access_targets("sync", {"source": "/srv/a", "dest": "/srv/b", "trigger": "cron-root"}) == []
+    d = tmp_path / "dest"
+    d.mkdir()
+    (d / "ro.txt").write_text("x")
+    os.chmod(d / "ro.txt", 0o444)
+    try:
+        res = BM.access_scan([("w", str(d))])
+        assert res["items"] == [] and not res["error"], res
+    finally:
+        os.chmod(d / "ro.txt", 0o644)

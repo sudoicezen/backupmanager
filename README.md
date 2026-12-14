@@ -329,6 +329,25 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.235
+
+**🔍 Know before it runs what a job can't read**, and no more quiet gaps in root jobs, the config backup or dumps.
+- **A permissions check for every backup and sync.** Right after you save a job, and any time from its menu
+  ("🔍 What can it read?"), the app lists what the job won't be able to read (or, for a sync, write), checked the way
+  your scheduled jobs run, and says why for each item in plain words: whether you're the owner, in its group, or
+  neither, and which of the three rules Linux used (it never takes the best one: a file you own with `---rwx---` is
+  closed to you). Each comes with the fix that fits. A group you were just added to that your timers don't have yet is
+  spotted too. It never suggests joining the `docker` group to read files: that group can do anything root can.
+- **Imported Backrest plans** (they run as root) now send the 📄 skipped-files report too: it travels with the plan's
+  ⚠️ alert through the outbox; root keeps its own copy in `/var/log/backupmanager/skipped`. Logs › 📄 Skipped Files
+  lists both.
+- **A failed before-backup step** (a database dump) still lets the backup run, but the run now ends ⚠️ instead of ✅:
+  that backup may not hold the dump.
+- **The scheduled config backup** says when it couldn't read some files (root-only ones on a timer), naming them,
+  instead of a quiet "ok": the restore kit would have lacked them.
+- Fix: the report attached on Discord was named `….txt_`, so Discord didn't show it as text. It's `….txt` now.
+- Settings format 35: existing jobs are asked once to have their files rewritten.
+
 ### 2026.12.10.234
 
 **Backups no longer leave files out quietly.**
@@ -394,23 +413,6 @@ syncs and replications:
   yet.
 - Why this way and not a time limit: [docs/DECISIONS.md](docs/DECISIONS.md). Borg, Kopia and tar backups get it next.
 - Settings format 33: your job files are written again once, so existing jobs get the watchdog.
-
-### 2026.12.10.230
-
-The power-cut test again, this time with scheduled syncs on systemd timers (2026.12.10.229): the timer syncs, as you and
-as root, ran their missed run 18–20 seconds after the restart, the cron ones didn't (as expected), interrupted syncs
-showed "⏹ stopped before it finished", and nothing was lost. Imported Backrest plans now remove the lock left by the
-power cut at their next run and clean up as usual. One gap was left:
-- **Your own restic backups waited 10 minutes to remove old snapshots after a power cut** when root's Backrest plans
-  were running at the same moment (they all start together after a restart). The leftover-lock check refused while
-  another user's restic ran, even for a lock made before the restart. Now only another user's restic that started
-  in the last 2 minutes holds it back (one running longer already holds its own lock, which is seen and left alone),
-  and the check runs again right before removing old snapshots, so the clean-up goes ahead instead of waiting.
-- **Safer in three rare cases** (from the review): a lock whose process is still a running restic is never removed,
-  whatever the clock says (a clock that jumps forward at start-up, a paused virtual machine); a lock renewed in the
-  last ~6 minutes is left alone (a second computer with the same name sharing the repository could still be using it);
-  and the list of locks must be the same right before the unlock, so a run that started meanwhile keeps its lock.
-- Settings format 32: your job files are written again once, so existing backups get this.
 <!-- recent-changes:end -->
 
 ## License

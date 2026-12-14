@@ -35,13 +35,22 @@ def outbox_bash(kind: str, name: str, source: str, checkin_name: str = "") -> st
     meta = json.dumps({"kind": kind, "job": name, "source": source, "name": checkin_name or name})[1:-1]
     meta_fb = meta.replace("'", "").replace("%", "").replace("\\", "")      # (inside a printf format below)
     return f"""BM_OUTBOX={q(str(outbox_dir()))}   # notes for your backupmanager (it sends them on as you)
-bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail]
+bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail] [REPORT] — REPORT: a 📄 skipped-files report, sent with it
     [[ -d "$BM_OUTBOX" && ! -L "$BM_OUTBOX" ]] || return 1   # (no outbox yet: not handed over)
-    local F="$BM_OUTBOX/$(date +%s%N)-$$-$RANDOM" D
+    local F="$BM_OUTBOX/$(date +%s%N)-$$-$RANDOM" D AN=""
     D=$(printf '%s' "${{3:-}}" | tail -c 4000)
+    if [[ -n "${{5:-}}" && -f "$5" && ! -L "$5" ]]; then   # (a copy beside the note, readable as the note is)
+        AN=$(basename -- "$5"); AN=$(printf '%s' "$AN" | tr -c 'A-Za-z0-9._@-' '_')
+        if cp -- "$5" "$BM_OUTBOX/.$AN.tmp" 2>/dev/null; then
+            # (it names files: your account only — where neither your own group nor an ACL can do that, not sent)
+            {('chgrp ' + str(os.getgid()) + ' "$BM_OUTBOX/.$AN.tmp" 2>/dev/null; chmod 640 "$BM_OUTBOX/.$AN.tmp" 2>/dev/null') if outbox_group_private() else
+             ('chmod 640 "$BM_OUTBOX/.$AN.tmp" 2>/dev/null; setfacl -m u:' + str(os.getuid()) + ':r "$BM_OUTBOX/.$AN.tmp" 2>/dev/null || { rm -f "$BM_OUTBOX/.$AN.tmp"; AN=""; }')}
+            [[ -n "$AN" ]] && {{ mv -f "$BM_OUTBOX/.$AN.tmp" "$BM_OUTBOX/$AN" || AN=""; }}
+        else AN=""; fi
+    fi
     if command -v python3 >/dev/null 2>&1; then
-        python3 -I -c 'import json,sys; a=sys.argv[1:]; d=json.loads(a[4]); d.update(title=a[0], color=a[1], detail=a[2], checkin=a[3], time=a[5]); print(json.dumps(d))' \\
-            "${{1:-}}" "${{2:-}}" "$D" "${{4:-}}" {q("{" + meta + "}")} "$(date +%s)" > "$F.tmp" 2>/dev/null || {{ rm -f "$F.tmp"; return 1; }}
+        python3 -I -c 'import json,sys; a=sys.argv[1:]; d=json.loads(a[4]); d.update(title=a[0], color=a[1], detail=a[2], checkin=a[3], time=a[5]); d.update({{"attach": a[6]}} if a[6] else {{}}); print(json.dumps(d))' \\
+            "${{1:-}}" "${{2:-}}" "$D" "${{4:-}}" {q("{" + meta + "}")} "$(date +%s)" "$AN" > "$F.tmp" 2>/dev/null || {{ rm -f "$F.tmp"; return 1; }}
     else   # (no python3: the title, colour and check-in only)
         local T="${{1:-}}"; T="${{T//[\\"\\\\]/}}"; T=$(printf '%s' "$T" | tr -d '\\000-\\037')
         printf '{{"title":"%s","color":"%s","checkin":"%s","time":"%s",{meta_fb}}}\\n' "$T" "${{2//[^0-9]/}}" \\
@@ -52,7 +61,7 @@ bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail]
       + str(os.getgid()) + ' "$F.tmp" 2>/dev/null'
       '   # (your account only: your main group is shared — no ACLs here: your group, as before, never unread)')}
     mv -f "$F.tmp" "$F.json" || return 1
-    find "$BM_OUTBOX" -maxdepth 1 -name '*.json' -type f -mtime +{OUTBOX_KEEP_DAYS} -delete 2>/dev/null
+    find "$BM_OUTBOX" -maxdepth 1 \\( -name '*.json' -o -name '*--20*.txt' \\) -type f -mtime +{OUTBOX_KEEP_DAYS} -delete 2>/dev/null
     return 0
 }}"""
 

@@ -558,6 +558,7 @@ done
 # noticed again)
 (( ${{#FAILED_REPOS[@]}} == 0 )) && rm -f "${{PASS_FILE:-/nonexistent}}.changed" 2>/dev/null
 
+[[ -n "${{BM_PRESTEP_WARN:-}}" ]] && NOTES+=$'\n'"⚠️ $BM_PRESTEP_WARN"   # (its own ⚠️ went out too; the end isn't ✅)
 # what wasn't backed up, and why: a report, attached to the alert (a run that skipped nothing: this job's reports go)
 if (( ${{#OK_REPOS[@]}} > 0 )); then
     if bm_skip_report "$SKIP_DIR" "$SKIP_KEY" "$SKIP_WHAT" "$RUN_LOG" "$RUN_SEG"; then

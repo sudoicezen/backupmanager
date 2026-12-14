@@ -3371,9 +3371,26 @@ async def test_guided_setup_on_first_start(bm):
             app.state["plugins_enabled"] = ["restic"]          # (asked once: a later start changes nothing)
             app._plugins_startup()
             assert "uptime" not in app.state["plugins_enabled"]
+    # 2026.12.10.244: the remote health monitor is its own add-on (it was a tab of the SSH plugin) — hosts opted in →
+    # kept on; none → off (the SSH tab offers to turn it on)
+    for hosts, want in ((["me@nas:22"], True), ([], False)):
+        st = bm.load_state()
+        st["plugins_known"] = [p for p in bm.PLUGINS if p != "health"]
+        st["plugins_enabled"] = ["restic", "ssh"]
+        st["modules_enabled"] = []
+        st["monitors"] = []
+        st["health"] = {"hosts": hosts, "interval": 10, "auto": True}
+        bm.save_state(st)
+        app = bm.BackupManagerApp()
+        async with app.run_test(size=(220, 70)) as pilot:
+            await pilot.pause(0.5)
+            assert ("health" in app.state["plugins_enabled"]) is want, app.state["plugins_enabled"]
+            assert ("remotehealth" in app.state["modules_enabled"]) is want
+            assert "ssh" in app.state["plugins_enabled"] and "health" in app.state["plugins_known"]
     st = bm.load_state()
     st["backrest_jobs"] = []
     st["monitors"] = []
+    st["health"] = {"hosts": [], "interval": 10, "auto": True}
     bm.save_state(st)
     bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
 

@@ -39,7 +39,7 @@ def load_bm():
     sys.modules["bm_under_test"] = mod
     sys.argv = ["backupmanager.py"]
     spec.loader.exec_module(mod)
-    for mid in ("vmlab", "wireguard", "firewall", "sharing", "backrestimport", "uptime"):                 # built modules (modules/<name>.py): the lab & rehearsal, WireGuard
+    for mid in ("vmlab", "wireguard", "firewall", "sharing", "backrestimport", "uptime", "remotehealth"):                 # built modules (modules/<name>.py): the lab & rehearsal, WireGuard
         ok, why = mod.load_namespace_module(mid)
         assert ok, why
     return mod

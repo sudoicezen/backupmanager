@@ -79,6 +79,11 @@ MODULE_INDEX: dict[str, dict] = {
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
+    "remotehealth": {"title": "Remote health monitor", "file": "remotehealth.py",
+                     "sha256": "b4636326e792e6a55e97789a9bdab0631f47d3d9f6365a2cac7ec5baab53768c", "requires": [],
+                     "view": "", "kind": "namespace", "plugins": ["health"],
+                     "about": "Live CPU, memory, disk, network and GPU use of your other computers over SSH, while its "
+                              "page is open. Nothing is installed on them; nothing runs in the background."},
     "uptime": {"title": "Uptime monitor", "file": "uptime.py",
                "sha256": "3ae05dd0fd0e6c09b324176e63238d1057bf49a25c5d2a6e44e1a51037e00b4e", "requires": [], "view": "",
                "kind": "namespace", "plugins": ["uptime"],

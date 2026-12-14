@@ -17,8 +17,8 @@ to run or restore their backups.
   `python3 tools/build.py --check` → CI fails if they differ. **Always commit src/, backupmanager.py and modules/.**
 - **Built modules:** pieces after `@module <name> …` in `src/PARTS` go into `modules/<name>.py`. Today: `vmlab`
   (lib 44–47 rehearsal pieces: cloud images, VM storage, rehearsal, gateway + app/18_rehearsal) `wireguard` (lib/07 + app/23_wireguard; the page
-  layout is in app/22, remote health stays core in app/23_remote_health) and `firewall` (lib/11b + app/22b; the
-  shared helpers — settings file, systemctl, clipboard — stay core in lib/11) and `backrestimport` (lib/10b + app/08b: the Backrest importer; imported plans run without it) and `uptime` (lib/32b + app/17b: the checks, their every-minute timer and the status web server; what's read — monitor_rows, everything_report, status_data, anomaly alerts — stays core in lib/32; `--watch` without it → `watch_module_missing`, never a download) and `sharing` (lib/11c + app/26b: Samba shares / NFS exports from
+  layout is in app/22) and `firewall` (lib/11b + app/22b; the
+  shared helpers — settings file, systemctl, clipboard — stay core in lib/11) and `backrestimport` (lib/10b + app/08b: the Backrest importer; imported plans run without it) and `remotehealth` (lib/08b + app/23b: the live SSH health dashboard, plugin `health`; the fleet look and `_health_all_hosts` stay core) and `uptime` (lib/32b + app/17b: the checks, their every-minute timer and the status web server; what's read — monitor_rows, everything_report, status_data, anomaly alerts — stays core in lib/32; `--watch` without it → `watch_module_missing`, never a download) and `sharing` (lib/11c + app/26b: Samba shares / NFS exports from
   this computer; mounting other computers' shares (fstab page) and Syncthing stay core). They're "namespace" modules: exec'd in the main
   script's globals after the SHA-256 check (`load_namespace_module`), their app/ methods copied onto
   BackupManagerApp. Page *layouts* stay in core (`src/app/00_app_core.py`; WireGuard's and the firewall's in

@@ -6,7 +6,7 @@ lib/03_distros.py	# --- LINUX DISTRIBUTIONS: Debian/Ubuntu, Fedora, RHEL/Rocky/A
 lib/04_tool_updates.py	# --- TOOL UPDATES: installed vs distro repo vs upstream, with upgrade warnings ---
 lib/05_network_shares.py	# --- NETWORK SHARES: fstab editing, SMB/NFS client mounts, Samba shares, NFS exports ---
 lib/06_disks.py	# --- DISKS & DEVICES: stable device paths, boot/home protection, partitioning ---
-lib/08_remote_health.py	# --- REMOTE HEALTH MONITOR (CPU, memory, disks, network, GPU over SSH) ---
+lib/08_remote_health.py	# --- 🛰 YOUR OTHER COMPUTERS' BACKUP TIMERS over SSH (for the recovery scorecard; the live health dashboard is an add-on) ---
 lib/09_rclone_config.py	# --- RCLONE CONFIG SCREENS (built from `rclone config providers`) ---
 lib/10_backrest.py	# --- BACKREST → RESTIC MIGRATION ---
 lib/11_firewall.py	# --- SHARED HELPERS: settings file, systemctl, clipboard, (the firewall page and Samba/NFS sharing are modules) ---
@@ -76,7 +76,6 @@ app/19_doctor_activity_deleted.py	    # ----- 📄 What each job made · ✋ han
 app/20_plugins_repo_maintenance.py	    # ----- plugins -----
 app/21_page_actions.py	    # ----- page actions -----
 app/22_ssh_firewall.py	    # --- WIREGUARD & REMOTE HEALTH MONITOR (pages) ---
-app/23_remote_health.py	    # ----- Remote health monitor -----
 app/24_disks.py	    # --- DISKS & PARTITIONS, local mounts, OWNERSHIP & PERMISSIONS ---
 app/25_zfs_btrfs_mounts_permissions.py	    # ----- ZFS -----
 app/26_fstab_smb_nfs.py	    # ---------------- fstab page ----------------
@@ -119,3 +118,6 @@ app/08b_backrest_import.py	    # ----- 📥 Backrest importer (the backrestimpor
 @module uptime the uptime monitor (every-minute checks of containers, VMs, services, hosts, web pages) and its status web page
 lib/32b_uptime_monitor.py	# --- 🚦 UPTIME MONITOR (add-on): the every-minute checks, their timer, and the opt-in status web page ---
 app/17b_uptime_monitor.py	    # ----- 🚦 Uptime Monitor -----
+@module remotehealth the remote health monitor (live CPU, memory, disks, network, GPU of other computers over SSH)
+lib/08b_remote_health.py	# --- 📈 REMOTE HEALTH MONITOR (add-on): live CPU, memory, disks, network and GPU of your other computers over SSH ---
+app/23b_remote_health.py	    # ----- 📈 Remote health monitor (the remotehealth add-on) -----

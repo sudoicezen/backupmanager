@@ -84,7 +84,7 @@
             self._tu_show_notes()
         elif event.data_table.id == "remotes-table":
             self._show_remote_usage()
-        elif event.data_table.id == "health-table":
+        elif event.data_table.id == "health-table" and "remotehealth" in NS_LOADED:
             self._health_detail()
 
     def _result(self, title: str, ok: bool, text: str) -> None:

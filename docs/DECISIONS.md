@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [The remote health monitor is its own add-on; its SSH tab stays, offering it (decided 2026-12-14)](#the-remote-health-monitor-is-its-own-add-on-its-ssh-tab-stays-offering-it-decided-2026-12-14)
 - [The uptime monitor is an add-on; its timer never downloads, and is never silent when it can't run (decided 2026-12-14)](#the-uptime-monitor-is-an-add-on-its-timer-never-downloads-and-is-never-silent-when-it-cant-run-decided-2026-12-14)
 - [The practice lab is retired: its VMs removed on request, its folder only listed (decided 2026-12-14)](#the-practice-lab-is-retired-its-vms-removed-on-request-its-folder-only-listed-decided-2026-12-14)
 - [Syncs root runs get ProtectHome= (decided 2026-12-14)](#syncs-root-runs-get-protecthome-decided-2026-12-14)
@@ -59,6 +60,27 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## The remote health monitor is its own add-on; its SSH tab stays, offering it (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.244.
+
+The trim listed the remote health monitor as an add-on. It was a tab of the SSH plugin (core: remote logins protect
+backups), so it became its own plugin, `health`, with the module `remotehealth`.
+
+### What was chosen
+
+- **Moved:** the live probe (`HEALTH_PROBE`, `fetch_health`, its parser) and the page's methods. **Stayed core:** the
+  look at your other computers' backup timers (`fetch_fleet`, used by the recovery scorecard) and the list of hosts
+  (`_health_all_hosts`, which the scorecard uses too).
+- **The tab stays on the SSH page** even when the add-on is off; opening it offers to turn it on. Hiding the tab was
+  rejected: the SSH page builds its tab bar once, and a tab that comes and goes with a plugin is harder to find than
+  one that explains itself. It's already one level deeper than the menu, as the trim asks.
+- **Existing setups:** hosts opted in → kept on, file fetched, a note (the same rule as the Backrest importer). None →
+  off.
+- No timer or service is involved (it only polls while its page is open), so nothing can stop silently.
+
+---
 
 ## The uptime monitor is an add-on; its timer never downloads, and is never silent when it can't run (decided 2026-12-14)
 
@@ -952,8 +974,8 @@ When the move happens.
 ## The trim: a feature freeze, a short home page, add-ons and retirements (decided 2026-12-11)
 
 **Status:** decided. Done so far: the freeze and this plan written down, "Back Up Someone Else Here" retired
-(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242), the uptime monitor an add-on (2026.12.10.243). Planned:
-the rest of the areas below.
+(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242), the uptime monitor an add-on (2026.12.10.243), the remote health monitor an add-on (2026.12.10.244).
+Planned: the rest of the areas below.
 
 ### Background
 

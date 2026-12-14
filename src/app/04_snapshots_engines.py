@@ -254,7 +254,8 @@
         elif view_id == "view-scp":
             self.refresh_scp_page()
         elif view_id == "view-health":
-            self._health_opened()
+            if self._ns_page_ready(view_id):
+                self._health_opened()
         elif view_id == "view-disks":
             self.refresh_disks_page()
         elif view_id == "view-perms":

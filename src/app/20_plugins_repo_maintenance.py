@@ -21,7 +21,8 @@
                 if pid not in self.state.setdefault("plugins_enabled", []):
                     self.state["plugins_enabled"].append(pid)
         # (built in before, an add-on now: whoever uses it keeps it on — downloaded quietly — with a one-time note)
-        kept = [pid for pid, used in (("backrestimport", bool(self.state.get("backrest_jobs"))),)
+        kept = [pid for pid, used in (("backrestimport", bool(self.state.get("backrest_jobs"))),
+                                      ("health", bool((self.state.get("health") or {}).get("hosts"))))
                 if pid not in known and used]
         for pid in PLUGINS:
             if pid not in known:

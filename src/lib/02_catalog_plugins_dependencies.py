@@ -155,9 +155,12 @@ PLUGINS: dict[str, dict] = {
     "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"],
                "module": "sharing",
                "group": "💽 Storage", "goal": "Share folders on my network (Samba / NFS)"},
-    "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
-            "views": ["view-ssh", "view-ssh-connect", "view-scp", "view-health"], "sense": False,
-            "group": "🌐 Network & remote", "goal": "Other machines over SSH: keys, sessions, file copies, health"},
+    "ssh": {"title": "SSH: keys, hosts, sessions & file copies", "tools": ["ssh"],
+            "views": ["view-ssh", "view-ssh-connect", "view-scp"], "sense": False,
+            "group": "🌐 Network & remote", "goal": "Other machines over SSH: keys, sessions, file copies"},
+    "health": {"title": "Remote health monitor (live CPU, memory, disks over SSH)", "tools": [], "views": ["view-health"],
+               "module": "remotehealth", "sense": False,
+               "group": "🌐 Network & remote", "goal": "Watch my other machines' CPU, memory, disks and network live"},
     "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"], "module": "wireguard",
                   "group": "🌐 Network & remote", "goal": "WireGuard VPN tunnels"},
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw", "firewall-cmd"], "views": ["view-firewall"],
@@ -211,6 +214,8 @@ def plugins_in_use(state: dict) -> set[str]:
         used.add(j.get("engine", "borg"))
     if state.get("clonezilla_locations"):
         used.add("clonezilla")
+    if (state.get("health") or {}).get("hosts"):
+        used.add("health")
     if state.get("ssh_hosts") or (state.get("health") or {}).get("hosts"):
         used.add("ssh")
     if state.get("wg_tunnels"):

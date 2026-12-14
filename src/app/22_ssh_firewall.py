@@ -69,17 +69,36 @@
             yield self._ssh_tabbar("view-health")
             yield Label("Live CPU, memory, disk, network and GPU use of the hosts you opt in. Refreshes while this "
                         "page is open; nothing is installed on the hosts.", classes="hint")
-            with Horizontal(classes="toolbar"):
+            yield from self._ns_install_note("health")
+            with Horizontal(classes="toolbar ns-needs"):
                 yield Button("✅ Choose Hosts to Monitor…", variant="success", id="btn-health-hosts")
                 yield Button("🔄 Refresh Now", variant="primary", id="btn-health-refresh")
                 yield Checkbox("Auto-refresh", value=True, id="health-auto")
                 yield Label("every", classes="inline-chk")
                 yield Select([("5 s", 5), ("10 s", 10), ("30 s", 30), ("60 s", 60)], value=10, allow_blank=False,
                              id="health-interval")
-            yield DataTable(id="health-table")
-            yield TextArea("", id="health-detail", read_only=True)
+            yield DataTable(id="health-table", classes="ns-needs")
+            yield TextArea("", id="health-detail", read_only=True, classes="ns-needs")
 
     # ----- SSH tabs + 📁 scp -----
+    def _health_all_hosts(self) -> list[tuple[str, str, dict | None]]:
+        """(key, label, host or None for this computer): this computer and your SSH hosts (the health monitor
+        add-on and the recovery scorecard's look at your other computers)."""
+        # (looked up once: with no SSH hosts the list stays empty — rebuilding the SSH page, and its rclone call,
+        # every second on the screen's own thread made the Health page stutter)
+        if not getattr(self, "sshc_hosts", None) and not getattr(self, "_health_hosts_looked", False):
+            try:
+                self.refresh_ssh_connect()
+                self._health_hosts_looked = True     # (only once it worked: a failed look is tried again)
+            except Exception:
+                pass
+        out: list[tuple[str, str, dict | None]] = [("__local__", f"💻 This computer ({socket.gethostname()})", None)]
+        for h in getattr(self, "sshc_hosts", []):
+            if h.get("host"):
+                out.append((self._remote_key(h), h.get("alias") or
+                            (f"{h['user']}@{h['host']}" if h.get("user") else h["host"]), h))
+        return out
+
     def _ssh_tabbar(self, current: str) -> Horizontal:
         return Horizontal(*[Button(lbl, id=f"btn-sshtab-{v}" if current else f"btn-sshtab-{v}-scp",
                                    variant="primary" if v == current else "default")

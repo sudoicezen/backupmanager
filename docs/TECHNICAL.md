@@ -137,7 +137,7 @@ The [README](../README.md) is the place to start; this page is for the technical
 **WireGuard & monitoring** (SSH / Security)
 - WireGuard tunnels (server or client), devices with QR codes, deploy to SSH hosts, and routing by network or
   by Linux user with a kill switch.
-- Remote Health Monitor for opted-in hosts: CPU, memory, disks, network, GPU, temperature.
+- Remote Health Monitor (an add-on) for opted-in hosts: CPU, memory, disks, network, GPU, temperature.
 
 **Disks, mounts & permissions** (Filesystems & Volumes)
 - Disks & Partitions: partition tables, partitions, formatting, wiping and mounting for disks, USB drives and

@@ -1644,7 +1644,7 @@ class BackupManagerApp(App):
         self.module_row_menus["btrfs-subvols-table"] = self._bsv_row_menu
         self.module_row_menus["srv-table"] = self._srv_row_menu
         self.module_row_menus["st-table"] = self._st_row_menu
-        self.module_row_menus["health-table"] = self._health_row_menu
+        self.module_row_menus["health-table"] = lambda: self._health_row_menu() if "remotehealth" in NS_LOADED else []
         self.module_row_menus["wg-peers-table"] = lambda: self._wg_peer_row_menu() if "wireguard" in NS_LOADED else []
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
         rt = self.query_one("#remotes-table", DataTable)

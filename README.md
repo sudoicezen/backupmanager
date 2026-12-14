@@ -334,6 +334,16 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.244
+
+**The trim, part 4: the remote health monitor is an add-on** (live CPU, memory, disks and network of your other
+computers: useful, but it isn't backups).
+- **If you picked hosts to watch,** it stays on: its checked file is fetched once at the next start, with a note.
+- **If you never did,** the 📈 Health Monitor tab under SSH stays where it is and offers to turn the add-on on when you
+  open it.
+- Nothing ran in the background before, and nothing does now: it only looks while its page is open. The SSH pages
+  (keys, hosts, sessions, file copies) and the recovery scorecard's look at your other computers' backups stay core.
+
 ### 2026.12.10.243
 
 **The trim, part 3: the uptime monitor is an add-on** (as decided in the trim: it watches other things, not your
@@ -388,28 +398,6 @@ anything up, and its throw-away VMs were a lot to keep safe). It may carry on in
 - Tested for real in a throw-away VM: a mirror, a two-way sync and rsync with the home folders hidden; the read-only
   one copies your folder and can't write to it.
 - Settings format 40: existing jobs are asked once to have their files rewritten (root syncs pick up the wall).
-
-### 2026.12.10.239
-
-**The last quiet gaps: syncs, Syncthing and Proxmox Backup Server.**
-- **A sync that can't read a file now says which and why.** It fails as before, but the alert names the real cause
-  ("N items in Path 1 couldn't be read", not a vague "not allowed to read or write there", which sounded like the
-  destination) with the 📄 list attached, as backups do, and under Logs › 📄 Skipped Files; a run that reads
-  everything clears it. An rclone mirror that hits such a file also says it removed nothing at the destination that
-  run (rclone's own safety), so deleted files piling up there are no longer a mystery.
-- **Syncthing folders with files that don't sync now show it:** ⚠️ on the 🔄 Syncthing page (and a row in the
-  Doctor), and Enter on the folder › "What didn't sync, and why" lists each file with Syncthing's own reason (a file
-  only root may read, a name the other system doesn't allow…). Read from Syncthing on this computer; nothing changes
-  in its settings.
-- **Proxmox Backup Server jobs back up disks mounted inside your folders.** Its client never crosses into another
-  filesystem by itself, so such a disk was skipped without a word. Local disks are now included (as restic jobs do);
-  network and cloud mounts stay out, and the run's log names them.
-- **Borg, Kopia and tar jobs get the stuck-job watchdog** restic jobs and syncs already have: a step where nothing is
-  read or computed for 30 minutes (a hung network share or disk) is stopped and the run reports it, instead of
-  hanging until the next one. A long backup that's moving is never touched. A stopped tar run now says a step was
-  stopped, not "is the destination full?".
-- Settings format 39: existing jobs are asked once to have their files rewritten (syncs pick up the report);
-  PBS scripts are written again when the job is saved.
 <!-- recent-changes:end -->
 
 ## License

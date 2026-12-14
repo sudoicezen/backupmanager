@@ -4,6 +4,16 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.244
+
+**The trim, part 4: the remote health monitor is an add-on** (live CPU, memory, disks and network of your other
+computers: useful, but it isn't backups).
+- **If you picked hosts to watch,** it stays on: its checked file is fetched once at the next start, with a note.
+- **If you never did,** the 📈 Health Monitor tab under SSH stays where it is and offers to turn the add-on on when you
+  open it.
+- Nothing ran in the background before, and nothing does now: it only looks while its page is open. The SSH pages
+  (keys, hosts, sessions, file copies) and the recovery scorecard's look at your other computers' backups stay core.
+
 ### 2026.12.10.243
 
 **The trim, part 3: the uptime monitor is an add-on** (as decided in the trim: it watches other things, not your

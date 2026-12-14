@@ -1,27 +1,10 @@
-    # ----- Remote health monitor -----
+    # ----- 📈 Remote health monitor (the remotehealth add-on) -----
     def _health_cfg(self) -> dict:
         cfg = self.state.setdefault("health", {})
         cfg.setdefault("hosts", [])
         cfg.setdefault("interval", 10)
         cfg.setdefault("auto", True)
         return cfg
-
-    def _health_all_hosts(self) -> list[tuple[str, str, dict | None]]:
-        """(key, label, host or None for this computer)."""
-        # (looked up once: with no SSH hosts the list stays empty — rebuilding the SSH page, and its rclone call,
-        # every second on the screen's own thread made the Health page stutter)
-        if not getattr(self, "sshc_hosts", None) and not getattr(self, "_health_hosts_looked", False):
-            try:
-                self.refresh_ssh_connect()
-                self._health_hosts_looked = True     # (only once it worked: a failed look is tried again)
-            except Exception:
-                pass
-        out: list[tuple[str, str, dict | None]] = [("__local__", f"💻 This computer ({socket.gethostname()})", None)]
-        for h in getattr(self, "sshc_hosts", []):
-            if h.get("host"):
-                out.append((self._remote_key(h), h.get("alias") or
-                            (f"{h['user']}@{h['host']}" if h.get("user") else h["host"]), h))
-        return out
 
     def _health_opened(self) -> None:
         cfg = self._health_cfg()

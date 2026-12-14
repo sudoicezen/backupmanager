@@ -251,7 +251,11 @@
         res.pop("_previewed", None)
         create_marker = res.pop("create_marker", False)
         trigger = res["trigger"]
-        need = {"realtime": ["inotifywait"], "cron-user": ["cron"], "cron-root": ["cron", "sudo"]}.get(trigger, [])
+        # (cron only for a sync already on cron: a new schedule runs on a systemd timer — no cron daemon needed)
+        on_cron = trigger.startswith("cron-") and sync_on_cron({**(existing or {}), "trigger": trigger}) and \
+            str((existing or {}).get("trigger", "")).startswith("cron-")
+        need = {"realtime": ["inotifywait"], "cron-user": ["cron"] if on_cron else [],
+                "cron-root": (["cron"] if on_cron else []) + ["sudo"]}.get(trigger, [])
         locs = [res["source"]] + sync_dests(res)
         if any(is_rclone_remote(x) for x in locs):
             need.append("rclone")
@@ -321,6 +325,8 @@
             job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
             self.state["syncs"].append(job)
             self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
+        if str(job.get("trigger", "")).startswith("cron-") and not str((old or {}).get("trigger", "")).startswith("cron-"):
+            job["scheduler"] = "timer"   # (a new schedule runs on a systemd timer; one already on cron stays until moved)
         if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
             SYNC_PLACES_OK.add(job["id"])
         save_state(self.state)
@@ -346,7 +352,7 @@
             job.update(old)
             install_pre_hook("sync", job)   # (its steps were already rewritten for the new settings: put back)
             msg += " — nothing was changed; the job still runs as before."
-        cron_warn = job.get("trigger", "").startswith("cron-") and not cron_daemon_running()
+        cron_warn = sync_on_cron(job) and not cron_daemon_running()
         too_old = job_tool_problem("sync", job)
         if too_old:
             note += f" ⚠️ {too_old}"

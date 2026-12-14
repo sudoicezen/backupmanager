@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.228"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.229"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -8240,6 +8240,11 @@ def audit_sync_setup(state: dict) -> list[dict]:
                 findings.append({"severity": "HIGH",
                                  "issue": f"{name}: real-time service {sync_unit_name(j)} is {active or 'not installed'}.",
                                  "fix": "Apply fixes to reinstall and start it (check Live Logs if it keeps failing)."})
+        elif trig == "cron-user" and sync_scheduler(j) == "timer":
+            _, en = run_systemctl_user("is-enabled", sync_timer_paths(j)[1].name)
+            if en.strip() != "enabled":
+                findings.append({"severity": "HIGH", "issue": f"{name}: its timer {sync_timer_paths(j)[1].name} is "
+                                 f"{en.strip() or 'missing'}.", "fix": "Apply fixes to set it up again."})
         elif trig == "cron-user" and cron_entry_present(j["id"]) is False:
             findings.append({"severity": "HIGH", "issue": f"{name}: its entry in your crontab is missing.",
                              "fix": "Apply fixes to add it back."})
@@ -8260,7 +8265,7 @@ def audit_sync_setup(state: dict) -> list[dict]:
         if problem:
             findings.append({"severity": "HIGH", "issue": f"{name}: {problem}",
                              "fix": "Edit the job so neither side is inside a mount of the other side."})
-    if any(j.get("trigger") in ("cron-user", "cron-root") for j in jobs) and shutil.which("crontab") \
+    if any(sync_on_cron(j) and not j.get("paused") for j in jobs) and shutil.which("crontab") \
             and not cron_daemon_running():
         findings.append({"severity": "HIGH", "issue": "Scheduled sync jobs exist, but no cron daemon is running.",
                          "fix": "Start it: sudo systemctl enable --now cron (Debian/Ubuntu) or crond (Fedora/Arch)."})
@@ -8500,8 +8505,8 @@ SYNC_TRIGGERS: list[tuple[str, str]] = [
     ("cron-user", "🕒 Automatic, scheduled — your user crontab"),
     ("cron-root", "🕒 Automatic, scheduled — root's crontab (runs as root)"),
 ]
-SYNC_TRIGGER_SHORT = {"manual": "▶️ Manual", "realtime": "⚡ Real-time", "cron-user": "🕒 Cron (user)",
-                      "cron-root": "🕒 Cron (root)"}
+SYNC_TRIGGER_SHORT = {"manual": "▶️ Manual", "realtime": "⚡ Real-time", "cron-user": "🕒 Scheduled (as you)",
+                      "cron-root": "🕒 Scheduled (as root)"}
 SYNC_SCHEDULES: list[tuple[str, str]] = [
     ("Every 15 minutes", "*/15 * * * *"),
     ("Every 30 minutes", "*/30 * * * *"),
@@ -10895,9 +10900,121 @@ def cron_daemon_running() -> bool:
         if shutil.which("pgrep") else True
 
 
-def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: Path | None = None) -> list[str]:
-    """Remove what a job's previous setup installed (service, cron lines, old script)."""
+# --- scheduled syncs on systemd timers (2026.12.10.229; docs/DECISIONS.md) ---
+# A scheduled sync saved before .229 has no "scheduler": it stays on cron, as it was, until you move it (🩺 Doctor).
+SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
+
+
+def sync_scheduler(job: dict) -> str:
+    """'timer' or 'cron' for a scheduled sync ('' for real-time / manual ones)."""
+    if not str(job.get("trigger", "")).startswith("cron-"):
+        return ""
+    return "timer" if job.get("scheduler") == "timer" else "cron"
+
+
+def sync_on_cron(job: dict) -> bool:
+    return sync_scheduler(job) == "cron"
+
+
+def sync_timer_base(job: dict) -> str:
+    return f"backupmanager-sync-{job['id']}"
+
+
+def sync_timer_paths(job: dict) -> tuple[Path, Path]:
+    d = SYSTEM_UNIT_DIR if job.get("trigger") == "cron-root" else SYSTEMD_USER_DIR
+    b = sync_timer_base(job)
+    return d / f"{b}.service", d / f"{b}.timer"
+
+
+def sync_timer_units(job: dict, script: Path | str, oncal: str) -> tuple[str, str]:
+    """The service (runs the script once, like cron did) and its timer. Persistent=true: a run missed while the
+    computer was off happens soon after it starts again (cron skipped it). A run still going when the next is due
+    isn't started twice (systemd won't start an active unit)."""
+    root = job.get("trigger") == "cron-root"
+    service = f"""[Unit]
+Description=backupmanager scheduled sync {job['id']}{' (as root)' if root else ''}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart="{script}" --cron
+"""
+    timer = f"""[Unit]
+Description=backupmanager schedule for sync {job['id']}
+
+[Timer]
+OnCalendar={oncal}
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    return service, timer
+
+
+def sync_timer_calendar(job: dict) -> str | None:
+    """The job's cron schedule as systemd writes it; None when it can't be (then it stays on cron)."""
+    cal = cron_to_oncalendar(job.get("schedule", "0 * * * *"))
+    return cal if cal and oncalendar_ok(cal) is not False else None
+
+
+def install_sync_timer(job: dict, script: Path | str) -> tuple[bool, str]:
+    cal = sync_timer_calendar(job)
+    if not cal:
+        return False, f"the schedule '{job.get('schedule')}' can't be written as a systemd timer"
+    service, timer = sync_timer_units(job, script, cal)
+    sp, tp = sync_timer_paths(job)
+    if job.get("trigger") == "cron-root":
+        for text, path in ((service, sp), (timer, tp)):
+            ok, err = _sudo_install_file(text, path, "0644")
+            if not ok:
+                return False, f"couldn't install {path}: {err}"
+        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+        r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", tp.name], capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, f"couldn't start {tp.name}: {(r.stderr or r.stdout).strip()[:200]}"
+    else:
+        SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        sp.write_text(service)
+        tp.write_text(timer)
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", tp.name)
+        if not ok:
+            return False, f"couldn't start {tp.name}: {out}"
+    return True, cal
+
+
+def remove_sync_timer(job: dict) -> list[str]:
+    """Take the job's timer away (as you, or as root for a root sync). ❌ when root's couldn't be: it would keep running."""
+    sp, tp = sync_timer_paths(job)
+    if job.get("trigger") == "cron-root":
+        if job.get("scheduler") != "timer":
+            return []
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", tp.name], capture_output=True)
+        r = subprocess.run(["sudo", "-n", "rm", "-f", str(sp), str(tp)], capture_output=True, text=True)
+        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+        return [f"removed {tp.name}" if r.returncode == 0 else
+                f"❌ couldn't remove root's timer {tp.name}: {(r.stderr or r.stdout).strip()[:200]}"]
+    if not (sp.exists() or tp.exists()):
+        return []
+    run_systemctl_user("disable", "--now", tp.name)
+    sp.unlink(missing_ok=True)
+    tp.unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+    return [f"removed {tp.name}"]
+
+
+def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: Path | None = None,
+                      keep_timer: bool = False) -> list[str]:
+    """Remove what a job's previous setup installed (service, timer, cron lines, old script). keep_timer: the new
+    setup is a timer with the same trigger — the old one is replaced in place (a cron line is then kept here: it goes
+    only once the timer is in place, see apply_sync_job)."""
     notes: list[str] = []
+    if not (keep_timer and keep_trigger == job.get("trigger")):
+        notes += remove_sync_timer(job)
+        if root_teardown_failed(notes):
+            return notes
     unit = sync_unit_name(job)
     if keep_trigger != "realtime" and (SYSTEMD_USER_DIR / unit).exists():
         run_systemctl_user("disable", "--now", unit)
@@ -11116,7 +11233,12 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         except OSError as e:
             return False, f"Couldn't write {script}: {e.strerror or e}"
     live = trigger
-    torn = teardown_sync_job(old or job, keep_trigger=live, keep_script=script)
+    if sync_scheduler(job) == "timer" and not sync_timer_calendar(job):
+        job["scheduler"] = "cron"    # (systemd can't write this schedule: cron keeps it, as before .229)
+        notes.append(f"⚠️ the schedule '{job.get('schedule')}' can't be a systemd timer, so it runs from cron — a run "
+                     "missed while the computer is off is skipped")
+    torn = teardown_sync_job(old or job, keep_trigger=live, keep_script=script,
+                             keep_timer=sync_scheduler(job) == "timer" and sync_scheduler(old or job) == "timer")
     if root_teardown_failed(torn):   # (root's old line would keep running next to the new trigger: double syncs)
         return False, ("Root's old schedule for it couldn't be taken down, so the new one wasn't set up (both would "
                        "run):\n" + "\n".join(torn))
@@ -11152,6 +11274,26 @@ WantedBy=default.target
         if not ok:
             return False, f"Saved, but {unit} didn't start: {out}"
         notes.insert(0, f"{unit} running")
+    elif live in ("cron-user", "cron-root") and sync_scheduler(job) == "timer":
+        ok, cal = install_sync_timer(job, script)
+        if not ok:
+            return False, f"Saved, but its schedule couldn't be set up: {cal}"
+        # the timer is in place: only now does a cron line of this job go (never both, never neither)
+        gone = []
+        if shutil.which("crontab"):
+            if cron_entry_present(job["id"]):
+                ok_c, msg = crontab_set_entry(job["id"], None)
+                gone.append("removed user cron entry" if ok_c else f"❌ couldn't edit your crontab: {msg}")
+            if (old or {}).get("trigger") == "cron-root" or job.get("trigger") == "cron-root":
+                if cron_entry_present(job["id"], root=True):
+                    ok_c, msg = crontab_set_entry(job["id"], None, root=True)
+                    gone.append("removed root cron entry" if ok_c else f"❌ couldn't edit root's crontab: {msg}")
+        if any(g.startswith("❌") for g in gone):
+            remove_sync_timer(job)   # (both would run it: the timer goes again, cron keeps running it as before)
+            job["scheduler"] = "cron"
+            return False, "Its cron line couldn't be removed, so it stays on cron as it was:\n" + "\n".join(gone)
+        notes = gone + notes
+        notes.insert(0, f"{'root' if trigger == 'cron-root' else 'user'} timer: {cal} (catches up after a power cut)")
     elif live in ("cron-user", "cron-root"):
         expr = job.get("schedule", "0 * * * *")
         if not valid_cron_expr(expr):
@@ -11161,7 +11303,7 @@ WantedBy=default.target
         if not ok:
             return False, f"Saved the script, but couldn't update the crontab: {msg}"
         notes.insert(0, f"{'root' if trigger == 'cron-root' else 'user'} cron: {expr}")
-    else:
+    elif live != "realtime":
         notes.insert(0, "manual (Sync Now)")
     if old and old.get("trigger") == "cron-root" and trigger != "cron-root":   # (no longer run by root)
         drop_root_sync_copies(state)
@@ -11408,6 +11550,11 @@ def sync_job_status(job: dict) -> str:
     if trig == "realtime":
         _, active = run_systemctl_user("is-active", sync_unit_name(job))
         return f"● {active}" if active == "active" else f"○ {active or 'not installed'}"
+    if sync_scheduler(job) == "timer":
+        if trig == "cron-root":
+            return "● scheduled (root, timer)" if job.get("script_path") else "○ not installed"
+        _, en = run_systemctl_user("is-enabled", sync_timer_paths(job)[1].name)
+        return "● scheduled (timer)" if en.strip() == "enabled" else f"○ timer {en.strip() or 'missing'}"
     if trig == "cron-user":
         present = cron_entry_present(job["id"])
         return "● scheduled" if present else ("○ cron entry missing" if present is False else "? crontab unreadable")
@@ -21413,7 +21560,8 @@ setup, so this is what keeps it trustworthy:
 * timers are on, nothing has failed, mounts are running (🔧 turn on / start / show the log)
 * the rclone remotes a job uses still exist
 * password files exist, aren't empty and are private (🔧 chmod 600)
-* cron-run syncs still have their crontab line; mount points exist
+* scheduled syncs still have their timer (or crontab line); mount points exist; a sync still on cron gets an
+    ℹ️ offer to move it to a timer
 * every sync and backup folder still has its `.sync` marker (❌ missing / lost / replaced → the job doesn't
   run: 🔀 check the folder, then make or re-establish it)
 * ✋ files you've edited by hand — that's fine: when a job is saved, backupmanager keeps a copy of your version
@@ -21815,7 +21963,9 @@ Each mount needs its own service name and its own empty mount point.
 - **Modes:** One-Way (Path 2 becomes a copy of Path 1), Two-Way (changes either side go to the
   other), Copy (adds/updates, never deletes).
 - **When it runs:** manually (▶ Sync Selected Now), automatically when files change (watch Path 1,
-  Path 2 or both, with your own delay), or on a schedule from your or root's crontab.
+  Path 2 or both, with your own delay), or on a schedule (a systemd timer, as you or as root: a run missed
+  while the computer was off happens when it's back on; syncs saved before 2026.12.10.229 stay on cron until
+  you move them — 🩺 Setup Doctor offers it).
 - **Safety:** a job only runs when the `.sync` marker exists on **both** sides — the editor can
   create them, and *🧷 Create Missing .sync Markers* fixes gaps in folders that never had one.
   Each marker has an id that backupmanager records, so a marker that disappears (🚫 LOST — e.g. an
@@ -25613,7 +25763,10 @@ def schedule_items(state: dict) -> list[dict]:
         name = f"{'rsync' if j.get('tool') == 'rsync' else 'Sync'} {j.get('label') or j['id']}"
         rw = ([j["source"]] + sync_dests(j)) if j.get("mode") == "bisync" else sync_dests(j)
         if j.get("trigger") in ("cron-user", "cron-root") and j.get("schedule"):
-            items.append({"what": name, "kind": "sync", "unit": f"cron ({j['id']})", "scope": "cron",
+            on_timer = sync_scheduler(j) == "timer"
+            items.append({"what": name, "kind": "sync",
+                          "unit": sync_timer_paths(j)[1].name if on_timer else f"cron ({j['id']})",
+                          "scope": ("system" if j.get("trigger") == "cron-root" else "user") if on_timer else "cron",
                           "schedule": j["schedule"], "runs": _cron_runs(j["schedule"]), "minutes": 10, "measured": False,
                           "repos": [], "reads": [j["source"]], "writes": rw})
         elif j.get("trigger") == "realtime":
@@ -32476,8 +32629,10 @@ class SyncJobModal(ModalScreen[dict | None]):
         "manual": "Runs only when you press ▶ Sync Selected Now (or run its script yourself).",
         "realtime": "A systemd user service syncs whenever the watched side(s) change, a few seconds after "
                     "changes settle, and once at start-up.",
-        "cron-user": "Runs on the schedule below from your own crontab, as you.",
-        "cron-root": "Runs on the schedule below from root's crontab, as root — only for folders your user "
+        "cron-user": "Runs on the schedule below, as you, from a systemd timer: a run missed while the computer was "
+                     "off happens soon after it starts again. (A sync saved before 2026.12.10.229 keeps running "
+                     "from your crontab until you move it: 🩺 Setup Doctor.)",
+        "cron-root": "Runs on the schedule below as root, from a systemd timer — only for folders your user "
                      "can't read. Files it creates locally are owned by root. Its script is installed to "
                      "/usr/local/lib/backupmanager. You'll be asked for your sudo password.",
     }
@@ -34156,7 +34311,14 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         if trig == "realtime" and not job.get("paused"):
             u = sync_unit_name(job)
             f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")
-        for root in ((False, True) if trig.startswith("cron") else ()):
+        if sync_scheduler(job) == "timer" and not job.get("paused"):
+            sp, tp = sync_timer_paths(job)
+            rt = trig == "cron-root"
+            sc = "system" if rt else "user"
+            f(sp, f"systemd {'system' if rt else 'user'} service (runs the script once)", root=rt, unit=sp.name, scope=sc)
+            f(tp, f"systemd {'system' if rt else 'user'} timer (the schedule; catches up after a power cut)", root=rt,
+              unit=tp.name, scope=sc)
+        for root in ((False, True) if sync_on_cron(job) else ()):
             rc, out = _run_quiet((["sudo", "-n"] if root else []) + ["crontab", "-l"], timeout=10)
             lines = out.splitlines() if rc == 0 else []
             for i, l in enumerate(lines):
@@ -36367,9 +36529,14 @@ def doctor_checks(state: dict) -> list[dict]:
             mp = os.path.expanduser(job.get("mount_point", ""))
             if mp and not os.path.isdir(mp):
                 add("⚠️", kind, job, f"its mount point {mp} doesn't exist", "Create the folder", f"mkdir:{mp}")
-        if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"] and not job.get("paused"):
+        if kind == "sync" and sync_on_cron(job) and not a["cron"] and not job.get("paused"):
             add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
                 "Rewrite the job's files", "regen")
+        if kind == "sync" and sync_on_cron(job) and not job.get("paused") and sync_timer_calendar(job):
+            # (saved before 2026.12.10.229: moved only when you choose it — docs/DECISIONS.md)
+            add("ℹ️", kind, job, "runs from cron: a run due while the computer is off is skipped, and a run can start "
+                "while the last one is still going", "Move it to a systemd timer (catches up after a power cut; "
+                "same schedule)", "totimer")
     for c in merge_candidates(state):
         add("🔀", c["kind"], c["a"], f"backs up the same folders as '{c['b']['name']}' (to a different place)"
             + (f" — the same database is dumped {c['double_dumps'] + 1}× per round" if c["double_dumps"] else ""),
@@ -36981,6 +37148,10 @@ def uninstall_plan(state: dict) -> dict:
                 files.add(str(p))
         # (system units: only this user's jobs' — listed above — never every backupmanager-* unit: on a shared
         # computer the others belong to other users)
+    for j in state.get("syncs", []):   # (root syncs on a systemd timer: 2026.12.10.229)
+        if j.get("trigger") == "cron-root" and sync_scheduler(j) == "timer":
+            b = sync_timer_base(j)
+            root_units.update({f"{b}.timer", f"{b}.service"})
     for j in state.get("replications", []):
         b = rep_unit_base(j)
         root_units.update({f"{b}.timer", f"{b}.service"})
@@ -40065,7 +40236,7 @@ class BackupManagerApp(App):
             trig = {j.get("trigger") for j in self.state.get("syncs", [])}
             if "realtime" in trig:
                 deps.append("inotifywait")
-            if trig & {"cron-user", "cron-root"}:
+            if any(sync_on_cron(j) for j in self.state.get("syncs", [])):
                 deps.append("cron")
             if "cron-root" in trig:
                 deps.append("sudo")
@@ -40833,7 +41004,11 @@ class BackupManagerApp(App):
         res.pop("_previewed", None)
         create_marker = res.pop("create_marker", False)
         trigger = res["trigger"]
-        need = {"realtime": ["inotifywait"], "cron-user": ["cron"], "cron-root": ["cron", "sudo"]}.get(trigger, [])
+        # (cron only for a sync already on cron: a new schedule runs on a systemd timer — no cron daemon needed)
+        on_cron = trigger.startswith("cron-") and sync_on_cron({**(existing or {}), "trigger": trigger}) and \
+            str((existing or {}).get("trigger", "")).startswith("cron-")
+        need = {"realtime": ["inotifywait"], "cron-user": ["cron"] if on_cron else [],
+                "cron-root": (["cron"] if on_cron else []) + ["sudo"]}.get(trigger, [])
         locs = [res["source"]] + sync_dests(res)
         if any(is_rclone_remote(x) for x in locs):
             need.append("rclone")
@@ -40903,6 +41078,8 @@ class BackupManagerApp(App):
             job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
             self.state["syncs"].append(job)
             self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
+        if str(job.get("trigger", "")).startswith("cron-") and not str((old or {}).get("trigger", "")).startswith("cron-"):
+            job["scheduler"] = "timer"   # (a new schedule runs on a systemd timer; one already on cron stays until moved)
         if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
             SYNC_PLACES_OK.add(job["id"])
         save_state(self.state)
@@ -40928,7 +41105,7 @@ class BackupManagerApp(App):
             job.update(old)
             install_pre_hook("sync", job)   # (its steps were already rewritten for the new settings: put back)
             msg += " — nothing was changed; the job still runs as before."
-        cron_warn = job.get("trigger", "").startswith("cron-") and not cron_daemon_running()
+        cron_warn = sync_on_cron(job) and not cron_daemon_running()
         too_old = job_tool_problem("sync", job)
         if too_old:
             note += f" ⚠️ {too_old}"
@@ -43291,7 +43468,7 @@ class BackupManagerApp(App):
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
             for j in jobs:
-                if j.get("trigger") == "cron-user" and not shutil.which("crontab"):
+                if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab"):
                     continue
                 ok, msg = apply_sync_job(self.state, j, dict(j))
                 if not ok:
@@ -52054,6 +52231,18 @@ class BackupManagerApp(App):
             return
         if act == "markers":
             self._job_markers(kind, job)
+            return
+        if act == "totimer":   # a sync on cron → a systemd timer: the timer first, then its cron line goes
+            if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                return
+            old = dict(job)
+            job["scheduler"] = "timer"
+            ok, msg = apply_sync_job(self.state, job, old)
+            if not ok:
+                job["scheduler"] = "cron"
+            save_state(self.state)
+            self._result("Moved to a systemd timer" if ok else "Not moved", ok, msg)
+            self._doctor_refresh_safe()
             return
         if act.startswith("msync:"):
             other = next((j for j in self.state.get("syncs", []) if j["id"] == act[6:]), None)

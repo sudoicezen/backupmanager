@@ -4,6 +4,27 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.229
+
+**Scheduled syncs run on systemd timers instead of cron.** The power-cut test showed that cron skips a run that was
+due while the computer was off (zero runs after the restart), while timers ran it within a minute or two. Why, and
+what it means: [docs/DECISIONS.md](docs/DECISIONS.md).
+- **New scheduled syncs** (as you or as root) get a systemd timer with your schedule. A run missed during a power cut
+  happens soon after the restart, and a run still going is never started a second time. The sync form says
+  "Scheduled" instead of "Cron"; a custom schedule is still typed the cron way (`30 1 * * *`) and converted.
+- **Syncs already on cron keep running exactly as before.** Nothing is moved behind your back: the 🩺 Setup Doctor
+  shows an ℹ️ "Move it to a systemd timer" offer on each one. The move puts the timer in place first and only then
+  removes the cron line; if the line can't be removed, the timer is taken away again and the sync stays on cron (it
+  never runs twice and is never left without a schedule).
+- A schedule systemd can't write the same way ("the 1st of the month **or** Mondays") stays on cron, and saving it
+  says so.
+- No cron daemon is needed any more for new setups; the app only asks for it while a sync still runs from cron.
+- Pausing or deleting a sync takes its timer away; uninstalling removes root's sync timers too; "What this job made"
+  lists the timer and its service.
+- Restoring a config backup sets scheduled syncs up the way they were saved (cron ones stay on cron; the Doctor then
+  offers the move).
+- Existing job files don't change (no settings-format step): only syncs you move or save as new get a timer.
+
 ### 2026.12.10.228
 
 Fixes from a power-cut and network-drop test in throw-away virtual machines: every kind of job was cut off

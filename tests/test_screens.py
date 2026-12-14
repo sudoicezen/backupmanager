@@ -4149,6 +4149,13 @@ def test_generated_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
     for j in engines:
         assert BM.generate_engine_backup_files(j, st)[0], j["engine"]
     BM.apply_sync_job(st, sync)
+    # a scheduled sync on its systemd timer (2026.12.10.229)
+    monkeypatch.setattr(BM, "cron_entry_present", lambda *a, **k: False)
+    tsync = {**{k: v for k, v in sync.items() if k != "script_path"}, "id": "verify-tsync", "trigger": "cron-user",
+             "scheduler": "timer", "schedule": "*/15 * * * *"}
+    st["syncs"].append(tsync)
+    ok, why = BM.apply_sync_job(st, tsync)
+    assert ok and "timer" in why, why
     assert BM.apply_os_alerts(st)[0]
     cfgbak = {"name": "verify-cfg", "schedule": "*-*-* 03:00:00", "dests": [], "cats": []}
     ok, why = BM.write_cfgbak_job_units(cfgbak)
@@ -4224,9 +4231,16 @@ def test_root_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
             svc = svc.replace(prog, str(scripts / os.path.basename(prog)))
         (units / f"{base}.service").write_text(svc)
         (units / f"{base}.timer").write_text(tmr)
+    # a root sync on its systemd timer (2026.12.10.229)
+    rsync_job = {"id": "verify-rootsync", "trigger": "cron-root", "scheduler": "timer", "schedule": "30 2 * * 1-5"}
+    (scripts / "rootsync.sh").write_text("#!/bin/sh\n")
+    (scripts / "rootsync.sh").chmod(0o755)
+    svc, tmr = BM.sync_timer_units(rsync_job, scripts / "rootsync.sh", BM.cron_to_oncalendar(rsync_job["schedule"]))
+    (units / f"{BM.sync_timer_base(rsync_job)}.service").write_text(svc)
+    (units / f"{BM.sync_timer_base(rsync_job)}.timer").write_text(tmr)
     made = sorted(units.iterdir())
     kinds = " ".join(f.name for f in made)
-    for want in ("backrest", "check", "drill", "replicate", "snap", "disk-health"):
+    for want in ("backrest", "check", "drill", "replicate", "snap", "disk-health", "backupmanager-sync"):
         assert want in kinds, (want, kinds)
     assert len(made) >= 14, kinds
     for f in made:                              # point the units at the placeholder scripts
@@ -10454,3 +10468,58 @@ def test_powercut_fixes_228(tmp_path, monkeypatch):
     assert "stopped before it finished" in BM.sync_last_run(sj)          # (no process runs that script)
     (st / "s1.last").write_text(f"{int(time.time()) - 5}|running|0|")
     assert "running since" in BM.sync_last_run(sj)                        # (just started: may not show yet)
+
+
+def test_sync_timers_229(monkeypatch, tmp_path):
+    """Scheduled syncs on systemd timers (decided 2026-12-13, docs/DECISIONS.md): every preset schedule converts; a
+    new schedule gets a timer; one saved before stays on cron until moved — and the move puts the timer in place
+    BEFORE its cron line goes (never both, never neither); a schedule systemd can't write stays on cron."""
+    for label, expr in BM.SYNC_SCHEDULES:
+        cal = BM.cron_to_oncalendar(expr)
+        assert cal and BM.oncalendar_ok(cal) is not False, (label, expr, cal)
+    assert BM.sync_scheduler({"trigger": "cron-user"}) == "cron"           # (the old saved shape)
+    assert BM.sync_scheduler({"trigger": "cron-user", "scheduler": "timer"}) == "timer"
+    assert BM.sync_scheduler({"trigger": "realtime", "scheduler": "timer"}) == ""
+    events = []
+    cron = {"j": True}
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: (events.append(("systemctl",) + a), (True, "enabled"))[1])
+    monkeypatch.setattr(BM, "cron_entry_present", lambda jid, root=False: cron.get(jid, False))
+
+    def set_entry(jid, line, root=False):
+        events.append(("crontab", jid, line))
+        cron[jid] = bool(line)
+        return True, ""
+    monkeypatch.setattr(BM, "crontab_set_entry", set_entry)
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: "/usr/bin/" + n)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    job = {"id": "j", "label": "j", "source": str(tmp_path / "a"), "dest": str(tmp_path / "b"), "mode": "oneway",
+           "tool": "rclone", "trigger": "cron-user", "schedule": "0 */6 * * *"}
+    st = {**json.loads(json.dumps(BM.DEFAULT_STATE)), "syncs": [job]}
+    ok, msg = BM.apply_sync_job(st, job, dict(job))           # (old shape: stays on cron)
+    assert ok and "cron" in msg and not BM.sync_timer_paths(job)[1].exists(), msg
+    old = dict(job)
+    job["scheduler"] = "timer"                                # 🩺 move it
+    events.clear()
+    ok, msg = BM.apply_sync_job(st, job, old)
+    assert ok and "timer" in msg, msg
+    tp = BM.sync_timer_paths(job)[1]
+    assert tp.exists() and "Persistent=true" in tp.read_text() and "OnCalendar=*-*-* 0/6:00:00" in tp.read_text()
+    enable = next(i for i, e in enumerate(events) if e[:2] == ("systemctl", "enable"))
+    removed = next(i for i, e in enumerate(events) if e[0] == "crontab" and e[2] is None)
+    assert enable < removed, events                           # (timer first, then the cron line)
+    assert cron["j"] is False
+    # a schedule systemd can't write ("the 1st OR Mondays"): stays on cron, said
+    j2 = {**job, "id": "k", "scheduler": "timer", "schedule": "0 3 1 * 1"}
+    st["syncs"].append(j2)
+    ok, msg = BM.apply_sync_job(st, j2)
+    assert ok and j2["scheduler"] == "cron" and "can't be a systemd timer" in msg, msg
+    # paused / deleted: the timer goes too
+    BM.remove_sync_job(job)
+    assert not tp.exists()
+    # the Doctor offers the move for a cron sync, not for a timer one
+    old.pop("scheduler", None)
+    rows = BM.doctor_checks({**st, "syncs": [old]})
+    assert any(r.get("action") == "totimer" for r in rows), rows
+    rows = BM.doctor_checks({**st, "syncs": [{**old, "scheduler": "timer"}]})
+    assert not any(r.get("action") == "totimer" for r in rows)

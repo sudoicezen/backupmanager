@@ -89,7 +89,14 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         if trig == "realtime" and not job.get("paused"):
             u = sync_unit_name(job)
             f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")
-        for root in ((False, True) if trig.startswith("cron") else ()):
+        if sync_scheduler(job) == "timer" and not job.get("paused"):
+            sp, tp = sync_timer_paths(job)
+            rt = trig == "cron-root"
+            sc = "system" if rt else "user"
+            f(sp, f"systemd {'system' if rt else 'user'} service (runs the script once)", root=rt, unit=sp.name, scope=sc)
+            f(tp, f"systemd {'system' if rt else 'user'} timer (the schedule; catches up after a power cut)", root=rt,
+              unit=tp.name, scope=sc)
+        for root in ((False, True) if sync_on_cron(job) else ()):
             rc, out = _run_quiet((["sudo", "-n"] if root else []) + ["crontab", "-l"], timeout=10)
             lines = out.splitlines() if rc == 0 else []
             for i, l in enumerate(lines):

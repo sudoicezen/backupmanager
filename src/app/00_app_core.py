@@ -1939,7 +1939,7 @@ class BackupManagerApp(App):
             trig = {j.get("trigger") for j in self.state.get("syncs", [])}
             if "realtime" in trig:
                 deps.append("inotifywait")
-            if trig & {"cron-user", "cron-root"}:
+            if any(sync_on_cron(j) for j in self.state.get("syncs", [])):
                 deps.append("cron")
             if "cron-root" in trig:
                 deps.append("sudo")

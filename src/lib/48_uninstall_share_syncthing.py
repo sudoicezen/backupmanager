@@ -67,6 +67,10 @@ def uninstall_plan(state: dict) -> dict:
                 files.add(str(p))
         # (system units: only this user's jobs' — listed above — never every backupmanager-* unit: on a shared
         # computer the others belong to other users)
+    for j in state.get("syncs", []):   # (root syncs on a systemd timer: 2026.12.10.229)
+        if j.get("trigger") == "cron-root" and sync_scheduler(j) == "timer":
+            b = sync_timer_base(j)
+            root_units.update({f"{b}.timer", f"{b}.service"})
     for j in state.get("replications", []):
         b = rep_unit_base(j)
         root_units.update({f"{b}.timer", f"{b}.service"})

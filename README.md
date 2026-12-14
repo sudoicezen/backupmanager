@@ -170,8 +170,10 @@ What backupmanager adds on top of the tools it drives:
     local folders instantly with `inotifywait`, remote sides on the remote check interval. A change
     syncs once the folder has been quiet for the settle delay (default 30s, synced anyway after 5m of
     nonstop changes); remotes are checked every 15m by default. Each job can override all three,
-  - **on a schedule** from your **user crontab** or **root's crontab** (root jobs keep their script in
-    `/usr/local/lib/backupmanager` and hand any files they create in your log/lock folders back to you).
+  - **on a schedule**, from a systemd timer, as you or as root (root jobs keep their script in
+    `/usr/local/lib/backupmanager` and hand any files they create in your log/lock folders back to you). A run
+    missed while the computer was off happens once it's back on. Syncs saved before 2026.12.10.229 keep running
+    from cron until you move them (🩺 Setup Doctor); why: [docs/DECISIONS.md](docs/DECISIONS.md).
 
   A job only runs when the recorded `.sync` safety marker exists on **both** sides (local folders
   and remotes); the editor can create both for you, and the table shows each side's status
@@ -441,7 +443,8 @@ pick goes in the menu; change it any time under *🧩 Plugins › 🚀 Guided Se
 | `/usr/local/lib/backupmanager/` | Scripts for root-scheduled sync jobs and snapshot schedules |
 | `~/scripts/logs/` | Sync, copy and backup logs |
 | `~/.config/systemd/user/` | Generated mount (`rclone-mount-*`), real-time sync (`rclone-sync-*`) and backup units |
-| your / root's crontab | Scheduled sync jobs (lines tagged `# backupmanager-sync:<job>`) |
+| `backupmanager-sync-*` timers (yours, or root's in `/etc/systemd/system`) | Scheduled sync jobs |
+| your / root's crontab | Scheduled sync jobs saved before 2026.12.10.229 that weren't moved yet (lines tagged `# backupmanager-sync:<job>`) |
 | `/etc/systemd/system/backupmanager-snap-*` | Automatic snapshot timers (root) |
 | `~/backupmanager-config-backups/` | Default folder for config backups (copy them elsewhere too) |
 | `/etc/backupmanager/backrest/` | Passwords and settings of migrated Backrest plans (root only) |
@@ -544,6 +547,27 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.229
+
+**Scheduled syncs run on systemd timers instead of cron.** The power-cut test showed that cron skips a run that was
+due while the computer was off (zero runs after the restart), while timers ran it within a minute or two. Why, and
+what it means: [docs/DECISIONS.md](docs/DECISIONS.md).
+- **New scheduled syncs** (as you or as root) get a systemd timer with your schedule. A run missed during a power cut
+  happens soon after the restart, and a run still going is never started a second time. The sync form says
+  "Scheduled" instead of "Cron"; a custom schedule is still typed the cron way (`30 1 * * *`) and converted.
+- **Syncs already on cron keep running exactly as before.** Nothing is moved behind your back: the 🩺 Setup Doctor
+  shows an ℹ️ "Move it to a systemd timer" offer on each one. The move puts the timer in place first and only then
+  removes the cron line; if the line can't be removed, the timer is taken away again and the sync stays on cron (it
+  never runs twice and is never left without a schedule).
+- A schedule systemd can't write the same way ("the 1st of the month **or** Mondays") stays on cron, and saving it
+  says so.
+- No cron daemon is needed any more for new setups; the app only asks for it while a sync still runs from cron.
+- Pausing or deleting a sync takes its timer away; uninstalling removes root's sync timers too; "What this job made"
+  lists the timer and its service.
+- Restoring a config backup sets scheduled syncs up the way they were saved (cron ones stay on cron; the Doctor then
+  offers the move).
+- Existing job files don't change (no settings-format step): only syncs you move or save as new get a timer.
+
 ### 2026.12.10.228
 
 Fixes from a power-cut and network-drop test in throw-away virtual machines: every kind of job was cut off
@@ -641,26 +665,6 @@ weekly prune marker of their scripts changes (see the last point).
   - Why a hold and not just a warning: a warning after the copy can't undo it on the other computers, and a hold
     costs one look when you reorganised a folder on purpose.
 - Settings format 29: sync scripts are written again once (asks for sudo for root ones).
-
-### 2026.12.10.224
-
-- **What the other side can't do is checked before a sync is saved** (looked at for real, when a job is new or its
-  places or mode change):
-  - a remote that keeps neither file times nor checksums — Seafile (its own rclone type and WebDAV alike, tested on a
-    real Seafile server) and many WebDAV servers: a file edited without changing its size is never noticed there.
-    One-way: a note (fine for photos and movies, not for documents). Two-way: turn on "compare files by checksum", or
-    agree by typing — an edit like that would be lost silently;
-  - a WebDAV place it writes to where a test file can't be moved (a proxy in front dropping the port): every
-    overwrite, rename and delete would fail there too — said before it's saved, not after a run that looked fine.
-    The test file goes into `.backupmanager-kept/` (no sync carries it) and is always removed.
-- **A sync into an almost-full disk isn't started** (a folder on this computer, less than 2 GB or 0.5% free): a sync
-  that fills a disk leaves half-written files, and a full system disk stops the whole computer. Its status and an
-  alert say why (the alert at most once a day); it runs again next time — its first run too, checked on the disk the
-  new folder will be on. A run skipped after waiting for another job writing into the same folder now alerts too.
-- **Syncs run at lower priority:** lower CPU priority, and lower disk priority where the disk's scheduler supports it
-  (many SSDs and NVMe drives don't use one) — not the "idle" class, which a busy disk could starve for hours.
-- **A speed limit per sync** (MB/s, optional): leaves room on a slow upload line. Empty = none.
-- Settings format 28: sync scripts are written again once (asks for sudo for root ones).
 <!-- recent-changes:end -->
 
 ## License

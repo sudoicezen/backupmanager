@@ -96,8 +96,7 @@ If restic gains its own "remove locks from before this boot" option.
 
 ## Scheduled syncs run on systemd timers, not cron (decided 2026-12-13)
 
-**Status:** decided. Comes in the next release after 2026.12.10.227. Until that release is out, this section
-describes the plan, not the current app.
+**Status:** shipped in 2026.12.10.229. Not done yet: `ProtectHome=` for root syncs (below).
 
 ### Background
 
@@ -150,8 +149,15 @@ something most people can't judge well when they set up a sync.
   (`loginctl enable-linger`). When you save a scheduled sync and linger is off, the app says so plainly and shows the
   command. The Doctor keeps warning about it. A run missed while you were logged out happens at your next login,
   because of `Persistent=true`.
-- **Root syncs** don't need linger. Where the sync doesn't read your folders, `ProtectHome=` makes systemd itself keep
-  it out of home folders, on top of the script's own checks. Root jobs stay sealed as before.
+- **Root syncs** don't need linger. Root jobs stay sealed as before. Planned, not in 2026.12.10.229: where the sync
+  doesn't read your folders, `ProtectHome=` would make systemd itself keep it out of home folders, on top of the
+  script's own checks. It also hides `/root`, so every place a root sync uses has to be checked first.
+- **A schedule systemd can't write the same way** ("the 1st of the month or Mondays": cron runs when either matches)
+  stays on cron, and saving it says so.
+- **Restoring a config backup** sets each sync up the way it was saved: cron syncs stay on cron, and the Doctor
+  offers the move.
+- **Later:** once no saved syncs depend on cron, a cleanup release can remove the remaining cron code, the same way
+  the bridge-1 release ended the old patching code.
 - **Cron is no longer needed** for new setups, so the app stops installing it for them.
 - **Backups don't change.** They stay on timers only. A missed backup is a gap in your protection, so catching up after
   a power cut matters even more there. A cron option for backups would add a second path without making them safer.

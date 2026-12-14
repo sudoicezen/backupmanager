@@ -1245,9 +1245,14 @@ def doctor_checks(state: dict) -> list[dict]:
             mp = os.path.expanduser(job.get("mount_point", ""))
             if mp and not os.path.isdir(mp):
                 add("⚠️", kind, job, f"its mount point {mp} doesn't exist", "Create the folder", f"mkdir:{mp}")
-        if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"] and not job.get("paused"):
+        if kind == "sync" and sync_on_cron(job) and not a["cron"] and not job.get("paused"):
             add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
                 "Rewrite the job's files", "regen")
+        if kind == "sync" and sync_on_cron(job) and not job.get("paused") and sync_timer_calendar(job):
+            # (saved before 2026.12.10.229: moved only when you choose it — docs/DECISIONS.md)
+            add("ℹ️", kind, job, "runs from cron: a run due while the computer is off is skipped, and a run can start "
+                "while the last one is still going", "Move it to a systemd timer (catches up after a power cut; "
+                "same schedule)", "totimer")
     for c in merge_candidates(state):
         add("🔀", c["kind"], c["a"], f"backs up the same folders as '{c['b']['name']}' (to a different place)"
             + (f" — the same database is dumped {c['double_dumps'] + 1}× per round" if c["double_dumps"] else ""),

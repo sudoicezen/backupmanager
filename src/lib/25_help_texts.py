@@ -227,7 +227,8 @@ setup, so this is what keeps it trustworthy:
 * timers are on, nothing has failed, mounts are running (🔧 turn on / start / show the log)
 * the rclone remotes a job uses still exist
 * password files exist, aren't empty and are private (🔧 chmod 600)
-* cron-run syncs still have their crontab line; mount points exist
+* scheduled syncs still have their timer (or crontab line); mount points exist; a sync still on cron gets an
+    ℹ️ offer to move it to a timer
 * every sync and backup folder still has its `.sync` marker (❌ missing / lost / replaced → the job doesn't
   run: 🔀 check the folder, then make or re-establish it)
 * ✋ files you've edited by hand — that's fine: when a job is saved, backupmanager keeps a copy of your version
@@ -629,7 +630,9 @@ Each mount needs its own service name and its own empty mount point.
 - **Modes:** One-Way (Path 2 becomes a copy of Path 1), Two-Way (changes either side go to the
   other), Copy (adds/updates, never deletes).
 - **When it runs:** manually (▶ Sync Selected Now), automatically when files change (watch Path 1,
-  Path 2 or both, with your own delay), or on a schedule from your or root's crontab.
+  Path 2 or both, with your own delay), or on a schedule (a systemd timer, as you or as root: a run missed
+  while the computer was off happens when it's back on; syncs saved before 2026.12.10.229 stay on cron until
+  you move them — 🩺 Setup Doctor offers it).
 - **Safety:** a job only runs when the `.sync` marker exists on **both** sides — the editor can
   create them, and *🧷 Create Missing .sync Markers* fixes gaps in folders that never had one.
   Each marker has an id that backupmanager records, so a marker that disappears (🚫 LOST — e.g. an

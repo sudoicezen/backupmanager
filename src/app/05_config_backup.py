@@ -467,7 +467,7 @@
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
             for j in jobs:
-                if j.get("trigger") == "cron-user" and not shutil.which("crontab"):
+                if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab"):
                     continue
                 ok, msg = apply_sync_job(self.state, j, dict(j))
                 if not ok:

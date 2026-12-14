@@ -232,6 +232,18 @@
         if act == "markers":
             self._job_markers(kind, job)
             return
+        if act == "totimer":   # a sync on cron → a systemd timer: the timer first, then its cron line goes
+            if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                return
+            old = dict(job)
+            job["scheduler"] = "timer"
+            ok, msg = apply_sync_job(self.state, job, old)
+            if not ok:
+                job["scheduler"] = "cron"
+            save_state(self.state)
+            self._result("Moved to a systemd timer" if ok else "Not moved", ok, msg)
+            self._doctor_refresh_safe()
+            return
         if act.startswith("msync:"):
             other = next((j for j in self.state.get("syncs", []) if j["id"] == act[6:]), None)
             if other:

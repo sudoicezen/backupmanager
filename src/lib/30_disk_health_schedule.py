@@ -346,7 +346,10 @@ def schedule_items(state: dict) -> list[dict]:
         name = f"{'rsync' if j.get('tool') == 'rsync' else 'Sync'} {j.get('label') or j['id']}"
         rw = ([j["source"]] + sync_dests(j)) if j.get("mode") == "bisync" else sync_dests(j)
         if j.get("trigger") in ("cron-user", "cron-root") and j.get("schedule"):
-            items.append({"what": name, "kind": "sync", "unit": f"cron ({j['id']})", "scope": "cron",
+            on_timer = sync_scheduler(j) == "timer"
+            items.append({"what": name, "kind": "sync",
+                          "unit": sync_timer_paths(j)[1].name if on_timer else f"cron ({j['id']})",
+                          "scope": ("system" if j.get("trigger") == "cron-root" else "user") if on_timer else "cron",
                           "schedule": j["schedule"], "runs": _cron_runs(j["schedule"]), "minutes": 10, "measured": False,
                           "repos": [], "reads": [j["source"]], "writes": rw})
         elif j.get("trigger") == "realtime":

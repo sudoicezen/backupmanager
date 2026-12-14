@@ -1252,7 +1252,8 @@ def doctor_checks(state: dict) -> list[dict]:
             # (saved before 2026.12.10.229: moved only when you choose it — docs/DECISIONS.md)
             add("ℹ️", kind, job, "runs from cron: a run due while the computer is off is skipped, and a run can start "
                 "while the last one is still going", "Move it to a systemd timer (catches up after a power cut; "
-                "same schedule)", "totimer")
+                "same schedule" + ("; as you, it then runs only while you're logged in unless lingering is on)"
+                                   if job.get("trigger") == "cron-user" else ")"), "totimer")
     for c in merge_candidates(state):
         add("🔀", c["kind"], c["a"], f"backs up the same folders as '{c['b']['name']}' (to a different place)"
             + (f" — the same database is dumped {c['double_dumps'] + 1}× per round" if c["double_dumps"] else ""),

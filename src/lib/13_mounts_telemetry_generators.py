@@ -938,8 +938,11 @@ def audit_sync_setup(state: dict) -> list[dict]:
                 findings.append({"severity": "HIGH",
                                  "issue": f"{name}: real-time service {sync_unit_name(j)} is {active or 'not installed'}.",
                                  "fix": "Apply fixes to reinstall and start it (check Live Logs if it keeps failing)."})
-        elif trig == "cron-user" and sync_scheduler(j) == "timer":
-            _, en = run_systemctl_user("is-enabled", sync_timer_paths(j)[1].name)
+        elif trig in ("cron-user", "cron-root") and sync_scheduler(j) == "timer":
+            if trig == "cron-root":
+                _, en = _run_quiet(["systemctl", "is-enabled", sync_timer_paths(j)[1].name], timeout=10)
+            else:
+                _, en = run_systemctl_user("is-enabled", sync_timer_paths(j)[1].name)
             if en.strip() != "enabled":
                 findings.append({"severity": "HIGH", "issue": f"{name}: its timer {sync_timer_paths(j)[1].name} is "
                                  f"{en.strip() or 'missing'}.", "fix": "Apply fixes to set it up again."})

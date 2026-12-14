@@ -6,8 +6,8 @@ SYNC_STATUS_DIR = HOME / ".cache" / "backupmanager" / "sync-status"
 SYNC_TRIGGERS: list[tuple[str, str]] = [
     ("manual", "▶️ Manual — only when you press Sync Now"),
     ("realtime", "⚡ Automatic — watch for changes (choose Path 1, Path 2 or both below; systemd user service)"),
-    ("cron-user", "🕒 Automatic, scheduled — your user crontab"),
-    ("cron-root", "🕒 Automatic, scheduled — root's crontab (runs as root)"),
+    ("cron-user", "🕒 Automatic, scheduled — as you (systemd timer)"),
+    ("cron-root", "🕒 Automatic, scheduled — as root (systemd timer)"),
 ]
 SYNC_TRIGGER_SHORT = {"manual": "▶️ Manual", "realtime": "⚡ Real-time", "cron-user": "🕒 Scheduled (as you)",
                       "cron-root": "🕒 Scheduled (as root)"}
@@ -2409,6 +2409,11 @@ def cron_daemon_running() -> bool:
 SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
 
 
+def systemd_quote(v) -> str:
+    """A value inside "…" in a unit file: % and $ would be expanded by systemd, " and \\ would end or escape it."""
+    return str(v).replace("%", "%%").replace("$", "$$").replace("\\", "\\\\").replace('"', '\\"')
+
+
 def sync_scheduler(job: dict) -> str:
     """'timer' or 'cron' for a scheduled sync ('' for real-time / manual ones)."""
     if not str(job.get("trigger", "")).startswith("cron-"):
@@ -2435,6 +2440,8 @@ def sync_timer_units(job: dict, script: Path | str, oncal: str) -> tuple[str, st
     computer was off happens soon after it starts again (cron skipped it). A run still going when the next is due
     isn't started twice (systemd won't start an active unit)."""
     root = job.get("trigger") == "cron-root"
+    # (the script writes its own log; like the cron line's >/dev/null, nothing goes to the journal — root's output
+    # names your files, and the system journal is readable by more than you. Root gets HOME=/root, as cron gave it.)
     service = f"""[Unit]
 Description=backupmanager scheduled sync {job['id']}{' (as root)' if root else ''}
 After=network-online.target
@@ -2442,8 +2449,10 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart="{script}" --cron
-"""
+ExecStart="{systemd_quote(script)}" --cron
+StandardOutput=null
+StandardError=null
+{'Environment=HOME=/root' + chr(10) if root else ''}"""
     timer = f"""[Unit]
 Description=backupmanager schedule for sync {job['id']}
 
@@ -2469,6 +2478,15 @@ def install_sync_timer(job: dict, script: Path | str) -> tuple[bool, str]:
         return False, f"the schedule '{job.get('schedule')}' can't be written as a systemd timer"
     service, timer = sync_timer_units(job, script, cal)
     sp, tp = sync_timer_paths(job)
+    ok, why = _install_sync_timer_files(job, sp, tp, service, timer)
+    if not ok:
+        notes = remove_sync_timer({**job, "scheduler": "timer"})   # (a half-installed timer never stays behind)
+        bad = [n for n in notes if n.startswith("❌")]
+        return False, why + (" — and " + "; ".join(bad) if bad else "")
+    return True, cal
+
+
+def _install_sync_timer_files(job: dict, sp: Path, tp: Path, service: str, timer: str) -> tuple[bool, str]:
     if job.get("trigger") == "cron-root":
         for text, path in ((service, sp), (timer, tp)):
             ok, err = _sudo_install_file(text, path, "0644")
@@ -2479,14 +2497,17 @@ def install_sync_timer(job: dict, script: Path | str) -> tuple[bool, str]:
         if r.returncode != 0:
             return False, f"couldn't start {tp.name}: {(r.stderr or r.stdout).strip()[:200]}"
     else:
-        SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-        sp.write_text(service)
-        tp.write_text(timer)
+        try:
+            SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+            sp.write_text(service)
+            tp.write_text(timer)
+        except OSError as e:
+            return False, f"couldn't write {tp.name}: {e.strerror or e}"
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", tp.name)
         if not ok:
             return False, f"couldn't start {tp.name}: {out}"
-    return True, cal
+    return True, ""
 
 
 def remove_sync_timer(job: dict) -> list[str]:
@@ -2498,6 +2519,7 @@ def remove_sync_timer(job: dict) -> list[str]:
         subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", tp.name], capture_output=True)
         r = subprocess.run(["sudo", "-n", "rm", "-f", str(sp), str(tp)], capture_output=True, text=True)
         subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+        subprocess.run(["sudo", "-n", "systemctl", "reset-failed", sp.name], capture_output=True)
         return [f"removed {tp.name}" if r.returncode == 0 else
                 f"❌ couldn't remove root's timer {tp.name}: {(r.stderr or r.stdout).strip()[:200]}"]
     if not (sp.exists() or tp.exists()):
@@ -2506,6 +2528,7 @@ def remove_sync_timer(job: dict) -> list[str]:
     sp.unlink(missing_ok=True)
     tp.unlink(missing_ok=True)
     run_systemctl_user("daemon-reload")
+    run_systemctl_user("reset-failed", sp.name)
     return [f"removed {tp.name}"]
 
 
@@ -2737,12 +2760,13 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         except OSError as e:
             return False, f"Couldn't write {script}: {e.strerror or e}"
     live = trigger
+    prev = old or dict(job)    # (what's installed now — the fallback below mustn't change what teardown looks at)
     if sync_scheduler(job) == "timer" and not sync_timer_calendar(job):
         job["scheduler"] = "cron"    # (systemd can't write this schedule: cron keeps it, as before .229)
         notes.append(f"⚠️ the schedule '{job.get('schedule')}' can't be a systemd timer, so it runs from cron — a run "
                      "missed while the computer is off is skipped")
-    torn = teardown_sync_job(old or job, keep_trigger=live, keep_script=script,
-                             keep_timer=sync_scheduler(job) == "timer" and sync_scheduler(old or job) == "timer")
+    torn = teardown_sync_job(prev, keep_trigger=live, keep_script=script,
+                             keep_timer=sync_scheduler(job) == "timer" and sync_scheduler(prev) == "timer")
     if root_teardown_failed(torn):   # (root's old line would keep running next to the new trigger: double syncs)
         return False, ("Root's old schedule for it couldn't be taken down, so the new one wasn't set up (both would "
                        "run):\n" + "\n".join(torn))
@@ -2763,7 +2787,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart="{script}" --watch
+ExecStart="{systemd_quote(script)}" --watch
 Restart=always
 RestartSec=10
 KillMode=control-group
@@ -2785,19 +2809,28 @@ WantedBy=default.target
         # the timer is in place: only now does a cron line of this job go (never both, never neither)
         gone = []
         if shutil.which("crontab"):
-            if cron_entry_present(job["id"]):
-                ok_c, msg = crontab_set_entry(job["id"], None)
-                gone.append("removed user cron entry" if ok_c else f"❌ couldn't edit your crontab: {msg}")
-            if (old or {}).get("trigger") == "cron-root" or job.get("trigger") == "cron-root":
-                if cron_entry_present(job["id"], root=True):
-                    ok_c, msg = crontab_set_entry(job["id"], None, root=True)
-                    gone.append("removed root cron entry" if ok_c else f"❌ couldn't edit root's crontab: {msg}")
+            # (a crontab that can't be read (None) counts as a failure: its line may still be there — both would run)
+            for root in (False, True):
+                if root and "cron-root" not in (prev.get("trigger"), job.get("trigger")):
+                    continue
+                present = cron_entry_present(job["id"], root=root)
+                who = "root's" if root else "your"
+                if present is None:
+                    gone.append(f"❌ couldn't read {who} crontab to take its line away")
+                elif present:
+                    ok_c, msg = crontab_set_entry(job["id"], None, root=root)
+                    gone.append(f"removed {'root' if root else 'user'} cron entry" if ok_c else
+                                f"❌ couldn't edit {who} crontab: {msg}")
         if any(g.startswith("❌") for g in gone):
-            remove_sync_timer(job)   # (both would run it: the timer goes again, cron keeps running it as before)
+            back = remove_sync_timer(job)   # (both would run it: the timer goes again, cron keeps running it)
             job["scheduler"] = "cron"
+            if root_teardown_failed(back):
+                return False, ("❌ Its cron line couldn't be removed, and root's new timer couldn't be taken away "
+                               "again either — it may run twice. Remove one by hand:\n" + "\n".join(gone + back))
             return False, "Its cron line couldn't be removed, so it stays on cron as it was:\n" + "\n".join(gone)
         notes = gone + notes
-        notes.insert(0, f"{'root' if trigger == 'cron-root' else 'user'} timer: {cal} (catches up after a power cut)")
+        notes.insert(0, f"{'root' if trigger == 'cron-root' else 'user'} timer: {cal} (catches up after a power cut)"
+                     + ("" if trigger == "cron-root" else linger_note().replace("\n\n", " ")))
     elif live in ("cron-user", "cron-root"):
         expr = job.get("schedule", "0 * * * *")
         if not valid_cron_expr(expr):
@@ -3055,8 +3088,14 @@ def sync_job_status(job: dict) -> str:
         _, active = run_systemctl_user("is-active", sync_unit_name(job))
         return f"● {active}" if active == "active" else f"○ {active or 'not installed'}"
     if sync_scheduler(job) == "timer":
-        if trig == "cron-root":
-            return "● scheduled (root, timer)" if job.get("script_path") else "○ not installed"
+        if trig == "cron-root":   # (is-enabled on a system unit needs no sudo)
+            try:
+                r = subprocess.run(["systemctl", "is-enabled", sync_timer_paths(job)[1].name], capture_output=True,
+                                   text=True, timeout=10)
+                en = (r.stdout or "").strip()
+            except (OSError, subprocess.TimeoutExpired):
+                en = "unknown"
+            return "● scheduled (root, timer)" if en == "enabled" else f"○ timer {en or 'missing'}"
         _, en = run_systemctl_user("is-enabled", sync_timer_paths(job)[1].name)
         return "● scheduled (timer)" if en.strip() == "enabled" else f"○ timer {en.strip() or 'missing'}"
     if trig == "cron-user":

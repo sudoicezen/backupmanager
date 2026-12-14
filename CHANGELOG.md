@@ -14,10 +14,18 @@ what it means: [docs/DECISIONS.md](docs/DECISIONS.md).
   "Scheduled" instead of "Cron"; a custom schedule is still typed the cron way (`30 1 * * *`) and converted.
 - **Syncs already on cron keep running exactly as before.** Nothing is moved behind your back: the 🩺 Setup Doctor
   shows an ℹ️ "Move it to a systemd timer" offer on each one. The move puts the timer in place first and only then
-  removes the cron line; if the line can't be removed, the timer is taken away again and the sync stays on cron (it
-  never runs twice and is never left without a schedule).
+  removes the cron line; if the line can't be removed (or your crontab can't even be read), the timer is taken away
+  again and the sync stays on cron (it never runs twice and is never left without a schedule). A timer that couldn't
+  be started is removed again, never left half set up.
+- **One thing cron did that a timer of your own doesn't:** cron ran your syncs while nobody was logged in. Your own
+  timer runs only while you're logged in, unless lingering is on (a run missed meanwhile happens when you log in).
+  Moving a sync that runs as you asks first when lingering is off, with the command for a server
+  (`sudo loginctl enable-linger $USER`); saving one says so too. Root syncs don't need it.
 - A schedule systemd can't write the same way ("the 1st of the month **or** Mondays") stays on cron, and saving it
-  says so.
+  says so. `@daily`, `@hourly`, `@weekly` and `@monthly` convert, and so do weekday ranges that start on Sunday
+  (`0-3`) — also for Backrest plans imported from now on.
+- Like the cron line (`>/dev/null`), the timer sends nothing to the system journal: the sync writes its own log, and
+  root's output names your files. Root's timer gets `HOME=/root`, as cron gave it.
 - No cron daemon is needed any more for new setups; the app only asks for it while a sync still runs from cron.
 - Pausing or deleting a sync takes its timer away; uninstalling removes root's sync timers too; "What this job made"
   lists the timer and its service.

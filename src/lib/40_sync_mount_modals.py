@@ -6,8 +6,9 @@ class SyncJobModal(ModalScreen[dict | None]):
         "realtime": "A systemd user service syncs whenever the watched side(s) change, a few seconds after "
                     "changes settle, and once at start-up.",
         "cron-user": "Runs on the schedule below, as you, from a systemd timer: a run missed while the computer was "
-                     "off happens soon after it starts again. (A sync saved before 2026.12.10.229 keeps running "
-                     "from your crontab until you move it: 🩺 Setup Doctor.)",
+                     "off happens soon after it starts again. It runs only while you're logged in unless lingering "
+                     "is on (on a server: sudo loginctl enable-linger $USER). (A sync saved before 2026.12.10.229 "
+                     "keeps running from your crontab until you move it: 🩺 Setup Doctor.)",
         "cron-root": "Runs on the schedule below as root, from a systemd timer — only for folders your user "
                      "can't read. Files it creates locally are owned by root. Its script is installed to "
                      "/usr/local/lib/backupmanager. You'll be asked for your sudo password.",

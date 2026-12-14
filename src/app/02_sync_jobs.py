@@ -289,7 +289,7 @@
                     "⚠️ Root would write in folders others control",
                     "This job runs as root, and it writes and deletes in:\n  " + "\n  ".join(foreign) +
                     "\n\nAnything running as that user could put a link there and make root's sync write or delete "
-                    "somewhere else on the system. Safer: run the job as you (🕒 your own crontab), or sync into a "
+                    "somewhere else on the system. Safer: run the job as you (🕒 scheduled, as you), or sync into a "
                     "folder that only root can change.", "Save anyway",
                     lambda: self._save_sync_job({**res, "_root_ok": True, "create_marker": create_marker}, existing),
                     "warning")

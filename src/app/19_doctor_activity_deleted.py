@@ -232,7 +232,18 @@
         if act == "markers":
             self._job_markers(kind, job)
             return
-        if act == "totimer":   # a sync on cron → a systemd timer: the timer first, then its cron line goes
+        if act in ("totimer", "totimer!"):   # a sync on cron → a systemd timer: the timer first, then its cron line goes
+            if act == "totimer" and job.get("trigger") == "cron-user" and shutil.which("loginctl") and \
+                    not linger_enabled():
+                # (cron runs it whether or not you're logged in; your own timers don't, without lingering)
+                self._confirm(
+                    "Runs only while you're logged in",
+                    "Your crontab runs this sync even when nobody is logged in. A timer of your own only runs while "
+                    "you are (a run missed meanwhile happens when you log in), unless lingering is on for your "
+                    "account. On a server, turn it on first:\n\n  sudo loginctl enable-linger $USER\n\nthen move "
+                    "it. Or move it now if you're always logged in here (a desktop), or keep it on cron.",
+                    "Move it anyway", lambda: self._doctor_fix(kind, job, "totimer!"), "warning")
+                return
             if job.get("trigger") == "cron-root" and not self._prime_sudo():
                 return
             old = dict(job)

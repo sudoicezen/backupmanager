@@ -4563,8 +4563,11 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
         assert BM.install_replication(rep)[0], fs
     sync = {"id": "rootsync", "source": "/srv/a", "dest": "/srv/b", "mode": "oneway", "trigger": "cron-root",
             "schedule": "0 * * * *", "tool": "rsync", "pre_steps": [{"type": "command", "command": "true"}]}
-    st["syncs"] = [sync]
+    tsync = {**sync, "id": "roottsync", "scheduler": "timer"}   # (and one on root's systemd timer: .229)
+    st["syncs"] = [sync, tsync]
     assert BM.apply_sync_job(st, sync)[0]
+    ok, why = BM.apply_sync_job(st, tsync)
+    assert ok, why
     BM.install_pre_hook("sync", sync)
     assert BM.generate_snapshot_job({"name": "rootsnap", "fs": "btrfs", "target": "/srv", "dest_dir": "/srv/.snapshots",
                                      "schedule": "*-*-* *:00:00", "keep": 24})[0]
@@ -4573,7 +4576,8 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
         files[f"/etc/systemd/system/dh{i}.service"] = t
     kinds = " ".join(files)
     for want in ("backrest", "check", "drill", "replicate", "rclone-sync-rootsync", ".rclone.conf", ".repo",
-                 ".key", ".known_hosts", "disk-health", "rootsnap"):
+                 ".key", ".known_hosts", "disk-health", "rootsnap", "backupmanager-sync-roottsync.timer",
+                 "backupmanager-sync-roottsync.service"):
         assert want in kinds, (want, kinds)
     assert all(home not in c for c in cron), cron
     # nothing root runs mentions your home folder at all (alerts go through the outbox) — the only exception: the
@@ -10514,6 +10518,29 @@ def test_sync_timers_229(monkeypatch, tmp_path):
     st["syncs"].append(j2)
     ok, msg = BM.apply_sync_job(st, j2)
     assert ok and j2["scheduler"] == "cron" and "can't be a systemd timer" in msg, msg
+    # review of .229: a crontab that can't be read is a failure (its line may still be there: both would run) —
+    # the timer goes again and the sync stays on cron, said
+    j3 = {**{k: v for k, v in job.items() if k not in ("script_path", "scheduler")}, "id": "m"}
+    st["syncs"].append(j3)
+    assert BM.apply_sync_job(st, j3, dict(j3))[0]
+    o3 = dict(j3)
+    j3["scheduler"] = "timer"
+    monkeypatch.setattr(BM, "cron_entry_present", lambda jid, root=False: None if jid == "m" else cron.get(jid, False))
+    ok, msg = BM.apply_sync_job(st, j3, o3)
+    assert not ok and j3["scheduler"] == "cron" and "couldn't read" in msg, msg
+    assert not BM.sync_timer_paths(j3)[1].exists()
+    monkeypatch.setattr(BM, "cron_entry_present", lambda jid, root=False: cron.get(jid, False))
+    # a timer that can't be started: its files don't stay behind
+    real = BM.run_systemctl_user
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: (False, "boom") if a[:2] == ("enable", "--now") else real(*a))
+    ok, why = BM.install_sync_timer({**j3, "id": "n", "scheduler": "timer"}, "/x/s.sh")
+    assert not ok and not BM.sync_timer_paths({**j3, "id": "n"})[1].exists(), why
+    monkeypatch.setattr(BM, "run_systemctl_user", real)
+    # odd characters in the script's folder: systemd sees them as they are
+    svc, _t = BM.sync_timer_units(job, '/home/a b/50%/$x"y.sh', "daily")
+    assert 'ExecStart="/home/a b/50%%/$$x\\"y.sh" --cron' in svc, svc
+    assert "StandardOutput=null" in svc and "HOME=/root" not in svc
+    assert "Environment=HOME=/root" in BM.sync_timer_units({**job, "trigger": "cron-root"}, "/s.sh", "daily")[0]
     # paused / deleted: the timer goes too
     BM.remove_sync_job(job)
     assert not tp.exists()

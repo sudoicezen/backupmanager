@@ -121,6 +121,10 @@ def backrest_retention(plan: dict) -> dict:
 
 def cron_to_oncalendar(cron: str) -> str | None:
     """Standard 5-field cron → systemd OnCalendar (numbers, *, lists, ranges, */n). None if unsupported."""
+    short = {"@hourly": "hourly", "@daily": "daily", "@midnight": "daily", "@weekly": "weekly", "@monthly": "monthly",
+             "@yearly": "yearly", "@annually": "yearly"}   # (the same times as cron's)
+    if (cron or "").strip() in short:
+        return short[cron.strip()]
     f = (cron or "").split()
     if len(f) != 5:
         return None
@@ -150,6 +154,9 @@ def cron_to_oncalendar(cron: str) -> str | None:
         for p in dow.split(","):
             if "-" in p:
                 a, b = p.split("-")
+                if a == "0" and b != "0":   # (systemd's week starts on Monday: Sun..Wed is refused — Sun,Mon..Wed)
+                    names.append("Mon..Sun" if b == "7" else ("Sun,Mon" if b == "1" else f"Sun,Mon..{days[b]}"))
+                    continue
                 names.append(f"{days[a]}..{days[b]}")
             else:
                 names.append(days[p])

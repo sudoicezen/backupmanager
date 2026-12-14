@@ -105,6 +105,11 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         run = [("sudo " if trig == "cron-root" else "") + f"bash {shlex.quote(str(script))}"]
         logs = str(sync_run_dirs(job)["log"]) + (f"   ·   journalctl --user -u {sync_unit_name(job)}"
                                                   if job.get("trigger") == "realtime" else "")
+        if sync_scheduler(job) == "timer":
+            tn = sync_timer_paths(job)[1].name
+            sc = "sudo systemctl" if trig == "cron-root" else "systemctl --user"
+            run += [f"{sc} start {sync_timer_base(job)}.service      # run it now, like the timer does",
+                    f"{sc} list-timers {tn}     # when it runs next"]
     elif kind == "mount":
         svc = job.get("unit_name") or f"rclone-mount-{job['name']}.service"
         system = job.get("scope") == "system"

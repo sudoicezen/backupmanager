@@ -10565,7 +10565,8 @@ def test_sync_timers_229(monkeypatch, tmp_path):
     svc, _t = BM.sync_timer_units(job, '/home/a b/50%/$x"y.sh', "daily")
     assert 'ExecStart="/home/a b/50%%/$$x\\"y.sh" --cron' in svc, svc
     assert "StandardOutput=null" in svc and "HOME=/root" not in svc
-    assert "Environment=HOME=/root" in BM.sync_timer_units({**job, "trigger": "cron-root"}, "/s.sh", "daily")[0]
+    _svc = BM.sync_timer_units({**job, "trigger": "cron-root"}, "/s.sh", "daily")[0]   # (HOME: root's, or in /var with ProtectHome — .240)
+    assert "Environment=HOME=/root" in _svc or f"Environment=HOME={BM.ROOT_SYNC_STATE_DIR}" in _svc
     # paused / deleted: the timer goes too
     BM.remove_sync_job(job)
     assert not tp.exists()
@@ -10750,3 +10751,28 @@ def test_container_mounts_reads_docker_inspect(monkeypatch):
     assert "s3cret" not in json.dumps(m)                        # (a container's other settings never kept)
     assert [(x["name"], x["src"], x["puid"], x["user"], x["type"]) for x in m] == [
         ("sonarr", "/srv/sonarr", "1000", "", "bind"), ("db", "/var/lib/docker/volumes/pg/_data", "", "999", "volume")]
+
+
+def test_root_syncs_get_protect_home_where_it_cant_break_them():
+    """ProtectHome= for syncs root runs on a schedule (2026.12.10.240) — an extra wall that never breaks a sync or makes
+    it delete anything (review of .240): hidden only for a one-way / copy sync between folders on this computer, none
+    in or holding a home folder, no before-sync steps; read-only for other one-way / copy syncs that write nothing into
+    a home folder (a mirror of / sees /home as it is — never empty — and root's own keys still read); as before for
+    two-way syncs (their saved listings) and anything that writes into a home folder."""
+    j = lambda **k: {"id": "x", "trigger": "cron-root", "source": "/srv/a", "dest": "/mnt/b", "mode": "oneway", **k}  # noqa: E731
+    assert BM.sync_protect_home(j()) == "yes"
+    assert BM.sync_protect_home(j(source="/")) == "read-only"                # (holds /home: never shown empty)
+    assert BM.sync_protect_home(j(source="/home/alex/pics")) == "read-only"
+    assert BM.sync_protect_home(j(dest="gd:x")) == "read-only"               # (a remote: root's ssh keys / settings)
+    assert BM.sync_protect_home(j(pre_steps=[{"type": "postgres", "folder": "/srv/a/dumps"}])) == "read-only"
+    assert BM.sync_protect_home(j(pre_steps=[{"type": "postgres", "folder": "/home/a/dumps"}])) == ""
+    assert BM.sync_protect_home(j(dest="/home/alex/x")) == ""
+    assert BM.sync_protect_home(j(dest="/")) == ""                            # (writes over everything, homes too)
+    assert BM.sync_protect_home(j(mode="bisync")) == ""                       # (its saved listings stay where they are)
+    assert BM.sync_protect_home(j(trigger="cron")) == ""                      # (yours: not a root job)
+    svc, _t = BM.sync_timer_units(j(), "/usr/local/lib/backupmanager/x.sh", "daily")
+    assert "ProtectHome=yes" in svc and f"HOME={BM.ROOT_SYNC_STATE_DIR}" in svc and "HOME=/root" not in svc
+    svc, _t = BM.sync_timer_units(j(dest="gd:x"), "/usr/local/lib/backupmanager/x.sh", "daily")
+    assert "ProtectHome=read-only" in svc and "HOME=/root" in svc
+    svc, _t = BM.sync_timer_units(j(mode="bisync"), "/usr/local/lib/backupmanager/x.sh", "daily")
+    assert "ProtectHome" not in svc and "HOME=/root" in svc

@@ -2476,6 +2476,37 @@ def sync_timer_paths(job: dict) -> tuple[Path, Path]:
     return d / f"{b}.service", d / f"{b}.timer"
 
 
+def sync_protect_home(job: dict) -> str:
+    """For a sync root runs on a schedule: how much of the home folders (/home, /root, /run/user) its service may see —
+    an extra wall that must never break a sync or make it delete anything:
+    "yes" (hidden) only for a one-way / copy sync with no before-sync steps whose every side is a folder on this
+      computer, none of them in a home folder or holding one (a mirror of / that saw /home empty would delete its
+      copy at the destination);
+    "read-only" for another one-way / copy sync that writes nothing into a home folder (all of it still visible —
+      nothing looks empty — root's own ssh keys and settings still read);
+    "" (as before) for a two-way sync (its saved listings), and anything that writes into a home folder (a
+      destination, a dump folder of a before-sync step)."""
+    if job.get("trigger") != "cron-root" or job.get("mode", "oneway") not in ("oneway", "copy"):
+        return ""
+    homes = {"/home", "/root", "/run/user", os.path.realpath("/home"), os.path.realpath("/root")}
+
+    def touches_home(p: str) -> bool:   # (inside a home folder, or holding one — as written and where it leads)
+        if not str(p).startswith(("/", "~")):
+            return False
+        cands = {os.path.expanduser(p).rstrip("/") or "/", os.path.realpath(os.path.expanduser(p)).rstrip("/") or "/"}
+        return any(c == h or c.startswith(h.rstrip("/") + "/") or h.startswith(c.rstrip("/") + "/") or c == "/"
+                   for c in cands for h in homes)
+    src = str(job.get("source") or "")
+    sides = [src] + sync_dests(job)
+    writes = [d for d in sync_dests(job) if str(d).startswith("/")] + \
+        [str(st.get("folder") or "") for st in job.get("pre_steps") or [] if st.get("folder")]
+    if any(touches_home(w) for w in writes):
+        return ""
+    if job.get("pre_steps") or any(not str(x).startswith("/") for x in sides) or touches_home(src):
+        return "read-only"
+    return "yes"
+
+
 def sync_timer_units(job: dict, script: Path | str, oncal: str) -> tuple[str, str]:
     """The service (runs the script once, like cron did) and its timer. Persistent=true: a run missed while the
     computer was off happens soon after it starts again (cron skipped it). A run still going when the next is due
@@ -2493,7 +2524,11 @@ Type=oneshot
 ExecStart="{systemd_quote(script)}" --cron
 StandardOutput=null
 StandardError=null
-{'Environment=HOME=/root' + chr(10) if root else ''}"""
+{(('Environment=HOME=/root' + chr(10)) if sync_protect_home(job) != "yes" else
+   (f'Environment=HOME={ROOT_SYNC_STATE_DIR}' + chr(10))) +
+  ((f'ProtectHome={sync_protect_home(job)}' + chr(10) +
+    '# (an extra wall: the home folders are hidden from this sync, or read-only where it reads yours — added by '
+    'backupmanager 2026.12.10.240)' + chr(10)) if sync_protect_home(job) else '') if root else ''}"""
     timer = f"""[Unit]
 Description=backupmanager schedule for sync {job['id']}
 

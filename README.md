@@ -335,6 +335,19 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.240
+
+**An extra wall around syncs root runs: your home folders hidden from them, or read-only.**
+- A one-way or copy sync root runs on a schedule now has systemd's `ProtectHome=`: between folders on this computer,
+  none of them in (or holding) a home folder, with no before-sync steps, your home folders, root's and `/run/user`
+  are hidden from it; any other one-way or copy sync that writes nothing into a home folder sees them read-only: it
+  can read, never change (everything stays visible, so a mirror of `/` never sees `/home` empty).
+- Left as before, so nothing breaks: two-way syncs (their saved listings), and syncs that write into a home folder
+  (a destination, or a before-sync step's dump folder).
+- Tested for real in a throw-away VM: a mirror, a two-way sync and rsync with the home folders hidden; the read-only
+  one copies your folder and can't write to it.
+- Settings format 40: existing jobs are asked once to have their files rewritten (root syncs pick up the wall).
+
 ### 2026.12.10.239
 
 **The last quiet gaps: syncs, Syncthing and Proxmox Backup Server.**
@@ -404,25 +417,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   keep an imported plan or start over (linked from the README's "Coming from Backrest?").
 - Settings format 36: existing jobs are asked once to have their files rewritten (plans pick up the "continue from
   the newest snapshot" step).
-
-### 2026.12.10.235
-
-**🔍 Know before it runs what a job can't read**, and no more quiet gaps in root jobs, the config backup or dumps.
-- **A permissions check for every backup and sync.** Right after you save a job, and any time from its menu
-  ("🔍 What can it read?"), the app lists what the job won't be able to read (or, for a sync, write), checked the way
-  your scheduled jobs run, and says why for each item in plain words: whether you're the owner, in its group, or
-  neither, and which of the three rules Linux used (it never takes the best one: a file you own with `---rwx---` is
-  closed to you). Each comes with the fix that fits. A group you were just added to that your timers don't have yet is
-  spotted too. It never suggests joining the `docker` group to read files: that group can do anything root can.
-- **Imported Backrest plans** (they run as root) now send the 📄 skipped-files report too: it travels with the plan's
-  ⚠️ alert through the outbox; root keeps its own copy in `/var/log/backupmanager/skipped`. Logs › 📄 Skipped Files
-  lists both.
-- **A failed before-backup step** (a database dump) still lets the backup run, but the run now ends ⚠️ instead of ✅:
-  that backup may not hold the dump.
-- **The scheduled config backup** says when it couldn't read some files (root-only ones on a timer), naming them,
-  instead of a quiet "ok": the restore kit would have lacked them.
-- Fix: the report attached on Discord was named `….txt_`, so Discord didn't show it as text. It's `….txt` now.
-- Settings format 35: existing jobs are asked once to have their files rewritten.
 <!-- recent-changes:end -->
 
 ## License

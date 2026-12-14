@@ -4,6 +4,19 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.240
+
+**An extra wall around syncs root runs: your home folders hidden from them, or read-only.**
+- A one-way or copy sync root runs on a schedule now has systemd's `ProtectHome=`: between folders on this computer,
+  none of them in (or holding) a home folder, with no before-sync steps, your home folders, root's and `/run/user`
+  are hidden from it; any other one-way or copy sync that writes nothing into a home folder sees them read-only: it
+  can read, never change (everything stays visible, so a mirror of `/` never sees `/home` empty).
+- Left as before, so nothing breaks: two-way syncs (their saved listings), and syncs that write into a home folder
+  (a destination, or a before-sync step's dump folder).
+- Tested for real in a throw-away VM: a mirror, a two-way sync and rsync with the home folders hidden; the read-only
+  one copies your folder and can't write to it.
+- Settings format 40: existing jobs are asked once to have their files rewritten (root syncs pick up the wall).
+
 ### 2026.12.10.239
 
 **The last quiet gaps: syncs, Syncthing and Proxmox Backup Server.**

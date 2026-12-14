@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Syncs root runs get ProtectHome= (decided 2026-12-14)](#syncs-root-runs-get-protecthome-decided-2026-12-14)
 - [Files a backup can't read: never silent, a report of what and why, then a way to read them (decided 2026-12-14)](#files-a-backup-cant-read-never-silent-a-report-of-what-and-why-then-a-way-to-read-them-decided-2026-12-14)
 - [Source folders keep their real paths in backups; a moved folder is handled, not translated (decided 2026-12-13)](#source-folders-keep-their-real-paths-in-backups-a-moved-folder-is-handled-not-translated-decided-2026-12-13)
 - [A lock left by a run that was cut off is removed on its own (decided 2026-12-13)](#a-lock-left-by-a-run-that-was-cut-off-is-removed-on-its-own-decided-2026-12-13)
@@ -56,6 +57,20 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Syncs root runs get ProtectHome= (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.240.
+
+Root syncs were already sealed (nothing of yours runs or is read unguarded), but nothing stopped a root sync's
+service from seeing the home folders at all. systemd's `ProtectHome=` adds that wall, chosen per sync so it never
+breaks one or makes it delete anything (a review of the first draft found both): `yes` (home folders, `/root` and
+`/run/user` hidden; `HOME` in `/var/lib/backupmanager/root-sync`) only for a one-way / copy sync between folders on this
+computer, none in or holding a home folder, with no before-sync steps — a mirror of `/` that saw `/home` empty would
+have deleted its copy at the destination; `read-only` for any other one-way / copy sync that writes nothing into a home
+folder (all visible, so nothing looks empty; root's own ssh keys and settings still read); unchanged for two-way syncs
+(their saved listings live under root's home) and for anything that writes into a home folder, a before-sync step's
+dump folder included. `/home` that is a link (`/var/home` on Fedora Silverblue) is recognised both ways. Tested in a VM with real rclone (mirror, bisync) and rsync.
 ## Files a backup can't read: never silent, a report of what and why, then a way to read them (decided 2026-12-14)
 
 **Status:** the warning level, the skipped-files report and its attachment shipped in 2026.12.10.234 for restic,

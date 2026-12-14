@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.232"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.233"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -27973,6 +27973,7 @@ async def _take_screenshots(folder: Path, size: tuple[int, int] = (172, 50)) -> 
     folder.mkdir(parents=True, exist_ok=True)
     app = BackupManagerApp()
     n = 0
+    done: list[tuple[str, str]] = []
     async with app.run_test(size=size) as pilot:
         await pilot.pause(3)
 
@@ -28007,12 +28008,37 @@ async def _take_screenshots(folder: Path, size: tuple[int, int] = (172, 50)) -> 
                     app.clear_notifications()
                 await pilot.pause(0.3)
                 app.save_screenshot(filename=f"{i:02d}-{name}.svg", path=str(folder))
+                svg_give_size(folder / f"{i:02d}-{name}.svg")
+                done.append((f"{i:02d}-{name}.svg", name))
                 n += 1
                 print(f"  {i:02d}-{name}.svg", flush=True)
             except Exception as e:  # noqa: BLE001
                 print(f"  {name}: skipped ({e})", flush=True)
         (folder / "status-page.html").write_text(status_html(status_data(app.state)))
+    # a gallery page: GitHub shows a folder's README.md under its file list — every screen, large, one per row
+    (folder / "README.md").write_text(
+        "# backupmanager screenshots\n\nMade by the demo mode (`./backupmanager.py --screenshots`): a made-up home "
+        "server, refreshed on every push. Click a picture for full size.\n\n"
+        + "".join(f"## {name.replace('-', ' ').capitalize()}\n\n[![{name}]({f})]({f})\n\n" for f, name in done))
     return n
+
+
+def svg_give_size(path: Path) -> None:
+    """Rich writes the terminal picture with a viewBox only: shown as an image (GitHub, a browser) it then has no size
+    and falls back to a tiny 300×150 box (or none, in a table). Its own width and height make it show full size."""
+    try:
+        t = path.read_text()
+    except OSError:
+        return
+    tag = re.search(r"<svg\b[^>]*>", t)          # (the opening tag, wherever it starts: an <?xml?> line before it)
+    if not tag or re.search(r'\s(width|height)="', tag.group(0)):
+        return
+    m = re.search(r'\sviewBox="0 0 ([0-9.]+) ([0-9.]+)"', tag.group(0))
+    if not m:
+        return
+    w, h = round(float(m.group(1))), round(float(m.group(2)))
+    at = tag.start() + m.start()
+    path.write_text(t[:at] + f' width="{w}" height="{h}"' + t[at:])
 
 
 def run_health_alerts() -> int:

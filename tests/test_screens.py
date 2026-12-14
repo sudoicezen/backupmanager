@@ -10604,3 +10604,22 @@ print("ok")
     r = subprocess.run([sys.executable, "-c", code, str(BM.Path(BM.__file__).resolve())], capture_output=True,
                        text=True, env=env, timeout=120)
     assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout[-2000:] + r.stderr[-3000:]
+
+
+def test_screenshots_carry_their_size(tmp_path):
+    """2026.12.10.233: Rich writes SVGs with a viewBox only — shown as an image (GitHub) they had no size and came out
+    as tiny 300×150 boxes. The demo screenshots get their own width and height, once, and stay valid XML."""
+    import xml.etree.ElementTree as ET
+    f = tmp_path / "a.svg"
+    for head in ("", '<?xml version="1.0"?>\n'):
+        f.write_text(head + '<svg class="rich-terminal" viewBox="0 0 2117 1270.0" xmlns="http://www.w3.org/2000/svg">'
+                     '<rect stroke-width="1" width="5" height="5"/></svg>')
+        BM.svg_give_size(f)
+        once = f.read_text()
+        assert '<svg class="rich-terminal" width="2117" height="1270" viewBox="0 0 2117 1270.0"' in once, once
+        BM.svg_give_size(f)
+        assert f.read_text() == once                      # (only once)
+        ET.fromstring(once.split("\n", 1)[1] if head else once)
+    f.write_text('<svg viewBox="0 0 10 10" width="10" xmlns="http://www.w3.org/2000/svg"/>')
+    BM.svg_give_size(f)
+    assert f.read_text().count("width=") == 1             # (a size it already has is kept)

@@ -4,6 +4,19 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.233
+
+The README and the screenshots, made easier to read.
+- **Screenshots show again.** The pictures had no size of their own, so GitHub showed them as tiny boxes (or not at
+  all in the README's table). Each now carries its real size, the README shows four key screens one per row, and the
+  screenshots branch has a gallery page with every screen, large.
+- **The README starts with what a newcomer needs:** why backups matter, ten reasons, a fit check, what it does and
+  the quick start, which used to sit two-thirds of the way down. It now also mentions surviving power cuts and hangs.
+  The technical details (what it adds on top of the tools, the full feature list, where every file goes, signed
+  releases, working on the code) moved to [docs/TECHNICAL.md](docs/TECHNICAL.md).
+- Out-of-date lines corrected: schedules are systemd timers (cron only for older syncs), the Backrest importer is an
+  add-on, 400+ tests.
+
 ### 2026.12.10.232
 
 **The Backrest importer is now an add-on** (🧩 Plugins › "Backrest importer"), as decided in the trim: importing is

@@ -993,6 +993,27 @@ async def test_storage_homes(bm):
         member = {**blank, "fstype": "zfs_member"}
         app._table_row = lambda tid, rows: member
         assert app._disk_row_menu()[0][0].startswith("🗄 It's part of a ZFS pool")
+        # 2026.12.10.245: partitioning, Wipe and NUKE are the disktools add-on — off, the row offers it (one entry)
+        # and the buttons offer to turn it on; Format and the partition editor stay
+        app._table_row = lambda tid, rows: blank
+        bm.NS_LOADED.discard("disktools")
+        try:
+            labels = [lbl for lbl, _f in app._disk_row_menu()]
+            assert any("disk tools add-on" in x for x in labels) and sum("Format" in x for x in labels) == 1
+            assert not any(x.startswith(("🧨", "☢", "🧭", "🗑", "➕", "🧩 New")) for x in labels)
+            assert any("Partition editor" in x for x in labels)
+            offered = []
+            app._ns_offer = lambda mid: offered.append(mid) or False
+            for bid in sorted(bm.DISKTOOLS_BUTTONS):
+                assert app._handle_disks_button(bid) is True
+            assert offered == ["disktools"] * len(bm.DISKTOOLS_BUTTONS)
+            fmt = []
+            app._disk_format = lambda d: fmt.append(d["path"])
+            app._disk_prepare_found("/dev/zvol/tank/v", "/dev/zd0", [{**blank, "path": "/dev/zd0", "stable": "x"}], {})
+            assert fmt == ["/dev/zd0"]                  # (a new volume: formatted whole without the add-on)
+        finally:
+            bm.NS_LOADED.add("disktools")
+            app.__dict__.pop("_ns_offer", None)
 
 
 async def test_zpool_remove_healthy_no_force(bm, monkeypatch):
@@ -3362,7 +3383,7 @@ async def test_guided_setup_on_first_start(bm):
             await pilot.pause(0.5)
             assert ("uptime" in app.state["plugins_enabled"]) is want_page, (mons, was_on, app.state["plugins_enabled"])
             assert ("uptime" in app.state["modules_enabled"]) is want_mod
-            assert app.state["addons_moved"] == ["uptime"]
+            assert app.state["addons_moved"] == ["uptime", "disktools"]
             if mons and was_on:   # its page turned off later: the file its timer runs stays in step (kept)
                 app._plugin_off("uptime")
                 await pilot.pause(0.1)

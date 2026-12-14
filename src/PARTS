@@ -121,3 +121,6 @@ app/17b_uptime_monitor.py	    # ----- 🚦 Uptime Monitor -----
 @module remotehealth the remote health monitor (live CPU, memory, disks, network, GPU of other computers over SSH)
 lib/08b_remote_health.py	# --- 📈 REMOTE HEALTH MONITOR (add-on): live CPU, memory, disks, network and GPU of your other computers over SSH ---
 app/23b_remote_health.py	    # ----- 📈 Remote health monitor (the remotehealth add-on) -----
+@module disktools the disk tools (partitioning, Wipe, NUKE; Format, the partition editor and the bootable USB stay core)
+lib/06b_disk_tools.py	# --- 🧩 PARTITIONING (the disktools add-on): partition names, free space, sizes ---
+app/24b_disk_tools.py	    # ----- 🧩 partitioning & secure wipe (the disktools add-on): partition tables, partitions, guided layouts, Wipe, NUKE -----

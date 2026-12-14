@@ -329,7 +329,10 @@
             self._show_text("Volume not found", f"{path} didn't appear as a block device. Open Disks & Partitions "
                                                 "in a moment and partition it from there.")
             return
-        self._disk_new_table(d)
+        if "disktools" in NS_LOADED:
+            self._disk_new_table(d)
+        else:   # (partitioning is the disk tools add-on: a volume can simply be formatted whole)
+            self._disk_format(d)
 
     # ----- Add Mount (SMB / NFS / local) -----
     def _fs_add_mount(self) -> None:

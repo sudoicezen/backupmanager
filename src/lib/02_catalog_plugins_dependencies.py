@@ -158,6 +158,9 @@ PLUGINS: dict[str, dict] = {
     "ssh": {"title": "SSH: keys, hosts, sessions & file copies", "tools": ["ssh"],
             "views": ["view-ssh", "view-ssh-connect", "view-scp"], "sense": False,
             "group": "🌐 Network & remote", "goal": "Other machines over SSH: keys, sessions, file copies"},
+    "disktools": {"title": "Disk tools: partitioning, Wipe and NUKE", "tools": [], "views": [], "module": "disktools",
+                  "sense": False, "group": "💽 Storage",
+                  "goal": "Partition new disks (guided), wipe them, or zero a whole drive before giving it away"},
     "health": {"title": "Remote health monitor (live CPU, memory, disks over SSH)", "tools": [], "views": ["view-health"],
                "module": "remotehealth", "sense": False,
                "group": "🌐 Network & remote", "goal": "Watch my other machines' CPU, memory, disks and network live"},
@@ -190,6 +193,8 @@ PLUGIN_OF_VIEW = {v: pid for pid, p in PLUGINS.items() for v in p["views"]}
 LEGACY_PLUGINS = ("rclone", "rsync", "restic", "borg", "kopia", "tar", "clonezilla", "ssh", "wireguard", "zfs",
                   "btrfs", "disks", "shares", "docker", "podman")
 NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "osalerts", "rehearsal")
+DISKTOOLS_BUTTONS = {"btn-disk-table", "btn-disk-addpart", "btn-disk-delpart", "btn-disk-wipe", "btn-disk-guided",
+                     "btn-disk-nuke"}   # (Disks page buttons whose code is the disktools add-on)
 HIDDEN_VIEWS: set[str] = {"view-k8s"}      # pages of plugins that are off (kept up to date by the app)
 
 

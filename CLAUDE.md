@@ -18,7 +18,7 @@ to run or restore their backups.
 - **Built modules:** pieces after `@module <name> …` in `src/PARTS` go into `modules/<name>.py`. Today: `vmlab`
   (lib 44–47 rehearsal pieces: cloud images, VM storage, rehearsal, gateway + app/18_rehearsal) `wireguard` (lib/07 + app/23_wireguard; the page
   layout is in app/22) and `firewall` (lib/11b + app/22b; the
-  shared helpers — settings file, systemctl, clipboard — stay core in lib/11) and `backrestimport` (lib/10b + app/08b: the Backrest importer; imported plans run without it) and `remotehealth` (lib/08b + app/23b: the live SSH health dashboard, plugin `health`; the fleet look and `_health_all_hosts` stay core) and `uptime` (lib/32b + app/17b: the checks, their every-minute timer and the status web server; what's read — monitor_rows, everything_report, status_data, anomaly alerts — stays core in lib/32; `--watch` without it → `watch_module_missing`, never a download) and `sharing` (lib/11c + app/26b: Samba shares / NFS exports from
+  shared helpers — settings file, systemctl, clipboard — stay core in lib/11) and `backrestimport` (lib/10b + app/08b: the Backrest importer; imported plans run without it) and `disktools` (lib/06b + app/24b: partition tables, add/delete partition, guided partitioning, Wipe, NUKE — buttons in `DISKTOOLS_BUTTONS` offer it; Format, cfdisk, bootable USB, new pools stay core for offline recovery) and `remotehealth` (lib/08b + app/23b: the live SSH health dashboard, plugin `health`; the fleet look and `_health_all_hosts` stay core) and `uptime` (lib/32b + app/17b: the checks, their every-minute timer and the status web server; what's read — monitor_rows, everything_report, status_data, anomaly alerts — stays core in lib/32; `--watch` without it → `watch_module_missing`, never a download) and `sharing` (lib/11c + app/26b: Samba shares / NFS exports from
   this computer; mounting other computers' shares (fstab page) and Syncthing stay core). They're "namespace" modules: exec'd in the main
   script's globals after the SHA-256 check (`load_namespace_module`), their app/ methods copied onto
   BackupManagerApp. Page *layouts* stay in core (`src/app/00_app_core.py`; WireGuard's and the firewall's in
@@ -127,8 +127,9 @@ to run or restore their backups.
   WireGuard, sharing folders from this computer (Samba/NFS), Docker/Podman and the rehearsal.
 - **Stayed core after weighing it (2026.12.10.119):** the Virtual machines page (it's VM *backup & restore*, and the
   recovery scorecard warns about unprotected VMs with its code), Syncthing (a way of syncing, small, used by the lab),
-  mounting other computers' shares (a common backup destination) and the disk tools (guided partitioning, bootable
-  USB, secure wipe: a rescue USB is made *during* a recovery, maybe from an offline copy that can't download a module).
+  mounting other computers' shares (a common backup destination) and what a recovery needs from the disk tools
+  (Format, the cfdisk editor, the bootable USB: made *during* a recovery, maybe offline). Partitioning, Wipe and NUKE
+  became the `disktools` add-on in .245 (the owner chose that split).
 - **Feature budget:** a new feature must make backing up or restoring safer or easier, or replace something that
   exists. Anything else — and "Advanced" options — is added only when the owner asks for it. Before adding, ask:
   does it serve the core? what does it cost to keep safe? could an existing page do it?

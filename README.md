@@ -334,6 +334,17 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.245
+
+**The trim, part 5: partitioning, Wipe and NUKE are an add-on** (🧩 disk tools).
+- Moved: new partition tables, adding and deleting partitions, guided partitioning, 🧨 Wipe and ☢ NUKE. Their buttons
+  stay on the Disks page and offer to turn the add-on on; you're told once at the next start.
+- **Still built in, on purpose:** 🧹 Format, the 🖥 partition editor (`cfdisk`), 💿 the bootable USB, new ZFS pools and
+  Btrfs filesystems, and every read-only view. Replacing a failed disk means preparing a new one before restoring,
+  often on a rescue computer that may be offline and can't download an add-on, so what's needed for that stays in
+  the one file.
+- A new ZFS volume without the add-on is offered a plain format (whole volume) in place of a partition table.
+
 ### 2026.12.10.244
 
 **The trim, part 4: the remote health monitor is an add-on** (live CPU, memory, disks and network of your other
@@ -385,19 +396,6 @@ anything up, and its throw-away VMs were a lot to keep safe). It may carry on in
   settings, and says so once. The key may still work at your AI provider: if you made it for backupmanager, revoke it
   there.
 - Everything else works as before.
-
-### 2026.12.10.240
-
-**An extra wall around syncs root runs: your home folders hidden from them, or read-only.**
-- A one-way or copy sync root runs on a schedule now has systemd's `ProtectHome=`: between folders on this computer,
-  none of them in (or holding) a home folder, with no before-sync steps, your home folders, root's and `/run/user`
-  are hidden from it; any other one-way or copy sync that writes nothing into a home folder sees them read-only: it
-  can read, never change (everything stays visible, so a mirror of `/` never sees `/home` empty).
-- Left as before, so nothing breaks: two-way syncs (their saved listings), and syncs that write into a home folder
-  (a destination, or a before-sync step's dump folder).
-- Tested for real in a throw-away VM: a mirror, a two-way sync and rsync with the home folders hidden; the read-only
-  one copies your folder and can't write to it.
-- Settings format 40: existing jobs are asked once to have their files rewritten (root syncs pick up the wall).
 <!-- recent-changes:end -->
 
 ## License

@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Partitioning and secure wipe: an add-on, but what a recovery needs stays built in (decided 2026-12-14)](#partitioning-and-secure-wipe-an-add-on-but-what-a-recovery-needs-stays-built-in-decided-2026-12-14)
 - [The remote health monitor is its own add-on; its SSH tab stays, offering it (decided 2026-12-14)](#the-remote-health-monitor-is-its-own-add-on-its-ssh-tab-stays-offering-it-decided-2026-12-14)
 - [The uptime monitor is an add-on; its timer never downloads, and is never silent when it can't run (decided 2026-12-14)](#the-uptime-monitor-is-an-add-on-its-timer-never-downloads-and-is-never-silent-when-it-cant-run-decided-2026-12-14)
 - [The practice lab is retired: its VMs removed on request, its folder only listed (decided 2026-12-14)](#the-practice-lab-is-retired-its-vms-removed-on-request-its-folder-only-listed-decided-2026-12-14)
@@ -60,6 +61,31 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Partitioning and secure wipe: an add-on, but what a recovery needs stays built in (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.245.
+
+The trim listed "partitioning + secure wipe" as an add-on. In 2026.12.10.119 the disk tools had stayed core for a
+reason that still holds: replacing a failed disk means preparing the new one *before* restoring, often on a rescue
+machine running a copied backupmanager.py, perhaps offline, where an add-on can't be downloaded.
+
+### What was chosen (the owner picked the split)
+
+- **Add-on (`disktools`):** new partition tables, adding and deleting partitions, guided partitioning, 🧨 Wipe and
+  ☢ NUKE.
+- **Built in:** 🧹 Format, the 🖥 partition editor (`cfdisk` / `parted`, standard tools), 💿 the bootable USB, new ZFS
+  pools and Btrfs filesystems, every read-only view. A new disk can still be prepared (the editor, then Format)
+  from the one file.
+- Rejected: moving everything (offline recovery onto a new disk would need the add-on installed beforehand) and
+  keeping everything (against the trim).
+- **The buttons stay** and offer the add-on; the row menu shows one "🧩 add-on" entry in place of the five tools.
+  Hiding them was rejected: the page's ≡ Actions menu is built once, and a button that explains itself is easier to
+  find. A new zvol without the add-on is offered a plain format of the whole volume.
+- **Existing setups:** nothing records having used these tools, so the add-on is off for everyone, with a one-time
+  note at the next start.
+
+---
 
 ## The remote health monitor is its own add-on; its SSH tab stays, offering it (decided 2026-12-14)
 
@@ -974,8 +1000,8 @@ When the move happens.
 ## The trim: a feature freeze, a short home page, add-ons and retirements (decided 2026-12-11)
 
 **Status:** decided. Done so far: the freeze and this plan written down, "Back Up Someone Else Here" retired
-(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242), the uptime monitor an add-on (2026.12.10.243), the remote health monitor an add-on (2026.12.10.244).
-Planned: the rest of the areas below.
+(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242), the uptime monitor an add-on (2026.12.10.243), the remote health monitor an add-on (2026.12.10.244), partitioning + wipe an add-on (2026.12.10.245).
+Planned: the short Home page.
 
 ### Background
 

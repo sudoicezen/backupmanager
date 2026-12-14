@@ -79,6 +79,12 @@ MODULE_INDEX: dict[str, dict] = {
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
+    "disktools": {"title": "Disk tools", "file": "disktools.py",
+                  "sha256": "827720c5b12f0450395575ebec8eac51a4caacbee38fa6ef1807b7b5ececeb1b", "requires": [],
+                  "view": "", "kind": "namespace", "plugins": ["disktools"],
+                  "about": "Partitioning (guided layouts, partition tables, adding and deleting partitions), Wipe and "
+                           "NUKE (zero a whole drive). Format, the terminal partition editor and the bootable USB stay "
+                           "in backupmanager itself, so a new disk can be prepared offline during a recovery."},
     "remotehealth": {"title": "Remote health monitor", "file": "remotehealth.py",
                      "sha256": "b4636326e792e6a55e97789a9bdab0631f47d3d9f6365a2cac7ec5baab53768c", "requires": [],
                      "view": "", "kind": "namespace", "plugins": ["health"],

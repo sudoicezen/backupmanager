@@ -4,6 +4,17 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.245
+
+**The trim, part 5: partitioning, Wipe and NUKE are an add-on** (🧩 disk tools).
+- Moved: new partition tables, adding and deleting partitions, guided partitioning, 🧨 Wipe and ☢ NUKE. Their buttons
+  stay on the Disks page and offer to turn the add-on on; you're told once at the next start.
+- **Still built in, on purpose:** 🧹 Format, the 🖥 partition editor (`cfdisk`), 💿 the bootable USB, new ZFS pools and
+  Btrfs filesystems, and every read-only view. Replacing a failed disk means preparing a new one before restoring,
+  often on a rescue computer that may be offline and can't download an add-on, so what's needed for that stays in
+  the one file.
+- A new ZFS volume without the add-on is offered a plain format (whole volume) in place of a partition table.
+
 ### 2026.12.10.244
 
 **The trim, part 4: the remote health monitor is an add-on** (live CPU, memory, disks and network of your other

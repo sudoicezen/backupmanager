@@ -5,7 +5,7 @@
         if "plugins_enabled" not in self.state:
             self.state["plugins_enabled"] = sorted(plugins_in_use(self.state))
             self.state["plugins_known"] = list(PLUGINS)
-            self.state["addons_moved"] = ["uptime"]   # (a new setup: nothing to move — its choices are its own)
+            self.state["addons_moved"] = ["uptime", "disktools"]   # (a new setup: nothing to move — its choices are its own)
             save_state(self.state)
             refresh_hidden_views(self.state)
             if not DEMO:
@@ -47,6 +47,12 @@
                     kept.append(pid)
             elif pid in en:
                 en.remove(pid)
+        if "disktools" not in moved:   # (nothing marks having used them: off, said once)
+            moved.append("disktools")
+            if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+                self.notify("🧩 Partitioning, Wipe and NUKE are an add-on now: their buttons on the Disks page offer "
+                            "to turn it on. Format, the partition editor and the bootable USB are still built in.",
+                            timeout=15)
         for pid in kept:
             if pid not in self.state.setdefault("plugins_enabled", []) and pid not in moved:
                 self.state["plugins_enabled"].append(pid)

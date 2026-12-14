@@ -410,6 +410,11 @@ the operating system reports a problem.
 Every disk, partition, LVM volume, RAID and ZFS volume (zvol), with its **stable name** (`/dev/disk/by-id/…`,
 `/dev/zvol/…`), kernel name, size, filesystem, label and where it's mounted.
 
+Built in: **🧹 Format…**, **📂 Mount (fstab)…**, **🖥 Partition Editor** (`cfdisk`), **💿 Bootable USB**, new ZFS
+pools and Btrfs filesystems — enough to prepare a new disk during a recovery, even offline. Partition tables,
+adding / deleting partitions, guided partitioning, Wipe and NUKE are the **🧩 disk tools add-on**: their buttons
+offer to turn it on.
+
 - **🧩 New Partition Table…** — start a new disk or zvol: GPT (or MBR), optionally one partition filling it,
   formatted (ext4, xfs, btrfs, exFAT, FAT32, NTFS) and added to fstab.
 - **➕ Add Partition…** — a new partition in free space (size like `20G`, or `100%`).
@@ -417,7 +422,8 @@ Every disk, partition, LVM volume, RAID and ZFS volume (zvol), with its **stable
 - **🧨 Wipe…** — erase filesystem signatures (fast), zero the first 10 MiB, or zero the whole device with
   `dd`. `dd` doesn't create partitions — partitions are made with `parted`; `dd` only erases (or images).
 - **🖥 Partition Editor** opens `cfdisk` (or `parted`) in the terminal for anything else.
-- **Creating a ZFS volume** (ZFS page → Create Dataset / Zvol) offers to partition and format it right away.
+- **Creating a ZFS volume** (ZFS page → Create Dataset / Zvol) offers to partition and format it right away
+  (without the disk tools add-on: to format it whole).
   Btrfs has no block volumes — its subvolumes are folders, so there's nothing to partition; format a partition
   as btrfs here and manage subvolumes on the Btrfs page.
 

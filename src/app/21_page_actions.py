@@ -283,6 +283,9 @@
             self._br_use_user_conf(job)
         elif bid == "btn-br-realpaths":
             self._br_real_paths(job)
+        elif bid == "btn-br-convert":
+            if self._ns_offer("backrestimport"):   # (the Backrest importer add-on does the converting)
+                self._br_convert(job)
         elif bid == "btn-br-presteps":
             self._presteps_dialog("backrest", job)
         elif bid == "btn-br-check":

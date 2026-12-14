@@ -52,7 +52,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "0fbc79970a5495317a6d0a0613df33b151c8fd4390cc742e5cb93a962f04dc31", "requires": [], "view": "",
+              "sha256": "cfa03b0d455fc78b513d03060ac2ba02f657b6484709675539931e6a70846a9a", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -75,7 +75,7 @@ MODULE_INDEX: dict[str, dict] = {
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
     "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
-                       "sha256": "cd335583193aa63047f7417330395f6c0bfe12ec6ff93b4bbc2c2df918fd6d8e", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "sha256": "fad631decbaf359c9166552a7015789947ee364b6ea65c0a2450a4c7ff7fec53", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
@@ -484,9 +484,11 @@ def running_script_path() -> Path:
 
 
 def autostart_refresh(script: str, keep_script: bool = False) -> bool:
-    """An autostart block that's on but out of date (an older wait time, or it opens another copy): rewrite it
-    with the same choices. True if it changed something. keep_script: keep opening the copy the block already
-    names while it's still there (a copy started once from a USB stick mustn't take autostart over)."""
+    """Keeps a switched-on autostart block current: when it differs from what this version writes (a new wait time
+    once, a new path or option later — or it opens another copy), it's rewritten with the same choices. Kept on
+    purpose: not an old-version patch, every future change to the block relies on it (owner, 2026-12-14). True if it
+    changed something. keep_script: keep opening the copy the block already names while it's still there (a copy
+    started once from a USB stick mustn't take autostart over)."""
     st = autostart_status()
     if st["mode"] == "off":
         return False

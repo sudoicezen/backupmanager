@@ -93,7 +93,7 @@ to run or restore their backups.
   file is a "⚠️" note; no sudo for root jobs = not stamped). The Doctor shows a ⚠️ "rewrite-all" row until then.
   Also checked after a config-backup restore. A new setup / one without jobs is at the current format.
 - Kept on purpose (they convert settings or old layouts, and run on every load / start): `migrate_alert_channels`,
-  `normalize_sync_jobs`, `migrate_legacy_sync_setup` + `fix_mount_unit_names` (the old single sync service: rewriting
+  `normalize_sync_jobs`, `autostart_refresh` (keeps the autostart block current — not an old-version patch), `migrate_legacy_sync_setup` + `fix_mount_unit_names` (the old single sync service: rewriting
   alone would leave it running next to the per-job ones — double syncs), the plugin migration, `_migrate_hardening_opts`.
 - A future change that needs old files put right → raise `SETTINGS_FORMAT`; the same check rewrites the job files.
 - `tests/test_job_fingerprint.py` enforces it: `tools/job-fingerprint.py` renders the job files for a fixed sample

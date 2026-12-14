@@ -14,7 +14,7 @@
   "restore-kit": "343395000a15c84e",
   "scripts/borg-backup-fp-sample-borg.sh": "331887fd63fbf401",
   "scripts/kopia-backup-fp-sample-kopia.sh": "3e2bdfee11fbd5c1",
-  "scripts/restic-backup-fp-sample.sh": "afb4ed2efc6a59e5",
+  "scripts/restic-backup-fp-sample.sh": "7fa9551e129e7f10",
   "scripts/tar-backup-fp-sample-tar.sh": "2f9e96ac78a674ec",
   "snapshot-btrfs": "461a3f06efd1eeb4",
   "snapshot-zfs": "7ba1cae42198fe2b",
@@ -31,5 +31,5 @@
   "user/tar-backup-fp-sample-tar.service": "3a39908f0a14fd54",
   "user/tar-backup-fp-sample-tar.timer": "d174bf9621744a42"
  },
- "settings_format": 36
+ "settings_format": 37
 }

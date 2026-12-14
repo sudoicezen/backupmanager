@@ -507,6 +507,16 @@ class ResticJobModal(ModalScreen[dict | None]):
                 with Vertical(classes="form-col"):
                     yield Label("Keep Yearly (0 = none):")
                     yield Input(value=str(j.get("keep_yearly", 0) or 0), id="r-yearly")
+            if j.get("keep_hourly") or j.get("keep_last") or j.get("converted_from"):
+                # (a job converted from a Backrest plan keeps its hourly / "last N" rules: shown so they can be seen
+                # and changed — other jobs don't need them)
+                with Horizontal(classes="form-row"):
+                    with Vertical(classes="form-col"):
+                        yield Label("Keep Hourly (0 = none):")
+                        yield Input(value=str(j.get("keep_hourly", 0) or 0), id="r-hourly")
+                    with Vertical(classes="form-col"):
+                        yield Label("Keep the Last N (0 = none, -1 = every snapshot):")
+                        yield Input(value=str(j.get("keep_last", 0) or 0), id="r-last")
 
             yield Label("Leave out (one per line — a name, a path or a pattern, e.g. *.tmp, node_modules, Downloads/*.iso):")
             yield TextArea("\n".join(excl_list(j.get("excludes", "*.tmp,*.part,*~"))), id="r-excludes",
@@ -642,8 +652,9 @@ class ResticJobModal(ModalScreen[dict | None]):
 
         # (a typo must never quietly reset the others to defaults — the next run would delete what they kept)
         vals = {}
+        extra = [("r-hourly", "Hourly", "0"), ("r-last", "the Last N", "0")] if self.query("#r-hourly") else []
         for fid, name, dflt in (("r-daily", "Daily", "7"), ("r-weekly", "Weekly", "4"), ("r-monthly", "Monthly", "6"),
-                                ("r-yearly", "Yearly", "0")):
+                                ("r-yearly", "Yearly", "0"), *extra):
             raw = self.query_one(f"#{fid}", Input).value.strip() or dflt
             try:
                 vals[fid] = int(raw)
@@ -676,6 +687,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "keep_weekly": keep_weekly,
                 "keep_monthly": keep_monthly,
                 "keep_yearly": keep_yearly,
+                **({"keep_hourly": vals["r-hourly"], "keep_last": vals["r-last"]} if extra else {}),
                 "excludes": excludes,
                 "custom_pass_file": custom_pass_file,
                 "raw_pass": raw_pass,

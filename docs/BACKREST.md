@@ -59,9 +59,18 @@ The import screen lists these per plan, before anything is changed:
   Backrest still runs.
 - **Imported plans run as root.** They can read every file, Docker's folders included. They never run or read
   anything in your home folder except through a pinned, read-only view of the folders you chose.
-- **Converting a plan into a normal job that runs as you** is planned. It checks first: if a job running as you
-  could read every folder, the plan can become one; if it couldn't, or if the plan backs up from a ZFS snapshot (📸,
-  which needs root), it stays a root plan and the app says why.
+- **🔄 Convert to a Normal Job** (Backrest page, from 2026.12.10.237) turns a plan into a normal backup job that runs
+  as you, with the same repositories, password, host name, tags and retention, so its history goes on and nothing is
+  uploaded again. It checks first:
+  - it refuses, with the reason and what to do instead, when the plan backs up from a ZFS snapshot (📸, which needs
+    root), uses Backrest's own restic options or case-insensitive excludes, has destinations that back up different
+    folders, or uses an rclone remote only Backrest's config has;
+  - it opens every destination **as you** with the plan's own password and settings, so a key or login only root has
+    is caught before anything changes;
+  - it lists what you can't read (🔍), and leaves it out only if you say so;
+  - it tags the old snapshots with the app's tag, so the job's retention keeps thinning them as one history.
+
+  The plan is switched off, not removed: turning its timer back on (and the job's off) undoes it.
 
 ## Keep the imported plan, or start over?
 
@@ -72,7 +81,7 @@ a new job pointed at the **same repository** (same password), or a **new reposit
 |---|---|---|---|
 | Uploads | nothing again | nothing again (restic finds the data it has) | **everything again** |
 | First run | reads only what changed | **reads every file once** (new folder paths: no earlier snapshot to compare with) | reads and uploads everything |
-| History | one timeline, old and new | old snapshots stay and still restore, but sit apart from the new ones | starts empty; the old repository stays until you remove it |
+| History | one timeline, old and new | old snapshots stay and still restore, but sit apart from the new ones (🔄 Convert joins them into one) | starts empty; the old repository stays until you remove it |
 | Old snapshots thinned | yes, by the same rules | **no**: they carry Backrest's host name and tags, so the new job's retention never touches them; remove them once by hand when you no longer need them | not applicable |
 | Runs as | root, sealed (reads every file) | you (files only root can read are left out and listed; 🔍 checks first) | you |
 | 📸 From a ZFS snapshot | yes | not yet for jobs that run as you | not yet |

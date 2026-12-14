@@ -337,3 +337,141 @@ def br_probe(view: dict, password: str) -> dict:
         snaps.sort(key=lambda x: x.get("time", ""))
         last = snaps[-1]
         return {"snap": last, "count": len(snaps)}
+
+
+# ── 🔄 Convert an imported plan into a normal job that runs as you (owner, 2026-12-14: check first) ─────────────────
+# Same repositories, passwords, host name and tags, so its history goes on and nothing is uploaded again. Refused —
+# with the reason — when the plan would lose something on the way: 📸 (a job running as you can't take a ZFS
+# snapshot), settings a normal job doesn't carry, destinations backing up different folders, a remote only Backrest's
+# rclone config knows. The plan itself is switched off, not removed: turning it back on undoes the convert.
+
+def br_convert_main(job: dict) -> dict:
+    """The destination the job's folders and excludes come from: the first one switched on."""
+    return next((d for d in br_dests(job) if not d.get("disabled")), job)
+
+
+def br_convert_sources(job: dict) -> list[str]:
+    """The real folders the converted job backs up (every destination backs up the same ones — else it's refused)."""
+    return list(dict.fromkeys(br_live_paths(br_convert_main(job))))
+
+
+def br_convert_excludes(d: dict) -> list[str]:
+    """A destination's excludes, as they read on the real folders (a container path → the real one)."""
+    out = []
+    for e in d.get("excludes") or []:
+        if e.startswith("/"):
+            out.append(br_real_path(e, d.get("maps") or []) or e)
+        else:
+            out.append(br_real_path("/" + e.lstrip("./"), d.get("maps") or []) or e)
+    return list(dict.fromkeys(out))
+
+
+def br_convert_blockers(job: dict, state: dict) -> list[str]:
+    """Why this plan can't become a normal job as it is — each with what to do (empty = it can)."""
+    out: list[str] = []
+    dests = br_dests(job)
+    if job.get("snap_view"):
+        out.append("📸 It backs up from a ZFS snapshot (every file from one moment). A job that runs as you can't take "
+                   "or open one, so it would back up the live files instead. Keep it as a plan (add folders with ✏️ "
+                   "Edit › ➕), or switch 📸 off first if one moment doesn't matter for these folders.")
+    for d in dests:
+        if d.get("iexcludes"):
+            out.append(f"{d['plan_id']}: case-insensitive excludes ({', '.join(d['iexcludes'][:3])}) - a normal job "
+                       "doesn't have them yet. Turn them into normal excludes in ✏️ Edit first.")
+        if br_split_flags(d.get("flags")) or br_split_flags(d.get("repo_flags")):
+            out.append(f"{d['plan_id']}: Backrest's own restic options "
+                       f"({' '.join(br_split_flags(d.get('flags')) + br_split_flags(d.get('repo_flags')))[:80]}) - a "
+                       "normal job doesn't carry them. Keep it as a plan.")
+        uri = str(d.get("uri") or "")
+        if uri.startswith("rclone:") and shutil.which("rclone"):
+            remote = uri.split(":", 2)[1] + ":"
+            rc, out_r = _run_quiet(["rclone", "listremotes"], timeout=20)
+            if rc == 0 and remote not in out_r.split():
+                out.append(f"{d['plan_id']}: the rclone remote {remote} is in Backrest's rclone config, not yours. Add "
+                           f"it to yours (☁️ Remotes, or rclone config) with the same settings, then convert.")
+    excl = {tuple(sorted(br_convert_excludes(d))) for d in dests if not d.get("disabled")}
+    if len(excl) > 1:
+        out.append("Its destinations leave out different things (merged plans with their own excludes). A normal job "
+                   "has one list for every destination: make them the same in ✏️ Edit, or ✂️ split first.")
+    paths = {tuple(sorted(br_live_paths(d))) for d in dests if not d.get("disabled")}
+    if len(paths) > 1:
+        out.append("Its destinations back up different folders (merged plans). A normal job backs up one set of "
+                   "folders to every destination: ✂️ split the plan first, then convert each.")
+    if not br_convert_sources(job):
+        out.append("It has no folders on this computer to back up.")
+    return out
+
+
+def br_convert_job(job: dict, state: dict, extra_excludes: list[str] | None = None) -> dict:
+    """The normal restic job this plan becomes (passwords and logins are filled in by the app: they're root's)."""
+    names = {j["name"] for j in state.get("restic_jobs", [])}
+    name, i = job["name"], 2
+    while name in names:
+        name, i = f"{job['name']}-{i}", i + 1
+    dests = br_dests(job)
+
+    def repo(d: dict) -> dict:
+        r = d.get("retention") or {}
+        keep = {"keep_daily": int(r.get("keep-daily", 0)), "keep_weekly": int(r.get("keep-weekly", 0)),
+                "keep_monthly": int(r.get("keep-monthly", 0)), "keep_yearly": int(r.get("keep-yearly", 0)),
+                "keep_hourly": int(r.get("keep-hourly", 0)), "keep_last": int(r.get("keep-last", 0))}
+        if not any(keep.values()):
+            keep["keep_last"] = -1          # (the plan kept everything: so does the job — never "keep none")
+        return {"repo": d["uri"], "import_existing": True, "tag": br_forget_tag(d) if d.get("tags") else name,
+                "host": d.get("host") or "", "disabled": bool(d.get("disabled")), **keep}
+    main = repo(dests[0])
+    excl = list(dict.fromkeys(br_convert_excludes(br_convert_main(job)) + list(extra_excludes or [])))
+    out = {"name": name, "sources": br_convert_sources(job), "excludes": "\n".join(excl),
+           "schedule": job.get("schedule") or "manual", "timer_enabled": bool(job.get("timer_enabled", True)),
+           "converted_from": job.get("plan_id") or job["name"], "created": time.time(), **main,
+           "extra_repos": [repo(d) for d in dests[1:]]}
+    out["source"] = out["sources"][0]
+    for k in ("alert", "alert_extras", "alert_repeat", "pre_steps", "pre_strict"):
+        if k in job:
+            out[k] = json.loads(json.dumps(job[k]))
+    if (job.get("limits") or {}).get("auto_unlock"):
+        out["limits"] = {"auto_unlock": True}
+    return out
+
+
+def br_convert_secret_bytes(d: dict) -> tuple[bytes | None, bytes]:
+    """(the password, the login settings) root keeps for a destination — read through sudo (they're root's); the
+    password None when it can't be read."""
+    secret = BR_SECRET_DIR / d["name"]
+    try:
+        r = subprocess.run(["sudo", "-n", "cat", str(secret) + ".pass"], capture_output=True, timeout=15)
+        r2 = subprocess.run(["sudo", "-n", "cat", str(secret) + ".env"], capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, b""
+    pw = r.stdout if r.returncode == 0 and r.stdout.strip() else None   # (an empty one: refused, never a job without)
+    return pw, (r2.stdout if r2.returncode == 0 else b"")
+
+
+def br_convert_probe(repo: str, pass_file: str, env_file: str, host: str, tag: str) -> tuple[bool, str, list[str]]:
+    """As you: does this destination open with the plan's password and settings? → (ok, why not, the folders its
+    newest snapshot holds)."""
+    env = dict(os.environ)
+    try:
+        for line in Path(env_file).read_text().splitlines() if env_file else []:
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                k = k.strip().removeprefix("export ").strip()
+                env[k] = shlex.split(v)[0] if v.strip() else ""
+    except (OSError, ValueError):
+        pass
+    env.update(RESTIC_REPOSITORY=repo, RESTIC_PASSWORD_FILE=pass_file)
+    cmd = ["restic", "snapshots", "--no-lock", "--json"] + (["--host", host] if host else []) + \
+          (["--tag", tag] if tag else [])
+    try:
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e), []
+    if r.returncode != 0:
+        return False, (r.stderr.strip().splitlines() or ["it didn't open"])[-1][:200], []
+    if "://" not in repo and ":" not in repo.split("/", 1)[0] and not os.access(os.path.join(repo, "locks"), os.W_OK):
+        return False, "you can read it but not write to it (it belongs to root?)", []
+    try:
+        snaps = sorted(json.loads(r.stdout or "[]") or [], key=lambda s: s.get("time", ""))
+    except ValueError:
+        snaps = []
+    return True, "", list((snaps[-1].get("paths") or []) if snaps else [])

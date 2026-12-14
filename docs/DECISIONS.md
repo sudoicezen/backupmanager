@@ -144,6 +144,14 @@ newest snapshot (`--parent`), so adding a folder reads only that folder, not the
 unchanged). (2) "Convert" refuses — with the reason and what to do instead — when the plan would lose something (📸,
 access the destination only grants root).
 
+**Shipped in 2026.12.10.237:** 🔄 Convert to a Normal Job. Normal restic jobs gained what a plan needs to carry on
+unchanged: a host name per destination (Backrest's, so restic's own parent pick and the retention filter see one
+history), hourly and "keep the last N" retention, and "keep everything" (a plan without rules becomes keep-last
+unlimited — never "keep none"). The old snapshots get the app's tag (`restic tag --add backupmanager`), so retention
+groups old and new together; a repository where that fails keeps its old snapshots untouched (they still restore).
+Every destination is opened as you, with the plan's own password and settings, before anything changes. The plan is
+switched off, not removed: the way back.
+
 ### What it means for you
 
 - Jobs whose runs skip files now say so with ⚠️ and a list, where they used to show ✅. Nothing changes for jobs that
@@ -757,6 +765,11 @@ No plan to.
 
 ---
 
+
+**Reviewed 2026-12-14 (owner):** the weekly "clean up old migration code" reminder was retired. The patch-in-place
+migrations went in 2026.12.10.132; what's left is kept on purpose: `migrate_alert_channels` (a config backup from
+before 2026.12.08.64 brings the old alert shape back on restore) and `autostart_refresh` (not an old-version patch: it
+keeps the autostart block current for every future change). Both say so in their own comments.
 ## Shared destinations: each computer only ever deletes its own backups (decided 2026-12-12)
 
 **Status:** shipped in 2026.12.10.204, .205 and .206.

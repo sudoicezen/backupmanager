@@ -17,6 +17,7 @@
                 yield Button("⏯ Timer On / Off", id="btn-br-timer")
                 yield Button("📄 Last Log", id="btn-br-log")
                 yield Button("🔁 Switch to Real Paths…", id="btn-br-realpaths")
+                yield Button("🔄 Convert to a Normal Job…", id="btn-br-convert")
                 yield Button("🔑 Password & Keys…", id="btn-br-key")
                 yield Button("🗑 Remove…", variant="error", id="btn-br-del")
                 yield Button("🔄 Refresh", id="btn-br-refresh")

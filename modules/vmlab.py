@@ -1382,7 +1382,7 @@ def dr_ctx(state: dict, src: dict) -> dict | None:
         copy = i > 0 and r.get("mode") == "copy" and not repos[0].get("disabled")
         return {"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
                 "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", ""), "flags": [],
-                "filter": ["--tag", tags[0] if copy else tags[i], "--host", socket.gethostname()], "maps": [],
+                "filter": ["--tag", tags[0] if copy else tags[i], "--host", (repos[0] if copy else r).get("host") or socket.gethostname()], "maps": [],
                 "name": name, "label": name}
     job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine", "borg") == kind), None)
     if not job or kind not in ("borg", "kopia"):

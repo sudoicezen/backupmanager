@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.236"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.237"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -631,7 +631,7 @@ def excl_text(items) -> str:
 #   restic over SFTP and for replication.
 # Format 32 (2026.12.10.230): a restic lock from before this boot is removed even while another user's restic runs.
 # Format 33 (2026.12.10.231): the stuck-job watchdog in restic, Backrest, sync and replication scripts.
-SETTINGS_FORMAT = 36
+SETTINGS_FORMAT = 37
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -12697,6 +12697,11 @@ def restic_repos(job: dict) -> list[dict]:
             "import_existing": bool(job.get("import_existing")), "append_only": bool(job.get("append_only")),
             "disabled": bool(job.get("disabled")), "tag": job.get("tag", ""), "env_file": job.get("env_file", ""),
             "prune_tags": list(job.get("prune_tags") or [])}
+    # (a converted Backrest plan: its snapshots' host name, and its hourly / "last N" rules — only when the job has
+    # them: tar jobs read the same list, and a "keep_last" of 0 there would mean "keep 1" instead of their default)
+    for k in ("host", "keep_hourly", "keep_last"):
+        if job.get(k):
+            main[k] = job[k]
     return [main] + [r for r in job.get("extra_repos", []) if r.get("repo")]
 
 
@@ -12938,10 +12943,12 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     rtags = [r.get("tag") or slug for r in repos]
     ptags = [" ".join(dict.fromkeys(([rtags[0]] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
              for r, m, t in zip(repos, modes, rtags)]
-    keeps = [" ".join(str(int(r.get(k, d))) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
-                                                       ("keep_monthly", keep_monthly),
-                                                       ("keep_yearly", keep_yearly)))
+    keeps = [" ".join(str(int(r.get(k, d) or 0)) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
+                                                            ("keep_monthly", keep_monthly),
+                                                            ("keep_yearly", keep_yearly), ("keep_hourly", 0),
+                                                            ("keep_last", 0)))
              for r in repos]
+    hosts = [str(r.get("host") or "") for r in repos]
 
     script_content = f"""#!/usr/bin/env bash
 set -o pipefail
@@ -12959,7 +12966,8 @@ ENABLED=({" ".join("0" if r.get("disabled") else "1" for r in repos)})   # 0 = s
 REPO_TAGS=({_bash_array(rtags)})
 DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
 PRUNE_TAGS=({_bash_array(ptags)})
-KEEPS=({_bash_array(keeps)})   # daily weekly monthly, per repository
+KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly hourly last, per repository
+HOSTS=({_bash_array(hosts)})   # the host name its snapshots carry ("" = this computer's; a converted Backrest plan: Backrest's)
 APPEND_ONLY=({" ".join("1" if r.get("append_only") else "0" for r in repos)})   # 1 = can't delete there: no prune
 
 SOURCE_DIRS=({_bash_array(sources)})
@@ -13046,12 +13054,14 @@ use_repo() {{
         set -a; . "${{ENV_FILES[$1]}}"; set +a
     fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+    if [[ -n "${{HOSTS[$1]:-}}" ]]; then BM_HOSTF=(--host "${{HOSTS[$1]}}"); BM_BKHOST=(--host "${{HOSTS[$1]}}")
+    else BM_HOSTF=(); [[ -n "$BM_HOST" ]] && BM_HOSTF=(--host "$BM_HOST"); BM_BKHOST=(); fi
     # restic over SFTP: ssh keepalive, so a dropped network is noticed in about 3 minutes, not ~15
     BM_KA=()
     if [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka; then BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)}); fi
 }}
 {SFTP_KEEPALIVE_BASH}
-BM_KA=()
+BM_KA=(); BM_BKHOST=()
 restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of this run: the keepalive above, if any)
 
 # Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
@@ -13162,12 +13172,13 @@ if [[ "$1" == "--prune-only" ]]; then
         ensure_repo prune || {{ RC_ALL=1; continue; }}
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
-        read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+        read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+        KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")
         RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
         PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
         PRC=0
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRC=1
+            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRC=1
         done
         (( PRC )) && RC_ALL=1 || touch "$PF"     # (pruned now: the weekly one starts counting from here)
     done
@@ -13312,7 +13323,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         restic "${{RL[@]}}" backup "${{SOURCE_DIRS[@]}}" \\
             --exclude ".sync" --exclude "{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} --exclude-caches "${{NETX[@]}}" \\
 {exclude_flags}            --tag "backupmanager" \\
-            --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
+            --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_BKHOST[@]}}" >>"$RUN_LOG" 2>&1
     fi
     BACKUP_RC=$?
     # 3 = some files couldn't be read; the snapshot was still made.
@@ -13342,7 +13353,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware) — looked at BEFORE
         # the retention below: it removed the earlier backup of the same day first, and with it, files made and
         # wiped since (the check then compared with yesterday's). When it fires, nothing is removed this time.
-        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" --host "$(hostname)" --latest 2 \
+        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --latest 2 \
                           --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}')
         if (( ${{#_S[@]}} == 2 )); then
             _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
@@ -13376,7 +13387,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             log_line "WARNING: couldn't mark the snapshot from before the files disappeared in ${{REPOS[$i]}} - nothing is removed this run, but later runs may thin it there: restore what you need now"
         fi
     fi
-    read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+    read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+        KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")
     PRUNE_RC=0
     PT="${{PRUNE_TAGS[$i]:-{slug}}}"
     if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
@@ -13386,7 +13398,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "Retention held this run: many files disappeared (the snapshot from before them stays, tagged bm-held)."
         PT=""
     else
-        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}})..."
+        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."
     fi
     PSEG=1
     PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
@@ -13405,7 +13417,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
             --keep-monthly "$(bm_k "$KM")" \\
-            --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+            --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
     # (only when every lock there is a leftover made here: restic counts a lock as stale when it can't signal its
     # process — another user's or root's restic, still working, would look stale to it)
@@ -13420,7 +13432,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         for T in $PT; do
             restic "${{RL[@]}}" forget "${{PRUNE[@]}}" --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
-                --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+                --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done
     fi
     (( PRUNE_RC == 0 && ${{#PRUNE[@]}} )) && [[ -n "$PT" ]] && touch "$PF"
@@ -19973,7 +19985,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "0fbc79970a5495317a6d0a0613df33b151c8fd4390cc742e5cb93a962f04dc31", "requires": [], "view": "",
+              "sha256": "cfa03b0d455fc78b513d03060ac2ba02f657b6484709675539931e6a70846a9a", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -19996,7 +20008,7 @@ MODULE_INDEX: dict[str, dict] = {
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
     "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
-                       "sha256": "cd335583193aa63047f7417330395f6c0bfe12ec6ff93b4bbc2c2df918fd6d8e", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "sha256": "fad631decbaf359c9166552a7015789947ee364b6ea65c0a2450a4c7ff7fec53", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
@@ -20405,9 +20417,11 @@ def running_script_path() -> Path:
 
 
 def autostart_refresh(script: str, keep_script: bool = False) -> bool:
-    """An autostart block that's on but out of date (an older wait time, or it opens another copy): rewrite it
-    with the same choices. True if it changed something. keep_script: keep opening the copy the block already
-    names while it's still there (a copy started once from a USB stick mustn't take autostart over)."""
+    """Keeps a switched-on autostart block current: when it differs from what this version writes (a new wait time
+    once, a new path or option later — or it opens another copy), it's rewritten with the same choices. Kept on
+    purpose: not an old-version patch, every future change to the block relies on it (owner, 2026-12-14). True if it
+    changed something. keep_script: keep opening the copy the block already names while it's still there (a copy
+    started once from a USB stick mustn't take autostart over)."""
     st = autostart_status()
     if st["mode"] == "off":
         return False
@@ -21162,6 +21176,16 @@ class ResticJobModal(ModalScreen[dict | None]):
                 with Vertical(classes="form-col"):
                     yield Label("Keep Yearly (0 = none):")
                     yield Input(value=str(j.get("keep_yearly", 0) or 0), id="r-yearly")
+            if j.get("keep_hourly") or j.get("keep_last") or j.get("converted_from"):
+                # (a job converted from a Backrest plan keeps its hourly / "last N" rules: shown so they can be seen
+                # and changed — other jobs don't need them)
+                with Horizontal(classes="form-row"):
+                    with Vertical(classes="form-col"):
+                        yield Label("Keep Hourly (0 = none):")
+                        yield Input(value=str(j.get("keep_hourly", 0) or 0), id="r-hourly")
+                    with Vertical(classes="form-col"):
+                        yield Label("Keep the Last N (0 = none, -1 = every snapshot):")
+                        yield Input(value=str(j.get("keep_last", 0) or 0), id="r-last")
 
             yield Label("Leave out (one per line — a name, a path or a pattern, e.g. *.tmp, node_modules, Downloads/*.iso):")
             yield TextArea("\n".join(excl_list(j.get("excludes", "*.tmp,*.part,*~"))), id="r-excludes",
@@ -21297,8 +21321,9 @@ class ResticJobModal(ModalScreen[dict | None]):
 
         # (a typo must never quietly reset the others to defaults — the next run would delete what they kept)
         vals = {}
+        extra = [("r-hourly", "Hourly", "0"), ("r-last", "the Last N", "0")] if self.query("#r-hourly") else []
         for fid, name, dflt in (("r-daily", "Daily", "7"), ("r-weekly", "Weekly", "4"), ("r-monthly", "Monthly", "6"),
-                                ("r-yearly", "Yearly", "0")):
+                                ("r-yearly", "Yearly", "0"), *extra):
             raw = self.query_one(f"#{fid}", Input).value.strip() or dflt
             try:
                 vals[fid] = int(raw)
@@ -21331,6 +21356,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "keep_weekly": keep_weekly,
                 "keep_monthly": keep_monthly,
                 "keep_yearly": keep_yearly,
+                **({"keep_hourly": vals["r-hourly"], "keep_last": vals["r-last"]} if extra else {}),
                 "excludes": excludes,
                 "custom_pass_file": custom_pass_file,
                 "raw_pass": raw_pass,
@@ -29044,7 +29070,7 @@ def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[di
                         "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", ""), "flags": [],
                         # this computer's backups of this job only (a repository shared with other computers or
                         # jobs: their newest backup isn't a test of this one)
-                        "filter": ["--tag", tags[0] if copy else tags[i], "--host", socket.gethostname()],
+                        "filter": ["--tag", tags[0] if copy else tags[i], "--host", (repos[0] if copy else r).get("host") or socket.gethostname()],
                         "maps": []})
     else:
         job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)
@@ -29976,7 +30002,9 @@ def apply_alert_values(job: dict, v: dict) -> None:
 
 def migrate_alert_channels(state: dict) -> bool:
     """Older versions: one global webhook URL plus raw URLs per job. Turn them into named channels once (the
-    URLs move into the private channel files) and point each job at its channel. True = something changed."""
+    URLs move into the private channel files) and point each job at its channel. True = something changed.
+    Kept on purpose (owner, 2026-12-14): a config backup made before 2026.12.08.64 brings the old shape back on
+    restore — without this, its jobs' alerts would point at nothing and the addresses sit in state.json."""
     n = state.setdefault("notify", {})
     chans = n.setdefault("channels", [])
     by_url = {channel_url(c): c for c in chans}
@@ -43091,6 +43119,7 @@ class BackupManagerApp(App):
             "keep_monthly": res["keep_monthly"],
             "keep_yearly": res.get("keep_yearly", 0),
             "excludes": res["excludes"],
+            **{k: res[k] for k in ("keep_hourly", "keep_last") if res.get(k)},
             "password_file": str(pass_path),
             "timer_enabled": True,
             "import_existing": bool(res.get("import_existing")),
@@ -43104,6 +43133,9 @@ class BackupManagerApp(App):
             # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.
             job_entry = {**json.loads(json.dumps(previous)), **job_entry,
                          "timer_enabled": previous.get("timer_enabled", True)}
+            for k in ("keep_hourly", "keep_last"):   # (set to 0 in the editor: gone, not kept from before)
+                if k in res and not res[k]:
+                    job_entry.pop(k, None)
             if repo_key(previous.get("repo", "")) != repo_key(res["repo"]):
                 # a new main location: the old one's login file and append-only flag don't belong to it — and when
                 # it was one of the job's other destinations, that one's own settings come along
@@ -43114,6 +43146,12 @@ class BackupManagerApp(App):
                 for k in ("env_file", "append_only"):
                     if promoted and promoted.get(k):
                         job_entry[k] = promoted[k]
+                for k in ("host", "keep_hourly", "keep_last"):   # (a converted plan's destination: its own)
+                    if promoted is not None:
+                        if promoted.get(k):
+                            job_entry[k] = promoted[k]
+                        else:
+                            job_entry.pop(k, None)
                 if promoted:
                     # its snapshots carry its own tag: keep using (and pruning) that one
                     # (one without a tag of its own got the job's name as its tag, as in split)
@@ -45981,6 +46019,7 @@ class BackupManagerApp(App):
                 yield Button("⏯ Timer On / Off", id="btn-br-timer")
                 yield Button("📄 Last Log", id="btn-br-log")
                 yield Button("🔁 Switch to Real Paths…", id="btn-br-realpaths")
+                yield Button("🔄 Convert to a Normal Job…", id="btn-br-convert")
                 yield Button("🔑 Password & Keys…", id="btn-br-key")
                 yield Button("🗑 Remove…", variant="error", id="btn-br-del")
                 yield Button("🔄 Refresh", id="btn-br-refresh")
@@ -54455,6 +54494,9 @@ class BackupManagerApp(App):
             self._br_use_user_conf(job)
         elif bid == "btn-br-realpaths":
             self._br_real_paths(job)
+        elif bid == "btn-br-convert":
+            if self._ns_offer("backrestimport"):   # (the Backrest importer add-on does the converting)
+                self._br_convert(job)
         elif bid == "btn-br-presteps":
             self._presteps_dialog("backrest", job)
         elif bid == "btn-br-check":

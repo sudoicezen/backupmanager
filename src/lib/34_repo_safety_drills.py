@@ -356,7 +356,7 @@ def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[di
                         "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", ""), "flags": [],
                         # this computer's backups of this job only (a repository shared with other computers or
                         # jobs: their newest backup isn't a test of this one)
-                        "filter": ["--tag", tags[0] if copy else tags[i], "--host", socket.gethostname()],
+                        "filter": ["--tag", tags[0] if copy else tags[i], "--host", (repos[0] if copy else r).get("host") or socket.gethostname()],
                         "maps": []})
     else:
         job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)

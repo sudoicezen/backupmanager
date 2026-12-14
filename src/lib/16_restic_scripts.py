@@ -74,6 +74,11 @@ def restic_repos(job: dict) -> list[dict]:
             "import_existing": bool(job.get("import_existing")), "append_only": bool(job.get("append_only")),
             "disabled": bool(job.get("disabled")), "tag": job.get("tag", ""), "env_file": job.get("env_file", ""),
             "prune_tags": list(job.get("prune_tags") or [])}
+    # (a converted Backrest plan: its snapshots' host name, and its hourly / "last N" rules — only when the job has
+    # them: tar jobs read the same list, and a "keep_last" of 0 there would mean "keep 1" instead of their default)
+    for k in ("host", "keep_hourly", "keep_last"):
+        if job.get(k):
+            main[k] = job[k]
     return [main] + [r for r in job.get("extra_repos", []) if r.get("repo")]
 
 
@@ -315,10 +320,12 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     rtags = [r.get("tag") or slug for r in repos]
     ptags = [" ".join(dict.fromkeys(([rtags[0]] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
              for r, m, t in zip(repos, modes, rtags)]
-    keeps = [" ".join(str(int(r.get(k, d))) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
-                                                       ("keep_monthly", keep_monthly),
-                                                       ("keep_yearly", keep_yearly)))
+    keeps = [" ".join(str(int(r.get(k, d) or 0)) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
+                                                            ("keep_monthly", keep_monthly),
+                                                            ("keep_yearly", keep_yearly), ("keep_hourly", 0),
+                                                            ("keep_last", 0)))
              for r in repos]
+    hosts = [str(r.get("host") or "") for r in repos]
 
     script_content = f"""#!/usr/bin/env bash
 set -o pipefail
@@ -336,7 +343,8 @@ ENABLED=({" ".join("0" if r.get("disabled") else "1" for r in repos)})   # 0 = s
 REPO_TAGS=({_bash_array(rtags)})
 DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
 PRUNE_TAGS=({_bash_array(ptags)})
-KEEPS=({_bash_array(keeps)})   # daily weekly monthly, per repository
+KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly hourly last, per repository
+HOSTS=({_bash_array(hosts)})   # the host name its snapshots carry ("" = this computer's; a converted Backrest plan: Backrest's)
 APPEND_ONLY=({" ".join("1" if r.get("append_only") else "0" for r in repos)})   # 1 = can't delete there: no prune
 
 SOURCE_DIRS=({_bash_array(sources)})
@@ -423,12 +431,14 @@ use_repo() {{
         set -a; . "${{ENV_FILES[$1]}}"; set +a
     fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+    if [[ -n "${{HOSTS[$1]:-}}" ]]; then BM_HOSTF=(--host "${{HOSTS[$1]}}"); BM_BKHOST=(--host "${{HOSTS[$1]}}")
+    else BM_HOSTF=(); [[ -n "$BM_HOST" ]] && BM_HOSTF=(--host "$BM_HOST"); BM_BKHOST=(); fi
     # restic over SFTP: ssh keepalive, so a dropped network is noticed in about 3 minutes, not ~15
     BM_KA=()
     if [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka; then BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)}); fi
 }}
 {SFTP_KEEPALIVE_BASH}
-BM_KA=()
+BM_KA=(); BM_BKHOST=()
 restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of this run: the keepalive above, if any)
 
 # Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
@@ -539,12 +549,13 @@ if [[ "$1" == "--prune-only" ]]; then
         ensure_repo prune || {{ RC_ALL=1; continue; }}
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
-        read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+        read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+        KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")
         RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
         PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
         PRC=0
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRC=1
+            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRC=1
         done
         (( PRC )) && RC_ALL=1 || touch "$PF"     # (pruned now: the weekly one starts counting from here)
     done
@@ -689,7 +700,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         restic "${{RL[@]}}" backup "${{SOURCE_DIRS[@]}}" \\
             --exclude ".sync" --exclude "{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} --exclude-caches "${{NETX[@]}}" \\
 {exclude_flags}            --tag "backupmanager" \\
-            --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
+            --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_BKHOST[@]}}" >>"$RUN_LOG" 2>&1
     fi
     BACKUP_RC=$?
     # 3 = some files couldn't be read; the snapshot was still made.
@@ -719,7 +730,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware) — looked at BEFORE
         # the retention below: it removed the earlier backup of the same day first, and with it, files made and
         # wiped since (the check then compared with yesterday's). When it fires, nothing is removed this time.
-        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" --host "$(hostname)" --latest 2 \
+        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --latest 2 \
                           --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}')
         if (( ${{#_S[@]}} == 2 )); then
             _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
@@ -753,7 +764,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             log_line "WARNING: couldn't mark the snapshot from before the files disappeared in ${{REPOS[$i]}} - nothing is removed this run, but later runs may thin it there: restore what you need now"
         fi
     fi
-    read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+    read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
+        KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")
     PRUNE_RC=0
     PT="${{PRUNE_TAGS[$i]:-{slug}}}"
     if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
@@ -763,7 +775,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "Retention held this run: many files disappeared (the snapshot from before them stays, tagged bm-held)."
         PT=""
     else
-        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}})..."
+        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."
     fi
     PSEG=1
     PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
@@ -782,7 +794,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
             --keep-monthly "$(bm_k "$KM")" \\
-            --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+            --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
     # (only when every lock there is a leftover made here: restic counts a lock as stale when it can't signal its
     # process — another user's or root's restic, still working, would look stale to it)
@@ -797,7 +809,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         for T in $PT; do
             restic "${{RL[@]}}" forget "${{PRUNE[@]}}" --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
-                --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+                --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done
     fi
     (( PRUNE_RC == 0 && ${{#PRUNE[@]}} )) && [[ -n "$PT" ]] && touch "$PF"

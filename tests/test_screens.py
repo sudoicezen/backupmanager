@@ -6455,12 +6455,12 @@ def test_yearly_retention(tmp_path):
            "password_file": str(pw), "keep_yearly": 5}
     BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
     sh = (BM.SCRIPTS_DIR / "restic-backup-y.sh").read_text()
-    assert 'KEEPS=("7 4 6 5")' in sh and '--keep-yearly "$(bm_k "${KY:-0}")"' in sh
+    assert 'KEEPS=("7 4 6 5 0 0")' in sh and '--keep-yearly "$(bm_k "${KY:-0}")"' in sh
     assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     old = {**job, "name": "o"}
     old.pop("keep_yearly")
     BM.generate_restic_backup_files(old, {"restic_jobs": [old]})
-    assert 'KEEPS=("7 4 6 0")' in (BM.SCRIPTS_DIR / "restic-backup-o.sh").read_text()
+    assert 'KEEPS=("7 4 6 0 0 0")' in (BM.SCRIPTS_DIR / "restic-backup-o.sh").read_text()
     for eng in ("borg", "kopia"):
         bj = {**job, "name": f"e{eng}", "engine": eng}
         BM.generate_engine_backup_files(bj, {"backup_jobs": [bj]})
@@ -10644,3 +10644,56 @@ def test_file_history_never_takes_an_unreadable_file_for_a_new_one(tmp_path, mon
         assert BM.fh_original_data(str(f))[1] != "created"
     finally:
         f.chmod(0o644)
+
+
+async def test_convert_switches_the_plan_off_first_and_undoes_on_failure(bm, tmp_path, monkeypatch):
+    """🔄 The plan goes off BEFORE the old snapshots are tagged (restic tag needs the repository to itself); a step
+    that fails puts everything back: the plan's timer on again, no copies of its passwords left, no job."""
+    import asyncio
+    app = bm.BackupManagerApp()
+    plan = {"name": "docs", "plan_id": "docs", "uri": str(tmp_path / "repo"), "env": {}, "rclone_conf": "",
+            "paths": [str(tmp_path)], "maps": [], "tags": ["plan:docs"], "excludes": [], "iexcludes": [],
+            "flags": [], "repo_flags": [], "retention": {"keep-daily": 7}, "host": "backrest", "webhook": "",
+            "real_paths": True, "timer_enabled": True}
+    calls = []
+    monkeypatch.setattr(bm, "install_br_job", lambda j, pw: (calls.append(("plan", j["timer_enabled"])) or (True, "")))
+    monkeypatch.setattr(bm, "br_convert_secret_bytes", lambda d: (b"pw-123\n", b""))
+    monkeypatch.setattr(bm, "_run_quiet", lambda *a, **k: (3, "inactive"))
+    order = []
+    real_run = bm.subprocess.run
+
+    def fake_run(cmd, *a, **k):
+        if cmd[:2] == ["restic", "tag"]:
+            order.append(("tag", plan["timer_enabled"]))
+            return bm.subprocess.CompletedProcess(cmd, 1, "", "Fatal: repository is already locked")
+        return real_run(cmd, *a, **k)
+    monkeypatch.setattr(bm.subprocess, "run", fake_run)
+    async with app.run_test() as pilot:
+        app._prime_sudo = lambda: True
+        app.state["backrest_jobs"] = [plan]
+        draft = bm.br_convert_job(plan, app.state)
+        await asyncio.to_thread(app._br_convert_work, plan, draft)
+        await pilot.pause()
+        assert order == [("tag", False)]                          # (tagged with the plan already off)
+        assert calls == [("plan", False), ("plan", True)]          # (off, then back on: undone)
+        assert plan["timer_enabled"] is True and "converted_to" not in plan
+        assert not any(j["name"] == "docs" for j in app.state.get("restic_jobs", []))
+        assert not list(bm.RESTIC_SECRETS_DIR.glob("docs--[0-9].*"))   # (no copies of its password left)
+
+
+async def test_restic_editor_shows_hourly_and_last_for_a_converted_job(bm):
+    """A job converted from a Backrest plan keeps its hourly / "keep the last N" rules: the editor shows them (other
+    jobs don't get the extra row)."""
+    app = bm.BackupManagerApp()
+    conv = {"name": "docs", "source": "/tmp", "sources": ["/tmp"], "repo": "/tmp/r", "password_file": "/tmp/p",
+            "keep_daily": 30, "keep_weekly": 0, "keep_monthly": 12, "keep_hourly": 24, "keep_last": -1,
+            "converted_from": "docs", "schedule": "daily"}
+    async with app.run_test() as pilot:
+        app.push_screen(bm.ResticJobModal(existing=conv))
+        await pilot.pause()
+        scr = app.screen
+        assert scr.query_one("#r-hourly").value == "24" and scr.query_one("#r-last").value == "-1"
+        app.pop_screen()
+        app.push_screen(bm.ResticJobModal(existing={**conv, "keep_hourly": 0, "keep_last": 0, "converted_from": ""}))
+        await pilot.pause()
+        assert not app.screen.query("#r-hourly")

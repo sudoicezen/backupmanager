@@ -394,6 +394,7 @@
             "keep_monthly": res["keep_monthly"],
             "keep_yearly": res.get("keep_yearly", 0),
             "excludes": res["excludes"],
+            **{k: res[k] for k in ("keep_hourly", "keep_last") if res.get(k)},
             "password_file": str(pass_path),
             "timer_enabled": True,
             "import_existing": bool(res.get("import_existing")),
@@ -407,6 +408,9 @@
             # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.
             job_entry = {**json.loads(json.dumps(previous)), **job_entry,
                          "timer_enabled": previous.get("timer_enabled", True)}
+            for k in ("keep_hourly", "keep_last"):   # (set to 0 in the editor: gone, not kept from before)
+                if k in res and not res[k]:
+                    job_entry.pop(k, None)
             if repo_key(previous.get("repo", "")) != repo_key(res["repo"]):
                 # a new main location: the old one's login file and append-only flag don't belong to it — and when
                 # it was one of the job's other destinations, that one's own settings come along
@@ -417,6 +421,12 @@
                 for k in ("env_file", "append_only"):
                     if promoted and promoted.get(k):
                         job_entry[k] = promoted[k]
+                for k in ("host", "keep_hourly", "keep_last"):   # (a converted plan's destination: its own)
+                    if promoted is not None:
+                        if promoted.get(k):
+                            job_entry[k] = promoted[k]
+                        else:
+                            job_entry.pop(k, None)
                 if promoted:
                     # its snapshots carry its own tag: keep using (and pruning) that one
                     # (one without a tag of its own got the job's name as its tag, as in split)

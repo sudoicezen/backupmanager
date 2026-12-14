@@ -2064,3 +2064,57 @@ def test_folders_added_to_an_imported_plan(tmp_path):
     summary = json.loads(out.strip().splitlines()[-1])
     assert summary["files_unmodified"] == 1 and summary["files_new"] == 1, summary   # (only the new folder read)
     assert text.count('${BM_PARENT:+--parent "$BM_PARENT"}') == 2
+
+
+def test_convert_an_imported_plan_into_a_normal_job(home, monkeypatch):
+    """🔄 An imported plan (the shape early releases saved, plus real paths) becomes a normal job running as you: same
+    repository, host name and tags, its hourly retention; refused when it would lose 📸, case-insensitive excludes or
+    a folder set. Real restic: after tagging the old snapshots the way the convert does, the job's run continues the
+    same history (one group for retention; nothing new uploaded for unchanged files)."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    tmp_path, src, pw = home
+    repo = tmp_path / "repo"
+    plan = {"name": "docs", "plan_id": "docs", "uri": str(repo), "env": {}, "rclone_conf": "",
+            "paths": [str(src)], "maps": [], "tags": ["plan:docs", "created-by:laptop"], "excludes": ["*.tmp"],
+            "iexcludes": [], "flags": [], "repo_flags": [], "schedule": "daily", "host": "backrest",
+            "retention": {"keep-hourly": 24, "keep-daily": 30, "keep-monthly": 12}, "webhook": "", "real_paths": True}
+    st = {"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [plan], "syncs": []}
+    assert BM.br_convert_blockers(plan, st) == []
+    assert any("📸" in b for b in BM.br_convert_blockers({**plan, "snap_view": True}, st))
+    assert any("case-insensitive" in b for b in BM.br_convert_blockers({**plan, "iexcludes": ["*.JPG"]}, st))
+    other = {**plan, "name": "d2", "plan_id": "d2", "paths": [str(tmp_path)]}
+    assert any("different folders" in b for b in BM.br_convert_blockers({**plan, "merged_plans": [other]}, st))
+    job = BM.br_convert_job({**plan, "merged_plans": [{**other, "paths": [str(src)], "retention": {}}]}, st)
+    assert job["sources"] == [str(src)] and job["host"] == "backrest" and job["tag"] == "plan:docs,created-by:laptop"
+    assert (job["keep_hourly"], job["keep_daily"], job["keep_monthly"]) == (24, 30, 12)
+    assert job["extra_repos"][0]["keep_last"] == -1          # (the plan kept everything: the job never "keeps none")
+    assert job["import_existing"] and job["excludes"] == "*.tmp"
+    # the history, as Backrest left it
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    subprocess.run(["restic", "init"], env=env, capture_output=True, check=True, timeout=60)
+    subprocess.run(["restic", "backup", "--host", "backrest", "--tag", "plan:docs", "--tag", "created-by:laptop",
+                    str(src)], env=env, capture_output=True, check=True, timeout=120)
+    ok, why, paths = BM.br_convert_probe(str(repo), str(pw), "", "backrest", job["tag"])
+    assert ok and paths == [str(src)], why
+    assert BM.br_convert_probe(str(repo), str(tmp_path / "nopw"), "", "backrest", job["tag"])[0] is False
+    # the convert's own steps: old snapshots tagged, the job written and run
+    subprocess.run(["restic", "tag", "--add", "backupmanager", "--host", "backrest", "--tag", job["tag"]], env=env,
+                   capture_output=True, check=True, timeout=60)
+    job = BM.br_convert_job(plan, st)
+    job["password_file"] = str(pw)
+    st["restic_jobs"].append(job)
+    BM.generate_restic_backup_files(job, st)
+    text = (BM.SCRIPTS_DIR / "restic-backup-docs.sh").read_text()
+    assert "HOSTS=('backrest')" in text or 'HOSTS=("backrest")' in text, text[:3000]
+    _run(BM.SCRIPTS_DIR / "restic-backup-docs.sh")
+    assert "KEEPS=('30 0 12 0 24 0')" in text or 'KEEPS=("30 0 12 0 24 0")' in text   # (daily weekly monthly yearly hourly last)
+    snaps = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
+                                      timeout=60).stdout)
+    assert len(snaps) == 2 and all(s["hostname"] == "backrest" for s in snaps), snaps
+    assert all({"plan:docs", "created-by:laptop", "backupmanager"} <= set(s["tags"]) for s in snaps), snaps
+    groups = json.loads(subprocess.run(["restic", "forget", "--dry-run", "--json", "--host", "backrest", "--tag",
+                                        job["tag"], "--group-by", "host,tags", "--keep-last", "5"], env=env,
+                                       capture_output=True, text=True, timeout=60).stdout)
+    assert len(groups) == 1, groups                     # (one history: retention thins old and new together)

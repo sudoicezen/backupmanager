@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.237
+
+**🔄 Convert an imported Backrest plan into a normal job that runs as you**, keeping its history.
+- Backrest page › 🔄 Convert to a Normal Job: same repositories, passwords, host name, tags and retention, so the
+  plan's history goes on and nothing is uploaded again. The old snapshots get the app's tag, so they're thinned with
+  the new ones, by the plan's own rules.
+- **It checks first.** It refuses, with the reason and what to do instead, when the plan would lose something: a
+  ZFS snapshot backup (📸 needs root), Backrest's own restic options, case-insensitive excludes, destinations that
+  back up different folders, an rclone remote only Backrest's config has. It opens every destination as you before
+  anything changes, lists what you can't read (🔍), and says whether the first run is quick or reads everything once.
+- **The plan is switched off, not removed:** turning it back on undoes the convert. You confirm by typing.
+- Normal restic jobs can now keep hourly backups and "the last N", and carry a host name per destination (what a
+  converted plan needs). A converted job's editor shows those two rules, so they can be seen and changed.
+- The migration-cleanup reminder is retired: the old patch-in-place code went in .132; the two pieces left are kept
+  on purpose, and their comments say why.
+- Settings format 37: existing jobs are asked once to have their files rewritten.
+
 ### 2026.12.10.236
 
 **➕ Add folders to an imported Backrest plan**, without making a new job.

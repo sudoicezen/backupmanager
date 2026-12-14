@@ -305,7 +305,9 @@ def apply_alert_values(job: dict, v: dict) -> None:
 
 def migrate_alert_channels(state: dict) -> bool:
     """Older versions: one global webhook URL plus raw URLs per job. Turn them into named channels once (the
-    URLs move into the private channel files) and point each job at its channel. True = something changed."""
+    URLs move into the private channel files) and point each job at its channel. True = something changed.
+    Kept on purpose (owner, 2026-12-14): a config backup made before 2026.12.08.64 brings the old shape back on
+    restore — without this, its jobs' alerts would point at nothing and the addresses sit in state.json."""
     n = state.setdefault("notify", {})
     chans = n.setdefault("channels", [])
     by_url = {channel_url(c): c for c in chans}

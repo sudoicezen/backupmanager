@@ -1631,6 +1631,7 @@ class BackupManagerApp(App):
                     yield Button("Copy Last 50", variant="primary", id="btn-copy-recent")
                     yield Button("Pause Stream", variant="warning", id="btn-toggle-stream")
                     yield Button("Clear", id="btn-clear-logs")
+                    yield Button("📄 Skipped Files", id="btn-skipped-reports")
                 yield RichLog(id="log-viewer", highlight=False, markup=True, wrap=True, max_lines=2500)
                 yield TextArea("", read_only=True, show_line_numbers=True, id="log-selectable", classes="hidden")
 

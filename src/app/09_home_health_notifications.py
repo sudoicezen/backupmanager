@@ -41,7 +41,8 @@
             nbad += flag in ("❌", "⚠️")
             nok += flag == "✅"
             last_run = ("—" if r["last_time"] is None else
-                        ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
+                        ("partly " if r["last_ok"] and r.get("warned") else "ok " if r["last_ok"] else
+                         "FAILED " if r["last_ok"] is False else "") +
                         time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
             size = (human_size(r["size"]) + (f" ({r['growth']})" if r["growth"] else "")) if r["size"] else "—"
             t.add_row(flag, r["name"], r["kind"], "just created — first run to come" if r.get("new") else

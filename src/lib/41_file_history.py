@@ -199,6 +199,21 @@ def fh_keep(path, why: str = "", new: bytes | str | None = None) -> str:
         return ""
 
 
+def _fh_unreadable(path: str) -> bool:
+    """fh_read gave nothing — but is something there that it couldn't read (a root-only file without cached sudo, a
+    crontab that couldn't be listed)? Then it must never be recorded as "made by backupmanager": putting the original
+    back would remove a file that was there before."""
+    if path in FH_PSEUDO:
+        return not crontab_read(path == "crontab:root")[0]
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:            # (a folder on the way it may not open: can't tell — so never "it's new")
+        return True
+
+
 def _fh_keep(path: str, why: str, new) -> str:
     s = fh_settings()
     if s["orig"] == "none" and s["copies"] == "none":
@@ -217,6 +232,8 @@ def _fh_keep(path: str, why: str, new) -> str:
         rec = idx["files"].get(path)
         root = _fh_is_root_path(path)
         if data is None:
+            if rec is None and _fh_unreadable(path):
+                return ""      # (there, but unreadable now: nothing recorded — never taken for a file it made)
             if rec is None:    # backupmanager is about to create it: putting the original back = removing it
                 idx["files"][path] = {"first": time.time(), "created": True, "root": root}
                 fh_save(idx)

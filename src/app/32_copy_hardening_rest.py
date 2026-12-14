@@ -1425,6 +1425,9 @@
                 btn.variant = "warning"
                 self.restart_log_stream()
 
+        elif bid == "btn-skipped-reports":
+            self._skipped_reports_menu()
+
         elif bid == "btn-clear-logs":
             self.raw_log_buffer.clear()
             self.query_one("#log-viewer", RichLog).clear()

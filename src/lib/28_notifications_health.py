@@ -53,6 +53,23 @@ for e in p.get("embeds") or []:
     e["author"] = {"name": (src + (" · " + det if det else ""))[:250]}
     _fit(e)
 print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev/null || printf '%s' "$1"
+}
+bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM_ATTACH set (a report): the file attached
+    local P A T="" N
+    P=$(bm_tag "$1")
+    A="${BM_ATTACH:-}"
+    if [[ -n "$A" && -f "$A" && ! -L "$A" ]]; then
+        N=$(basename -- "$A" | tr -c 'A-Za-z0-9._-' '_')
+        if (( $(stat -c %s -- "$A" 2>/dev/null || echo 0) > 7000000 )); then   # (Discord's limit: ~8 MB a file)
+            T=$(mktemp) || T=""
+            [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(hostname)" "$A"; } > "$T" && A="$T"
+        fi
+        curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
+            -F "files[0]=@$A;type=text/plain;filename=$N" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") <<<"$P" >/dev/null 2>&1
+        [[ -n "$T" ]] && rm -f -- "$T"
+        return 0
+    fi
+    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
 }"""
 
 
@@ -228,6 +245,10 @@ bm_gate() {{   # bm_gate TITLE COLOR
     BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
     # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
     # next failure, or turn the next success into "Recovered")
+    if [[ -n "${{BM_GATE_DONE:-}}" ]]; then   # (a run that completed — with warnings: it worked, for this rule)
+        if [[ "$S" == fail ]]; then BM_GATE_TITLE="✅ Recovered: $1"; BM_FORCE=1; fi
+        echo "ok $NOW 0" > "$F" 2>/dev/null; return 0
+    fi
     [[ "$2" == 3066993 || "$2" == 15158332 ]] || return 0
     if [[ "$2" == 3066993 ]]; then
         if [[ "$S" == fail ]]; then BM_GATE_TITLE="✅ Recovered: $1"; BM_FORCE=1; fi
@@ -305,10 +326,60 @@ def backup_log_verdict(tail: str) -> bool | None:
     return True if ok and not bad else (False if bad else None)
 
 
+def backup_log_warned(tail: str) -> bool:
+    """A run that worked but didn't back up everything (files it couldn't read, a retention that failed…): its log
+    says "… with warnings" (restic / Borg / Kopia / tar jobs, from 2026.12.10.234) or the plan's skipped-files line."""
+    done = [ln for ln in tail.splitlines() if re.search(r"Completed .* backup ", ln)]
+    if done:   # (the last run's own line: two runs in one second share a log)
+        return " with warnings" in done[-1]
+    return bool(re.search(r"finished with warnings|Some files couldn't be read|item\(s\) were not backed up", tail))
+
+
+_SKIP_NAME_RE = re.compile(r"^(?P<key>[A-Za-z0-9_.@-]+?)--(?P<when>20\d\d-\d\d-\d\d_\d\d-\d\d-\d\d)\.txt$")
+
+
+def skipped_key(kind: str, job: dict) -> str:
+    """The name a job's skipped-files reports start with (what its script calls them)."""
+    return f"restic-{job['name']}" if kind == "restic" else backup_unit_base(kind, job["name"])
+
+
+def skipped_reports(key: str | None = None) -> list[Path]:
+    """The 📄 skipped-files reports (newest first) — all of them, or one job's."""
+    try:
+        out = [f for f in SKIPPED_DIR.iterdir() if f.is_file() and not f.is_symlink() and
+               (m := _SKIP_NAME_RE.match(f.name)) and (key is None or m["key"] == key)]
+        return sorted(out, key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return []
+
+
+def skipped_report_info(f: Path) -> tuple[str, int]:
+    """(the job it's about, how many items) from a report's first lines."""
+    job, n = f.name, 0
+    try:
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for line in [next(fh, "") for _ in range(5)]:
+                if line.startswith("Job:"):
+                    job = line[4:].strip()
+                m = re.search(r"(\d+) item\(s\) are not", line)
+                if m:
+                    n = int(m.group(1))
+    except OSError:
+        pass
+    return job, n
+
+
+def skipped_reports_remove(key: str) -> None:
+    """A removed job's reports go with it."""
+    for f in skipped_reports(key):
+        with contextlib.suppress(OSError):
+            f.unlink()
+
+
 def last_backup_results(kind: str, job: dict) -> dict:
     """Newest run's result and the time of the newest successful run, read from the job's logs."""
     logs = job_log_files(kind, job)
-    res = {"last_time": None, "last_ok": None, "last_success": None, "needs_repair": False}
+    res = {"last_time": None, "last_ok": None, "last_success": None, "needs_repair": False, "warned": False}
     for i, lp in enumerate(logs):
         try:
             with open(lp, "rb") as fh:
@@ -320,6 +391,7 @@ def last_backup_results(kind: str, job: dict) -> dict:
         if i == 0:
             res["last_time"] = lp.stat().st_mtime
             res["last_ok"] = verdict
+            res["warned"] = verdict is True and backup_log_warned(tail)   # (made, but not everything: ⚠️)
             res["needs_repair"] = kind in ("restic", "backrest") and verdict is not True and \
                 bool(RESTIC_REPAIR_RE.search(tail))
         if verdict is True:
@@ -390,7 +462,7 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
                      "new": new,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
-                     "needs_repair": r.get("needs_repair", False), "off": off,
+                     "needs_repair": r.get("needs_repair", False), "off": off, "warned": r.get("warned", False),
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),
                      "size": sz.get("bytes"), "growth": size_growth(sz), "key": key})
     return rows

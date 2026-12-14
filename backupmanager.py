@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.233"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.234"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -567,6 +567,10 @@ SYNC_LOGS_DIR = SCRIPTS_DIR / "logs" / "rclone-sync"
 RESTIC_LOGS_DIR = SCRIPTS_DIR / "logs" / "restic-backup"
 SYNC_SCRIPT_PATH = SCRIPTS_DIR / "rclone-sync.sh"
 COPY_LOGS_DIR = SCRIPTS_DIR / "logs" / "rclone-copy"
+# what a backup run did NOT back up, and why (one report per run that skipped something; a job keeps its newest 5,
+# none older than 30 days, and all of them go once a run of that job skips nothing) — attached to its ⚠️ alert
+SKIPPED_DIR = SCRIPTS_DIR / "logs" / "skipped"
+SKIPPED_KEEP, SKIPPED_DAYS = 5, 30
 SYNC_SERVICE_PATH = SYSTEMD_USER_DIR / "rclone-sync.service"
 # Per-user runtime dir avoids predictable shared /tmp paths other users could pre-create.
 _RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -627,7 +631,7 @@ def excl_text(items) -> str:
 #   restic over SFTP and for replication.
 # Format 32 (2026.12.10.230): a restic lock from before this boot is removed even while another user's restic runs.
 # Format 33 (2026.12.10.231): the stuck-job watchdog in restic, Backrest, sync and replication scripts.
-SETTINGS_FORMAT = 33
+SETTINGS_FORMAT = 34
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -12689,6 +12693,104 @@ bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't
 """
 
 
+# what a run did NOT back up, and why: a report file per run that skipped something (attached to its ⚠️ alert), read
+# from the tool's own messages (restic, Borg, tar, Kopia). A job keeps its newest SKIPPED_KEEP reports, none older than
+# SKIPPED_DAYS days; a run that skips nothing removes all of that job's reports (the problem is gone).
+SKIP_REPORT_BASH = r"""
+bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per item the tool left out
+    # (BM_SKIP_BASE: the folder tar's relative names start from; a source folder itself gone = "missing", not "harmless")
+    local SRCS=""; [[ -n "${SOURCE_DIRS[*]:-}" ]] && SRCS=$(printf '%s\n' "${SOURCE_DIRS[@]}")
+    awk -v OFS='\t' -v base="${BM_SKIP_BASE:-}" -v srcs="$SRCS" '
+    BEGIN { n = split(srcs, a, "\n"); for (k = 1; k <= n; k++) if (a[k] != "") { q = a[k]; sub(/\/+$/, "", q); SRC[q] = 1 } }
+    function cls(m,  l) { l = tolower(m)
+        if (l ~ /does not exist, skipping|cannot be accessed, skipping/) return "missing"
+        if (l ~ /permission denied|operation not permitted|errno 13\]|errno 1\]/) return "denied"
+        if (l ~ /input\/output error|errno 5\]|bad message|structure needs cleaning/) return "ioerr"
+        if (l ~ /file changed as we read it|changed while/) return "changed"
+        if (l ~ /no such file|errno 2\]|vanished|file removed before we read it/) return "gone"
+        return "other" }
+    function out(p, m,  c) { gsub(/\t/, " ", p); gsub(/\t/, " ", m); if (p != "" && p !~ /^\//) p = base "/" p
+        if (p == "") return
+        c = cls(m); if (c == "gone" && (p in SRC)) c = "missing"
+        print c, p, m }
+    # restic: "error: <what it did> /path: <why>" — the wording of <what> changes between versions ("open", "lstat",
+    # "openfile for readdirnames failed: open", "readdirnames /x failed: …"): the first full path is the item
+    /^error: .*\/[^:]*: / { r = $0; sub(/^error: /, "", r); j = match(r, /\/[^:]*: /)
+        q = substr(r, RSTART, RLENGTH - 2); sub(/ failed$/, "", q); out(q, substr(r, RSTART + RLENGTH)); next }
+    # (anchored at the start: the log lines of the job itself quote these messages, and must never count as items)
+    /^\/.* (does not exist|cannot be accessed), skipping$/ { p = $0; sub(/ (does not exist|cannot be accessed), skipping$/, "", p)
+        out(p, $0); next }
+    /^\/[^\t]*: .*\[Errno [0-9]+\]/ { j = index($0, ": "); if (j > 1) out(substr($0, 1, j - 1), substr($0, j + 2)); next }
+    /^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir|readlink): / { r = $0; sub(/^tar: /, "", r)
+        j = match(r, /: (Warning: )?Cannot [a-z]+: /); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
+    /^tar: .*: file (changed|removed before we read it)/ { r = $0; sub(/^tar: /, "", r); j = match(r, /: file /)
+        out(substr(r, 1, j - 1), substr(r, j + 2)); next }
+    /^E [^ ]+: .*(denied|error)/ { r = $0; sub(/^E /, "", r); j = index(r, ": "); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
+    '
+}
+bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a report (BM_SKIP_FILE, BM_SKIP_N); 1 = nothing skipped
+    local D="$1" K="$2" W="$3" L="$4" F="${5:-1}" ITEMS R C P M S I O N=0
+    BM_SKIP_FILE=""; BM_SKIP_N=0
+    ITEMS=$(tail -n +"$F" "$L" 2>/dev/null | bm_skip_items | sort -t "$(printf '\t')" -k2,2 -u | head -n 100000)
+    [[ -n "$ITEMS" ]] || return 1
+    mkdir -p -- "$D" && chmod 700 -- "$D" 2>/dev/null   # (file names can be private: only you read this folder)
+    R="$D/$K--$(date +%Y-%m-%d_%H-%M-%S).txt"
+    BM_SKIP_N=$(printf '%s\n' "$ITEMS" | wc -l)
+    {
+        echo "backupmanager - what was NOT backed up, and why"
+        echo "Job:      $W"
+        echo "Computer: $(hostname) - $(date '+%Y-%m-%d %H:%M')"
+        echo "The backup itself was made: everything else is in it. $BM_SKIP_N item(s) are not:"
+        for C in denied ioerr missing changed gone other; do
+            S=$(printf '%s\n' "$ITEMS" | awk -F '\t' -v c="$C" '$1 == c')
+            [[ -n "$S" ]] || continue
+            echo
+            case $C in
+              denied)  echo "== You aren't allowed to read these ($(wc -l <<<"$S")) =="
+                       echo "They belong to another user - usually root, often a Docker container running as root. A folder"
+                       echo "here was left out with everything in it. Fix: run the container as you (user: / PUID), or back"
+                       echo "these folders up with a job that runs as root. Then the next run takes them and this report goes." ;;
+              ioerr)   echo "== The disk couldn't read these ($(wc -l <<<"$S")) =="
+                       echo "A read error usually means a failing disk or a damaged file system: look at Disks (health) soon."
+                       echo "Keep the backups you have - an older one may still hold a good copy of these files." ;;
+              missing) echo "== A folder you picked isn't there ($(wc -l <<<"$S")) =="
+                       echo "Moved, renamed, or on a drive that isn't plugged in. Fix: plug it in, or edit the job's folders." ;;
+              changed) echo "== Changed while being read ($(wc -l <<<"$S")) =="
+                       echo "Saved as it was at that moment - it may be half-written (a database, a download). Pause what"
+                       echo "writes it during the backup, or back it up from a snapshot (📸)." ;;
+              gone)    echo "== Deleted or renamed while the backup ran ($(wc -l <<<"$S")) =="
+                       echo "Mostly temporary files. If one you care about is listed, check it's still there - an earlier"
+                       echo "backup may hold it." ;;
+              other)   echo "== Other problems ($(wc -l <<<"$S")) ==" ;;
+            esac
+            printf '%s\n' "$S" | while IFS="$(printf '\t')" read -r _ P M; do
+                N=$((N + 1))
+                if [[ $C == denied && $N -le 5000 ]] && I=$(stat -c '%F|%U|%A' -- "$P" 2>/dev/null); then
+                    I="${I/regular file/file}"; I="${I/directory/folder}"; O=$(cut -d'|' -f2 <<<"$I")
+                    printf '  %s\n      %s, owner %s, permissions %s%s\n' "$P" "${I%%|*}" "$O" "${I##*|}" \
+                        "$([[ $O == "$(id -un)" ]] && echo " - yours, but locked: chmod u+r (folders: u+rx) fixes it")"
+                else
+                    printf '  %s\n      (%s)\n' "$P" "$M"
+                fi
+            done
+        done
+        echo
+        echo "This report is in $D (kept: the newest @@KEEP@@ per job, at most @@DAYS@@ days)."
+        echo "It's deleted on its own once a run of this job skips nothing."
+    } > "$R" 2>/dev/null || { R=""; BM_SKIP_N=0; return 1; }
+    chmod 600 -- "$R" 2>/dev/null
+    BM_SKIP_FILE="$R"
+    # rotation: this job's newest @@KEEP@@; anything in the folder older than @@DAYS@@ days (a removed job's too)
+    ls -1t -- "$D/$K"--20[0-9][0-9]-*.txt 2>/dev/null | tail -n +$((@@KEEP@@ + 1)) | while IFS= read -r M; do rm -f -- "$M"; done
+    find "$D" -maxdepth 1 -type f -name '*--20[0-9][0-9]-*.txt' -mtime +@@DAYS@@ -delete 2>/dev/null
+    return 0
+}
+bm_skip_clear() {   # bm_skip_clear DIR KEY — a run that skipped nothing: this job's reports go (the problem is fixed)
+    rm -f -- "$1/$2"--20[0-9][0-9]-*.txt 2>/dev/null; return 0
+}
+""".replace("@@KEEP@@", str(SKIPPED_KEEP)).replace("@@DAYS@@", str(SKIPPED_DAYS))
+
+
 def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     if all(r.get("disabled") for r in restic_repos(job)):
         # every destination switched off (left over from removing / splitting off the last one that was on): nothing
@@ -12772,6 +12874,7 @@ KEEP_YEARLY={keep_yearly}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
+RUN_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))   # (this run's first line: two runs in one second share a log)
 
 # A rest-server login (rest:http://user:PASSWORD@host/…) never goes into a log or an alert.
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
@@ -12780,6 +12883,8 @@ log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
 }}
 {WATCHDOG_BASH}
+SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}   # what a run didn't back up, and why (📄 a report per run)
+{SKIP_REPORT_BASH}
 bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 {NET_MOUNTS_BASH}
 {WHY_BASH}
@@ -12824,7 +12929,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
 }}
 
 BM_ENV_SET=""
@@ -13118,6 +13223,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         continue
     fi
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
+    (( BACKUP_RC == 3 )) && [[ -z "$UNREAD" ]] && UNREAD="some files couldn't be read (restic exit code 3 - see the log)"
     if [[ -n "$UNREAD" ]]; then
         log_line "WARNING: backup to $RESTIC_REPOSITORY made, but $UNREAD"
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: $UNREAD"
@@ -13233,6 +13339,16 @@ if (( ${{#OK_REPOS[@]}} == 0 && ${{#FAILED_REPOS[@]}} == 0 )); then
     notify_discord "⚠️ Restic Backup: nothing backed up" 15158332 "Every destination of '{slug}' is switched off."
     exit 1
 fi
+# what wasn't backed up, and why: a report, attached to the alert (a run that skipped nothing: this job's reports go)
+if (( ${{#OK_REPOS[@]}} > 0 )); then
+    if bm_skip_report "$SKIP_DIR" "restic-{slug}" "Restic job '{slug}': $SOURCE_DIR" "$RUN_LOG" "$RUN_SEG"; then
+        log_line "WARNING: $BM_SKIP_N item(s) were not backed up - the list, and why: $BM_SKIP_FILE"
+        WARN_NOTES+=$'\n'"📄 $BM_SKIP_N item(s) not backed up - the full list and why is attached (also in $BM_SKIP_FILE)"
+        export BM_ATTACH="$BM_SKIP_FILE"
+    else
+        bm_skip_clear "$SKIP_DIR" "restic-{slug}"
+    fi
+fi
 SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
@@ -13242,12 +13358,18 @@ if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     notify_discord "⚠️ Restic Backup Partly Failed" 15158332 "$SUMMARY"
     exit 1
 fi
-log_line "Completed Restic backup '{slug}': $SUMMARY"
 if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a warning)
     log_line "WARNING: $SIZE_WARN"
-    notify_discord "⚠️ Restic Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
+    log_line "Completed Restic backup '{slug}' with warnings: $SUMMARY"
+    BM_GATE_DONE=1 notify_discord "⚠️ Restic Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
     exit 0
 fi
+if [[ -n "$WARN_NOTES" ]]; then   # (made, but not all of it: its own ⚠️ — never inside a ✅ that may be switched off)
+    log_line "Completed Restic backup '{slug}' with warnings: $SUMMARY"
+    BM_GATE_DONE=1 notify_discord "⚠️ Restic Backup Completed with Warnings" 15105570 "$SUMMARY"
+    exit 0
+fi
+log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
@@ -13308,6 +13430,7 @@ def remove_restic_job_files(slug: str, job: dict | None = None) -> None:
                                    SCRIPTS_DIR / f"restic-backup-{slug}.sh", *side],
                    [(timer_name, "user"), *side_units])
     remove_job_side_files("restic", job or {"name": slug}, side)
+    skipped_reports_remove(f"restic-{slug}")   # (its 📄 skipped-files reports)
     run_systemctl_user("disable", "--now", timer_name)
     run_systemctl_user("stop", service_name)
     for p in (
@@ -13527,6 +13650,7 @@ def remove_backup_job_files(engine: str, slug: str, job: dict | None = None) -> 
         trash_save(engine, job, [SYSTEMD_USER_DIR / f"{base}.timer", SYSTEMD_USER_DIR / f"{base}.service",
                                  backup_script_path(engine, slug), *side], [(f"{base}.timer", "user"), *side_units])
     remove_job_side_files(engine, job or {"name": slug, "engine": engine}, side)
+    skipped_reports_remove(base)   # (its 📄 skipped-files reports)
     run_systemctl_user("disable", "--now", f"{base}.timer")
     run_systemctl_user("stop", f"{base}.service")
     for p in (
@@ -13627,12 +13751,16 @@ DISCORD_WEBHOOK={discord_webhook}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
+RUN_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))   # (this run's first line: two runs in one second share a log)
 
 log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
 {NET_MOUNTS_BASH}
 {WHY_BASH}
+SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}; SKIP_KEY={shlex.quote(unit_base)}   # 📄 what a run didn't back up, and why
+SKIP_WHAT="{_bash_dq(engine_label)} job '{_bash_dq(slug)}': $SOURCE_DIR"
+{SKIP_REPORT_BASH}
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
@@ -13680,7 +13808,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
 }}
 
 if ! exec 200>"$LOCK_FILE"; then
@@ -13875,6 +14003,16 @@ done
 # noticed again)
 (( ${{#FAILED_REPOS[@]}} == 0 )) && rm -f "${{PASS_FILE:-/nonexistent}}.changed" 2>/dev/null
 
+# what wasn't backed up, and why: a report, attached to the alert (a run that skipped nothing: this job's reports go)
+if (( ${{#OK_REPOS[@]}} > 0 )); then
+    if bm_skip_report "$SKIP_DIR" "$SKIP_KEY" "$SKIP_WHAT" "$RUN_LOG" "$RUN_SEG"; then
+        log_line "WARNING: $BM_SKIP_N item(s) were not backed up - the list, and why: $BM_SKIP_FILE"
+        NOTES+=$'\n'"📄 $BM_SKIP_N item(s) not backed up - the full list and why is attached (also in $BM_SKIP_FILE)"
+        export BM_ATTACH="$BM_SKIP_FILE"
+    else
+        bm_skip_clear "$SKIP_DIR" "$SKIP_KEY"
+    fi
+fi
 SUMMARY="Backed up to ${{#OK_REPOS[@]}} of $N_REPOS destination(s)."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
@@ -13884,12 +14022,19 @@ if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     notify_discord "⚠️ {label} Backup Partly Failed" 15158332 "$SUMMARY"
     exit 1
 fi
-log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
 if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a warning)
     log_line "WARNING: $SIZE_WARN"
-    notify_discord "⚠️ {label} Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
+    log_line "Completed {label} backup '$JOB_SLUG' with warnings: $SUMMARY"
+    BM_GATE_DONE=1 notify_discord "⚠️ {label} Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
     exit 0
 fi
+if [[ -n "$NOTES" ]] && grep -qE '⚠️|📄|warning|changed while|couldn.t be read' <<<"$NOTES"; then
+    # (made, but not all of it: its own ⚠️ — never inside a ✅ that may be switched off)
+    log_line "Completed {label} backup '$JOB_SLUG' with warnings: $SUMMARY"
+    BM_GATE_DONE=1 notify_discord "⚠️ {label} Backup Completed with Warnings" 15105570 "$SUMMARY"
+    exit 0
+fi
+log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
 notify_discord "✅ {label} Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
@@ -13977,7 +14122,7 @@ backup_current() {{
 {exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
-    (( RC == 1 )) && BACKUP_NOTE="finished with warnings — see log"
+    (( RC == 1 )) && BACKUP_NOTE="⚠️ finished with warnings (Borg exit 1: a file changed or couldn't be read) - see the log"
     (( RC >= 2 )) && return $RC
     return 0
 }}
@@ -14146,7 +14291,7 @@ backup_current() {{
     # folder's snapshot made → a backup with a warning, like restic's unreadable files (an "incomplete" one isn't)
     # (the "Created snapshot with root" line: from Kopia's source, not yet seen in a real run here)
     if (( KRC != 0 )) && (( $(tail -n +"$KSEG" "$RUN_LOG" | grep -c "Created snapshot with root") >= ${{#SOURCE_DIRS[@]}} )); then
-        BACKUP_NOTE="saved, but some files couldn't be read - see the log"
+        BACKUP_NOTE="⚠️ saved, but some files couldn't be read - see the log"
         return 0
     fi
     return $KRC
@@ -14367,6 +14512,7 @@ else
 fi
 NETX=()
 TAR_BASE=$([[ "${{TAR_ARGS[1]}}" == / ]] && echo "" || echo "${{TAR_ARGS[1]%/}}")
+BM_SKIP_BASE="$TAR_BASE"   # (tar names what it couldn't read relative to this: the report gives full paths)
 while IFS= read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); done < <(net_mount_note)
 TAR_ARGS=("${{TAR_ARGS[@]:0:2}}" --exclude-caches --no-wildcards "${{NETX[@]}}" --wildcards "${{TAR_ARGS[@]:2}}")
 
@@ -14428,7 +14574,7 @@ backup_current() {{
     [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
     echo "$NAME" >> "$(made_list)"   # (one this computer made: the only kind its retention removes)
     BACKUP_NOTE="created $NAME"
-    (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE (some files changed while archiving)"
+    (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE ⚠️ (some files changed while archiving)"
     return 0
 }}
 """ + _engine_driver("Tar", "archives")
@@ -23553,6 +23699,23 @@ for e in p.get("embeds") or []:
     e["author"] = {"name": (src + (" · " + det if det else ""))[:250]}
     _fit(e)
 print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev/null || printf '%s' "$1"
+}
+bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM_ATTACH set (a report): the file attached
+    local P A T="" N
+    P=$(bm_tag "$1")
+    A="${BM_ATTACH:-}"
+    if [[ -n "$A" && -f "$A" && ! -L "$A" ]]; then
+        N=$(basename -- "$A" | tr -c 'A-Za-z0-9._-' '_')
+        if (( $(stat -c %s -- "$A" 2>/dev/null || echo 0) > 7000000 )); then   # (Discord's limit: ~8 MB a file)
+            T=$(mktemp) || T=""
+            [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(hostname)" "$A"; } > "$T" && A="$T"
+        fi
+        curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
+            -F "files[0]=@$A;type=text/plain;filename=$N" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") <<<"$P" >/dev/null 2>&1
+        [[ -n "$T" ]] && rm -f -- "$T"
+        return 0
+    fi
+    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
 }"""
 
 
@@ -23728,6 +23891,10 @@ bm_gate() {{   # bm_gate TITLE COLOR
     BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
     # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
     # next failure, or turn the next success into "Recovered")
+    if [[ -n "${{BM_GATE_DONE:-}}" ]]; then   # (a run that completed — with warnings: it worked, for this rule)
+        if [[ "$S" == fail ]]; then BM_GATE_TITLE="✅ Recovered: $1"; BM_FORCE=1; fi
+        echo "ok $NOW 0" > "$F" 2>/dev/null; return 0
+    fi
     [[ "$2" == 3066993 || "$2" == 15158332 ]] || return 0
     if [[ "$2" == 3066993 ]]; then
         if [[ "$S" == fail ]]; then BM_GATE_TITLE="✅ Recovered: $1"; BM_FORCE=1; fi
@@ -23805,10 +23972,60 @@ def backup_log_verdict(tail: str) -> bool | None:
     return True if ok and not bad else (False if bad else None)
 
 
+def backup_log_warned(tail: str) -> bool:
+    """A run that worked but didn't back up everything (files it couldn't read, a retention that failed…): its log
+    says "… with warnings" (restic / Borg / Kopia / tar jobs, from 2026.12.10.234) or the plan's skipped-files line."""
+    done = [ln for ln in tail.splitlines() if re.search(r"Completed .* backup ", ln)]
+    if done:   # (the last run's own line: two runs in one second share a log)
+        return " with warnings" in done[-1]
+    return bool(re.search(r"finished with warnings|Some files couldn't be read|item\(s\) were not backed up", tail))
+
+
+_SKIP_NAME_RE = re.compile(r"^(?P<key>[A-Za-z0-9_.@-]+?)--(?P<when>20\d\d-\d\d-\d\d_\d\d-\d\d-\d\d)\.txt$")
+
+
+def skipped_key(kind: str, job: dict) -> str:
+    """The name a job's skipped-files reports start with (what its script calls them)."""
+    return f"restic-{job['name']}" if kind == "restic" else backup_unit_base(kind, job["name"])
+
+
+def skipped_reports(key: str | None = None) -> list[Path]:
+    """The 📄 skipped-files reports (newest first) — all of them, or one job's."""
+    try:
+        out = [f for f in SKIPPED_DIR.iterdir() if f.is_file() and not f.is_symlink() and
+               (m := _SKIP_NAME_RE.match(f.name)) and (key is None or m["key"] == key)]
+        return sorted(out, key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return []
+
+
+def skipped_report_info(f: Path) -> tuple[str, int]:
+    """(the job it's about, how many items) from a report's first lines."""
+    job, n = f.name, 0
+    try:
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for line in [next(fh, "") for _ in range(5)]:
+                if line.startswith("Job:"):
+                    job = line[4:].strip()
+                m = re.search(r"(\d+) item\(s\) are not", line)
+                if m:
+                    n = int(m.group(1))
+    except OSError:
+        pass
+    return job, n
+
+
+def skipped_reports_remove(key: str) -> None:
+    """A removed job's reports go with it."""
+    for f in skipped_reports(key):
+        with contextlib.suppress(OSError):
+            f.unlink()
+
+
 def last_backup_results(kind: str, job: dict) -> dict:
     """Newest run's result and the time of the newest successful run, read from the job's logs."""
     logs = job_log_files(kind, job)
-    res = {"last_time": None, "last_ok": None, "last_success": None, "needs_repair": False}
+    res = {"last_time": None, "last_ok": None, "last_success": None, "needs_repair": False, "warned": False}
     for i, lp in enumerate(logs):
         try:
             with open(lp, "rb") as fh:
@@ -23820,6 +24037,7 @@ def last_backup_results(kind: str, job: dict) -> dict:
         if i == 0:
             res["last_time"] = lp.stat().st_mtime
             res["last_ok"] = verdict
+            res["warned"] = verdict is True and backup_log_warned(tail)   # (made, but not everything: ⚠️)
             res["needs_repair"] = kind in ("restic", "backrest") and verdict is not True and \
                 bool(RESTIC_REPAIR_RE.search(tail))
         if verdict is True:
@@ -23890,7 +24108,7 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
                      "new": new,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
-                     "needs_repair": r.get("needs_repair", False), "off": off,
+                     "needs_repair": r.get("needs_repair", False), "off": off, "warned": r.get("warned", False),
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),
                      "size": sz.get("bytes"), "growth": size_growth(sz), "key": key})
     return rows
@@ -24147,6 +24365,38 @@ def checkin_send(mode: str, source: str, name: str) -> None:
 ALERT_ERRORS_FILE = Path.home() / ".config" / "backupmanager" / "alert-errors.log"
 
 
+def report_attachment(path: str) -> tuple[str, bytes] | None:
+    """A skipped-files report to attach to an alert: (file name, its text, cut to ~7 MB) — only a plain file named like
+    one, in a folder called "skipped" (or root's outbox): never any other file of yours, whatever a note says."""
+    try:
+        p = Path(path or "")
+        if not path or p.is_symlink() or not p.is_file() or not re.fullmatch(r"[A-Za-z0-9_.@-]+--20\d\d-[0-9_-]+\.txt", p.name):
+            return None
+        if p.parent.name != "skipped" and not str(p.resolve()).startswith(str(OUTBOX_BASE) + "/"):
+            return None
+        with open(p, "rb") as fh:
+            data = fh.read(7_000_001)
+        if len(data) > 7_000_000:
+            data = data[:7_000_000] + f"\n\n... cut here: too big for the alert. The whole list is in {p} on {socket.gethostname()}\n".encode()
+        return p.name, data
+    except OSError:
+        return None
+
+
+def _multipart(fields: dict, files: list) -> tuple[bytes, str]:
+    """A multipart/form-data body (fields: name → text; files: (name, file name, bytes, type))."""
+    import uuid
+    b = "bm" + uuid.uuid4().hex
+    out = b""
+    for k, v in fields.items():
+        out += (f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\nContent-Type: application/json\r\n\r\n'
+                ).encode() + v.encode() + b"\r\n"
+    for k, fn, data, ctype in files:
+        out += (f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fn}"\r\nContent-Type: {ctype}\r\n\r\n'
+                ).encode() + data + b"\r\n"
+    return out + f"--{b}--\r\n".encode(), f"multipart/form-data; boundary={b}"
+
+
 def send_notifications(*a, **k) -> list[str]:
     """Send to every configured channel (see _send_notifications) — and what couldn't be sent is written down: a
     wrong mail password or a revoked token used to lose every alert without a trace. 🩺 Setup Doctor shows it."""
@@ -24171,7 +24421,7 @@ def send_notifications(*a, **k) -> list[str]:
 def _send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
                        is_success_event: bool = False, source: str = "", detail: str = "",
                        report: dict | None = None, webhook: str | None = None, color: int | None = None,
-                       extras: bool = True, only: set | None = None) -> list[str]:
+                       extras: bool = True, only: set | None = None, attach: str = "") -> list[str]:
     """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
     backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived.
     webhook: the Discord channel to use (None = the default one); color: the Discord colour (else red / green);
@@ -24190,6 +24440,7 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
         extras = False   # (a job's own success message: Discord only, like its script would have sent it)
     errors = []
     hook = default_webhook(state) if webhook is None else webhook
+    att = report_attachment(attach) if attach else None   # (📄 what a run didn't back up: Discord, ntfy, email, Apprise)
 
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         # (a redirect is an error, never followed: urllib copies every header — ntfy's and Gotify's tokens too — to
@@ -24241,10 +24492,15 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
 
     if want("Discord") and discord and hook and hook.startswith("https://"):
         try:
-            post(hook, json.dumps(tag_payload(
+            pl = json.dumps(tag_payload(
                 {"embeds": [{"title": title, "description": text[:3800],
                              "color": color if color is not None else (COLOR_OK if ok else 15158332)}]},
-                source, detail)).encode(), {"Content-Type": "application/json"})
+                source, detail))
+            if att:
+                body, ctype = _multipart({"payload_json": pl}, [("files[0]", att[0], att[1], "text/plain")])
+                post(hook, body, {"Content-Type": ctype})
+            else:
+                post(hook, pl.encode(), {"Content-Type": "application/json"})
         except Exception as e:
             errors.append(f"Discord: {e}")
     if not extras:
@@ -24256,7 +24512,17 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                  "Priority": "default" if ok else "high", "Tags": "white_check_mark" if ok else "warning"}
             if sec.get("ntfy_token"):
                 h["Authorization"] = f"Bearer {sec['ntfy_token']}"
-            post(cfg["ntfy_url"], text.encode()[:3900].decode("utf-8", "ignore").encode(), h)   # (longer: an attachment)
+            body = text.encode()[:3900].decode("utf-8", "ignore").encode()
+            if att:   # (the report as the attachment, the text as the message — a server that refuses attachments:
+                try:  # the text alone; any other failure isn't tried twice, so it never arrives two times)
+                    post(cfg["ntfy_url"], att[1], {**h, "Filename": att[0], "Message": "=?UTF-8?B?" + base64.b64encode(
+                        body[:2000].decode("utf-8", "ignore").encode()).decode() + "?="})
+                except urllib.error.HTTPError as e:
+                    if not 400 <= e.code < 500:
+                        raise
+                    post(cfg["ntfy_url"], body, h)
+            else:
+                post(cfg["ntfy_url"], body, h)   # (longer: an attachment)
         except Exception as e:
             errors.append(f"ntfy: {e}")
     if want("Gotify") and cfg.get("gotify_url") and sec.get("gotify_token"):
@@ -24276,6 +24542,8 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
             m["Subject"], m["To"] = tagged, cfg["email_to"]
             m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
             m.set_content(f"From: {source} · {detail}\n\n{text}")
+            if att:
+                m.add_attachment(att[1], maintype="text", subtype="plain", filename=att[0])
             port = int(cfg.get("smtp_port") or 587)
             import ssl
             tls = ssl.create_default_context()   # the server's certificate is checked (else anyone in between
@@ -24321,7 +24589,8 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                 with os.fdopen(fd, "w") as fh:
                     fh.write("\n".join(u.strip() for u in sec["apprise_urls"].split() if u.strip()) + "\n")
                 r = subprocess.run(["apprise", "-t", tagged, "-b", f"{source} · {detail}\n\n{text}"[:3800],
-                                    "-n", "success" if ok else "failure", "--config", cf],
+                                    "-n", "success" if ok else "failure", "--config", cf] +
+                                   (["--attach", str(attach)] if att else []),
                                    capture_output=True, text=True, timeout=60)
                 if r.returncode != 0:
                     errors.append(f"Apprise: {(r.stderr or r.stdout).strip()[-200:]}")
@@ -24668,7 +24937,7 @@ def alert_main(argv: list) -> int:
                     ["error", "warning", "success"] if lv is None else lv) else ""
             send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
                                is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
-                               detail=where, report=rep, webhook=hook)
+                               detail=where, report=rep, webhook=hook, attach=os.environ.get("BM_ATTACH", ""))
         rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
         if os.environ.get("BM_CHECKIN") != "0":
             with contextlib.suppress(Exception):
@@ -25569,7 +25838,7 @@ def health_flag(r: dict) -> str:
         return "⏸"
     if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
         return "❌"
-    if r["stale"]:
+    if r["stale"] or r.get("warned"):
         return "⚠️"
     return "○" if r["last_time"] is None else "✅"
 
@@ -25584,6 +25853,8 @@ def health_cell(r: dict) -> str:
             return "❌ index damaged — ≡ Actions → Repair"
         return "❌ last run failed" if r["last_ok"] is False else "❌ " + next(
             x.strip() for x in r["check"].split("·") if "❌" in x).replace("❌", "").strip()
+    if f == "⚠️" and not r["stale"]:   # (it ran, but left things out: 📄 the list is in Logs › Skipped files)
+        return f"⚠️ made {fmt_age(r['age'])}, not everything — 📄 skipped files"
     if f == "⚠️":
         return "⚠️ overdue — never succeeded" if r["age"] is None else f"⚠️ overdue — last ok {fmt_age(r['age'])}"
     if f == "○":
@@ -25633,7 +25904,8 @@ def health_report(state: dict) -> tuple[str, int]:
             continue
         lines.append(f"{flag} {r['name']} ({r['kind']}): last success {fmt_age(r['age'])}"
                      + (f", size {human_size(r['size'])}" if r["size"] else "")
-                     + (f" ({r['growth']})" if r["growth"] else "") + (f" — check {r['check']}" if r["check"] else ""))
+                     + (f" ({r['growth']})" if r["growth"] else "") + (f" — check {r['check']}" if r["check"] else "")
+                     + (" — the last run skipped files (📄 Logs › Skipped files)" if r.get("warned") else ""))
     return "\n".join(lines) or "No backup jobs.", len(bad)
 
 
@@ -34728,6 +35000,21 @@ def fh_keep(path, why: str = "", new: bytes | str | None = None) -> str:
         return ""
 
 
+def _fh_unreadable(path: str) -> bool:
+    """fh_read gave nothing — but is something there that it couldn't read (a root-only file without cached sudo, a
+    crontab that couldn't be listed)? Then it must never be recorded as "made by backupmanager": putting the original
+    back would remove a file that was there before."""
+    if path in FH_PSEUDO:
+        return not crontab_read(path == "crontab:root")[0]
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:            # (a folder on the way it may not open: can't tell — so never "it's new")
+        return True
+
+
 def _fh_keep(path: str, why: str, new) -> str:
     s = fh_settings()
     if s["orig"] == "none" and s["copies"] == "none":
@@ -34746,6 +35033,8 @@ def _fh_keep(path: str, why: str, new) -> str:
         rec = idx["files"].get(path)
         root = _fh_is_root_path(path)
         if data is None:
+            if rec is None and _fh_unreadable(path):
+                return ""      # (there, but unreadable now: nothing recorded — never taken for a file it made)
             if rec is None:    # backupmanager is about to create it: putting the original back = removing it
                 idx["files"][path] = {"first": time.time(), "created": True, "root": root}
                 fh_save(idx)
@@ -39790,6 +40079,7 @@ class BackupManagerApp(App):
                     yield Button("Copy Last 50", variant="primary", id="btn-copy-recent")
                     yield Button("Pause Stream", variant="warning", id="btn-toggle-stream")
                     yield Button("Clear", id="btn-clear-logs")
+                    yield Button("📄 Skipped Files", id="btn-skipped-reports")
                 yield RichLog(id="log-viewer", highlight=False, markup=True, wrap=True, max_lines=2500)
                 yield TextArea("", read_only=True, show_line_numbers=True, id="log-selectable", classes="hidden")
 
@@ -42562,6 +42852,30 @@ class BackupManagerApp(App):
                         if ok else f"⚠️ {msg}")
         self._job_markers("restic", job_entry, after_save=True)   # a folder without its .sync marker: say so now
 
+    def _skipped_reports_menu(self, key: str | None = None) -> None:
+        """📄 What backups didn't back up, and why: the reports their runs wrote (newest first)."""
+        reps = skipped_reports(key)
+        if not reps:
+            self._result("📄 Skipped files", True, "Nothing left out: no backup's latest run skipped a file.\n\n"
+                         "When a run can't back something up (a file only root may read, a disk read error…), it "
+                         f"writes a report here ({SKIPPED_DIR}), sends it with its ⚠️ alert, and deletes it on its own "
+                         "once a run of that job skips nothing again.")
+            return
+
+        def show(f: Path):
+            def go():
+                try:
+                    text = f.read_text(encoding="utf-8", errors="replace")
+                except OSError as e:
+                    text = f"Couldn't read {f}: {e}"
+                self._show_text(f"📄 {f.name}", text)
+            return go
+        items = []
+        for f in reps[:40]:
+            job, n = skipped_report_info(f)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime))
+            items.append((f"{when} · {job[:60]} · {n} item(s)", show(f)))
+        self._menu_fns("📄 Skipped files — what backups left out, and why", items)
     # =========================================================================================
     # --- SNAPSHOTS, BORG / KOPIA / TAR, CLONEZILLA & BACKUP DISCOVERY (APP SIDE) ---
     # =========================================================================================
@@ -45575,7 +45889,8 @@ class BackupManagerApp(App):
             nbad += flag in ("❌", "⚠️")
             nok += flag == "✅"
             last_run = ("—" if r["last_time"] is None else
-                        ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
+                        ("partly " if r["last_ok"] and r.get("warned") else "ok " if r["last_ok"] else
+                         "FAILED " if r["last_ok"] is False else "") +
                         time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
             size = (human_size(r["size"]) + (f" ({r['growth']})" if r["growth"] else "")) if r["size"] else "—"
             t.add_row(flag, r["name"], r["kind"], "just created — first run to come" if r.get("new") else
@@ -62189,6 +62504,9 @@ class BackupManagerApp(App):
                 btn.label = "Pause Stream"
                 btn.variant = "warning"
                 self.restart_log_stream()
+
+        elif bid == "btn-skipped-reports":
+            self._skipped_reports_menu()
 
         elif bid == "btn-clear-logs":
             self.raw_log_buffer.clear()

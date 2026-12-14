@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Files a backup can't read: never silent, a report of what and why, then a way to read them (decided 2026-12-14)](#files-a-backup-cant-read-never-silent-a-report-of-what-and-why-then-a-way-to-read-them-decided-2026-12-14)
 - [Source folders keep their real paths in backups; a moved folder is handled, not translated (decided 2026-12-13)](#source-folders-keep-their-real-paths-in-backups-a-moved-folder-is-handled-not-translated-decided-2026-12-13)
 - [A lock left by a run that was cut off is removed on its own (decided 2026-12-13)](#a-lock-left-by-a-run-that-was-cut-off-is-removed-on-its-own-decided-2026-12-13)
 - [Scheduled syncs run on systemd timers, not cron (decided 2026-12-13)](#scheduled-syncs-run-on-systemd-timers-not-cron-decided-2026-12-13)
@@ -54,6 +55,64 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 - [Guide, don't own (decided from the start)](#guide-dont-own-decided-from-the-start)
 
 ---
+
+## Files a backup can't read: never silent, a report of what and why, then a way to read them (decided 2026-12-14)
+
+**Status:** the warning level, the skipped-files report and its attachment ship in 2026.12.10.234 for restic, Borg,
+Kopia and tar jobs (plus the file-history fix below). Planned, in this order: the same for imported Backrest plans
+(root, through the 📮 outbox), the config backup, before-backup steps and syncs; a readability check when a job is
+saved; then a way to read root-owned files.
+
+### Background
+
+Every regular job runs as you. A file only root may read (common: Docker containers running as root write their
+folders as root) is skipped by restic, Borg, Kopia and tar: the backup is made without it. Tested on Ubuntu 24.04 with
+restic 0.16.4: a root-only folder isn't in the snapshot at all, not even its name. The app counted that run as ✅:
+the "N files couldn't be read" note travelled inside the green "completed" alert, which people who switch success
+alerts off never see, and the job tables had no state between "worked" and "failed". An audit of every engine found
+the same pattern in several places (the config backup, file history, before-backup steps, syncs' built-in skips).
+
+### Decided
+
+- **A run that made its backup but left something out is "⚠️ completed with warnings"**: its own warning alert
+  (warnings still arrive when success alerts are off), "… with warnings" in its log, and ⚠️ in the job tables, the
+  Home health list and the health report. A run that left nothing out is ✅ as before.
+- **A report of what wasn't backed up and why** (the owner's request): one text file per run that skipped something,
+  in `~/scripts/logs/skipped/` (only you can read the folder: file names can be private). It sorts each item by
+  reason in plain words (only another user can read it, with its owner and permissions; the disk couldn't read it; a
+  folder you picked isn't there; it changed or vanished during the run), with what to do about each. It's attached
+  to the ⚠️ alert on Discord, email, ntfy (where the server takes attachments) and Apprise, and listed under
+  Logs › 📄 Skipped Files.
+- **Reports clean themselves up:** a job keeps its newest 5, none older than 30 days, and all of a job's reports go
+  as soon as a run of that job skips nothing (the problem is fixed). Removing the job removes them too.
+- **Only a report is ever attached:** a plain file named like one, in a folder called `skipped` (or root's outbox) —
+  never another file, whatever an alert asks for. Over ~7 MB it's cut, with a line saying where the whole list is.
+- **File history never takes an unreadable file for a new one.** A file that's there but couldn't be read (a
+  root-only file without cached sudo) used to be recorded as "made by backupmanager", so "put the original back"
+  would have deleted it. It's now left unrecorded.
+
+### For root-owned files (the order of work, after real tests in a throw-away VM)
+
+| Way | Result |
+|---|---|
+| sudo from a scheduled job (you're in the sudo group) | doesn't work: it needs your password |
+| a sealed root job | reads everything, but root may also write and delete anywhere |
+| **a system job that runs as you with "read any file" (`CAP_DAC_READ_SEARCH`)** — planned | read everything; couldn't write, delete or restore over root's files; you can't change, start or borrow it; `ProtectHome=yes` keeps it out of your home folder. restic's own docs prefer this way |
+| `setcap` on restic | refused: any user (even one outside the sudo group) could read `/etc/shadow` with it |
+| ACLs | refused: files a database creates as private (mode 600) still can't be read |
+
+New containers are better run as you (`user:`, PUID/PGID, Podman's `keep-id`): tested, their files come out yours.
+"Rootless" alone doesn't do it: an image that switches to its own user writes files as a sub-uid neither you nor
+root owns. A converter for existing containers is a possible later add-on: one container at a time, old owners saved
+first so it can be undone, typed confirmation.
+
+### What it means for you
+
+- Jobs whose runs skip files now say so with ⚠️ and a list, where they used to show ✅. Nothing changes for jobs that
+  read everything.
+- Existing jobs are asked once to have their files rewritten (settings format 34), as with every change to the
+  scripts.
+- The reports hold file names; they stay in your own folder and go only to your own alert channels.
 
 ## Source folders keep their real paths in backups; a moved folder is handled, not translated (decided 2026-12-13)
 

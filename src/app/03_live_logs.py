@@ -477,3 +477,27 @@
                         if ok else f"⚠️ {msg}")
         self._job_markers("restic", job_entry, after_save=True)   # a folder without its .sync marker: say so now
 
+    def _skipped_reports_menu(self, key: str | None = None) -> None:
+        """📄 What backups didn't back up, and why: the reports their runs wrote (newest first)."""
+        reps = skipped_reports(key)
+        if not reps:
+            self._result("📄 Skipped files", True, "Nothing left out: no backup's latest run skipped a file.\n\n"
+                         "When a run can't back something up (a file only root may read, a disk read error…), it "
+                         f"writes a report here ({SKIPPED_DIR}), sends it with its ⚠️ alert, and deletes it on its own "
+                         "once a run of that job skips nothing again.")
+            return
+
+        def show(f: Path):
+            def go():
+                try:
+                    text = f.read_text(encoding="utf-8", errors="replace")
+                except OSError as e:
+                    text = f"Couldn't read {f}: {e}"
+                self._show_text(f"📄 {f.name}", text)
+            return go
+        items = []
+        for f in reps[:40]:
+            job, n = skipped_report_info(f)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime))
+            items.append((f"{when} · {job[:60]} · {n} item(s)", show(f)))
+        self._menu_fns("📄 Skipped files — what backups left out, and why", items)

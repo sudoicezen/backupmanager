@@ -329,6 +329,25 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.234
+
+**Backups no longer leave files out quietly.**
+- **A run that made its backup but couldn't read some files now says so with ⚠️**, as its own warning alert, instead
+  of a note tucked inside the green "completed" message (which you never saw if you'd switched success alerts off).
+  The job tables, the Home health list and the health report show it as ⚠️ too. Restic, Borg, Kopia and tar jobs.
+- **📄 A report of what wasn't backed up, and why**, attached to that alert (Discord, email, ntfy, Apprise) and under
+  Logs › 📄 Skipped Files. Each item is sorted by reason in plain words (only another user, often root, may read it;
+  the disk couldn't read it; a folder isn't there; it changed or vanished during the run) with what to do about it.
+- **The reports clean up after themselves:** the newest 5 per job, none older than 30 days, and all of a job's
+  reports are removed as soon as a run of it skips nothing.
+- **A restic run that exits with "some files couldn't be read" is always reported**, even when restic words it in a
+  way the app didn't recognise.
+- **File history fix:** a file that was there but couldn't be read (root-only) was recorded as one backupmanager had
+  made, so putting "the original" back would have deleted it. It isn't recorded any more.
+- Why: see [docs/DECISIONS.md](docs/DECISIONS.md), "Files a backup can't read". Next in the same direction: imported
+  Backrest plans, the config backup and syncs; a check when a job is saved; and a way to read root-owned files.
+- Settings format 34: existing jobs are asked once to have their files rewritten.
+
 ### 2026.12.10.233
 
 The README and the screenshots, made easier to read.
@@ -392,35 +411,6 @@ power cut at their next run and clean up as usual. One gap was left:
   last ~6 minutes is left alone (a second computer with the same name sharing the repository could still be using it);
   and the list of locks must be the same right before the unlock, so a run that started meanwhile keeps its lock.
 - Settings format 32: your job files are written again once, so existing backups get this.
-
-### 2026.12.10.229
-
-**Scheduled syncs run on systemd timers instead of cron.** The power-cut test showed that cron skips a run that was
-due while the computer was off (zero runs after the restart), while timers ran it within a minute or two. Why, and
-what it means: [docs/DECISIONS.md](docs/DECISIONS.md).
-- **New scheduled syncs** (as you or as root) get a systemd timer with your schedule. A run missed during a power cut
-  happens soon after the restart, and a run still going is never started a second time. The sync form says
-  "Scheduled" instead of "Cron"; a custom schedule is still typed the cron way (`30 1 * * *`) and converted.
-- **Syncs already on cron keep running exactly as before.** Nothing is moved behind your back: the 🩺 Setup Doctor
-  shows an ℹ️ "Move it to a systemd timer" offer on each one. The move puts the timer in place first and only then
-  removes the cron line; if the line can't be removed (or your crontab can't even be read), the timer is taken away
-  again and the sync stays on cron (it never runs twice and is never left without a schedule). A timer that couldn't
-  be started is removed again, never left half set up.
-- **One thing cron did that a timer of your own doesn't:** cron ran your syncs while nobody was logged in. Your own
-  timer runs only while you're logged in, unless lingering is on (a run missed meanwhile happens when you log in).
-  Moving a sync that runs as you asks first when lingering is off, with the command for a server
-  (`sudo loginctl enable-linger $USER`); saving one says so too. Root syncs don't need it.
-- A schedule systemd can't write the same way ("the 1st of the month **or** Mondays") stays on cron, and saving it
-  says so. `@daily`, `@hourly`, `@weekly` and `@monthly` convert, and so do weekday ranges that start on Sunday
-  (`0-3`) — also for Backrest plans imported from now on.
-- Like the cron line (`>/dev/null`), the timer sends nothing to the system journal: the sync writes its own log, and
-  root's output names your files. Root's timer gets `HOME=/root`, as cron gave it.
-- No cron daemon is needed any more for new setups; the app only asks for it while a sync still runs from cron.
-- Pausing or deleting a sync takes its timer away; uninstalling removes root's sync timers too; "What this job made"
-  lists the timer and its service.
-- Restoring a config backup sets scheduled syncs up the way they were saved (cron ones stay on cron; the Doctor then
-  offers the move).
-- Existing job files don't change (no settings-format step): only syncs you move or save as new get a timer.
 <!-- recent-changes:end -->
 
 ## License

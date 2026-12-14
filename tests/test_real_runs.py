@@ -1762,3 +1762,116 @@ echo "after the step"
     t.start()
     took, said = run("stuck", "say-only")
     assert took >= 33 and said.count("no progress") == 1 and "Not stopped" in said and "dest rc=0" in said, (took, said)
+
+
+@pytest.mark.parametrize("engine", ["restic", "tar"])
+def test_skipped_files_get_a_report_a_warning_and_it_goes_once_fixed(home, engine):
+    """A run that can't read some files still makes its backup, but says so as a ⚠️ (never inside a ✅ that may be
+    switched off), shows ⚠️ in the job tables, and writes a report of what wasn't backed up and why — which is
+    deleted on its own once a run skips nothing."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    if engine == "restic" and not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    tmp_path, src, pw = home
+    locked, lockdir = src / "locked.txt", src / "private"
+    locked.write_text("secret\n")
+    lockdir.mkdir()
+    (lockdir / "inner.txt").write_text("x\n")
+    locked.chmod(0)
+    lockdir.chmod(0)
+    try:
+        if engine == "restic":
+            job = _job(tmp_path, src, pw, repo=str(tmp_path / "repo"))
+            st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+            BM.generate_restic_backup_files(job, st)
+            script, key = BM.SCRIPTS_DIR / "restic-backup-home.sh", "restic-home"
+        else:
+            dest = tmp_path / "archives"
+            dest.mkdir()
+            BM.ensure_sync_marker(str(dest))
+            job = _job(tmp_path, src, pw, repo=str(dest), engine="tar", tar_encrypt=False)
+            st = {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []}
+            BM.generate_engine_backup_files(job, st)
+            script = next(BM.SCRIPTS_DIR.glob("tar-backup-home*.sh"))
+            key = BM.backup_unit_base("tar", "home")
+        assert BM.skipped_key(engine, job) == key
+        _run(script)
+        reps = BM.skipped_reports(key)
+        assert len(reps) == 1, list(BM.SKIPPED_DIR.iterdir()) if BM.SKIPPED_DIR.exists() else "no folder"
+        text = reps[0].read_text()
+        assert str(locked) in text and str(lockdir) in text and "You aren't allowed to read these (2)" in text, text
+        assert "yours, but locked" in text                      # (your own file with no permission: how to fix it)
+        assert BM.skipped_report_info(reps[0])[1] == 2
+        assert oct(BM.SKIPPED_DIR.stat().st_mode)[-3:] == "700" and oct(reps[0].stat().st_mode)[-3:] == "600"
+        log = max(BM.job_log_files(engine, job), key=lambda p: p.stat().st_mtime).read_text()
+        assert "with warnings" in log and "were not backed up" in log, log[-1500:]
+        r = BM.last_backup_results(engine, job)
+        assert r["last_ok"] is True and r["warned"] is True
+        assert BM.report_attachment(str(reps[0]))[0] == reps[0].name     # (attachable — and nothing else is)
+        assert BM.report_attachment(str(pw)) is None and BM.report_attachment(str(script)) is None
+        # fixed: the next run takes them, the report goes, ✅ again
+        locked.chmod(0o644)
+        lockdir.chmod(0o755)
+        _run(script)
+        assert BM.skipped_reports(key) == []
+        assert BM.last_backup_results(engine, job)["warned"] is False
+    finally:
+        locked.chmod(0o644)
+        lockdir.chmod(0o755)
+
+
+def test_alert_attaches_the_report_on_discord(tmp_path):
+    """bm_discord_post sends the report as a file (multipart) when BM_ATTACH names one, plain JSON otherwise — the
+    webhook address never on curl's command line."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "curl").write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$ARGS_OUT"\ncat > "$STDIN_OUT"\n')
+    (fake / "curl").chmod(0o755)
+    rep = tmp_path / "skipped" / "restic-home--2026-12-14_06-00-00.txt"
+    rep.parent.mkdir()
+    rep.write_text("report\n")
+    script = BM.BM_TAG_FN + '\nDISCORD_WEBHOOK=https://discord.invalid/hook\nbm_discord_post \'{"embeds":[{"title":"t"}]}\'\n'
+    for attach, want in ((str(rep), "files[0]=@"), ("", "Content-Type: application/json")):
+        env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "ARGS_OUT": str(tmp_path / "a"),
+               "STDIN_OUT": str(tmp_path / "i"), "BM_ATTACH": attach}
+        subprocess.run(["bash", "-c", script], env=env, check=True, timeout=60)
+        args = (tmp_path / "a").read_text()
+        assert want in args and "discord.invalid" not in args, args
+        if attach:
+            assert "payload_json=<-" in args and '"title"' in (tmp_path / "i").read_text()
+
+
+def test_skip_parser_reads_only_the_tools_own_lines(tmp_path):
+    """The report lists what the TOOL couldn't read: never the script's own log lines quoting it; restic's
+    "Readdirnames X failed" gives X; a source folder itself gone is "missing", not "harmless"."""
+    log = tmp_path / "run.log"
+    log.write_text(
+        "Mon Dec 14 06:39:24 CST 2026: WARNING: backup to /mnt/b made, but 1 file(s) couldn't be read - e.g. /srv/a: [Errno 13] Permission denied: '/srv/a'\n"
+        "Mon Dec 14 06:39:25 CST 2026: WARNING: backup to /mnt/r made, but a source folder is missing - /home/alex/missing does not exist, skipping\n"
+        "/srv/a: [Errno 13] Permission denied: '/srv/a'\n"
+        "/home/alex/missing: [Errno 2] No such file or directory: '/home/alex/missing'\n"
+        "error: Readdirnames /home/alex/d failed: open /home/alex/d: permission denied\n"
+        "error: openfile for readdirnames failed: open /data/private: permission denied\n"
+        "error: open /data/x.txt: permission denied\n"
+        "error: lstat /data/tmp.part: no such file or directory\n"
+        "/home/alex/gone does not exist, skipping\n")
+    script = BM.SKIP_REPORT_BASH + f'\nSOURCE_DIRS=(/home/alex/missing /srv)\nbm_skip_items < {log}\n'
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60).stdout
+    rows = sorted(tuple(line.split("\t")[:2]) for line in out.splitlines())
+    assert rows == [("denied", "/data/private"), ("denied", "/data/x.txt"), ("denied", "/home/alex/d"),
+                    ("denied", "/srv/a"), ("gone", "/data/tmp.part"), ("missing", "/home/alex/gone"),
+                    ("missing", "/home/alex/missing")], out   # (restic 0.16 to 0.18 wordings)
+
+
+def test_a_completed_run_with_warnings_resets_the_repeat_rule(tmp_path):
+    """A failure, then runs that complete with warnings: the next real failure is a NEW failure (alerted at once),
+    never a muted "still failing" repeat."""
+    script = BM.alert_gate_bash("job-x", "once") + '''
+bm_gate "⚠️ Failed" 15158332 && echo SENT1
+BM_GATE_DONE=1 bm_gate "⚠️ Completed with Warnings" 15105570 && echo "SENT2 $BM_GATE_TITLE"
+bm_gate "⚠️ Failed" 15158332 && echo SENT3
+'''
+    env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path)}
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60).stdout
+    assert "SENT1" in out and "SENT2 ✅ Recovered: ⚠️ Completed with Warnings" in out and "SENT3" in out, out

@@ -118,6 +118,38 @@ def checkin_send(mode: str, source: str, name: str) -> None:
 ALERT_ERRORS_FILE = Path.home() / ".config" / "backupmanager" / "alert-errors.log"
 
 
+def report_attachment(path: str) -> tuple[str, bytes] | None:
+    """A skipped-files report to attach to an alert: (file name, its text, cut to ~7 MB) — only a plain file named like
+    one, in a folder called "skipped" (or root's outbox): never any other file of yours, whatever a note says."""
+    try:
+        p = Path(path or "")
+        if not path or p.is_symlink() or not p.is_file() or not re.fullmatch(r"[A-Za-z0-9_.@-]+--20\d\d-[0-9_-]+\.txt", p.name):
+            return None
+        if p.parent.name != "skipped" and not str(p.resolve()).startswith(str(OUTBOX_BASE) + "/"):
+            return None
+        with open(p, "rb") as fh:
+            data = fh.read(7_000_001)
+        if len(data) > 7_000_000:
+            data = data[:7_000_000] + f"\n\n... cut here: too big for the alert. The whole list is in {p} on {socket.gethostname()}\n".encode()
+        return p.name, data
+    except OSError:
+        return None
+
+
+def _multipart(fields: dict, files: list) -> tuple[bytes, str]:
+    """A multipart/form-data body (fields: name → text; files: (name, file name, bytes, type))."""
+    import uuid
+    b = "bm" + uuid.uuid4().hex
+    out = b""
+    for k, v in fields.items():
+        out += (f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\nContent-Type: application/json\r\n\r\n'
+                ).encode() + v.encode() + b"\r\n"
+    for k, fn, data, ctype in files:
+        out += (f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fn}"\r\nContent-Type: {ctype}\r\n\r\n'
+                ).encode() + data + b"\r\n"
+    return out + f"--{b}--\r\n".encode(), f"multipart/form-data; boundary={b}"
+
+
 def send_notifications(*a, **k) -> list[str]:
     """Send to every configured channel (see _send_notifications) — and what couldn't be sent is written down: a
     wrong mail password or a revoked token used to lose every alert without a trace. 🩺 Setup Doctor shows it."""
@@ -142,7 +174,7 @@ def send_notifications(*a, **k) -> list[str]:
 def _send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
                        is_success_event: bool = False, source: str = "", detail: str = "",
                        report: dict | None = None, webhook: str | None = None, color: int | None = None,
-                       extras: bool = True, only: set | None = None) -> list[str]:
+                       extras: bool = True, only: set | None = None, attach: str = "") -> list[str]:
     """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
     backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived.
     webhook: the Discord channel to use (None = the default one); color: the Discord colour (else red / green);
@@ -161,6 +193,7 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
         extras = False   # (a job's own success message: Discord only, like its script would have sent it)
     errors = []
     hook = default_webhook(state) if webhook is None else webhook
+    att = report_attachment(attach) if attach else None   # (📄 what a run didn't back up: Discord, ntfy, email, Apprise)
 
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         # (a redirect is an error, never followed: urllib copies every header — ntfy's and Gotify's tokens too — to
@@ -212,10 +245,15 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
 
     if want("Discord") and discord and hook and hook.startswith("https://"):
         try:
-            post(hook, json.dumps(tag_payload(
+            pl = json.dumps(tag_payload(
                 {"embeds": [{"title": title, "description": text[:3800],
                              "color": color if color is not None else (COLOR_OK if ok else 15158332)}]},
-                source, detail)).encode(), {"Content-Type": "application/json"})
+                source, detail))
+            if att:
+                body, ctype = _multipart({"payload_json": pl}, [("files[0]", att[0], att[1], "text/plain")])
+                post(hook, body, {"Content-Type": ctype})
+            else:
+                post(hook, pl.encode(), {"Content-Type": "application/json"})
         except Exception as e:
             errors.append(f"Discord: {e}")
     if not extras:
@@ -227,7 +265,17 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                  "Priority": "default" if ok else "high", "Tags": "white_check_mark" if ok else "warning"}
             if sec.get("ntfy_token"):
                 h["Authorization"] = f"Bearer {sec['ntfy_token']}"
-            post(cfg["ntfy_url"], text.encode()[:3900].decode("utf-8", "ignore").encode(), h)   # (longer: an attachment)
+            body = text.encode()[:3900].decode("utf-8", "ignore").encode()
+            if att:   # (the report as the attachment, the text as the message — a server that refuses attachments:
+                try:  # the text alone; any other failure isn't tried twice, so it never arrives two times)
+                    post(cfg["ntfy_url"], att[1], {**h, "Filename": att[0], "Message": "=?UTF-8?B?" + base64.b64encode(
+                        body[:2000].decode("utf-8", "ignore").encode()).decode() + "?="})
+                except urllib.error.HTTPError as e:
+                    if not 400 <= e.code < 500:
+                        raise
+                    post(cfg["ntfy_url"], body, h)
+            else:
+                post(cfg["ntfy_url"], body, h)   # (longer: an attachment)
         except Exception as e:
             errors.append(f"ntfy: {e}")
     if want("Gotify") and cfg.get("gotify_url") and sec.get("gotify_token"):
@@ -247,6 +295,8 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
             m["Subject"], m["To"] = tagged, cfg["email_to"]
             m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
             m.set_content(f"From: {source} · {detail}\n\n{text}")
+            if att:
+                m.add_attachment(att[1], maintype="text", subtype="plain", filename=att[0])
             port = int(cfg.get("smtp_port") or 587)
             import ssl
             tls = ssl.create_default_context()   # the server's certificate is checked (else anyone in between
@@ -292,7 +342,8 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                 with os.fdopen(fd, "w") as fh:
                     fh.write("\n".join(u.strip() for u in sec["apprise_urls"].split() if u.strip()) + "\n")
                 r = subprocess.run(["apprise", "-t", tagged, "-b", f"{source} · {detail}\n\n{text}"[:3800],
-                                    "-n", "success" if ok else "failure", "--config", cf],
+                                    "-n", "success" if ok else "failure", "--config", cf] +
+                                   (["--attach", str(attach)] if att else []),
                                    capture_output=True, text=True, timeout=60)
                 if r.returncode != 0:
                     errors.append(f"Apprise: {(r.stderr or r.stdout).strip()[-200:]}")
@@ -639,7 +690,7 @@ def alert_main(argv: list) -> int:
                     ["error", "warning", "success"] if lv is None else lv) else ""
             send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
                                is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
-                               detail=where, report=rep, webhook=hook)
+                               detail=where, report=rep, webhook=hook, attach=os.environ.get("BM_ATTACH", ""))
         rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
         if os.environ.get("BM_CHECKIN") != "0":
             with contextlib.suppress(Exception):

@@ -10623,3 +10623,24 @@ def test_screenshots_carry_their_size(tmp_path):
     f.write_text('<svg viewBox="0 0 10 10" width="10" xmlns="http://www.w3.org/2000/svg"/>')
     BM.svg_give_size(f)
     assert f.read_text().count("width=") == 1             # (a size it already has is kept)
+
+
+def test_file_history_never_takes_an_unreadable_file_for_a_new_one(tmp_path, monkeypatch):
+    """A file that's there but can't be read (root-only, no cached sudo) is never recorded as "made by backupmanager":
+    putting the original back would then DELETE it."""
+    import os
+    if os.geteuid() == 0:
+        import pytest
+        pytest.skip("root reads every file")
+    BM.FH_SETTINGS.clear()
+    monkeypatch.setattr(BM.subprocess, "run", lambda *a, **k: BM.subprocess.CompletedProcess(a, 1, b"", b""))
+    f = BM.HOME / "locked-unreadable.conf"
+    f.write_text("keep me\n")
+    f.chmod(0)
+    try:
+        assert BM.fh_read(str(f)) is None
+        BM.fh_keep(f, "about to change it", "new\n")
+        assert str(f) not in BM.fh_load()["files"]
+        assert BM.fh_original_data(str(f))[1] != "created"
+    finally:
+        f.chmod(0o644)

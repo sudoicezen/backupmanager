@@ -205,6 +205,7 @@ def remove_backup_job_files(engine: str, slug: str, job: dict | None = None) -> 
         trash_save(engine, job, [SYSTEMD_USER_DIR / f"{base}.timer", SYSTEMD_USER_DIR / f"{base}.service",
                                  backup_script_path(engine, slug), *side], [(f"{base}.timer", "user"), *side_units])
     remove_job_side_files(engine, job or {"name": slug, "engine": engine}, side)
+    skipped_reports_remove(base)   # (its 📄 skipped-files reports)
     run_systemctl_user("disable", "--now", f"{base}.timer")
     run_systemctl_user("stop", f"{base}.service")
     for p in (
@@ -305,12 +306,16 @@ DISCORD_WEBHOOK={discord_webhook}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
+RUN_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))   # (this run's first line: two runs in one second share a log)
 
 log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
 {NET_MOUNTS_BASH}
 {WHY_BASH}
+SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}; SKIP_KEY={shlex.quote(unit_base)}   # 📄 what a run didn't back up, and why
+SKIP_WHAT="{_bash_dq(engine_label)} job '{_bash_dq(slug)}': $SOURCE_DIR"
+{SKIP_REPORT_BASH}
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
@@ -358,7 +363,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
 }}
 
 if ! exec 200>"$LOCK_FILE"; then
@@ -553,6 +558,16 @@ done
 # noticed again)
 (( ${{#FAILED_REPOS[@]}} == 0 )) && rm -f "${{PASS_FILE:-/nonexistent}}.changed" 2>/dev/null
 
+# what wasn't backed up, and why: a report, attached to the alert (a run that skipped nothing: this job's reports go)
+if (( ${{#OK_REPOS[@]}} > 0 )); then
+    if bm_skip_report "$SKIP_DIR" "$SKIP_KEY" "$SKIP_WHAT" "$RUN_LOG" "$RUN_SEG"; then
+        log_line "WARNING: $BM_SKIP_N item(s) were not backed up - the list, and why: $BM_SKIP_FILE"
+        NOTES+=$'\n'"📄 $BM_SKIP_N item(s) not backed up - the full list and why is attached (also in $BM_SKIP_FILE)"
+        export BM_ATTACH="$BM_SKIP_FILE"
+    else
+        bm_skip_clear "$SKIP_DIR" "$SKIP_KEY"
+    fi
+fi
 SUMMARY="Backed up to ${{#OK_REPOS[@]}} of $N_REPOS destination(s)."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
@@ -562,12 +577,19 @@ if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     notify_discord "⚠️ {label} Backup Partly Failed" 15158332 "$SUMMARY"
     exit 1
 fi
-log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
 if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a warning)
     log_line "WARNING: $SIZE_WARN"
-    notify_discord "⚠️ {label} Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
+    log_line "Completed {label} backup '$JOB_SLUG' with warnings: $SUMMARY"
+    BM_GATE_DONE=1 notify_discord "⚠️ {label} Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
     exit 0
 fi
+if [[ -n "$NOTES" ]] && grep -qE '⚠️|📄|warning|changed while|couldn.t be read' <<<"$NOTES"; then
+    # (made, but not all of it: its own ⚠️ — never inside a ✅ that may be switched off)
+    log_line "Completed {label} backup '$JOB_SLUG' with warnings: $SUMMARY"
+    BM_GATE_DONE=1 notify_discord "⚠️ {label} Backup Completed with Warnings" 15105570 "$SUMMARY"
+    exit 0
+fi
+log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
 notify_discord "✅ {label} Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
@@ -655,7 +677,7 @@ backup_current() {{
 {exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
-    (( RC == 1 )) && BACKUP_NOTE="finished with warnings — see log"
+    (( RC == 1 )) && BACKUP_NOTE="⚠️ finished with warnings (Borg exit 1: a file changed or couldn't be read) - see the log"
     (( RC >= 2 )) && return $RC
     return 0
 }}
@@ -824,7 +846,7 @@ backup_current() {{
     # folder's snapshot made → a backup with a warning, like restic's unreadable files (an "incomplete" one isn't)
     # (the "Created snapshot with root" line: from Kopia's source, not yet seen in a real run here)
     if (( KRC != 0 )) && (( $(tail -n +"$KSEG" "$RUN_LOG" | grep -c "Created snapshot with root") >= ${{#SOURCE_DIRS[@]}} )); then
-        BACKUP_NOTE="saved, but some files couldn't be read - see the log"
+        BACKUP_NOTE="⚠️ saved, but some files couldn't be read - see the log"
         return 0
     fi
     return $KRC
@@ -1045,6 +1067,7 @@ else
 fi
 NETX=()
 TAR_BASE=$([[ "${{TAR_ARGS[1]}}" == / ]] && echo "" || echo "${{TAR_ARGS[1]%/}}")
+BM_SKIP_BASE="$TAR_BASE"   # (tar names what it couldn't read relative to this: the report gives full paths)
 while IFS= read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); done < <(net_mount_note)
 TAR_ARGS=("${{TAR_ARGS[@]:0:2}}" --exclude-caches --no-wildcards "${{NETX[@]}}" --wildcards "${{TAR_ARGS[@]:2}}")
 
@@ -1106,7 +1129,7 @@ backup_current() {{
     [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
     echo "$NAME" >> "$(made_list)"   # (one this computer made: the only kind its retention removes)
     BACKUP_NOTE="created $NAME"
-    (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE (some files changed while archiving)"
+    (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE ⚠️ (some files changed while archiving)"
     return 0
 }}
 """ + _engine_driver("Tar", "archives")

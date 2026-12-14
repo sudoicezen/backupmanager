@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.234
+
+**Backups no longer leave files out quietly.**
+- **A run that made its backup but couldn't read some files now says so with ⚠️**, as its own warning alert, instead
+  of a note tucked inside the green "completed" message (which you never saw if you'd switched success alerts off).
+  The job tables, the Home health list and the health report show it as ⚠️ too. Restic, Borg, Kopia and tar jobs.
+- **📄 A report of what wasn't backed up, and why**, attached to that alert (Discord, email, ntfy, Apprise) and under
+  Logs › 📄 Skipped Files. Each item is sorted by reason in plain words (only another user, often root, may read it;
+  the disk couldn't read it; a folder isn't there; it changed or vanished during the run) with what to do about it.
+- **The reports clean up after themselves:** the newest 5 per job, none older than 30 days, and all of a job's
+  reports are removed as soon as a run of it skips nothing.
+- **A restic run that exits with "some files couldn't be read" is always reported**, even when restic words it in a
+  way the app didn't recognise.
+- **File history fix:** a file that was there but couldn't be read (root-only) was recorded as one backupmanager had
+  made, so putting "the original" back would have deleted it. It isn't recorded any more.
+- Why: see [docs/DECISIONS.md](docs/DECISIONS.md), "Files a backup can't read". Next in the same direction: imported
+  Backrest plans, the config backup and syncs; a check when a job is saved; and a way to read root-owned files.
+- Settings format 34: existing jobs are asked once to have their files rewritten.
+
 ### 2026.12.10.233
 
 The README and the screenshots, made easier to read.

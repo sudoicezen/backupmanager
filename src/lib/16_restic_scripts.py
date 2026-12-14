@@ -165,6 +165,104 @@ bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't
 """
 
 
+# what a run did NOT back up, and why: a report file per run that skipped something (attached to its ⚠️ alert), read
+# from the tool's own messages (restic, Borg, tar, Kopia). A job keeps its newest SKIPPED_KEEP reports, none older than
+# SKIPPED_DAYS days; a run that skips nothing removes all of that job's reports (the problem is gone).
+SKIP_REPORT_BASH = r"""
+bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per item the tool left out
+    # (BM_SKIP_BASE: the folder tar's relative names start from; a source folder itself gone = "missing", not "harmless")
+    local SRCS=""; [[ -n "${SOURCE_DIRS[*]:-}" ]] && SRCS=$(printf '%s\n' "${SOURCE_DIRS[@]}")
+    awk -v OFS='\t' -v base="${BM_SKIP_BASE:-}" -v srcs="$SRCS" '
+    BEGIN { n = split(srcs, a, "\n"); for (k = 1; k <= n; k++) if (a[k] != "") { q = a[k]; sub(/\/+$/, "", q); SRC[q] = 1 } }
+    function cls(m,  l) { l = tolower(m)
+        if (l ~ /does not exist, skipping|cannot be accessed, skipping/) return "missing"
+        if (l ~ /permission denied|operation not permitted|errno 13\]|errno 1\]/) return "denied"
+        if (l ~ /input\/output error|errno 5\]|bad message|structure needs cleaning/) return "ioerr"
+        if (l ~ /file changed as we read it|changed while/) return "changed"
+        if (l ~ /no such file|errno 2\]|vanished|file removed before we read it/) return "gone"
+        return "other" }
+    function out(p, m,  c) { gsub(/\t/, " ", p); gsub(/\t/, " ", m); if (p != "" && p !~ /^\//) p = base "/" p
+        if (p == "") return
+        c = cls(m); if (c == "gone" && (p in SRC)) c = "missing"
+        print c, p, m }
+    # restic: "error: <what it did> /path: <why>" — the wording of <what> changes between versions ("open", "lstat",
+    # "openfile for readdirnames failed: open", "readdirnames /x failed: …"): the first full path is the item
+    /^error: .*\/[^:]*: / { r = $0; sub(/^error: /, "", r); j = match(r, /\/[^:]*: /)
+        q = substr(r, RSTART, RLENGTH - 2); sub(/ failed$/, "", q); out(q, substr(r, RSTART + RLENGTH)); next }
+    # (anchored at the start: the log lines of the job itself quote these messages, and must never count as items)
+    /^\/.* (does not exist|cannot be accessed), skipping$/ { p = $0; sub(/ (does not exist|cannot be accessed), skipping$/, "", p)
+        out(p, $0); next }
+    /^\/[^\t]*: .*\[Errno [0-9]+\]/ { j = index($0, ": "); if (j > 1) out(substr($0, 1, j - 1), substr($0, j + 2)); next }
+    /^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir|readlink): / { r = $0; sub(/^tar: /, "", r)
+        j = match(r, /: (Warning: )?Cannot [a-z]+: /); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
+    /^tar: .*: file (changed|removed before we read it)/ { r = $0; sub(/^tar: /, "", r); j = match(r, /: file /)
+        out(substr(r, 1, j - 1), substr(r, j + 2)); next }
+    /^E [^ ]+: .*(denied|error)/ { r = $0; sub(/^E /, "", r); j = index(r, ": "); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
+    '
+}
+bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a report (BM_SKIP_FILE, BM_SKIP_N); 1 = nothing skipped
+    local D="$1" K="$2" W="$3" L="$4" F="${5:-1}" ITEMS R C P M S I O N=0
+    BM_SKIP_FILE=""; BM_SKIP_N=0
+    ITEMS=$(tail -n +"$F" "$L" 2>/dev/null | bm_skip_items | sort -t "$(printf '\t')" -k2,2 -u | head -n 100000)
+    [[ -n "$ITEMS" ]] || return 1
+    mkdir -p -- "$D" && chmod 700 -- "$D" 2>/dev/null   # (file names can be private: only you read this folder)
+    R="$D/$K--$(date +%Y-%m-%d_%H-%M-%S).txt"
+    BM_SKIP_N=$(printf '%s\n' "$ITEMS" | wc -l)
+    {
+        echo "backupmanager - what was NOT backed up, and why"
+        echo "Job:      $W"
+        echo "Computer: $(hostname) - $(date '+%Y-%m-%d %H:%M')"
+        echo "The backup itself was made: everything else is in it. $BM_SKIP_N item(s) are not:"
+        for C in denied ioerr missing changed gone other; do
+            S=$(printf '%s\n' "$ITEMS" | awk -F '\t' -v c="$C" '$1 == c')
+            [[ -n "$S" ]] || continue
+            echo
+            case $C in
+              denied)  echo "== You aren't allowed to read these ($(wc -l <<<"$S")) =="
+                       echo "They belong to another user - usually root, often a Docker container running as root. A folder"
+                       echo "here was left out with everything in it. Fix: run the container as you (user: / PUID), or back"
+                       echo "these folders up with a job that runs as root. Then the next run takes them and this report goes." ;;
+              ioerr)   echo "== The disk couldn't read these ($(wc -l <<<"$S")) =="
+                       echo "A read error usually means a failing disk or a damaged file system: look at Disks (health) soon."
+                       echo "Keep the backups you have - an older one may still hold a good copy of these files." ;;
+              missing) echo "== A folder you picked isn't there ($(wc -l <<<"$S")) =="
+                       echo "Moved, renamed, or on a drive that isn't plugged in. Fix: plug it in, or edit the job's folders." ;;
+              changed) echo "== Changed while being read ($(wc -l <<<"$S")) =="
+                       echo "Saved as it was at that moment - it may be half-written (a database, a download). Pause what"
+                       echo "writes it during the backup, or back it up from a snapshot (📸)." ;;
+              gone)    echo "== Deleted or renamed while the backup ran ($(wc -l <<<"$S")) =="
+                       echo "Mostly temporary files. If one you care about is listed, check it's still there - an earlier"
+                       echo "backup may hold it." ;;
+              other)   echo "== Other problems ($(wc -l <<<"$S")) ==" ;;
+            esac
+            printf '%s\n' "$S" | while IFS="$(printf '\t')" read -r _ P M; do
+                N=$((N + 1))
+                if [[ $C == denied && $N -le 5000 ]] && I=$(stat -c '%F|%U|%A' -- "$P" 2>/dev/null); then
+                    I="${I/regular file/file}"; I="${I/directory/folder}"; O=$(cut -d'|' -f2 <<<"$I")
+                    printf '  %s\n      %s, owner %s, permissions %s%s\n' "$P" "${I%%|*}" "$O" "${I##*|}" \
+                        "$([[ $O == "$(id -un)" ]] && echo " - yours, but locked: chmod u+r (folders: u+rx) fixes it")"
+                else
+                    printf '  %s\n      (%s)\n' "$P" "$M"
+                fi
+            done
+        done
+        echo
+        echo "This report is in $D (kept: the newest @@KEEP@@ per job, at most @@DAYS@@ days)."
+        echo "It's deleted on its own once a run of this job skips nothing."
+    } > "$R" 2>/dev/null || { R=""; BM_SKIP_N=0; return 1; }
+    chmod 600 -- "$R" 2>/dev/null
+    BM_SKIP_FILE="$R"
+    # rotation: this job's newest @@KEEP@@; anything in the folder older than @@DAYS@@ days (a removed job's too)
+    ls -1t -- "$D/$K"--20[0-9][0-9]-*.txt 2>/dev/null | tail -n +$((@@KEEP@@ + 1)) | while IFS= read -r M; do rm -f -- "$M"; done
+    find "$D" -maxdepth 1 -type f -name '*--20[0-9][0-9]-*.txt' -mtime +@@DAYS@@ -delete 2>/dev/null
+    return 0
+}
+bm_skip_clear() {   # bm_skip_clear DIR KEY — a run that skipped nothing: this job's reports go (the problem is fixed)
+    rm -f -- "$1/$2"--20[0-9][0-9]-*.txt 2>/dev/null; return 0
+}
+""".replace("@@KEEP@@", str(SKIPPED_KEEP)).replace("@@DAYS@@", str(SKIPPED_DAYS))
+
+
 def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     if all(r.get("disabled") for r in restic_repos(job)):
         # every destination switched off (left over from removing / splitting off the last one that was on): nothing
@@ -248,6 +346,7 @@ KEEP_YEARLY={keep_yearly}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
+RUN_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))   # (this run's first line: two runs in one second share a log)
 
 # A rest-server login (rest:http://user:PASSWORD@host/…) never goes into a log or an alert.
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
@@ -256,6 +355,8 @@ log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
 }}
 {WATCHDOG_BASH}
+SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}   # what a run didn't back up, and why (📄 a report per run)
+{SKIP_REPORT_BASH}
 bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 {NET_MOUNTS_BASH}
 {WHY_BASH}
@@ -300,7 +401,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
 }}
 
 BM_ENV_SET=""
@@ -594,6 +695,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         continue
     fi
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
+    (( BACKUP_RC == 3 )) && [[ -z "$UNREAD" ]] && UNREAD="some files couldn't be read (restic exit code 3 - see the log)"
     if [[ -n "$UNREAD" ]]; then
         log_line "WARNING: backup to $RESTIC_REPOSITORY made, but $UNREAD"
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: $UNREAD"
@@ -709,6 +811,16 @@ if (( ${{#OK_REPOS[@]}} == 0 && ${{#FAILED_REPOS[@]}} == 0 )); then
     notify_discord "⚠️ Restic Backup: nothing backed up" 15158332 "Every destination of '{slug}' is switched off."
     exit 1
 fi
+# what wasn't backed up, and why: a report, attached to the alert (a run that skipped nothing: this job's reports go)
+if (( ${{#OK_REPOS[@]}} > 0 )); then
+    if bm_skip_report "$SKIP_DIR" "restic-{slug}" "Restic job '{slug}': $SOURCE_DIR" "$RUN_LOG" "$RUN_SEG"; then
+        log_line "WARNING: $BM_SKIP_N item(s) were not backed up - the list, and why: $BM_SKIP_FILE"
+        WARN_NOTES+=$'\n'"📄 $BM_SKIP_N item(s) not backed up - the full list and why is attached (also in $BM_SKIP_FILE)"
+        export BM_ATTACH="$BM_SKIP_FILE"
+    else
+        bm_skip_clear "$SKIP_DIR" "restic-{slug}"
+    fi
+fi
 SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
@@ -718,12 +830,18 @@ if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     notify_discord "⚠️ Restic Backup Partly Failed" 15158332 "$SUMMARY"
     exit 1
 fi
-log_line "Completed Restic backup '{slug}': $SUMMARY"
 if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a warning)
     log_line "WARNING: $SIZE_WARN"
-    notify_discord "⚠️ Restic Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
+    log_line "Completed Restic backup '{slug}' with warnings: $SUMMARY"
+    BM_GATE_DONE=1 notify_discord "⚠️ Restic Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
     exit 0
 fi
+if [[ -n "$WARN_NOTES" ]]; then   # (made, but not all of it: its own ⚠️ — never inside a ✅ that may be switched off)
+    log_line "Completed Restic backup '{slug}' with warnings: $SUMMARY"
+    BM_GATE_DONE=1 notify_discord "⚠️ Restic Backup Completed with Warnings" 15105570 "$SUMMARY"
+    exit 0
+fi
+log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
@@ -784,6 +902,7 @@ def remove_restic_job_files(slug: str, job: dict | None = None) -> None:
                                    SCRIPTS_DIR / f"restic-backup-{slug}.sh", *side],
                    [(timer_name, "user"), *side_units])
     remove_job_side_files("restic", job or {"name": slug}, side)
+    skipped_reports_remove(f"restic-{slug}")   # (its 📄 skipped-files reports)
     run_systemctl_user("disable", "--now", timer_name)
     run_systemctl_user("stop", service_name)
     for p in (

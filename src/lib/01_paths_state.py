@@ -10,6 +10,10 @@ SYNC_LOGS_DIR = SCRIPTS_DIR / "logs" / "rclone-sync"
 RESTIC_LOGS_DIR = SCRIPTS_DIR / "logs" / "restic-backup"
 SYNC_SCRIPT_PATH = SCRIPTS_DIR / "rclone-sync.sh"
 COPY_LOGS_DIR = SCRIPTS_DIR / "logs" / "rclone-copy"
+# what a backup run did NOT back up, and why (one report per run that skipped something; a job keeps its newest 5,
+# none older than 30 days, and all of them go once a run of that job skips nothing) — attached to its ⚠️ alert
+SKIPPED_DIR = SCRIPTS_DIR / "logs" / "skipped"
+SKIPPED_KEEP, SKIPPED_DAYS = 5, 30
 SYNC_SERVICE_PATH = SYSTEMD_USER_DIR / "rclone-sync.service"
 # Per-user runtime dir avoids predictable shared /tmp paths other users could pre-create.
 _RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -70,7 +74,7 @@ def excl_text(items) -> str:
 #   restic over SFTP and for replication.
 # Format 32 (2026.12.10.230): a restic lock from before this boot is removed even while another user's restic runs.
 # Format 33 (2026.12.10.231): the stuck-job watchdog in restic, Backrest, sync and replication scripts.
-SETTINGS_FORMAT = 33
+SETTINGS_FORMAT = 34
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

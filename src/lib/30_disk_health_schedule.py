@@ -406,7 +406,7 @@ def health_flag(r: dict) -> str:
         return "⏸"
     if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
         return "❌"
-    if r["stale"]:
+    if r["stale"] or r.get("warned"):
         return "⚠️"
     return "○" if r["last_time"] is None else "✅"
 
@@ -421,6 +421,8 @@ def health_cell(r: dict) -> str:
             return "❌ index damaged — ≡ Actions → Repair"
         return "❌ last run failed" if r["last_ok"] is False else "❌ " + next(
             x.strip() for x in r["check"].split("·") if "❌" in x).replace("❌", "").strip()
+    if f == "⚠️" and not r["stale"]:   # (it ran, but left things out: 📄 the list is in Logs › Skipped files)
+        return f"⚠️ made {fmt_age(r['age'])}, not everything — 📄 skipped files"
     if f == "⚠️":
         return "⚠️ overdue — never succeeded" if r["age"] is None else f"⚠️ overdue — last ok {fmt_age(r['age'])}"
     if f == "○":
@@ -470,7 +472,8 @@ def health_report(state: dict) -> tuple[str, int]:
             continue
         lines.append(f"{flag} {r['name']} ({r['kind']}): last success {fmt_age(r['age'])}"
                      + (f", size {human_size(r['size'])}" if r["size"] else "")
-                     + (f" ({r['growth']})" if r["growth"] else "") + (f" — check {r['check']}" if r["check"] else ""))
+                     + (f" ({r['growth']})" if r["growth"] else "") + (f" — check {r['check']}" if r["check"] else "")
+                     + (" — the last run skipped files (📄 Logs › Skipped files)" if r.get("warned") else ""))
     return "\n".join(lines) or "No backup jobs.", len(bad)
 
 

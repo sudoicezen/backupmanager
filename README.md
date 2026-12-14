@@ -547,6 +547,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.230
+
+The power-cut test again, this time with scheduled syncs on systemd timers (2026.12.10.229): the timer syncs, as you and
+as root, ran their missed run 18–20 seconds after the restart, the cron ones didn't (as expected), interrupted syncs
+showed "⏹ stopped before it finished", and nothing was lost. Imported Backrest plans now remove the lock left by the
+power cut at their next run and clean up as usual. One gap was left:
+- **Your own restic backups waited 10 minutes to remove old snapshots after a power cut** when root's Backrest plans
+  were running at the same moment (they all start together after a restart). The leftover-lock check refused while
+  another user's restic ran, even for a lock made before the restart. Now only another user's restic that started
+  in the last 2 minutes holds it back (one running longer already holds its own lock, which is seen and left alone),
+  and the check runs again right before removing old snapshots, so the clean-up goes ahead instead of waiting.
+- **Safer in three rare cases** (from the review): a lock whose process is still a running restic is never removed,
+  whatever the clock says (a clock that jumps forward at start-up, a paused virtual machine); a lock renewed in the
+  last ~6 minutes is left alone (a second computer with the same name sharing the repository could still be using it);
+  and the list of locks must be the same right before the unlock, so a run that started meanwhile keeps its lock.
+- Settings format 32: your job files are written again once, so existing backups get this.
+
 ### 2026.12.10.229
 
 **Scheduled syncs run on systemd timers instead of cron.** The power-cut test showed that cron skips a run that was
@@ -653,26 +670,6 @@ weekly prune marker of their scripts changes (see the last point).
 - **Each plan prunes on its own schedule marker:** two plans with the same Backrest id (two Backrest setups) shared
   one, so only one of them was ever pruned. Settings format 30: plan scripts are written again once (asks for sudo);
   the first run after it may prune once more than usual — that only frees space.
-
-### 2026.12.10.225
-
-- **A two-way sync stops when many files were changed or deleted on one side** — what ransomware encrypting a folder
-  looks like. rclone's own stop only fired when *every* file changed (or many were deleted); a folder partly
-  rewritten went straight to every other computer (kept aside there for 30 days, but spread). Now each folder on
-  this computer that a two-way sync covers is compared with its list of the day: when more than 30% of the files
-  it already had were changed or deleted (in a folder of at least 20 files), the run is held — nothing changed, the
-  first changed files named in its log, one alert — and you decide in backupmanager: approve it once after a look
-  (what's overwritten on the other side is kept aside), or **↩ bring the files back from the other side** (that side
-  made the same as the other again; whatever is replaced there is moved into a hidden kept folder, never destroyed).
-  Comparing with the day's list, not only the last run, also catches encryption spread over many small live runs;
-  the day's list isn't renewed while many files changed since the last one, so slow encryption can't become the new
-  normal a day at a time. New files don't count; small folders never hold; a listing that fails or a change of what
-  the sync leaves out never raises it; everything deleted keeps its own hold. The lists are private (root's syncs
-  too). (A setting `sync_change_hold_pct` changes the share; 0 turns it off.) Bring-back for root-run syncs: by
-  hand for now.
-  - Why a hold and not just a warning: a warning after the copy can't undo it on the other computers, and a hold
-    costs one look when you reorganised a folder on purpose.
-- Settings format 29: sync scripts are written again once (asks for sudo for root ones).
 <!-- recent-changes:end -->
 
 ## License

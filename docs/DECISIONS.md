@@ -56,7 +56,8 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## A lock left by a run that was cut off is removed on its own (decided 2026-12-13)
 
-**Status:** shipped in 2026.12.10.228 (settings format 31).
+**Status:** shipped in 2026.12.10.228 (settings format 31); a lock from before this boot no longer waits for another
+user's restic to finish in 2026.12.10.230 (settings format 32).
 
 ### Background
 
@@ -81,8 +82,13 @@ restart every timer starts at once, so that was never true.
   restart, or no restic runs on this computer at all. A restic in a container shows other process numbers, so while
   any restic runs, a lock from after this restart is left alone. Only when **every** lock there passes does the run
   call `restic unlock`, which removes stale locks only.
-- Never while another user's restic runs (restic can't signal it and would count its lock as stale), and nothing
-  when the system hides other users' processes (`hidepid`).
+- Never while another user's restic that started in the last 2 minutes runs (restic can't signal it and would count
+  its lock as stale; one running longer already holds its own lock, which is seen and left alone), and nothing when
+  the system hides other users' processes (`hidepid`). (2026.12.10.230: after a power cut root's plans start together
+  with your jobs; a flat "never while another user's restic runs" made your clean-up wait 10 minutes.)
+- Never a lock whose process is still a running restic, whatever the clock says, and never one renewed in the last
+  ~6 minutes (a second computer with the same name sharing the repository may still be using it). The list of locks
+  must be the same right before the unlock.
 - Turning on "always unlock" still works as before (restic's own rule).
 - Left: a second or so between the check and the unlock in which another user's restic could start on the same
   repository. Sharing one repository between your jobs and root's is rare, and that run would simply start again.

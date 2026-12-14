@@ -120,30 +120,21 @@ def unlock_flag_path(kind: str, job: dict) -> Path:
 # minutes old (a run still going renews its lock every 5 minutes), or its process is no restic any more and it was made
 # before this boot or no restic runs here at all (a restic in a container shows other process numbers to us). Never
 # another computer's; never while another user's restic runs (restic unlock can't signal it and would take its lock for
-# stale); nothing when /proc hides other processes. (Review of .228: containers, clock steps at boot, hidepid.)
+# stale) unless that one has run for over 2 minutes (it then holds its own lock, judged alive) — after a power cut
+# root's plans run at the same time (VM test of .229). Never a lock renewed less than ~6 minutes ago (a same-named
+# computer sharing the repository); the lock list must be the same right before the unlock;
+# nothing when /proc hides other processes. (Review of .228: containers, clock steps at boot, hidepid.)
 RESTIC_LOCK_LEFT_PY = r"""
 import datetime, json, os, re, socket, sys, time
 j = json.load(sys.stdin)
 if j.get("hostname") != socket.gethostname():
     sys.exit(1)                                        # another computer's lock: never
 t = datetime.datetime.fromisoformat(re.sub(r"[.][0-9]+", "", j["time"]).replace("Z", "+00:00")).timestamp()
-if time.time() - t > 1800:
-    sys.exit(0)                                        # restic's own rule: a live run renews its lock every 5 minutes
+age = time.time() - t
 try:
     open("/proc/1/comm").read()
 except OSError:
     sys.exit(1)                                        # processes hidden from us (hidepid): can't tell
-me = os.getuid()
-others = False                                         # a restic running anywhere here (containers too)
-for d in os.listdir("/proc"):
-    if d.isdigit() and int(d) != os.getpid():
-        try:
-            if open("/proc/%s/comm" % d).read().strip() == "restic":
-                others = True
-                if me != 0 and os.stat("/proc/" + d).st_uid != me:
-                    sys.exit(1)                        # another user's restic: restic unlock could take it for stale
-        except OSError:
-            pass
 try:
     pid = int(j.get("pid") or 0)
 except (TypeError, ValueError):
@@ -153,13 +144,36 @@ try:
 except OSError:
     alive = False
 if alive:
-    sys.exit(1)                                        # its process is still a restic: live
+    sys.exit(1)                                        # its process is still a restic: live (whatever the clock says)
+if age > 1800:
+    sys.exit(0)                                        # restic's own rule: a live run renews its lock every 5 minutes
+if age < 400:
+    sys.exit(1)                                        # renewed less than ~6 minutes ago: maybe a live run elsewhere
+                                                       # (a second computer with the same name sharing the repository)
 boot = 0
 for line in open("/proc/stat"):
     if line.startswith("btime "):
         boot = int(line.split()[1])
-# made before this boot (with a minute's margin; a process number since reused doesn't count) — or its process is
-# gone and no restic runs here at all (a restic in a container has other process numbers: then it's left alone)
+me = os.getuid()
+others = False                                         # a restic running anywhere here (containers too)
+for d in os.listdir("/proc"):
+    if d.isdigit() and int(d) != os.getpid():
+        try:
+            if open("/proc/%s/comm" % d).read().strip() != "restic":
+                continue
+            others = True
+            if me != 0 and os.stat("/proc/" + d).st_uid != me:
+                # another user's restic: restic unlock can't signal it and would take its lock for stale. One that has
+                # run over 2 minutes already holds its lock (listed, and judged alive above): only a young one vetoes.
+                hz = os.sysconf("SC_CLK_TCK")
+                st = open("/proc/%s/stat" % d).read().rsplit(")", 1)[1].split()
+                started = boot + int(st[19]) / hz
+                if time.time() - started < 120:
+                    sys.exit(1)
+        except (OSError, ValueError, IndexError):
+            pass
+# made before this boot (a minute's margin) — nothing of then runs now; or made since, its process gone and no restic
+# runs here at all (a restic in a container has other process numbers to us: then it's left alone)
 sys.exit(0 if (boot and t < boot - 60) or not others else 1)
 """
 
@@ -171,7 +185,9 @@ def restic_locks_left_bash(restic_cmd: str = "restic") -> str:
             "command -v python3 >/dev/null 2>&1 || exit 1; for id in $ids; do j=$(" + restic_cmd +
             " --no-lock cat lock \"$id\" 2>/dev/null) || exit 1; "
             # (read first: a restic still writing into the pipe would count as "a restic is running")
-            "printf '%s' \"$j\" | python3 -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) + " || exit 1; done )")
+            "printf '%s' \"$j\" | python3 -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) + " || exit 1; done; "
+            # (once more right before the unlock: a lock taken meanwhile — another run starting — means no unlock)
+            "[ \"$(" + restic_cmd + " --no-lock list locks 2>/dev/null)\" = \"$ids\" ] )")
 
 
 # restic over SFTP: ssh keepalive, so a network that drops without closing the connection is noticed in about

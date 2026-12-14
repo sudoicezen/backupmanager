@@ -661,6 +661,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # slow, and on cloud storage it costs downloads): once a week
     PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
     PRUNE=(--prune); [[ -f "$PF" && -n "$(find "$PF" -mmin -10080 2>/dev/null)" ]] && PRUNE=()
+    # (again before removing old snapshots: right after a power cut a leftover lock may still have been too fresh,
+    # or another user's restic just starting, when this run began — rather than waiting 10 minutes on it)
+    if bm_locks_ours_and_old; then
+        UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
+    fi
     for T in $PT; do
         restic "${{RL[@]}}" forget "${{PRUNE[@]}}" \\
             --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held \\

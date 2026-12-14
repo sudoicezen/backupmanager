@@ -10449,6 +10449,13 @@ def test_powercut_fixes_228(tmp_path, monkeypatch):
     sn = BM.stale_unlock_bash("/x/flag", 'restic "${FLAGS[@]}"')
     assert "elif ( ids=$(restic \"${FLAGS[@]}\" --no-lock list locks" in sn and sn.count("unlock 2>&1") == 2
     assert "btime" in BM.RESTIC_LOCK_LEFT_PY and "/proc/%d" in BM.RESTIC_LOCK_LEFT_PY
+    # (VM test of .229: a lock from before this boot is left over whatever else runs — root's plans start together
+    # with your jobs after a power cut; the other-user veto only guards locks made since this boot)
+    lp = BM.RESTIC_LOCK_LEFT_PY
+    assert lp.index("if alive") < lp.index("age > 1800") < lp.index("age < 400") < lp.index("st_uid")
+    assert "time.time() - started < 120" in lp     # (only a young restic of another user vetoes: review of .230)
+    sn = BM.restic_locks_left_bash("restic")
+    assert sn.rstrip(")").endswith('[ "$(restic --no-lock list locks 2>/dev/null)" = "$ids" ] ')  # (same list right before)
     # 2. keepalive only for sftp repositories that don't choose their own ssh
     assert BM.sftp_keepalive_wanted("sftp:u@h:/r") and not BM.sftp_keepalive_wanted("rest:https://h/r")
     assert not BM.sftp_keepalive_wanted("sftp:u@h:/r", ["-o", "sftp.command=ssh x"])

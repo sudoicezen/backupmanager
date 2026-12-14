@@ -778,7 +778,10 @@ def test_restic_unlocks_only_its_own_old_locks(tmp_path):
         return r.returncode == 0
     me = socket.gethostname()
     assert ok(me, 45)                       # (this computer's, 45 minutes old: stale for sure)
-    assert ok(me, 5)                        # (fresh, but its process is gone: stale — restic's own rule)
+    assert not ok(me, 5)                    # (renewed 5 minutes ago: maybe a same-named computer's live run — .230)
+    restic_here = subprocess.run(["pgrep", "-x", "restic"], capture_output=True).returncode == 0
+    if not restic_here:                     # (other test workers' real restic runs count as "a restic runs here")
+        assert ok(me, 10)                   # (10 minutes old, its process gone, no restic running: left over)
     # (fresh and its process is still a restic: a live lock — never; .228: a number since reused by another program
     # doesn't count as alive)
     live_dir = tmp_path / "live"
@@ -787,11 +790,12 @@ def test_restic_unlocks_only_its_own_old_locks(tmp_path):
     live = subprocess.Popen([str(live_dir / "restic"), "30"])
     try:
         assert not ok(me, 5, pid=live.pid)
-        assert ok(me, 45, pid=live.pid)     # (over 30 minutes old: a run still going renews its lock every 5)
+        assert not ok(me, 45, pid=live.pid)  # (its process is still a restic: live, whatever the clock says — .230)
     finally:
         live.kill()
         live.wait()
-    assert ok(me, 5, pid=os.getpid())       # (its number now belongs to something that isn't restic)
+    if not restic_here:
+        assert ok(me, 10, pid=os.getpid())  # (its number now belongs to something that isn't restic)
     assert not ok("other-computer", 45)     # (another computer's: never)
 
 

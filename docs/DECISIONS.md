@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [The uptime monitor is an add-on; its timer never downloads, and is never silent when it can't run (decided 2026-12-14)](#the-uptime-monitor-is-an-add-on-its-timer-never-downloads-and-is-never-silent-when-it-cant-run-decided-2026-12-14)
 - [The practice lab is retired: its VMs removed on request, its folder only listed (decided 2026-12-14)](#the-practice-lab-is-retired-its-vms-removed-on-request-its-folder-only-listed-decided-2026-12-14)
 - [Syncs root runs get ProtectHome= (decided 2026-12-14)](#syncs-root-runs-get-protecthome-decided-2026-12-14)
 - [Files a backup can't read: never silent, a report of what and why, then a way to read them (decided 2026-12-14)](#files-a-backup-cant-read-never-silent-a-report-of-what-and-why-then-a-way-to-read-them-decided-2026-12-14)
@@ -58,6 +59,41 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## The uptime monitor is an add-on; its timer never downloads, and is never silent when it can't run (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.243.
+
+The trim made the uptime monitor an add-on. It's the first add-on with a timer that runs on its own (every minute), so
+it's the first time a scheduled run depends on a module file.
+
+### What was chosen
+
+- **The split:** what *runs* moved into `modules/uptime.py` (the checks, their timer, the status web server and its
+  actions); what's *read* stayed core: the saved monitors and their last results, the health report,
+  `backupmanager status`, the status data, hiding logins in addresses, and the backup-size alerts. So "am I
+  protected?" never depends on the add-on.
+- **The timer loads the add-on's file from this computer**, checked against this version's fingerprint, and never
+  downloads it (the owner's rule for this add-on). The self-updater already keeps installed add-on files in step.
+- **A run that can't load it is never silent:** `--watch` first hands on root's 📮 outbox notes (it used to deliver
+  them too), then — once the file has been missing for 20 minutes (right after an update the app fetches it at its
+  next start; alerting at once would worry everyone who updates) — alerts once a day through the normal channels;
+  the Doctor shows a ❌ row while monitors are on, checking the file the timer itself uses. The status web service
+  exits cleanly instead (its unit restarts on failure every 15 s, for ever) and the app restarts it when the file
+  arrives. Turning the page off keeps the file in `modules_enabled` while monitors or the status page run, so
+  updates keep it in step; a job-file rewrite that can't reach the add-on leaves a ⚠️ note (format not stamped). Rejected: downloading at run time (the rule), or failing quietly (a monitor that stops
+  without saying so is worse than none).
+- **The gap this covers:** an update from .242 or older swaps the timer's copy of the script at once but can't know
+  to fetch a file that didn't exist before. Until the app is opened once, the checks are paused, and you're told.
+- **Existing setups, once:** used (monitors or the status page on) → kept on, file fetched, with a note; its page
+  stays off if you'd turned it off. Never used → out of the menu. New setups choose in 🚀 Guided Setup.
+
+### What it means for existing users
+
+People with monitors see one note at the next start, and their checks carry on. Turning the page off later leaves the
+timer and its file alone (as for every plugin), so monitors keep running.
+
+---
 
 ## The practice lab is retired: its VMs removed on request, its folder only listed (decided 2026-12-14)
 
@@ -916,8 +952,8 @@ When the move happens.
 ## The trim: a feature freeze, a short home page, add-ons and retirements (decided 2026-12-11)
 
 **Status:** decided. Done so far: the freeze and this plan written down, "Back Up Someone Else Here" retired
-(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242). Planned: moving
-the areas below into add-ons.
+(2026.12.10.189), the AI assistant retired (2026.12.10.241), the practice lab retired (2026.12.10.242), the uptime monitor an add-on (2026.12.10.243). Planned:
+the rest of the areas below.
 
 ### Background
 

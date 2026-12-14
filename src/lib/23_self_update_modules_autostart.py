@@ -79,6 +79,12 @@ MODULE_INDEX: dict[str, dict] = {
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
+    "uptime": {"title": "Uptime monitor", "file": "uptime.py",
+               "sha256": "3ae05dd0fd0e6c09b324176e63238d1057bf49a25c5d2a6e44e1a51037e00b4e", "requires": [], "view": "",
+               "kind": "namespace", "plugins": ["uptime"],
+               "about": "Checks containers, VMs, services, hosts and web pages every minute and alerts you when one "
+                        "stays down; an optional status web page. Its timer runs this file from your computer — "
+                        "never a download while it runs."},
 }
 NS_LOADED: set[str] = set()      # namespace modules that are loaded (their functions and page methods exist)
 

@@ -1389,18 +1389,19 @@ class BackupManagerApp(App):
                             "every minute, and alerts you (🔔 Notifications) when one stays down longer than you "
                             "allow — again while it stays down, and when it's back. Enter on one for more.",
                             classes="hint")
-                yield Label("", id="up-summary")
-                with Horizontal(classes="toolbar"):
+                yield from self._ns_install_note("uptime")
+                yield Label("", id="up-summary", classes="ns-needs")
+                with Horizontal(classes="toolbar ns-needs"):
                     yield Button("➕ Add a Monitor…", variant="success", id="btn-up-add")
                     yield Button("🔍 Find Containers & VMs…", variant="primary", id="btn-up-discover")
                     yield Button("▶ Check All Now", id="btn-up-check")
                     yield Button("▶ Start Checking", id="btn-up-start")
                     yield Button("🔔 Where Alerts Go…", id="btn-up-notify")
-                with Horizontal(classes="toolbar"):
+                with Horizontal(classes="toolbar ns-needs"):
                     yield Button("✅ What's Checked…", id="btn-up-switches")
                     yield Button("📄 Health Report…", id="btn-up-report")
                     yield Button("🌐 Status Web Page (opt-in)…", id="btn-up-web")
-                yield DataTable(id="up-table")
+                yield DataTable(id="up-table", classes="ns-needs")
             with LazyPane(id="view-vms", classes="view-pane"):
                 yield Label("[bold]🖥 Virtual machines[/bold] — every libvirt / KVM VM on this computer, and whether a "
                             "backup really protects it: made still during the backup (so the copy boots), its disks "
@@ -1632,7 +1633,7 @@ class BackupManagerApp(App):
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
         self.module_row_menus["sec-table"] = self._sec_row_menu
         self.module_row_menus["hub-table"] = self._hub_row_menu
-        self.module_row_menus["up-table"] = self._up_row_menu
+        self.module_row_menus["up-table"] = lambda: self._up_row_menu() if "uptime" in NS_LOADED else []
         self.module_row_menus["vm-table"] = self._vm_row_menu
         self.module_row_menus["dr-table"] = lambda: self._dr_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu

@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.243
+
+**The trim, part 3: the uptime monitor is an add-on** (as decided in the trim: it watches other things, not your
+backups).
+- **If you use it** (monitors, or the status web page), it stays on: the app fetches its checked file once at the next
+  start and says so. Your monitors keep running. If you'd turned its page off, the page stays off; only the file its
+  timer needs is fetched.
+- **If you never used it,** its page leaves the menu; 🧩 Plugins › Uptime monitor brings it back.
+- **If you use monitors: open (or restart) backupmanager once after this update.** That's when it fetches the
+  add-on's file. Until then the checks wait.
+- **The every-minute checks never download anything.** They run the add-on's file from your computer. If that file is
+  missing or doesn't match this version for more than 20 minutes, the checks don't just stop quietly: you get an
+  alert (once a day) and a ❌ row in 🩺 Setup Doctor saying open backupmanager once to fetch it. Alerts from root's
+  jobs (the 📮 outbox) still go out either way. The status web page waits quietly instead of restarting over and
+  over, and starts again on its own once the file is back.
+- Turning the Uptime page off later keeps the add-on's file up to date while your monitors still run.
+- Still core, with or without the add-on: `backupmanager status`, the health report's view of your backups, and the
+  alert when a backup suddenly changes far more than usual.
+
 ### 2026.12.10.242
 
 **The trim, part 2: the practice lab is retired** (as decided in the trim: it taught the app, it didn't back

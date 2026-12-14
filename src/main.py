@@ -66,7 +66,8 @@ if __name__ == "__main__":
         sys.exit(2)
     # Built modules that are turned on (or that a command below needs) load now, before any page is made
     _ns_also = (tuple(m for m, i in MODULE_INDEX.items() if i.get("kind") == "namespace") if DEMO else
-                ("vmlab",) if any(a.startswith("--dr-") for a in sys.argv[1:]) else ())
+                ("vmlab",) if any(a.startswith("--dr-") for a in sys.argv[1:]) else
+                ("uptime",) if {"--watch", "--status-web"} & set(sys.argv[1:]) else ())
     for _p in load_namespace_modules(load_state(), _ns_also):
         print(f"⚠️ {_p}", file=sys.stderr)
     if DEMO:
@@ -97,6 +98,9 @@ if __name__ == "__main__":
     PLAIN_SYMBOLS = bool(_ps) if _ps is not None else (
         os.environ.get("BM_PLAIN") == "1" or os.environ.get("TERM") == "linux" or (bool(_enc) and "utf8" not in _enc))
     if "--watch" in sys.argv[1:]:
+        if "uptime" not in NS_LOADED:   # (the add-on's file is missing or doesn't match: never silent, never a download)
+            sys.exit(watch_module_missing(load_state(), "the every-minute checks"))
+        WATCH_MISSING_STAMP.unlink(missing_ok=True)   # (back: a later problem is told again)
         _rc = run_watch()
         if WATCH_HUNG:
             # a check that's still stuck (a server sending a byte at a time) would keep Python from exiting until
@@ -106,6 +110,8 @@ if __name__ == "__main__":
             os._exit(_rc)
         sys.exit(_rc)
     if "--status-web" in sys.argv[1:]:
+        if "uptime" not in NS_LOADED:
+            sys.exit(watch_module_missing(load_state(), "the status web page", outbox=False))
         sys.exit(run_status_web())
     for _flag, _fn in (("--dr-stage", "dr_stage"), ("--dr-unstage", "dr_unstage"), ("--dr-report", "run_dr_report"),
                        ("--dr-auto", "run_dr_auto"), ("--dr-gateway", "run_dr_gateway")):

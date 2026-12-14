@@ -171,7 +171,7 @@ PLUGINS: dict[str, dict] = {
     "vms": {"title": "Virtual machines: backup & restore (libvirt / KVM)", "tools": ["libvirt"], "views": ["view-vms"],
             "group": "🐳 Containers & VMs", "goal": "Back up my virtual machines (libvirt / KVM): which are protected, "
                                                    "back them up consistently, restore one"},
-    "uptime": {"title": "Uptime monitor & status page", "tools": [], "views": ["view-uptime"],
+    "uptime": {"title": "Uptime monitor & status page", "tools": [], "views": ["view-uptime"], "module": "uptime",
                "group": "🚦 Monitoring", "goal": "Watch containers, VMs, services and websites — alerts when one stays "
                                                 "down, optional status web page"},
     "osalerts": {"title": "OS error alerts (disks, pools, services)", "tools": [], "views": ["view-osalerts"],
@@ -186,7 +186,7 @@ PLUGIN_OF_VIEW = {v: pid for pid, p in PLUGINS.items() for v in p["views"]}
 # had it as a built-in page, so an update never makes a page disappear (they can be turned off under 🧩 Plugins).
 LEGACY_PLUGINS = ("rclone", "rsync", "restic", "borg", "kopia", "tar", "clonezilla", "ssh", "wireguard", "zfs",
                   "btrfs", "disks", "shares", "docker", "podman")
-NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "uptime", "osalerts", "rehearsal")
+NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "osalerts", "rehearsal")
 HIDDEN_VIEWS: set[str] = {"view-k8s"}      # pages of plugins that are off (kept up to date by the app)
 
 
@@ -231,7 +231,7 @@ def plugins_in_use(state: dict) -> set[str]:
             used.add(mid)
     if state.get("rest_servers") or state.get("pbs_jobs") or state.get("replications"):
         used.add("servers")
-    if state.get("monitors"):
+    if state.get("monitors") or (state.get("status_web") or {}).get("enabled"):
         used.add("uptime")
     if (state.get("os_alerts") or {}).get("enabled"):
         used.add("osalerts")

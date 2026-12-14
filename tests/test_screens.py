@@ -2702,6 +2702,37 @@ def test_rename_keeps_the_history(tmp_path):
     assert BM.job_tag(job) == "oldname"
 
 
+def test_uptime_addon_missing_is_never_silent(monkeypatch, tmp_path):
+    """2026.12.10.243: --watch / --status-web without the uptime add-on's file (an update half-done): root's outbox
+    still goes out, you're told once a day through your alert channels, nothing is downloaded."""
+    sent, delivered = [], []
+    monkeypatch.setattr(BM, "module_file", lambda mid: (None, f"{mid}.py doesn't match this version"))
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, text, **k: sent.append((title, text, k)))
+    monkeypatch.setattr(BM, "deliver_outbox", lambda st, budget=0: delivered.append(budget))
+    monkeypatch.setattr(BM, "WATCH_MISSING_STAMP", tmp_path / "stamp")
+    monkeypatch.setattr(BM, "fetch_module_bytes", lambda *a: pytest.fail("never a download at run time"))
+    import json as _json, time as _time
+    stamp = tmp_path / "stamp"
+    assert BM.watch_module_missing({}, "the every-minute checks") == 1
+    assert sent == [] and delivered == [15]                  # (just updated: the app fetches it when it next starts)
+    first = _json.loads(stamp.read_text())["first"]
+    stamp.write_text(_json.dumps({"first": first - BM.WATCH_MISSING_GRACE - 1, "alerted": 0}))
+    assert BM.watch_module_missing({}, "the every-minute checks") == 1
+    assert len(sent) == 1 and "paused" in sent[0][0] and "doesn't match" in sent[0][1] and sent[0][2]["ok"] is False
+    assert BM.watch_module_missing({}, "the every-minute checks") == 1
+    assert len(sent) == 1 and delivered == [15, 15, 15]      # (once a day; the outbox every time)
+    st = _json.loads(stamp.read_text())
+    stamp.write_text(_json.dumps({**st, "alerted": _time.time() - 86401}))   # a day later: told again
+    BM.watch_module_missing({}, "the every-minute checks")
+    assert len(sent) == 2
+    # the status page's service: exits 0 (Restart=on-failure would retry every 15 s for ever), no outbox turn
+    assert BM.watch_module_missing({}, "the status web page", outbox=False) == 0 and len(delivered) == 4
+    # the Doctor says it too while monitors are on
+    rows = [r for r in BM.doctor_checks({"monitors": [{"id": "a", "type": "tcp", "name": "n", "target": "x:1"}]})
+            if r["job"] == "Uptime monitor"]
+    assert rows and rows[0]["sev"] == "❌"
+
+
 def test_uptime_monitor_logic():
     import http.server
     import socketserver
@@ -3295,7 +3326,8 @@ async def test_guided_setup_on_first_start(bm):
     app = bm.BackupManagerApp()
     async with app.run_test(size=(220, 70)) as pilot:
         await pilot.pause(0.5)
-        assert {"rehearsal", "uptime", "restic"} <= set(app.state["plugins_enabled"])   # upgrade: pages stay
+        assert {"rehearsal", "restic"} <= set(app.state["plugins_enabled"])   # upgrade: pages stay
+        assert "uptime" not in app.state["plugins_enabled"]   # (an add-on since .243: on only if turned on / used)
         assert "lab" not in app.state["plugins_enabled"]   # (the practice lab was retired in .242)
     # 2026.12.10.232: the Backrest importer became an add-on — a setup with imported plans keeps it on (once);
     # one without them doesn't get it
@@ -3312,8 +3344,36 @@ async def test_guided_setup_on_first_start(bm):
             assert ("backrestimport" in app.state["plugins_enabled"]) is want, app.state["plugins_enabled"]
             assert ("backrestimport" in app.state["modules_enabled"]) is want
             assert "backrestimport" in app.state["plugins_known"]
+    # 2026.12.10.243: the uptime monitor became an add-on (it was always known) — once: used → kept on (its file
+    # fetched; a page you'd turned off stays off, only the file its timer needs comes); never used → out of the menu
+    mon = [{"id": "a1", "type": "tcp", "name": "nas", "target": "127.0.0.1:1", "enabled": True}]
+    for mons, was_on, want_page, want_mod in ((mon, True, True, True), (mon, False, False, True),
+                                              ([], True, False, False)):
+        st = bm.load_state()
+        st["backrest_jobs"] = []
+        st["plugins_known"] = list(bm.PLUGINS)
+        st["plugins_enabled"] = ["restic"] + (["uptime"] if was_on else [])
+        st["modules_enabled"] = []
+        st["monitors"] = mons
+        st.pop("addons_moved", None)
+        bm.save_state(st)
+        app = bm.BackupManagerApp()
+        async with app.run_test(size=(220, 70)) as pilot:
+            await pilot.pause(0.5)
+            assert ("uptime" in app.state["plugins_enabled"]) is want_page, (mons, was_on, app.state["plugins_enabled"])
+            assert ("uptime" in app.state["modules_enabled"]) is want_mod
+            assert app.state["addons_moved"] == ["uptime"]
+            if mons and was_on:   # its page turned off later: the file its timer runs stays in step (kept)
+                app._plugin_off("uptime")
+                await pilot.pause(0.1)
+                assert "uptime" in app.state["modules_enabled"]
+                await close_popups(app, pilot)
+            app.state["plugins_enabled"] = ["restic"]          # (asked once: a later start changes nothing)
+            app._plugins_startup()
+            assert "uptime" not in app.state["plugins_enabled"]
     st = bm.load_state()
     st["backrest_jobs"] = []
+    st["monitors"] = []
     bm.save_state(st)
     bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
 

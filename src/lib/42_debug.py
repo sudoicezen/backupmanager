@@ -1380,6 +1380,12 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    if any(m.get("enabled", True) for m in state.get("monitors", [])) or (state.get("status_web") or {}).get("enabled"):
+        _ok, _why = uptime_timer_file_ok()
+        if not _ok:   # (the every-minute run can't load the add-on: nothing is watched — it alerts once a day too)
+            out.append({"sev": "❌", "job": "Uptime monitor", "kind": "all", "ref": {}, "action": "",
+                        "problem": "the checks aren't running: " + _why,
+                        "fix": "🧩 Plugins › Uptime monitor › ✅ Install / Turn On (fetches the checked file)"})
     if state.get("lab") or (LAB_DIR_DEFAULT / "lab-up.sh").exists():   # (the retired practice lab: what it left)
         with contextlib.suppress(Exception):
             lo = lab_leftovers(state)

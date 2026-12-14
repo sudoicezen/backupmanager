@@ -35,7 +35,7 @@ lib/28b_alert_core.py	# --- 🔔 ALERT CORE: sending alerts, check-ins and the �
 lib/29_scorecard_ransomware.py	# --- 🛟 RECOVERY SCORECARD (3-2-1) & UNPROTECTED-DATA FINDER ---
 lib/30_disk_health_schedule.py	# --- 🩺 DISK HEALTH: SMART, scrubs and a daily check with alerts ---
 lib/31_all_backups.py	# --- 📋 ALL MY BACKUPS: every job of every kind in one table ---
-lib/32_uptime_monitor.py	# --- 🚦 UPTIME MONITOR: containers, VMs, services, hosts and web pages — alerts when one stays down ---
+lib/32_uptime_monitor.py	# --- 🚦 UPTIME MONITOR (core part): what's shown and reported — the checks themselves are the uptime add-on ---
 lib/33_demo.py	# --- 🎬 DEMO MODE: a made-up home server, for trying the program out and for screenshots ---
 lib/34_repo_safety_drills.py	# --- speed limits & run conditions ---
 lib/35_os_alerts.py	# --- OS ERROR ALERTS → DISCORD ---
@@ -70,7 +70,7 @@ app/12_tools_scorecard_find_merge.py	    # ----- 📅 schedule overview -----
 app/13_restore_tools_security.py	    # ----- 🗄 restore a database dump -----
 app/15_replication_servers_misc.py	    # ----- 🔁 replication -----
 app/16_all_backups.py	    # ----- 📋 All My Backups -----
-app/17_uptime_ai.py	    # ----- 🚦 Uptime Monitor -----
+app/17_debug_status.py	    # ----- 🐞 debug mode: its status line -----
 app/18_debug_breadcrumbs.py	    # ----- 🐞 debug mode & report -----
 app/19_doctor_activity_deleted.py	    # ----- 📄 What each job made · ✋ hand edits · 🩺 doctor -----
 app/20_plugins_repo_maintenance.py	    # ----- plugins -----
@@ -116,3 +116,6 @@ app/26b_sharing.py	    # ---------------- SMB shares (server) ----------------
 @module backrestimport the Backrest importer (move Backrest plans here; plans already imported run without it)
 lib/10b_backrest_import.py	# --- 📥 BACKREST IMPORTER (an add-on: the backrestimport module): reading Backrest's config.json, finding its container,
 app/08b_backrest_import.py	    # ----- 📥 Backrest importer (the backrestimport add-on): find, read, map and import plans -----
+@module uptime the uptime monitor (every-minute checks of containers, VMs, services, hosts, web pages) and its status web page
+lib/32b_uptime_monitor.py	# --- 🚦 UPTIME MONITOR (add-on): the every-minute checks, their timer, and the opt-in status web page ---
+app/17b_uptime_monitor.py	    # ----- 🚦 Uptime Monitor -----

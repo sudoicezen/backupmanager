@@ -1194,6 +1194,8 @@
         if bid in ("btn-zrep-open", "btn-brep-open", "btn-srv-zrep", "btn-srv-brep"):
             self._rep_menu("zfs" if bid in ("btn-zrep-open", "btn-srv-zrep") else "btrfs")
             return
+        if bid.startswith("btn-up-") and bid != "btn-up-notify" and not self._ns_offer("uptime"):
+            return
         if bid in ("btn-up-switches", "btn-up-report", "btn-up-web"):
             {"btn-up-switches": self._up_switches, "btn-up-report": self._up_report, "btn-up-web": self._up_web}[bid]()
             return

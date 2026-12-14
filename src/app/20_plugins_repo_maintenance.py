@@ -5,6 +5,7 @@
         if "plugins_enabled" not in self.state:
             self.state["plugins_enabled"] = sorted(plugins_in_use(self.state))
             self.state["plugins_known"] = list(PLUGINS)
+            self.state["addons_moved"] = ["uptime"]   # (a new setup: nothing to move — its choices are its own)
             save_state(self.state)
             refresh_hidden_views(self.state)
             if not DEMO:
@@ -25,8 +26,28 @@
         for pid in PLUGINS:
             if pid not in known:
                 known.append(pid)
+        # (a page that was always there, an add-on now — the trim: in use → kept on; never used → out of the menu
+        # until it's turned on. Its timer keeps working either way: the checked file is fetched now, and the
+        # every-minute run loads it from this computer)
+        moved = self.state.setdefault("addons_moved", [])
+        for pid, used in (("uptime", bool(self.state.get("monitors"))
+                           or bool((self.state.get("status_web") or {}).get("enabled"))),):
+            if pid in moved:
+                continue
+            moved.append(pid)
+            en = self.state.setdefault("plugins_enabled", [])
+            if used:
+                if pid in en:
+                    kept.append(pid)
+                else:     # (its page turned off by you: stays off — only the file its timer needs is fetched)
+                    mid = PLUGINS[pid]["module"]
+                    if mid not in self.state.setdefault("modules_enabled", []):
+                        self.state["modules_enabled"].append(mid)
+                    kept.append(pid)
+            elif pid in en:
+                en.remove(pid)
         for pid in kept:
-            if pid not in self.state.setdefault("plugins_enabled", []):
+            if pid not in self.state.setdefault("plugins_enabled", []) and pid not in moved:
                 self.state["plugins_enabled"].append(pid)
             mid = PLUGINS[pid]["module"]
             if mid not in self.state.setdefault("modules_enabled", []):
@@ -51,7 +72,8 @@
             self.call_from_thread(
                 self.notify, f"🧩 {PLUGINS[pid]['title']}: now an add-on, kept on for you"
                 + ("." if ok else f" — its file couldn't be fetched yet ({err[:100]}); 🧩 Plugins can retry.")
-                + (" Your imported plans never needed it: they run as before." if pid == "backrestimport" else ""),
+                + (" Your imported plans never needed it: they run as before." if pid == "backrestimport" else
+                   " Your monitors keep running." if pid == "uptime" else ""),
                 severity="information" if ok else "warning", timeout=15)
 
     @work(thread=True, exclusive=True, group="plugin-detect")
@@ -185,6 +207,8 @@
         """A plugin was turned off: its module too, unless another plugin that's still on uses it."""
         mid = PLUGINS[pid].get("module")
         on = set(self.state.get("plugins_enabled") or [])
+        if mid == "uptime" and (self.state.get("monitors") or status_cfg(self.state).get("enabled")):
+            return   # (its timer / status page still run from this file: kept, so updates keep it in step)
         if mid and not any(PLUGINS[q].get("module") == mid for q in on):
             self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", []) if m != mid]
 
@@ -240,6 +264,9 @@
                  else self._result(f"Module {info['title']}", False, f"Couldn't start it: {why}"))
             elif self.current_view in {v for p in info.get("plugins", []) for v in PLUGINS[p]["views"]}:
                 self._switch_to_view(self.current_view)     # show its buttons now (not the install note) and fill it
+            if ok and mid == "uptime" and status_cfg(self.state).get("enabled"):
+                # (its service stopped while the file was missing: back now — the timer simply runs next minute)
+                run_systemctl_user("restart", f"{STATUS_UNIT}.service")
             return ok
         try:
             for dep in info["requires"]:
@@ -348,7 +375,7 @@
             self._sec_refresh()
         if view_id == "view-backups":
             self._hub_refresh()
-        if view_id == "view-uptime":
+        if view_id == "view-uptime" and self._ns_page_ready(view_id):
             self._up_refresh()
         if view_id == "view-vms":
             self._vm_refresh()

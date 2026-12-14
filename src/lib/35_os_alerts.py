@@ -526,7 +526,13 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             if not ok:
                 notes.append(f"⚠️ {_m}")
     if any(m.get("enabled", True) for m in state.get("monitors", [])):
-        install_watch_timer(state)   # e.g. a longer time limit for a round of uptime checks
+        if "uptime" not in NS_LOADED and module_file("uptime")[0]:
+            load_namespace_module("uptime")
+        if "uptime" in NS_LOADED:
+            install_watch_timer(state)
+        else:   # (not stamped: asked again once the add-on is here)
+            notes.append("⚠️ the uptime monitor's timer wasn't rewritten: its add-on isn't on this computer yet "
+                         "(🧩 Plugins › Uptime monitor)")   # e.g. a longer time limit for a round of uptime checks
     # rclone mounts (your own, systemd --user): their units written again too (format 16: an encrypted config's
     # stored password, never a question; paths with % or $ kept as they are) — picked up at their next start
     nm = 0

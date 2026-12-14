@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Source folders keep their real paths in backups; a moved folder is handled, not translated (decided 2026-12-13)](#source-folders-keep-their-real-paths-in-backups-a-moved-folder-is-handled-not-translated-decided-2026-12-13)
 - [A lock left by a run that was cut off is removed on its own (decided 2026-12-13)](#a-lock-left-by-a-run-that-was-cut-off-is-removed-on-its-own-decided-2026-12-13)
 - [Scheduled syncs run on systemd timers, not cron (decided 2026-12-13)](#scheduled-syncs-run-on-systemd-timers-not-cron-decided-2026-12-13)
 - [A stuck job is noticed by its lack of progress, never by a fixed time limit (decided 2026-12-13)](#a-stuck-job-is-noticed-by-its-lack-of-progress-never-by-a-fixed-time-limit-decided-2026-12-13)
@@ -51,6 +52,42 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 - [When many files disappear: hold, don't thin (decided 2026-12-08)](#when-many-files-disappear-hold-dont-thin-decided-2026-12-08)
 - [One file to install, readable source in src/ (decided 2026-12-06)](#one-file-to-install-readable-source-in-src-decided-2026-12-06)
 - [Guide, don't own (decided from the start)](#guide-dont-own-decided-from-the-start)
+
+---
+
+## Source folders keep their real paths in backups; a moved folder is handled, not translated (decided 2026-12-13)
+
+**Status:** decided. The moved-folder handling is planned (built with the Backrest conversion).
+
+### Background
+
+The question: should restic and Borg see `/folder1/folder2/folder3/sourcefolder` as just `/sourcefolder`, so a moved
+folder or a rebuilt computer carries on as if nothing changed? A first answer said yes; weighing it again against a
+real test and what the app already does turned it around.
+
+### Options weighed
+
+| | Keep real paths + handle moves (chosen) | Translate every source to a short name |
+|---|---|---|
+| Retention after a move | already one history: it groups by host and tags, not paths | the same |
+| First run after a move | normal, once the script names the last snapshot (`--parent`) | normal |
+| Privacy of folder names in the repository | full paths stored | restic still stores the full path in each snapshot (tested): only Borg would hide it |
+| Restore without the app | paths are where the files belong | needs a name-to-path map |
+| Same-named sources (`/a/photos`, `/b/photos`) | no issue | must be renamed apart |
+| Extra code on every backup | small (find the last snapshot) | excludes, "skip other drives" and 📸 must all translate |
+| Browsing across a move | two paths in the history | one path |
+
+### What it means
+
+- Backups keep recording each folder's real path, so a restore with plain restic or Borg puts files where they belong.
+- When a job's folder moves, the script will point restic at that job's last snapshot (found by its tag), so the move
+  costs no more than a normal run; the app notes the old path in the job and the crumbs.
+- Root jobs that need other names keep the existing mount view (imported Backrest real-folder plans keep their
+  container names); the Backrest conversion reuses it as it is.
+
+### When to look at this again
+
+If seeing two paths in the history after a move confuses people in practice.
 
 ---
 

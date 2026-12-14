@@ -114,3 +114,6 @@ app/22b_firewall.py	    # ----- 🔥 Firewall -----
 @module sharing sharing folders from this computer (Samba shares, NFS exports)
 lib/11c_sharing.py	# --- 📡 SHARING: Samba shares & NFS exports from this computer (the text, checks and firewall steps) ---
 app/26b_sharing.py	    # ---------------- SMB shares (server) ----------------
+@module backrestimport the Backrest importer (move Backrest plans here; plans already imported run without it)
+lib/10b_backrest_import.py	# --- 📥 BACKREST IMPORTER (an add-on: the backrestimport module): reading Backrest's config.json, finding its container,
+app/08b_backrest_import.py	    # ----- 📥 Backrest importer (the backrestimport add-on): find, read, map and import plans -----

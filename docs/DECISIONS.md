@@ -691,8 +691,9 @@ No plan to.
 
 ## The Backrest importer becomes an add-on; imported plans stay core (decided 2026-12-12)
 
-**Status:** decided; announced in 2026.12.10.205. The import fixes come first (2026.12.10.205, .226, .227), then the
-move. The importer is still built in today.
+**Status:** shipped in 2026.12.10.232 (the `backrestimport` add-on). Anyone with imported plans has it turned on
+automatically; plans already imported run without it (tested by loading the app without the add-on). Next in the
+add-on: converting imported plans into standard backup jobs.
 
 ### Background
 

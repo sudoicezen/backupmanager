@@ -227,11 +227,9 @@
     def _handle_backrest_button(self, bid: str, forced: dict | None = None) -> bool:
         if not bid.startswith("btn-br-"):
             return False
-        if bid == "btn-br-import":
-            self._br_import()
-            return True
-        if bid == "btn-br-file":
-            self._br_import_file()
+        if bid in ("btn-br-import", "btn-br-file"):   # (the importer is an add-on; plans here run without it)
+            if self._ns_offer("backrestimport"):
+                self._br_import() if bid == "btn-br-import" else self._br_import_file()
             return True
         if bid == "btn-br-refresh":
             self.refresh_backrest_page()

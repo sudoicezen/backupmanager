@@ -27,31 +27,6 @@ def _container_cli() -> list[str]:
     return []
 
 
-def find_backrest_containers() -> tuple[list[dict], str]:
-    """Containers whose image or name says backrest, with their mounts and environment."""
-    cli = _container_cli()
-    if not cli:
-        return [], "Docker / Podman isn't installed or can't be used (are you in the docker group? sudo is tried too)."
-    rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"], timeout=30)
-    if rc != 0:
-        return [], out.strip()
-    found = []
-    for line in out.splitlines():
-        f = line.split("\t")
-        if len(f) >= 3 and ("backrest" in f[2].lower() or "backrest" in f[1].lower()):
-            rc2, js = _run_quiet(cli + ["inspect", f[0]], timeout=30)
-            try:
-                info = json.loads(js)[0]
-            except (ValueError, IndexError):
-                continue
-            mounts = [{"host": m.get("Source", ""), "container": m.get("Destination", ""), "rw": bool(m.get("RW", True))}
-                      for m in info.get("Mounts", []) if m.get("Source") and m.get("Destination")]
-            env = dict(e.split("=", 1) for e in (info.get("Config") or {}).get("Env") or [] if "=" in e)
-            found.append({"id": f[0], "name": f[1], "image": f[2], "status": f[3] if len(f) > 3 else "",
-                          "mounts": mounts, "env": env, "cli": cli})
-    return found, ""
-
-
 def parse_mappings(text: str) -> tuple[list[dict], str]:
     """'host:container' lines (as in docker-compose) → mounts."""
     out = []
@@ -67,21 +42,6 @@ def parse_mappings(text: str) -> tuple[list[dict], str]:
     return out, ""
 
 
-def map_to_host(path: str, mounts: list[dict]) -> str | None:
-    """Container path → host path through the longest matching mount (None = not on any mount)."""
-    p = path.rstrip("/") or "/"
-    best = None
-    for m in mounts:
-        c = m["container"].rstrip("/") or "/"
-        if p == c or p.startswith(c + "/") or c == "/":
-            if best is None or len(c) > len(best["container"].rstrip("/")):
-                best = m
-    if not best:
-        return None
-    c = best["container"].rstrip("/")
-    return best["host"].rstrip("/") + p[len(c):] if c else best["host"].rstrip("/") + p
-
-
 def read_root_file(path: str) -> tuple[str, str]:
     try:
         return Path(path).read_text(), ""
@@ -90,33 +50,6 @@ def read_root_file(path: str) -> tuple[str, str]:
         return (out, "") if rc == 0 else ("", out.strip() or f"Can't read {path}")
     except OSError as e:
         return "", f"{path}: {e.strerror or e}"
-
-
-def backrest_retention(plan: dict) -> dict:
-    """Backrest retention (new 'policyTimeBucketed' / 'policyKeepLastN' / 'policyKeepAll' or old flat keys)
-    → restic forget flags as a dict."""
-    r = plan.get("retention") or {}
-    if not isinstance(r, dict):
-        return {}                     # (unreadable: keep everything — never thin by a guess)
-    out: dict = {}
-    tb = r.get("policyTimeBucketed")
-    tb = tb if isinstance(tb, dict) or tb is None else {}
-    if tb is not None:
-        for k in ("hourly", "daily", "weekly", "monthly", "yearly"):
-            if _int_or(tb.get(k)):
-                out[f"keep-{k}"] = _int_or(tb[k])
-        if _int_or(tb.get("keepLastN")):
-            out["keep-last"] = _int_or(tb["keepLastN"])
-    elif r.get("policyKeepLastN") is not None:
-        out["keep-last"] = _int_or(r["policyKeepLastN"])
-    elif r.get("policyKeepAll"):
-        out = {}
-    else:
-        for old, new in (("keepLastN", "keep-last"), ("keepHourly", "keep-hourly"), ("keepDaily", "keep-daily"),
-                         ("keepWeekly", "keep-weekly"), ("keepMonthly", "keep-monthly"), ("keepYearly", "keep-yearly")):
-            if _int_or(r.get(old)):
-                out[new] = _int_or(r[old])
-    return out
 
 
 def cron_to_oncalendar(cron: str) -> str | None:
@@ -198,229 +131,19 @@ def backrest_running() -> bool:
         return False
 
 
-def schedule_hours(cal: str) -> int | None:
-    """About how many hours apart a plan's OnCalendar runs — the shapes the importer makes. None: can't tell."""
-    if cal in ("daily",):
-        return 24
-    if cal == "monthly":
-        return 720
-    if cal == "weekly":
-        return 168
-    m = re.fullmatch(r"\*-\*-01/(\d+) 02:00:00", cal or "")
-    if m:
-        return 24 * int(m.group(1))
-    m = re.fullmatch(r"\*-\*-\* 00/(\d+):00:00", cal or "")
-    return int(m.group(1)) if m else None
-
-
-def _int_or(v, default: int = 0) -> int:
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        return default
-
-
-def backrest_schedule(plan: dict) -> tuple[str, str]:
-    """(OnCalendar or '' for manual, note). A schedule systemd wouldn't take becomes daily, with a note — never a
-    broken timer (running more often: the plan view raises 'keep the last N' to cover the same time)."""
-    sch = plan.get("schedule") or {}
-    if not isinstance(sch, dict):
-        return "daily", "its schedule couldn't be read — daily"
-    if sch.get("disabled"):
-        return "", "disabled in Backrest — manual only"
-    utc = sch.get("clock") == "CLOCK_UTC"
-    cal, note = "daily", "no schedule found — daily"
-    if sch.get("cron"):
-        c = cron_to_oncalendar(str(sch["cron"]))
-        cal, note = (c, f"cron '{sch['cron']}'") if c else \
-            ("daily", f"cron '{sch['cron']}' couldn't be converted — daily (change it on the plan if needed)")
-        if c and utc:      # (Backrest read that cron in UTC: the same moment here)
-            cal, note = c + " UTC", note + " (UTC, as in Backrest)"
-    elif _int_or(sch.get("maxFrequencyDays")) > 0:
-        n = _int_or(sch.get("maxFrequencyDays"))
-        if n == 1:
-            cal, note = "daily", "every day"
-        elif n <= 31:
-            cal, note = f"*-*-01/{n} 02:00:00", f"every {n} days (counted from each month's 1st)"
-        else:
-            cal, note = "monthly", f"every {n} days in Backrest — monthly here (more often: keeps more, never less)"
-    elif _int_or(sch.get("maxFrequencyHours")) > 0:
-        n = _int_or(sch.get("maxFrequencyHours"))
-        if n <= 23:
-            cal, note = f"*-*-* 00/{n}:00:00", f"every {n} hour(s)"
-        elif n % 24 == 0 and n // 24 <= 31:
-            d = n // 24
-            cal, note = ("daily" if d == 1 else f"*-*-01/{d} 02:00:00"), f"every {n} hours (every {d} day(s))"
-        else:
-            cal, note = "daily", f"every {n} hours in Backrest — daily here (more often: keeps more, never less)"
-    elif sch.get("clock") == "CLOCK_LAST_RUN_TIME":
-        note = "counted from its last run in Backrest — daily here"
-    if oncalendar_ok(cal) is False:
-        return "daily", f"{note} — systemd doesn't take '{cal}', so daily"
-    return cal, note
-
-
-def load_backrest_config(text: str) -> tuple[dict, str]:
-    try:
-        cfg = json.loads(text)
-    except ValueError as e:
-        return {}, f"Not valid JSON: {e}"
-    if not isinstance(cfg, dict) or "repos" not in cfg:
-        return {}, "That isn't a Backrest config.json (no 'repos')."
-    return cfg, ""
-
-
-def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env: dict) -> dict:
-    """Everything needed to migrate one plan, with problems listed."""
-    repo = next((r for r in cfg.get("repos", []) if r.get("id") == plan.get("repo")), {}) or {}
-    problems: list[str] = []
-    env = dict(e.split("=", 1) for e in repo.get("env", []) if "=" in e)
-    password = repo.get("password", "") or env.pop("RESTIC_PASSWORD", "")
-    pass_file_host = ""
-    if not password and env.get("RESTIC_PASSWORD_FILE"):
-        pass_file_host = (map_to_host(env.pop("RESTIC_PASSWORD_FILE"), mounts) if mounts else
-                          env.pop("RESTIC_PASSWORD_FILE")) or ""
-        if not pass_file_host:
-            problems.append("The repository password file isn't on a mapped folder.")
-    if not password and not pass_file_host:
-        if env.get("RESTIC_PASSWORD_COMMAND"):
-            problems.append("The password comes from RESTIC_PASSWORD_COMMAND — enter it by hand.")
-        else:
-            problems.append("No repository password found in the config — enter it by hand.")
-    for k in ("RESTIC_PASSWORD_COMMAND", "RESTIC_REPOSITORY", "RESTIC_REPOSITORY_FILE"):
-        env.pop(k, None)
-    uri = repo.get("uri", "")
-    # Backrest fills ${NAME} / ${file:…} in from its own environment when it runs — read here, it's just that text
-    if any("${" in str(x) for x in [password, uri, *env.values(), *(repo.get("flags") or [])]):
-        problems.append("Backrest fills some of this repository's settings in from its own environment (${…}) — "
-                        "enter the real password / address by hand.")
-    repo_forget = repo.get("forgetPolicy") or repo.get("forget_policy") or {}
-    fsch = repo_forget.get("schedule") if isinstance(repo_forget, dict) else None
-    # (on in Backrest only with a real schedule — cron or a frequency; {} or a clock alone is off, as in Backrest)
-    repo_rule = isinstance(fsch, dict) and not fsch.get("disabled") and \
-        any(fsch.get(k) for k in ("cron", "maxFrequencyDays", "maxFrequencyHours")) and \
-        isinstance(repo_forget.get("retention"), dict)
-    if repo_rule:
-        # (Backrest: a repository's own rule overrides the plans' — the plan's retention was never used there)
-        problems.append("Backrest kept this repository's snapshots by the REPOSITORY's rule, not the plan's — that "
-                        "rule is used here. If Backrest keeps running, turn its repository rule off: it thins every "
-                        "plan's snapshots there, the migrated one's too.")
-    elif repo_forget:
-        problems.append("Backrest has a repository-wide thinning rule here — turn it off if Backrest keeps running, or "
-                        "it removes snapshots the migrated plan keeps.")
-    if str(repo.get("engine") or "").upper() == "RUSTIC":
-        problems.append("Backrest runs this repository with rustic, not restic — check a restic run works on it.")
-    # local repositories inside the container → host path
-    if uri.startswith("/") and mounts:
-        hp = map_to_host(uri, mounts)
-        if hp:
-            uri = hp
-        else:
-            problems.append(f"The repository {uri} is inside the container, not on a mapped folder.")
-    elif uri.startswith("local:/") and mounts:
-        hp = map_to_host(uri[6:], mounts)
-        uri = hp or uri
-    rclone_conf = ""
-    if uri.startswith("rclone:"):
-        rc_path = env.pop("RCLONE_CONFIG", "") or container_env.get("RCLONE_CONFIG", "")
-        candidates = ([rc_path] if rc_path else []) + ["/root/.config/rclone/rclone.conf", "/config/rclone/rclone.conf",
-                                                       "/config/rclone.conf"]
-        for c in candidates:
-            hp = map_to_host(c, mounts) if mounts else c
-            if hp and (os.path.exists(hp) or _run_quiet(["sudo", "-n", "test", "-f", hp], timeout=10)[0] == 0):
-                rclone_conf = hp
-                break
-        if not rclone_conf:
-            user_conf = str(rclone_config_path())
-            rclone_conf = user_conf
-            problems.append(f"Backrest's rclone.conf wasn't found on a mapped folder — using yours ({user_conf}); "
-                            f"it needs the remote '{uri.split(':')[1]}:'.")
-    # Backrest accepts relative paths ("dockhand/"); its container runs from /, and restic stores them
-    # as absolute paths (/dockhand), so that's what the snapshots contain.
-    raw_paths = plan.get("paths") or []
-    if isinstance(raw_paths, str):          # (one path written as text, not a list)
-        raw_paths = [raw_paths]
-    paths = [("/" + x.lstrip("./")).rstrip("/") or "/" if not x.startswith("/") else (x.rstrip("/") or "/")
-             for x in raw_paths if isinstance(x, str) and x]
-    if not paths:
-        problems.append("This plan names no folders (a Docker-volume plan?) — refused: there's nothing to back up. "
-                        "Make a plan with its folders here instead.")
-    webhook = ""
-    other_hooks = extra_discord = 0
-    for hk in plan.get("hooks") or []:
-        d = (hk.get("actionDiscord") or {}) if isinstance(hk, dict) else {}
-        if d.get("webhookUrl") and not webhook:
-            webhook = d["webhookUrl"]
-        elif d.get("webhookUrl"):
-            extra_discord += 1
-        elif not d:
-            other_hooks += 1
-    if other_hooks:
-        problems.append(f"{other_hooks} non-Discord hook(s) (commands, Slack, …) aren't migrated.")
-    if extra_discord:
-        problems.append(f"{extra_discord} more Discord hook(s) — only the first is used (add others under 🔔 Alerts).")
-    if repo.get("hooks"):
-        problems.append("The repository's own hooks (Backrest › repository › hooks) aren't migrated.")
-    for k, what in (("skipIfUnchanged", "skip a backup when nothing changed"),
-                    ("commandPrefix", "run restic with nice / ionice (backupmanager runs it gently anyway)")):
-        if plan.get(k) or repo.get(k):
-            problems.append(f"Backrest's '{k}' ({what}) isn't migrated.")
-    maps: list[dict] = []
-    if mounts:
-        for c in paths:
-            covering = [m for m in mounts if (m["container"].rstrip("/") or "/") == c or
-                        (m["container"].rstrip("/")).startswith(c + "/") or c.startswith(m["container"].rstrip("/") + "/")]
-            if not covering:
-                problems.append(f"{c} isn't on any folder mapped into the container.")
-            for m in covering:
-                mc = m["container"].rstrip("/")
-                if mc.startswith(c + "/") or mc == c:
-                    maps.append({"host": m["host"], "snap": mc})
-                else:  # the plan path is inside a mount
-                    maps.append({"host": map_to_host(c, [m]), "snap": c})
-    maps = list({m["snap"]: m for m in maps}.values())
-    for m in maps:
-        guard = path_guard(m["snap"])
-        if guard and "contains your home" not in guard and m["snap"] not in ("/mnt", "/srv", "/media", "/opt"):
-            problems.append(f"{m['snap']} would be mounted over a system folder ({guard}) — refused.")
-    cal, note = backrest_schedule(plan)
-    retention = backrest_retention({"retention": repo_forget["retention"]} if repo_rule else plan)
-    # (it runs here more often than in Backrest — a schedule systemd wouldn't take: "keep the last N" would then cover
-    # less time. N is raised to cover at least the same time; keeping more is always safe)
-    sch = plan.get("schedule") if isinstance(plan.get("schedule"), dict) else {}
-    was_h = (_int_or(sch.get("maxFrequencyHours")) or 24 * _int_or(sch.get("maxFrequencyDays"))) or None
-    now_h = schedule_hours(cal)
-    if retention.get("keep-last") and was_h and now_h and now_h < was_h:
-        n = retention["keep-last"]
-        retention["keep-last"] = -(-n * was_h // now_h)
-        problems.append(f"It runs more often here than in Backrest ({note}), so 'keep the last {n}' becomes 'keep the "
-                        f"last {retention['keep-last']}' — the same stretch of time is kept.")
-    elif retention.get("keep-last") and sch.get("cron") and cal == "daily" and "couldn't be converted" in note:
-        problems.append(f"Its schedule runs daily here ({note}) — 'keep the last {retention['keep-last']}' now covers "
-                        "that many days: raise it on the plan if Backrest ran it less often.")
-    prune = repo.get("prunePolicy") or {}
-    chk = repo.get("checkPolicy") or {}
-    chk_sched = backrest_schedule({"schedule": chk.get("schedule") or {"disabled": True}})[0] if chk else ""
-    flags = [str(x) for x in (plan.get("backup_flags") or plan.get("backupFlags") or []) if x is not None]
-    # (Backrest always leaves cache folders (CACHEDIR.TAG) out — so does the migrated plan)
-    if "--exclude-caches" not in flags:
-        flags = ["--exclude-caches"] + flags
-    try:
-        pct = float(chk.get("readDataSubsetPercent") or 0)
-    except (TypeError, ValueError):
-        pct = 0
-    pct = max(1, round(pct)) if pct > 0 else 0       # (0.5% → 1%: a little more read, never none)
-    return {
-        "plan_id": plan.get("id", ""), "repo_id": repo.get("id", ""), "uri": uri, "env": env,
-        "password": password, "pass_file_host": pass_file_host, "rclone_conf": rclone_conf, "paths": paths,
-        "maps": maps, "excludes": list(plan.get("excludes") or []), "iexcludes": list(plan.get("iexcludes") or []),
-        "flags": flags, "repo_flags": list(repo.get("flags") or []), "schedule": cal, "schedule_note": note,
-        "retention": retention,
-        "instance": cfg.get("instance", ""),
-        "max_unused": prune.get("maxUnusedPercent", 10) or 10, "problems": problems, "webhook": webhook,
-        "check": {"enabled": bool(chk_sched), "schedule": chk_sched or CHECK_DEFAULT_SCHEDULE,
-                  "percent": pct},
-    }
+def map_to_host(path: str, mounts: list[dict]) -> str | None:
+    """Container path → host path through the longest matching mount (None = not on any mount)."""
+    p = path.rstrip("/") or "/"
+    best = None
+    for m in mounts:
+        c = m["container"].rstrip("/") or "/"
+        if p == c or p.startswith(c + "/") or c == "/":
+            if best is None or len(c) > len(best["container"].rstrip("/")):
+                best = m
+    if not best:
+        return None
+    c = best["container"].rstrip("/")
+    return best["host"].rstrip("/") + p[len(c):] if c else best["host"].rstrip("/") + p
 
 
 def br_real_path(path: str, maps: list[dict]) -> str | None:
@@ -1884,66 +1607,6 @@ def _br_remove_root_files(job: dict, side: list | None = None) -> None:
         subprocess.run(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-name", f"{d['name']}.rclone-*",
                         "-delete"], capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
-
-
-def br_probe(view: dict, password: str) -> dict:
-    """Find Backrest's latest snapshot of this plan (as root, the way the job will run)."""
-    with tempfile.TemporaryDirectory(prefix="bm-br-") as td:
-        pf = Path(td) / "pw"
-        fd = os.open(pf, os.O_WRONLY | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(password)
-        os.chmod(td, 0o711)   # root reads the password file; nobody else can list the folder
-        env = {"RESTIC_PASSWORD_FILE": str(pf), "RESTIC_REPOSITORY": view["uri"], "RESTIC_CACHE_DIR": BR_CACHE_DIR,
-               **view.get("env", {})}
-        tmp_conf = None
-        rcf = view.get("rclone_conf", "")
-        if rcf and not root_may_read(rcf):   # root uses a copy of its own, never a file your user can change
-            tmp_conf = BR_SECRET_DIR / f".probe-{os.getpid()}.rclone.conf"
-            try:
-                data = Path(rcf).read_bytes()
-            except OSError:
-                data = b""
-            subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
-            _sudo_install_bytes(data, tmp_conf, 0o600)
-            rcf = str(tmp_conf)
-        if rcf:
-            env["RCLONE_CONFIG"] = rcf
-        try:
-            rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
-                                           # (this installation's own: another computer's Backrest can share the
-                                           # repository — its newest snapshot must never become this job's identity)
-                                           "--tag", f"plan:{view['plan_id']}" + (
-                                               f",created-by:{view['instance']}" if view.get("instance") else "")],
-                                 sudo=True)
-            snaps = None
-            if rc == 0:
-                try:
-                    snaps = json.loads(out[out.index("["):]) if "[" in out else []
-                except ValueError:
-                    snaps = []
-            if snaps == [] and view.get("instance"):
-                # (an older Backrest didn't tag created-by: its snapshots — and only ones with no installation tag at
-                # all; asked while the temporary rclone settings are still there)
-                rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
-                                               "--tag", f"plan:{view['plan_id']}"], sudo=True)
-                if rc == 0:
-                    try:
-                        snaps = [x for x in (json.loads(out[out.index("["):]) if "[" in out else [])
-                                 if not any(str(t).startswith("created-by:") for t in x.get("tags") or [])]
-                    except ValueError:
-                        snaps = []
-        finally:
-            if tmp_conf:
-                subprocess.run(["sudo", "-n", "rm", "-f", str(tmp_conf)], capture_output=True)
-        if rc != 0:
-            msg = out.strip().splitlines()[-1] if out.strip() else f"restic exited {rc}"
-            return {"error": "wrong password" if "wrong password" in out.lower() else msg[:300]}
-        if not snaps:
-            return {"snap": None, "count": 0}
-        snaps.sort(key=lambda x: x.get("time", ""))
-        last = snaps[-1]
-        return {"snap": last, "count": len(snaps)}
 
 
 def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = "", sudo: bool = False,

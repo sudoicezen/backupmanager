@@ -3496,6 +3496,24 @@ async def test_guided_setup_on_first_start(bm):
     async with app.run_test(size=(220, 70)) as pilot:
         await pilot.pause(0.5)
         assert {"lab", "rehearsal", "uptime", "restic"} <= set(app.state["plugins_enabled"])   # upgrade: pages stay
+    # 2026.12.10.232: the Backrest importer became an add-on — a setup with imported plans keeps it on (once);
+    # one without them doesn't get it
+    for plans, want in (([_br_plan("p", "/repos/p")], True), ([], False)):
+        st = bm.load_state()
+        st["plugins_known"] = [p for p in bm.PLUGINS if p != "backrestimport"]
+        st["plugins_enabled"] = ["restic"]
+        st["modules_enabled"] = []
+        st["backrest_jobs"] = plans
+        bm.save_state(st)
+        app = bm.BackupManagerApp()
+        async with app.run_test(size=(220, 70)) as pilot:
+            await pilot.pause(0.5)
+            assert ("backrestimport" in app.state["plugins_enabled"]) is want, app.state["plugins_enabled"]
+            assert ("backrestimport" in app.state["modules_enabled"]) is want
+            assert "backrestimport" in app.state["plugins_known"]
+    st = bm.load_state()
+    st["backrest_jobs"] = []
+    bm.save_state(st)
     bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
 
 
@@ -10557,3 +10575,32 @@ def test_sync_timers_229(monkeypatch, tmp_path):
     assert any(r.get("action") == "totimer" for r in rows), rows
     rows = BM.doctor_checks({**st, "syncs": [{**old, "scheduler": "timer"}]})
     assert not any(r.get("action") == "totimer" for r in rows)
+
+
+def test_imported_plans_run_without_the_importer_addon(tmp_path):
+    """The Backrest importer is an add-on (2026.12.10.232); plans already imported — in the old saved shape of the
+    early releases, one destination, no check key — must never need it: a fresh copy of the app WITHOUT the add-on
+    loaded writes their script and units, lists them on the page and runs the Doctor over them."""
+    import os
+    import subprocess
+    import sys
+    code = r'''
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("bm_noaddon", sys.argv[1])
+m = importlib.util.module_from_spec(spec); sys.modules["bm_noaddon"] = m; spec.loader.exec_module(m)
+assert "backrestimport" not in m.NS_LOADED and not hasattr(m, "backrest_plan_view"), "the add-on is loaded"
+plan = {"name": "old", "plan_id": "old", "uri": "/repos/old", "env": {}, "rclone_conf": "", "paths": ["/data"],
+        "maps": [{"host": "/srv/data", "snap": "/data"}], "tags": ["plan:old"], "excludes": [], "iexcludes": [],
+        "flags": [], "repo_flags": [], "retention": {"keep-daily": 7}, "host": "box", "webhook": "",
+        "schedule": "*-*-* 02:00:00"}
+text = m.br_script(plan)
+assert "restic" in text and "bm_watchdog" in text
+st = {"restic_jobs": [], "backup_jobs": [], "syncs": [], "backrest_jobs": [plan]}
+m.doctor_checks(st)
+m.merge_groups(st)
+print("ok")
+'''
+    env = {**os.environ, "HOME": str(tmp_path)}
+    r = subprocess.run([sys.executable, "-c", code, str(BM.Path(BM.__file__).resolve())], capture_output=True,
+                       text=True, env=env, timeout=120)
+    assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stdout[-2000:] + r.stderr[-3000:]

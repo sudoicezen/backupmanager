@@ -19,13 +19,40 @@
                 known.append(pid)
                 if pid not in self.state.setdefault("plugins_enabled", []):
                     self.state["plugins_enabled"].append(pid)
+        # (built in before, an add-on now: whoever uses it keeps it on — downloaded quietly — with a one-time note)
+        kept = [pid for pid, used in (("backrestimport", bool(self.state.get("backrest_jobs"))),)
+                if pid not in known and used]
         for pid in PLUGINS:
             if pid not in known:
                 known.append(pid)
+        for pid in kept:
+            if pid not in self.state.setdefault("plugins_enabled", []):
+                self.state["plugins_enabled"].append(pid)
+            mid = PLUGINS[pid]["module"]
+            if mid not in self.state.setdefault("modules_enabled", []):
+                self.state["modules_enabled"].append(mid)
         save_state(self.state)
         refresh_hidden_views(self.state)
+        if kept and not LAB_MODE and not DEMO:
+            self._addons_kept_on(kept)
         if not LAB_MODE and not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
             self._plugins_offer_found()
+
+    @work(thread=True, group="addons-kept")
+    def _addons_kept_on(self, pids: list[str]) -> None:
+        """Parts that became add-ons, kept on for this setup: fetch their checked file now and say so, once."""
+        for pid in pids:
+            mid = PLUGINS[pid]["module"]
+            ok, err = True, ""
+            if module_state(self.state, mid) in ("available", "mismatch") and "PYTEST_CURRENT_TEST" not in os.environ:
+                ok, err = download_module(mid)
+            if ok:
+                self.call_from_thread(self._module_activate, mid, True)
+            self.call_from_thread(
+                self.notify, f"🧩 {PLUGINS[pid]['title']}: now an add-on, kept on for you"
+                + ("." if ok else f" — its file couldn't be fetched yet ({err[:100]}); 🧩 Plugins can retry.")
+                + (" Your imported plans never needed it: they run as before." if pid == "backrestimport" else ""),
+                severity="information" if ok else "warning", timeout=15)
 
     @work(thread=True, exclusive=True, group="plugin-detect")
     def _plugins_offer_found(self) -> None:

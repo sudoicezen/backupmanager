@@ -547,6 +547,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.232
+
+**The Backrest importer is now an add-on** (🧩 Plugins › "Backrest importer"), as decided in the trim: importing is
+something you do once, running your plans is what matters every day.
+- **Plans you've already imported don't need it and keep running exactly as before**, including plans imported by
+  the earliest releases and merged plans: their scripts, timers, editing, merging and splitting, drills, the Doctor's
+  checks and "Switch to Real Paths" are all still built in. A test loads the app without the add-on and runs them.
+- If you have imported plans, the add-on stays on for you: its checked file is fetched once at start-up, with a
+  one-time note saying so. Nothing disappears from your menus.
+- Without it, the import buttons offer to turn it on (a checked download, like the other add-ons).
+- Next in this add-on: converting imported plans into standard backup jobs, as if they had always been set up here
+  (same repositories, no re-upload).
+- Job files don't change (no settings-format step).
+
 ### 2026.12.10.231
 
 **A stuck job is now noticed and stopped, and a long one never is.** A job could hang (a network share that stopped
@@ -639,32 +653,6 @@ restart. What it found:
   get these fixes.
 - Still to come: scheduled syncs move from cron to systemd timers, so a sync missed during a power cut runs after it
   (cron skipped it; see `docs/DECISIONS.md`), and a watchdog for jobs that stop making progress.
-
-### 2026.12.10.227
-
-Backrest fixes, part 2 (from the import test campaign). Plans imported earlier keep working as they are; nothing in
-their scripts changes, so no rewrite is asked for.
-- **Importing a plan again never duplicates or drops it:**
-  - a plan merged into another job is seen as already here (it runs as one of that job's destinations) — it isn't
-    offered again; importing it anyway is skipped with a note ("split it off there first"), not a second job with its
-    own timer on the same repository;
-  - the job it's already in is updated in place: only where the plan's data lives and how to reach it is refreshed
-    (repository address, login, folders); everything you decide here stays — schedule (a merged one too), retention,
-    timer on/off, alerts, excludes, check, tags, merged destinations, real folders, pre-backup steps, drill, limits,
-    📸. Where Backrest's schedule, retention or excludes differ, a note says so (yours are kept: a re-import never
-    thins more history or stops a running timer);
-  - the old job is only replaced once the new one is installed; if that install fails, the old job's files are put
-    back, so what runs is what's shown;
-  - the same repository written another way (`/srv/repo` and `local:/srv/repo`), or a remote renamed when your rclone
-    setup was adopted, counts as the same (matched by Backrest's repository id too).
-- **Backrest still running:** the Doctor notes (ℹ️) when Backrest runs on this computer while plans moved here are on
-  — if it still runs them too, both back up and both thin the same snapshots (each keeps half the history). It can't
-  see which plans Backrest still runs, and it may not see a Backrest started by root where other users' processes are
-  hidden.
-- **Merging onto a faster schedule:** the preview says when a plan's "keep the last N" would cover less time (a daily
-  plan now running every 6 hours keeps a quarter of the history) and the number that keeps the same history.
-- **Splitting a merged plan brings back its repository check** (the merge had taken its timer away); a note says the
-  pre-backup steps stay on the plan it was merged into.
 <!-- recent-changes:end -->
 
 ## License

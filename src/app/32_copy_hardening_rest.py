@@ -1332,7 +1332,8 @@
             return
         self._edit_picked = False
         if bid == "btn-restic-backrest":
-            self._br_import_file()
+            if self._ns_offer("backrestimport"):   # (the importer is an add-on)
+                self._br_import_file()
             return
         if bid in self.RESTIC_TO_BACKREST:
             brj = self._restic_row_backrest_job()

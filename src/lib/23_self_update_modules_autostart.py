@@ -74,6 +74,11 @@ MODULE_INDEX: dict[str, dict] = {
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
+    "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
+                       "sha256": "cd335583193aa63047f7417330395f6c0bfe12ec6ff93b4bbc2c2df918fd6d8e", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
+                                "its folders and continues the same repositories and snapshot history — nothing is "
+                                "uploaded again. Plans you've already moved keep running without it."},
 }
 NS_LOADED: set[str] = set()      # namespace modules that are loaded (their functions and page methods exist)
 

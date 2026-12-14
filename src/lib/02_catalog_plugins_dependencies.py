@@ -119,7 +119,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
 # A plugin is only the app's pages for something. Installing it never installs the programs it works with
 # (rclone, restic, Docker, ZFS…) — each page offers that when you open it, and only does it if you say so.
 PLUGINS: dict[str, dict] = {
-    "restic": {"title": "Restic backups (+ Backrest import)", "tools": ["restic"], "views": ["view-restic"],
+    "restic": {"title": "Restic backups", "tools": ["restic"], "views": ["view-restic"],
                "group": "📦 Back up", "goal": "Back up my files — encrypted and versioned, to a drive, a server or the "
                                             "cloud (restic, recommended)"},
     "borg": {"title": "Borg backups", "tools": ["borg"], "views": ["view-borg"],
@@ -150,6 +150,9 @@ PLUGINS: dict[str, dict] = {
     "disks": {"title": "Disks, fstab mounts, permissions & disk health", "tools": [],
               "views": ["view-disks", "view-fstab", "view-perms", "view-diskhealth"],
               "group": "💽 Storage", "goal": "Disks: new drives, partitions, mounts, permissions and disk health (SMART)"},
+    "backrestimport": {"title": "Backrest importer: move Backrest plans here", "tools": [], "views": [],
+                       "module": "backrestimport", "sense": False,
+                       "group": "📦 Back up", "goal": "Move my Backrest plans here (same repositories, no re-upload)"},
     "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"],
                "module": "sharing",
                "group": "💽 Storage", "goal": "Share folders on my network (Samba / NFS)"},
@@ -205,6 +208,8 @@ def plugins_in_use(state: dict) -> set[str]:
         used.add("rsync")
     if state.get("restic_jobs") or state.get("backrest_jobs"):
         used.add("restic")
+    if state.get("backrest_jobs"):
+        used.add("backrestimport")   # (moved plans here before it became an add-on: it stays on for them)
     for j in state.get("backup_jobs", []):
         used.add(j.get("engine", "borg"))
     if state.get("clonezilla_locations"):

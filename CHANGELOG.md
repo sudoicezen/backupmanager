@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.232
+
+**The Backrest importer is now an add-on** (🧩 Plugins › "Backrest importer"), as decided in the trim: importing is
+something you do once, running your plans is what matters every day.
+- **Plans you've already imported don't need it and keep running exactly as before**, including plans imported by
+  the earliest releases and merged plans: their scripts, timers, editing, merging and splitting, drills, the Doctor's
+  checks and "Switch to Real Paths" are all still built in. A test loads the app without the add-on and runs them.
+- If you have imported plans, the add-on stays on for you: its checked file is fetched once at start-up, with a
+  one-time note saying so. Nothing disappears from your menus.
+- Without it, the import buttons offer to turn it on (a checked download, like the other add-ons).
+- Next in this add-on: converting imported plans into standard backup jobs, as if they had always been set up here
+  (same repositories, no re-upload).
+- Job files don't change (no settings-format step).
+
 ### 2026.12.10.231
 
 **A stuck job is now noticed and stopped, and a long one never is.** A job could hang (a network share that stopped

@@ -18,7 +18,7 @@ to run or restore their backups.
 - **Built modules:** pieces after `@module <name> …` in `src/PARTS` go into `modules/<name>.py`. Today: `vmlab`
   (lib 44–47 lab/rehearsal pieces + app/14, app/18_rehearsal) `wireguard` (lib/07 + app/23_wireguard; the page
   layout is in app/22, remote health stays core in app/23_remote_health) and `firewall` (lib/11b + app/22b; the
-  shared helpers — settings file, systemctl, clipboard — stay core in lib/11) and `sharing` (lib/11c + app/26b: Samba shares / NFS exports from
+  shared helpers — settings file, systemctl, clipboard — stay core in lib/11) and `backrestimport` (lib/10b + app/08b: the Backrest importer; imported plans run without it) and `sharing` (lib/11c + app/26b: Samba shares / NFS exports from
   this computer; mounting other computers' shares (fstab page) and Syncthing stay core). They're "namespace" modules: exec'd in the main
   script's globals after the SHA-256 check (`load_namespace_module`), their app/ methods copied onto
   BackupManagerApp. Page *layouts* stay in core (`src/app/00_app_core.py`; WireGuard's and the firewall's in
@@ -147,7 +147,11 @@ to run or restore their backups.
   mapping its paths, the "migrate plans" screens. **Imported plans stay core** (br_script, editing, merge/split,
   drills, Doctor rows, the "Backrest still runs these" check): the owner's main system runs plans imported by an early
   release (~.03.30) — they must never depend on the add-on, and every change must keep that old saved shape working.
-  Order: fix the import findings first, then move the importer.
+  Order: fix the import findings first, then move the importer. **Done in 2026.12.10.232:** the `backrestimport`
+  built module (lib/10b_backrest_import.py + app/08b_backrest_import.py); `map_to_host`, `parse_mappings`,
+  `read_root_file`, `cron_to_oncalendar`, `oncalendar_ok`, `backrest_running` stay core (plans and syncs use them).
+  Next: "Convert to a standard backup job" goes INTO this add-on (the owner: that was the importer's whole point —
+  as if the plan had always been here, no re-upload).
 - **Retired:** Back Up Someone Else Here (.189 — a security risk; only revoking guests left from .176–.188 remains),
   the practice lab (→ learn-linux-101, or ends) and the AI assistant. Retiring something never leaves access or
   running pieces behind: what it set up on the computer is undone, or listed with how to remove it by hand.

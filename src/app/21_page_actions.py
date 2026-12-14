@@ -15,6 +15,9 @@
             {"kind": "note", "value": "[dim]All zero = keep everything.[/dim]"},
             {"kind": "textarea", "id": "maps", "label": "Folder mappings (host:snapshot path), one per line:",
              "value": "\n".join(f"{m['host']}:{m['snap']}" for m in job.get("maps", []))},
+            {"kind": "textarea", "id": "added", "label": "➕ Added folders — real folders on this computer, one per line, "
+             "backed up to every destination (the plan's own folders above stay as they are; the next run reads only "
+             "the new ones):", "value": "\n".join(job.get("added_paths") or [])},
             {"kind": "input", "id": "excludes", "label": "Excludes (comma separated):",
              "value": ", ".join(job.get("excludes", []))},
             *alert_fields(self.state, job, "this plan"),
@@ -58,6 +61,10 @@
             maps, err = parse_mappings(v["maps"])
             if err:
                 return err
+            bad = br_added_problem(job, [x.strip() for x in v.get("added", "").splitlines() if x.strip()],
+                                   [m["container"] for m in maps])
+            if bad:
+                return bad
             for m in maps:
                 g = path_guard(m["container"])
                 if g and m["container"] not in ("/mnt", "/srv", "/media", "/opt"):
@@ -81,6 +88,7 @@
             maps, _ = parse_mappings(v["maps"])
             job["maps"] = [{"host": m["host"], "snap": m["container"]} for m in maps]
             job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
+            br_set_added(job, [x.strip() for x in v.get("added", "").splitlines() if x.strip()])
             apply_alert_values(job, v)
             job["prune_weekly"] = bool(v["prune"])
             was_snap = bool(job.get("snap_view"))

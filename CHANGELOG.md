@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.236
+
+**➕ Add folders to an imported Backrest plan**, without making a new job.
+- ✏️ Edit the plan › **➕ Added folders**: real folders on this computer, one per line. They're backed up to every
+  destination of the plan, after the plan's own folders, which stay exactly as they were, so their history goes on.
+- **Adding a folder doesn't read everything again.** Each run now continues from the plan's newest snapshot, so the
+  next run reads only the new folder; nothing already stored is uploaded again either way.
+- The plan keeps running as root, from a ZFS snapshot (📸) if it does, behind the same safeguards. Added folders need
+  the plan to read the real folders (🔁 Switch to Real Paths); a folder over one of Backrest's container paths, one
+  that isn't there, or one that's already the plan's own is refused with the reason.
+- Why not "convert the plan to a normal job" first: a job running as you can't back up from a ZFS snapshot, so a plan
+  using 📸 would lose that. See [docs/DECISIONS.md](docs/DECISIONS.md).
+- New guide, [docs/BACKREST.md](docs/BACKREST.md): what carries over from Backrest, what doesn't, and whether to
+  keep an imported plan or start over (linked from the README's "Coming from Backrest?").
+- Settings format 36: existing jobs are asked once to have their files rewritten (plans pick up the "continue from
+  the newest snapshot" step).
+
 ### 2026.12.10.235
 
 **🔍 Know before it runs what a job can't read**, and no more quiet gaps in root jobs, the config backup or dumps.

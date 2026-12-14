@@ -716,6 +716,10 @@
             res = []
             for m in members:
                 leader["merged_plans"] = [x for x in leader["merged_plans"] if x is not m]
+                if leader.get("added_paths"):   # (➕ added folders: it keeps them, as ITS added folders — still editable)
+                    m["added_paths"] = [x for x in leader["added_paths"] if x in (m.get("paths") or [])]
+                    if not m["added_paths"]:
+                        m.pop("added_paths")
                 self.state["backrest_jobs"].append(m)
                 ok, msg = install_br_job(m, None)
                 # (its own repository check comes back too — the merge had taken its timer away)

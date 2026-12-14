@@ -1073,6 +1073,11 @@
             before = json.loads(json.dumps(keep))
             keep.setdefault("merged_plans", []).append({k: v for k, v in other.items() if k != "merged_plans"})
             keep["merged_plans"] += other.get("merged_plans") or []
+            # (➕ added folders of either: to every destination that reads the real folders)
+            added = list(dict.fromkeys((keep.get("added_paths") or []) + (other.get("added_paths") or [])))
+            for d in keep["merged_plans"]:
+                d.pop("added_paths", None)
+            br_set_added(keep, added)
             keep["schedule"] = schedule or keep.get("schedule", "")
             # one of them ran on its schedule: the merged plan does too (a paused duplicate mustn't pause all)
             keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))

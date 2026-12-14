@@ -134,6 +134,16 @@ for now. Database folders: left out, a dump step instead. Same repository, passw
 uploaded again; plans that aren't converted keep running exactly as before. The read-any-file job stays planned, for
 data that has to stay root's (`/etc`, named volumes), and comes last.
 
+**Added 2026-12-14 (my call, after reading the owner's own plan):** a job running as you can't back up from a ZFS
+snapshot (📸): taking and mounting one needs root. Converting a plan that uses 📸 would trade one-moment backups for
+live files, a step down for data like Immich's. So: (1) folders can be **added to an imported plan directly** (✏️ Edit ›
+➕ Added folders, 2026.12.10.236): it keeps root, 📸 and the pinned view; each added folder goes to every destination
+after the plan's own folders, which stay untouched (their history continues); only in a plan that reads the real
+folders (🔁), where each folder is pinned and read behind root's own layer; and every run continues from the plan's
+newest snapshot (`--parent`), so adding a folder reads only that folder, not the rest again (tested: 1 file new, 1
+unchanged). (2) "Convert" refuses — with the reason and what to do instead — when the plan would lose something (📸,
+access the destination only grants root).
+
 ### What it means for you
 
 - Jobs whose runs skip files now say so with ⚠️ and a list, where they used to show ✅. Nothing changes for jobs that

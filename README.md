@@ -286,6 +286,12 @@ Made by the demo mode (`./backupmanager.py --screenshots`): a made-up home serve
 
 More: **[every screen, large, in the gallery](https://github.com/sudoicezen/backupmanager/tree/screenshots#backupmanager-screenshots)**.
 
+## Coming from Backrest?
+
+backupmanager can take your Backrest plans over: they run as plain restic jobs on this computer, without Backrest,
+continuing the same repositories and history, and nothing is uploaded again. **[What carries over, what doesn't, and
+whether to keep a plan or start over](docs/BACKREST.md).**
+
 ## About the author
 
 I built backupmanager for two reasons: so that people new to Linux have an easy, safe way to make backups, and so
@@ -329,6 +335,23 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.236
+
+**➕ Add folders to an imported Backrest plan**, without making a new job.
+- ✏️ Edit the plan › **➕ Added folders**: real folders on this computer, one per line. They're backed up to every
+  destination of the plan, after the plan's own folders, which stay exactly as they were, so their history goes on.
+- **Adding a folder doesn't read everything again.** Each run now continues from the plan's newest snapshot, so the
+  next run reads only the new folder; nothing already stored is uploaded again either way.
+- The plan keeps running as root, from a ZFS snapshot (📸) if it does, behind the same safeguards. Added folders need
+  the plan to read the real folders (🔁 Switch to Real Paths); a folder over one of Backrest's container paths, one
+  that isn't there, or one that's already the plan's own is refused with the reason.
+- Why not "convert the plan to a normal job" first: a job running as you can't back up from a ZFS snapshot, so a plan
+  using 📸 would lose that. See [docs/DECISIONS.md](docs/DECISIONS.md).
+- New guide, [docs/BACKREST.md](docs/BACKREST.md): what carries over from Backrest, what doesn't, and whether to
+  keep an imported plan or start over (linked from the README's "Coming from Backrest?").
+- Settings format 36: existing jobs are asked once to have their files rewritten (plans pick up the "continue from
+  the newest snapshot" step).
+
 ### 2026.12.10.235
 
 **🔍 Know before it runs what a job can't read**, and no more quiet gaps in root jobs, the config backup or dumps.
@@ -393,26 +416,6 @@ something you do once, running your plans is what matters every day.
 - Next in this add-on: converting imported plans into standard backup jobs, as if they had always been set up here
   (same repositories, no re-upload).
 - Job files don't change (no settings-format step).
-
-### 2026.12.10.231
-
-**A stuck job is now noticed and stopped, and a long one never is.** A job could hang (a network share that stopped
-answering, a connection that died without closing, a disk that stopped responding) and keep its lock, so every later
-run was skipped until someone noticed. Now a watchdog runs beside each of your restic backups, imported Backrest plans,
-syncs and replications:
-- It watches the job's working programs (restic, rclone, rsync, zfs, a database dump…): what they read (files and
-  network replies alike) and the CPU they use. As long as anything moves, the job runs, for days if it has to (a
-  first copy of tens of terabytes is never cut short). What they write doesn't count: a hung restic or rclone still
-  prints progress lines, and ssh still sends keepalives.
-- If nothing at all moves for 30 minutes, only that stuck program is stopped. The job itself carries on: it reports
-  the step as failed (a Backrest destination stopped part-way can never pass for a success), you get the usual alert
-  with "no progress for 30 minutes in <program>" as the reason, and the next run starts afresh. Waiting for another
-  job's lock is waiting, not stuck: it's never stopped. A pre-backup step that sits silent for 30 minutes (a database
-  dump blocked on a lock) counts as stuck too.
-- Two-way syncs and Btrfs replication are only reported, not stopped: stopping them mid-run hasn't been proven safe
-  yet.
-- Why this way and not a time limit: [docs/DECISIONS.md](docs/DECISIONS.md). Borg, Kopia and tar backups get it next.
-- Settings format 33: your job files are written again once, so existing jobs get the watchdog.
 <!-- recent-changes:end -->
 
 ## License

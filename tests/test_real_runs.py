@@ -2010,3 +2010,57 @@ def test_permissions_precheck_never_gives_a_false_all_clear(tmp_path, monkeypatc
         assert res["items"] == [] and not res["error"], res
     finally:
         os.chmod(d / "ro.txt", 0o644)
+
+
+def test_folders_added_to_an_imported_plan(tmp_path):
+    """➕ A folder added to an imported plan (the shape early releases saved): it goes to every destination after the
+    plan's own folders, which stay untouched; refused in a plan that still shows container paths, over a container
+    path, or when it isn't there. The run continues from the plan's newest snapshot (--parent), so only the new
+    folder is read — real restic."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    (a / "big").write_bytes(os.urandom(300_000))
+    (b / "new").write_text("x")
+    job = {"name": "docs", "plan_id": "docs", "uri": str(tmp_path / "repo"), "env": {}, "rclone_conf": "",
+           "paths": ["/immich"], "maps": [{"host": str(a), "snap": "/immich"}], "tags": ["plan:docs"],
+           "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [], "retention": {}, "host": "backrest",
+           "webhook": "", "merged_plans": [{"name": "docs2", "plan_id": "docs2", "uri": "x", "paths": ["/immich"],
+                                            "maps": [{"host": str(a), "snap": "/immich"}], "tags": ["plan:docs2"],
+                                            "env": {}, "rclone_conf": "", "excludes": [], "iexcludes": [],
+                                            "flags": [], "repo_flags": [], "retention": {}, "host": "backrest"}]}
+    assert "Switch to Real Paths" in BM.br_added_problem(job, [str(b)])
+    for d in BM.br_dests(job):
+        d["real_paths"] = True
+    assert BM.br_added_problem(job, [str(b)]) is None
+    assert "overlaps" in BM.br_added_problem(job, ["/immich/x"])
+    assert "isn't there" in BM.br_added_problem(job, [str(tmp_path / "nope")])
+    assert "one of the plan's own folders" in BM.br_added_problem({**job, "paths": [str(b)]}, [str(b)])
+    assert "read twice" in BM.br_added_problem(job, [str(a / "sub")])          # (inside a folder a map already reads)
+    job["merged_plans"][0]["maps"] = [{"host": str(tmp_path / "other"), "snap": "/srv"}]
+    assert "container path /srv" in BM.br_added_problem(job, ["/srv/photos"])  # (destination 2's own map)
+    BM.br_set_added(job, [str(b)])
+    assert job["paths"] == ["/immich", str(b)] and job["merged_plans"][0]["paths"] == ["/immich", str(b)]
+    assert str(b) in BM.br_live_paths(job) and str(a) in BM.br_live_paths(job)
+    BM.br_set_added(job, [])                                      # taken out again: the plan's own folders stay
+    assert job["paths"] == ["/immich"] and "added_paths" not in job
+    # --parent: the newest snapshot of the plan (host + tags), found by the script's own function
+    text = BM.br_script(job)
+    fn = text[text.index("bm_last_snap() {"):]
+    fn = fn[:fn.index("\n}\n") + 3]
+    pw = tmp_path / "pw"
+    pw.write_text("pw\n")
+    env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD_FILE": str(pw)}
+    subprocess.run(["restic", "init"], env=env, capture_output=True, check=True, timeout=60)
+    subprocess.run(["restic", "backup", "--host", "backrest", "--tag", "plan:docs", str(a)], env=env,
+                   capture_output=True, check=True, timeout=120)
+    sid = subprocess.run(["bash", "-c", fn + 'FLAGS=(); HOST=backrest; FIRST_TAG=plan:docs\nbm_last_snap'], env=env,
+                         capture_output=True, text=True, timeout=60).stdout.strip()
+    assert len(sid) == 64, sid
+    import json
+    out = subprocess.run(["restic", "backup", "--json", "--host", "backrest", "--tag", "plan:docs", "--parent", sid,
+                          str(a), str(b)], env=env, capture_output=True, text=True, timeout=120).stdout
+    summary = json.loads(out.strip().splitlines()[-1])
+    assert summary["files_unmodified"] == 1 and summary["files_new"] == 1, summary   # (only the new folder read)
+    assert text.count('${BM_PARENT:+--parent "$BM_PARENT"}') == 2

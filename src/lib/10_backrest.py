@@ -176,6 +176,66 @@ def br_live_paths(job: dict) -> list[str]:
     return out
 
 
+def br_added_problem(job: dict, added: list[str], snaps: list[str] | None = None) -> str | None:
+    """Folders added to a plan (the editor's ➕): real folders, readable names, never over a Backrest container path or a
+    mapped folder of ANY destination, and only where the destination reads the real folders — that's where each folder
+    is pinned and read behind root's own layer (a destination showing container paths would read an added folder of
+    yours unguarded, as root). snaps: destination 1's container paths as being edited (else its saved ones)."""
+    if not added:
+        return None
+    if any(a.rstrip("/") not in (job.get("added_paths") or []) for a in added) and \
+            not all(d.get("real_paths") for d in br_dests(job)):
+        return ("➕ Added folders need every destination to read the real folders first: 🔁 Switch to Real Paths "
+                "(nothing is uploaded again), then add them.")
+    dests = br_dests(job)
+    maps = [(m.rstrip("/"), "") for m in (snaps if snaps is not None else [x["snap"] for x in job.get("maps") or []])]
+    maps += [(x["snap"].rstrip("/"), x["host"].rstrip("/")) for d in dests[1:] for x in d.get("maps") or []]
+    maps += [("", x["host"].rstrip("/")) for x in job.get("maps") or []]
+    own = {(x.rstrip("/") or "/") for d in dests for x in d.get("paths") or [] if x not in (job.get("added_paths") or [])}
+    seen: set[str] = set()
+
+    def over(p: str, q: str) -> bool:
+        return bool(q) and (p == q or p.startswith(q + "/") or q.startswith(p + "/"))
+    for a in added:
+        p = a.rstrip("/") or "/"
+        if not p.startswith("/"):
+            return f"{a}: use the full path (starting with /)."
+        if p == "/":
+            return "Not the whole computer: pick the folders to back up."
+        bad = root_text_problem(folder=p)
+        if bad:
+            return f"{a}: {bad}."
+        for snap, host in maps:
+            if over(p, snap):
+                return f"{a} overlaps the container path {snap} of one of the plan's destinations - pick a folder outside it."
+            if over(p, host):
+                return f"{a} overlaps {host}, which the plan already backs up - it would be read twice."
+        if p in own or any(over(p, o) for o in own):
+            return f"{a} is (or overlaps) one of the plan's own folders."
+        if p in seen:
+            return f"{a} is listed twice."
+        seen.add(p)
+        if not os.path.exists(p) and _run_quiet(["sudo", "-n", "test", "-e", p], timeout=10)[0] != 0:
+            # (as you first; a folder only root may open — Docker's own, say — through sudo)
+            return f"{a} isn't there (moved, renamed, or a drive that isn't plugged in?)."
+    return None
+
+
+def br_set_added(job: dict, added: list[str]) -> None:
+    """Put the ➕ added folders in every destination's folder list (the plan's own folders stay first, untouched — so
+    their history continues; the old shape of a plan simply has none)."""
+    new = list(dict.fromkeys(a.rstrip("/") or "/" for a in added))
+    old = set(job.get("added_paths") or [])
+    for d in br_dests(job):
+        d["paths"] = [x for x in d.get("paths") or [] if x not in old]
+        if d.get("real_paths"):   # (a destination still on container paths gets none: never read unguarded)
+            d["paths"] += [x for x in new if x not in d["paths"]]
+    if new:
+        job["added_paths"] = new
+    else:
+        job.pop("added_paths", None)
+
+
 def br_dests(job: dict) -> list[dict]:
     """A migrated plan's destinations: itself, plus the plans merged into it (each keeps its own repository,
     password, host name, tags, excludes and retention, so every repository's history continues unchanged)."""
@@ -260,7 +320,7 @@ def br_script(job: dict) -> str:
                   'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
                   # (behind root's own layer: nothing of yours on the way to the folders while restic reads them)
                   '        BM_SHIELD_PAIRS=$(printf "%s\\n" "${SAVED[@]}") BM_SHIELD_EXTRA="$RESTIC_REPOSITORY" '
-                  'bm_shielded restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
+                  'bm_shielded restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" ${BM_PARENT:+--parent "$BM_PARENT"} "${TAGS[@]}" "${EXCL[@]}" '
                   '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        ' + ('${BM_VIEW_NS:+nsenter -t "$BM_VIEW_NS" -m --} ' if job.get("snap_view") else '') +
@@ -329,6 +389,21 @@ notify() {{   # notify TITLE COLOR [DETAIL] [REPORT]: your backupmanager sends i
     bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C" "${{4:-}}"
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
+bm_last_snap() {{   # the newest snapshot of this destination's plan (its host and tags), or nothing
+    command -v python3 >/dev/null 2>&1 || return 0
+    restic "${{FLAGS[@]}}" snapshots --no-lock --host "$HOST" ${{FIRST_TAG:+--tag "$FIRST_TAG"}} --json 2>/dev/null |
+        python3 -I -c 'import json,sys
+import re, datetime
+def t(x):
+    m = re.match(r"(.*?)(\\.\\d+)?(Z|[+-]\\d\\d:\\d\\d)$", x.get("time", ""))
+    try:
+        return datetime.datetime.fromisoformat(m.group(1) + ((m.group(2) or "") + "000000")[:7] * bool(m.group(2)) + m.group(3).replace("Z", "+00:00"))
+    except Exception:
+        return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+s = json.load(sys.stdin) or []
+s.sort(key=t)   # (by the moment itself: Backrest wrote UTC times, this computer its own offset)
+print(s[-1]["id"] if s else "")' 2>/dev/null
+}}
 repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
     case "$RESTIC_REPOSITORY" in *://*@*) echo "${{RESTIC_REPOSITORY%%://*}}://${{RESTIC_REPOSITORY#*@}}" ;;
                                  *) echo "$RESTIC_REPOSITORY" ;; esac
@@ -364,7 +439,7 @@ if [ "$1" = "--inner" ]; then
     use_dest "${{3:-0}}"
     NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this computer's files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${{PATHS[@]}}")
     while IFS= read -r M; do echo "    left out (a system / temporary filesystem, an automount point or someone's own FUSE mount): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_inner_skip "${{PATHS[@]}}")
-    exec restic "${{FLAGS[@]}}" $BM_RESTIC_FLAGS backup $2 --host "$HOST" "${{TAGS[@]}}" "${{EXCL[@]}}" "${{NETX[@]}}" "${{BFLAGS[@]}}" "${{PATHS[@]}}"
+    exec restic "${{FLAGS[@]}}" $BM_RESTIC_FLAGS backup $2 --host "$HOST" ${{BM_PARENT:+--parent "$BM_PARENT"}} "${{TAGS[@]}}" "${{EXCL[@]}}" "${{NETX[@]}}" "${{BFLAGS[@]}}" "${{PATHS[@]}}"
 fi
 
 use_dest "${{BM_DEST:-0}}"
@@ -410,6 +485,9 @@ for D in $(seq 0 $((NDEST - 1))); do
     fi
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
     DLOG="$RES.d$D"
+    # (continue from the plan's newest snapshot: with a folder added, restic's own pick — same folders — finds none
+    # and would read everything again; this way only the new folder is read)
+    export BM_PARENT; BM_PARENT=$(bm_last_snap)
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}

@@ -11,7 +11,7 @@ reach, and a laptop gets left on a train. None of that is rare. What decides whe
 ten years of photos is one question: **is there a recent copy you can actually get back?**
 
 Most people mean to set that up properly and never quite do, because it's fiddly, and because a backup that silently
-stopped working looks exactly like one that works. backupmanager exists to close that gap.
+stopped working looks exactly like one that works. backupmanager exists to close that gap. Why I built it: [About the author](#about-the-author).
 
 ## Ten reasons to use it
 
@@ -285,6 +285,44 @@ Made by the demo mode (`./backupmanager.py --screenshots`): a made-up home serve
 ![The Setup Doctor: problems found, each with its fix](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/16-setup-doctor.svg)
 
 More: **[every screen, large, in the gallery](https://github.com/sudoicezen/backupmanager/tree/screenshots#backupmanager-screenshots)**.
+
+## About the author
+
+I built backupmanager for two reasons: so that people new to Linux have an easy, safe way to make backups, and so
+that the more complicated backups can be done more easily and safely too.
+
+It started with my own needs. I used Backrest for my restic backups, and I wasn't sure how long it would keep being
+maintained. I didn't want my backups to depend on that. Moving away meant writing yet more scripts, next to the ones
+I already had for backups and syncs that don't use restic. Worse, Backrest runs in a Docker container, so the folders
+it backs up have different paths inside the container than on the computer itself. Turning those backups into plain
+local ones, without starting over, was a daunting job, and I doubt I'm the only one set up that way.
+
+I also help with support for Immich, an open-source photo app, and I kept seeing the same question from new users on
+Reddit: how do I do proper 3-2-1 backups? I got tired of answering it over and over.
+
+Linux already has powerful commands and tools built in, and trusted programs like restic add more. Together they make
+excellent backup scripts. For someone new, though, it's a lot at once: writing the script, the command line, knowing
+the tools, putting every file and setting in the right place, and then running it all from a cron job or a systemd
+service. I knew there had to be a way to build a program that does that work for people, so others could benefit from
+what I'd learned.
+
+I'm not a programmer. I can write a decent script, not much more. So I turned to Claude, Anthropic's AI, which wrote
+the code while I set the direction. It wasn't always smooth. Some problems were page layouts; others came from what I
+didn't know about every Linux command and what the tools underneath can really do. I also had to learn how to work
+with AI: give it guide wires, a structure and an outline of what I wanted, and a rule that every part of the project
+gets researched first.
+
+What I asked for above all:
+- **Guide people.** Take what the user wants and walk them through setting up their backups.
+- **Use what Linux offers.** Every suitable tool, for the most flexibility, but above all backups that are safe,
+  reliable and stable, and that you can be sure to get back.
+- **Plain scripts.** Ones you can read and run yourself, even after backupmanager is removed. It's built to make
+  itself unnecessary.
+- **An easy way back.** A simple, guided way to get your files back, down to a single script that rebuilds a whole
+  computer.
+
+The result is a pretty decent piece of software. If it saves you from losing something that matters, it has done its
+job.
 
 ## Changelog
 

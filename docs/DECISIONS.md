@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A plan backed up from a ZFS snapshot stays a root plan (decided 2026-12-15)](#a-plan-backed-up-from-a-zfs-snapshot-stays-a-root-plan-decided-2026-12-15)
 - [Job scripts stay self-contained: no shared script library (decided 2026-12-15)](#job-scripts-stay-self-contained-no-shared-script-library-decided-2026-12-15)
 - [Coding practices: what the research changed, and what it didn't (decided 2026-12-15)](#coding-practices-what-the-research-changed-and-what-it-didnt-decided-2026-12-15)
 - [Logs rotate, kept copies have fixed rules, root's files are judged by root (decided 2026-12-15)](#logs-rotate-kept-copies-have-fixed-rules-roots-files-are-judged-by-root-decided-2026-12-15)
@@ -80,6 +81,14 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A plan backed up from a ZFS snapshot stays a root plan (decided 2026-12-15)
+
+A read-only permissions check (as the user, nothing changed) of a real imported plan found it almost ready to run as
+the user: one root-only cache folder and a root-owned dump folder in the way. But the plan has 📸 (back up from a ZFS
+snapshot) on, which only root can do: it's what keeps a photo library and the database dump taken just before it
+from the same moment. The owner chose to leave it as a root plan. What it means: Convert keeps refusing 📸 plans (no
+change); for such a plan, staying root is the safer default — the snapshot outweighs not needing root.
 
 ## Job scripts stay self-contained: no shared script library (decided 2026-12-15)
 

@@ -338,6 +338,27 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.254
+
+**Add-ons have their own versions.** A fix to an add-on (Docker / Podman, firewall, WireGuard, the monitors, the disk
+tools…) now ships as that add-on's new version — not as a new backupmanager.
+- **⬆ Check for Updates** lists add-on updates separately ("🧩 Docker/Podman 2 → 3", with what's new) and **🧩 Update
+  Add-ons** takes them; they're used from the next start.
+- **Every add-on file is still checked before it's used:** the version this backupmanager was released with (built
+  in — offline and first installs), or a newer one checked against the add-on list in the repository and, when you
+  trust a signing key (🔏 Signed Updates), against the signed checksums. One that needs a newer backupmanager isn't
+  offered. How it works: [docs/ADDONS.md](docs/ADDONS.md).
+- **GitHub:** every version is published as a pre-release; milestones become full releases (the repo's "Latest
+  release").
+- Made safe before release (an independent review): an add-on list next to the script counts only in a real git
+  checkout whose folder, list and add-on files are yours alone — a backupmanager.py downloaded into a shared folder
+  like /tmp can never be made to load another account's add-on code; an add-on changed together with a new app
+  version is never offered to older apps (it may use what's new); odd values in a list never crash the start-up.
+- The security check's note on an unencrypted rclone.conf no longer suggests encrypting it stops programs running as
+  you: with the password stored for jobs that run on their own, it doesn't — it protects copies that leave the
+  computer.
+- Tests: the guide's new app test no longer needs restic installed (it failed only on CI's Python-version runs).
+
 ### 2026.12.10.253
 
 **🚀 Set Up a Backup can back up an app, a database or a virtual machine** — not only folders. "What should be backed
@@ -406,32 +427,6 @@ Recovery Scorecard counts the restore as proven from day one. "Just run the firs
   installed.
 - **Nothing changes for jobs you already have:** a Borg, Kopia or tar job keeps its plugin on, its page, its
   schedule, editing, restores and drills. Their scripts never needed this app to run.
-
-### 2026.12.10.249
-
-**📐 Storage limits you set, and a daily size check.**
-- **Your own limit for cloud storage** (🛟 Recovery Scorecard › 💾 When Do the Destinations Fill Up? › 📐 Set a
-  storage limit): pay-per-use storage — Backblaze B2, S3, Wasabi — has no size of its own, so nothing could say it was
-  filling up. Set the most you want to store in a bucket (or an rclone remote, or another computer): the space left is
-  your limit minus what your backups there measure, all of them together. Sizes are in the provider's units (2 TB =
-  2,000 GB).
-- **Warned, never stopped:** 3 weeks before it's reached, at 90 % and when it's over — once each, again only after it
-  went back down. Backups keep running; to make the provider itself stop charging more, set its own cap too (Backblaze:
-  Caps & Alerts). The check after you save a new job, the weekly summary and the monthly report count the limit too.
-- **Sizes are measured every day** by the daily health check (it now runs when a limit is set, too): your restic and
-  Kopia repositories (a read of their index — on B2 a few cheap requests, never a listing of the bucket), tar archives
-  on a local disk, and the folders each backup copies (30 s at most each). The window shows what each backup copies
-  next to what its backup holds. Borg repositories and root's plans are still measured only with 📏 (Borg would hold
-  a lock a running backup waits for; root's need your password). The measuring reads without a lock (a running
-  backup's clean-up never waits for it), never asks for a password (an encrypted rclone config uses its stored one),
-  gives each repository 5 minutes at most, runs after the day's other alerts, and writes only a file of its own
-  (`measured.json`) — never your settings, so nothing you change in the app meanwhile is undone.
-- Repositories several jobs share (Backrest plans often do) are counted once; a limit alert that couldn't be sent
-  (no network after a boot) is tried again the next day.
-- Tests: the lint check installs on Python 3.10 too (.248's CI failed there only: the pyflakes it pinned needs 3.11).
-- **🚀 Set Up a Backup, first page:** the extra-folder box now says what it does — "You can also choose another folder
-  here — it's added to what you picked above, or backed up on its own if you untick everything above" (it read like
-  you could only pick one way).
 <!-- recent-changes:end -->
 
 ## License

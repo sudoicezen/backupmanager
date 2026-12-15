@@ -214,8 +214,10 @@ def sec_checks(state: dict) -> list[dict]:
                     "It holds the logins to your cloud accounts.", "Make it private (chmod 600)", f"chmod:{rc}")
             if not rc.read_text(errors="replace").startswith("# Encrypted rclone configuration"):
                 add("ℹ️", "", None, "rclone.conf is stored unencrypted",
-                    "Malware that copies it gets your cloud logins. Encrypting it means scheduled jobs need the "
-                    "password from somewhere (RCLONE_PASSWORD_COMMAND), so weigh it up.",
+                    "Encrypting it protects copies that leave this computer (a disk taken out, a copy sent "
+                    "somewhere). It doesn't keep it from anything running as you: jobs that run on their own need its "
+                    "password stored here, which anything running as you can read too. What matters most here: "
+                    "only you can read it (checked above).",
                     "How to encrypt it (optional)", "guide-rclone")
     except OSError:
         pass

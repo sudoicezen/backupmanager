@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.253"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.254"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -20148,6 +20148,85 @@ MODULE_INDEX: dict[str, dict] = {
                         "never a download while it runs."},
 }
 NS_LOADED: set[str] = set()      # namespace modules that are loaded (their functions and page methods exist)
+# Add-ons have their own versions (the owner, 2026-12-14): a fix to an add-on ships as that add-on's new version, not
+# a new backupmanager. The fingerprints above are this version's BASELINE (what it was released with — trusted like
+# the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
+# A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
+# took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 2, "docker": 1, "podman": 1, "vmlab": 1, "wireguard": 1, "firewall": 1, "sharing": 1, "backrestimport": 1, "disktools": 1, "remotehealth": 1, "uptime": 1}
+ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
+ADDON_INDEX_NAME = "modules/index.json"
+
+
+def set_addon_accepted(state: dict) -> None:
+    """The add-on updates you took, from the settings — any older than this version's own are dropped (a newer
+    backupmanager brings them itself)."""
+    ADDON_ACCEPTED.clear()
+    for mid, a in (state.get("addon_updates") or {}).items():
+        try:
+            ver = int(a.get("version") or 0) if isinstance(a, dict) else 0
+        except (TypeError, ValueError):
+            ver = 0
+        if mid in MODULE_INDEX and ver > MODULE_BASE_VERSIONS.get(mid, 0):
+            ADDON_ACCEPTED[mid] = {"version": ver, "sha256": str(a.get("sha256") or "")}
+
+
+def _yours_alone(p: Path) -> bool:
+    """Owned by you (or root) and writable by nobody else — what a file others could change can never be. Writable by
+    its group only when that's your own private group with nobody else in it (Ubuntu's default for your files)."""
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    if st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o002:
+        return False
+    if st.st_mode & 0o020:
+        try:
+            import grp
+            g = grp.getgrgid(st.st_gid)
+            import pwd
+            me = pwd.getpwuid(os.getuid()).pw_name
+        except (KeyError, ImportError):
+            return False
+        return st.st_gid == os.getgid() and set(g.gr_mem) <= {me}
+    return True
+
+
+def _local_addon_index(folder: Path) -> dict:
+    """modules/index.json next to the script — only in a real git checkout (a .git beside its modules/), and only
+    when the folder and the list are yours alone (the review of .254: a script downloaded into /tmp must never let
+    another account plant /tmp/modules/index.json and choose which add-on code runs). Never the downloaded modules
+    folder's."""
+    try:
+        folder = folder.resolve()
+        if folder == MODULES_DIR.resolve() or not (folder.parent / ".git").exists():
+            return {}
+        if not (_yours_alone(folder) and _yours_alone(folder / "index.json")):
+            return {}
+        d = json.loads((folder / "index.json").read_text())
+        mods = d.get("modules") if isinstance(d, dict) else None
+        return {k: v for k, v in mods.items() if isinstance(v, dict)} if isinstance(mods, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def module_accepts(mid: str, sha: str, folder: Path | None = None) -> int | None:
+    """The add-on version this file is (its SHA-256) if it may be loaded here, else None."""
+    if sha == MODULE_INDEX[mid]["sha256"]:
+        return MODULE_BASE_VERSIONS.get(mid, 1)
+    a = ADDON_ACCEPTED.get(mid)
+    if a and a["sha256"] == sha:
+        return a["version"]
+    if folder is not None:
+        e = _local_addon_index(folder).get(MODULE_INDEX[mid]["file"]) or {}
+        try:
+            ver = int(e.get("version") or 0)
+        except (TypeError, ValueError):
+            ver = 0
+        if e.get("sha256") == sha and ver >= MODULE_BASE_VERSIONS.get(mid, 1) and \
+                _yours_alone(folder / MODULE_INDEX[mid]["file"]):
+            return ver
+    return None
 
 
 def _sha256_bytes(b: bytes) -> str:
@@ -20164,12 +20243,12 @@ def module_candidates(mid: str) -> list[Path]:
 
 
 def module_file(mid: str) -> tuple[Path | None, str]:
-    """(verified file, problem). Only a file whose SHA-256 matches this version's fingerprint counts."""
+    """(verified file, problem). Only a file whose SHA-256 is one this version accepts counts (module_accepts)."""
     seen_bad = ""
     for c in module_candidates(mid):
         try:
             if c.is_file():
-                if _sha256_bytes(c.read_bytes()) == MODULE_INDEX[mid]["sha256"]:
+                if module_accepts(mid, _sha256_bytes(c.read_bytes()), c.parent) is not None:
                     return c, ""
                 seen_bad = f"{c} doesn't match this version of backupmanager (update both together)"
         except OSError:
@@ -20189,8 +20268,8 @@ def module_keep_copy(mid: str) -> None:
         tmp = dest.with_name(dest.name + ".part")
         tmp.write_bytes(f.read_bytes())
         if _sha256_bytes(tmp.read_bytes()) != MODULE_INDEX[mid]["sha256"]:
-            tmp.unlink()
-            return
+            tmp.unlink()        # (the copy the timers run: only this version's own — an add-on update is taken
+            return              # into ~/.config/backupmanager/modules by ⬆ Check for Updates itself)
         os.replace(tmp, dest)
     except OSError:
         pass
@@ -20198,6 +20277,7 @@ def module_keep_copy(mid: str) -> None:
 
 def module_state(state: dict, mid: str) -> str:
     """enabled · installed (present & verified, off) · mismatch · available."""
+    set_addon_accepted(state)
     f, bad = module_file(mid)
     if f and mid in state.get("modules_enabled", []):
         return "enabled"
@@ -20252,6 +20332,60 @@ def download_module(mid: str) -> tuple[bool, str]:
     return True, f"{info['file']} ({human_size(len(data))}, sha256 {_sha256_bytes(data)[:16]}…)"
 
 
+def _version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or "")))
+
+
+def addon_updates(state: dict, signers: list[str]) -> tuple[list[dict], str]:
+    """Newer versions of the add-ons you have, from the repository's modules/index.json: [{id, title, file, version,
+    have, sha256, notes}], and a problem ("" = none). Only ones this backupmanager is new enough for."""
+    set_addon_accepted(state)
+    ref = _update_ref()
+    try:
+        raw = _fetch_raw(ref, ADDON_INDEX_NAME)
+        idx = json.loads(raw)
+    except Exception as e:  # noqa: BLE001
+        return [], f"couldn't read the add-on list: {e}"
+    if signers:   # (with 🔏 signed updates: the list itself must be in the signed checksums of the same commit)
+        verdict, why = verify_release(raw, ADDON_INDEX_NAME, signers, ref)
+        if verdict != "signed":
+            return [], f"the add-on list isn't signed by a key you trust — no add-on updates offered ({why})"
+    out = []
+    for mid, info in MODULE_INDEX.items():
+        e = (idx.get("modules") or {}).get(info["file"]) or {}
+        f, _bad = module_file(mid)
+        if not f or not e.get("sha256") or not re.fullmatch(r"[0-9a-f]{64}", str(e["sha256"])):
+            continue
+        have = module_accepts(mid, _sha256_bytes(f.read_bytes()), f.parent) or 0
+        if int(e.get("version") or 0) <= have:
+            continue
+        if _version_tuple(e.get("core_min", "")) > _version_tuple(APP_VERSION):
+            continue        # (needs a newer backupmanager: it comes with that update)
+        out.append({"id": mid, "title": info["title"], "file": info["file"], "version": int(e["version"]),
+                    "have": have, "sha256": e["sha256"], "notes": str(e.get("notes") or "")[:400], "ref": ref})
+    return out, ""
+
+
+def install_addon_update(state: dict, u: dict, signers: list[str]) -> tuple[bool, str]:
+    """Download one add-on update, check it against the list's fingerprint (and the signed checksums when you trust
+    a key), keep it in ~/.config/backupmanager/modules and remember you took it. Loaded at the next start."""
+    data, err = fetch_module_bytes(u["file"], u["sha256"])
+    if data is None:
+        return False, err
+    if signers:
+        verdict, why = verify_release(data, f"modules/{u['file']}", signers, u.get("ref"))
+        if verdict != "signed":
+            return False, why
+    MODULES_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MODULES_DIR / (u["file"] + ".part")
+    tmp.write_bytes(data)
+    tmp.chmod(0o644)
+    os.replace(tmp, MODULES_DIR / u["file"])
+    state.setdefault("addon_updates", {})[u["id"]] = {"version": u["version"], "sha256": u["sha256"]}
+    ADDON_ACCEPTED[u["id"]] = {"version": int(u["version"]), "sha256": u["sha256"]}   # (only this one: never resets the rest)
+    return True, f"{u['title']} {u['have']} → {u['version']}"
+
+
 def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
     """After a self-update: bring every plugin file that's installed (in MODULES_DIR, or a modules/ folder next to
     the script) up to the fingerprints the NEW version expects. Returns notes for the update report."""
@@ -20284,7 +20418,7 @@ def load_module(mid: str):
     if not f:
         raise RuntimeError(bad or f"module {mid} isn't installed")
     data = f.read_bytes()
-    if _sha256_bytes(data) != MODULE_INDEX[mid]["sha256"]:
+    if module_accepts(mid, _sha256_bytes(data), f.parent) is None:
         raise RuntimeError(f"{f} changed since it was checked")
     import types
     mod = types.ModuleType(f"backupmanager_module_{mid}")
@@ -20310,7 +20444,7 @@ def load_namespace_module(mid: str) -> tuple[bool, str]:
     if not f:
         return False, bad or f"the {MODULE_INDEX[mid]['title']} module isn't installed"
     data = f.read_bytes()
-    if _sha256_bytes(data) != MODULE_INDEX[mid]["sha256"]:
+    if module_accepts(mid, _sha256_bytes(data), f.parent) is None:
         return False, f"{f} changed since it was checked"
     try:
         exec(compile(data, str(f), "exec"), globals())
@@ -20326,6 +20460,7 @@ def ns_module_of_plugin(pid: str) -> str:
 
 def load_namespace_modules(state: dict, also: tuple[str, ...] = ()) -> list[str]:
     """At start-up: load the namespace modules that are turned on (or asked for). Returns problems."""
+    set_addon_accepted(state)      # (add-on updates you took: accepted before anything is loaded)
     probs = []
     for mid, info in MODULE_INDEX.items():
         if info.get("kind") != "namespace" or mid in NS_LOADED:
@@ -27265,7 +27400,7 @@ def uptime_timer_file_ok() -> tuple[bool, str]:
     only finds the file in MODULES_DIR (a modules/ folder next to a checkout doesn't count for it)."""
     f = MODULES_DIR / MODULE_INDEX["uptime"]["file"]
     try:
-        if _sha256_bytes(f.read_bytes()) == MODULE_INDEX["uptime"]["sha256"]:
+        if module_accepts("uptime", _sha256_bytes(f.read_bytes()), MODULES_DIR) is not None:   # (an add-on update too)
             return True, ""
         return False, f"{f} doesn't match this version of backupmanager"
     except OSError:
@@ -37107,8 +37242,10 @@ def sec_checks(state: dict) -> list[dict]:
                     "It holds the logins to your cloud accounts.", "Make it private (chmod 600)", f"chmod:{rc}")
             if not rc.read_text(errors="replace").startswith("# Encrypted rclone configuration"):
                 add("ℹ️", "", None, "rclone.conf is stored unencrypted",
-                    "Malware that copies it gets your cloud logins. Encrypting it means scheduled jobs need the "
-                    "password from somewhere (RCLONE_PASSWORD_COMMAND), so weigh it up.",
+                    "Encrypting it protects copies that leave this computer (a disk taken out, a copy sent "
+                    "somewhere). It doesn't keep it from anything running as you: jobs that run on their own need its "
+                    "password stored here, which anything running as you can read too. What matters most here: "
+                    "only you can read it (checked above).",
                     "How to encrypt it (optional)", "guide-rclone")
     except OSError:
         pass
@@ -56876,6 +57013,7 @@ class BackupManagerApp(App):
             with Horizontal(classes="toolbar"):
                 yield Button("🔄 Check Now", variant="primary", id="btn-upd-check")
                 yield Button("⬇ Download & Install", variant="success", id="btn-upd-install", disabled=True)
+                yield Button("🧩 Update Add-ons", variant="success", id="btn-upd-addons", disabled=True)
                 yield Button("Skip This Version", id="btn-upd-skip", disabled=True)
                 yield Button("🔏 Signed Updates…", id="btn-upd-signing")
                 yield Button("📌 `backupmanager` Command…", id="btn-upd-central")
@@ -56903,6 +57041,12 @@ class BackupManagerApp(App):
             line += f"\n[bold green]Version {info['latest']} is available.[/bold green]"
         elif info.get("latest"):
             line += f"\n[green]You're up to date[/green] (GitHub has {info['latest']})."
+        adds = info.get("addons") or []
+        if adds:   # (add-ons have their own versions: updated without a new backupmanager)
+            line += "\n[bold green]🧩 Add-on updates:[/bold green] " + ", ".join(
+                f"{a['title']} {a['have']} → {a['version']}" for a in adds)
+        elif info.get("addons_err"):
+            line += f"\n[dim]Add-ons: {info['addons_err']}[/dim]"
         path = running_script_path()
         if (path.parent / ".git").exists():
             line += f"\n[dim]{path.parent} is a git checkout — 'git pull' there works too.[/dim]"
@@ -56919,7 +57063,14 @@ class BackupManagerApp(App):
         inst.disabled = not newer
         inst.label = f"⬇ Download & Install {info['latest']}" if newer else "⬇ Download & Install (no update found)"
         self.query_one("#btn-upd-skip", Button).disabled = not newer
+        adds = info.get("addons") or []
+        ab = self.query_one("#btn-upd-addons", Button)
+        ab.disabled = not adds
+        ab.label = f"🧩 Update Add-ons ({len(adds)})" if adds else "🧩 Update Add-ons"
         text = info.get("changelog") or ("" if not newer else "(No changelog entry found for this version.)")
+        if adds:
+            text = "\n".join(f"🧩 {a['title']} {a['version']}: {a['notes'] or '(no notes)'}" for a in adds) + \
+                ("\n\n" + text if text else "")
         self.query_one("#upd-changelog", TextArea).load_text(text)
 
     def _maybe_auto_check_updates(self) -> None:
@@ -56932,6 +57083,10 @@ class BackupManagerApp(App):
     @work(thread=True, exclusive=True, group="update-check")
     def _update_check_worker(self, manual: bool) -> None:
         info = check_for_update()
+        try:     # (add-ons: their own versions — newer ones this backupmanager accepts)
+            info["addons"], info["addons_err"] = addon_updates(self.state, release_signers(self.state))
+        except Exception as e:  # noqa: BLE001
+            info["addons"], info["addons_err"] = [], str(e)
         self.call_from_thread(self._update_checked, info, manual)
 
     def _update_checked(self, info: dict, manual: bool) -> None:
@@ -56942,7 +57097,10 @@ class BackupManagerApp(App):
             save_state(self.state)
         btn = self.query_one("#btn-update-available", Button)
         show = info.get("newer") and (manual or info.get("latest") != self.state.get("update_skip"))
-        if show:
+        if not show and info.get("addons"):
+            btn.label = f"🧩 {len(info['addons'])} add-on update(s)"
+            btn.remove_class("hidden")
+        elif show:
             btn.label = f"⬆ Update {info['latest']}"
             btn.remove_class("hidden")
             if not manual:
@@ -56961,6 +57119,49 @@ class BackupManagerApp(App):
                 self.set_status(f"⬆ Version {info['latest']} is available.")
             else:
                 self.set_status(f"✅ You're up to date ({APP_VERSION}).")
+
+    def _addons_update(self) -> None:
+        adds = (getattr(self, "update_info", None) or {}).get("addons") or []
+        if not adds:
+            self.set_status("No add-on updates found — 🔄 Check Now first.")
+            return
+        text = "\n".join(f"🧩 {a['title']}: {a['have']} → {a['version']}\n   {a['notes'] or '(no notes)'}"
+                         for a in adds)
+
+        def go() -> None:
+            def work() -> None:
+                signers = release_signers(self.state)
+                done, bad, got = [], [], set()
+                scratch: dict = {}          # (the settings are changed on the screen's thread, below)
+                for a in adds:
+                    ok, msg = install_addon_update(scratch, a, signers)
+                    if ok:
+                        done.append(msg)
+                        got.add(a["id"])
+                    else:
+                        bad.append(f"{a['title']}: {msg}")
+
+                def record() -> None:
+                    self.state.setdefault("addon_updates", {}).update(scratch.get("addon_updates") or {})
+                    set_addon_accepted(self.state)
+                    save_state(self.state)
+                    info = getattr(self, "update_info", None) or {}
+                    info["addons"] = [a for a in adds if a["id"] not in got]
+                    if not info["addons"] and not info.get("newer"):
+                        self.query_one("#btn-update-available", Button).add_class("hidden")
+                self.call_from_thread(record)
+                if done:
+                    log_activity("Update", "Add-ons updated: " + ", ".join(done))
+                self.call_from_thread(self._result, "🧩 Add-on updates", not bad, (
+                    ("✅ " + "\n✅ ".join(done) + "\n\nRestart backupmanager to use them (⟳ in the top bar, or quit and "
+                     "start it again). Scheduled checks pick them up at their next run." if done else "") +
+                    ("\n\n⚠️ " + "\n⚠️ ".join(bad) if bad else "")).strip())
+                self.call_from_thread(self.refresh_updates_page)
+            self.run_worker(work, thread=True, group="addon-update")
+        self._confirm("🧩 Update add-ons?", text + "\n\nEach is checked against its fingerprint in the add-on list"
+                      + (" and the signed checksums" if release_signers(self.state) else "") + " before it's kept. "
+                      "Your settings and jobs aren't touched; jobs that run on their own never needed them.",
+                      "Update", go, variant="primary")
 
     def _watch_script_file(self) -> None:
         """Every 30 s: has backupmanager.py been replaced by a newer version while this one runs? A running
@@ -57015,6 +57216,8 @@ class BackupManagerApp(App):
             save_state(self.state)
             self.query_one("#btn-update-available", Button).add_class("hidden")
             self.set_status(f"Skipping {info.get('latest')} — you'll be told about the next version after it.")
+        elif bid == "btn-upd-addons":
+            self._addons_update()
         elif bid == "btn-upd-signing":
             self._update_signing()
         elif bid == "btn-upd-uninstall":

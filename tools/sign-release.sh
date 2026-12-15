@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 KEY="${1:-$HOME/.ssh/id_ed25519}"
 [[ -r "$KEY" ]] || { echo "No private key at $KEY — pass the path as the first argument." >&2; exit 1; }
-sha256sum backupmanager.py modules/*.py > SHA256SUMS
+sha256sum backupmanager.py modules/*.py modules/index.json > SHA256SUMS   # (index.json: the add-on list the app checks)
 rm -f SHA256SUMS.sig
 ssh-keygen -Y sign -f "$KEY" -n backupmanager-release SHA256SUMS
 echo

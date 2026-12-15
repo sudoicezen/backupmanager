@@ -1,0 +1,60 @@
+{
+ "_about": "Each add-on's version (bump it when its file changes \u2014 tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
+ "modules": {
+  "container_common": {
+   "version": 2,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "docker": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "podman": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "vmlab": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "wireguard": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "firewall": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "sharing": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "backrestimport": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "disktools": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "remotehealth": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "uptime": {
+   "version": 1,
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  }
+ }
+}

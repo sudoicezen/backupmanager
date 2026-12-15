@@ -3554,7 +3554,7 @@ def test_vmlab_is_a_built_module(tmp_path):
     root = BM.Path(BM.__file__).parent
     assert subprocess.run([sys.executable, str(root / "tools" / "build.py"), "--check"]).returncode == 0
     data = (root / "modules" / "vmlab.py").read_bytes()
-    assert BM.MODULE_INDEX["vmlab"]["sha256"] == hashlib.sha256(data).hexdigest()
+    assert BM.module_accepts("vmlab", hashlib.sha256(data).hexdigest(), root / "modules") is not None   # (its baseline, or a newer add-on version listed next to it)
     core = (root / "backupmanager.py").read_text()
     assert "def dr_stage(" not in core and "def dr_stage(" in data.decode()     # really moved out
     assert BM.MODULE_INDEX["vmlab"]["plugins"] == ["rehearsal"]                 # (the practice lab: retired, .242)
@@ -3623,7 +3623,7 @@ async def test_wireguard_is_a_built_module(bm):
     import hashlib
     root = bm.Path(bm.__file__).parent
     data = (root / "modules" / "wireguard.py").read_bytes()
-    assert bm.MODULE_INDEX["wireguard"]["sha256"] == hashlib.sha256(data).hexdigest()
+    assert bm.module_accepts("wireguard", hashlib.sha256(data).hexdigest(), root / "modules") is not None   # (its baseline, or a newer add-on version listed next to it)
     core = (root / "backupmanager.py").read_text()
     assert "def wg_find_existing(" not in core and "def _handle_wg_button(" not in core
     assert "def _quiet_out(" in core                                   # used by the ZFS page too
@@ -3654,7 +3654,7 @@ async def test_firewall_is_a_built_module(bm):
     import hashlib
     root = bm.Path(bm.__file__).parent
     data = (root / "modules" / "firewall.py").read_bytes()
-    assert bm.MODULE_INDEX["firewall"]["sha256"] == hashlib.sha256(data).hexdigest()
+    assert bm.module_accepts("firewall", hashlib.sha256(data).hexdigest(), root / "modules") is not None   # (its baseline, or a newer add-on version listed next to it)
     core = (root / "backupmanager.py").read_text()
     for gone in ("def firewall_report(", "def fw_revert_arm(", "def _handle_fw_button(", "def _ufw_add("):
         assert gone not in core, gone
@@ -3698,7 +3698,7 @@ async def test_sharing_is_a_built_module(bm):
     import hashlib
     root = bm.Path(bm.__file__).parent
     data = (root / "modules" / "sharing.py").read_bytes()
-    assert bm.MODULE_INDEX["sharing"]["sha256"] == hashlib.sha256(data).hexdigest()
+    assert bm.module_accepts("sharing", hashlib.sha256(data).hexdigest(), root / "modules") is not None   # (its baseline, or a newer add-on version listed next to it)
     core = (root / "backupmanager.py").read_text()
     for gone in ("def smb_share_section(", "def share_firewall_steps(", "def _smb_wizard(", "def _nfs_review("):
         assert gone not in core, gone
@@ -10879,6 +10879,8 @@ def test_guide_presets_for_an_app_a_database_and_a_vm(monkeypatch, tmp_path):
 
 
 async def test_guide_walks_an_app_to_where(bm, monkeypatch, tmp_path):
+    real_which = bm.shutil.which      # (CI's Python-version runs have no restic: never the install prompt here)
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: real_which(n, *a, **k) or f"/usr/bin/{n}")
     stack = tmp_path / "web"
     stack.mkdir()
     monkeypatch.setattr(bm, "dr_host_stacks", lambda: [{"name": "web", "file": str(stack / "compose.yaml"),

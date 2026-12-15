@@ -21,7 +21,9 @@ methods of BackupManagerApp, so they start indented. In a built module they sit 
 methods are copied onto BackupManagerApp when the module loads.
 """
 import hashlib
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -95,6 +97,80 @@ def fix_fingerprints(index_src: str, module_texts: dict[str, str]) -> str:
     return re.sub(r'"file": "([A-Za-z0-9_.-]+\.py)",(\s*)"sha256": "[0-9a-f]{64}"', repl, index_src)
 
 
+# --- add-ons have their own versions (2026-12-14): MODULE_INDEX's fingerprints are the BASELINE an app version was
+# released with — refreshed only when APP_VERSION changes; an add-on changed in between ships as its own new version,
+# listed in modules/index.json (generated here from modules/versions.json + the files' fingerprints)
+VERSIONS = MODULES / "versions.json"
+ADDON_INDEX = MODULES / "index.json"
+
+
+def app_version() -> str:
+    m = re.search(r'^APP_VERSION = "([0-9.]+)"', read("lib/00_header_bootstrap.py"), re.M)
+    return m.group(1) if m else ""
+
+
+def module_shas(module_texts: dict[str, str], index_src: str) -> dict[str, str]:
+    """file → its current SHA-256 (built ones from their new text)."""
+    out = {}
+    for file in re.findall(r'"file": "([A-Za-z0-9_.-]+\.py)"', index_src):
+        stem = file[:-3]
+        data = module_texts[stem].encode("utf-8") if stem in module_texts else \
+            (MODULES / file).read_bytes() if (MODULES / file).is_file() else None
+        if data is not None:
+            out[file] = hashlib.sha256(data).hexdigest()
+    return out
+
+
+def addon_index(module_texts: dict[str, str], index_src: str) -> tuple[str, str, list[str]]:
+    """(the INDEX piece — baseline refreshed only on a new APP_VERSION, modules/index.json's text, problems)."""
+    ver = app_version()
+    vers = json.loads(VERSIONS.read_text())["modules"] if VERSIONS.is_file() else {}
+    # (compared with the LAST COMMITTED list, not the working copy: building twice while working on an unpushed
+    # version mustn't make its version climb — the review of .254)
+    try:
+        committed = subprocess.run(["git", "show", "HEAD:modules/index.json"], cwd=ROOT, capture_output=True,
+                                   text=True, timeout=30)
+        old = json.loads(committed.stdout) if committed.returncode == 0 and committed.stdout.strip() else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        old = {}
+    if not old and ADDON_INDEX.is_file():
+        old = json.loads(ADDON_INDEX.read_text())
+    shas = module_shas(module_texts, index_src)
+    ids = dict(re.findall(r'"([a-z_]+)": \{"title": "[^"]*", "file": "([A-Za-z0-9_.-]+\.py)"', index_src))
+    file_id = {f: i for i, f in ids.items()}
+    new_core = old.get("core") != ver
+    problems = []
+    if new_core:     # (a new app version: it pins every add-on as it is now, and their versions)
+        index_src = fix_fingerprints(index_src, module_texts)
+        base = {i: int(vers.get(i, {}).get("version", 1)) for i in ids}
+        index_src = re.sub(r"MODULE_BASE_VERSIONS: dict\[str, int\] = \{[^}]*\}",
+                           "MODULE_BASE_VERSIONS: dict[str, int] = " + json.dumps(base), index_src)
+    base_sha = dict(re.findall(r'"file": "([A-Za-z0-9_.-]+\.py)",\s*"sha256": "([0-9a-f]{64})"', index_src))
+    m = re.search(r"MODULE_BASE_VERSIONS: dict\[str, int\] = (\{[^}]*\})", index_src)
+    base_ver = json.loads(m.group(1)) if m else {}
+    entries = {}
+    for file, sha in sorted(shas.items()):
+        mid = file_id.get(file, file[:-3])
+        v = vers.get(mid) or {}
+        version = int(v.get("version", 1))
+        prev = (old.get("modules") or {}).get(file) or {}
+        if sha != base_sha.get(file) and version <= int(base_ver.get(mid, 1)):
+            problems.append(f"modules/{file} changed since backupmanager {old.get('core') or ver} — raise its version "
+                            f"in modules/versions.json (now {version}) and say what's new in its notes")
+        elif prev and prev.get("sha256") != sha and int(prev.get("version", 0)) == version:
+            problems.append(f"modules/{file} changed again — raise its version in modules/versions.json (now {version})")
+        core_min = str(v.get("core_min", ver))
+        # (changed in the same build as a new app version: it may use what's new in the app — never offered to an
+        # older one. The review of .254: a stale core_min crashed older apps with a NameError)
+        if new_core and prev and prev.get("sha256") != sha:
+            core_min = ver
+        entries[file] = {"id": mid, "version": version, "sha256": sha, "core_min": core_min,
+                         "notes": str(v.get("notes", ""))}
+    text = json.dumps({"format": 1, "core": ver if new_core else old.get("core", ver), "modules": entries},
+                      indent=1, ensure_ascii=False) + "\n"
+    return index_src, text, problems
+
+
 def readme_text() -> str | None:
     """README.md with its "newest releases" filled in from CHANGELOG.md (older installs read their update notes
     from the README's changelog section, so it keeps the newest ones)."""
@@ -117,9 +193,14 @@ def outputs() -> tuple[dict[Path, str], dict[str, str]]:
     """Every built file's text, and the fingerprint pieces with up-to-date fingerprints."""
     secs = sections()
     mods = {name: module_text(name, pieces) for name, pieces in secs.items() if name != MAIN}
-    fixed = {p: fix_fingerprints(read(p), mods) for p in FINGERPRINT_PIECES if (SRC / p).is_file()}
+    fixed = {p: fix_fingerprints(read(p), mods) for p in FINGERPRINT_PIECES
+             if (SRC / p).is_file() and p != INDEX_PIECE}
+    idx_src, idx_json, problems = addon_index(mods, read(INDEX_PIECE))
+    if problems:
+        raise SystemExit("❌ " + "\n❌ ".join(problems))
+    fixed[INDEX_PIECE] = idx_src
     main = "".join(fixed.get(p) or read(p) for p, _ in secs[MAIN])
-    files = {TARGET: main}
+    files = {TARGET: main, ADDON_INDEX: idx_json}
     files.update({MODULES / f"{name}.py": text for name, text in mods.items()})
     rd = readme_text()
     if rd is not None:

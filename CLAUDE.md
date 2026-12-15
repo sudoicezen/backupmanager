@@ -74,6 +74,11 @@ to run or restore their backups.
 3. Add a changelog entry at the top of `CHANGELOG.md` (`### YYYY.MM.DD.N`), plain language; for a tough call,
    say why. `tools/build.py` copies the newest 5 into the README (older installs read their update notes
    there); `--check` fails if they differ.
+   **Batch app versions** (the owner, 2026-12-14): a finished feature or a day's fixes per version, not one per fix —
+   every version tag becomes a GitHub pre-release (CI), and GitHub tells release watchers about each.
+   **An add-on-only change is not an app release:** raise its `version` (+ `notes`) in `modules/versions.json`, a line
+   in `modules/CHANGES.md`, build (writes `modules/index.json`; the app file stays the same), test, commit, push — no
+   APP_VERSION, no tag. See docs/ADDONS.md.
 4. `python3 tools/build.py`, run the tests, commit, then tag the release commit
    (`git tag -a vYYYY.MM.DD.N -m "Release YYYY.MM.DD.N"`) and push both (`git push && git push origin vYYYY.MM.DD.N`);
    check CI went green. Every release since the first has a `v…` tag (backfilled 2026-12-10; a version number used

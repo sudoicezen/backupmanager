@@ -1,0 +1,83 @@
+{
+ "format": 1,
+ "core": "2026.12.10.254",
+ "modules": {
+  "backrestimport.py": {
+   "id": "backrestimport",
+   "version": 1,
+   "sha256": "e978b1d5a669a3ba1c4187fe251bf23b9ae38d62841efad656afc4cd4b6e9f4b",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "container_common.py": {
+   "id": "container_common",
+   "version": 2,
+   "sha256": "430d87b23efc8dcb54591989a3cb64a605534e08aa6d04785c80bfd695c3ba2c",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "disktools.py": {
+   "id": "disktools",
+   "version": 1,
+   "sha256": "827720c5b12f0450395575ebec8eac51a4caacbee38fa6ef1807b7b5ececeb1b",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "docker.py": {
+   "id": "docker",
+   "version": 1,
+   "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "firewall.py": {
+   "id": "firewall",
+   "version": 1,
+   "sha256": "2f85eb7e8f0c8ffd01ed7ef05fe5e2f386909699c09e07cf5c1dcfea550cdbf5",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "podman.py": {
+   "id": "podman",
+   "version": 1,
+   "sha256": "a3f89eb17970047f120fa16b94689a2dd60035baf576927dafd9c24b05283e72",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "remotehealth.py": {
+   "id": "remotehealth",
+   "version": 1,
+   "sha256": "b4636326e792e6a55e97789a9bdab0631f47d3d9f6365a2cac7ec5baab53768c",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "sharing.py": {
+   "id": "sharing",
+   "version": 1,
+   "sha256": "76a7bb9d1e2ae82a9191f3299e289c8ebec1e604e3b0c5b2ac4ef51017a7223b",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "uptime.py": {
+   "id": "uptime",
+   "version": 1,
+   "sha256": "3ae05dd0fd0e6c09b324176e63238d1057bf49a25c5d2a6e44e1a51037e00b4e",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "vmlab.py": {
+   "id": "vmlab",
+   "version": 1,
+   "sha256": "289662457177752f6dc953934395d4241640444fe11c78a7bc88eb76aa8c6777",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  },
+  "wireguard.py": {
+   "id": "wireguard",
+   "version": 1,
+   "sha256": "e24953db5a1d4d923b7223f99acef4f034984ea785125166b8c136b055ba1f9e",
+   "core_min": "2026.12.10.254",
+   "notes": ""
+  }
+ }
+}

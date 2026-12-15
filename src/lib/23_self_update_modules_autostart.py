@@ -98,6 +98,85 @@ MODULE_INDEX: dict[str, dict] = {
                         "never a download while it runs."},
 }
 NS_LOADED: set[str] = set()      # namespace modules that are loaded (their functions and page methods exist)
+# Add-ons have their own versions (the owner, 2026-12-14): a fix to an add-on ships as that add-on's new version, not
+# a new backupmanager. The fingerprints above are this version's BASELINE (what it was released with — trusted like
+# the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
+# A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
+# took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 2, "docker": 1, "podman": 1, "vmlab": 1, "wireguard": 1, "firewall": 1, "sharing": 1, "backrestimport": 1, "disktools": 1, "remotehealth": 1, "uptime": 1}
+ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
+ADDON_INDEX_NAME = "modules/index.json"
+
+
+def set_addon_accepted(state: dict) -> None:
+    """The add-on updates you took, from the settings — any older than this version's own are dropped (a newer
+    backupmanager brings them itself)."""
+    ADDON_ACCEPTED.clear()
+    for mid, a in (state.get("addon_updates") or {}).items():
+        try:
+            ver = int(a.get("version") or 0) if isinstance(a, dict) else 0
+        except (TypeError, ValueError):
+            ver = 0
+        if mid in MODULE_INDEX and ver > MODULE_BASE_VERSIONS.get(mid, 0):
+            ADDON_ACCEPTED[mid] = {"version": ver, "sha256": str(a.get("sha256") or "")}
+
+
+def _yours_alone(p: Path) -> bool:
+    """Owned by you (or root) and writable by nobody else — what a file others could change can never be. Writable by
+    its group only when that's your own private group with nobody else in it (Ubuntu's default for your files)."""
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    if st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o002:
+        return False
+    if st.st_mode & 0o020:
+        try:
+            import grp
+            g = grp.getgrgid(st.st_gid)
+            import pwd
+            me = pwd.getpwuid(os.getuid()).pw_name
+        except (KeyError, ImportError):
+            return False
+        return st.st_gid == os.getgid() and set(g.gr_mem) <= {me}
+    return True
+
+
+def _local_addon_index(folder: Path) -> dict:
+    """modules/index.json next to the script — only in a real git checkout (a .git beside its modules/), and only
+    when the folder and the list are yours alone (the review of .254: a script downloaded into /tmp must never let
+    another account plant /tmp/modules/index.json and choose which add-on code runs). Never the downloaded modules
+    folder's."""
+    try:
+        folder = folder.resolve()
+        if folder == MODULES_DIR.resolve() or not (folder.parent / ".git").exists():
+            return {}
+        if not (_yours_alone(folder) and _yours_alone(folder / "index.json")):
+            return {}
+        d = json.loads((folder / "index.json").read_text())
+        mods = d.get("modules") if isinstance(d, dict) else None
+        return {k: v for k, v in mods.items() if isinstance(v, dict)} if isinstance(mods, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def module_accepts(mid: str, sha: str, folder: Path | None = None) -> int | None:
+    """The add-on version this file is (its SHA-256) if it may be loaded here, else None."""
+    if sha == MODULE_INDEX[mid]["sha256"]:
+        return MODULE_BASE_VERSIONS.get(mid, 1)
+    a = ADDON_ACCEPTED.get(mid)
+    if a and a["sha256"] == sha:
+        return a["version"]
+    if folder is not None:
+        e = _local_addon_index(folder).get(MODULE_INDEX[mid]["file"]) or {}
+        try:
+            ver = int(e.get("version") or 0)
+        except (TypeError, ValueError):
+            ver = 0
+        if e.get("sha256") == sha and ver >= MODULE_BASE_VERSIONS.get(mid, 1) and \
+                _yours_alone(folder / MODULE_INDEX[mid]["file"]):
+            return ver
+    return None
 
 
 def _sha256_bytes(b: bytes) -> str:
@@ -114,12 +193,12 @@ def module_candidates(mid: str) -> list[Path]:
 
 
 def module_file(mid: str) -> tuple[Path | None, str]:
-    """(verified file, problem). Only a file whose SHA-256 matches this version's fingerprint counts."""
+    """(verified file, problem). Only a file whose SHA-256 is one this version accepts counts (module_accepts)."""
     seen_bad = ""
     for c in module_candidates(mid):
         try:
             if c.is_file():
-                if _sha256_bytes(c.read_bytes()) == MODULE_INDEX[mid]["sha256"]:
+                if module_accepts(mid, _sha256_bytes(c.read_bytes()), c.parent) is not None:
                     return c, ""
                 seen_bad = f"{c} doesn't match this version of backupmanager (update both together)"
         except OSError:
@@ -139,8 +218,8 @@ def module_keep_copy(mid: str) -> None:
         tmp = dest.with_name(dest.name + ".part")
         tmp.write_bytes(f.read_bytes())
         if _sha256_bytes(tmp.read_bytes()) != MODULE_INDEX[mid]["sha256"]:
-            tmp.unlink()
-            return
+            tmp.unlink()        # (the copy the timers run: only this version's own — an add-on update is taken
+            return              # into ~/.config/backupmanager/modules by ⬆ Check for Updates itself)
         os.replace(tmp, dest)
     except OSError:
         pass
@@ -148,6 +227,7 @@ def module_keep_copy(mid: str) -> None:
 
 def module_state(state: dict, mid: str) -> str:
     """enabled · installed (present & verified, off) · mismatch · available."""
+    set_addon_accepted(state)
     f, bad = module_file(mid)
     if f and mid in state.get("modules_enabled", []):
         return "enabled"
@@ -202,6 +282,60 @@ def download_module(mid: str) -> tuple[bool, str]:
     return True, f"{info['file']} ({human_size(len(data))}, sha256 {_sha256_bytes(data)[:16]}…)"
 
 
+def _version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or "")))
+
+
+def addon_updates(state: dict, signers: list[str]) -> tuple[list[dict], str]:
+    """Newer versions of the add-ons you have, from the repository's modules/index.json: [{id, title, file, version,
+    have, sha256, notes}], and a problem ("" = none). Only ones this backupmanager is new enough for."""
+    set_addon_accepted(state)
+    ref = _update_ref()
+    try:
+        raw = _fetch_raw(ref, ADDON_INDEX_NAME)
+        idx = json.loads(raw)
+    except Exception as e:  # noqa: BLE001
+        return [], f"couldn't read the add-on list: {e}"
+    if signers:   # (with 🔏 signed updates: the list itself must be in the signed checksums of the same commit)
+        verdict, why = verify_release(raw, ADDON_INDEX_NAME, signers, ref)
+        if verdict != "signed":
+            return [], f"the add-on list isn't signed by a key you trust — no add-on updates offered ({why})"
+    out = []
+    for mid, info in MODULE_INDEX.items():
+        e = (idx.get("modules") or {}).get(info["file"]) or {}
+        f, _bad = module_file(mid)
+        if not f or not e.get("sha256") or not re.fullmatch(r"[0-9a-f]{64}", str(e["sha256"])):
+            continue
+        have = module_accepts(mid, _sha256_bytes(f.read_bytes()), f.parent) or 0
+        if int(e.get("version") or 0) <= have:
+            continue
+        if _version_tuple(e.get("core_min", "")) > _version_tuple(APP_VERSION):
+            continue        # (needs a newer backupmanager: it comes with that update)
+        out.append({"id": mid, "title": info["title"], "file": info["file"], "version": int(e["version"]),
+                    "have": have, "sha256": e["sha256"], "notes": str(e.get("notes") or "")[:400], "ref": ref})
+    return out, ""
+
+
+def install_addon_update(state: dict, u: dict, signers: list[str]) -> tuple[bool, str]:
+    """Download one add-on update, check it against the list's fingerprint (and the signed checksums when you trust
+    a key), keep it in ~/.config/backupmanager/modules and remember you took it. Loaded at the next start."""
+    data, err = fetch_module_bytes(u["file"], u["sha256"])
+    if data is None:
+        return False, err
+    if signers:
+        verdict, why = verify_release(data, f"modules/{u['file']}", signers, u.get("ref"))
+        if verdict != "signed":
+            return False, why
+    MODULES_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MODULES_DIR / (u["file"] + ".part")
+    tmp.write_bytes(data)
+    tmp.chmod(0o644)
+    os.replace(tmp, MODULES_DIR / u["file"])
+    state.setdefault("addon_updates", {})[u["id"]] = {"version": u["version"], "sha256": u["sha256"]}
+    ADDON_ACCEPTED[u["id"]] = {"version": int(u["version"]), "sha256": u["sha256"]}   # (only this one: never resets the rest)
+    return True, f"{u['title']} {u['have']} → {u['version']}"
+
+
 def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
     """After a self-update: bring every plugin file that's installed (in MODULES_DIR, or a modules/ folder next to
     the script) up to the fingerprints the NEW version expects. Returns notes for the update report."""
@@ -234,7 +368,7 @@ def load_module(mid: str):
     if not f:
         raise RuntimeError(bad or f"module {mid} isn't installed")
     data = f.read_bytes()
-    if _sha256_bytes(data) != MODULE_INDEX[mid]["sha256"]:
+    if module_accepts(mid, _sha256_bytes(data), f.parent) is None:
         raise RuntimeError(f"{f} changed since it was checked")
     import types
     mod = types.ModuleType(f"backupmanager_module_{mid}")
@@ -260,7 +394,7 @@ def load_namespace_module(mid: str) -> tuple[bool, str]:
     if not f:
         return False, bad or f"the {MODULE_INDEX[mid]['title']} module isn't installed"
     data = f.read_bytes()
-    if _sha256_bytes(data) != MODULE_INDEX[mid]["sha256"]:
+    if module_accepts(mid, _sha256_bytes(data), f.parent) is None:
         return False, f"{f} changed since it was checked"
     try:
         exec(compile(data, str(f), "exec"), globals())
@@ -276,6 +410,7 @@ def ns_module_of_plugin(pid: str) -> str:
 
 def load_namespace_modules(state: dict, also: tuple[str, ...] = ()) -> list[str]:
     """At start-up: load the namespace modules that are turned on (or asked for). Returns problems."""
+    set_addon_accepted(state)      # (add-on updates you took: accepted before anything is loaded)
     probs = []
     for mid, info in MODULE_INDEX.items():
         if info.get("kind") != "namespace" or mid in NS_LOADED:

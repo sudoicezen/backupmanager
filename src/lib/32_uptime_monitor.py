@@ -25,7 +25,7 @@ def uptime_timer_file_ok() -> tuple[bool, str]:
     only finds the file in MODULES_DIR (a modules/ folder next to a checkout doesn't count for it)."""
     f = MODULES_DIR / MODULE_INDEX["uptime"]["file"]
     try:
-        if _sha256_bytes(f.read_bytes()) == MODULE_INDEX["uptime"]["sha256"]:
+        if module_accepts("uptime", _sha256_bytes(f.read_bytes()), MODULES_DIR) is not None:   # (an add-on update too)
             return True, ""
         return False, f"{f} doesn't match this version of backupmanager"
     except OSError:

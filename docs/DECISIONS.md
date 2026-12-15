@@ -8,6 +8,8 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Add-ons have their own versions; every app version a pre-release; fewer, batched app versions (decided 2026-12-14)](#add-ons-have-their-own-versions-every-app-version-a-pre-release-fewer-batched-app-versions-decided-2026-12-14)
+- [Drive encryption stays as it is (decided 2026-12-14)](#drive-encryption-stays-as-it-is-decided-2026-12-14)
 - [The first-backup guide backs up apps, databases and VMs too (decided 2026-12-14)](#the-first-backup-guide-backs-up-apps-databases-and-vms-too-decided-2026-12-14)
 - [Syncs show their progress like backups (decided 2026-12-14)](#syncs-show-their-progress-like-backups-decided-2026-12-14)
 - [The first-backup guide starts with the tool (decided 2026-12-14)](#the-first-backup-guide-starts-with-the-tool-decided-2026-12-14)
@@ -70,6 +72,48 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Add-ons have their own versions; every app version a pre-release; fewer, batched app versions (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.254.
+
+The owner: "the main body of the app changes when the core of it is changed but the plugins get their own version
+history", and to slow down releases on GitHub — "a single version release like before but label those as
+pre-releases".
+
+- **Why every add-on change used to mean an app release:** the app pins each add-on's SHA-256 — the trust anchor (an
+  add-on runs with your rights; some do root steps through sudo). Those pins are now the **baseline** a version was
+  released with, refreshed by `tools/build.py` only when `APP_VERSION` changes.
+- **Newer add-ons need the same protection:** a newer one is accepted only from the repository's `modules/index.json`
+  (version, SHA-256, the oldest app it works with) when you take it in ⬆ Check for Updates — and with a trusted
+  signing key, only if the index and the file are in the signed `SHA256SUMS` of the same commit. A checkout's own
+  index next to the script counts like the script itself; the downloaded modules folder's never does.
+- **Compatibility:** built add-ons run inside the main script and call its functions, so each version names the
+  oldest app it works with (`core_min`); one needing a newer app isn't offered.
+- **The build guards it:** an add-on whose file changed without a raised version in `modules/versions.json` stops the
+  build.
+- **GitHub:** CI publishes every version tag as a pre-release; milestones are promoted to full releases
+  (`tools/milestone-release.py`). Checked: GitHub notifies release watchers about pre-releases too — so app versions
+  are **batched** (a finished feature or a day's fixes, not one per fix), and add-on fixes make no release at all.
+- **Cost:** combinations — the tests run the newest app with the newest add-ons; an add-on's `core_min` must be
+  honest.
+
+## Drive encryption stays as it is (decided 2026-12-14)
+
+The owner asked whether the storage pages should offer disk encryption. What exists: the disk-tools add-on's guided
+layout makes an encrypted (LUKS2) data disk; the Disks page unlocks one and backs up its header; new ZFS pools can use
+ZFS encryption. Proposed and **declined by the owner** ("let it be"): LUKS in the core Format, unlock-at-boot for
+an encrypted backup drive (a key file + crypttab `nofail`), and a security-check note for plain copies (syncs, tar) on
+an unencrypted removable drive. Never proposed: encrypting the system disk in place (an install-time choice).
+
+Why it can wait: restic, Borg and Kopia backups are encrypted already — a stolen drive of them shows nothing; only
+mirror / two-way syncs and plain tar archives on a drive are readable. Look at this again if someone asks for
+offsite drive rotation with syncs.
+
+Also from the question before it (rclone config passwords): the security check's note on an unencrypted rclone.conf
+said "Malware that copies it gets your cloud logins", as if encrypting stopped that. With the password stored for
+jobs that run on their own, it doesn't — reworded: encryption protects copies that leave the computer; being readable
+only by you is what matters on it.
 
 ## The first-backup guide backs up apps, databases and VMs too (decided 2026-12-14)
 

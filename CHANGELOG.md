@@ -4,6 +4,27 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.254
+
+**Add-ons have their own versions.** A fix to an add-on (Docker / Podman, firewall, WireGuard, the monitors, the disk
+tools…) now ships as that add-on's new version — not as a new backupmanager.
+- **⬆ Check for Updates** lists add-on updates separately ("🧩 Docker/Podman 2 → 3", with what's new) and **🧩 Update
+  Add-ons** takes them; they're used from the next start.
+- **Every add-on file is still checked before it's used:** the version this backupmanager was released with (built
+  in — offline and first installs), or a newer one checked against the add-on list in the repository and, when you
+  trust a signing key (🔏 Signed Updates), against the signed checksums. One that needs a newer backupmanager isn't
+  offered. How it works: [docs/ADDONS.md](docs/ADDONS.md).
+- **GitHub:** every version is published as a pre-release; milestones become full releases (the repo's "Latest
+  release").
+- Made safe before release (an independent review): an add-on list next to the script counts only in a real git
+  checkout whose folder, list and add-on files are yours alone — a backupmanager.py downloaded into a shared folder
+  like /tmp can never be made to load another account's add-on code; an add-on changed together with a new app
+  version is never offered to older apps (it may use what's new); odd values in a list never crash the start-up.
+- The security check's note on an unencrypted rclone.conf no longer suggests encrypting it stops programs running as
+  you: with the password stored for jobs that run on their own, it doesn't — it protects copies that leave the
+  computer.
+- Tests: the guide's new app test no longer needs restic installed (it failed only on CI's Python-version runs).
+
 ### 2026.12.10.253
 
 **🚀 Set Up a Backup can back up an app, a database or a virtual machine** — not only folders. "What should be backed

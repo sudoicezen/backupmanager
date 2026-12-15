@@ -13,3 +13,4 @@ CLAUDE.local.md
 *.part
 *.before-restore-*
 .milestone-notes.md
+.milestone-asset/

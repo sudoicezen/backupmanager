@@ -24,10 +24,12 @@ def entries() -> list[tuple[str, str]]:
 
 
 def last_release() -> str:
-    out = subprocess.run(["gh", "release", "list", "--limit", "1", "--json", "tagName"], capture_output=True,
-                         text=True, cwd=ROOT)
+    """The newest FULL release (a milestone) — pre-releases don't count."""
+    out = subprocess.run(["gh", "release", "list", "--limit", "100", "--json", "tagName,isPrerelease"],
+                         capture_output=True, text=True, cwd=ROOT)
     rows = json.loads(out.stdout or "[]") if out.returncode == 0 else []
-    return rows[0]["tagName"].lstrip("v") if rows else ""
+    full = [r for r in rows if not r.get("isPrerelease")]
+    return full[0]["tagName"].lstrip("v") if full else ""
 
 
 def main() -> int:
@@ -67,11 +69,29 @@ def main() -> int:
         return 0
     notes_file = ROOT / ".milestone-notes.md"
     notes_file.write_text(notes)
+    # (the script exactly as it was at that tag — never the working copy, which may already be a later version)
+    asset_dir = ROOT / ".milestone-asset"
+    asset_dir.mkdir(exist_ok=True)
+    asset = asset_dir / "backupmanager.py"
+    shown = subprocess.run(["git", "show", f"{tag}:backupmanager.py"], cwd=ROOT, capture_output=True)
+    if shown.returncode != 0:
+        notes_file.unlink(missing_ok=True)
+        asset_dir.rmdir()
+        print(f"Couldn't read backupmanager.py at {tag}.")
+        return 1
+    asset.write_bytes(shown.stdout)
+    exists = subprocess.run(["gh", "release", "view", tag], cwd=ROOT, capture_output=True).returncode == 0
     try:
-        r = subprocess.run(["gh", "release", "create", tag, str(ROOT / "backupmanager.py"), "--title", title,
-                            "--notes-file", str(notes_file), "--verify-tag", "--latest"], cwd=ROOT)
+        if exists:   # (CI made it a pre-release when the tag was pushed: promoted to a full release)
+            r = subprocess.run(["gh", "release", "edit", tag, "--prerelease=false", "--latest", "--title", title,
+                                "--notes-file", str(notes_file)], cwd=ROOT)
+        else:
+            r = subprocess.run(["gh", "release", "create", tag, str(asset), "--title", title,
+                                "--notes-file", str(notes_file), "--verify-tag", "--latest"], cwd=ROOT)
     finally:
         notes_file.unlink(missing_ok=True)
+        asset.unlink(missing_ok=True)
+        asset_dir.rmdir()
     return r.returncode
 
 

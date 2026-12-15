@@ -10,6 +10,7 @@
             with Horizontal(classes="toolbar"):
                 yield Button("🔄 Check Now", variant="primary", id="btn-upd-check")
                 yield Button("⬇ Download & Install", variant="success", id="btn-upd-install", disabled=True)
+                yield Button("🧩 Update Add-ons", variant="success", id="btn-upd-addons", disabled=True)
                 yield Button("Skip This Version", id="btn-upd-skip", disabled=True)
                 yield Button("🔏 Signed Updates…", id="btn-upd-signing")
                 yield Button("📌 `backupmanager` Command…", id="btn-upd-central")
@@ -37,6 +38,12 @@
             line += f"\n[bold green]Version {info['latest']} is available.[/bold green]"
         elif info.get("latest"):
             line += f"\n[green]You're up to date[/green] (GitHub has {info['latest']})."
+        adds = info.get("addons") or []
+        if adds:   # (add-ons have their own versions: updated without a new backupmanager)
+            line += "\n[bold green]🧩 Add-on updates:[/bold green] " + ", ".join(
+                f"{a['title']} {a['have']} → {a['version']}" for a in adds)
+        elif info.get("addons_err"):
+            line += f"\n[dim]Add-ons: {info['addons_err']}[/dim]"
         path = running_script_path()
         if (path.parent / ".git").exists():
             line += f"\n[dim]{path.parent} is a git checkout — 'git pull' there works too.[/dim]"
@@ -53,7 +60,14 @@
         inst.disabled = not newer
         inst.label = f"⬇ Download & Install {info['latest']}" if newer else "⬇ Download & Install (no update found)"
         self.query_one("#btn-upd-skip", Button).disabled = not newer
+        adds = info.get("addons") or []
+        ab = self.query_one("#btn-upd-addons", Button)
+        ab.disabled = not adds
+        ab.label = f"🧩 Update Add-ons ({len(adds)})" if adds else "🧩 Update Add-ons"
         text = info.get("changelog") or ("" if not newer else "(No changelog entry found for this version.)")
+        if adds:
+            text = "\n".join(f"🧩 {a['title']} {a['version']}: {a['notes'] or '(no notes)'}" for a in adds) + \
+                ("\n\n" + text if text else "")
         self.query_one("#upd-changelog", TextArea).load_text(text)
 
     def _maybe_auto_check_updates(self) -> None:
@@ -66,6 +80,10 @@
     @work(thread=True, exclusive=True, group="update-check")
     def _update_check_worker(self, manual: bool) -> None:
         info = check_for_update()
+        try:     # (add-ons: their own versions — newer ones this backupmanager accepts)
+            info["addons"], info["addons_err"] = addon_updates(self.state, release_signers(self.state))
+        except Exception as e:  # noqa: BLE001
+            info["addons"], info["addons_err"] = [], str(e)
         self.call_from_thread(self._update_checked, info, manual)
 
     def _update_checked(self, info: dict, manual: bool) -> None:
@@ -76,7 +94,10 @@
             save_state(self.state)
         btn = self.query_one("#btn-update-available", Button)
         show = info.get("newer") and (manual or info.get("latest") != self.state.get("update_skip"))
-        if show:
+        if not show and info.get("addons"):
+            btn.label = f"🧩 {len(info['addons'])} add-on update(s)"
+            btn.remove_class("hidden")
+        elif show:
             btn.label = f"⬆ Update {info['latest']}"
             btn.remove_class("hidden")
             if not manual:
@@ -95,6 +116,49 @@
                 self.set_status(f"⬆ Version {info['latest']} is available.")
             else:
                 self.set_status(f"✅ You're up to date ({APP_VERSION}).")
+
+    def _addons_update(self) -> None:
+        adds = (getattr(self, "update_info", None) or {}).get("addons") or []
+        if not adds:
+            self.set_status("No add-on updates found — 🔄 Check Now first.")
+            return
+        text = "\n".join(f"🧩 {a['title']}: {a['have']} → {a['version']}\n   {a['notes'] or '(no notes)'}"
+                         for a in adds)
+
+        def go() -> None:
+            def work() -> None:
+                signers = release_signers(self.state)
+                done, bad, got = [], [], set()
+                scratch: dict = {}          # (the settings are changed on the screen's thread, below)
+                for a in adds:
+                    ok, msg = install_addon_update(scratch, a, signers)
+                    if ok:
+                        done.append(msg)
+                        got.add(a["id"])
+                    else:
+                        bad.append(f"{a['title']}: {msg}")
+
+                def record() -> None:
+                    self.state.setdefault("addon_updates", {}).update(scratch.get("addon_updates") or {})
+                    set_addon_accepted(self.state)
+                    save_state(self.state)
+                    info = getattr(self, "update_info", None) or {}
+                    info["addons"] = [a for a in adds if a["id"] not in got]
+                    if not info["addons"] and not info.get("newer"):
+                        self.query_one("#btn-update-available", Button).add_class("hidden")
+                self.call_from_thread(record)
+                if done:
+                    log_activity("Update", "Add-ons updated: " + ", ".join(done))
+                self.call_from_thread(self._result, "🧩 Add-on updates", not bad, (
+                    ("✅ " + "\n✅ ".join(done) + "\n\nRestart backupmanager to use them (⟳ in the top bar, or quit and "
+                     "start it again). Scheduled checks pick them up at their next run." if done else "") +
+                    ("\n\n⚠️ " + "\n⚠️ ".join(bad) if bad else "")).strip())
+                self.call_from_thread(self.refresh_updates_page)
+            self.run_worker(work, thread=True, group="addon-update")
+        self._confirm("🧩 Update add-ons?", text + "\n\nEach is checked against its fingerprint in the add-on list"
+                      + (" and the signed checksums" if release_signers(self.state) else "") + " before it's kept. "
+                      "Your settings and jobs aren't touched; jobs that run on their own never needed them.",
+                      "Update", go, variant="primary")
 
     def _watch_script_file(self) -> None:
         """Every 30 s: has backupmanager.py been replaced by a newer version while this one runs? A running
@@ -149,6 +213,8 @@
             save_state(self.state)
             self.query_one("#btn-update-available", Button).add_class("hidden")
             self.set_status(f"Skipping {info.get('latest')} — you'll be told about the next version after it.")
+        elif bid == "btn-upd-addons":
+            self._addons_update()
         elif bid == "btn-upd-signing":
             self._update_signing()
         elif bid == "btn-upd-uninstall":

@@ -4,6 +4,21 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.250
+
+**🚀 Set Up a Backup ends with proof.** Its last step's first choice is now "▶ Run the first backup now and prove it
+works": the backup runs with its progress window, then 3 of its files are restored into a temporary folder and
+compared with yours. "✅ Your backup works" lists them; a failed backup or restore says so plainly — a backup you
+can't restore from doesn't protect anything yet. The result is the same drill log 🧪 Restore Drill writes, so the 🛟
+Recovery Scorecard counts the restore as proven from day one. "Just run the first backup" is still there.
+
+**Restic is the backup tool for new jobs** (the owner's choice: every safety feature was being built four times).
+- 🚀 Set Up a Backup offers restic. Borg, Kopia and plain tar archives are now 🧩 Plugins › **📦 More backup tools**:
+  offered in the guide only when their plugin is on, and no longer switched on just because the program is
+  installed.
+- **Nothing changes for jobs you already have:** a Borg, Kopia or tar job keeps its plugin on, its page, its
+  schedule, editing, restores and drills. Their scripts never needed this app to run.
+
 ### 2026.12.10.249
 
 **📐 Storage limits you set, and a daily size check.**

@@ -4,6 +4,7 @@ rclone (local folders). The other tests mostly check what the scripts say — th
 
 Nothing here touches the real system: HOME is the throw-away one conftest.py made, every repository and folder is
 inside it, and the app's own calls to systemctl are replaced (the scripts are run by hand, as their timers would)."""
+import asyncio
 import os
 import shutil
 import subprocess
@@ -2276,3 +2277,61 @@ def test_tar_job_watchdog_stops_a_stuck_step(home, tmp_path):
     assert p.returncode != 0 and took < 150, (took, p.stdout[-800:])
     assert "no progress for 1 minutes" in log and "a step was stopped" in log, log[-1500:]
     assert "destination full" not in log                       # (not blamed on the destination)
+
+
+async def test_first_backup_guide_runs_it_and_proves_it(home, monkeypatch):
+    """The owner, 2026-12-14: the first-backup guide ends with proof — the first backup runs, then a few of its files
+    are restored into a temporary folder and compared with yours; the result is the drill log the Scorecard reads."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    tmp_path, src, pw = home
+    (src / "c.txt").write_text("third file\n")
+    job = _job(tmp_path, src, pw, repo=str(tmp_path / "repo"))
+    st = BM.load_state()
+    st["restic_jobs"] = [job]
+    BM.save_state(st)
+    BM.generate_restic_backup_files(job, st)
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        app.state["restic_jobs"] = [job]
+
+        async def backup(title, cmd, env, log_dir, slug, restic, job_key=""):
+            r = await asyncio.to_thread(_run, Path(cmd[0]))
+            return r.returncode, r.stdout
+        monkeypatch.setattr(app, "_run_backup_with_progress", backup)
+        shown = []
+        monkeypatch.setattr(app, "_menu_fns", lambda title, items: shown.append(title))
+        monkeypatch.setattr(app, "_result", lambda title, ok, text: shown.append(f"{title}\n{text}"))
+        app._firstrun_run_and_prove(job, "home")
+        for _ in range(600):
+            await pilot.pause(0.1)
+            if shown:
+                break
+    assert shown and shown[0].startswith("✅ Your backup works."), shown
+    assert "3 of its files were restored" in shown[0]
+    assert BM.last_drill_result("restic", job).endswith("✅ 3 restored")
+
+
+async def test_first_backup_guide_failed_backup_is_said_not_proven(home, monkeypatch):
+    tmp_path, src, pw = home
+    job = _job(tmp_path, src, pw, repo=str(tmp_path / "repo"))
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: f"/usr/bin/{n}")
+        monkeypatch.setattr(BM, "generate_restic_backup_files", lambda *a, **k: None)
+
+        async def backup(*a, **k):
+            return 1, "Fatal: unable to open repository"
+        monkeypatch.setattr(app, "_run_backup_with_progress", backup)
+        drills = []
+        monkeypatch.setattr(BM, "run_restore_drill", lambda *a, **k: drills.append(a) or 0)
+        shown = []
+        monkeypatch.setattr(app, "_result", lambda title, ok, text: shown.append((ok, text)))
+        app._firstrun_run_and_prove(job, "home")
+        for _ in range(50):
+            await pilot.pause(0.1)
+            if shown:
+                break
+    assert shown and shown[0][0] is False and "didn't finish (exit 1)" in shown[0][1] and drills == []

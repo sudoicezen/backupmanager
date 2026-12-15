@@ -479,7 +479,8 @@
     # 4. which tool
     def _fb_engine(self) -> None:
         d = self._fb["dest"]
-        engines = fb_engines(d["kind"], d.get("has_borg", True))
+        more = set(self.state.get("plugins_enabled") or []) & set(MORE_ENGINES)
+        engines = fb_engines(d["kind"], d.get("has_borg", True), more)
         if (self._fb.get("preset") or {}).get("excludes"):
             # (a plugin's left-out folders are full paths: restic and borg take them; kopia's and tar's rules don't)
             engines = [e for e in engines if e in ("restic", "borg")] or engines
@@ -487,7 +488,9 @@
         opts = [(FB_ENGINE_LABEL[e] + ("  — not installed yet (offered next)" if e in missing else ""), e)
                 for e in engines]
         note = ("[dim]Borg isn't offered: it isn't installed on that computer (restic and Kopia need nothing "
-                "there).[/dim]" if d["kind"] == "ssh" and not d.get("has_borg", True) else "")
+                "there).[/dim]" if d["kind"] == "ssh" and not d.get("has_borg", True) and "borg" in more else
+                "[dim]Borg, Kopia and plain tar archives are in 🧩 Plugins › 📦 More backup tools, for people who "
+                "already use them.[/dim]" if not more else "")
         fields = [{"kind": "select", "id": "engine", "label": "Choose one:", "options": opts,
                    "value": self._fb.get("engine") if self._fb.get("engine") in engines else engines[0]},
                   {"kind": "text", "value": "\n".join(f"• {FB_ENGINE_LABEL[e]}" for e in engines) +
@@ -728,12 +731,66 @@
     def _firstrun_next(self, job: dict, name: str, engine: str = "restic") -> None:
         run = (lambda: self.run_restic_action_worker(job, mode="backup")) if engine == "restic" else \
             (lambda: self.run_engine_script_worker(engine, job, "backup"))
-        self._menu_fns(f"✅ '{name}' is set up", [
-            ("▶ Run the first backup now (then it runs on its schedule)", run),
+        first = [("▶ Run the first backup now and prove it works — then a few files are restored from it and "
+                  "compared with yours (recommended)", lambda: self._firstrun_run_and_prove(job, name))] \
+            if engine == "restic" else []
+        self._menu_fns(f"✅ '{name}' is set up", first + [
+            ("▶ Run the first backup now (then it runs on its schedule)" if not first else
+             "▶ Just run the first backup now (no restore test)", run),
             ("🛟 Show my Recovery Scorecard (what else to protect)", lambda: self._switch_to_view("view-recovery")),
             ("🧾 Print the Disaster-Recovery Sheet (how to get it all back — never the password)",
              self._firstrun_dr_sheet),
             ("Later", lambda: None)])
+
+    @work(group="restic-action")
+    async def _firstrun_run_and_prove(self, job: dict, name: str) -> None:
+        """The first backup, then the proof (the owner, 2026-12-14): a few of its files restored into a temporary
+        folder and compared with yours — "Am I protected?" answered on day one. Written to the drill log the
+        Scorecard reads, so the restore counts as proven."""
+        if not shutil.which("restic"):
+            self.check_utility_dependencies("view-restic", silent_if_ok=False)
+            return
+        script = SCRIPTS_DIR / f"restic-backup-{name}.sh"
+        if not script.exists():
+            generate_restic_backup_files(job, self.state)
+        self.set_status(f"⏳ First backup of '{name}'…")
+        rc, _out = await self._run_backup_with_progress(
+            f"💾 First backup — {name}", [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
+            RESTIC_LOGS_DIR, name, restic=True, job_key=f"restic:{name}")
+        self.refresh_all()
+        if rc not in (0, 3):
+            self._result("🚀 First backup", False, f"The first backup of '{name}' didn't finish (exit {rc}) — the "
+                         "progress window and 📜 Logs say why. Nothing was restored. Fix it, then ▶ run it again from "
+                         "the job's menu (its ⋯ › 🧪 Restore Drill proves it afterwards).")
+            return
+        self.set_status(f"🧪 Proving '{name}': restoring a few files from it and comparing them with yours…")
+        lines: list[str] = []
+        try:
+            code = await asyncio.to_thread(run_restore_drill, "restic", name, 3, 50, lines.append)
+        except Exception as e:  # noqa: BLE001
+            code, lines = 1, lines + [f"❌ {e}"]
+        try:     # (the drill log the Scorecard and the job's page read: "restore proven")
+            RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            (RESTIC_LOGS_DIR / f"drill-{job_stem('restic', job)}-{time.strftime('%Y-%m-%d_%H-%M-%S')}.log").write_text(
+                "\n".join(lines) + "\n")
+        except OSError:
+            pass
+        self.set_status("")
+        got = [ln.strip() for ln in lines if ln.strip().startswith(("✅", "↻"))]
+        if code == 0:
+            self._menu_fns(
+                f"✅ Your backup works.\n\n'{name}' ran, and {len(got)} of its files were restored from it into a "
+                "temporary folder and matched yours:\n" + "\n".join(got[:3]) + "\n\nThe temporary copies are gone. "
+                "From now on it runs on its schedule; a monthly 🧪 restore drill keeps proving it (the job's menu).",
+                [("🛟 Show my Recovery Scorecard (what else to protect)", lambda: self._switch_to_view("view-recovery")),
+                 ("🧾 Print the Disaster-Recovery Sheet (how to get it all back — never the password)",
+                  self._firstrun_dr_sheet),
+                 ("✅ Done", lambda: None)])
+        else:
+            self._result("🧪 The backup ran, but the restore test didn't pass", False,
+                         "\n".join(lines[-15:]) + "\n\nThe backup itself finished. Run 🧪 Restore Drill from the "
+                         "job's menu to try again, and check 📜 Logs — a backup you can't restore from doesn't "
+                         "protect anything yet.")
 
     def _firstrun_dr_sheet(self) -> None:
         self._switch_to_view("view-recovery")

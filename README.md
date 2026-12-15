@@ -334,6 +334,21 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.250
+
+**🚀 Set Up a Backup ends with proof.** Its last step's first choice is now "▶ Run the first backup now and prove it
+works": the backup runs with its progress window, then 3 of its files are restored into a temporary folder and
+compared with yours. "✅ Your backup works" lists them; a failed backup or restore says so plainly — a backup you
+can't restore from doesn't protect anything yet. The result is the same drill log 🧪 Restore Drill writes, so the 🛟
+Recovery Scorecard counts the restore as proven from day one. "Just run the first backup" is still there.
+
+**Restic is the backup tool for new jobs** (the owner's choice: every safety feature was being built four times).
+- 🚀 Set Up a Backup offers restic. Borg, Kopia and plain tar archives are now 🧩 Plugins › **📦 More backup tools**:
+  offered in the guide only when their plugin is on, and no longer switched on just because the program is
+  installed.
+- **Nothing changes for jobs you already have:** a Borg, Kopia or tar job keeps its plugin on, its page, its
+  schedule, editing, restores and drills. Their scripts never needed this app to run.
+
 ### 2026.12.10.249
 
 **📐 Storage limits you set, and a daily size check.**
@@ -406,17 +421,6 @@ and a working app (with `podman-compose` too).
 - Moved off Home (still in ≡ Menu, unchanged): the mounts and remotes lists and the 🔔 Notifications button. Home no
   longer checks every remote over the network every 5 minutes.
 - The welcome text is shorter.
-
-### 2026.12.10.245
-
-**The trim, part 5: partitioning, Wipe and NUKE are an add-on** (🧩 disk tools).
-- Moved: new partition tables, adding and deleting partitions, guided partitioning, 🧨 Wipe and ☢ NUKE. Their buttons
-  stay on the Disks page and offer to turn the add-on on; you're told once at the next start.
-- **Still built in, on purpose:** 🧹 Format, the 🖥 partition editor (`cfdisk`), 💿 the bootable USB, new ZFS pools and
-  Btrfs filesystems, and every read-only view. Replacing a failed disk means preparing a new one before restoring,
-  often on a rescue computer that may be offline and can't download an add-on, so what's needed for that stays in
-  the one file.
-- A new ZFS volume without the add-on is offered a plain format (whole volume) in place of a partition table.
 <!-- recent-changes:end -->
 
 ## License

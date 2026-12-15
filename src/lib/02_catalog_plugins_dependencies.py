@@ -121,12 +121,16 @@ PLUGINS: dict[str, dict] = {
     "restic": {"title": "Restic backups", "tools": ["restic"], "views": ["view-restic"],
                "group": "📦 Back up", "goal": "Back up my files — encrypted and versioned, to a drive, a server or the "
                                             "cloud (restic, recommended)"},
-    "borg": {"title": "Borg backups", "tools": ["borg"], "views": ["view-borg"],
-             "group": "📦 Back up", "goal": "Borg backups"},
-    "kopia": {"title": "Kopia backups", "tools": ["kopia"], "views": ["view-kopia"],
-              "group": "📦 Back up", "goal": "Kopia backups"},
+    # (📦 More backup tools — the owner, 2026-12-14: new jobs use restic; these stay for jobs you already have, on
+    # for anyone who has one, and never pre-ticked just because the program is installed)
+    "borg": {"title": "Borg backups", "tools": ["borg"], "views": ["view-borg"], "sense": False,
+             "group": "📦 More backup tools", "goal": "Borg backups — for Borg jobs you already have (new jobs: restic)"},
+    "kopia": {"title": "Kopia backups", "tools": ["kopia"], "views": ["view-kopia"], "sense": False,
+              "group": "📦 More backup tools",
+              "goal": "Kopia backups — for Kopia jobs you already have (new jobs: restic)"},
     "tar": {"title": "Tar archive backups", "tools": ["zstd", "gpg"], "views": ["view-tar"], "sense": False,
-            "group": "📦 Back up", "goal": "Simple archive backups (tar, optionally encrypted)"},
+            "group": "📦 More backup tools",
+            "goal": "Plain archive backups (tar, optionally encrypted) — for those you already have"},
     "clonezilla": {"title": "Clonezilla disk images", "tools": ["clonezilla"], "views": ["view-clonezilla"],
                    "group": "📦 Back up", "goal": "Whole-disk images (Clonezilla)"},
     "servers": {"title": "Own backup servers, providers & ZFS/Btrfs replication", "tools": ["restserver"],

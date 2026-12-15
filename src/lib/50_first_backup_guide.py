@@ -37,11 +37,17 @@ FB_ENGINE_LABEL = {
 }
 
 
-def fb_engines(dest_kind: str, ssh_has_borg: bool = True) -> list[str]:
-    """The tools offered for a kind of place, the recommended one first."""
+MORE_ENGINES = ("borg", "kopia", "tar")     # (the "More backup tools" plugins: new jobs use restic — 2026-12-14)
+
+
+def fb_engines(dest_kind: str, ssh_has_borg: bool = True, more: set | None = None) -> list[str]:
+    """The tools offered for a kind of place, the recommended one first. more: the other tools' plugins that are on
+    (only those are offered next to restic; None = all, for the tests)."""
     out = list(FB_ENGINE_FOR.get(dest_kind, ["restic"]))
     if dest_kind == "ssh" and not ssh_has_borg:
         out.remove("borg")
+    if more is not None:
+        out = [e for e in out if e == "restic" or e in more]
     return out
 
 

@@ -1394,6 +1394,11 @@ def test_first_backup_guide_engines_and_places():
     tool's backup goes (its own folder: two tools never share one)."""
     assert BM.fb_engines("b2") == ["restic", "kopia", "tar"]
     assert "borg" in BM.fb_engines("ssh", True) and "borg" not in BM.fb_engines("ssh", False)
+    # (2026-12-14: new jobs use restic — the others only when their 📦 More backup tools plugin is on)
+    assert BM.fb_engines("drive", True, set()) == ["restic"]
+    assert BM.fb_engines("drive", True, {"kopia"}) == ["restic", "kopia"]
+    assert all(BM.PLUGINS[e]["sense"] is False and BM.PLUGINS[e]["group"] == "📦 More backup tools"
+               for e in BM.MORE_ENGINES)
     ssh = {"kind": "ssh", "user": "alex", "host": "nas", "port": "22", "path": "backups", "remote": "sftp-nas"}
     assert BM.fb_repo("restic", ssh, "pc") == "sftp:alex@nas:backups/pc-restic"
     assert BM.fb_repo("restic", dict(ssh, port="23"), "pc") == "sftp://alex@nas:23/backups/pc-restic"

@@ -8,6 +8,8 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Restic is the one backup tool for new jobs; Borg, Kopia and tar become an add-on (decided 2026-12-14)](#restic-is-the-one-backup-tool-for-new-jobs-borg-kopia-and-tar-become-an-add-on-decided-2026-12-14)
+- [The first-backup guide ends with a restore (decided 2026-12-14)](#the-first-backup-guide-ends-with-a-restore-decided-2026-12-14)
 - [Storage limits you set; sizes measured daily (decided 2026-12-14)](#storage-limits-you-set-sizes-measured-daily-decided-2026-12-14)
 - [No prices at all; restore times stay (decided 2026-12-14)](#no-prices-at-all-restore-times-stay-decided-2026-12-14)
 - [Containers write files as you: by default where the image is made for it, user: by choice (decided 2026-12-14)](#containers-write-files-as-you-by-default-where-the-image-is-made-for-it-user-by-choice-decided-2026-12-14)
@@ -65,6 +67,32 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Restic is the one backup tool for new jobs; Borg, Kopia and tar become an add-on (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.250.
+
+The owner agreed with the recommendation: every safety feature was built four times (skipped-files report, watchdog,
+drills, job-file fingerprints, real-run tests) — once per tool. Restic is the one new jobs are made with (the guide
+already recommends it; Backrest plans are restic too).
+
+- **Existing Borg, Kopia and tar jobs keep working, untouched:** their scripts and timers are plain files that don't
+  need the app; their pages, editing, restores and drills stay. Nobody's data is stranded.
+- **Making a new one** (and the guide offering them) moves into a "More backup tools" add-on, off by default and kept
+  on for anyone who already has such a job.
+- Restoring from any of the four stays core: a recovery may happen on a fresh computer with only the app.
+- **What "add-on" means here:** the plugins (pages) are grouped as 📦 More backup tools, off unless used, never
+  switched on just because the program is installed, and the guide offers them only when on. The code stays built
+  in: restores, drills and the Doctor share it across all four tools, and a recovery must work offline — moving it
+  out would risk existing jobs for little gain. No new features for them (the feature freeze).
+
+## The first-backup guide ends with a restore (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.250.
+
+"Am I protected?" answered on day one: the guide's recommended last step runs the first backup, restores 3 of its
+files into a temporary folder and compares them with the originals (the restore drill's own code), and writes the
+drill log the Scorecard reads. Restic jobs only (the tool new jobs use); the other tools keep "run it now".
 
 ## Storage limits you set; sizes measured daily (decided 2026-12-14)
 

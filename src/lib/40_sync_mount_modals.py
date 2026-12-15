@@ -133,14 +133,15 @@ class SyncJobModal(ModalScreen[dict | None]):
                 yield Input(value=str(s.get("bwlimit") or ""), placeholder="e.g. 20 — leaves room on a slow uplink",
                             id="s-bwlimit")
             with Horizontal(classes="form-row"):
-                yield Label("One-way / copy: keep what it deletes or replaces:")
+                yield Label("Keep what it deletes or replaces:")
                 kd = sync_keep_days(s)
                 yield Select([("for 7 days", "7"), ("for 14 days", "14"), ("for 30 days", "30"), ("no — delete it", "0")]
                              + ([(f"for {kd} days", str(kd))] if kd not in (0, 7, 14, 30) else []),
                              value=str(kd), allow_blank=False, id="s-keepdays")
-            yield Label("Moved into a dated folder inside Path 2 (.backupmanager-kept — every sync leaves it alone): a "
-                        "source emptied by mistake or files encrypted by ransomware can't take Path 2's copies with "
-                        "them. Uses space there for that long.", classes="check-hint")
+            yield Label("Moved into a dated folder (.backupmanager-kept — every sync leaves it alone; one-way / copy: "
+                        "inside Path 2, two-way: beside each side): a source emptied by mistake or files encrypted by "
+                        "ransomware can't take the other side's copies with them. Cleared after that many days — and "
+                        "nothing is kept while that disk has less than 10% free.", classes="check-hint")
             yield Checkbox("📸 Sync from a snapshot (ZFS)", value=bool(s.get("snap_view")), id="s-snapview")
             yield Label("Root's schedule, one-way or copy, from a folder on ZFS: every file from one moment (the "
                         "snapshot is removed afterwards). If one can't be taken, the live files are synced and the "

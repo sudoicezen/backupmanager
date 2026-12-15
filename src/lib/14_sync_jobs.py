@@ -177,8 +177,20 @@ BMPRUNE
         done
     fi
 }
+bm_kept_low_space() {   # bm_kept_low_space FOLDER → true when its disk has less than 10% free (then nothing is kept,
+    # and what was kept before today is cleared: kept copies must never be what fills a disk). Remotes: not known here.
+    local P="$1" U
+    while [[ -n "$P" && ! -e "$P" ]]; do P=$(dirname -- "$P"); done
+    [[ "$P" == /* ]] || return 1
+    U=$(df -P -- "$P" 2>/dev/null | awk 'NR==2 {sub("%", "", $5); print $5}')
+    [[ "$U" =~ ^[0-9]+$ ]] && (( U >= 90 ))
+}
 bm_keep_setup() {   # sets KEEPM (rclone's --backup-dir), KDM (this run's folder) and KROOT (where kept folders are)
     KEEPM=(); KROOT=$(bm_kept_root "$DEST"); KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)")
+    if [[ -n "$KDM" ]] && bm_kept_low_space "$KDM"; then
+        log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+        KDM=""; KEEP_DAYS=0 bm_kept_prune "$KROOT"
+    fi
     if [[ -n "$KDM" ]]; then
         [[ "$KDM" == /* ]] && mkdir -p -m 700 "${KDM%/*}" 2>/dev/null
         KEEPM=(--backup-dir "$KDM")
@@ -982,6 +994,10 @@ sync_worker() {
                 # every run — copied again, and kept again)
                 case "$(stat -f -c %T "$DEST" 2>/dev/null)" in msdos|vfat|exfat|fat) ROPTS+=(--modify-window=1) ;; esac
                 local KEEPR=()
+                if [[ -n "$KDM" && "$KDM" == /* ]] && bm_kept_low_space "$KDM"; then
+                    log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+                    KDM=""; KEEP_DAYS=0 bm_kept_prune "$KPR"
+                fi
                 if [[ -n "$KDM" ]]; then
                     [[ "$KDM" == /* ]] && mkdir -p -m 700 "${KDM%/*}" 2>/dev/null
                     KEEPR=(--backup --backup-dir="$KDM")
@@ -1096,10 +1112,20 @@ sync_worker() {
                 # every run, not only a baseline: what a run deletes or overwrites on a side is kept there too
                 # (dated folders; ones older than 30 days are cleared — by their name: a kept file keeps its own
                 # old modification time)
-                [[ -n "$KD1" ]] && KEEPRUN+=(--backup-dir1 "$KD1")
-                [[ -n "$KD2" ]] && KEEPRUN+=(--backup-dir2 "$KD2")
+                # (the job's days — 0: off for normal runs; a baseline rebuild above still keeps the copy it settles,
+                # cleared at the next run. A side's disk with less than 10% free: nothing kept there, earlier copies
+                # cleared)
+                local KDAYS="${KEEP_DAYS:-30}" KLOW=0
+                for KN in "$KD1" "$KD2"; do [[ -n "$KN" ]] && bm_kept_low_space "$KN" && KLOW=1; done
+                if (( KLOW )); then
+                    log_msg "Note: a side's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+                    KDAYS=0
+                elif (( KDAYS > 0 )); then
+                    [[ -n "$KD1" ]] && KEEPRUN+=(--backup-dir1 "$KD1")
+                    [[ -n "$KD2" ]] && KEEPRUN+=(--backup-dir2 "$KD2")
+                fi
                 local CUT KR KN
-                CUT=$(date -d "30 days ago" +%Y-%m-%d 2>/dev/null)
+                CUT=$(date -d "$KDAYS days ago" +%Y-%m-%d 2>/dev/null)
                 # (and where .160 kept a local side's copies — with the job's state — until they're all gone)
                 for KR in "${KD1%/*}" "${KD2%/*}" "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path1" \
                           "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path2"; do
@@ -2374,11 +2400,13 @@ SYNC_KEEP_DAYS_DEFAULT = 14
 
 
 def sync_keep_days(job: dict) -> int:
-    """How many days a one-way / copy run keeps what it deleted or replaced in the destination (beside it; 0 = off)."""
+    """How many days a run keeps what it deleted or replaced (0 = off). One-way / copy: inside Path 2; two-way: beside
+    each side. Not set: 14 days — two-way jobs 30, as they always kept."""
+    default = 30 if job.get("mode") == "bisync" else SYNC_KEEP_DAYS_DEFAULT
     try:
-        return max(0, min(365, int(job.get("keep_deleted_days", SYNC_KEEP_DAYS_DEFAULT))))
+        return max(0, min(365, int(job.get("keep_deleted_days", default))))
     except (TypeError, ValueError):
-        return SYNC_KEEP_DAYS_DEFAULT
+        return default
 
 
 def render_sync_script(state: dict, job: dict) -> str:

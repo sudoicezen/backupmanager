@@ -282,3 +282,25 @@ def test_kept_folder_rules_in_the_scripts():
     assert '            --exclude ".backupmanager-kept"\n' in rc and '--exclude ".backupmanager-kept/**"' in rc
     src = (ROOT / "src" / "app" / "06_rsync_alerts_system_check.py").read_text()
     assert '"--exclude", ".backupmanager-kept"' in src
+
+
+def test_kept_copies_never_fill_a_disk(tmp_path):
+    """Kept copies must never be what fills a disk: with less than 10% free, nothing is kept and earlier copies are
+    cleared (the run says so). df is a stand-in reporting 95% / 50% used."""
+    import re
+    src = (ROOT / "src" / "lib" / "14_sync_jobs.py").read_text()
+    fn = re.search(r"^bm_kept_low_space\(\) \{.*?^\}", src, re.S | re.M).group(0)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for pct, want in (("95%", 0), ("50%", 1)):
+        (bin_ / "df").write_text(f"#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+                                 f"echo '/dev/x 100 95 5 {pct} /'\n")
+        (bin_ / "df").chmod(0o755)
+        r = subprocess.run(["bash", "-c", f'{fn}\nbm_kept_low_space "{tmp_path}/nope/inside"'],
+                           env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+        assert r.returncode == want, pct
+    job = {"id": "k", "label": "k", "source": "/a", "dest": "/b", "trigger": "manual", "tool": "rclone"}
+    for mode, days in (("oneway", 14), ("copy", 14), ("bisync", 30)):
+        assert BM.sync_keep_days({**job, "mode": mode}) == days
+    text = BM.render_sync_script({"syncs": [{**job, "mode": "bisync"}]}, {**job, "mode": "bisync", "keep_deleted_days": 0})
+    assert 'elif (( KDAYS > 0 )); then' in text and 'KEEP_DAYS="0"' in text

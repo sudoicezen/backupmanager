@@ -61,7 +61,16 @@ def fh_secret_path(path: str) -> bool:
     p = str(path)
     # (/etc/wireguard written out: WG_DIR lives in a module that may not be installed)
     dirs = (BR_SECRET_DIR, CRED_DIR, ROOT_REP_DIR, Path("/etc/wireguard"), ROOT_SYNC_STATE_DIR, OUTBOX_BASE)
-    name = os.path.basename(p)
+    name = secret_base_name(os.path.basename(p))
+    try:   # (your settings folder's own secrets — the same rule config backups use — and SSH private keys)
+        rel = Path(p).relative_to(CONFIG_DIR).parts
+        if cfgbak_is_secret(rel[:-1], name):
+            return True
+    except ValueError:
+        pass
+    if Path(p).parent == SSH_DIR and (name.startswith("id_") and not name.endswith(".pub") or
+                                      os.path.exists(p + ".pub")):
+        return True
     return any(p.startswith(str(d).rstrip("/") + "/") for d in dirs) or \
         p.endswith((".pass", ".env", ".cred", ".key", ".repo", ".psk", ".rclone.conf")) or \
         (name == "rclone.conf" and not p.startswith(str(HOME).rstrip("/") + "/")) or \

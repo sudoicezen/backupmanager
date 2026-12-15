@@ -624,6 +624,8 @@
             w = v["window"].strip()
             if w and not re.fullmatch(r"([01]?\d|2[0-3])-([01]?\d|2[0-4])", w):
                 return "Hours look like 22-6 or 1-5 (start-end, 24-hour clock)."
+            if w and int(w.split("-")[0]) == int(w.split("-")[1]):   # (9-9 skipped every scheduled run; 0-24 is any time)
+                return "Start and end are the same hour — leave it empty to run at any time."
             return None
 
         def go(v: dict | None) -> None:

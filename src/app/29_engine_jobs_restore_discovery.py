@@ -459,8 +459,13 @@
                 if target == source or source in target.parents or target in source.parents:
                     return (f"Restore into a separate folder — not a live source ({source}), inside it, "
                             "or above it.")
-            if target.exists() and any(target.iterdir()):
-                return "Target folder isn't empty — pick a new folder."
+            if target.exists() and not target.is_dir():   # (a file: never a crash — and never restored over)
+                return f"{target} is a file, not a folder — pick a new folder."
+            try:
+                if target.exists() and any(target.iterdir()):
+                    return "Target folder isn't empty — pick a new folder."
+            except OSError as e:
+                return f"Can't look inside {target} ({e.strerror or e}) — pick another folder."
             return None
 
         def handle(v: dict | None) -> None:

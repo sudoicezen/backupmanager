@@ -2737,3 +2737,67 @@ def test_mirror_to_a_buckets_root_keeps_inside_the_bucket(tmp_path):
     finally:
         os.killpg(srv.pid, 9)
         srv.wait()
+
+
+def test_restic_hold_still_works_after_a_folder_is_added(home):
+    """Review of 2026-12-15 (V5): restic's --latest counts per set of folders — after a folder was added to the job,
+    it listed 3 snapshots and the "many files gone" check silently never ran. Now the two newest by time. Real
+    restic."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    import time
+    tmp_path, src, pw = home
+    for n in range(10):
+        (src / f"doc-{n}.txt").write_text(f"{n}\n")
+    repo = tmp_path / "repo-v5"
+    job = _job(tmp_path, src, pw, repo=str(repo), delete_alert=3, keep_daily=1, keep_weekly=0, keep_monthly=0,
+               name="v5")
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    BM.generate_restic_backup_files(job, st)
+    script = BM.SCRIPTS_DIR / "restic-backup-v5.sh"
+    _run(script)
+    extra = tmp_path / "more"
+    extra.mkdir()
+    (extra / "x.txt").write_text("x\n")
+    assert BM.ensure_sync_marker(str(extra))[0]
+    job["sources"] = [str(src), str(extra)]
+    BM.generate_restic_backup_files(job, st)                         # (a folder added: a new set of folders)
+    time.sleep(1.1)
+    _run(script)
+    for n in range(8):
+        (src / f"doc-{n}.txt").unlink()
+    time.sleep(1.1)
+    r = _run(script)
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    snaps = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
+                                      timeout=120).stdout)
+    assert any("bm-held" in (x.get("tags") or []) for x in snaps), r.stdout[-1500:]
+
+
+def test_restic_keeps_old_snapshots_while_the_source_is_empty(home):
+    """Review of 2026-12-15 (V6): restic had no "source emptied" guard (borg / kopia / tar did) — a small folder
+    wiped by mistake was thinned away after a week. Now the same shared check: the run is made, nothing is thinned,
+    and it says so. Real restic."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    import time
+    tmp_path, src, pw = home
+    repo = tmp_path / "repo-v6"
+    job = _job(tmp_path, src, pw, repo=str(repo), delete_alert=0, keep_daily=1, keep_weekly=0, keep_monthly=0,
+               name="v6")
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    script = BM.SCRIPTS_DIR / "restic-backup-v6.sh"
+    _run(script)
+    for p in list(src.iterdir()):
+        if p.name not in (".sync", BM.CRUMB_NAME):
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+    time.sleep(1.1)
+    _run(script)
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    snaps = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
+                                      timeout=120).stdout)
+    assert len(snaps) == 2, len(snaps)                                # (keep-daily 1 would have left only the empty one)
+    log = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("*v6*.log"))
+    assert "folders being backed up are EMPTY" in log

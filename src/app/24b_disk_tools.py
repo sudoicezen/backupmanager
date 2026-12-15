@@ -23,7 +23,7 @@
                 return
             dev = d["path"]
             # (the sudo password may have taken a while: still the same drive? — as Wipe and NUKE check)
-            steps = [*same_disk_guard(d), *wipe_all_steps(dev), ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
+            steps = [*wipe_all_steps(d), ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
             part = ""
             if v["one"]:
                 part = partition_path(dev, 1)
@@ -90,7 +90,8 @@
             dev = d["path"]
             before = {x["number"] for x in parts}
             ok = self._run_terminal_steps(
-                [["sudo", "parted", "-s", "-a", "optimal", dev, "mkpart",
+                [*same_disk_guard(d),   # (the password prompt may have taken a while: still the same drive?)
+                 ["sudo", "parted", "-s", "-a", "optimal", dev, "mkpart",
                   "primary" if table == "msdos" else "data", f"{int(start)}MiB", end],
                  ["sudo", "sh", "-c", "partprobe 2>/dev/null; udevadm settle 2>/dev/null; true"]],
                 f"Adding a partition to {d['stable']} ({dev}).")
@@ -99,7 +100,14 @@
                 return
             _t, _f, now, _e = parted_free_space(dev)
             new = sorted({x["number"] for x in now} - before)
-            part = partition_path(dev, new[0]) if new else ""
+            # (exactly the one partition made here — anything else means the drive isn't the one it was: nothing is
+            # formatted)
+            if len(new) != 1:
+                self._result("➕ Add a Partition", False, f"{dev} now has {len(new)} partition(s) that weren't there "
+                             "before, not one — nothing was formatted. Check the drive on the Disks page.")
+                self.refresh_disks_page()
+                return
+            part = partition_path(dev, new[0])
             if part and v["fs"] != "none":
                 mk = self._disk_mkfs_steps(v["fs"], part, v["label"].strip())
                 if mk is None:
@@ -145,7 +153,7 @@
             if not self._prime_sudo():
                 return
             dev = d["path"]
-            steps = [*same_disk_guard(d), *wipe_all_steps(dev)]
+            steps = [*wipe_all_steps(d)]
             if v["how"] == "head":
                 steps.append(["sudo", "dd", "if=/dev/zero", f"of={disk_target(d)}", "bs=1M", f"count={min(10, max(1, mib))}",
                               "conv=fsync,nocreat", "status=progress"])
@@ -265,7 +273,7 @@
             if need and not self.require_dep_ids(sorted(need), "Formatting"):
                 return
             dev = d["path"]
-            steps = [*wipe_all_steps(dev), ["sudo", "parted", "-s", dev, "mklabel", table]]
+            steps = [*wipe_all_steps(d), ["sudo", "parted", "-s", dev, "mklabel", table]]
             plan_txt, start, mkfs = [], 1.0, []
             for n, (size, fs, label, flag) in enumerate(parts, 1):
                 end = f"{int(start + size)}MiB" if size else "100%"
@@ -365,7 +373,7 @@
             if not v or not self._disk_still_same(d):
                 return
             dev = d["path"]
-            steps = [*same_disk_guard(d), *wipe_all_steps(dev)]
+            steps = [*wipe_all_steps(d)]
             if v["how"] == "rand":
                 steps.append(["sudo", "dd", "if=/dev/urandom", f"of={disk_target(d)}", "bs=4M", f"count={d['size']}",
                               "iflag=count_bytes", "conv=fsync,nocreat", "status=progress"])

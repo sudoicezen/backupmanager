@@ -165,10 +165,10 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         return n.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
                            ".repo")) or ".rclone-" in n
     if cat in ("app", "secrets", "kopia"):
-        return under(p, CFG) and not under(p, CFG + "/venv")
-    if cat == "rclone":   # (rclone.conf — or 🗂 an earlier copy of it, kept where the history rule allows)
+        return under(p, CFG) and not under(p, CFG + "/venv") and not under(p, CFG + "/modules")
+    if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
-        return (under(p, HOME) and n.endswith(".conf")) or (os.path.basename(d) == "v" and (
+        return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (os.path.basename(d) == "v" and (
             under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))

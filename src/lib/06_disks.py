@@ -257,7 +257,18 @@ def same_disk_guard(d: dict) -> list[list[str]]:
     return [["sh", "-c", f'[ "$(readlink -f {q(st)})" = {q(d["path"])} ] || {{ echo {q(msg)}; exit 1; }}']]
 
 
-def wipe_all_steps(dev: str) -> list[list[str]]:
+def wipe_all_steps(target, fresh: bool = False) -> list[list[str]]:
+    """target: the drive / partition as listed (a dict) — its same-drive check comes first, always (review of
+    2026-12-15: a check added to each tool on its own was missed by the next one). A plain device path only with
+    fresh=True: a partition made earlier in the same steps."""
+    if isinstance(target, dict):
+        return [*same_disk_guard(target), *_wipe_all_steps(target["path"])]
+    if not fresh:
+        raise TypeError("wipe_all_steps needs the disk as listed (for its same-drive check), or fresh=True")
+    return _wipe_all_steps(target)
+
+
+def _wipe_all_steps(dev: str) -> list[list[str]]:
     """Erase the old signatures of a disk AND of the partitions on it (inside them first): wiping only the disk leaves
     old pool / file system / LUKS records inside the partitions — a new partition at the same place brings the old
     pool or file system back (it shows up again to import, or as "two kinds of file system")."""

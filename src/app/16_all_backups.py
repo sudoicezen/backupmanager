@@ -8,7 +8,8 @@
             return
         t.clear()
         for r in rows:
-            where = r["where"][0] + (f"  (+{len(r['where']) - 1} more)" if len(r["where"]) > 1 else "")
+            # (an address with a login in it is shown without the login — on screen as in the logs)
+            where = _no_login(r["where"][0]) + (f"  (+{len(r['where']) - 1} more)" if len(r["where"]) > 1 else "")
             t.add_row("…", r["name"], r["tool"], r["what"][:40], where[:48], schedule_words(r["schedule"]), "…")
         if not rows:
             t.add_row("", "No backups yet — ➕ New Backup", "", "", "", "", "")

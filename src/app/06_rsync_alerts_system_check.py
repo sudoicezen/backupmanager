@@ -134,11 +134,11 @@
                       "removed. No files are deleted on either side.", "Remove", go, footer=AGREE_RESTORABLE)
 
     def _rsync_preview(self, job: dict) -> None:
-        opts = ["-a", "--dry-run", "--itemize-changes", "--human-readable", "--stats",
-                "--exclude", ".sync", "--exclude", "*.tmp", "--exclude", "*.part", "--exclude", "*~",
-                # (as the job's own run leaves them alone: what it kept, its breadcrumb — never "would be deleted")
-                "--exclude", ".backupmanager-kept", "--exclude", ".backupmanager-crumb.json",
-                "--exclude", ".rsync-partial/"]
+        # (the job's own leave-alones, from the same list its run uses — never "would be deleted" for what the run
+        # keeps; drives mounted inside are found only when it runs)
+        opts = ["-a", "--dry-run", "--itemize-changes", "--human-readable", "--stats", *rsync_job_excludes(job)]
+        if " " in job.get("source", "") + job.get("dest", ""):
+            opts.append("-s")
         if job.get("mode", "oneway") == "oneway":
             opts.append("--delete")
         with self.suspend():

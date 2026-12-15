@@ -1,4 +1,17 @@
 # --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
+def src_empty_bash() -> str:
+    """One "source emptied" check for every engine (restic, Borg, Kopia, tar) — written once, so no engine is without
+    it (review of 2026-12-15: syncs, Kopia and restic each missed theirs in turn). Sets SRC_EMPTY=1 when every
+    source holds nothing but its .sync marker and breadcrumb."""
+    return ("# (every source empty but its .sync marker and breadcrumb — deleted by mistake, or by ransomware: the backup\n"
+            "# is still made, but old backups are NOT thinned this run — keeping only the last few would push out every\n"
+            "# good copy)\n"
+            "SRC_EMPTY=1\n"
+            'for S in "${SOURCE_DIRS[@]}"; do\n'
+            f'    [[ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name "{CRUMB_NAME}" -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0\n'
+            "done")
+
+
 def keep_old_password(p: Path, new: str) -> None:
     """A password file about to get a DIFFERENT password: the old one is kept beside it (dated, yours only) — backups
     made before were made with it, and are opened only with it. A ".changed" flag tells an encrypted tar job the
@@ -110,6 +123,11 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
     done | sort -u
 }
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
+bm_last2() {   # bm_last2 TAG → this computer's two newest snapshots of the tag (older first), whatever folders each had
+    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -c 'import json, sys
+s = sorted(json.load(sys.stdin) or [], key=lambda x: x.get("time", ""))
+print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
+}
 bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+; older restic took -1 but then
     # forgot snapshots it should have kept (restic #2565) — so there a number no schedule reaches
     # (the keep options' own wording: other help lines say 'unlimited' too — --max-unused, --limit-download — and
@@ -380,7 +398,7 @@ KEEP_YEARLY={keep_yearly}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
-RUN_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))   # (this run's first line: two runs in one second share a log)
+RUN_SEG=$(( $( {{ wc -l < "$RUN_LOG"; }} 2>/dev/null || echo 0) + 1 ))   # (this run's first line: two runs in one second share a log)
 
 # A rest-server login (rest:http://user:PASSWORD@host/…) never goes into a log or an alert.
 bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
@@ -524,7 +542,10 @@ if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/d
     done
 fi
 
-find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
+{LOG_TIDY_BASH}
+bm_log_tidy "$LOG_DIR" "{slug}-[0-9][0-9][0-9][0-9]-*.log"   # (its logs: 60 days, and the newest 200 at most)
+bm_log_tidy "$LOG_DIR" "check-{job_stem("restic", job)}-[0-9][0-9][0-9][0-9]-*.log"   # (its checks and restore drills too)
+bm_log_tidy "$LOG_DIR" "drill-{job_stem("restic", job)}-[0-9][0-9][0-9][0-9]-*.log"
 
 IDX=$(( ${{REPO_INDEX:-1}} - 1 ))
 if (( IDX < 0 || IDX >= ${{#REPOS[@]}} )); then
@@ -622,6 +643,7 @@ for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
     [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
 HOLD_PRUNE=0   # (many files gone: no destination removes anything this run — see below)
+{src_empty_bash()}
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it
     # (unplugged, can't open, switched off) leaves it cleared, so the next copy catches up on everything)
@@ -750,8 +772,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware) — looked at BEFORE
         # the retention below: it removed the earlier backup of the same day first, and with it, files made and
         # wiped since (the check then compared with yesterday's). When it fires, nothing is removed this time.
-        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --latest 2 \
-                          --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}')
+        mapfile -t _S < <(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}")
         if (( ${{#_S[@]}} == 2 )); then
             _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
             if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
@@ -776,7 +797,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         if [[ "${{MODES[$i]}}" == copy ]]; then
             HID=$(restic --no-lock snapshots --json 2>/dev/null | python3 -c 'import json,sys; o=[a for a in sys.argv[1:] if a]; print(next((x.get("short_id") or x["id"][:8] for x in json.load(sys.stdin) if any(str(x.get("original") or "").startswith(a) for a in o)), ""))' "$HELD0" "${{HELD0_ORIG:-}}" 2>/dev/null)
         else
-            HID=$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --latest 2 --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}' | head -n 1)
+            HID=$(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}" | head -n 1)
         fi
         if [[ -n "$HID" ]] && restic "${{RL[@]}}" tag --add bm-held "$HID" >>"$RUN_LOG" 2>&1; then
             log_line "Kept in ${{REPOS[$i]}} too: the snapshot from before the files disappeared (marked bm-held) - release it with: restic -r ${{REPOS[$i]}} tag --tag bm-held --remove bm-held"
@@ -793,6 +814,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         PT=""
     elif (( HOLD_PRUNE )); then
         log_line "Retention held this run: many files disappeared (the snapshot from before them stays, tagged bm-held)."
+        PT=""
+    elif [[ "$SRC_EMPTY" == 1 ]]; then
+        log_line "WARNING: the folders being backed up are EMPTY (only their .sync marker left) - old snapshots on $RESTIC_REPOSITORY were kept, not thinned"
+        WARN_NOTES+=$'\\n'"⚠️ ${{REPOS[$i]}}: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old snapshots were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
         PT=""
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."

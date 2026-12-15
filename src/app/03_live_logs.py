@@ -269,7 +269,7 @@
     def _mount_guard(self, kind: str, src: str, path: str, editing: dict | None, proceed) -> None:
         """Never two mounts on one folder; the same thing mounted twice only after 'Mount anyway'."""
         clash, dups = mount_conflicts(self.state, getattr(self, "fstab_entries", None) or
-                                      parse_fstab(FSTAB_PATH.read_text() if FSTAB_PATH.exists() else ""),
+                                      parse_fstab(read_fstab() or ""),
                                       kind, src, path, editing)
         if clash:
             self._result("Mount point already in use", False, clash + "\n\nEach mount needs its own empty folder — "

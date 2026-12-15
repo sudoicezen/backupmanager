@@ -219,10 +219,28 @@ def import_job_bundle(state: dict, bundle: dict) -> tuple[str, dict, list[str]]:
     if bundle.get("backupmanager_job") != 1 or bundle.get("kind") not in JOB_EXPORT_KINDS:
         raise ValueError("This isn't a backupmanager job file.")
     kind, job, notes = bundle["kind"], bundle["job"], []
+    if not isinstance(job, dict):
+        raise ValueError("This isn't a backupmanager job file.")
+    # (a job file is someone else's text: what it says goes into scripts, unit files and crontabs — so nothing in it
+    # is used as it is. Commands it would run first are never taken over unseen, a schedule is plain timer text, and
+    # a sync arrives to be run by hand until you give it a schedule in its editor (which checks it))
+    steps = [st for st in job.get("pre_steps") or [] if isinstance(st, dict)]
+    if any(st.get("type") == "command" for st in steps):
+        notes.append("⚠️ Its own commands to run before each backup weren't imported — add them in the job's "
+                     "pre-backup steps if you want them (you'll see what they do there).")
+    job["pre_steps"] = [st for st in steps if st.get("type") != "command"]
+    sched = str(job.get("schedule") or "")
+    if sched and not re.fullmatch(r"[A-Za-z0-9*:,./~ -]{1,80}", sched):
+        job["schedule"] = "daily"
+        notes.append("⚠️ Its schedule wasn't plain timer text — set to daily; change it in the job's editor.")
     if kind == "sync":
         ids = {j.get("id") for j in state.get("syncs", [])}
-        while job.get("id") in ids:
-            job["id"] = f"{job['id']}-2"
+        job["id"] = make_sync_id(job, ids)          # (never the file's own id: it names units and crontab lines)
+        if job.get("trigger") != "manual":
+            notes.append("It runs by hand until you give it a schedule (its editor) — nothing runs on its own yet.")
+        job["trigger"] = "manual"
+        if isinstance(job.get("dests"), list):
+            set_sync_dests(job, [str(d) for d in job["dests"]])
         state.setdefault("syncs", []).append(job)
     else:
         names = {j["name"] for k, j in all_jobs(state) if k in ("restic", "borg", "kopia", "tar")}

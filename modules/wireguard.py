@@ -1324,8 +1324,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         def validate(v: dict) -> str | None:
             if not sanitize_slug(v["name"]):
                 return "Give the device a name."
-            if any(p.get("name") == v["name"].strip() for p in t.get("peers", [])):
-                return "A device with that name exists."
+            # (its config file is named from the name: "My Phone" and "My-Phone" would share one — and its key)
+            if any(sanitize_slug(str(p.get("name", ""))) == sanitize_slug(v["name"].strip()) for p in t.get("peers", [])):
+                return "A device with that name (or one that's written the same way in a file name) exists."
             if v["behind"].strip():
                 try:
                     ipaddress.ip_network(v["behind"].strip(), strict=False)

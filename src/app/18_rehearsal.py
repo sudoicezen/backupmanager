@@ -441,8 +441,13 @@
                 apply()
 
         def remove() -> None:
-            self._run_terminal_steps([lab_cmd(["bash", str(Path(r["dir"]) / "rehearse.sh"), "down"])])
+            ok = self._run_terminal_steps([lab_cmd(["bash", str(Path(r["dir"]) / "rehearse.sh"), "down"])])
             install_dr_timer(r, False)
+            if not ok:   # (something's left — restored files, a disk: the folder and record stay to end it again)
+                self._result("🧹 Remove the rehearsal", False, "Not everything could be removed (see the terminal "
+                             "output). The rehearsal stays listed — choose 🧹 End it / Remove again once it can be.")
+                self._dr_show()
+                return
             shutil.rmtree(r["dir"], ignore_errors=True)
             self.state["rehearsals"] = [x for x in self.state.get("rehearsals") or [] if x is not r]
             save_state(self.state)

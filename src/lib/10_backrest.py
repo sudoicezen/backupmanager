@@ -470,6 +470,11 @@ case "$1" in
 esac
 
 mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
+{LOG_TIDY_BASH}
+# (root's logs in /var/log never fill it: this plan's own, its checks' and drills' — 60 days, the newest 200 at most)
+bm_log_tidy {q(str(BR_LOG_DIR))} "{base}-[0-9][0-9][0-9][0-9]-*.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "check-{job_stem("backrest", job)}-[0-9][0-9][0-9][0-9]-*.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "drill-{job_stem("backrest", job)}-[0-9][0-9][0-9][0-9]-*.log"
 LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
@@ -597,12 +602,17 @@ def br_remove_side_units(plan: dict) -> None:
 def root_may_read(path: str) -> bool:
     """May root use this file directly? Only when root owns it and nobody else could change it or the folders above
     it. A file in a folder only root can open counts as root's own."""
+    p = os.path.abspath(str(path))
+    homes = {str(HOME).rstrip("/"), "/home", "/root", "/var/home"}
+    in_home = any(p == h or p.startswith(h + "/") for h in homes)
     try:
         st = os.stat(path)
     except PermissionError:
-        return True
-    except OSError:   # not there (yet): only a file in your home folder needs a copy
-        return not str(path).startswith(str(HOME).rstrip("/") + "/")
+        # (a folder you can't open — but one in a home folder is still yours to rename or swap: root uses its own
+        # copy then, never the file there; outside home folders (/etc/…) a root-only folder is root's own)
+        return not in_home
+    except OSError:   # not there (yet): only a file in a home folder needs a copy
+        return not in_home
     return st.st_uid == 0 and not st.st_mode & 0o022 and root_safe_dir(str(Path(path).parent))
 
 
@@ -990,6 +1000,8 @@ def trash_items() -> list[dict]:
             m = json.loads((d / "manifest.json").read_text())
         except (OSError, ValueError):
             continue
+        if not isinstance(m, dict):   # (a damaged entry is skipped — never the whole list and its cleanup)
+            continue
         m["dir"] = str(d)
         out.append(m)
     return out
@@ -1037,6 +1049,13 @@ def log_activity(area: str, what: str, detail: str = "", links: list[dict] | Non
     merge_secs: replace the newest line instead of adding one when it says the same thing and is that recent."""
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        # (one writer at a time — the app and a timer (alerts, outbox) at once lost each other's lines)
+        lockf = open(CONFIG_DIR / ".activity.lock", "a")
+    except OSError:
+        return
+    try:
+        import fcntl
+        fcntl.flock(lockf, fcntl.LOCK_EX)
         lines = ACTIVITY_LOG.read_text().splitlines() if ACTIVITY_LOG.exists() else []
         # a repository address with its login (rest:https://user:pw@…) never goes into the log
         what, detail = _strip_logins(what), _strip_logins(detail)
@@ -1050,12 +1069,14 @@ def log_activity(area: str, what: str, detail: str = "", links: list[dict] | Non
             except ValueError:
                 pass
         lines.append(json.dumps(rec, default=str))
-        tmp = ACTIVITY_LOG.with_suffix(".tmp")
-        tmp.write_text("\n".join(lines[-ACTIVITY_MAX:]) + "\n")
-        os.chmod(tmp, 0o600)
+        fd, tmp = tempfile.mkstemp(prefix=".activity-", dir=str(CONFIG_DIR))
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(lines[-ACTIVITY_MAX:]) + "\n")
         os.replace(tmp, ACTIVITY_LOG)
     except OSError:
         pass
+    finally:
+        lockf.close()
 
 
 def activity_items() -> list[dict]:
@@ -1471,6 +1492,47 @@ def trash_purge(keep: str) -> int:
                     n += 1
             except OSError:
                 pass
+    return n
+
+
+def _drop_all_but_newest(paths: list[Path], keep: int) -> int:
+    n = 0
+    for p in sorted(paths, key=lambda x: x.stat().st_mtime if x.exists() else 0, reverse=True)[keep:]:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+            n += 1
+    return n
+
+
+def tidy_leftovers() -> int:
+    """What no job's own script clears (owner, 2026-12-15: logs and leftovers must never fill a disk) — run in the
+    background when the app starts: one-off copy logs (30 days, newest 20), logs of jobs that are gone (90 days — a
+    job's own run keeps its logs to 60 days and 200), the copies a self-update keeps of the app (newest 3), firewall
+    rule backups (newest 20). Returns how many went."""
+    n, now = 0, time.time()
+    with contextlib.suppress(OSError):
+        if COPY_LOGS_DIR.is_dir():
+            logs = [p for p in COPY_LOGS_DIR.glob("copy-*.log") if p.is_file()]
+            for p in logs:
+                if now - p.stat().st_mtime > 30 * 86400:
+                    p.unlink()
+                    n += 1
+            n += _drop_all_but_newest([p for p in logs if p.exists()], 20)
+    logs_root = SCRIPTS_DIR / "logs"
+    with contextlib.suppress(OSError):
+        if logs_root.is_dir():
+            for d in logs_root.iterdir():
+                if d.is_dir() and not d.is_symlink():
+                    for p in d.glob("*.log"):
+                        if p.is_file() and now - p.stat().st_mtime > 90 * 86400:
+                            p.unlink()
+                            n += 1
+    with contextlib.suppress(OSError, NameError):
+        me = running_script_path()
+        n += _drop_all_but_newest([p for p in me.parent.glob(me.name + ".bak-*") if p.is_file()], 3)
+    with contextlib.suppress(OSError, NameError):
+        if FW_BACKUP_DIR.is_dir():
+            n += _drop_all_but_newest([p for p in FW_BACKUP_DIR.iterdir()], 20)
     return n
 
 

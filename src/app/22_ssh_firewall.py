@@ -405,26 +405,33 @@
         """Find out whether the copy would overwrite something, ask if so, then copy."""
         name = os.path.basename(src.rstrip("/")) or src
 
-        def check() -> tuple[str | None, bool]:   # over ssh: in the background
+        def check() -> tuple[str | None, bool | None]:   # over ssh: in the background
+            # (three answers: there, not there, or not known — a timeout, a refused login, a folder it couldn't
+            # enter. "Not known" is never "not there": a cancelled copy is offered for deleting only when it was new)
             why = ssh_host_problem(h)
             if why:
                 return why, False
             if direction == "up":
-                rc, out = self._scp_ssh(h, f"cd {self._rq(dst)} 2>/dev/null && "
-                                           f"test -e {shlex.quote(name)} && echo EXISTS || echo FREE")
-                return None, "EXISTS" in out
-            return None, os.path.exists(os.path.join(dst, name))
+                rc, out = self._scp_ssh(h, f"cd {self._rq(dst)} 2>/dev/null || {{ echo NOCD; exit 0; }}; "
+                                           f"test -e {shlex.quote(name)} || test -L {shlex.quote(name)} && echo EXISTS || echo FREE")
+                words = out.split()
+                return None, (True if "EXISTS" in words else False if rc == 0 and words == ["FREE"] else None)
+            return None, os.path.lexists(os.path.join(dst, name))
         self._in_background(check, lambda res: self._scp_checked(h, direction, src, dst, o, name, *res),
                             f"⏳ Checking {self._scp_target(h)}…")
 
     def _scp_checked(self, h: dict, direction: str, src: str, dst: str, o: dict, name: str, why: str | None,
-                     exists: bool) -> None:
+                     exists: bool | None) -> None:
         self.set_status("")
         if why:   # checked again here, so 🔁 Run Selected Again can't skip it either
             self._result("SSH key required", False, f"Copying files needs a key login to {self._scp_target(h)}. {why}")
             return
         where = f"{self._scp_target(h)}:{dst.rstrip('/')}/{name}" if direction == "up" else os.path.join(dst, name)
-        if exists:
+        if exists is None:   # (couldn't find out: treated as there)
+            self._confirm("Overwrite?", f"Couldn't check whether {where} already exists. If it does, copying replaces "
+                          "it — and for a folder, the files with the same names inside it.", "Copy Anyway",
+                          lambda: self._scp_run(h, direction, src, dst, o, existed=True))
+        elif exists:
             self._confirm("Overwrite?", f"{where} already exists. Copying replaces it — and for a folder, the files "
                           "with the same names inside it.", "Overwrite",
                           lambda: self._scp_run(h, direction, src, dst, o, existed=True))

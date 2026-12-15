@@ -15,7 +15,7 @@
 
     def _save_copy_mapping(self, src: str, dst: str) -> None:
         """'Save as a sync job' from the Copy dialog: open the job editor so the user picks when it runs."""
-        self._open_sync_editor(prefill={"label": f"copy to {dst}", "source": src, "dest": dst, "mode": "copy",
+        self._open_sync_editor(prefill={"label": f"copy to {dst}", "source": src, "dest": dst, "dests": [dst], "mode": "copy",
                                         "trigger": "manual" if is_rclone_remote(src) else "realtime"})
 
     @work(group="copy")
@@ -1441,7 +1441,7 @@
                                                   validate=lambda r: self._validate_mount(r, None)),
                                  handle_new_mount)
             else:
-                self._open_sync_editor(prefill={"dest": rname})
+                self._open_sync_editor(prefill={"dest": rname, "dests": [rname]})
 
         elif bid == "btn-del-remote":
             rt = self.query_one("#remotes-table", DataTable)

@@ -679,13 +679,14 @@ def find_remote_dependents(state: dict, remote_name: str) -> dict:
     for idx, s in enumerate(state.get("syncs", [])):
         if _spec_uses_remote(s.get("source", ""), prefix) or _spec_uses_remote(s.get("dest", ""), prefix):
             affected_syncs.append((idx, s))
+    # (every destination of a job — an extra one on this remote counts too)
     affected_restic = [
         rj for rj in state.get("restic_jobs", [])
-        if _spec_uses_remote(rj.get("repo", ""), prefix)
+        if any(_spec_uses_remote(r.get("repo", ""), prefix) for r in restic_repos(rj))
     ]
     affected_backups = [
         bj for bj in state.get("backup_jobs", [])
-        if _spec_uses_remote(bj.get("repo", ""), prefix)
+        if any(_spec_uses_remote(r.get("repo", ""), prefix) for r in restic_repos(bj))
     ]
     return {
         "remote": prefix,
@@ -788,11 +789,17 @@ def rclone_conf_rename(path: str, old: str, new: str, copy: bool = False, sudo: 
         out = hdr.sub(f"[{new}]", text, count=1)
     out = out if out.endswith("\n") else out + "\n"
     if sudo:
-        subprocess.run(["sudo", "-n", "cp", "-p", path, path + ".bak-backupmanager"], capture_output=True)
+        # (as root only in a folder that's root's alone — anyone who can write beside the file could put a link where
+        # the copy or the file goes, and root would write through it: rename it there with 'rclone config' instead)
+        if not root_safe_dir(str(Path(path).parent)):
+            return False, (f"{Path(path).parent} isn't root's alone, so backupmanager won't change {Path(path).name} "
+                           "there as root — rename the remote there with 'rclone config'")
+        subprocess.run(["sudo", "-n", "cp", "-p", "--remove-destination", path, path + ".bak-backupmanager"],
+                       capture_output=True)
         st = subprocess.run(["sudo", "-n", "stat", "-c", "%a %u %g", path], capture_output=True, text=True).stdout.split()
         ok, err = _sudo_install_file(out, Path(path), st[0] if st else "600")
         if ok and len(st) == 3:
-            subprocess.run(["sudo", "-n", "chown", f"{st[1]}:{st[2]}", path], capture_output=True)
+            subprocess.run(["sudo", "-n", "chown", "-h", f"{st[1]}:{st[2]}", path], capture_output=True)
         return ok, err or ("copied" if copy else "renamed")
     p = Path(path)
     shutil.copy2(p, str(p) + ".bak-backupmanager")

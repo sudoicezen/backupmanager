@@ -224,16 +224,19 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     maps: list[dict] = []
     if mounts:
         for c in paths:
-            covering = [m for m in mounts if (m["container"].rstrip("/") or "/") == c or
-                        (m["container"].rstrip("/")).startswith(c + "/") or c.startswith(m["container"].rstrip("/") + "/")]
-            if not covering:
+            pre = c.rstrip("/") + "/"                      # ("/" itself: every mount is inside it)
+            # mounts inside the plan path, each its own place; the plan path itself (when it's inside a mount)
+            # through the LONGEST mount holding it — two nested mounts (/userdata and /userdata/photos) gave the
+            # outer one's (empty) mountpoint folder before (review of 2026-12-15)
+            inside = [m for m in mounts if (m["container"].rstrip("/") or "/") == c or
+                      (m["container"].rstrip("/") or "/").startswith(pre)]
+            host = map_to_host(c, mounts)
+            if not inside and host is None:
                 problems.append(f"{c} isn't on any folder mapped into the container.")
-            for m in covering:
-                mc = m["container"].rstrip("/")
-                if mc.startswith(c + "/") or mc == c:
-                    maps.append({"host": m["host"], "snap": mc})
-                else:  # the plan path is inside a mount
-                    maps.append({"host": map_to_host(c, [m]), "snap": c})
+            for m in inside:
+                maps.append({"host": m["host"], "snap": m["container"].rstrip("/") or "/"})
+            if host is not None and not any(m["snap"] == c for m in maps):
+                maps.append({"host": host, "snap": c})
     maps = list({m["snap"]: m for m in maps}.values())
     for m in maps:
         guard = path_guard(m["snap"])

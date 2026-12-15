@@ -5,6 +5,9 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **5** (2026-12-15, not released yet) — a stack's folder and files from container labels count only inside that
+  folder, and Delete lists the files; `$` kept in a converted container's command; a move of a stack with nothing
+  running says it wasn't checked; the undo skips a file whose folder now leads elsewhere; folder names quoted.
 - **4** (2026-12-15, not released yet) — review fixes: a move to Podman that worked is no longer rolled back
   (podman-compose names containers `proj_svc_1`, Docker `proj-svc-1`: now matched by compose service); the undo
   script goes on past files that are gone and says which; nothing changes when the owners couldn't be recorded; a
@@ -32,11 +35,16 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **3** (2026-12-15, not released yet) — a plan inside nested mounts (`/userdata` and `/userdata/photos`) maps
+  through the innermost one (it mapped to the outer mount's empty mountpoint folder: an empty backup); a plan path of
+  `/` works.
 - **2** (2026-12-15, not released yet) — a plan's relative paths and excludes that start with a dot (`.cache`) keep it
   (they were mapped to `/cache` — the wrong folder). Needs the next backupmanager (`br_rel_abs`).
 
 ## Rehearsal (`vmlab`)
 
+- **3** (2026-12-15, not released yet) — ending or removing a rehearsal names what couldn't be removed (restored
+  files, a disk) and keeps it listed; the monthly run's report says so.
 - **2** (2026-12-15, not released yet) — two rehearsals whose names come out the same (`bmdr-<name>`, cut to 24
   characters) are refused (one would take the other's VM down and delete its restored files); re-planning into another
   rehearsal's folder is refused; a sync's view that couldn't be made read-only is unmounted at once, and ending a
@@ -44,5 +52,12 @@ versions in backupmanager 2026.12.10.254.
 
 ## Disk tools (`disktools`)
 
+- **3** (2026-12-15, not released yet) — the same-drive check is part of every drive-writing step (no tool can miss
+  it); Add a Partition formats only the single partition it made.
 - **2** (2026-12-15, not released yet) — New Partition Table, Guided Partitioning and Delete Partition check right
   before writing that the drive's own name still leads to the same /dev/sdX (Wipe and NUKE already did).
+
+## WireGuard (`wireguard`)
+
+- **2** (2026-12-15, not released yet) — two device names that make the same file name are refused (the second
+  overwrote the first one's config and key).

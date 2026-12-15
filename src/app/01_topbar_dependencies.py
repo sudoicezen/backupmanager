@@ -243,6 +243,7 @@
     def _delete_remote_and_cascade(self, remote_name: str, cascade: bool) -> None:
         clean_name = remote_name.rstrip(":")
         prefix = _remote_prefix(remote_name)
+        to_edit: list[str] = []   # (jobs whose first destination was on it, but that have others)
 
         fh_keep(rclone_config_path(), f"before deleting the rclone remote {clean_name}:")
         res = subprocess.run(
@@ -306,24 +307,33 @@
                     apply_sync_job(self.state, s, old)
                     removed_syncs += 1
 
-            keep_restic = []
-            for rj in self.state.get("restic_jobs", []):
-                if _spec_uses_remote(rj.get("repo", ""), prefix):
-                    remove_restic_job_files(rj["name"], rj)
-                    removed_restic += 1
-                else:
-                    keep_restic.append(rj)
-            if removed_restic > 0:
-                self.state["restic_jobs"] = keep_restic
-
-            keep_backups = []
-            for bj in self.state.get("backup_jobs", []):
-                if _spec_uses_remote(bj.get("repo", ""), prefix):
-                    remove_backup_job_files(bj["engine"], bj["name"], bj)
-                    removed_restic += 1
-                else:
-                    keep_backups.append(bj)
-            self.state["backup_jobs"] = keep_backups
+            # (a job's destinations one by one: only those on this remote go — a job whose FIRST destination is on it
+            # but that has others is kept as it is and named, to be edited: its other destinations stay protected)
+            uses = lambda r: _spec_uses_remote(r.get("repo", ""), prefix)   # noqa: E731
+            for key in ("restic_jobs", "backup_jobs"):
+                keep = []
+                for j in self.state.get(key, []):
+                    main_on = uses(j)
+                    extras = [r for r in j.get("extra_repos") or [] if isinstance(r, dict)]
+                    extra_on = [r for r in extras if uses(r)]
+                    if main_on and len(extra_on) == len(extras):          # every destination on it: the job goes
+                        if key == "restic_jobs":
+                            remove_restic_job_files(j["name"], j)
+                        else:
+                            remove_backup_job_files(j["engine"], j["name"], j)
+                        removed_restic += 1
+                        continue
+                    if main_on:
+                        to_edit.append(j["name"])
+                    elif extra_on:
+                        j["extra_repos"] = [r for r in extras if not uses(r)]
+                        if key == "restic_jobs":
+                            generate_restic_backup_files(j, self.state)
+                        else:
+                            generate_engine_backup_files(j, self.state)
+                        removed_restic += 1
+                    keep.append(j)
+                self.state[key] = keep
 
             save_state(self.state)
 
@@ -333,6 +343,9 @@
 
         kept = (f" ⚠️ Still run by root (its schedule couldn't be taken down — remove again): {', '.join(root_kept)}."
                 if root_kept else "")
+        if to_edit:
+            kept += (f" ⚠️ Kept, to edit: {', '.join(to_edit)} — their first destination was on {prefix}; "
+                     "their other destinations stay as they are.")
         if cascade and (removed_mounts or removed_syncs or removed_restic):
             self.set_status(
                 f"✅ Deleted '{clean_name}' + removed {removed_mounts} mount(s), {removed_syncs} sync(s) & {removed_restic} backup job(s)."

@@ -435,7 +435,7 @@
         elif bid == "btn-fs-add-raw":
             self._fs_raw_editor(None)
         elif bid == "btn-fs-verify":
-            ok, report = fstab_verify(getattr(self, "fstab_text", "") or FSTAB_PATH.read_text())
+            ok, report = fstab_verify(getattr(self, "fstab_text", "") or read_fstab() or "")
             self._show_text("✅ fstab looks valid" if ok else "❌ fstab has errors", report or "No problems found.")
         elif bid == "btn-fs-restore":
             self._fs_restore()

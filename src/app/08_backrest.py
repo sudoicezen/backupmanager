@@ -83,7 +83,7 @@
             rst.add_row(
                 rj["name"],
                 sources_display(rj),
-                rj["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
+                _no_login(rj["repo"]) + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
                 schedule_words(rj.get("schedule", "manual")),
                 ret_str,
                 status[i],
@@ -96,7 +96,7 @@
             src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths") or [])
             nd = len(br_dests(j))
             rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""),
-                        j["uri"] + (f"  (+{nd - 1} more)" if nd > 1 else ""),
+                        _no_login(j["uri"]) + (f"  (+{nd - 1} more)" if nd > 1 else ""),
                         schedule_words(j.get("schedule") or "manual"), ret, status[i], *health.get(f"backrest:{j['name']}", ("…", "…")))
             i += 1
         if cur is not None and rst.row_count:
@@ -200,7 +200,7 @@
                 "● on" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off")
             log = self._br_last_log(j)
             last = time.strftime("%m-%d %H:%M", time.localtime(log.stat().st_mtime)) if log else "never"
-            t.add_row(j["plan_id"], j["uri"], maps[:80] + ("…" if len(maps) > 80 else ""),
+            t.add_row(j["plan_id"], _no_login(j["uri"]), maps[:80] + ("…" if len(maps) > 80 else ""),
                       j.get("schedule") or "manual", ret, f"{j['host']} · {', '.join(j['tags'])}"[:50], timer, last)
         if not self._br_jobs():
             t.add_row("No migrated plans yet", "Press 🔍 Find Backrest & Import…", "", "", "", "", "", "")

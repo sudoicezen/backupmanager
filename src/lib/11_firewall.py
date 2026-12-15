@@ -86,6 +86,33 @@ def job_scripts_on_disk() -> bool:
                               "rclone-sync-*.sh") for _f in SCRIPTS_DIR.glob(g))
 
 
+STATE_JOB_LISTS = ("syncs", "restic_jobs", "backup_jobs", "backrest_jobs", "replications", "snapshot_jobs",
+                   "mounts", "cfgbak_jobs", "monitors", "ssh_hosts", "rehearsals", "pbs_jobs", "discovered_sync_units")
+
+
+def state_repair_types(data: dict) -> list[str]:
+    """Settings that are valid JSON but damaged inside ("syncs": null, a job that isn't an object, "notify": "x"):
+    each part of the wrong kind goes back to its default (said in the activity log) — never a crash at every start,
+    timer and alert. Returns what was put right."""
+    fixed = []
+    for k, dv in DEFAULT_STATE.items():
+        if k in data and isinstance(dv, (list, dict)) and not isinstance(data[k], type(dv)):
+            data[k] = copy.deepcopy(dv)
+            fixed.append(k)
+    for k in STATE_JOB_LISTS:
+        v = data.get(k)
+        if k in data and not isinstance(v, list):
+            data[k] = []
+            fixed.append(k)
+        elif isinstance(v, list) and not all(isinstance(x, dict) for x in v):
+            data[k] = [x for x in v if isinstance(x, dict)]
+            fixed.append(k)
+    if fixed:
+        with contextlib.suppress(Exception):
+            log_activity("Settings", "Damaged parts of the settings file were set back to empty", ", ".join(fixed))
+    return fixed
+
+
 def load_state() -> dict:
     private_config_dir()
     scrub_activity_log()
@@ -102,6 +129,7 @@ def load_state() -> dict:
             except (TypeError, ValueError):
                 LOADED_SETTINGS_FORMAT = 0
             data = {**copy.deepcopy(DEFAULT_STATE), **raw}
+            state_repair_types(data)
             for s in data.get("syncs", []):
                 if "mode" not in s:
                     s["mode"] = "oneway"
@@ -115,7 +143,8 @@ def load_state() -> dict:
             # Keep the broken file instead of silently overwriting it on the next save
             # (restic jobs are not re-discoverable from disk).
             backup = STATE_FILE.with_name(f"state.corrupt-{int(time.time())}.json")
-            STATE_FILE.rename(backup)
+            with contextlib.suppress(FileNotFoundError):   # (another process moved it aside first)
+                STATE_FILE.rename(backup)
             print(f"WARNING: {STATE_FILE} was unreadable; moved to {backup}", file=sys.stderr)
     fresh = copy.deepcopy(DEFAULT_STATE)
     # a new setup has nothing old to put right — but one whose settings file was unreadable still has the scripts

@@ -368,6 +368,9 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 dump = f"{scli} exec {q(c)} sh -c " + q(inner)
             lines += [
                 f"OUT={q(out)}; bm_mkdir \"$OUT\"",
+                # (a dump a killed run left half-written — it can be gigabytes, and its name never matches the
+                # "keep the newest N" rule: gone after a day)
+                f"bm_in \"$OUT\" find \"$OUT\" -maxdepth 1 -name {q(prefix + '-*.part')} -type f -mmin +1440 -delete 2>/dev/null",
                 f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
                 f"echo \"$(date): dumping {st['type']} in container {_bash_dq(c)} → $F\"",
                 f"if {dump} | gzip | bm_put \"$OUT\" \"$F.part\" && [ -s \"$F.part\" ]; then",
@@ -423,6 +426,9 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                         f"gzip -c \"$T/rdb\" | bm_put \"$OUT\" \"$F.part\"; R=$?; rm -rf -- \"${{T:?}}\"; [ $R = 0 ]")
             lines += [
                 f"OUT={q(out)}; bm_mkdir \"$OUT\"",
+                # (a dump a killed run left half-written — it can be gigabytes, and its name never matches the
+                # "keep the newest N" rule: gone after a day)
+                f"bm_in \"$OUT\" find \"$OUT\" -maxdepth 1 -name {q(name + '-*.part')} -type f -mmin +1440 -delete 2>/dev/null",
                 f"F=\"$OUT/{name}-$(date +%Y-%m-%d_%H%M%S).{ext}\"",
                 f"echo \"$(date): dumping {st['type']} {name} → $F\"",
                 f"if {make} && [ -s \"$F.part\" ]; then",

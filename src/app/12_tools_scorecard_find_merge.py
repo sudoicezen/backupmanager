@@ -220,7 +220,7 @@
             return
         t.clear()
         for r in rows:
-            t.add_row(r["grade"], r["job"], r["engine"], r["repo"][:60], r["why"][:110])
+            t.add_row(r["grade"], r["job"], r["engine"], _no_login(r["repo"])[:60], r["why"][:110])
         if not rows:
             t.add_row("", "No backup jobs yet", "", "", "")
         good = sum(r["grade"] == "✅" for r in rows)

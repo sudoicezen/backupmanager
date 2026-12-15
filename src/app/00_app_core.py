@@ -1695,6 +1695,8 @@ class BackupManagerApp(App):
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._plugins_startup)
+        if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:   # (leftovers never fill a disk: in the background)
+            self.run_worker(tidy_leftovers, thread=True, group="tidy", exclusive=True)
         self.call_after_refresh(self._trash_startup)
         self.call_after_refresh(self._fh_startup)
         self.call_after_refresh(self._home_running_tick)

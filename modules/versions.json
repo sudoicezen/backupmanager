@@ -2,9 +2,9 @@
  "_about": "Each add-on's version (bump it when its file changes \u2014 tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
  "modules": {
   "container_common": {
-   "version": 4,
+   "version": 5,
    "core_min": "2026.12.10.254",
-   "notes": "Fixes from a full review: a move to Podman that worked is no longer undone (containers are matched by their compose service, not by name); the undo script goes on past files that are gone; nothing changes if who-owns-what couldn't be recorded; a rollback puts the old owners back before Docker starts the stack and checks it really runs; a stack name set by hand in an image's labels can never run as a command."
+   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes."
   },
   "docker": {
    "version": 1,
@@ -17,14 +17,14 @@
    "notes": ""
   },
   "vmlab": {
-   "version": 2,
+   "version": 3,
    "core_min": "2026.12.10.254",
-   "notes": "Review fixes: two rehearsals can no longer share one VM (names that come out the same are refused), re-planning into another rehearsal's folder is refused (its VM and restored files would be left behind), and ending a rehearsal never deletes through a view that's still mounted."
+   "notes": "Removing or ending a rehearsal says exactly what couldn't be removed (restored files, a disk) and keeps it listed to end again \u2014 it said \"gone\" whatever happened; the monthly run's report says so too. Plus version 2's fixes."
   },
   "wireguard": {
-   "version": 1,
+   "version": 2,
    "core_min": "2026.12.10.254",
-   "notes": ""
+   "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused \u2014 the second overwrote the first one's config and key."
   },
   "firewall": {
    "version": 1,
@@ -37,14 +37,14 @@
    "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\"."
   },
   "backrestimport": {
-   "version": 2,
+   "version": 3,
    "core_min": "2026.12.10.254",
-   "notes": "Hidden folders in a plan's paths and excludes (.cache) keep their dot \u2014 they were mapped to the wrong folder."
+   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder \u2014 it backed up the outer mount's empty mountpoint folder before; a plan path of / works."
   },
   "disktools": {
-   "version": 2,
+   "version": 3,
    "core_min": "2026.12.10.254",
-   "notes": "New partition table, guided partitioning and deleting a partition check the drive is still the same one right before writing (as Wipe does) \u2014 after the password prompt, another disk may have taken its name."
+   "notes": "Every step that writes to a drive checks first that it's still the same drive (now built into the step itself, so no tool can miss it); Add a Partition formats only the one partition it made."
   },
   "remotehealth": {
    "version": 1,

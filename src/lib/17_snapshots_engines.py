@@ -306,7 +306,7 @@ DISCORD_WEBHOOK={discord_webhook}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
-RUN_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))   # (this run's first line: two runs in one second share a log)
+RUN_SEG=$(( $( {{ wc -l < "$RUN_LOG"; }} 2>/dev/null || echo 0) + 1 ))   # (this run's first line: two runs in one second share a log)
 
 log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
@@ -397,7 +397,10 @@ if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/d
     done
 fi
 
-find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
+{LOG_TIDY_BASH}
+bm_log_tidy "$LOG_DIR" "{slug}-[0-9][0-9][0-9][0-9]-*.log"   # (its logs: 60 days, and the newest 200 at most)
+bm_log_tidy "$LOG_DIR" "check-{unit_base}-[0-9][0-9][0-9][0-9]-*.log"   # (its checks and restore drills too)
+bm_log_tidy "$LOG_DIR" "drill-{unit_base}-[0-9][0-9][0-9][0-9]-*.log"
 
 {marker_check_bash()}
 require_source() {{
@@ -501,12 +504,7 @@ require_source
 OK_REPOS=()
 FAILED_REPOS=()
 NOTES=""
-# (every source empty but for its .sync marker — deleted by mistake, or by ransomware: the backup is still made, but
-# old {kind_word} are NOT thinned this run — keeping only the last few would push out every good copy)
-SRC_EMPTY=1
-for S in "${{SOURCE_DIRS[@]}}"; do
-    [[ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name "{CRUMB_NAME}" -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0
-done
+{src_empty_bash()}
 for (( i = 0; i < N_REPOS; i++ )); do
     use_repo "$i"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
@@ -601,8 +599,10 @@ exit 0
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = excl_list(job.get("excludes", ""))
-    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") or re.match(r"(fm|sh|re|pp|pf):", ex) else "*/" + ex)}" \\\n'
-                            for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
+    # (borg matches whole paths: a pattern that doesn't start at / — a bare name, or .local/share/Trash — matches
+    # anywhere, as restic's does; it matched nothing before when it had a / in it)
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if ex.startswith(("/", "*")) or re.match(r"(fm|sh|re|pp|pf):", ex) else "*/" + ex)}" \\\n'
+                            for ex in excludes)
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
     keeps = [" ".join(str(int(r.get(k, job.get(k, d)) or 0)) for k, d in (("keep_daily", 7), ("keep_weekly", 4),

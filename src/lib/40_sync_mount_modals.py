@@ -285,7 +285,13 @@ class SyncJobModal(ModalScreen[dict | None]):
             with self.prevent(Select.Changed):
                 sel.set_options(opts)
                 sel.value = cur if cur in [v for _, v in opts] else opts[0][1]
+                # (how long kept copies stay: that mode's own default — two-way 30 days, others 14 — unless you chose)
+                if not getattr(self, "_keepdays_chosen", False):
+                    with contextlib.suppress(Exception):   # (7 / 14 / 30 / off are always among the choices)
+                        self.query_one("#s-keepdays", Select).value = str(sync_keep_days({"mode": mode}))
             self._update_trigger_ui()
+        elif sid == "s-keepdays":
+            self._keepdays_chosen = True
         elif sid == "s-tool":
             if str(event.value) == "rsync":
                 mode_sel = self.query_one("#s-mode", Select)

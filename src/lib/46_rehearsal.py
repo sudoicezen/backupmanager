@@ -1157,8 +1157,19 @@ down() {
     gateway_stop
     mountpoint -q "$STAGE/full" 2>/dev/null && $SUDO umount -l "$STAGE/full"
     disk_rm "$VM"; disk_rm "$VM-data"
-    "$BM_PY" "$BM" --dr-unstage "$PWD" || true
+    # (said only when it's true — what's left (restored files, passwords among them) is named, and the rehearsal's
+    # folder is kept so it can be ended again)
+    local LEFT="" D
+    for D in "$VM" "$VM-data"; do
+        if [ "$STORE_KIND" = zvol ]; then $SUDO zfs list "$STORE/$D" >/dev/null 2>&1 && LEFT="$LEFT $STORE/$D"
+        else for X in qcow2 img; do $SUDO test -e "$STORE/$D.$X" 2>/dev/null && LEFT="$LEFT $STORE/$D.$X"; done; fi
+    done
+    "$BM_PY" "$BM" --dr-unstage "$PWD" || LEFT="$LEFT (the restored files in the stage folder)"
     rm -f known_hosts
+    if [ -n "$LEFT" ]; then
+        echo "⚠️ Not everything could be removed:$LEFT - run 🧹 End it again (it needs your sudo password)."
+        return 1
+    fi
     echo "The rehearsal VM, its disk and the restored files are gone."
 }
 

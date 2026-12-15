@@ -162,12 +162,15 @@
     def _fs_options(self) -> list[tuple[str, str]]:
         return [(lbl, t) for lbl, t, _ in MKFS_TYPES]
 
-    def _disk_mkfs_steps(self, fstype: str, dev: str, label: str) -> list[list[str]] | None:
+    def _disk_mkfs_steps(self, fstype: str, target, label: str) -> list[list[str]] | None:
+        """target: the disk as listed (a dict: checked to be the same drive first), or a partition made earlier in the
+        same steps (its path)."""
         if fstype == "none":
             return []
         if not self.require_dep_ids([FS_DEP.get(fstype, "e2fsprogs")], f"Format as {fstype}"):
             return None
-        return [*wipe_all_steps(dev), ["sudo", *mkfs_command(fstype, dev, label)]]
+        dev = target["path"] if isinstance(target, dict) else target
+        return [*wipe_all_steps(target, fresh=not isinstance(target, dict)), ["sudo", *mkfs_command(fstype, dev, label)]]
 
     @staticmethod
     def _settle_step(dev: str) -> list[str]:
@@ -203,7 +206,7 @@
         def go(v: dict) -> None:
             if not self._prime_sudo():
                 return
-            mk = self._disk_mkfs_steps(v["fs"], d["path"], v["label"].strip())
+            mk = self._disk_mkfs_steps(v["fs"], d, v["label"].strip())
             if not mk:
                 return
             ok = self._run_terminal_steps(mk, f"Formatting {d['stable']} ({d['path']}) as {v['fs']}.")
@@ -286,7 +289,7 @@
                                           f"'  '{shlex.quote(f)} | sha256sum -c - || {{ echo '❌ The image does not "
                                           "match the SHA-256 — download it again. Nothing was written.'; exit 1; }"])
             # (after the SHA-256 check, which can take minutes: still the same drive? — and written by its own name)
-            steps += [*same_disk_guard(d), *wipe_all_steps(dev),
+            steps += [*wipe_all_steps(d),
                       ["sudo", "dd", f"if={f}", f"of={disk_target(d)}", "bs=4M", "conv=fsync,nocreat", "oflag=direct",
                        "status=progress"],
                       ["sync"]]

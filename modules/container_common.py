@@ -210,7 +210,11 @@ def container_data_paths(info: dict) -> list[str]:
 
 def compose_from_inspect(info: dict, img: dict) -> tuple[str, str]:
     """A compose.yaml (and .env) that recreates a container from `inspect` output."""
-    q = json.dumps
+    def q(v) -> str:   # (a value as YAML — and $ written $$: compose fills $VAR in from this computer otherwise,
+        # so `sh -c "app --port $PORT"` would start with a different command)
+        def esc(x):
+            return x.replace("$", "$$") if isinstance(x, str) else [esc(y) for y in x] if isinstance(x, list) else x
+        return json.dumps(esc(v))
     cfg, host = info.get("Config") or {}, info.get("HostConfig") or {}
     icfg = img.get("Config") or {}
     name = (info.get("Name") or "app").lstrip("/")
@@ -317,6 +321,12 @@ def _env_line(e: str) -> str:
     return k + '="' + v.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
 
 
+def _inside(path: str, folder: str) -> bool:
+    """Is path (as it really is) inside folder (as it really is)?"""
+    rp, rf = os.path.realpath(path), os.path.realpath(folder).rstrip("/")
+    return bool(rf) and rp.startswith(rf + "/")
+
+
 def stacks_from(containers: list[dict]) -> list[dict]:
     """Compose projects, from the labels compose puts on its containers."""
     st: dict[str, dict] = {}
@@ -327,9 +337,13 @@ def stacks_from(containers: list[dict]) -> list[dict]:
         # inherited), never a stack: its name ends up in shell commands)
         if not proj or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", proj):
             continue
-        s = st.setdefault(proj, {"name": proj, "dir": lab.get("com.docker.compose.project.working_dir", ""),
-                                 "files": lab.get("com.docker.compose.project.config_files", ""),
-                                 "containers": [], "running": 0})
+        # (the folder and files come from labels too — an image's own labels can name any path: only a full path is a
+        # folder, and only files inside it count; nothing outside it is ever offered for deleting)
+        d = lab.get("com.docker.compose.project.working_dir", "")
+        d = d if isinstance(d, str) and d.startswith("/") and "\n" not in d else ""
+        files = [f for f in str(lab.get("com.docker.compose.project.config_files", "")).split(",")
+                 if f and d and _inside(os.path.join(d, f), d)]
+        s = st.setdefault(proj, {"name": proj, "dir": d, "files": ",".join(files), "containers": [], "running": 0})
         s["containers"].append(c)
         s["running"] += c["state"] == "running"
     return sorted(st.values(), key=lambda s: s["name"])
@@ -568,16 +582,23 @@ def services_missing(want: dict[str, int], have: dict[str, int]) -> list[str]:
     return sorted(sv for sv, n in want.items() if have.get(sv, 0) < n)
 
 
-def podman_undo_script(owners: list[tuple[str, str]], uid: int, gid: int) -> str:
+def podman_undo_script(owners: list[tuple[str, str]], uid: int, gid: int, tops: list[str] | None = None) -> str:
     """The exact undo of giving folders to you: one chown per entry whose owner was someone else. owners: (uid:gid,
-    path) as `find -printf '%U:%G\\0%p\\0'` gave them."""
+    path) as `find -printf '%U:%G\\0%p\\0'` gave them. tops: the stack's folders — a file whose folder no longer
+    leads inside one of them (a folder swapped for a link to /etc while the stack ran as you) is skipped, never
+    chowned as root."""
     # (every line on its own: a file the app deleted or renamed since — a log, a journal — is said and skipped, never
     # the end of the undo; the exit code says whether anything was skipped)
     lines = ["#!/bin/sh", "# Puts back who owned each file before the move to Podman (run it with sudo).", "bad=0"]
+    if tops:
+        pats = " | ".join(shlex.quote(os.path.realpath(t).rstrip("/")) + "|" + shlex.quote(os.path.realpath(t).rstrip("/") + "/") + "*"
+                          for t in tops)
+        lines.append(f'inside() {{ case "$(realpath -m -- "$(dirname -- "$1")")" in {pats}) return 0 ;; esac; return 1; }}')
     for og, path in owners:
         if og != f"{uid}:{gid}":
             q = shlex.quote(path)
-            lines.append(f"chown -h {shlex.quote(og)} {q} 2>/dev/null || {{ echo \"skipped (gone or changed): \"{q}; "
+            guard = f"inside {q} && " if tops else ""
+            lines.append(f"{guard}chown -h {shlex.quote(og)} {q} 2>/dev/null || {{ echo \"skipped (gone or changed): \"{q}; "
                          "bad=1; }")
     lines.append('[ "$bad" = 0 ] && echo "All owners put back." || echo "Done — the files above were skipped."')
     lines.append('exit "$bad"')
@@ -2358,7 +2379,7 @@ class Page:
 first=$({src} | tar {dec} -t 2>/dev/null | head -1)
 [ -n "$first" ] || {{ echo "❌ Couldn't read the tarball (wrong passphrase?)"; exit 1; }}
 strip=$(printf '%s' "${{first%/}}" | awk -F/ '{{print NF}}')
-echo ">>> The tarball holds $first — restoring its contents into {mp}"
+echo ">>> The tarball holds $first — restoring its contents into "{mpq}
 {'sudo -n find ' + mpq + ' -mindepth 1 -delete && echo ">>> Emptied the volume"' if v['wipe'] else ':'}
 {src} | sudo -n tar {dec} -x -p --numeric-owner --strip-components="$strip" -C {mpq} || {{ echo "❌ restore failed"; exit 1; }}
 echo ">>> ✅ Restored {name} — start its containers again."
@@ -2552,7 +2573,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
             undo = mdir / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', nm)}-undo-{time.strftime('%Y-%m-%d_%H-%M-%S')}.sh"
             fd = os.open(undo, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as fh:
-                fh.write(podman_undo_script(owners, uid, gid))
+                fh.write(podman_undo_script(owners, uid, gid, info["folders"]))
             self.app.call_from_thread(self._podman_steps, s, info, pcompose, names, str(undo))
         self.app.run_worker(prep, thread=True, group=f"{self.p}-op")
 
@@ -2582,10 +2603,14 @@ echo ">>> ✅ Restored {name} — start its containers again."
                        ran: bool) -> None:
         nm = s["name"]
         # (what ran under Docker — a one-shot service that exited (an init or migrate step) isn't expected to run)
-        want = stack_services([c for c in s.get("containers") or [] if c.get("state") == "running"])
+        # (what ran under Docker must run under Podman; a one-shot service that had exited isn't expected to. Nothing
+        # running under Docker: every service must at least be there under Podman — and the result says it wasn't
+        # started, never "all run")
+        ran = stack_services([c for c in s.get("containers") or [] if c.get("state") == "running"])
+        want = ran or stack_services(s.get("containers") or [])
         missing = sorted(want)
         for _ in range(20):        # (up to ~40 s for everything to come up)
-            missing = services_missing(want, podman_stack_services(nm))
+            missing = services_missing(want, podman_stack_services(nm, running_only=bool(ran)))
             if ran and not missing:
                 break
             time.sleep(2)
@@ -2607,7 +2632,10 @@ echo ">>> ✅ Restored {name} — start its containers again."
             bm.save_state(self.app.state)
             bm.log_activity("Containers", f"Moved {nm} from Docker to Podman", undo)
             self.app.call_from_thread(self.app._result, f"🔄 {nm} runs on Podman now", True,
-                                      f"All {len(names)} container(s) run under Podman, as you. The Docker copy is "
+                                      (f"All {len(names)} container(s) run under Podman, as you. " if ran else
+                                       "Nothing was running under Docker, so its containers are set up under Podman "
+                                       "but weren't checked running — start it there when you want it. ") +
+                                      "The Docker copy is "
                                       "stopped and won't start on its own; remove it when you're happy (Docker page › "
                                       f"this stack › ⏹ Down).\n\nUndo script (who owned what): {undo}" + extra +
                                       ("\n\n" + "\n".join(f"ℹ️ {n}" for n in info["notes"]) if info["notes"] else ""))
@@ -3575,11 +3603,11 @@ printf '%s' "$BM_PW" | gpg --batch --yes --pinentry-mode loopback --passphrase-f
 rm -f "$out"; out="$out.gpg"
 """
         if not local:
-            script += f"""echo ">>> Uploading to {dest}"
+            script += f"""echo ">>> Uploading to "{shlex.quote(dest)}
 rclone copyto --progress "$out" {shlex.quote(dest.rstrip('/') + '/')}"$(basename "$out")" || {{ rc=$?; rm -f "$out"; exit $rc; }}
 rm -f "$out"
 """
-        script += f'echo ">>> ✅ Saved: {dest.rstrip("/")}/$(basename "$out")"\n'
+        script += f'echo ">>> ✅ Saved: "{shlex.quote(dest.rstrip("/") + "/")}"$(basename "$out")"\n'
         env = dict(os.environ)
         if pw:
             env["BM_PW"] = pw
@@ -3626,7 +3654,7 @@ rm -f "$out"
         return ""
 
     def _delete_form(self, s: dict, vols: list[str], size: str) -> None:
-        files = self._stack_files(s)
+        files = [f for f in self._stack_files(s) if s.get("dir") and _inside(f, s["dir"])]   # (only its own folder's)
         env = os.path.join(s["dir"], ".env") if s.get("dir") else ""
         if env and os.path.exists(env):
             files.append(env)
@@ -3640,6 +3668,7 @@ rm -f "$out"
             {"kind": "note", "value": f"[bold]{s['name']}[/bold] — {s.get('dir') or '?'}"
                                       + (f" — {running} container(s) running" if running else "")},
             {"kind": "select", "id": "what", "label": "Delete:", "options": opts, "value": "files"},
+            {"kind": "note", "value": "Files deleted: " + (", ".join(files) if files else "(none found)")},
         ]
         if folder_problem:
             fields.append({"kind": "note", "value": f"[dim]Deleting the whole folder isn't offered: {folder_problem}."

@@ -128,7 +128,7 @@
                 return
             devs = picked(v)
             n = len(devs)
-            wipe = [s for x in devs for s in wipe_all_steps(x["path"])]
+            wipe = [s for x in devs for s in wipe_all_steps(x)]
             if zfs:
                 cmd = ["sudo", "zpool", "create", "-f", "-o", "ashift=12", "-O", f"compression={v['comp']}",
                        "-O", "atime=off", "-O", "xattr=sa", "-O", "acltype=posixacl"]
@@ -197,7 +197,7 @@
 
         def go(v: dict) -> None:
             pool, dev = v["target"].split("|", 1)
-            ok = self._run_terminal_steps([*wipe_all_steps(d["path"]),
+            ok = self._run_terminal_steps([*wipe_all_steps(d),
                                            ["sudo", "zpool", "attach", "-f", pool, dev, d["stable"]]],
                                           f"Adding {d['stable']} to {pool} as a mirror of {dev}.")
             self.set_status(f"✅ Added to {pool} — resilvering." if ok else "⚠️ Stopped — see the terminal output.")
@@ -225,7 +225,7 @@
         def go(v: dict) -> None:
             if not self._prime_sudo():
                 return
-            steps = [*wipe_all_steps(d["path"]), ["sudo", "btrfs", "device", "add", "-f", d["path"], v["mnt"]]]
+            steps = [*wipe_all_steps(d), ["sudo", "btrfs", "device", "add", "-f", d["path"], v["mnt"]]]
             if v["after"] == "balance":
                 steps.append(["sudo", "btrfs", "balance", "start", "--bg", "--full-balance", v["mnt"]])
             elif v["after"] == "raid1":
@@ -470,7 +470,10 @@
             def save(ok: dict | None) -> None:
                 if ok is None:
                     return
-                base = FSTAB_PATH.read_text()   # the file as it is now, never an older copy from the fstab page
+                base = read_fstab()   # the file as it is now, never an older copy from the fstab page
+                if base is None:   # (unreadable: never written from an empty copy)
+                    self._result("fstab", False, f"Couldn't read {FSTAB_PATH} — nothing was changed.")
+                    return
                 text = fstab_with(base, entry)
                 self._mount_guard("fstab", entry["spec"], mp, None, lambda: self._fs_save(
                     text, f"Added {d['stable']} at {mp}.", mount_after=entry if v["now"] else None, based_on=base))

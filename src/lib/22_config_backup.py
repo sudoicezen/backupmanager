@@ -230,10 +230,10 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         return n.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
                            ".repo")) or ".rclone-" in n
     if cat in ("app", "secrets", "kopia"):
-        return under(p, CFG) and not under(p, CFG + "/venv")
-    if cat == "rclone":   # (rclone.conf — or 🗂 an earlier copy of it, kept where the history rule allows)
+        return under(p, CFG) and not under(p, CFG + "/venv") and not under(p, CFG + "/modules")
+    if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
-        return (under(p, HOME) and n.endswith(".conf")) or (os.path.basename(d) == "v" and (
+        return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (os.path.basename(d) == "v" and (
             under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
@@ -721,16 +721,32 @@ def related_crontab(root: bool = False) -> str:
 CFGBAK_SECRET_DIRS = {"secrets", "cfgbak-passwords", "discord-channels", "wireguard",
                       "luks-headers",   # (an encrypted disk's header: with an old password, it opens the disk)
                       "activity-snapshots",   # (whole copies of the settings file, logins and all)
-                      "deleted"}   # (deleted jobs kept for undo: whole entries, a plan's cloud keys too)
+                      "deleted",   # (deleted jobs kept for undo: whole entries, a plan's cloud keys too)
+                      "compose-history"}   # (earlier .env files of your stacks: database passwords)
 LUKS_HEADER_DIR = CONFIG_DIR / "luks-headers"
 CFGBAK_SECRET_FILES = {"notify-secrets.json", "ai-key", "status-web.key", "status-actions.key", "bm-checkin.sh"}
 
 
+_COPY_SUFFIX = re.compile(r"(\.(old|bak|hand-edited|tmp|part)(-[^/]*)?|\.bak-backupmanager|"
+                          r"\.\d{4}-\d\d-\d\d[^/]*|\.\d{8}[-_]?\d*|~)$")
+
+
+def secret_base_name(fn: str) -> str:
+    """A file's own name without the copy suffixes the app and editors add (.old-<time>, .bak-…, .env.<date>, ~): a
+    copy of a secret is a secret (review of 2026-12-15: those copies slipped into backups made without passwords)."""
+    prev = None
+    while prev != fn:
+        prev, fn = fn, _COPY_SUFFIX.sub("", fn)
+    return fn
+
+
 def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
     """A file in your settings folder that holds a password, key, webhook or token — filed under 🔒 passwords in
-    config backups (so leaving passwords out really leaves them out), wherever it sits (the trash of deleted jobs too)."""
-    return bool(rel_parts and rel_parts[0] in CFGBAK_SECRET_DIRS) or fn in CFGBAK_SECRET_FILES or \
-        fn.endswith((".pass", ".env", ".key", ".cred", ".psk", ".url"))
+    config backups (so leaving passwords out really leaves them out), wherever it sits (the trash of deleted jobs too),
+    and any copy of one."""
+    base = secret_base_name(fn)
+    return any(p in CFGBAK_SECRET_DIRS for p in rel_parts) or base in CFGBAK_SECRET_FILES or \
+        base.endswith((".pass", ".env", ".key", ".cred", ".psk", ".url")) or base == ".env"
 
 
 def _no_password_login(u: str) -> str:
@@ -770,6 +786,17 @@ def state_without_secrets(data: bytes) -> bytes:
         st["notify"]["ntfy_url"] = ""
     st["_secrets_left_out"] = True
     return json.dumps(st, indent=2).encode()
+
+
+def cfgbak_keep_local_trust(new: dict, old: dict) -> dict:
+    """After restoring settings: this computer's own update trust stays — the signing key it trusts and the add-on
+    versions it took (an older backup would otherwise quietly drop the key, or bring back older add-ons)."""
+    for k in ("update_signer", "addon_updates"):
+        if k in old:
+            new[k] = old[k]
+        else:
+            new.pop(k, None)
+    return new
 
 
 def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
@@ -1687,9 +1714,11 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
                                  ".repo")) or ".rclone-" in dest.name):
         return True   # a Backrest plan's password / login / steps (root-only, put back with sudo)
     if cat in ("app", "secrets", "kopia"):
-        return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")
-    if cat == "rclone":   # (rclone.conf — or 🗂 an earlier copy of it, kept where the history rule allows)
-        return (under(HOME) and dest.name.endswith(".conf")) or (dest.parent.name == "v" and (
+        # (never the program's add-on files: they're checked by their own fingerprints — an archive must never bring
+        # back an older add-on)
+        return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv") and not under(CONFIG_DIR / "modules")
+    if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
+        return (under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name) or (dest.parent.name == "v" and (
             under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
                 x.startswith(".") for x in dest.relative_to(HOME).parts))))
     if cat == "units":

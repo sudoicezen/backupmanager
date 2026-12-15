@@ -219,13 +219,15 @@
     def _stack_restore_plan(self, s, cli, compose, folders, kind, job, ctx, snap) -> None:
         # the backup holds each source as it was written (~/stacks/app — even when ~/stacks is a link): a folder
         # is restored under that name, or restic / borg would find nothing to restore and still report success
-        written = [os.path.expanduser(x).rstrip("/") for x in job_sources(job)]
+        # (a job of "/" stays "/" — stripped to "", realpath("") is the app's own folder: the whole backup was put
+        # back over / with no paths given, while the screen said "0 folders")
+        written = [os.path.expanduser(x).rstrip("/") or "/" for x in job_sources(job)]
         srcs = [(os.path.realpath(w), w) for w in written]
 
         def as_backed_up(f: str) -> str | None:
             for real, w in srcs:
                 if f == real or f.startswith(real.rstrip("/") + "/"):
-                    return w + f[len(real):]
+                    return (w.rstrip("/") + f[len(real.rstrip("/")):]) or "/"
             return None
         covered = [as_backed_up(f) for f in folders if as_backed_up(f)]
         missing = [f for f in folders if not as_backed_up(f)]
@@ -244,6 +246,10 @@
     def _stack_restore_confirm(self, s, cli, compose, covered, missing, kind, ctx, snap, dbs) -> None:
         when = snap.get("time", "")[:16].replace("T", " ")
         q = shlex.quote
+        if not covered:   # (never a restore with no paths: that's the whole backup, over /)
+            self._result("♻ Restore the stack", False, f"None of {s['name']}'s folders are in that backup — nothing "
+                         "was restored." + ("\n\nNot in it: " + ", ".join(missing) if missing else ""))
+            return
         cmp = " ".join(q(x) for x in compose)
         cl = " ".join(q(x) for x in cli)
         lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'",

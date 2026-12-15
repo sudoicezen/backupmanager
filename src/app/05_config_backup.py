@@ -467,7 +467,7 @@
 
     def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
         if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
-            self.state = cfgbak_keep_secrets(load_state(), self.state)
+            self.state = cfgbak_keep_local_trust(cfgbak_keep_secrets(load_state(), self.state), self.state)
             save_state(self.state)
             self.set_timer(3.0, lambda: self._settings_format_check(after_restore=True))
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
@@ -1004,6 +1004,7 @@
                        "dest": dest, "mode": "oneway", "tool": "rclone", "trigger": "cron-user",
                        "schedule": v["when"], "create_marker": True, "download_hash": False, "watch": "path1",
                        "settle_seconds": "", "max_wait_seconds": "", "bisync_poll_seconds": ""}
+                set_sync_dests(res, [dest])   # (one place, even with a comma in its name)
                 self._save_sync_job(res, None)
                 made = next((j for j in self.state.get("syncs", []) if j.get("label") == res["label"]), None)
                 if made:

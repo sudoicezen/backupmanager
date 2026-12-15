@@ -584,8 +584,11 @@ def run_dr_auto(folder: Path) -> int:
     subprocess.run(["bash", str(folder / "rehearse.sh"), "all"], env=env, cwd=folder,
                    stdout=open(folder / "last-run.log", "w"), stderr=subprocess.STDOUT)
     text, ok = dr_report_text(folder)
-    subprocess.run(["bash", str(folder / "rehearse.sh"), "down"], env=env, cwd=folder, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL)
+    down = subprocess.run(["bash", str(folder / "rehearse.sh"), "down"], env=env, cwd=folder, capture_output=True,
+                          text=True)
+    if down.returncode != 0:   # (restored files or a disk left behind: said in the report, never silent)
+        ok = False
+        text += "\n\n⚠️ Ending it didn't finish: " + (down.stdout.strip().splitlines() or ["see rehearse.sh down"])[-1]
     state = load_state()
     send_notifications(state, f"🚑 Recovery rehearsal — {socket.gethostname()}" + ("" if ok else " (problems)"),
                        text[:3800], ok=ok, source="Recovery rehearsal")

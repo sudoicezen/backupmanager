@@ -1,26 +1,26 @@
 {
  "format": 1,
- "core": "2026.12.15.1",
+ "core": "2026.12.15.2",
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
    "version": 6,
    "sha256": "f65c2baf574799728d4cb51569687a809f5c99c3a3eacc48a9bb58d1e45684a5",
-   "core_min": "2026.12.10.254",
+   "core_min": "2026.12.15.2",
    "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/…) is read for the check through sudo — never an empty one. Picks the right Backrest container (a running one, the closest mount). A repository with no env, or a plan with one path as text, no longer crashes. Uses the app's own number reader instead of a copy of it (a copy with the same name replaced the app's for everything while the add-on was on)."
   },
   "container_common.py": {
    "id": "container_common",
    "version": 8,
    "sha256": "e6e38b43599d6d5d50abb6d05150b29cdce0f560f416b7c0471d23935b750399",
-   "core_min": "2026.12.10.254",
+   "core_min": "2026.12.15.2",
    "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too. A stack that isn't running isn't moved to Podman (start it under Docker first). The Podman page uses podman-compose when it's there. A volume restore reads the whole tarball before emptying anything. Save images: a quote in the folder name is safe. The Podman page works with podman-compose (it has no --project-directory: run from the stack's folder); a stack's compose files are kept as full paths; a move whose steps failed is put back at once."
   },
   "disktools.py": {
    "id": "disktools",
    "version": 3,
    "sha256": "5ba40df0ddaf58a2bd3a1e4fb50f60752166914ee8a2513f2c789de33f9ffc14",
-   "core_min": "2026.12.10.254",
+   "core_min": "2026.12.15.2",
    "notes": "Every step that writes to a drive checks first that it's still the same drive (now built into the step itself, so no tool can miss it); Add a Partition formats only the one partition it made."
   },
   "docker.py": {
@@ -55,7 +55,7 @@
    "id": "sharing",
    "version": 3,
    "sha256": "3fe1702df2657ea288e51602c4eaf4c0e370b619ef34b5b1959669c5bbb8d7ab",
-   "core_min": "2026.12.10.254",
+   "core_min": "2026.12.15.2",
    "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\". Anonymous access never acts as root: a root-owned folder's guests (Samba) and clients (NFS) act as nobody."
   },
   "uptime.py": {
@@ -69,14 +69,14 @@
    "id": "vmlab",
    "version": 3,
    "sha256": "aa852f101a1ebf624a37cdf025fbae886e899239c5c89c128cbab6d16caa2486",
-   "core_min": "2026.12.10.254",
+   "core_min": "2026.12.15.2",
    "notes": "Removing or ending a rehearsal says exactly what couldn't be removed (restored files, a disk) and keeps it listed to end again — it said \"gone\" whatever happened; the monthly run's report says so too. Plus version 2's fixes."
   },
   "wireguard.py": {
    "id": "wireguard",
    "version": 5,
    "sha256": "d9e8525771d4f25d3f95e18e0aa50ab97dbe6db7efaa4ea0a6ab674312553b6d",
-   "core_min": "2026.12.10.254",
+   "core_min": "2026.12.15.2",
    "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused — the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed); every older key of that host goes once the new one works. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed; when the connection is lost, the host is asked which key it uses, never guessed); every older key of that host goes once the new one works."
   }
  }

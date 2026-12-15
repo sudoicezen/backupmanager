@@ -338,6 +338,50 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.15.2
+
+**A safety release: please update.** The whole app was reviewed several times over; this fixes what was found. Some of
+it could lose data. At its first start it asks to write your job files again — say yes: that's what brings these fixes
+to your existing jobs.
+
+**Your data**
+- **A mirror never empties your copy by mistake.** When the source folder turns out empty (an unplugged drive, files
+  deleted by accident), the mirror stops and asks. That check was off with a deletion limit of 0, for a source on
+  another computer, and when counting the deletions failed.
+- **Backups get the same check.** When a job's folders are suddenly empty, its old backups are not thinned that run —
+  for restic, Borg, Kopia, tar and Backrest plans.
+- **Big files to a slow server arrive.** A sync gave a server 1 minute to answer after an upload; one that needs longer
+  (Seafile with files of many GB) got the same file again and again, and the sync never finished. Now 30 minutes.
+- **Mirrors and copy syncs keep what they delete or replace** for 14 days, in a hidden `.backupmanager-kept` folder at the
+  destination (7, 14, 30 days or off, per sync). Nothing is kept on a disk with less than 10% free. Removing a sync, or
+  changing its destination, offers to delete its kept copies.
+- **Changing a repository's password never locks out another job:** the old password stays valid until every job on
+  that repository has the new one, and you're told which one hasn't.
+- **Borg** excludes with a folder in them (`.local/share/Trash`) work; a **Kopia** exclude for one folder no longer
+  applies to the others, and its repository folder is only made when you add the destination.
+- **Restoring a container stack** can no longer write outside its own folders.
+
+**Security**
+- **Shared folders (Samba / NFS): anonymous guests never act as root**, also not in a folder that belongs to root.
+  If you share one, save the share again after updating.
+- **What root runs reads only root's own files:** never one behind a link or in your home folder, and never an rclone
+  setup that starts a program.
+- **Config backups "without passwords" leave out every login:** in any address, and in old copies of your settings.
+- **Restoring a config backup** puts only real SSH keys and saved versions into ordinary folders, never as programs.
+- **Importing a job from a file is gone:** such a file could decide what this computer runs or deletes. Exporting
+  stays, and using an existing repository works as before.
+
+**Also**
+- A restore with the plain-bash kit alone brings back the alert sender, so failed backups are reported at once.
+- Logs no longer grow for ever: 60 days and the newest 200 per job (checks and restore drills 400 days).
+- The Discord test says when the message didn't go. A folder name with a comma is one folder.
+- Add-ons: **Docker/Podman** (works with podman-compose; a stopped stack isn't moved; a volume is emptied only after its
+  backup was read in full), **WireGuard** (setting a host up again keeps its address and its working tunnel),
+  **sharing**, **Backrest importer**, **disk tools** and **rehearsal**.
+
+Everything found, with its fix: [docs/REVIEW-2026-12-15.md](docs/REVIEW-2026-12-15.md); the choices made:
+[docs/DECISIONS.md](docs/DECISIONS.md).
+
 ### 2026.12.15.1
 
 **A nightly config backup no longer fails over root's job scripts.** A scheduled 🛡 Config Backup runs as you, with no
@@ -413,23 +457,6 @@ up?" starts with "What kind of thing?":
   destination runs on its own inside the script, and stopping only the script left them going (tested for real with
   two destinations); a sync's numbers are matched by its exact source and destination (two syncs from one folder never
   swap numbers — or a Stop); pressing ▶ twice keeps the first run listed; a root sync is stopped through sudo.
-
-### 2026.12.10.251
-
-**🚀 Set Up a Backup starts with the tool** (the owner's idea: each backup tool is a choice to turn on).
-- Step 1 is "Which tool?": **restic** (recommended, always there) or Borg, Kopia or plain tar archives — picking one of
-  those turns its plugin on (📦 More backup tools), and offers to install the program if it's missing.
-- Then the guide is that tool's own: "Where?" lists only the places it can use (Borg: a drive, a folder or another
-  computer — no cloud storage), and there's no "which tool?" in the middle any more. Borg over SSH says right away
-  when borg isn't on the other computer, with the ways back.
-- The proof at the end (the first backup, then 3 of its files restored and compared) now works for every tool.
-- A plugin's preset (Immich) still starts at "where", with restic.
-- From the review: a Borg backup that failed is never "proven" (its script's exit 1 is a failure — borg's own warnings
-  are already 0); "Just run the first backup" no longer crashes for Borg, Kopia and tar (an old mistake, now on the
-  main path); changing the tool keeps the place you typed when the new tool can use it; a tool's plugin is turned on
-  when the job is made, not at step 1 (nothing is made before "Create it").
-- **New: [docs/FILES.md](docs/FILES.md)** — every place backupmanager writes (in your home folder and, only for what
-  needs root, outside it), what's in each, and what it never touches. Linked from the README.
 <!-- recent-changes:end -->
 
 ## License

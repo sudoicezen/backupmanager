@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.15.1"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.15.2"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -21267,7 +21267,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "8f3f17dea707edbb37369823c2d1db4def549d1ce08578b57c9e1475bf8cb785", "requires": [], "view": "",
+                         "sha256": "e6e38b43599d6d5d50abb6d05150b29cdce0f560f416b7c0471d23935b750399", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -21277,12 +21277,12 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Recovery rehearsal", "file": "vmlab.py",
-              "sha256": "289662457177752f6dc953934395d4241640444fe11c78a7bc88eb76aa8c6777", "requires": [], "view": "",
+              "sha256": "aa852f101a1ebf624a37cdf025fbae886e899239c5c89c128cbab6d16caa2486", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["rehearsal"],
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "e24953db5a1d4d923b7223f99acef4f034984ea785125166b8c136b055ba1f9e", "requires": [],
+                  "sha256": "d9e8525771d4f25d3f95e18e0aa50ab97dbe6db7efaa4ea0a6ab674312553b6d", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -21294,18 +21294,18 @@ MODULE_INDEX: dict[str, dict] = {
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "76a7bb9d1e2ae82a9191f3299e289c8ebec1e604e3b0c5b2ac4ef51017a7223b", "requires": [],
+                "sha256": "3fe1702df2657ea288e51602c4eaf4c0e370b619ef34b5b1959669c5bbb8d7ab", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
     "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
-                       "sha256": "e978b1d5a669a3ba1c4187fe251bf23b9ae38d62841efad656afc4cd4b6e9f4b", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "sha256": "f65c2baf574799728d4cb51569687a809f5c99c3a3eacc48a9bb58d1e45684a5", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
     "disktools": {"title": "Disk tools", "file": "disktools.py",
-                  "sha256": "827720c5b12f0450395575ebec8eac51a4caacbee38fa6ef1807b7b5ececeb1b", "requires": [],
+                  "sha256": "5ba40df0ddaf58a2bd3a1e4fb50f60752166914ee8a2513f2c789de33f9ffc14", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["disktools"],
                   "about": "Partitioning (guided layouts, partition tables, adding and deleting partitions), Wipe and "
                            "NUKE (zero a whole drive). Format, the terminal partition editor and the bootable USB stay "
@@ -21328,7 +21328,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 3, "docker": 1, "podman": 1, "vmlab": 1, "wireguard": 1, "firewall": 1, "sharing": 1, "backrestimport": 1, "disktools": 1, "remotehealth": 1, "uptime": 1}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 8, "docker": 1, "podman": 1, "vmlab": 3, "wireguard": 5, "firewall": 1, "sharing": 3, "backrestimport": 6, "disktools": 3, "remotehealth": 1, "uptime": 1}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 

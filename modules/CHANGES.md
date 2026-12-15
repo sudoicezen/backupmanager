@@ -5,18 +5,18 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
-- **8** (2026-12-15, not released yet) — the Podman page works with podman-compose (it has no --project-directory:
+- **8** (2026-12-15) — the Podman page works with podman-compose (it has no --project-directory:
   run from the stack's folder; its relative compose file names are read as full paths); a move whose steps failed is
   put back at once.
-- **7** (2026-12-15, not released yet) — a stack that isn't running isn't moved to Podman ("start it under Docker
+- **7** (2026-12-15) — a stack that isn't running isn't moved to Podman ("start it under Docker
   first": after the move there'd be nothing to check it against); the Podman page uses podman-compose when it's there
   (`podman compose` can hand the work to Docker's tool); a volume restore reads the whole tarball before emptying
   anything; a quote in a folder name is safe in "Save images".
-- **6** (2026-12-15, not released yet) — the undo puts the stack folder's own owner back too.
-- **5** (2026-12-15, not released yet) — a stack's folder and files from container labels count only inside that
+- **6** (2026-12-15) — the undo puts the stack folder's own owner back too.
+- **5** (2026-12-15) — a stack's folder and files from container labels count only inside that
   folder, and Delete lists the files; `$` kept in a converted container's command; a move of a stack with nothing
   running says it wasn't checked; the undo skips a file whose folder now leads elsewhere; folder names quoted.
-- **4** (2026-12-15, not released yet) — review fixes: a move to Podman that worked is no longer rolled back
+- **4** (2026-12-15) — review fixes: a move to Podman that worked is no longer rolled back
   (podman-compose names containers `proj_svc_1`, Docker `proj-svc-1`: now matched by compose service); the undo
   script goes on past files that are gone and says which; nothing changes when the owners couldn't be recorded; a
   rollback puts the old owners back before Docker starts the stack, then checks it runs; a stack name from a hand-set
@@ -39,48 +39,48 @@ versions in backupmanager 2026.12.10.254.
 
 ## Sharing (`sharing`)
 
-- **3** (2026-12-15, not released yet) — anonymous access never acts as root: a root-owned folder's guests (Samba)
+- **3** (2026-12-15) — anonymous access never acts as root: a root-owned folder's guests (Samba)
   and clients (NFS) act as nobody (before, every client was root there).
-- **2** (2026-12-15, not released yet) — shares made here were listed twice (the second as "other (smb.conf)").
+- **2** (2026-12-15) — shares made here were listed twice (the second as "other (smb.conf)").
 
 ## Backrest importer (`backrestimport`)
 
-- **6** (2026-12-15, not released yet) — uses the app's own number reader instead of a copy with the same name
+- **6** (2026-12-15) — uses the app's own number reader instead of a copy with the same name
   (while the add-on was on, the copy replaced the app's everywhere; they read numbers the same way).
-- **5** (2026-12-15, not released yet) — picks the right Backrest container (a running one, the mount closest to
+- **5** (2026-12-15) — picks the right Backrest container (a running one, the mount closest to
   config.json); a repository with no env, or a plan with one path written as text, no longer crashes.
-- **4** (2026-12-15, not released yet) — a plan's rclone config that root keeps (/root/…) is read through sudo for the
+- **4** (2026-12-15) — a plan's rclone config that root keeps (/root/…) is read through sudo for the
   check — never taken as empty.
-- **3** (2026-12-15, not released yet) — a plan inside nested mounts (`/userdata` and `/userdata/photos`) maps
+- **3** (2026-12-15) — a plan inside nested mounts (`/userdata` and `/userdata/photos`) maps
   through the innermost one (it mapped to the outer mount's empty mountpoint folder: an empty backup); a plan path of
   `/` works.
-- **2** (2026-12-15, not released yet) — a plan's relative paths and excludes that start with a dot (`.cache`) keep it
+- **2** (2026-12-15) — a plan's relative paths and excludes that start with a dot (`.cache`) keep it
   (they were mapped to `/cache` — the wrong folder). Needs the next backupmanager (`br_rel_abs`).
 
 ## Rehearsal (`vmlab`)
 
-- **3** (2026-12-15, not released yet) — ending or removing a rehearsal names what couldn't be removed (restored
+- **3** (2026-12-15) — ending or removing a rehearsal names what couldn't be removed (restored
   files, a disk) and keeps it listed; the monthly run's report says so.
-- **2** (2026-12-15, not released yet) — two rehearsals whose names come out the same (`bmdr-<name>`, cut to 24
+- **2** (2026-12-15) — two rehearsals whose names come out the same (`bmdr-<name>`, cut to 24
   characters) are refused (one would take the other's VM down and delete its restored files); re-planning into another
   rehearsal's folder is refused; a sync's view that couldn't be made read-only is unmounted at once, and ending a
   rehearsal deletes nothing while something is still mounted inside it.
 
 ## Disk tools (`disktools`)
 
-- **3** (2026-12-15, not released yet) — the same-drive check is part of every drive-writing step (no tool can miss
+- **3** (2026-12-15) — the same-drive check is part of every drive-writing step (no tool can miss
   it); Add a Partition formats only the single partition it made.
-- **2** (2026-12-15, not released yet) — New Partition Table, Guided Partitioning and Delete Partition check right
+- **2** (2026-12-15) — New Partition Table, Guided Partitioning and Delete Partition check right
   before writing that the drive's own name still leads to the same /dev/sdX (Wipe and NUKE already did).
 
 ## WireGuard (`wireguard`)
 
-- **5** (2026-12-15, not released yet) — when a deploy's connection is lost, the host is asked which key it installed;
+- **5** (2026-12-15) — when a deploy's connection is lost, the host is asked which key it installed;
   without an answer its address stays with the key that worked.
-- **4** (2026-12-15, not released yet) — a re-deploy keeps the host's tunnel address (its old key keeps it until the new
+- **4** (2026-12-15) — a re-deploy keeps the host's tunnel address (its old key keeps it until the new
   one is confirmed); every older key of that host goes once the new one works.
-- **3** (2026-12-15, not released yet) — every device gets its own config file (deploy to hosts too: `alice@nas` and
+- **3** (2026-12-15) — every device gets its own config file (deploy to hosts too: `alice@nas` and
   `root@nas` shared one, with its private key); a re-deploy keeps the host's working tunnel until the new one is in
   place; the key copied to a host is removed even when installing fails.
-- **2** (2026-12-15, not released yet) — two device names that make the same file name are refused (the second
+- **2** (2026-12-15) — two device names that make the same file name are refused (the second
   overwrote the first one's config and key).

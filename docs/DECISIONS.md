@@ -230,8 +230,12 @@ the docker plugin right?" — yes: that's where containers are made, and it's of
   the one-time chown (`sudo chown -R` for Docker; `podman unshare chown -R 0:0` for rootless) — shown, never run.
   The converter that would change them (old owners saved, typed confirmation) stays a possible later step.
 - **Databases** are left as they are: their own user is on purpose; they're backed up with a dump step.
-- **Open — a Docker → Podman converter** (the owner asked about it 2026-12-14; recommended: hold until the owner
-  decides). It doesn't make backups safer, and a
+- **A Docker → Podman converter — shipped as the Docker / Podman add-on's version 3** (the owner asked about it,
+  then "go ahead with everything else"; the first add-on-only release, no new backupmanager). Built the careful way
+  recommended below: one stack, checks first, the plan agreed to, an undo script before anything changes, the Docker
+  copy stopped with restart 'no' and kept, rolled back if Podman can't start it. Only `podman-compose` — never
+  `podman compose`, which may hand the work to Docker's own compose tool and so to the Docker daemon (found in a real
+  run). It doesn't make backups safer, and a
   half-done move (two copies on one folder, a live database copied) is how data gets lost: images, volumes,
   networks, restart after reboot (Podman needs podman-restart or Quadlet units), ports below 1024 and the Docker
   socket all differ. If wanted later: one stack at a time, checks first, the Docker copy kept until removed by you.

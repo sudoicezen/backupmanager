@@ -117,10 +117,14 @@ async def test_i_agree_dismisses_cleanly(bm):
 
 
 def test_module_fingerprints_match_the_files():
+    """Every add-on file in the repo is one this version accepts: its baseline fingerprint, or (since add-ons have
+    their own versions, 2026.12.10.254) a newer version listed in the checkout's modules/index.json."""
     import hashlib
+    mods = BM.Path(__file__).resolve().parents[1] / "modules"
     for mid, info in BM.MODULE_INDEX.items():
-        data = (BM.Path(__file__).resolve().parents[1] / "modules" / info["file"]).read_bytes()
-        assert hashlib.sha256(data).hexdigest() == info["sha256"], f"{info['file']}: pinned hash is out of date"
+        data = (mods / info["file"]).read_bytes()
+        assert BM.module_accepts(mid, hashlib.sha256(data).hexdigest(), mods) is not None, \
+            f"{info['file']}: neither its pinned baseline nor listed in modules/index.json — run tools/build.py"
 
 
 async def test_palette_lists_pages_and_buttons(bm):
@@ -10920,3 +10924,62 @@ async def test_guide_walks_an_app_to_where(bm, monkeypatch, tmp_path):
         assert app._fb["sources"] == [str(stack)] and got["extra"] == []
         await _fb_step(app, pilot, press="#f-fb-back")                # ‹ Back: what to back up again
         assert "What should be backed up" in app.screen.title_text
+
+
+def test_moving_a_stack_to_podman_checks_first(tmp_path):
+    """The owner, 2026-12-14: Docker → Podman, the careful way — checks first. Refused, with the reason: a container that
+    manages Docker (its socket), data in a named volume (root's folder), a host port below the unprivileged start, a
+    folder that isn't yours alone. The folders it writes to are the ones given to you; LinuxServer images are noted."""
+    cc = _cc_module()
+    home = tmp_path / "home"
+    stack = home / "stacks" / "web"
+    (stack / "data").mkdir(parents=True)
+    s = {"name": "web", "dir": str(stack), "files": str(stack / "compose.yaml")}
+    ok = [{"Name": "/web", "Config": {"Image": "nginx"}, "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"},
+                                                                         "PortBindings": {"80/tcp": [{"HostPort": "8080"}]}},
+           "Mounts": [{"Type": "bind", "Source": str(stack / "data"), "RW": True},
+                      {"Type": "bind", "Source": "/etc/localtime", "RW": False}]}]
+    r = cc.podman_move_check(s, ok, 1000, str(home))
+    assert r["blockers"] == [] and r["folders"] == [str(stack / "data")] and r["restart"] is True
+    # (each restart setting kept, to put back exactly: compose doesn't notice a `docker update` — found in a real run)
+    assert r["policies"] == {"web": "unless-stopped"}
+    bad = [{"Name": "/portainer", "Config": {"Image": "lscr.io/linuxserver/x"}, "HostConfig": {
+        "PortBindings": {"443/tcp": [{"HostPort": "443"}]}},
+            "Mounts": [{"Type": "bind", "Source": "/var/run/docker.sock", "RW": True},
+                       {"Type": "volume", "Name": "pdata", "Source": "/var/lib/docker/volumes/pdata/_data"},
+                       {"Type": "bind", "Source": "/srv", "RW": True}]}]
+    r = cc.podman_move_check(s, bad, 1000, str(home))
+    text = "\n".join(r["blockers"])
+    assert "talks to Docker itself" in text and "named volume 'pdata'" in text and "host port 443" in text
+    assert "/srv" in text and "isn't a folder of yours alone" in text
+    assert any("keep-id" in n for n in r["notes"])
+    assert cc.podman_move_check({"name": "x", "dir": "", "files": ""}, [], 1000, str(home))["blockers"]
+    undo = cc.podman_undo_script([("0:0", "/a/it's"), ("1000:1000", "/a/mine"), ("999:999", "/a/db")], 1000, 1000)
+    assert "chown -h 0:0 '/a/it'\"'\"'s'" in undo and "/a/mine" not in undo and "chown -h 999:999 /a/db" in undo
+
+
+async def test_move_to_podman_plan_and_steps(bm, monkeypatch, tmp_path):
+    """The plan is shown and agreed to first; the steps keep the Docker copy (stopped, restart 'no' — a reboot never
+    starts it next to the Podman one), give only its folders to you, and start it with Podman."""
+    import types
+    cc = _cc_module()
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "move_to_podman" in vars(v))
+    ran, results = [], []
+    app = types.SimpleNamespace(_run_terminal_steps=lambda steps, intro="": ran.extend(steps) or True,
+                                _result=lambda t, ok, x: results.append((ok, x)),
+                                run_worker=lambda fn, **k: None, state={})
+    page = types.SimpleNamespace(app=app, eng=types.SimpleNamespace(name="docker", base=["docker"],
+                                                                    compose=["docker", "compose"]), p="cm-docker")
+    page._compose = lambda s, *a: cls._compose(page, s, *a)
+    page._podman_up_cmd = lambda s, pc, *a: cls._podman_up_cmd(page, s, pc, *a)
+    s = {"name": "web", "dir": "/home/u/stacks/web", "files": "/home/u/stacks/web/compose.yaml"}
+    info = {"blockers": [], "notes": [], "folders": ["/home/u/stacks/web/data"], "restart": True}
+    cls._podman_steps(page, s, info, ["podman-compose"], ["web"], "/tmp/undo.sh")
+    assert ran[0][:4] == ["docker", "compose", "-p", "web"] and ran[0][-1] == "stop"
+    assert ran[1] == ["docker", "update", "--restart", "no", "web"]
+    assert ran[2] == ["sudo", "chown", "-R", f"{BM.os.getuid()}:{BM.os.getgid()}", "/home/u/stacks/web/data"]
+    # (podman-compose itself, run from the stack's folder — it has no --project-directory: found in a real run)
+    assert ran[3][:5] == ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", "/home/u/stacks/web"]
+    assert ran[3][5:8] == ["podman-compose", "-p", "web"] and ran[3][-2:] == ["up", "-d"]
+    cls._podman_plan(page, s, dict(info, blockers=["Podman isn't installed here."]), [], ["web"])
+    assert results and results[-1][0] is False and "Nothing was changed" in results[-1][1]

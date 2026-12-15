@@ -482,6 +482,75 @@ def run_as_compose_lines(plan: dict, indent: str = "    ") -> list[str]:
     return [f'{indent}{k}: "{v}"' for k, v in plan["keys"].items()]
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# 🔄 moving a compose stack from Docker to rootless Podman (the owner, 2026-12-14: one stack at a time, checks first,
+# the Docker copy kept until you remove it, undo written before anything changes)
+def podman_move_check(stack: dict, infos: list[dict], uid: int, home: str, unpriv_start: int = 1024) -> dict:
+    """What moving this stack to rootless Podman runs into. {"blockers": [...], "notes": [...], "folders": [the
+    bind-mounted folders its containers write to — given to you], "restart": bool}. Pure: everything it needs is
+    passed in (the stack, its containers' inspect output)."""
+    blockers, notes, folders, restart = [], [], [], False
+    policies: dict[str, str] = {}   # (each container's restart setting, to put back exactly if the move is undone)
+    if not stack.get("dir") or not stack.get("files"):
+        blockers.append("Its folder or compose file isn't known (it wasn't started with compose here) — "
+                        "🧩 Turn a container into a compose stack first.")
+    for info in infos:
+        name = (info.get("Name") or "").lstrip("/")
+        hc = info.get("HostConfig") or {}
+        img = str((info.get("Config") or {}).get("Image") or "")
+        rp = hc.get("RestartPolicy") or {}
+        pol = str(rp.get("Name") or "no")
+        if pol == "on-failure" and rp.get("MaximumRetryCount"):
+            pol = f"on-failure:{rp['MaximumRetryCount']}"
+        policies[name] = pol or "no"
+        if pol.split(":")[0] in ("always", "unless-stopped", "on-failure"):
+            restart = True
+        for m in info.get("Mounts") or []:
+            src = str(m.get("Source") or "")
+            if src.endswith((".sock", "docker.sock")) or "docker.sock" in src:
+                blockers.append(f"{name} talks to Docker itself ({src}) — it manages Docker, so it can't run "
+                                "under Podman as it is.")
+            elif m.get("Type") == "volume":
+                blockers.append(f"{name} keeps data in the named volume '{m.get('Name')}' — in a folder only "
+                                "root may open, so it can't be carried over as you. Move it into a folder first "
+                                "(💾 Volumes › Back up, then mount a folder in the compose file).")
+            elif m.get("Type") == "bind" and m.get("RW") is not False and not NOT_DATA_MOUNT.search(src) \
+                    and os.path.isdir(src):
+                if not chown_safe(src, home, stack.get("dir", "")):
+                    blockers.append(f"{name} writes to {src}, which isn't a folder of yours alone (a system or "
+                                    "shared folder) — rootless Podman runs it as you, so it would need to be yours.")
+                elif src not in folders:
+                    folders.append(src)
+        for _cport, binds in (hc.get("PortBindings") or {}).items():
+            for b in binds or []:
+                try:
+                    hp = int(str(b.get("HostPort") or "0").split("-")[0])
+                except ValueError:
+                    hp = 0
+                if 0 < hp < unpriv_start:
+                    blockers.append(f"{name} uses host port {hp} — below {unpriv_start}, rootless Podman may not "
+                                    "use it (a system setting changes that: sysctl net.ipv4.ip_unprivileged_port_start"
+                                    f"={hp} — not changed for you).")
+        if hc.get("Privileged") or hc.get("Devices"):
+            notes.append(f"{name} uses devices or runs privileged — that may not work rootless; check it after.")
+        if PUID_IMAGES.search(img):
+            notes.append(f"{name} is a LinuxServer / hotio image: under rootless Podman the files it writes belong "
+                         "to a sub-id, not you, unless its compose has userns_mode: keep-id + user: \"0:0\" (its 🧑 "
+                         "menu entry shows the lines).")
+    return {"blockers": list(dict.fromkeys(blockers)), "notes": list(dict.fromkeys(notes)), "folders": folders,
+            "restart": restart, "policies": policies}
+
+
+def podman_undo_script(owners: list[tuple[str, str]], uid: int, gid: int) -> str:
+    """The exact undo of giving folders to you: one chown per entry whose owner was someone else. owners: (uid:gid,
+    path) as `find -printf '%U:%G\\0%p\\0'` gave them."""
+    lines = ["#!/bin/sh", "# Puts back who owned each file before the move to Podman (run it with sudo).", "set -e"]
+    for og, path in owners:
+        if og != f"{uid}:{gid}":
+            lines.append(f"chown -h {shlex.quote(og)} {shlex.quote(path)}")
+    return "\n".join(lines) + "\n"
+
+
 COMPOSE_TOP = {"version", "name", "services", "networks", "volumes", "configs", "secrets", "include", "models"}
 SERVICE_KEYS = set("""annotations attach blkio_config build cap_add cap_drop cgroup cgroup_parent command configs
 container_name cpu_count cpu_percent cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares cpus cpuset
@@ -2339,6 +2408,9 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 lambda: self.move_stack(s))] if s.get("managed_by") else
               [(f"📦 Move it into the stacks folder ({self._saved_root()})…", lambda: self.move_stack(s))]) \
             if s in self.outside_root() else []
+        if self.eng.name == "docker" and s.get("dir"):
+            mv = mv + [("🔄 Move it to Podman (rootless) — checks first, the Docker copy kept…",
+                        lambda: self._managed(s, "Move", lambda: self.move_to_podman(s)))]
         if s.get("down"):
             return mv + [("▶ Up (start / create everything)", lambda: self._managed(s, "Start", lambda: self._stack_cmd(
                         s, f"▶ {nm} up", "up", "-d"))),
@@ -2362,6 +2434,162 @@ echo ">>> ✅ Restored {name} — start its containers again."
                     f"Take '{nm}' down?", "Stops and removes the stack's containers and networks. Volumes and the "
                     "compose files are kept, so ▶ Up brings it back.", "Down",
                     lambda: self._stack_cmd(s, f"⏹ {nm} down", "down"), "warning"))]
+
+    # -- 🔄 one stack from Docker to rootless Podman
+    def move_to_podman(self, s: dict) -> None:
+        def work() -> None:
+            blockers, info = [], {}
+            pod = shutil.which("podman")
+            pcompose: list[str] = []
+            if not pod:
+                blockers.append("Podman isn't installed here.")
+            else:
+                if subprocess.run(["podman", "ps", "-q"], capture_output=True, timeout=30).returncode != 0:
+                    blockers.append("Podman doesn't answer as you (try `podman ps` in a terminal; after an update "
+                                    "`podman system migrate` often fixes it).")
+                # (podman-compose itself — never `podman compose`: it may hand over to Docker's own compose tool,
+                # which talks to the DOCKER daemon unless told otherwise — the "move" would start it on Docker again)
+                if shutil.which("podman-compose"):
+                    pcompose = ["podman-compose"]
+                else:
+                    blockers.append("podman-compose isn't installed (`podman compose` alone may hand the work to "
+                                    "Docker's compose tool — talking to Docker, not Podman).")
+            names = [c["name"] for c in s.get("containers") or []]
+            infos = self.eng.inspect(*names) if names else []
+            try:
+                unpriv = int(open("/proc/sys/net/ipv4/ip_unprivileged_port_start").read().strip())
+            except (OSError, ValueError):
+                unpriv = 1024
+            info = podman_move_check(s, infos, os.getuid(), str(bm.HOME), unpriv)
+            if pod:
+                r = subprocess.run(["podman", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True,
+                                   timeout=30)
+                clash = sorted(set(r.stdout.split()) & set(names))
+                if clash:
+                    blockers.append(f"Podman already has container(s) called {', '.join(clash)}.")
+            info["blockers"] = blockers + info["blockers"]
+            self.app.call_from_thread(self._podman_plan, s, info, pcompose, names)
+        self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    def _podman_plan(self, s: dict, info: dict, pcompose: list[str], names: list[str]) -> None:
+        nm = s["name"]
+        if info["blockers"]:
+            self.app._result(f"🔄 {nm} can't move to Podman yet", False, "\n".join(
+                [f"• {b}" for b in info["blockers"]] + ["", "Nothing was changed."]))
+            return
+        me = f"{os.getuid()}:{os.getgid()}"
+        steps = ["1. Write down who owns every file in its folders, as an undo script (before anything changes)",
+                 "2. Stop the Docker copy and set its restart to 'no' (so a reboot never starts it next to the "
+                 "Podman one) — its containers, images and settings are kept",
+                 (f"3. Give its folders to you (sudo chown -R {me}): {', '.join(info['folders'])}" if info["folders"]
+                  else "3. (no folders to give to you)"),
+                 "4. Start it with Podman (images are pulled first: that can take a while)",
+                 "5. Check every container runs — if not: the Podman copy is taken down, the Docker copy started "
+                 "again, and the undo script shown"] + \
+            (["6. Turn on Podman's restart-after-reboot service (podman-restart)"] if info["restart"] else [])
+        text = (f"Moves '{nm}' to rootless Podman — one stack, run as you.\n\n" + "\n".join(steps) +
+                ("\n\n" + "\n".join(f"ℹ️ {n}" for n in info["notes"]) if info["notes"] else "") +
+                "\n\nThe Docker copy stays until you remove it (Docker page › this stack › ⏹ Down). Every command "
+                "runs in the terminal, where you see it.")
+        self.app._confirm(f"🔄 Move {nm} to Podman?", text, "Move It",
+                          lambda: self._podman_run(s, info, pcompose, names), "error")
+
+    def _podman_run(self, s: dict, info: dict, pcompose: list[str], names: list[str]) -> None:
+        nm, uid, gid = s["name"], os.getuid(), os.getgid()
+        if info["folders"] and not self.app._prime_sudo():
+            return
+
+        def prep() -> None:
+            owners: list[tuple[str, str]] = []
+            for d in info["folders"]:
+                r = subprocess.run(["sudo", "-n", "find", d, "-printf", "%U:%G\\0%p\\0"], capture_output=True,
+                                   timeout=1800)
+                parts = r.stdout.decode("utf-8", "surrogateescape").split("\0")
+                owners += list(zip(parts[0::2], parts[1::2]))
+            mdir = bm.CONFIG_DIR / "podman-moves"
+            mdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            undo = mdir / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', nm)}-undo-{time.strftime('%Y-%m-%d_%H-%M-%S')}.sh"
+            fd = os.open(undo, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(podman_undo_script(owners, uid, gid))
+            self.app.call_from_thread(self._podman_steps, s, info, pcompose, names, str(undo))
+        self.app.run_worker(prep, thread=True, group=f"{self.p}-op")
+
+    def _podman_up_cmd(self, s: dict, pcompose: list[str], *args: str) -> list[str]:
+        # (from the stack's folder: podman-compose has no --project-directory — its relative paths, ./data and
+        # .env, are read from where it runs)
+        cmd = list(pcompose) + ["-p", s["name"]]
+        for f in [x for x in s["files"].split(",") if x]:
+            cmd += ["-f", f]
+        return ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", s["dir"]] + cmd + list(args)
+
+    def _podman_steps(self, s: dict, info: dict, pcompose: list[str], names: list[str], undo: str) -> None:
+        nm = s["name"]
+        stop = self._compose(s, "stop")
+        if not stop:
+            return
+        steps = [stop, self.eng.base + ["update", "--restart", "no", *names]]
+        if info["folders"]:
+            steps.append(["sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", *info["folders"]])
+            s["_moved_folders"] = True
+        steps.append(self._podman_up_cmd(s, pcompose, "up", "-d"))
+        ok = self.app._run_terminal_steps(steps, f"🔄 Moving '{nm}' from Docker to Podman (undo script: {undo}).")
+        self.app.run_worker(lambda: self._podman_verify(s, info, pcompose, names, undo, ok), thread=True,
+                            group=f"{self.p}-op")
+
+    def _podman_verify(self, s: dict, info: dict, pcompose: list[str], names: list[str], undo: str,
+                       ran: bool) -> None:
+        nm = s["name"]
+        running = set()
+        for _ in range(20):        # (up to ~40 s for everything to come up)
+            r = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=30)
+            running = set(r.stdout.split())
+            if ran and set(names) <= running:
+                break
+            time.sleep(2)
+        if ran and set(names) <= running:
+            extra = ""
+            if info["restart"]:
+                rc = subprocess.run(["systemctl", "--user", "enable", "--now", "podman-restart.service"],
+                                    capture_output=True, text=True).returncode
+                lg = subprocess.run(["loginctl", "enable-linger", os.environ.get("USER", "")],
+                                    capture_output=True, text=True).returncode
+                extra = ("\n\nIt comes back after a reboot (podman-restart is on" +
+                         (", and your user's services start without a login)." if lg == 0 else
+                          ") — but only after you log in: `loginctl enable-linger` didn't work as you; run "
+                          "`sudo loginctl enable-linger $USER` once.") if rc == 0 else
+                         "\n\n⚠️ podman-restart couldn't be turned on — it won't come back after a reboot until "
+                         "you start it: `systemctl --user enable --now podman-restart.service`.")
+            moves = self.app.state.setdefault("podman_moves", {})
+            moves[nm] = {"when": time.time(), "undo": undo, "folders": info["folders"]}
+            bm.save_state(self.app.state)
+            bm.log_activity("Containers", f"Moved {nm} from Docker to Podman", undo)
+            self.app.call_from_thread(self.app._result, f"🔄 {nm} runs on Podman now", True,
+                                      f"All {len(names)} container(s) run under Podman, as you. The Docker copy is "
+                                      "stopped and won't start on its own; remove it when you're happy (Docker page › "
+                                      f"this stack › ⏹ Down).\n\nUndo script (who owned what): {undo}" + extra +
+                                      ("\n\n" + "\n".join(f"ℹ️ {n}" for n in info["notes"]) if info["notes"] else ""))
+            return
+        # (it didn't come up: back the way it was — Podman's copy down, Docker's restart settings as they were (compose
+        # doesn't notice a `docker update` — tested), then Docker's copy started)
+        back = [self._podman_up_cmd(s, pcompose, "down")] + \
+            [self.eng.base + ["update", "--restart", pol, n] for n, pol in sorted((info.get("policies") or {}).items())
+             if n in names] + [self._compose(s, "up", "-d") or []]
+        self.app.call_from_thread(self._podman_rollback, s, back, undo, sorted(set(names) - running))
+
+    def _podman_rollback(self, s: dict, back: list[list[str]], undo: str, missing: list[str]) -> None:
+        # (each step on its own: Podman's copy failing to come down must never keep Docker's from starting again)
+        intro = (f"🔄 '{s['name']}' didn't start under Podman ({', '.join(missing) or 'the move stopped'}) — putting "
+                 "it back on Docker.")
+        ok = True
+        for i, b in enumerate([b for b in back if b]):
+            ok = self.app._run_terminal_steps([b], intro if i == 0 else "")
+        self.app._result(f"🔄 {s['name']}: back on Docker", False,
+                         ("The Docker copy runs again, with its restart setting as it was." if ok else
+                          "⚠️ Putting it back didn't finish — check the Docker page (▶ Up starts it with its own "
+                          "settings).") + (f"\n\nIts folders were given to you; to put the old owners back: "
+                                           f"sudo sh {undo}" if s.get("_moved_folders") else ""))
+        self.refresh(True)
 
     # -- stacks we've seen stay listed after ▶ Down (their folder is remembered)
     def _known(self) -> dict:

@@ -2,9 +2,9 @@
  "_about": "Each add-on's version (bump it when its file changes \u2014 tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
  "modules": {
   "container_common": {
-   "version": 2,
+   "version": 3,
    "core_min": "2026.12.10.254",
-   "notes": ""
+   "notes": "\ud83d\udd04 Move a compose stack from Docker to rootless Podman \u2014 checks first, an undo script written before anything changes, the Docker copy stopped (never restarted by a reboot) and kept until you remove it; if Podman can't start it, it's put back on Docker as it was."
   },
   "docker": {
    "version": 1,

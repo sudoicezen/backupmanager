@@ -11,10 +11,10 @@
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 2,
-   "sha256": "430d87b23efc8dcb54591989a3cb64a605534e08aa6d04785c80bfd695c3ba2c",
+   "version": 3,
+   "sha256": "8f3f17dea707edbb37369823c2d1db4def549d1ce08578b57c9e1475bf8cb785",
    "core_min": "2026.12.10.254",
-   "notes": ""
+   "notes": "🔄 Move a compose stack from Docker to rootless Podman — checks first, an undo script written before anything changes, the Docker copy stopped (never restarted by a reboot) and kept until you remove it; if Podman can't start it, it's put back on Docker as it was."
   },
   "disktools.py": {
    "id": "disktools",

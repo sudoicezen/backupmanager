@@ -426,7 +426,8 @@
                 self.trigger_manual_sync(job, allow_deletes=-1, allow_dest=h.get("dest", ""))
                 self._result("↩ Files brought back", True, f"{here} is the same as {other} again. Every file that was "
                              f"replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} (hidden, "
-                             "never synced) — an edit of yours made meanwhile is in there too. The sync runs again.")
+                             "never synced) — an edit of yours made meanwhile is in there too. It's cleared after the "
+                             f"job's {sync_keep_days(job) or 1} day(s), like its other kept copies. The sync runs again.")
             self.set_status(f"⏳ Bringing the files back from {other}…")
             self.run_worker(work, thread=True, group="sync-emptied")
         self._confirm("↩ Bring the files back from the other side?",
@@ -475,8 +476,9 @@
                              f"{other} → .backupmanager-kept/deleted-{stamp}")
                 self.trigger_manual_sync(job, force_resync=False)
                 self._result("🗑 Apply the deletion", True, f"The files on {other} were moved into "
-                             f".backupmanager-kept/deleted-{stamp} there (hidden, never synced — delete that folder "
-                             "once you're sure). Both sides are empty now; the sync runs again.")
+                             f".backupmanager-kept/deleted-{stamp} there (hidden, never synced — cleared after the job's "
+                             f"{sync_keep_days(job) or 1} day(s), like its other kept copies; sooner if that disk gets "
+                             "nearly full). Both sides are empty now; the sync runs again.")
             self.set_status(f"⏳ Moving the files on {other} aside…")
             self.run_worker(work, thread=True, group="sync-emptied")
         self._confirm(f"🗑 Everything in {here} was deleted", f"Since the last sync every file in {here} was deleted. "

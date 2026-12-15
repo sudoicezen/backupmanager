@@ -520,3 +520,35 @@ def test_root_files_decided_as_root(tmp_path, monkeypatch):
     monkeypatch.setattr(BM, "read_maybe_root", lambda p: "[a]\ntype = local\n", raising=False)
     ok, why = BM.rclone_conf_rename("/home/x/linked/rclone.conf", "a", "b", sudo=True)
     assert ok is False
+
+
+def test_hand_made_kept_folders_follow_the_rules(tmp_path):
+    """Owner, 2026-12-15: the folders "apply the deletion" / "bring them back" make inside a two-way job's sides
+    (deleted-<date>, replaced-<date>) follow the kept-copy rules — cleared after the job's days, and at once on a disk
+    with less than 10% free (df here is a stand-in)."""
+    import re
+    import time as _t
+    sh = BM.SYNC_SCRIPT_TEMPLATE
+    start = sh.index("                local KS KC")
+    loop = sh[start:sh.index("\n                done\n            fi", start) + len("\n                done")]
+    low = re.search(r"^bm_kept_low_space\(\) \{.*?^\}", sh, re.S | re.M).group(0)
+    a, b = tmp_path / "a", tmp_path / "b"
+    today = _t.strftime("%Y-%m-%d")
+    for side in (a, b):
+        for name in ("deleted-2000-01-01_000000", f"replaced-{today}_000000", "mine"):
+            (side / ".backupmanager-kept" / name).mkdir(parents=True)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+
+    def run(pct: str) -> None:
+        (bin_ / "df").write_text(f"#!/bin/sh\necho h\necho '/dev/x 100 50 50 {pct} /'\n")
+        (bin_ / "df").chmod(0o755)
+        subprocess.run(["bash", "-c", low + f'\nf() {{ local CUT KR KN KB\nCUT=$(date -d "14 days ago" +%Y-%m-%d)\n'
+                        f'SOURCE="{a}"; DEST="{b}"\n{loop}\n}}\nf; true'], check=True,
+                       env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+    run("50%")
+    for side in (a, b):
+        assert sorted(p.name for p in (side / ".backupmanager-kept").iterdir()) == ["mine", f"replaced-{today}_000000"]
+    run("95%")   # (nearly full: everything before today goes — today's stays until tomorrow's run)
+    for side in (a, b):
+        assert sorted(p.name for p in (side / ".backupmanager-kept").iterdir()) == ["mine", f"replaced-{today}_000000"]

@@ -9549,6 +9549,31 @@ sync_worker() {
                         done
                     fi
                 done
+                # (and the folders "apply the deletion" / "bring them back" made inside each side — deleted-<date>,
+                # replaced-<date>: the same days, and cleared at once on a disk with less than 10% free; the owner,
+                # 2026-12-15)
+                local KS KC
+                for KS in "$SOURCE" "$DEST"; do
+                    KS="${KS%/}"
+                    [[ "$KS" == *: ]] && KR="${KS}.backupmanager-kept" || KR="$KS/.backupmanager-kept"
+                    KC="$CUT"
+                    [[ "$KR" == /* ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
+                    [[ -n "$KC" ]] || continue
+                    if [[ "$KR" == /* ]]; then
+                        [[ -d "$KR" && ! -L "$KR" ]] || continue
+                        for KN in "$KR"/deleted-* "$KR"/replaced-*; do
+                            KB=$(basename -- "$KN")
+                            [[ "$KB" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ ]] || continue
+                            [[ -d "$KN" && ! -L "$KN" && "${BASH_REMATCH[2]}" < "$KC" ]] && rm -rf -- "$KN"
+                        done
+                    else
+                        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+                            KN="${KN%/}"
+                            [[ "$KN" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ && "${BASH_REMATCH[2]}" < "$KC" ]] && \
+                                rclone purge "$KR/$KN" >/dev/null 2>&1
+                        done
+                    fi
+                done
             fi
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
@@ -42374,7 +42399,8 @@ class BackupManagerApp(App):
                 self.trigger_manual_sync(job, allow_deletes=-1, allow_dest=h.get("dest", ""))
                 self._result("↩ Files brought back", True, f"{here} is the same as {other} again. Every file that was "
                              f"replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} (hidden, "
-                             "never synced) — an edit of yours made meanwhile is in there too. The sync runs again.")
+                             "never synced) — an edit of yours made meanwhile is in there too. It's cleared after the "
+                             f"job's {sync_keep_days(job) or 1} day(s), like its other kept copies. The sync runs again.")
             self.set_status(f"⏳ Bringing the files back from {other}…")
             self.run_worker(work, thread=True, group="sync-emptied")
         self._confirm("↩ Bring the files back from the other side?",
@@ -42423,8 +42449,9 @@ class BackupManagerApp(App):
                              f"{other} → .backupmanager-kept/deleted-{stamp}")
                 self.trigger_manual_sync(job, force_resync=False)
                 self._result("🗑 Apply the deletion", True, f"The files on {other} were moved into "
-                             f".backupmanager-kept/deleted-{stamp} there (hidden, never synced — delete that folder "
-                             "once you're sure). Both sides are empty now; the sync runs again.")
+                             f".backupmanager-kept/deleted-{stamp} there (hidden, never synced — cleared after the job's "
+                             f"{sync_keep_days(job) or 1} day(s), like its other kept copies; sooner if that disk gets "
+                             "nearly full). Both sides are empty now; the sync runs again.")
             self.set_status(f"⏳ Moving the files on {other} aside…")
             self.run_worker(work, thread=True, group="sync-emptied")
         self._confirm(f"🗑 Everything in {here} was deleted", f"Since the last sync every file in {here} was deleted. "

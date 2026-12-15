@@ -97,6 +97,12 @@ and stop fix loops. Details in [REVIEW-2026-12-15.md](REVIEW-2026-12-15.md) (rou
   in one place; with no sudo at hand root uses its own copy; a copy root has is kept when its source goes away. "Always
   a copy" was not taken: OAuth remotes that rotate their refresh token (OneDrive) would break on a native Backrest that
   shares /root's config. This area changed three times in one day — a fourth regression goes to the owner as a choice.
+- **The owner's answers to the two open questions:** (1) the folders "apply the deletion" / "bring them back" make
+  inside a two-way job's sides (`deleted-<date>`, `replaced-<date>`) follow the kept-copy rules automatically —
+  cleared after the job's days (also when keeping is off: the next day), and at once on a disk with less than 10%
+  free; (2) the safest option: with keeping off, a two-way job still keeps the copies a baseline rebuild or a forced
+  "every file changed" run settles — the riskiest moment — and clears them at the next run (never on a disk below
+  10% free).
 - **Fixes go into the shared place** every caller passes through (an imported job checked like the editor's; the
   same-drive check inside the disk-write step builder; one exclude list for a run and its preview; one "source
   emptied" check for every engine) — six repeats in round 5 came from fixes made at one caller.

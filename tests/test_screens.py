@@ -6723,14 +6723,20 @@ def test_review11_step3_review_fixes(tmp_path):
               "unit": "rclone-sync-a.path", "enabled": "enabled"},
              {"cat": "sshkeys", "path": "~/keys/id_srv", "member": "c"},
              {"cat": "sshkeys", "path": "~/.bashrc", "member": "d"},
-             {"cat": "history", "path": "~/.config/backupmanager/file-history/v/1", "member": "e"}]
-    _kit_members(x, files)
+             {"cat": "history", "path": "~/.config/backupmanager/file-history/v/1", "member": "e"},
+             # (round 7: ordinary folders take only real keys and saved versions, never runnable)
+             {"cat": "sshkeys", "path": "~/bin/ls", "member": "f", "mode": 0o755},
+             {"cat": "history", "path": "~/bin/cat", "member": "g", "mode": 0o755},
+             {"cat": "history", "path": "~/old/v/20261215-101010-0123456789", "member": "h", "mode": 0o755}]
+    _kit_members(x, files, {"c": b"-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n", "f": b"#!/bin/sh\necho hi\n"})
     (x / "manifest.json").write_text(json.dumps({"files": files, "home": home}))
     h = lambda *a: subprocess.run(["python3", str(tmp_path / "h.py"), str(x), *a], capture_output=True, text=True,  # noqa: E731
                                   env={**BM.os.environ, "HOME": home}, timeout=60).stdout
     units, kept = h("units"), h("files")
     assert "debug-shell" not in units and "rclone-sync-a.path" in units
     assert "id_srv" in kept and ".bashrc" not in kept and "file-history" in kept
+    assert "/bin/ls" not in kept and "/bin/cat" not in kept
+    assert next(ln for ln in kept.splitlines() if "/old/v/" in ln).split("\t")[2] == "644"
     assert BM._cfgbak_allowed_dest("sshkeys", BM.HOME / "keys" / "id_srv")
     assert not BM._cfgbak_allowed_dest("sshkeys", BM.HOME / ".bashrc")
     assert BM.state_has_root_jobs({"replications": [{"name": "r"}]})

@@ -842,3 +842,28 @@ def test_round7_engines(tmp_path):
     assert lines == ["EMPTYCHK=(/home/alex/a)", "EMPTYCHK=()"]
     assert '"drill-' in BM.br_script(plan) and 'LOG_DATE_GLOB' not in BM.br_script(plan)
     assert any(ln.endswith(" 400") for ln in BM.br_script(plan).splitlines() if 'bm_log_tidy' in ln and '"drill-' in ln)
+
+
+def test_round7_restore_puts_only_keys_and_saved_versions_in_ordinary_folders():
+    """The owner's choice (round 7): a changed archive could put a program into ~/bin as an "SSH key" or an "earlier
+    version". Only real keys and saved versions now, never runnable; what a real backup holds comes back as before."""
+    key = b"-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n"
+    ok_keys = [key, b"-----BEGIN RSA PRIVATE KEY-----\nx", b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nx",
+               b"ssh-ed25519 AAAAC3Nz alex@homeserver\n", b"ecdsa-sha2-nistp256 AAAAE2Vj\n",
+               b"sk-ssh-ed25519@openssh.com AAAAGnNr\n", b"PuTTY-User-Key-File-3: ssh-ed25519\n"]
+    files = [{"cat": "sshkeys", "path": f"~/keys/k{n}", "member": f"k{n}", "mode": 0o600} for n in range(len(ok_keys))]
+    files += [{"cat": "sshkeys", "path": "~/.ssh/id_x", "member": "k0", "mode": 0o600},
+              {"cat": "sshkeys", "path": "~/bin/ls", "member": "bad", "mode": 0o755},
+              {"cat": "sshkeys", "path": "~/bin/looks-like-a-key", "member": "k0", "mode": 0o755},
+              {"cat": "history", "path": "~/bin/cat", "member": "bad", "mode": 0o755},
+              {"cat": "history", "path": "~/old/index.json", "member": "bad", "mode": 0o600},
+              {"cat": "history", "path": "~/old/v/20261215-101010-0123456789-2", "member": "bad", "mode": 0o755},
+              {"cat": "rclone", "path": "~/v/ls", "member": "bad", "mode": 0o755}]
+    blobs = {f"k{n}": k for n, k in enumerate(ok_keys)} | {"bad": b"#!/bin/sh\necho hi\n"}
+    plan = {p["path"]: p for p in BM.plan_config_restore({"home": str(BM.HOME), "files": files}, blobs)}
+    assert {k for k, p in plan.items() if p["status"] == "refused"} == {"~/bin/ls", "~/bin/cat", "~/v/ls"}
+    assert not any(p["mode"] & 0o111 for p in plan.values())
+    # (the kit's copies of the two patterns)
+    assert BM.FH_STORED_RE.pattern in BM.RESTORE_KIT_SH
+    for part in (b"PRIVATE KEY-----|PuTTY", b"(ssh|ecdsa|sk-ssh|sk-ecdsa)"):
+        assert part in BM.SSH_KEY_RE.pattern and part.decode() in BM.RESTORE_KIT_SH

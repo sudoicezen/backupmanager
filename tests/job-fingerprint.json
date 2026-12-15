@@ -11,7 +11,7 @@
   "pre-steps": "71ede030ac1de9df",
   "replication-btrfs": "3abbaf41657398ff",
   "replication-zfs": "1d94b73844f71b9d",
-  "restore-kit": "69ae1e752bff079f",
+  "restore-kit": "4cd139fdd88b6513",
   "scripts/borg-backup-fp-sample-borg.sh": "47c9e3f42e5932b0",
   "scripts/kopia-backup-fp-sample-kopia.sh": "89bff5590283b372",
   "scripts/restic-backup-fp-sample.sh": "e8df172add096095",

@@ -231,6 +231,10 @@ ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest
               "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-replicate-",
               "backupmanager-outbox-")
 def under(p, base): return p == base or p.startswith(base.rstrip("/") + "/")
+import re
+STORED = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")   # (a saved version's name in 🗂 file history)
+SSHKEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
+                    rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
 def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak_allowed_dest)
     d, n = os.path.dirname(p), os.path.basename(p)
     if not p.startswith("/") or "/../" in p + "/" or "/./" in p + "/":
@@ -254,7 +258,8 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
             not under(p, HOME + "/.config") or under(p, HOME + "/.config/rclone"))
         return named or (bool(here) and under(p, HOME) and
                 os.path.realpath(p) == os.path.realpath(here)) or (os.path.basename(d) == "v" and (
-            under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
+            under(p, CFG + "/file-history") or (bool(rel) and bool(STORED.fullmatch(n)) and
+                                                not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
@@ -268,7 +273,8 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
                                          and not n.endswith((".sh", "rc")))
     if cat == "history":
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
-        return under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))
+        return under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")) and (
+            n == "index.json" or (os.path.basename(d) == "v" and bool(STORED.fullmatch(n)))))
     if cat == "system":
         if d == "/etc/systemd/system":
             return n.startswith(ROOT_UNITS) and n.endswith((".service", ".timer", ".path"))
@@ -302,7 +308,12 @@ elif cmd == "files":   # member \t real path \t mode \t root \t category  (only 
         if not ok_sum:
             print(f"  refused (its contents changed since the backup was made): {f['path']}", file=sys.stderr)
             continue
+        if f.get("cat") == "sshkeys" and not SSHKEY.match(open(os.path.join(X, m), "rb").read()):
+            print(f"  refused (not an SSH key): {f['path']}", file=sys.stderr)
+            continue
         mode = f.get("mode") if isinstance(f.get("mode"), int) and not isinstance(f.get("mode"), bool) else 0o600
+        if f.get("cat") in ("sshkeys", "history", "rclone"):   # (a key or an old version is never a program)
+            mode &= 0o666
         root = f.get("root") is True and (f.get("cat") == "system" or (
             f.get("cat") == "secrets" and p.startswith("/etc/backupmanager/backrest/")))
         print("\t".join([m, p, oct((mode & 0o777) or 0o600)[2:], "1" if root else "0", f.get("cat","")]))
@@ -1836,6 +1847,13 @@ CFGBAK_ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-b
                      "backupmanager-outbox-")
 
 
+# An SSH key, by its first line (private: OpenSSH / PEM / PuTTY; public: OpenSSH / SSH2) — the kit has the same pattern.
+SSH_KEY_RE = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
+                        rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
+# Files an archive may put in ordinary folders of yours: never runnable there (a key or an old version isn't a program).
+CFGBAK_NOEXEC_CATS = ("sshkeys", "history", "rclone")
+
+
 def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     """Refuse to write anywhere a config backup has no business touching (crafted archives)."""
     if ".." in dest.parts or not dest.is_absolute():
@@ -1864,7 +1882,7 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
             not dest.parent.name.endswith(".d") and (not under(HOME / ".config") or under(HOME / ".config" / "rclone"))
         return named or (
             under(HOME) and os.path.realpath(dest) == os.path.realpath(rclone_config_path())) or (dest.parent.name == "v" and (
-            under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
+            under(CONFIG_DIR / "file-history") or (under(HOME) and bool(FH_STORED_RE.fullmatch(dest.name)) and not any(
                 x.startswith(".") for x in dest.relative_to(HOME).parts))))
     if cat == "units":
         return dest.parent == SYSTEMD_USER_DIR and dest.suffix in (".service", ".timer", ".path")
@@ -1879,9 +1897,11 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat == "sshkeys":   # (a host's key may live elsewhere in your home — never in a hidden settings / rc file)
         return dest.parent == SSH_DIR or (under(HOME) and not any(
             x.startswith(".") for x in dest.relative_to(HOME).parts) and not dest.name.endswith((".sh", "rc")))
-    if cat == "history":   # (🗂 earlier versions: in the settings folder, or a folder of yours that isn't hidden)
+    if cat == "history":   # (🗂 earlier versions: in the settings folder, or — a folder of yours that isn't hidden — only
+        # the files it's made of: index.json and v/<date>-<time>-<sum>; never any other name, like ~/bin/ls)
         return under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
-            x.startswith(".") for x in dest.relative_to(HOME).parts))
+            x.startswith(".") for x in dest.relative_to(HOME).parts) and (dest.name == "index.json" or (
+                dest.parent.name == "v" and bool(FH_STORED_RE.fullmatch(dest.name)))))
     if cat == "system":
         if dest.parent == Path("/etc/systemd/system"):   # (only backupmanager's own units — never sshd.service…)
             return dest.suffix in (".service", ".timer", ".path") and dest.name.startswith(CFGBAK_ROOT_UNITS)
@@ -1928,10 +1948,12 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
         if dest == STATE_FILE:
             data = _drop_plugin_approvals(data)
         item = {**f, "dest": str(dest), "data": data}
+        if f["cat"] in CFGBAK_NOEXEC_CATS:
+            item["mode"] = ((f.get("mode") or 0o600) & 0o666) or 0o600
         if f["cat"] == "reference":
             item["dest"] = str(CFGBAK_REFERENCE_DIR / (dest.name + ".from-backup"))
             item["status"] = "reference"
-        elif not _cfgbak_allowed_dest(f["cat"], dest):
+        elif not _cfgbak_allowed_dest(f["cat"], dest) or (f["cat"] == "sshkeys" and not SSH_KEY_RE.match(data)):
             item["status"] = "refused"
         else:
             # (Backrest's private files sit in a folder only root can open: asked with sudo, never a crash — and

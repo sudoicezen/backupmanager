@@ -599,10 +599,14 @@ exit 0
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = excl_list(job.get("excludes", ""))
-    # (borg matches whole paths: a pattern that doesn't start at / — a bare name, or .local/share/Trash — matches
-    # anywhere, as restic's does; it matched nothing before when it had a / in it)
-    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if ex.startswith(("/", "*")) or re.match(r"(fm|sh|re|pp|pf):", ex) else "*/" + ex)}" \\\n'
-                            for ex in excludes)
+    # (borg matches whole paths, without their first /: a pattern that doesn't start at / — a bare name, or
+    # .local/share/Trash — matches anywhere, as restic's does. With a / in it, also as it stands: home/alex/videos is
+    # a whole path to borg, and "*/home/alex/videos" alone never matches it — round 7)
+    def forms(ex: str) -> list[str]:
+        if ex.startswith(("/", "*")) or re.match(r"(fm|sh|re|pp|pf):", ex):
+            return [ex]
+        return [ex, "*/" + ex] if "/" in ex else ["*/" + ex]
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(p)}" \\\n' for ex in excludes for p in forms(ex))
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
     keeps = [" ".join(str(int(r.get(k, job.get(k, d)) or 0)) for k, d in (("keep_daily", 7), ("keep_weekly", 4),

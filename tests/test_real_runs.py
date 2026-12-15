@@ -115,6 +115,31 @@ def test_borg_job_script_backs_up_and_restores(home):
     _same_tree(src, out / str(src).lstrip("/"))
 
 
+def test_borg_excludes_in_every_way_of_writing_them(home):
+    """Round 7: an exclude that's a whole path without its first / (home/alex/videos) matched nothing after an
+    earlier fix put */ before it: the folder was backed up after all. Every way of writing one, with real borg."""
+    if not shutil.which("borg"):
+        pytest.skip("borg isn't installed")
+    tmp_path, src, pw = home
+    for d in ("videos", "full", "bare", "deep/part/trash", "keep"):
+        (src / d).mkdir(parents=True)
+        (src / d / "f.txt").write_text("x")
+    repo = tmp_path / "borgrepo"
+    job = _job(tmp_path, src, pw, repo=str(repo), engine="borg",
+               excludes="\n".join([str(src / "videos").lstrip("/"), str(src / "full"), "bare", "part/trash"]))
+    ok, msg = BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [],
+                                                    "syncs": []})
+    assert ok, msg
+    _run(next(BM.SCRIPTS_DIR.glob("borg-backup-home*.sh")))
+    env = {**os.environ, "BORG_PASSCOMMAND": f"cat {pw}", "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes"}
+    name = subprocess.run(["borg", "list", "--short", str(repo)], env=env, capture_output=True, text=True,
+                          timeout=120).stdout.split()[-1]
+    got = subprocess.run(["borg", "list", "--short", f"{repo}::{name}"], env=env, capture_output=True, text=True,
+                         timeout=120).stdout
+    assert "keep/f.txt" in got and "a.txt" in got
+    assert not [d for d in ("videos/f.txt", "full/f.txt", "bare/f.txt", "trash/f.txt") if d in got], got
+
+
 def test_tar_job_script_writes_a_complete_archive(home):
     tmp_path, src, pw = home
     dest = tmp_path / "archives"

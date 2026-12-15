@@ -157,6 +157,10 @@ ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest
               "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-replicate-",
               "backupmanager-outbox-")
 def under(p, base): return p == base or p.startswith(base.rstrip("/") + "/")
+import re
+STORED = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")   # (a saved version's name in 🗂 file history)
+SSHKEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
+                    rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
 def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak_allowed_dest)
     d, n = os.path.dirname(p), os.path.basename(p)
     if not p.startswith("/") or "/../" in p + "/" or "/./" in p + "/":
@@ -180,7 +184,8 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
             not under(p, HOME + "/.config") or under(p, HOME + "/.config/rclone"))
         return named or (bool(here) and under(p, HOME) and
                 os.path.realpath(p) == os.path.realpath(here)) or (os.path.basename(d) == "v" and (
-            under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
+            under(p, CFG + "/file-history") or (bool(rel) and bool(STORED.fullmatch(n)) and
+                                                not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
@@ -194,7 +199,8 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
                                          and not n.endswith((".sh", "rc")))
     if cat == "history":
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
-        return under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))
+        return under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")) and (
+            n == "index.json" or (os.path.basename(d) == "v" and bool(STORED.fullmatch(n)))))
     if cat == "system":
         if d == "/etc/systemd/system":
             return n.startswith(ROOT_UNITS) and n.endswith((".service", ".timer", ".path"))
@@ -228,7 +234,12 @@ elif cmd == "files":   # member \t real path \t mode \t root \t category  (only 
         if not ok_sum:
             print(f"  refused (its contents changed since the backup was made): {f['path']}", file=sys.stderr)
             continue
+        if f.get("cat") == "sshkeys" and not SSHKEY.match(open(os.path.join(X, m), "rb").read()):
+            print(f"  refused (not an SSH key): {f['path']}", file=sys.stderr)
+            continue
         mode = f.get("mode") if isinstance(f.get("mode"), int) and not isinstance(f.get("mode"), bool) else 0o600
+        if f.get("cat") in ("sshkeys", "history", "rclone"):   # (a key or an old version is never a program)
+            mode &= 0o666
         root = f.get("root") is True and (f.get("cat") == "system" or (
             f.get("cat") == "secrets" and p.startswith("/etc/backupmanager/backrest/")))
         print("\t".join([m, p, oct((mode & 0o777) or 0o600)[2:], "1" if root else "0", f.get("cat","")]))

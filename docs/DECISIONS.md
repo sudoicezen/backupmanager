@@ -101,6 +101,11 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 - **WireGuard re-deploy keeps the host's tunnel address**: both keys listed, the old one last (WireGuard gives an
   address to the last peer naming it) until the new one is confirmed.
 - **An add-on's core_min never goes down** between builds (the last committed index is the floor).
+- **What a config restore may put in ordinary folders** (the owner, after my recommendation): SSH keys only when the
+  file really is one, 🗂 file history only as its own files (index.json, v/<version>), neither ever runnable. Normal
+  backups come back as before; a key in a form the app doesn't know is listed as refused and can be copied by hand.
+- **After round 7 the code is frozen until the weekly release** (the owner agreed): one narrow review of round 7's
+  changes, a trial on the test VM, then only serious fixes — several of round 7's findings came from round 6's fixes.
 
 ## A plan backed up from a ZFS snapshot stays a root plan (decided 2026-12-15)
 

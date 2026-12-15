@@ -171,6 +171,7 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
         lines += ["== A folder on the way can't be opened (it needs x) - everything below it is out of reach =="] + \
                  [f"  {p}" for p in res["path"]] + [""]
     mounts = container_mounts() if any(i["uid"] != res["uid"] for i in res["items"]) else []
+    named = False
     for need, title in (("read", f"== Can't be read: they'd be left out of every run ({{}}) =="),
                         ("write", "== Can't be changed here: the sync would fail on these ({}) ==")):
         its = [i for i in res["items"] if i["need"] == need]
@@ -183,6 +184,7 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
             cw = container_why(it["path"], mounts, res["uid"], it["uid"], it["user"]) if it["uid"] != res["uid"] else ""
             if cw:
                 lines.append(f"      🐳 {cw}")
+                named = True
         if len(its) > 2000:
             lines.append(f"  … and {len(its) - 2000} more")
         lines.append("")
@@ -190,6 +192,9 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
         lines += [f"⏱ Only partly checked (over {ACCESS_SCAN_SECS} s): " + ", ".join(res["timeout"]), ""]
     if len(res["items"]) >= ACCESS_SCAN_LIMIT:
         lines += [f"(the first {ACCESS_SCAN_LIMIT} are listed)", ""]
+    if named:
+        lines += ["🐳 Step by step for a container: its page (the Docker / Podman add-on) › Enter on it › 🧑 Make the",
+                  "   files it writes yours.", ""]
     lines += ["A folder listed is left out with everything in it. Files made later (a container writing as root next",
               "week) show up in the run's own ⚠️ report (Logs › 📄 Skipped Files)."]
     return "\n".join(lines), n

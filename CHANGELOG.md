@@ -4,6 +4,31 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.247
+
+**Containers that write files as you (Docker / Podman add-on).** A backup runs as you, so it can only read files you
+can read; a container running as root writes files your backup skips. Now:
+- **➕ Run a new container** and **➕ New stack** ask whose its files should be, and default to you where the image
+  is made for it: PUID/PGID for LinuxServer and hotio images; under Podman `userns_mode: keep-id` (plus
+  `user: "0:0"` for LinuxServer images). Plain images under rootless Podman need nothing: root inside is you outside.
+  Its folders are made by you before it starts (a folder Docker makes is root's).
+- `user: "you"` for any other image is your choice, not the default: not every image starts that way (the official
+  nginx doesn't — tested). A new stack gets the line written with a `#` in front, and how to switch it on.
+- **Enter on a container › 🧑 Make the files it writes yours** says who owns what it writes now, what to add to its
+  compose file, and the one-time command that gives the files it already made back to you — shown, never run, and
+  only for a folder of yours (inside your home or the stack's folder): never for `/`, a system or a shared folder.
+- **The compose check** flags a service that writes into your folders as root, with a 🪄 fix for `user:` (not for
+  read-only mounts, the Docker socket or the clock: `user:` would cut Traefik or Portainer off from the socket).
+- Under Podman a new container's image is pulled first, so its own user is known (it decides keep-id).
+- The 🔍 permissions check points to the new guide when it names a container.
+- Databases are left alone on purpose: they write as their own user; back them up with a dump step.
+- **Fixed:** 🧩 Turn a container into a compose stack failed before doing anything (a variable used before it was
+  set) — with or without "switch over now".
+
+Why these ways, tested for real on rootless Podman with a LinuxServer image: PUID alone wrote files as a sub-id that
+neither you nor root owns; keep-id alone, or PUID=0, broke the app; keep-id + `user: "0:0"` + PUID gave your files
+and a working app (with `podman-compose` too).
+
 ### 2026.12.10.246
 
 **The trim, part 6 (the last): Home shows three things.**

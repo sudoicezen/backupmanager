@@ -9064,6 +9064,152 @@ def test_stack_names_one_rule_and_never_two_stacks_under_one(tmp_path):
     assert said and "exists already" in said[0] and not (tmp_path / "my.app").exists()
 
 
+def _cc_module():
+    import types
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "container_common.py").read_text(), cc.__dict__)
+    return cc
+
+
+def test_containers_run_as_you_plan_and_compose_check(tmp_path):
+    """Containers as your user (owner, 2026-12-14): files a container writes should be yours, so a backup running as
+    you can read them. The ways were tested for real (rootful Docker; rootless Podman: root inside = you, keep-id,
+    and LinuxServer images = keep-id + user 0:0 + PUID — keep-id alone or PUID=0 broke the app)."""
+    cc = _cc_module()
+    uid, gid = BM.os.getuid(), BM.os.getgid()
+    plan = cc.run_as_you
+    assert plan("nginx:latest", "docker", False, uid, gid)["keys"] == {"user": f"{uid}:{gid}"}
+    p = plan("lscr.io/linuxserver/sonarr:latest", "docker", False, uid, gid)
+    assert p["how"] == "puid" and p["env"] == {"PUID": str(uid), "PGID": str(gid)} and not p["keys"]
+    assert plan("ghcr.io/hotio/radarr", "docker", False, uid, gid)["how"] == "puid"
+    assert plan("postgres:16", "docker", False, uid, gid)["how"] == "db"
+    assert plan("nginx", "podman", True, uid, gid)["how"] == "fine"          # root inside = you
+    assert plan("grafana/grafana", "podman", True, uid, gid, "472")["keys"] == {"userns_mode": "keep-id"}
+    p = plan("lscr.io/linuxserver/nginx", "podman", True, uid, gid)
+    assert p["how"] == "keepid-puid" and p["keys"] == {"userns_mode": "keep-id", "user": "0:0"} and p["env"]
+    assert plan("lscr.io/linuxserver/nginx", "docker", True, uid, gid)["how"] == "subid"   # rootless Docker
+
+    def hints(text, **kw):
+        return [x for x in cc.lint_compose(text, "", str(tmp_path), **kw) if "a backup running as you" in x["msg"]]
+    plain = "services:\n  web:\n    image: nginx:latest\n    volumes:\n      - ./html:/usr/share/nginx/html\n"
+    h = hints(plain)
+    assert len(h) == 1 and h[0]["fix"]
+    fixed = cc.apply_fix(plain, h[0]["fix"])
+    assert f'    user: "{uid}:{gid}"' in fixed.splitlines() and not hints(fixed)
+    assert not [x for x in cc.lint_compose(fixed, "", str(tmp_path)) if x["sev"] == "❌"]
+    assert not hints(plain, engine="podman", rootless=True)        # rootless Podman: already yours
+    assert not hints(plain.replace("./html", "webdata"))            # a named volume: not a folder of yours
+    lsio = "services:\n  s:\n    image: lscr.io/linuxserver/sonarr\n    volumes:\n      - ./config:/config\n"
+    assert hints(lsio) and "PUID" in hints(lsio)[0]["hint"] and not hints(lsio)[0]["fix"]
+    with_puid = lsio.replace("    volumes:", "    environment:\n      - PUID=1000\n      - PGID=1000\n    volumes:")
+    assert not hints(with_puid)
+    assert "keep-id" in hints(with_puid, engine="podman", rootless=True)[0]["hint"]   # PUID alone: a sub-id
+    db = "services:\n  db:\n    image: postgres:16\n    volumes:\n      - ./pg:/var/lib/postgresql/data\n"
+    assert not hints(db)
+
+
+def test_containers_folders_made_by_you_and_the_guide(tmp_path):
+    """A folder a container mounts that doesn't exist, Docker makes as root: the app makes it first (as you). The
+    🧑 guide explains and shows the steps (the chown is shown, never run)."""
+    import types
+    cc = _cc_module()
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "run_as_guide" in vars(v))
+    stack = tmp_path / "app"
+    cls._make_bind_dirs(["./data:/data", "named:/x", f"{tmp_path}/media:/media:ro", f"{tmp_path}/app.conf:/c.conf",
+                         "${X}/y:/y"], str(stack))
+    assert (stack / "data").is_dir() and (tmp_path / "media").is_dir()
+    assert not (tmp_path / "app.conf").exists() and not (tmp_path / "named").exists()
+    shown = []
+    uid, gid = BM.os.getuid(), BM.os.getgid()
+    for engine, rootless, image, want in (("docker", False, "nginx:latest", ["sudo chown -R", f'user: "{uid}:{gid}"',
+                                                                            "In its stack (web)"]),
+                                          ("podman", True, "lscr.io/linuxserver/nginx", ["podman unshare chown -R 0:0",
+                                                                                         'userns_mode: "keep-id"',
+                                                                                         f"PUID={uid}"])):
+        page = types.SimpleNamespace(eng=types.SimpleNamespace(name=engine, rootless=rootless),
+                                     app=types.SimpleNamespace(_show_text=lambda t, x: shown.append(x)))
+        c = {"name": "web", "image": image, "labels": {"com.docker.compose.project": "web",
+                                                       "com.docker.compose.project.working_dir": str(stack)}}
+        info = {"Config": {"User": "", "Env": ["PATH=/bin"]}, "HostConfig": {},
+                "Mounts": [{"Type": "bind", "Source": str(stack / "data"), "RW": True}]}
+        cls._run_as_show(page, c, info, cc.run_as_you(image, engine, rootless, uid, gid))
+        assert all(w in shown[-1] for w in want), (engine, shown[-1])
+    # podman reports keep-id only in the command that made it (UsernsMode says "private")
+    info["Config"].update(Env=[f"PUID={uid}"], CreateCommand=["podman", "run", "--userns=keep-id", "--user", "0:0"])
+    info["HostConfig"] = {"UsernsMode": "private"}
+    page.eng = types.SimpleNamespace(name="podman", rootless=True)
+    cls._run_as_show(page, c, info, cc.run_as_you("lscr.io/linuxserver/nginx", "podman", True, uid, gid))
+    assert "✅" in shown[-1] and "chown" not in shown[-1]
+    # already right: says so, no chown
+    page.eng = types.SimpleNamespace(name="docker", rootless=False)
+    info["Config"]["User"] = f"{uid}:{gid}"
+    cls._run_as_show(page, c, info, cc.run_as_you("nginx", "docker", False, uid, gid))
+    assert "✅" in shown[-1] and "chown" not in shown[-1]
+
+
+def test_containers_run_as_you_review_fixes(tmp_path, monkeypatch):
+    """Review of the containers-as-you guide: no chown -R for / or shared/system folders; no 'docker unshare' (it
+    doesn't exist); a Podman container run with --user isn't 'already yours'; socket, clock and read-only mounts
+    aren't 'your folders' (Traefik's 🪄 user: would cut it off from the socket)."""
+    import types
+    cc = _cc_module()
+    home = tmp_path / "home"
+    (home / "media").mkdir(parents=True)
+    assert cc.chown_safe(str(home / "media"), str(home)) and not cc.chown_safe(str(home), str(home))
+    assert not any(cc.chown_safe(x, str(home)) for x in ("/", "/etc", "/home", "/mnt", "/srv", "/var/lib/docker"))
+    assert not cc.chown_safe(str(home / "nope"), str(home))
+
+    def hints(text, **kw):
+        return [x for x in cc.lint_compose(text, "", str(tmp_path), **kw) if "a backup running as you" in x["msg"]]
+    assert not hints("services:\n  t:\n    image: traefik:v3\n    volumes:\n"
+                     "      - /var/run/docker.sock:/var/run/docker.sock:ro\n")
+    assert not hints("services:\n  w:\n    image: nginx\n    volumes:\n      - /etc/localtime:/etc/localtime:ro\n"
+                     "      - ./site:/usr/share/nginx/html:ro\n")
+    lsio = ("services:\n  s:\n    image: lscr.io/linuxserver/sonarr\n    userns_mode: keep-id\n    environment:\n"
+            "      - PUID=1000\n    volumes:\n      - ./config:/config\n")
+    assert hints(lsio, engine="podman", rootless=True)          # keep-id + PUID without user 0:0 breaks the app
+    monkeypatch.setattr(cc.bm, "HOME", home)
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "run_as_guide" in vars(v))
+    shown = []
+    uid, gid = BM.os.getuid(), BM.os.getgid()
+
+    def show(engine, rootless, image, user, sources, userns=""):
+        page = types.SimpleNamespace(eng=types.SimpleNamespace(name=engine, rootless=rootless),
+                                     app=types.SimpleNamespace(_show_text=lambda t, x: shown.append(x)))
+        info = {"Config": {"User": user, "Env": []}, "HostConfig": {"UsernsMode": userns},
+                "Mounts": [{"Type": "bind", "Source": x, "RW": True} for x in sources]}
+        cls._run_as_show(page, {"name": "c", "image": image, "labels": {}}, info,
+                         cc.run_as_you(image, engine, rootless, uid, gid, user))
+        return shown[-1]
+    t = show("docker", False, "filebrowser/filebrowser", "", ["/", str(home / "media")])
+    assert "sudo chown -R" in t and "chown -R 1000:1000 /\n" not in t and f"{uid}:{gid} /\n" not in t
+    assert "⚠️ /: not a folder of yours alone" in t
+    t = show("docker", True, "grafana/grafana", "472", [str(home / "media")])
+    assert "docker unshare" not in t and "⚠️" in t
+    t = show("podman", True, "alpine", "1000", [str(home / "media")])
+    assert "✅" not in t and "keep-id" in t and "podman unshare chown -R 0:0" in t
+
+
+def test_container_to_compose_switch_over_runs(tmp_path):
+    """Found while adding the containers-as-you guide: 'Turn a container into a compose stack' assigned to a name
+    its own form callback read first — it failed with UnboundLocalError, switch-over or not."""
+    import types
+    cc = _cc_module()
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "_to_compose_form" in vars(v))
+    made, ran, pushed = [], [], []
+    page = types.SimpleNamespace(
+        _stacks_root=lambda: str(tmp_path), eng=types.SimpleNamespace(base=["docker"]),
+        _create_stack=lambda n, f, c, e, st: (made.append(n), n)[1], _compose_name=lambda: "compose.yaml",
+        _compose=lambda s, *a: ["docker", "compose", *a], _progress=lambda t, cmd: ran.append(cmd),
+        app=types.SimpleNamespace(push_screen=lambda m, cb: pushed.append(cb), _result=lambda *a: None))
+    info = {"Name": "/web", "Config": {"Image": "nginx", "Env": [], "Labels": {}}, "HostConfig": {}, "Mounts": []}
+    cls._to_compose_form(page, {"name": "web"}, info, {})
+    pushed[-1]({"folder": str(tmp_path / "web"), "switch": False})
+    pushed[-1]({"folder": str(tmp_path / "web2"), "switch": True})
+    assert made == ["web", "web"] and ran and "rm -f web" in ran[-1][-1]
+
+
 def test_testing_report_is_for_this_version():
     """TESTING.md (how the app is tested, what the test campaign found and which release fixed it) is kept current:
     it names the version it was last updated for — this one."""

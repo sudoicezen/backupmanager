@@ -291,6 +291,21 @@ backup of that folder holds every stack, and a rebuilt computer gets them all ba
 living elsewhere is marked 📦 — Enter on it › 📦 Move it into the stacks folder (stopped, moved on the same disk,
 started again with the same project name and volumes; moved back if it doesn't start). Change the folder any time:
 ☰ Actions › 🧩 Compose stacks › 📁.
+
+**Files a container writes: yours.** A backup runs as you, so it can only read files you can read. A container
+running as root (or as a user of its own) writes files your backup skips. So:
+
+- **➕ Run a new container / ➕ New stack** make it run as you where the image is made for that: PUID/PGID for
+  LinuxServer and hotio images; under Podman `userns_mode: keep-id` (with `user: "0:0"` for LinuxServer images).
+  Rootless Podman's root inside a container is you outside, so plain images need nothing. For any other image you
+  can choose `user: "you"` — not every image starts that way (the official nginx doesn't): if it won't, take the
+  line out. Its folders are made by you before it starts (a folder Docker makes is root's).
+- **Enter on a container › 🧑 Make the files it writes yours** says who owns what it writes now, what to add to its
+  compose file, and the one-time command that gives the files it already made back to you (shown, never run).
+- **The compose check** (📝 Edit, ✔ Check every compose file) flags a service that writes into your folders as root,
+  with a 🪄 fix for `user:`.
+- Databases (postgres, mariadb, redis…) are the exception: they write as their own user on purpose — back them up
+  with a dump step (💾 Back up a container's data), not as files.
 """,
     "view-podman": """
 # Podman

@@ -334,6 +334,31 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.247
+
+**Containers that write files as you (Docker / Podman add-on).** A backup runs as you, so it can only read files you
+can read; a container running as root writes files your backup skips. Now:
+- **➕ Run a new container** and **➕ New stack** ask whose its files should be, and default to you where the image
+  is made for it: PUID/PGID for LinuxServer and hotio images; under Podman `userns_mode: keep-id` (plus
+  `user: "0:0"` for LinuxServer images). Plain images under rootless Podman need nothing: root inside is you outside.
+  Its folders are made by you before it starts (a folder Docker makes is root's).
+- `user: "you"` for any other image is your choice, not the default: not every image starts that way (the official
+  nginx doesn't — tested). A new stack gets the line written with a `#` in front, and how to switch it on.
+- **Enter on a container › 🧑 Make the files it writes yours** says who owns what it writes now, what to add to its
+  compose file, and the one-time command that gives the files it already made back to you — shown, never run, and
+  only for a folder of yours (inside your home or the stack's folder): never for `/`, a system or a shared folder.
+- **The compose check** flags a service that writes into your folders as root, with a 🪄 fix for `user:` (not for
+  read-only mounts, the Docker socket or the clock: `user:` would cut Traefik or Portainer off from the socket).
+- Under Podman a new container's image is pulled first, so its own user is known (it decides keep-id).
+- The 🔍 permissions check points to the new guide when it names a container.
+- Databases are left alone on purpose: they write as their own user; back them up with a dump step.
+- **Fixed:** 🧩 Turn a container into a compose stack failed before doing anything (a variable used before it was
+  set) — with or without "switch over now".
+
+Why these ways, tested for real on rootless Podman with a LinuxServer image: PUID alone wrote files as a sub-id that
+neither you nor root owns; keep-id alone, or PUID=0, broke the app; keep-id + `user: "0:0"` + PUID gave your files
+and a working app (with `podman-compose` too).
+
 ### 2026.12.10.246
 
 **The trim, part 6 (the last): Home shows three things.**
@@ -383,19 +408,6 @@ backups).
 - Turning the Uptime page off later keeps the add-on's file up to date while your monitors still run.
 - Still core, with or without the add-on: `backupmanager status`, the health report's view of your backups, and the
   alert when a backup suddenly changes far more than usual.
-
-### 2026.12.10.242
-
-**The trim, part 2: the practice lab is retired** (as decided in the trim: it taught the app, it didn't back
-anything up, and its throw-away VMs were a lot to keep safe). It may carry on in a separate learning project.
-- Gone: the 🧪 Practice Lab page, its exercises and guide window, and `backupmanager-lab` (it now only says the lab
-  was retired). The recovery rehearsal stays: it's still in the same add-on.
-- **Nothing is left running behind your back:** if the lab's VMs or network are still on this computer, 🩺 Setup
-  Doctor shows a ⚠️ row. Its fix runs the lab's own remove script (or the same `virsh` commands, shown) after you type
-  "I agree". Only the lab's own VMs (lab-main, lab-nas, lab-cloud, lab-desktop) and its `bmlab` network are touched.
-- The lab's folder (default `~/backupmanager-lab`) is **never deleted for you**: it's a folder you chose, so the
-  Doctor lists it with the command to remove it yourself.
-- New passwords the app makes are always strong random ones now (inside a lab VM they used to be the lab password).
 <!-- recent-changes:end -->
 
 ## License

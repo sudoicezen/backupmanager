@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Containers write files as you: by default where the image is made for it, user: by choice (decided 2026-12-14)](#containers-write-files-as-you-by-default-where-the-image-is-made-for-it-user-by-choice-decided-2026-12-14)
 - [Home shows three things: get a file back, set up a backup, am I protected? (decided 2026-12-14)](#home-shows-three-things-get-a-file-back-set-up-a-backup-am-i-protected-decided-2026-12-14)
 - [Partitioning and secure wipe: an add-on, but what a recovery needs stays built in (decided 2026-12-14)](#partitioning-and-secure-wipe-an-add-on-but-what-a-recovery-needs-stays-built-in-decided-2026-12-14)
 - [The remote health monitor is its own add-on; its SSH tab stays, offering it (decided 2026-12-14)](#the-remote-health-monitor-is-its-own-add-on-its-ssh-tab-stays-offering-it-decided-2026-12-14)
@@ -62,6 +63,27 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Containers write files as you: by default where the image is made for it, user: by choice (decided 2026-12-14)
+
+The queue's last item ("containers as your user"), in the Docker / Podman add-on (the owner: "this will be part of
+the docker plugin right?" — yes: that's where containers are made, and it's off for people without containers).
+
+- **Chosen:** new containers and stacks default to "files are yours" only by ways tested to work: PUID/PGID for
+  LinuxServer and hotio images; Podman `userns_mode: keep-id` for an image with its own user, and keep-id +
+  `user: "0:0"` + PUID/PGID for LinuxServer images (tested: PUID alone gave sub-id files; keep-id alone or PUID=0
+  broke the app). Rootless Podman/Docker with a plain image needs nothing (root inside = you).
+- **Not the default:** `user: "uid:gid"` for any other image — the official nginx won't start that way (tested).
+  It's a choice in ➕ Run a new container, a commented line in ➕ New stack, and a 🪄 fix in the compose check.
+- **Existing containers are explained, not changed:** 🧑 Make the files it writes yours shows the compose lines and
+  the one-time chown (`sudo chown -R` for Docker; `podman unshare chown -R 0:0` for rootless) — shown, never run.
+  The converter that would change them (old owners saved, typed confirmation) stays a possible later step.
+- **Databases** are left as they are: their own user is on purpose; they're backed up with a dump step.
+- **Open — a Docker → Podman converter** (the owner asked about it 2026-12-14; recommended: hold until the owner
+  decides). It doesn't make backups safer, and a
+  half-done move (two copies on one folder, a live database copied) is how data gets lost: images, volumes,
+  networks, restart after reboot (Podman needs podman-restart or Quadlet units), ports below 1024 and the Docker
+  socket all differ. If wanted later: one stack at a time, checks first, the Docker copy kept until removed by you.
 
 ## Home shows three things: get a file back, set up a backup, am I protected? (decided 2026-12-14)
 

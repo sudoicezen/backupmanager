@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.246"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.247"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -15431,6 +15431,7 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
         lines += ["== A folder on the way can't be opened (it needs x) - everything below it is out of reach =="] + \
                  [f"  {p}" for p in res["path"]] + [""]
     mounts = container_mounts() if any(i["uid"] != res["uid"] for i in res["items"]) else []
+    named = False
     for need, title in (("read", f"== Can't be read: they'd be left out of every run ({{}}) =="),
                         ("write", "== Can't be changed here: the sync would fail on these ({}) ==")):
         its = [i for i in res["items"] if i["need"] == need]
@@ -15443,6 +15444,7 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
             cw = container_why(it["path"], mounts, res["uid"], it["uid"], it["user"]) if it["uid"] != res["uid"] else ""
             if cw:
                 lines.append(f"      🐳 {cw}")
+                named = True
         if len(its) > 2000:
             lines.append(f"  … and {len(its) - 2000} more")
         lines.append("")
@@ -15450,6 +15452,9 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
         lines += [f"⏱ Only partly checked (over {ACCESS_SCAN_SECS} s): " + ", ".join(res["timeout"]), ""]
     if len(res["items"]) >= ACCESS_SCAN_LIMIT:
         lines += [f"(the first {ACCESS_SCAN_LIMIT} are listed)", ""]
+    if named:
+        lines += ["🐳 Step by step for a container: its page (the Docker / Podman add-on) › Enter on it › 🧑 Make the",
+                  "   files it writes yours.", ""]
     lines += ["A folder listed is left out with everything in it. Files made later (a container writing as root next",
               "week) show up in the run's own ⚠️ report (Logs › 📄 Skipped Files)."]
     return "\n".join(lines), n
@@ -20024,7 +20029,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "49af7797a2aa31ae68fe0317194eb415f271ac94f9e717b135a105587145b019", "requires": [], "view": "",
+                         "sha256": "430d87b23efc8dcb54591989a3cb64a605534e08aa6d04785c80bfd695c3ba2c", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -21914,6 +21919,21 @@ backup of that folder holds every stack, and a rebuilt computer gets them all ba
 living elsewhere is marked 📦 — Enter on it › 📦 Move it into the stacks folder (stopped, moved on the same disk,
 started again with the same project name and volumes; moved back if it doesn't start). Change the folder any time:
 ☰ Actions › 🧩 Compose stacks › 📁.
+
+**Files a container writes: yours.** A backup runs as you, so it can only read files you can read. A container
+running as root (or as a user of its own) writes files your backup skips. So:
+
+- **➕ Run a new container / ➕ New stack** make it run as you where the image is made for that: PUID/PGID for
+  LinuxServer and hotio images; under Podman `userns_mode: keep-id` (with `user: "0:0"` for LinuxServer images).
+  Rootless Podman's root inside a container is you outside, so plain images need nothing. For any other image you
+  can choose `user: "you"` — not every image starts that way (the official nginx doesn't): if it won't, take the
+  line out. Its folders are made by you before it starts (a folder Docker makes is root's).
+- **Enter on a container › 🧑 Make the files it writes yours** says who owns what it writes now, what to add to its
+  compose file, and the one-time command that gives the files it already made back to you (shown, never run).
+- **The compose check** (📝 Edit, ✔ Check every compose file) flags a service that writes into your folders as root,
+  with a 🪄 fix for `user:`.
+- Databases (postgres, mariadb, redis…) are the exception: they write as their own user on purpose — back them up
+  with a dump step (💾 Back up a container's data), not as files.
 """,
     "view-podman": """
 # Podman

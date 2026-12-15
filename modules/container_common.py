@@ -24,6 +24,7 @@ class Engine:
         self.base = [name]            # becomes ["sudo", "-n", name] when the socket needs root
         self.compose: list[str] | None = None
         self.problem = ""
+        self.rootless = name == "podman"   # (root inside a container is you outside: set for docker in detect)
 
     def run(self, *args: str, timeout: int = 60) -> tuple[int, str]:
         try:
@@ -63,6 +64,9 @@ class Engine:
             self.problem = out.strip().splitlines()[-1] if out.strip() else f"{self.name} ps failed"
             return False
         self.problem = ""
+        if self.name == "docker":
+            rc, info = self.run("info", "--format", "{{json .SecurityOptions}}", timeout=20)
+            self.rootless = rc == 0 and "rootless" in info
         if self.run("compose", "version", timeout=20)[0] == 0:
             self.compose = self.base + ["compose"]
         elif shutil.which(f"{self.name}-compose"):
@@ -396,6 +400,88 @@ def health_flag(c: dict) -> str:
 
 # ---------------------------------------------------------------------------------------------------------------
 # compose file checks (work without PyYAML; PyYAML, when installed, adds exact syntax-error positions)
+# ---------------------------------------------------------------------------------------------------------------
+# files a container writes: yours, so a backup running as you can read them (owner, 2026-12-14). Tested for real:
+# rootful Docker + LinuxServer/hotio with PUID/PGID, or user: "uid:gid"; rootless Podman: root inside = you outside,
+# keep-id for an image with its own user, and for LinuxServer images keep-id + user "0:0" + PUID/PGID (keep-id alone
+# or PUID=0 broke the app; PUID alone wrote as a sub-id neither you nor root owns)
+PUID_IMAGES = re.compile(r"(^|/)(linuxserver|hotio)/", re.I)     # lscr.io/linuxserver/…, ghcr.io/hotio/…, hotio/…
+DB_IMAGES = re.compile(r"postgres|postgis|timescale|pgvecto|mysql|mariadb|mongo|redis|valkey|influxdb|clickhouse|"
+                       r"elasticsearch|opensearch|couchdb|cassandra|neo4j|rabbitmq|mssql", re.I)
+# (mounts that are never "your folders a container writes into": its socket, the clock, devices, read-only ones)
+NOT_DATA_MOUNT = re.compile(r"^(/var/run|/run|/dev|/proc|/sys|/etc/localtime|/etc/timezone)(/|$)|\.sock$")
+# folders a one-time chown -R must never be suggested for (shared with others, or the system's)
+CHOWN_NEVER = {"/", "/etc", "/usr", "/var", "/run", "/dev", "/proc", "/sys", "/boot", "/lib", "/lib64", "/bin",
+               "/sbin", "/home", "/mnt", "/media", "/srv", "/opt", "/root", "/tmp", "/var/lib", "/var/run"}
+
+
+def chown_safe(src: str, home: str, stack_dir: str = "") -> bool:
+    """A folder a one-time chown -R may be suggested for: a folder inside your home (not your home itself) or inside
+    the stack's own folder — never /, a system folder, a shared top folder or a file."""
+    try:
+        r = os.path.realpath(src)
+    except OSError:
+        return False
+    if not os.path.isdir(r) or r in CHOWN_NEVER or r.startswith(("/etc/", "/usr/", "/proc/", "/sys/", "/dev/",
+                                                                   "/boot/", "/run/", "/var/run/", "/var/lib/")):
+        return False
+    h = os.path.realpath(home).rstrip("/")
+    for base in [h] + ([os.path.realpath(stack_dir).rstrip("/")] if stack_dir else []):
+        if base and base not in CHOWN_NEVER and r.startswith(base + "/"):
+            return True
+    return False
+
+
+def _root_user(u: str) -> bool:
+    return (u or "").split(":")[0] in ("", "0", "root")
+
+
+def run_as_you(image: str, engine: str, rootless: bool, uid: int, gid: int, image_user: str = "") -> dict:
+    """What a container needs so the files it writes are yours: {"how", "keys" (compose service settings), "env"
+    (PUID/PGID), "args" (for a plain run), "why"}. how: puid / user / keepid / keepid-puid / fine / db / subid."""
+    plan = {"how": "fine", "keys": {}, "env": {}, "args": [], "why": ""}
+    if DB_IMAGES.search(image or ""):
+        plan.update(how="db", why="a database image starts as root, then writes as its own user (its folder is "
+                    "private to it) — back it up with a dump step (💾 Back up a container's data), not as files")
+        return plan
+    puid = bool(PUID_IMAGES.search(image or ""))
+    if engine == "podman" or rootless:
+        if not puid:
+            if image_user and not _root_user(image_user):
+                if engine == "podman":
+                    plan.update(how="keepid", keys={"userns_mode": "keep-id"}, args=["--userns=keep-id"],
+                                why=f"the image runs as its own user ({image_user}); keep-id makes that user you")
+                else:
+                    plan.update(how="subid", why=f"the image runs as its own user ({image_user}), which rootless "
+                                "Docker gives a sub-id that neither you nor root owns; rootful Docker with "
+                                f'user: "{uid}:{gid}" or Podman\'s keep-id makes it you')
+            else:
+                plan["why"] = (f"rootless {engine.capitalize()}: root inside the container is you on this computer, "
+                               "so its files are yours already")
+            return plan
+        if engine == "podman":
+            plan.update(how="keepid-puid", keys={"userns_mode": "keep-id", "user": "0:0"},
+                        env={"PUID": str(uid), "PGID": str(gid)}, args=["--userns=keep-id", "--user", "0:0"],
+                        why="LinuxServer/hotio images start as root and then switch to PUID: keep-id makes your "
+                            "PUID you on this computer, user 0:0 lets the image start the way it expects")
+        else:
+            plan.update(how="subid", why="rootless Docker gives this image's PUID user a sub-id that neither you "
+                        "nor root owns; rootful Docker with PUID/PGID, or Podman (keep-id), makes it you")
+        return plan
+    if puid:
+        plan.update(how="puid", env={"PUID": str(uid), "PGID": str(gid)},
+                    why="LinuxServer/hotio images run their app as PUID/PGID")
+    else:
+        plan.update(how="user", keys={"user": f"{uid}:{gid}"}, args=["--user", f"{uid}:{gid}"],
+                    why="many images run fine as you, but not all (the official nginx doesn't); if this one won't "
+                        "start (\"permission denied\" in its logs) it needs root to start: take the user: line out")
+    return plan
+
+
+def run_as_compose_lines(plan: dict, indent: str = "    ") -> list[str]:
+    return [f'{indent}{k}: "{v}"' for k, v in plan["keys"].items()]
+
+
 COMPOSE_TOP = {"version", "name", "services", "networks", "volumes", "configs", "secrets", "include", "models"}
 SERVICE_KEYS = set("""annotations attach blkio_config build cap_add cap_drop cgroup cgroup_parent command configs
 container_name cpu_count cpu_percent cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares cpus cpuset
@@ -518,7 +604,8 @@ def _key_tree(lines: list[str]):
     return out
 
 
-def lint_compose(text: str, env_text: str = "", project_dir: str = "") -> list[dict]:
+def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: str = "docker",
+                 rootless: bool = False) -> list[dict]:
     out: list[dict] = []
     lines = text.splitlines()
     if not text.strip():
@@ -591,7 +678,8 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "") -> list[d
             if key in SERVICE_KEYS:
                 out.append(_prob("⚠️", "compose", i + 1, f"'{key}' sits where a service name goes.",
                                  "If it's a setting, indent it under the service above it."))
-            services[key] = {"line": i + 1, "keys": set(), "deps": [], "vols": [], "nets": []}
+            services[key] = {"line": i + 1, "keys": set(), "deps": [], "vols": [], "nets": [], "image": "",
+                             "puid": False, "ind": None}
         elif len(path) == 2 and path[0] == "volumes":
             top_vols.add(key)
         elif len(path) == 2 and path[0] == "networks":
@@ -599,6 +687,10 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "") -> list[d
         elif len(path) == 3 and path[0] == "services" and path[1] in services:
             svc = services[path[1]]
             svc["keys"].add(key)
+            if svc["ind"] is None:
+                svc["ind"] = ind
+            if key == "image":
+                svc["image"] = _unquote(val)
             if key not in SERVICE_KEYS and not key.startswith("x-"):
                 sug = _closest(key, SERVICE_KEYS)
                 out.append(_prob("❌", "compose", i + 1, f"'{key}' isn't a setting Compose knows (service {path[1]}).",
@@ -623,6 +715,8 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "") -> list[d
                                      "Create it, or fix the path (it's relative to the stack's folder)."))
         elif len(path) == 4 and path[0] == "services" and path[1] in services:
             svc = services[path[1]]
+            if path[2] == "environment" and key in ("PUID", "PLEX_UID"):
+                svc["puid"] = True
             if path[2] == "depends_on":
                 svc["deps"].append((key, i + 1))
             elif path[2] == "networks":
@@ -645,6 +739,8 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "") -> list[d
             svc["nets"].append((u, i + 1))
         elif path[2] == "volumes":
             svc["vols"].append((u, i + 1))
+        elif path[2] == "environment" and re.match(r"^(PUID|PLEX_UID)=", u):
+            svc["puid"] = True
         elif path[2] == "ports" and item == u and SEXAGESIMAL.match(u):
             out.append(_prob("⚠️", "compose", i + 1, f"Port {u} without quotes can be read as a base-60 number.",
                              f'Quote it: - "{u}" (🪄 Fix does it).',
@@ -678,6 +774,30 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "") -> list[d
                 out.append(_prob("💡", "compose", ln, f"{src} doesn't exist yet.",
                                  "Docker creates it (owned by root) when the container starts — create it yourself "
                                  "first if the container should own it."))
+        # whose files: a service that writes into folders here as root → files your backups can't read
+        binds = [v for v, _ln in svc["vols"] if v.startswith(("/", ".", "~"))
+                 and not NOT_DATA_MOUNT.search(v.split(":", 1)[0])
+                 and "ro" not in (v.split(":")[2].split(",") if v.count(":") >= 2 else [])]
+        plan = run_as_you(svc["image"], engine, rootless, os.getuid(), os.getgid()) \
+            if binds and svc["image"] and "$" not in svc["image"] else {"how": ""}
+        has_puid = svc["puid"] or "PUID" in env_keys
+        if plan["how"]:
+            ind = " " * (svc["ind"] if svc["ind"] is not None else 4)
+            if plan["how"] == "user" and not ({"user", "userns_mode"} & svc["keys"]) and not has_puid:
+                ln = svc["line"] - 1
+                out.append(_prob("💡", "compose", svc["line"], f"{sname} writes into your folders as root (no user: "
+                                 "and no PUID) — a backup running as you can't read what it makes.",
+                                 f'Add user: "{os.getuid()}:{os.getgid()}" (🪄 Fix does it); if it then won\'t '
+                                 "start, the image needs root: take it out again.",
+                                 {"line": ln, "new": lines[ln] + "\n" + "\n".join(run_as_compose_lines(plan, ind))}))
+            elif (plan["how"] == "puid" and not has_puid) or \
+                    (plan["how"] == "keepid-puid" and not ({"userns_mode", "user"} <= svc["keys"] and has_puid)):
+                extra = [x.strip() for x in run_as_compose_lines(plan, ind)]
+                out.append(_prob("💡", "compose", svc["line"], f"{sname} writes into your folders as "
+                                 + ("a sub-id neither you nor root owns" if plan["how"] == "keepid-puid" else "root")
+                                 + " — a backup running as you can't read what it makes.",
+                                 (f"Add PUID={os.getuid()} and PGID={os.getgid()} to its environment" if not has_puid
+                                  else "Keep its PUID") + (" and " + ", ".join(extra) if extra else "") + "."))
     if ("services",) not in seen_paths and not any(p["sev"] == "❌" and p["msg"].startswith("YAML") for p in out):
         out.append(_prob("❌", "compose", 0, "There's no services: section.", "Every compose file needs one."))
     # variables
@@ -870,7 +990,9 @@ class ComposeEditor(bm.ModalScreen):
 
     def _lint(self) -> None:
         c, e = self._texts()
-        self.problems = lint_compose(c, e, self.stack.get("dir", "")) + lint_env(e)
+        eng = getattr(self.page, "eng", None)
+        self.problems = lint_compose(c, e, self.stack.get("dir", ""), getattr(eng, "name", "docker"),
+                                     getattr(eng, "rootless", False)) + lint_env(e)
         t = self.query_one("#ce-problems", bm.DataTable)
         t.clear()
         for p in self.problems:
@@ -1350,6 +1472,8 @@ class Page:
              if unhealthy else self.app._result("🩺 Unhealthy", True, "No container reports itself unhealthy.")),
             ("📋 Copy files into / out of a container…", lambda: self._pick_container("📋 Which container?",
                                                                                    self.copy_files)),
+            ("🧑 Make the files a container writes yours…", lambda: self._pick_container("🧑 Which container?",
+                                                                                      self.run_as_guide)),
             ("🔌 Port map — which container uses which host port", self.port_map)])
 
     def _m_stacks(self) -> None:
@@ -1475,6 +1599,11 @@ class Page:
             {"kind": "select", "id": "net", "label": "Network:", "value": "",
              "options": [("Default", "")] + [(n, n) for n in nets] + [("host — share this computer's network", "host")]},
             {"kind": "input", "id": "parent", "label": "Stack folder goes in (stacks only):", "value": root},
+            {"kind": "select", "id": "owner", "label": "Files it writes belong to:", "value": "you", "options": [
+                ("You, where the image is made for it (PUID/PGID images, Podman) — recommended: your backups can "
+                 "read them", "you"),
+                ("You, for any image (user: — some images then won't start, e.g. the official nginx)", "you-all"),
+                ("Whoever the image decides (often root)", "image")]},
             {"kind": "checkbox", "id": "start", "value": True, "label": "Start it now"},
         ]
 
@@ -1507,9 +1636,21 @@ class Page:
         def go(v) -> None:
             if not v:
                 return
+            if v.get("owner", "you") == "image":
+                finish(v, {"how": "", "keys": {}, "env": {}, "args": []})
+            else:
+                self._with_plan(v["image"], lambda plan: finish(v, plan))
+
+        def finish(v, plan) -> None:
             name, ports, vols, env = v["name"], lines(v["ports"]), lines(v["vols"]), lines(v["env"])
+            if plan["how"] == "user" and v.get("owner", "you") != "you-all":   # (an image not made for it may break)
+                plan = {**plan, "keys": {}, "args": []}
+            have = {e.split("=", 1)[0] for e in env}
+            env += [f"{k}={x}" for k, x in plan["env"].items() if k not in have]
+            folder = os.path.join(os.path.expanduser(v["parent"]), name)   # folder named after the container
+            self._make_bind_dirs(vols, folder if v["as"] == "stack" else "")
             if v["as"] == "run":
-                args = ["run", "-d", "--name", name, "--restart", v["restart"]]
+                args = ["run", "-d", "--name", name, "--restart", v["restart"]] + plan["args"]
                 for pl in ports:
                     args += ["-p", pl]
                 for vl in vols:
@@ -1539,10 +1680,9 @@ class Page:
                     args[0:2] = ["create"]
                 self._progress(f"📦 {name}", self.eng.base + args)
                 return
-            folder = os.path.join(os.path.expanduser(v["parent"]), name)   # folder named after the container
             q = json.dumps
             y = [f"services:\n  {name.lower()}:\n    image: {q(v['image'])}\n    container_name: {q(name)}\n"
-                 f"    restart: {v['restart']}"]
+                 f"    restart: {v['restart']}"] + run_as_compose_lines(plan)
             if env:
                 y.append("    env_file: .env")
             if v["net"] == "host":
@@ -1599,6 +1739,117 @@ class Page:
             self.edit_stack(s)
         return name
 
+    # -- files a container writes: yours
+    def _run_as_plan(self, image: str, container_user: str = "", pull: bool = False) -> dict:
+        """(in a worker thread: it may inspect and pull the image) container_user: what a container already runs
+        as (its user: setting) — it decides, not the image's own USER."""
+        iu = container_user
+        if not iu and (self.eng.name == "podman" or self.eng.rootless):   # (only there does the image's USER count)
+            rc, out = self.eng.run("image", "inspect", "--format", "{{.Config.User}}", image, timeout=20)
+            if rc != 0 and pull:   # (a new container's image usually isn't here yet: its own user decides keep-id)
+                self.app.call_from_thread(self.app.set_status, f"⬇ Pulling {image} to see which user it runs as…")
+                self.eng.run("pull", image, timeout=1800)
+                rc, out = self.eng.run("image", "inspect", "--format", "{{.Config.User}}", image, timeout=20)
+            iu = out.strip() if rc == 0 else ""
+        return run_as_you(image, self.eng.name, self.eng.rootless, os.getuid(), os.getgid(), iu)
+
+    def _with_plan(self, image: str, then) -> None:
+        def work() -> None:
+            plan = self._run_as_plan(image, pull=True)
+            self.app.call_from_thread(then, plan)
+        self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    @staticmethod
+    def _make_bind_dirs(vols: list[str], stack_dir: str) -> None:
+        """Make a container's folders yourself before it starts: one that doesn't exist, Docker makes as root."""
+        for vl in vols:
+            src = vl.split(":", 1)[0]
+            if src.startswith(("./", "../")) and stack_dir:
+                src = os.path.normpath(os.path.join(stack_dir, src))
+            elif src.startswith("~"):
+                src = os.path.expanduser(src)
+            if not src.startswith("/") or os.path.exists(src) or "$" in src or os.path.splitext(src)[1]:
+                continue         # (a named volume, a variable, or most likely a file: never made as a folder)
+            try:
+                os.makedirs(src, exist_ok=True)
+            except OSError:
+                pass             # (a place you can't write: Docker makes it, as before)
+
+    def run_as_guide(self, c: dict) -> None:
+        """Explains who the files this container writes belong to, and the steps to make them yours. Changes
+        nothing: the compose edit is yours to make (📝 Edit), the one-time chown is shown, not run."""
+        n = c["name"]
+
+        def work() -> None:
+            info = (self.eng.inspect(n) or [{}])[0]
+            cu = str((info.get("Config") or {}).get("User") or "")
+            self.app.call_from_thread(self._run_as_show, c, info, self._run_as_plan(c.get("image", ""), cu))
+        self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    def _run_as_show(self, c: dict, info: dict, plan: dict) -> None:
+        n, uid, gid = c["name"], os.getuid(), os.getgid()
+        cfg = info.get("Config") or {}
+        user = str(cfg.get("User") or "")
+        env = dict(e.partition("=")[::2] for e in cfg.get("Env") or [])
+        puid = env.get("PUID", env.get("PLEX_UID", ""))
+        userns = str((info.get("HostConfig") or {}).get("UsernsMode") or "")
+        if "keep-id" in " ".join(map(str, cfg.get("CreateCommand") or [])):   # (podman says "private" for keep-id)
+            userns = "keep-id"
+        binds = [m for m in info.get("Mounts") or [] if m.get("Type") == "bind" and m.get("RW") is not False
+                 and not NOT_DATA_MOUNT.search(str(m.get("Source", "")))]
+        vols = [m for m in info.get("Mounts") or [] if m.get("Type") == "volume"]
+        labels = c.get("labels") or {}
+        proj = labels.get("com.docker.compose.project")
+        svc = labels.get("com.docker.compose.service", n)
+        L = [f"🧑 Who owns the files {n} writes", "",
+             "A backup runs as you, so it can only read files you can read. A container that writes as root (or as a",
+             "user of its own) makes files your backup skips. Running it as you fixes that for good.", "",
+             f"Now: user: {user or '(not set — the image decides)'}" + (f"   PUID={puid}" if puid else "")
+             + (f"   userns: {userns}" if userns else "")
+             + f"   ({self.eng.name}{', rootless' if self.eng.rootless else ''})"]
+        done = (plan["how"] == "fine" or (plan["how"] == "user" and user.split(":")[0] == str(uid))
+                or (plan["how"] == "puid" and puid == str(uid))
+                or (plan["how"] == "keepid" and "keep-id" in userns)
+                or (plan["how"] == "keepid-puid" and "keep-id" in userns and puid == str(uid)))
+        if plan["how"] == "db":
+            L += ["", f"It's a database: {plan['why']}."]
+        elif plan["how"] == "subid":
+            L += ["", f"⚠️ {plan['why']}."]
+        elif done:
+            L += ["", f"✅ It already runs so its files are yours ({plan['why'] or 'it runs as you'})."]
+        else:
+            L += ["", f"Why this way: {plan['why']}.", "", "1. Change its settings"]
+            add = run_as_compose_lines(plan, "     ") + [f"     environment: {k}={x}" for k, x in plan["env"].items()]
+            if proj:
+                L += [f"   In its stack ({proj}): ☰ Actions › 🧩 Compose stacks › that stack › 📝 Edit, and under",
+                      f"   services › {svc}: add", *add,
+                      "   then Save & Apply (it recreates the container; its data stays in its folders)."]
+            else:
+                L += ["   It's a plain container: its settings can't be changed in place. Easiest: ☰ Actions ›",
+                      "   📦 Containers › 🧩 Turn a container into a compose stack, then edit that stack and add", *add]
+        if binds and plan["how"] not in ("db", "subid") and not done:
+            sdir = labels.get("com.docker.compose.project.working_dir", "")
+            L += ["", "2. Once, give the files it already made back to you (stop the container first)"]
+            for m in binds[:8]:
+                src = str(m.get("Source") or "")
+                if not chown_safe(src, str(bm.HOME), sdir):
+                    L.append(f"   ⚠️ {src}: not a folder of yours alone (a system or shared folder, or a file) — no "
+                             "command for it: check who else uses it first")
+                elif self.eng.name == "podman":
+                    L.append(f"   podman unshare chown -R 0:0 {shlex.quote(src)}")
+                else:
+                    L.append(f"   sudo chown -R {uid}:{gid} {shlex.quote(src)}")
+            if self.eng.name == "podman":
+                L.append("   (podman unshare: inside your containers' user space 0 is you — so this makes them yours)")
+        if vols:
+            L += ["", f"💾 It also keeps data in named volume(s): {', '.join(str(m.get('Name') or '?') for m in vols)} —",
+                  "   in a folder only root may open. Back them up with 💾 Volumes › Back up, or mount a folder of",
+                  "   yours instead."]
+        if not binds and not vols:
+            L += ["", "It writes into no folder of this computer, so there's nothing a backup would miss."]
+        L += ["", "Then check it: the backup's menu › 🔍 What can it read? (permissions check)."]
+        self.app._show_text(f"🧑 {n}: whose files", "\n".join(L))
+
     def to_compose(self, c: dict) -> None:
         def work() -> None:
             info = (self.eng.inspect(c["name"]) or [{}])[0]
@@ -1635,13 +1886,13 @@ class Page:
                     return
                 # (the container is removed next: only once its stack was really written — its settings, passwords
                 # included, live only in it)
-                name = self._create_stack(name, folder, compose, env, False)
-                if not name:
+                made = self._create_stack(name, folder, compose, env, False)
+                if not made:
                     return
-                s = {"name": name, "dir": folder, "files": os.path.join(folder, self._compose_name())}
+                s = {"name": made, "dir": folder, "files": os.path.join(folder, self._compose_name())}
                 up = self._compose(s, "up", "-d")
                 if up:
-                    self._progress(f"🧩 Switching {c['name']} to the {name} stack",
+                    self._progress(f"🧩 Switching {c['name']} to the {made} stack",
                                    ["bash", "-c", f"{shlex.join(rm)} && {shlex.join(up)}"])
             else:
                 self._create_stack(name, folder, compose, env, False)
@@ -1721,7 +1972,8 @@ class Page:
                 if c is None:
                     out.append(f"🔒 {s['name']}: {f} — only root can read it (open it with 📝 Edit)")
                     continue
-                probs = lint_compose(c, e or "", s.get("dir", "")) + lint_env(e or "")
+                probs = lint_compose(c, e or "", s.get("dir", ""), self.eng.name, self.eng.rootless) + \
+                    lint_env(e or "")
                 errs = [p for p in probs if p["sev"] == "❌"]
                 bad += bool(errs)
                 out.append(f"{'❌' if errs else ('⚠️' if probs else '✅')} {s['name']} — {f}")
@@ -2048,7 +2300,8 @@ echo ">>> ✅ Restored {name} — start its containers again."
         items += [("📜 Logs (last 300 lines)", lambda: self._text(f"📜 {n} — logs", ["logs", "--tail", "300", "-t", n])),
                   ("📡 Follow the logs live (Ctrl+C to stop)", lambda: self._terminal(
                       self.eng.base + ["logs", "-f", "--tail", "100", n], f">>> Live logs of {n} — Ctrl+C to stop.\n")),
-                  ("🔍 Inspect (full settings)", lambda: self._text(f"🔍 {n}", ["inspect", n]))]
+                  ("🔍 Inspect (full settings)", lambda: self._text(f"🔍 {n}", ["inspect", n])),
+                  ("🧑 Make the files it writes yours…", lambda: self.run_as_guide(c))]
         proj = c["labels"].get("com.docker.compose.project")
         if n in self.updates and proj:
             svc = c["labels"].get("com.docker.compose.service", "")
@@ -2677,19 +2930,34 @@ echo ">>> ✅ Restored {name} — start its containers again."
             if find_compose_file(folder):
                 self.app._result("➕ New Stack", False, f"{folder} already has a compose file — use 📂 Open instead.")
                 return
+            image = v['image'] or 'nginx:latest'
+            self._with_plan(image, lambda plan: finish(v, name, folder, image, plan))
+
+        def finish(v, name, folder, image, plan) -> None:
+            who = "".join(f"\n{ln}" for ln in run_as_compose_lines(plan))
+            if who and plan["how"] == "user":   # (not every image starts as a plain user: yours to switch on)
+                who = ("\n    # take the # off the next line so the files it writes are yours (a backup running as you "
+                       "can read them);\n    # if it then won't start (\"permission denied\" in its logs), the image "
+                       "needs root: put the # back" + who.replace("\n    user:", "\n    # user:"))
+            elif who:
+                who = "\n    # runs as you, so the files it writes are yours (a backup running as you can read them)" + who
+            penv = "".join(f"\n      - {k}={x}" for k, x in plan["env"].items())
+            if penv:
+                penv = "\n      # the app inside runs as you: its files are yours" + penv
             try:
                 os.makedirs(folder, exist_ok=True)
+                os.makedirs(os.path.join(folder, "data"), exist_ok=True)   # (made by you: Docker would make it root's)
                 cf = os.path.join(folder, self._compose_name())
                 with open(cf, "w", encoding="utf-8") as fh:
                     fh.write(f"""services:
   {name}:
-    image: {v['image'] or 'nginx:latest'}
+    image: {image}
     container_name: {name}
-    restart: unless-stopped
+    restart: unless-stopped{who}
     # ports:
     #   - "8080:80"          # host:container — keep the quotes
     environment:
-      - TZ=${{TZ:-UTC}}
+      - TZ=${{TZ:-UTC}}{penv}
     volumes:
       - ./data:/data         # a folder next to this file, so a backup of the folder includes it
 """)

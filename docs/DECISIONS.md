@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [The full review of 2026-12-15: what was decided while fixing it (decided 2026-12-15)](#the-full-review-of-2026-12-15-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [Versions carry the real release date (decided 2026-12-15)](#versions-carry-the-real-release-date-decided-2026-12-15)
 - [Root job scripts in a config backup without a password: rebuilt, not missing (decided 2026-12-15)](#root-job-scripts-in-a-config-backup-without-a-password-rebuilt-not-missing-decided-2026-12-15)
 - [Versions are tags only; no GitHub pre-releases (decided 2026-12-15)](#versions-are-tags-only-no-github-pre-releases-decided-2026-12-15)
@@ -75,6 +76,25 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## The full review of 2026-12-15: what was decided while fixing it (decided 2026-12-15)
+
+Every finding and fix is in [REVIEW-2026-12-15.md](REVIEW-2026-12-15.md). The calls that weren't obvious:
+- **Releases stay weekly (the owner)** unless a flaw is major; these fixes are committed locally until then. The two
+  sync findings (a mirror deleting Path 2) were offered to the owner as reasons to release early.
+- **A plan's saved settings that name the plan script's own variables are left out of root's copy, not refused.**
+  Refusing was safer on paper, but an imported plan with such a name would never be written again — the owner's main
+  system runs plans imported by an early release. Variables programs read settings from (TMPDIR, XDG_*) stay allowed.
+- **A Borg repository append-only on this computer is 🟡, not ✅.** `borg config` only works there, and this computer
+  can switch it back or delete the folder: it slows a mistake, it doesn't stop ransomware.
+- **A comma in Path 2 is refused** rather than changing how destinations are stored (a list): no settings change for
+  existing syncs, and no folder name we've seen needs a comma there.
+- **Kopia, source empty: that run keeps every snapshot** (keep-latest set high, put back on the next run) rather than
+  skipping the snapshot — the run still says the folders are empty, and nothing is pushed out. Not run with real Kopia
+  yet (not installed on the test machine).
+- **Settings format 41**, so the script fixes reach existing jobs (their files are written again once).
+- **Downloads installed as root are checked first:** rest-server against SHA-256s pinned in the code (checked against
+  the release's SHA256SUMS and GitHub's digests); the rehearsal's Ubuntu image against Ubuntu's SHA256SUMS.
 
 ## Versions carry the real release date (decided 2026-12-15)
 

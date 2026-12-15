@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A sync waits up to 30 minutes for a server's answer (decided 2026-12-15)](#a-sync-waits-up-to-30-minutes-for-a-servers-answer-decided-2026-12-15)
 - [Round 7 of the review: what was decided while fixing it (decided 2026-12-15)](#round-7-of-the-review-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [A plan backed up from a ZFS snapshot stays a root plan (decided 2026-12-15)](#a-plan-backed-up-from-a-zfs-snapshot-stays-a-root-plan-decided-2026-12-15)
 - [Job scripts stay self-contained: no shared script library (decided 2026-12-15)](#job-scripts-stay-self-contained-no-shared-script-library-decided-2026-12-15)
@@ -82,6 +83,15 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A sync waits up to 30 minutes for a server's answer (decided 2026-12-15)
+
+rclone's `--timeout` is also how long it waits for the answer after an upload. Ours was 1 minute (rclone's own default:
+5). A server that first puts a big file together — measured on a user's Seafile: about 75 s for 9 GB, 4–5 minutes for
+20–25 GB — was cut off, and the whole file sent again and again. 5 minutes would still be too short for the biggest, so
+30. The cost: a server that hangs without closing the connection is noticed later (a dead one still at once:
+`--contimeout` 30 s and the system's own checks). Fixed during the freeze: it stopped a sync from ever finishing.
+Existing jobs get it with the rewrite for settings format 41.
 
 ## Round 7 of the review: what was decided while fixing it (decided 2026-12-15)
 

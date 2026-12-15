@@ -885,7 +885,11 @@ sync_worker() {
             --local-no-check-updated
             --transfers=4
             --checkers=16
-            --timeout=1m
+            # (how long a server may take to answer: after a big upload it first puts the file together — Seafile, or a
+            # proxy in front, took over a minute for 9 GB and more. At 1m rclone called each a failure and sent the
+            # whole file again, up to 30 times, and never finished. A server that's gone is noticed by --contimeout
+            # and the system's own connection checks, not by this)
+            --timeout=30m
             --contimeout=30s@@BWLIMIT_RCLONE@@
             --retries=3
             --low-level-retries=10

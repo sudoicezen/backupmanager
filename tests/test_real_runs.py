@@ -1548,6 +1548,84 @@ def test_the_app_finds_what_real_runs_kept(tmp_path):
         assert len(kept) == 1, (mode, BM.sync_kept_folders(job, st))
 
 
+def test_a_server_slow_to_answer_after_an_upload_gets_the_file_once(tmp_path):
+    """A user's server, 2026-12-15: a movies mirror to Seafile sent 340 GB in an hour and finished nothing — the server
+    took over a minute to answer after each big upload, the script's --timeout=1m called that a failure, and rclone
+    sent the whole file again, silently. The job's own script, with a WebDAV server on this computer that takes its
+    time (70 s) after an upload: sent once, and done."""
+    import http.server
+    import threading
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    files, puts = {}, []
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def answer(self, code, body=b"", **h):
+            self.send_response(code)
+            for k, v in h.items():
+                self.send_header(k.replace("_", "-"), v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_PUT(self):
+            data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if self.path.endswith("big.mkv"):
+                puts.append(self.path)
+                time.sleep(70)                  # (the file is put together; nothing is sent meanwhile)
+            files[self.path] = data
+            self.answer(201)
+
+        def do_GET(self):
+            self.answer(200, files[self.path]) if self.path in files else self.answer(404)
+        do_HEAD = do_GET
+
+        def do_MKCOL(self):
+            self.answer(201)
+
+        def do_PROPFIND(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            p = self.path
+            if p not in files and not p.endswith("/"):
+                return self.answer(404)
+            one = lambda href, size: (f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>" + (  # noqa: E731
+                "<d:resourcetype><d:collection/></d:resourcetype>" if size is None else
+                f"<d:resourcetype/><d:getcontentlength>{size}</d:getcontentlength>") +
+                "<d:getlastmodified>Tue, 15 Dec 2026 12:00:00 GMT</d:getlastmodified></d:prop>"
+                "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+            rows = [one(p, len(files[p]))] if p in files else \
+                [one(p, None)] + [one(f, len(b)) for f, b in files.items() if f.startswith(p)]
+            self.answer(207, ('<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">' + "".join(rows) +
+                              "</d:multistatus>").encode(), Content_Type="application/xml")
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        env = {**os.environ, "RCLONE_CONFIG_BMSLOW_TYPE": "webdav", "RCLONE_CONFIG_BMSLOW_VENDOR": "other",
+               "RCLONE_CONFIG_BMSLOW_URL": f"http://127.0.0.1:{srv.server_port}/"}
+        src = tmp_path / "movies"
+        src.mkdir()
+        (src / "big.mkv").write_bytes(os.urandom(300_000))
+        assert BM.write_marker(str(src), BM.new_marker_info(str(src)))[0]
+        info = BM.new_marker_info("bmslow:")
+        files["/.sync"] = (BM.MARKER_HEADER + "".join(
+            f"{k}={info[k]}\n" for k in ("id", "created", "generation", "host", "location") if info.get(k))).encode()
+        job = BM.set_sync_dests({"id": "slow", "label": "slow", "source": str(src), "mode": "oneway",
+                                 "trigger": "manual", "tool": "rclone"}, ["bmslow:"])
+        assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+        subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=280, env=env)
+        log = "\n".join(p.read_text(errors="replace")[-2500:] for p in BM.sync_run_dirs(job)["log"].glob("*"))
+        assert files.get("/big.mkv") == (src / "big.mkv").read_bytes(), log
+        assert len(puts) == 1, (len(puts), log)
+    finally:
+        srv.shutdown()
+
+
 def test_baseline_hold_without_a_shared_checksum(tmp_path):
     """Review of .208: a side with no checksum both share (an encrypted remote, SFTP without md5sum) — rclone check
     compared sizes only, a same-size edit looked identical, and the old copy won the baseline. By size AND time then.

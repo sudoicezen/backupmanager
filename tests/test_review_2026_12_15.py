@@ -227,3 +227,22 @@ def test_second_pass_fixes(monkeypatch):
     monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=0: (0, "1\n"))
     grade, why = BM.ransom_assess("/mnt/usb/borg", "borg")
     assert grade == "🟡" and why == BM.BORG_LOCAL_APPEND_ONLY
+
+
+def test_rsync_kept_folders_are_cleared_on_the_far_side(tmp_path):
+    """The kept folders of a mirror to another computer (rsync over SSH) are cleared there: dated folders past the
+    limit go, newer ones and anything else stay — also in a folder whose name has a space and an apostrophe (the
+    first try lost a backslash in the nested quoting). ssh is a stand-in that runs the far side's command here."""
+    import re
+    fn = re.search(r"^bm_kept_prune\(\) \{.*?^\}", (ROOT / "src" / "lib" / "14_sync_jobs.py").read_text(),
+                   re.S | re.M).group(0)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "ssh").write_text('#!/bin/sh\nfor a; do last=$a; done\nexec sh -c "$last"\n')
+    (bin_ / "ssh").chmod(0o755)
+    kept = tmp_path / ".backupmanager-kept" / "it's a dir"
+    for d in ("2000-01-01_000000", "2999-01-01_000000", "notadate"):
+        (kept / d).mkdir(parents=True)
+    r = subprocess.run(["bash", "-c", f'KEEP_DAYS=14\n{fn}\nbm_kept_prune "$KR" user@host'], capture_output=True,
+                       text=True, env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "KR": str(kept)})
+    assert sorted(p.name for p in kept.iterdir()) == ["2999-01-01_000000", "notadate"], r.stderr

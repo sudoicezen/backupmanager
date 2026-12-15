@@ -471,7 +471,7 @@ fi
 CV=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 read -r CV1 CV2 <<< "${CV:-9 99}"
 if [ "$CV1" -eq 1 ] && [ "$CV2" -lt 66 ] && [ -n "$(H twoway 2>/dev/null)" ]; then
-    warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2) — two-way syncs need 1.66 or newer. Get a current one from https://rclone.org/downloads/ (a .deb / .rpm, or: sudo -v && curl https://rclone.org/install.sh | sudo bash)"
+    warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2) — two-way syncs need 1.66 or newer. Get a current one from https://rclone.org/downloads/ (its .deb / .rpm — check it against the SHA256SUMS published next to it first)"
 fi
 RV=$(restic version 2>/dev/null | sed -n 's/^restic \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 read -r RV1 RV2 <<< "${RV:-9 9}"

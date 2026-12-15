@@ -9776,7 +9776,7 @@ def test_root_one_way_sync_from_a_snapshot_script():
     assert "bm_view" not in off and "VIEWRUN" not in off
     on = BM.render_sync_script({"syncs": [job]}, {**job, "snap_view": True})
     assert subprocess.run(["bash", "-n"], input=on, text=True).returncode == 0   # (from a file / stdin, as it runs)
-    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 4 and on.count("$VIEWRUN rsync") == 3
+    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 5 and on.count("$VIEWRUN rsync") == 3
     # (review of .217: the emptied-source check reads the same snapshot as the copy — an app started again right after
     # the snapshot could write one file live and slip past it)
     assert on.count("$VIEWRUN find") == 0 and '$(@@VR@@' not in on

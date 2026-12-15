@@ -1059,7 +1059,10 @@ DEPENDENCIES = [
         # worker were added in rclone v1.66. Debian 12 / Ubuntu 24.04 ship v1.60.
         "min_version": (1, 66, 0),
         "version_cmd": ["rclone", "version"],
-        "upgrade_hint": "sudo -v && curl https://rclone.org/install.sh | sudo bash",
+        # (never a downloaded installer piped into a root shell: the Tool Updates page installs rclone.org's own
+        # package — after checking it against the release's published checksums)
+        "upgrade_hint": "System › Tool Updates — it installs rclone.org's own package, checked against its "
+                        "published checksums",
         "packages": {
             "apt": "rclone",
             "dnf": "rclone",
@@ -8326,6 +8329,67 @@ bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole
     D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
     printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
 }
+# one-way and copy runs: what a run deletes or overwrites in the destination is MOVED into a dated folder beside it
+# (never inside it, never into your home folder — a big mirror would fill that disk) and kept KEEP_DAYS days: an
+# emptied or wrong source, or files encrypted by ransomware, never take the destination's copies with them
+KEEP_DAYS="@@KEEP_DAYS@@"
+bm_mirror_kept() {   # bm_mirror_kept DEST TAG [rsync] → the folder, or nothing (then nothing is kept: said in the log)
+    local D="$1" P
+    (( ${KEEP_DAYS:-0} > 0 )) || return 0
+    if [[ "$D" == /* ]]; then
+        D="${D%/}"; P=$(dirname -- "$D")
+        [[ -n "$D" && "$P" != "$D" && -w "$P" ]] || return 0
+        P=$(bm_kept_root_ok "$P" "$(basename -- "$D")") || return 0
+        printf '%s' "${P%/}/.backupmanager-kept/$(basename -- "$D")/$2"
+    elif [[ "${3:-}" == rsync ]]; then   # (user@host:path — rsync reads a relative one from the destination)
+        P="${D#*:}"; P="${P%/}"
+        [[ -n "$P" && "$P" != "/" && "$P" != "~" && "$P" != "." ]] || return 0
+        printf '%s' "../.backupmanager-kept/$(basename -- "$P")/$2"
+    else
+        bm_kept_dir "$D" 2 "$2"
+    fi
+}
+bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders older than KEEP_DAYS go (by their name: a
+    # kept file keeps its own old modification time)
+    local KR="$1" CUT KN
+    CUT=$(date -d "${KEEP_DAYS:-14} days ago" +%Y-%m-%d 2>/dev/null)
+    [[ -n "$CUT" && -n "$KR" && "$KR" == *.backupmanager-kept* ]] || return 0
+    if [[ -n "${2:-}" ]]; then   # (rsync over SSH: on the server, in its own folder — names checked there too)
+        local Q; Q=$(printf '%s' "$KR" | sed "s/'/'\\\\''/g")   # (the folder in single quotes for the far side's shell)
+        ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "cd -- '$Q' 2>/dev/null && ls -1d ????-??-??_?????? 2>/dev/null | awk -v c='$CUT' 'substr(\$0,1,10) < c' | while read -r d; do rm -rf -- \"\$d\"; done" >/dev/null 2>&1
+    elif [[ "$KR" == /* ]]; then
+        for KN in "$KR"/????-??-??_??????; do
+            [[ -d "$KN" && ! -L "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
+        done
+    else
+        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+            KN="${KN%/}"
+            [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ && "${KN:0:10}" < "$CUT" ]] && \
+                rclone purge "$KR/$KN" >/dev/null 2>&1
+        done
+    fi
+}
+bm_keep_setup() {   # sets KEEPM (rclone's --backup-dir) and KDM for this run
+    KEEPM=(); KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)")
+    if [[ -n "$KDM" ]]; then
+        [[ "$KDM" == /*/.backupmanager-kept/*/* ]] && mkdir -p -m 700 "${KDM%/*/*}" 2>/dev/null
+        KEEPM=(--backup-dir "$KDM")
+        log_msg "Files it deletes or replaces in $DEST are kept in ${KDM%/*} for $KEEP_DAYS days"
+    elif (( ${KEEP_DAYS:-0} > 0 )); then
+        log_msg "Note: files it deletes or replaces in $DEST aren't kept - there's no place beside it to keep them"
+    fi
+}
+bm_keep_after() {   # bm_keep_after copy|sync [extra flags]: a storage that can't take the folder → run again without
+    local MODE="$1"; shift
+    if [ "$EXIT_CODE" -ne 0 ] && (( ${#KEEPM[@]} )) && grep -qE "backup-dir|backupmanager-kept" "$RUN_LOG" 2>/dev/null; then
+        log_msg "Note: $DEST can't keep deleted / replaced files beside it - ran again without keeping them"
+        KEEPM=(); KDM=""
+        @@VR@@rclone "$MODE" "$SOURCE" "$DEST" "${OPTS[@]}" "$@" --log-file="$RUN_LOG"
+        EXIT_CODE=$?
+    fi
+    [[ "$EXIT_CODE" -eq 0 && -n "$KDM" ]] && bm_kept_prune "${KDM%/*}"
+    return 0
+}
 # a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
 # — an earlier try's "too many deletes" must never be what decides the next step
 bm_bisync() { BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; }
@@ -8579,6 +8643,7 @@ post_to_discord() {
     if [[ -n "${BM_ATTACH:-}" ]]; then bm_discord_post "$1"; return; fi   # (with the 📄 report attached)
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
+    # (download-ok: the webhook's own reply, read for its status — nothing is run or installed)
     HTTP_STATUS=$(curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
     if [[ "$HTTP_STATUS" == 000 ]]; then
         log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
@@ -9093,6 +9158,17 @@ sync_worker() {
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
+                # (what it deletes or overwrites there is moved beside it, kept KEEP_DAYS days)
+                local KDM RHOST=""
+                KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)" rsync)
+                [[ "$DEST" != /* && "$DEST" == *:* ]] && RHOST="${DEST%%:*}"
+                if [[ -n "$KDM" ]]; then
+                    [[ "$KDM" == /* ]] && mkdir -p -m 700 "${KDM%/*/*}" 2>/dev/null
+                    ROPTS+=(--backup --backup-dir="$KDM")
+                    log_msg "Files it deletes or replaces in $DEST are kept in ${KDM%/*} for $KEEP_DAYS days"
+                elif (( ${KEEP_DAYS:-0} > 0 )); then
+                    log_msg "Note: files it deletes or replaces in $DEST aren't kept - there's no place beside it to keep them"
+                fi
                 @@VR@@rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
                 # (rsync's exit code keeps only one reason: "files vanished" (24) hides "deletion limit reached" (25))
@@ -9117,6 +9193,7 @@ sync_worker() {
                 send_discord_error "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
             else
                 log_msg "Finished rsync $SOURCE -> $DEST"
+                [[ -n "${KDM:-}" ]] && bm_kept_prune "${KDM%/*}" "$RHOST"
                 send_discord_success "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$RUN_LOG"
                 bm_skip_clear "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SOURCE" "$DEST" | md5sum | cut -c1-8)"
             fi
@@ -9390,9 +9467,11 @@ sync_worker() {
                 give_back "$BISYNC_MARKER"; give_back "$BISYNC_MARKER.compare"
             fi
         elif [[ "$SYNC_MODE" == "copy" ]]; then
+            bm_keep_setup
             log_msg "One-way copying (never deletes) $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            @@VR@@rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
+            @@VR@@rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
+            bm_keep_after copy
         else
             local MD=() NDEL=0 EMPTIED_SRC=0
             if (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
@@ -9416,9 +9495,11 @@ sync_worker() {
             elif (( NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
+                bm_keep_setup
                 log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
+                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
+                bm_keep_after sync "${MD[@]}"
             fi
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
@@ -10445,6 +10526,17 @@ def sync_view_vals(job: dict, on: bool) -> dict:
     }
 
 
+SYNC_KEEP_DAYS_DEFAULT = 14
+
+
+def sync_keep_days(job: dict) -> int:
+    """How many days a one-way / copy run keeps what it deleted or replaced in the destination (beside it; 0 = off)."""
+    try:
+        return max(0, min(365, int(job.get("keep_deleted_days", SYNC_KEEP_DAYS_DEFAULT))))
+    except (TypeError, ValueError):
+        return SYNC_KEEP_DAYS_DEFAULT
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     root = job.get("trigger") == "cron-root"
     rclone_bin = root_rclone_bin() if root else shutil.which("rclone")
@@ -10481,6 +10573,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "LOCK_DIR": str(sync_run_dirs(job)["lock"]),
         "STATUS_DIR": str(sync_run_dirs(job)["status"]),
         "BISYNC_DIR": str(sync_run_dirs(job)["bisync"]),
+        "KEEP_DAYS": str(sync_keep_days(job)),
         "ROOT_RUN": "1" if job.get("trigger") == "cron-root" else "0",
         "SETTLE": str(sync_timing(state, job, "settle_seconds")),
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
@@ -17858,7 +17951,7 @@ elif [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
     # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
     # behind your back
     fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {uh} {rs}zfs rollback -r $DST@$LAST - then run again"
-elif [ -n "$LAST" ] && [ -n "{'' if protect else 'x'}" ] && W=$("${{R[@]}}" "zfs get -Hp -o value written $DST" 2>/dev/null) && \
+elif [ -n "$LAST" ] && {'false' if protect else 'true'} && W=$("${{R[@]}}" "zfs get -Hp -o value written $DST" 2>/dev/null) && \
         [[ "$W" =~ ^[0-9]+$ ]] && (( W > 0 )); then
     # (receiving rolls the copy back to its last snapshot (-F): whatever was written on it since — the copy used
     # after a failover, say — would be gone without a word. Not done behind your back.)
@@ -18818,7 +18911,7 @@ fi
 CV=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 read -r CV1 CV2 <<< "${CV:-9 99}"
 if [ "$CV1" -eq 1 ] && [ "$CV2" -lt 66 ] && [ -n "$(H twoway 2>/dev/null)" ]; then
-    warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2) — two-way syncs need 1.66 or newer. Get a current one from https://rclone.org/downloads/ (a .deb / .rpm, or: sudo -v && curl https://rclone.org/install.sh | sudo bash)"
+    warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2) — two-way syncs need 1.66 or newer. Get a current one from https://rclone.org/downloads/ (its .deb / .rpm — check it against the SHA256SUMS published next to it first)"
 fi
 RV=$(restic version 2>/dev/null | sed -n 's/^restic \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 read -r RV1 RV2 <<< "${RV:-9 9}"
@@ -22653,6 +22746,10 @@ Each mount needs its own service name and its own empty mount point.
 - **Two-way** keeps two places in step (for example a folder here and the same folder on your own server). It's
   not a replacement for a provider's own sync app: when every file on one side is deleted it holds the sync and asks
   you (apply it on the other side — moved aside there, not destroyed — or bring the files back).
+- **One-way and Copy keep what they delete or replace** in Path 2 — moved into a dated folder **beside** it,
+  `.backupmanager-kept/<folder>/<date>`, and kept 14 days (the job's editor: 7, 14, 30 days or off). A source
+  emptied by mistake, or files encrypted by ransomware, can't take Path 2's copies with them: get a file back by
+  copying it out of that folder. Nothing is kept when there's no place beside Path 2 (the log says so).
 - **📏 After you add a job** it measures (in the background) how much it copies, how much changes a day, and
   whether that fits where it goes — a warning if it won't fit or leaves less than 10% free.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.
@@ -32581,7 +32678,7 @@ class DependencyModal(ModalScreen[list[list[str]] | None]):
                         f"  • [bold]{item['id']}[/bold] {item['version']} (need {item['min_version']}) — {item['purpose']}"
                     )
                     if item.get("upgrade_hint"):
-                        yield Label(f"      Distro packages are often older. Upgrade with: [yellow]{item['upgrade_hint']}[/yellow]")
+                        yield Label(f"      Distro packages are often older. Upgrade it in: [yellow]{item['upgrade_hint']}[/yellow]")
 
             if self.env_problems:
                 yield Label("\n[bold]System checks:[/bold]")
@@ -32619,7 +32716,8 @@ class DependencyModal(ModalScreen[list[list[str]] | None]):
         lines = []
         if self.missing and self.pm_name and self.steps:
             lines.append(self._command_text())
-        lines += [o["upgrade_hint"] for o in self.outdated if o.get("upgrade_hint")]
+        # (a hint that names a page, not a command, isn't something to paste into a terminal)
+        lines += [o["upgrade_hint"] for o in self.outdated if str(o.get("upgrade_hint", "")).startswith("sudo ")]
         return "\n".join(lines)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -33203,6 +33301,15 @@ class SyncJobModal(ModalScreen[dict | None]):
                 yield Label("Speed limit (MB/s, empty = none):")
                 yield Input(value=str(s.get("bwlimit") or ""), placeholder="e.g. 20 — leaves room on a slow uplink",
                             id="s-bwlimit")
+            with Horizontal(classes="form-row"):
+                yield Label("One-way / copy: keep what it deletes or replaces:")
+                kd = sync_keep_days(s)
+                yield Select([("for 7 days", "7"), ("for 14 days", "14"), ("for 30 days", "30"), ("no — delete it", "0")]
+                             + ([(f"for {kd} days", str(kd))] if kd not in (0, 7, 14, 30) else []),
+                             value=str(kd), allow_blank=False, id="s-keepdays")
+            yield Label("Moved into a dated folder beside Path 2 (.backupmanager-kept), never inside it — a source "
+                        "emptied by mistake or files encrypted by ransomware can't take Path 2's copies with them. "
+                        "Uses space there for that long.", classes="check-hint")
             yield Checkbox("📸 Sync from a snapshot (ZFS)", value=bool(s.get("snap_view")), id="s-snapview")
             yield Label("Root's schedule, one-way or copy, from a folder on ZFS: every file from one moment (the "
                         "snapshot is removed afterwards). If one can't be taken, the live files are synced and the "
@@ -33577,6 +33684,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "download_hash": mode == "bisync" and self.query_one("#s-dlhash", Checkbox).value,
             "snap_view": self.query_one("#s-snapview", Checkbox).value,
             "bwlimit": bw,
+            "keep_deleted_days": int(str(self.query_one("#s-keepdays", Select).value or SYNC_KEEP_DAYS_DEFAULT)),
             "watch": watch if mode == "bisync" else "path1",
             **timing,
             "pre_steps": self.draft["pre_steps"],

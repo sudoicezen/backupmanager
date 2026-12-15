@@ -388,7 +388,10 @@ DEPENDENCIES = [
         # worker were added in rclone v1.66. Debian 12 / Ubuntu 24.04 ship v1.60.
         "min_version": (1, 66, 0),
         "version_cmd": ["rclone", "version"],
-        "upgrade_hint": "sudo -v && curl https://rclone.org/install.sh | sudo bash",
+        # (never a downloaded installer piped into a root shell: the Tool Updates page installs rclone.org's own
+        # package — after checking it against the release's published checksums)
+        "upgrade_hint": "System › Tool Updates — it installs rclone.org's own package, checked against its "
+                        "published checksums",
         "packages": {
             "apt": "rclone",
             "dnf": "rclone",

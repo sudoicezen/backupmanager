@@ -145,7 +145,7 @@ elif [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
     # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
     # behind your back
     fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {uh} {rs}zfs rollback -r $DST@$LAST - then run again"
-elif [ -n "$LAST" ] && [ -n "{'' if protect else 'x'}" ] && W=$("${{R[@]}}" "zfs get -Hp -o value written $DST" 2>/dev/null) && \
+elif [ -n "$LAST" ] && {'false' if protect else 'true'} && W=$("${{R[@]}}" "zfs get -Hp -o value written $DST" 2>/dev/null) && \
         [[ "$W" =~ ^[0-9]+$ ]] && (( W > 0 )); then
     # (receiving rolls the copy back to its last snapshot (-F): whatever was written on it since — the copy used
     # after a failover, say — would be gone without a word. Not done behind your back.)

@@ -2524,3 +2524,93 @@ def test_scheduled_config_backup_leaves_root_job_scripts_to_be_rebuilt(tmp_path,
     assert "3 unreadable and skipped" in summary and "again from your settings" not in summary
     # the plain-bash restore kit names them and what to do
     assert 'H rebuilt' in BM.RESTORE_KIT_SH and 'elif cmd == "rebuilt"' in BM.RESTORE_KIT_SH
+
+
+@pytest.mark.parametrize("tool", ["rclone", "rsync"])
+@pytest.mark.parametrize("mode", ["oneway", "copy"])
+def test_one_way_sync_keeps_what_it_deletes_or_replaces(tmp_path, tool, mode):
+    """Review of 2026-12-15: a mirror (or copy) that deletes or overwrites in Path 2 moves those files into a dated
+    folder BESIDE it (.backupmanager-kept/<name>/<date>) and keeps them the job's days — an emptied or wrong source,
+    or ransomware-encrypted files, never take Path 2's copies with them. Dated folders past that are cleared; 0 = off."""
+    if not shutil.which(tool):
+        pytest.skip(f"{tool} isn't installed")
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    for d in (src, dest):
+        d.mkdir()
+    (src / "a.txt").write_text("v1")
+    (src / "gone.txt").write_text("keep me")
+    for loc in (str(src), str(dest)):
+        assert BM.write_marker(loc, BM.new_marker_info(loc))[0]
+    kept_root = tmp_path / ".backupmanager-kept" / "dest"
+    old = kept_root / "2000-01-01_000000"            # (a dated folder long past the limit: cleared by the next run)
+    old.mkdir(parents=True)
+    (old / "x").write_text("old")
+    job = {"id": f"keep-{tool}-{mode}", "label": "k", "source": str(src), "dest": str(dest), "mode": mode,
+           "trigger": "manual", "tool": tool}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    assert BM.apply_sync_job(st, job)[0]
+    run = lambda: subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300,  # noqa: E731
+                                 env={**os.environ, "HOME": os.environ["HOME"]})
+    r = run()
+    assert (dest / "a.txt").read_text() == "v1", r.stdout[-800:]
+    assert not old.exists(), "a dated folder past the limit wasn't cleared"
+    (src / "a.txt").write_text("v2-encrypted-by-something")    # (replaced: the old copy must be kept)
+    (src / "gone.txt").unlink()                                 # (deleted: a mirror's copy must be kept)
+    r = run()
+    kept = {p.name: p.read_text() for p in kept_root.rglob("*") if p.is_file()}
+    assert kept.get("a.txt") == "v1", (kept, r.stdout[-1200:])
+    if mode == "oneway":
+        assert kept.get("gone.txt") == "keep me" and not (dest / "gone.txt").exists()
+    assert all(p.name[:4].isdigit() for p in kept_root.iterdir()), "kept files belong in dated folders"
+    assert not (dest / ".backupmanager-kept").exists(), "never inside Path 2"
+    # 0 = off: nothing more is kept
+    job["keep_deleted_days"] = 0
+    assert BM.apply_sync_job(st, job)[0]
+    n_before = sum(1 for _ in kept_root.rglob("*"))
+    (src / "a.txt").write_text("v3")
+    run()
+    assert sum(1 for _ in kept_root.rglob("*")) == n_before and (dest / "a.txt").read_text() == "v3"
+
+
+def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
+    """Review of 2026-12-15: Kopia thins old snapshots by itself right after making one (its folder policy) — with the
+    source emptied (deleted by mistake, ransomware) the empty snapshot pushed the good ones out while the alert said
+    "kept". That run now keeps every snapshot; the next normal run puts the policy back."""
+    if not shutil.which("kopia"):
+        pytest.skip("kopia isn't installed")
+    import json
+    tmp_path, src, pw = home
+    repo = tmp_path / "kopia-empty"
+    repo.mkdir()
+    job = {**_job(tmp_path, src, pw, repo=str(repo), engine="kopia"), "name": "kempty"}
+    st = {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []}
+    BM.generate_engine_backup_files(job, st)
+    script = next(BM.SCRIPTS_DIR.glob("kopia-backup-kempty*.sh"))
+    env = {**os.environ, "KOPIA_CONFIG_PATH": str(BM.kopia_config_path(job, str(repo))),
+           "KOPIA_PASSWORD": pw.read_text().strip(), "KOPIA_CHECK_FOR_UPDATES": "false"}
+
+    def snaps() -> list[dict]:
+        r = subprocess.run(["kopia", "snapshot", "list", str(src), "--json"], env=env, capture_output=True, text=True,
+                           timeout=120)
+        return json.loads(r.stdout or "[]")
+    _run(script)
+    good = [p.name for p in src.iterdir() if p.name not in (".sync", BM.CRUMB_NAME)]
+    assert good and len(snaps()) >= 1
+    for p in list(src.iterdir()):                       # (emptied but for its .sync marker and breadcrumb)
+        if p.name not in (".sync", BM.CRUMB_NAME):
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=600,
+                       env={**os.environ, "HOME": os.environ["HOME"]})
+    after = snaps()
+    log = max(BM.job_log_files("kopia", job), key=lambda p: p.stat().st_mtime).read_text()
+    assert len(after) >= 2, f"the empty snapshot pushed the good copy out:\n{log[-1500:]}\n{r.stdout[-500:]}"
+    out = tmp_path / "kopia-good"
+    r = subprocess.run(["kopia", "snapshot", "restore", after[0]["id"], str(out)], env=env, capture_output=True,
+                       text=True, timeout=300)
+    assert r.returncode == 0 and all((out / n).exists() for n in good), r.stderr
+    # files back: the folder's own policy again (keep the latest one, plus the daily / weekly … ones)
+    (src / "back.txt").write_text("back\n")
+    _run(script)
+    pol = subprocess.run(["kopia", "policy", "show", str(src), "--json"], env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert json.loads(pol.stdout)["retention"]["keepLatest"] == 1, pol.stdout[:400]

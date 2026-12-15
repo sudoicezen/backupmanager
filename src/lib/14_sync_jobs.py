@@ -108,6 +108,67 @@ bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole
     D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
     printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
 }
+# one-way and copy runs: what a run deletes or overwrites in the destination is MOVED into a dated folder beside it
+# (never inside it, never into your home folder — a big mirror would fill that disk) and kept KEEP_DAYS days: an
+# emptied or wrong source, or files encrypted by ransomware, never take the destination's copies with them
+KEEP_DAYS="@@KEEP_DAYS@@"
+bm_mirror_kept() {   # bm_mirror_kept DEST TAG [rsync] → the folder, or nothing (then nothing is kept: said in the log)
+    local D="$1" P
+    (( ${KEEP_DAYS:-0} > 0 )) || return 0
+    if [[ "$D" == /* ]]; then
+        D="${D%/}"; P=$(dirname -- "$D")
+        [[ -n "$D" && "$P" != "$D" && -w "$P" ]] || return 0
+        P=$(bm_kept_root_ok "$P" "$(basename -- "$D")") || return 0
+        printf '%s' "${P%/}/.backupmanager-kept/$(basename -- "$D")/$2"
+    elif [[ "${3:-}" == rsync ]]; then   # (user@host:path — rsync reads a relative one from the destination)
+        P="${D#*:}"; P="${P%/}"
+        [[ -n "$P" && "$P" != "/" && "$P" != "~" && "$P" != "." ]] || return 0
+        printf '%s' "../.backupmanager-kept/$(basename -- "$P")/$2"
+    else
+        bm_kept_dir "$D" 2 "$2"
+    fi
+}
+bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders older than KEEP_DAYS go (by their name: a
+    # kept file keeps its own old modification time)
+    local KR="$1" CUT KN
+    CUT=$(date -d "${KEEP_DAYS:-14} days ago" +%Y-%m-%d 2>/dev/null)
+    [[ -n "$CUT" && -n "$KR" && "$KR" == *.backupmanager-kept* ]] || return 0
+    if [[ -n "${2:-}" ]]; then   # (rsync over SSH: on the server, in its own folder — names checked there too)
+        local Q; Q=$(printf '%s' "$KR" | sed "s/'/'\\\\''/g")   # (the folder in single quotes for the far side's shell)
+        ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "cd -- '$Q' 2>/dev/null && ls -1d ????-??-??_?????? 2>/dev/null | awk -v c='$CUT' 'substr(\$0,1,10) < c' | while read -r d; do rm -rf -- \"\$d\"; done" >/dev/null 2>&1
+    elif [[ "$KR" == /* ]]; then
+        for KN in "$KR"/????-??-??_??????; do
+            [[ -d "$KN" && ! -L "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
+        done
+    else
+        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+            KN="${KN%/}"
+            [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ && "${KN:0:10}" < "$CUT" ]] && \
+                rclone purge "$KR/$KN" >/dev/null 2>&1
+        done
+    fi
+}
+bm_keep_setup() {   # sets KEEPM (rclone's --backup-dir) and KDM for this run
+    KEEPM=(); KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)")
+    if [[ -n "$KDM" ]]; then
+        [[ "$KDM" == /*/.backupmanager-kept/*/* ]] && mkdir -p -m 700 "${KDM%/*/*}" 2>/dev/null
+        KEEPM=(--backup-dir "$KDM")
+        log_msg "Files it deletes or replaces in $DEST are kept in ${KDM%/*} for $KEEP_DAYS days"
+    elif (( ${KEEP_DAYS:-0} > 0 )); then
+        log_msg "Note: files it deletes or replaces in $DEST aren't kept - there's no place beside it to keep them"
+    fi
+}
+bm_keep_after() {   # bm_keep_after copy|sync [extra flags]: a storage that can't take the folder → run again without
+    local MODE="$1"; shift
+    if [ "$EXIT_CODE" -ne 0 ] && (( ${#KEEPM[@]} )) && grep -qE "backup-dir|backupmanager-kept" "$RUN_LOG" 2>/dev/null; then
+        log_msg "Note: $DEST can't keep deleted / replaced files beside it - ran again without keeping them"
+        KEEPM=(); KDM=""
+        @@VR@@rclone "$MODE" "$SOURCE" "$DEST" "${OPTS[@]}" "$@" --log-file="$RUN_LOG"
+        EXIT_CODE=$?
+    fi
+    [[ "$EXIT_CODE" -eq 0 && -n "$KDM" ]] && bm_kept_prune "${KDM%/*}"
+    return 0
+}
 # a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
 # — an earlier try's "too many deletes" must never be what decides the next step
 bm_bisync() { BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; }
@@ -361,6 +422,7 @@ post_to_discord() {
     if [[ -n "${BM_ATTACH:-}" ]]; then bm_discord_post "$1"; return; fi   # (with the 📄 report attached)
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
+    # (download-ok: the webhook's own reply, read for its status — nothing is run or installed)
     HTTP_STATUS=$(curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
     if [[ "$HTTP_STATUS" == 000 ]]; then
         log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
@@ -875,6 +937,17 @@ sync_worker() {
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
+                # (what it deletes or overwrites there is moved beside it, kept KEEP_DAYS days)
+                local KDM RHOST=""
+                KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)" rsync)
+                [[ "$DEST" != /* && "$DEST" == *:* ]] && RHOST="${DEST%%:*}"
+                if [[ -n "$KDM" ]]; then
+                    [[ "$KDM" == /* ]] && mkdir -p -m 700 "${KDM%/*/*}" 2>/dev/null
+                    ROPTS+=(--backup --backup-dir="$KDM")
+                    log_msg "Files it deletes or replaces in $DEST are kept in ${KDM%/*} for $KEEP_DAYS days"
+                elif (( ${KEEP_DAYS:-0} > 0 )); then
+                    log_msg "Note: files it deletes or replaces in $DEST aren't kept - there's no place beside it to keep them"
+                fi
                 @@VR@@rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
                 # (rsync's exit code keeps only one reason: "files vanished" (24) hides "deletion limit reached" (25))
@@ -899,6 +972,7 @@ sync_worker() {
                 send_discord_error "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
             else
                 log_msg "Finished rsync $SOURCE -> $DEST"
+                [[ -n "${KDM:-}" ]] && bm_kept_prune "${KDM%/*}" "$RHOST"
                 send_discord_success "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$RUN_LOG"
                 bm_skip_clear "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SOURCE" "$DEST" | md5sum | cut -c1-8)"
             fi
@@ -1172,9 +1246,11 @@ sync_worker() {
                 give_back "$BISYNC_MARKER"; give_back "$BISYNC_MARKER.compare"
             fi
         elif [[ "$SYNC_MODE" == "copy" ]]; then
+            bm_keep_setup
             log_msg "One-way copying (never deletes) $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            @@VR@@rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
+            @@VR@@rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
+            bm_keep_after copy
         else
             local MD=() NDEL=0 EMPTIED_SRC=0
             if (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
@@ -1198,9 +1274,11 @@ sync_worker() {
             elif (( NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
+                bm_keep_setup
                 log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
+                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
+                bm_keep_after sync "${MD[@]}"
             fi
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
@@ -2227,6 +2305,17 @@ def sync_view_vals(job: dict, on: bool) -> dict:
     }
 
 
+SYNC_KEEP_DAYS_DEFAULT = 14
+
+
+def sync_keep_days(job: dict) -> int:
+    """How many days a one-way / copy run keeps what it deleted or replaced in the destination (beside it; 0 = off)."""
+    try:
+        return max(0, min(365, int(job.get("keep_deleted_days", SYNC_KEEP_DAYS_DEFAULT))))
+    except (TypeError, ValueError):
+        return SYNC_KEEP_DAYS_DEFAULT
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     root = job.get("trigger") == "cron-root"
     rclone_bin = root_rclone_bin() if root else shutil.which("rclone")
@@ -2263,6 +2352,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "LOCK_DIR": str(sync_run_dirs(job)["lock"]),
         "STATUS_DIR": str(sync_run_dirs(job)["status"]),
         "BISYNC_DIR": str(sync_run_dirs(job)["bisync"]),
+        "KEEP_DAYS": str(sync_keep_days(job)),
         "ROOT_RUN": "1" if job.get("trigger") == "cron-root" else "0",
         "SETTLE": str(sync_timing(state, job, "settle_seconds")),
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),

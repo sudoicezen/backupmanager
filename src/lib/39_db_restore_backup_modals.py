@@ -1016,7 +1016,7 @@ class DependencyModal(ModalScreen[list[list[str]] | None]):
                         f"  • [bold]{item['id']}[/bold] {item['version']} (need {item['min_version']}) — {item['purpose']}"
                     )
                     if item.get("upgrade_hint"):
-                        yield Label(f"      Distro packages are often older. Upgrade with: [yellow]{item['upgrade_hint']}[/yellow]")
+                        yield Label(f"      Distro packages are often older. Upgrade it in: [yellow]{item['upgrade_hint']}[/yellow]")
 
             if self.env_problems:
                 yield Label("\n[bold]System checks:[/bold]")
@@ -1054,7 +1054,8 @@ class DependencyModal(ModalScreen[list[list[str]] | None]):
         lines = []
         if self.missing and self.pm_name and self.steps:
             lines.append(self._command_text())
-        lines += [o["upgrade_hint"] for o in self.outdated if o.get("upgrade_hint")]
+        # (a hint that names a page, not a command, isn't something to paste into a terminal)
+        lines += [o["upgrade_hint"] for o in self.outdated if str(o.get("upgrade_hint", "")).startswith("sudo ")]
         return "\n".join(lines)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

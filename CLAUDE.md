@@ -63,6 +63,12 @@ to run or restore their backups.
 - `tests/test_lint.py` (pyflakes, errors only: undefined names, a variable read before it's set, bad format args)
   reads everything that ships; built add-ons are checked joined to the main script. pyflakes is pinned in
   `tests/requirements.txt`.
+- `tests/test_shellcheck.py` runs ShellCheck (errors only; pinned as `shellcheck-py` in `tests/requirements.txt`) on
+  every script the jobs write (as `tools/job-fingerprint.py` renders them, plus rest-server's setup and syncs to another
+  computer) and on `tools/*.sh`. Bash built inside Python strings is where quoting bugs hide — keep one list of
+  anything both a run and its checks use (e.g. a sync's `SYNC_EXCL`), never two copies.
+- `tests/test_downloads_checked.py`: every curl / wget that saves a file or feeds a shell is followed by a checksum or
+  signature check, or carries a `download-ok:` note saying why it needn't; never a download piped into a shell.
 - Before pushing, grep the tests for anything you changed (e.g. `LAB_PACKAGES`) — several tests assert on
   specific contents.
 

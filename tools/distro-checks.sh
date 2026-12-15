@@ -143,6 +143,7 @@ run_one() {
     base="$IMG/$d.qcow2"
     if [[ ! -s "$base" ]]; then
         echo "== $d: downloading $(basename "$url")"
+        # (download-ok: a developer's test image, booted only in a throw-away VM — never installed or run here)
         curl -fL --retry 3 -o "$base.part" "$url" && mv "$base.part" "$base" || { echo "BMCHK $d FAIL download"; rm -f "$base.part"; return; }
     fi
     disk="$WORK/run/$d.qcow2"; seed="$WORK/run/$d-seed.iso"; log="$WORK/run/$d-serial.log"

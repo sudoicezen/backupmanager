@@ -131,6 +131,15 @@ class SyncJobModal(ModalScreen[dict | None]):
                 yield Label("Speed limit (MB/s, empty = none):")
                 yield Input(value=str(s.get("bwlimit") or ""), placeholder="e.g. 20 — leaves room on a slow uplink",
                             id="s-bwlimit")
+            with Horizontal(classes="form-row"):
+                yield Label("One-way / copy: keep what it deletes or replaces:")
+                kd = sync_keep_days(s)
+                yield Select([("for 7 days", "7"), ("for 14 days", "14"), ("for 30 days", "30"), ("no — delete it", "0")]
+                             + ([(f"for {kd} days", str(kd))] if kd not in (0, 7, 14, 30) else []),
+                             value=str(kd), allow_blank=False, id="s-keepdays")
+            yield Label("Moved into a dated folder beside Path 2 (.backupmanager-kept), never inside it — a source "
+                        "emptied by mistake or files encrypted by ransomware can't take Path 2's copies with them. "
+                        "Uses space there for that long.", classes="check-hint")
             yield Checkbox("📸 Sync from a snapshot (ZFS)", value=bool(s.get("snap_view")), id="s-snapview")
             yield Label("Root's schedule, one-way or copy, from a folder on ZFS: every file from one moment (the "
                         "snapshot is removed afterwards). If one can't be taken, the live files are synced and the "
@@ -505,6 +514,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "download_hash": mode == "bisync" and self.query_one("#s-dlhash", Checkbox).value,
             "snap_view": self.query_one("#s-snapview", Checkbox).value,
             "bwlimit": bw,
+            "keep_deleted_days": int(str(self.query_one("#s-keepdays", Select).value or SYNC_KEEP_DAYS_DEFAULT)),
             "watch": watch if mode == "bisync" else "path1",
             **timing,
             "pre_steps": self.draft["pre_steps"],

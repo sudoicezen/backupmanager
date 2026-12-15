@@ -62,6 +62,7 @@ bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail] [REPORT] — REPORT: a
       '   # (your account only: your main group is shared — no ACLs here: your group, as before, never unread)')}
     mv -f "$F.tmp" "$F.json" || return 1
     find "$BM_OUTBOX" -maxdepth 1 \\( -name '*.json' -o -name '*--20*.txt' \\) -type f -mtime +{OUTBOX_KEEP_DAYS} -delete 2>/dev/null
+    find "$BM_OUTBOX" -maxdepth 1 -name '*.tmp' -type f -mmin +60 -delete 2>/dev/null   # (left by a run killed mid-write)
     return 0
 }}"""
 

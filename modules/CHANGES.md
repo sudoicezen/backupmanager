@@ -5,6 +5,11 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **7** (2026-12-15, not released yet) — a stack that isn't running isn't moved to Podman ("start it under Docker
+  first": after the move there'd be nothing to check it against); the Podman page uses podman-compose when it's there
+  (`podman compose` can hand the work to Docker's tool); a volume restore reads the whole tarball before emptying
+  anything; a quote in a folder name is safe in "Save images".
+- **6** (2026-12-15, not released yet) — the undo puts the stack folder's own owner back too.
 - **5** (2026-12-15, not released yet) — a stack's folder and files from container labels count only inside that
   folder, and Delete lists the files; `$` kept in a converted container's command; a move of a stack with nothing
   running says it wasn't checked; the undo skips a file whose folder now leads elsewhere; folder names quoted.
@@ -31,10 +36,16 @@ versions in backupmanager 2026.12.10.254.
 
 ## Sharing (`sharing`)
 
+- **3** (2026-12-15, not released yet) — anonymous access never acts as root: a root-owned folder's guests (Samba)
+  and clients (NFS) act as nobody (before, every client was root there).
 - **2** (2026-12-15, not released yet) — shares made here were listed twice (the second as "other (smb.conf)").
 
 ## Backrest importer (`backrestimport`)
 
+- **5** (2026-12-15, not released yet) — picks the right Backrest container (a running one, the mount closest to
+  config.json); a repository with no env, or a plan with one path written as text, no longer crashes.
+- **4** (2026-12-15, not released yet) — a plan's rclone config that root keeps (/root/…) is read through sudo for the
+  check — never taken as empty.
 - **3** (2026-12-15, not released yet) — a plan inside nested mounts (`/userdata` and `/userdata/photos`) maps
   through the innermost one (it mapped to the outer mount's empty mountpoint folder: an empty backup); a plan path of
   `/` works.
@@ -59,5 +70,8 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **3** (2026-12-15, not released yet) — every device gets its own config file (deploy to hosts too: `alice@nas` and
+  `root@nas` shared one, with its private key); a re-deploy keeps the host's working tunnel until the new one is in
+  place; the key copied to a host is removed even when installing fails.
 - **2** (2026-12-15, not released yet) — two device names that make the same file name are refused (the second
   overwrote the first one's config and key).

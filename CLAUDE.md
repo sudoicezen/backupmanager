@@ -7,7 +7,7 @@ to run or restore their backups.
 ## Layout and build — read this first
 
 - `backupmanager.py` is shipped as ONE file on purpose (one-file install, the self-updater swaps that one
-  file, copy it to a rescue machine and run it). ~49.5k lines (+ ~4k in `modules/vmlab.py`).
+  file, copy it to a rescue machine and run it). ~66k lines (+ the built modules).
 - The same code lives in `src/` as ~85 slices listed in order in `src/PARTS`:
   `src/lib/` (features, modals, help texts, demo, lab), `src/app/` (methods of `BackupManagerApp`, one file
   per page — they start indented), `src/main.py` (flags, start-up). They share one namespace: no imports
@@ -63,6 +63,10 @@ to run or restore their backups.
 - `tests/test_lint.py` (pyflakes, errors only: undefined names, a variable read before it's set, bad format args)
   reads everything that ships; built add-ons are checked joined to the main script. pyflakes is pinned in
   `tests/requirements.txt`.
+- `tests/test_code_rules.py` runs Ruff's bug-finding rules (not style; pinned `ruff` in tests/requirements.txt) over
+  everything that ships; ShellCheck also fails on its bug-level warnings (`risky` list). Generated bash: no `set -e`
+  (decided 2026-12-15, docs/DECISIONS.md) — check each exit code by hand; `pipefail` where a pipe's failure matters;
+  `mktemp` + `trap … EXIT` for temp files; quote every expansion unless it's a flag list meant to split.
 - `tests/test_shellcheck.py` runs ShellCheck (errors only; pinned as `shellcheck-py` in `tests/requirements.txt`) on
   every script the jobs write (as `tools/job-fingerprint.py` renders them, plus rest-server's setup and syncs to another
   computer) and on `tools/*.sh`. Bash built inside Python strings is where quoting bugs hide — keep one list of

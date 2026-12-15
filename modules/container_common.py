@@ -67,7 +67,11 @@ class Engine:
         if self.name == "docker":
             rc, info = self.run("info", "--format", "{{json .SecurityOptions}}", timeout=20)
             self.rootless = rc == 0 and "rootless" in info
-        if self.run("compose", "version", timeout=20)[0] == 0:
+        # (Podman: podman-compose first — `podman compose` may hand the work to Docker's own compose tool, which talks
+        # to the DOCKER daemon unless told otherwise: "start" on the Podman page could start the stack under Docker)
+        if self.name == "podman" and shutil.which("podman-compose"):
+            self.compose = (["sudo", "-n"] if self.base[0] == "sudo" else []) + ["podman-compose"]
+        elif self.run("compose", "version", timeout=20)[0] == 0:
             self.compose = self.base + ["compose"]
         elif shutil.which(f"{self.name}-compose"):
             self.compose = (["sudo", "-n"] if self.base[0] == "sudo" else []) + [f"{self.name}-compose"]
@@ -2165,7 +2169,7 @@ class Page:
                 comp = "zstd -T0 -q" if zst else "gzip"
                 self._progress(f"💾 Saving {len(refs)} image(s)", ["bash", "-c", (
                     f"set -o pipefail; umask 077; {shlex.join(self.eng.base + ['save'] + list(refs))} | {comp} > "
-                    f"{shlex.quote(out)} && echo '>>> ✅ Saved {out}' || {{ rm -f {shlex.quote(out)}; exit 1; }}")])
+                    f"{shlex.quote(out)} && echo {shlex.quote('>>> ✅ Saved ' + out)} || {{ rm -f {shlex.quote(out)}; exit 1; }}")])
             self.app.push_screen(bm.FolderBrowserModal(bm.LOCAL_SOURCE, "Local disk", str(bm.HOME),
                                                        title="📂 Save the image file in…"), picked)
         self.app.push_screen(bm.JobChecklistModal("💾 Save which images?", [(i["ref"] + ("  (in use)" if i["ref"] in used
@@ -2379,8 +2383,11 @@ class Page:
                    if f.endswith(".gpg") else f"cat {shlex.quote(f)}")
             mpq = shlex.quote(mp)
             script = f"""set -o pipefail
-first=$({src} | tar {dec} -t 2>/dev/null | head -1)
-[ -n "$first" ] || {{ echo "❌ Couldn't read the tarball (wrong passphrase?)"; exit 1; }}
+# (the WHOLE tarball read first — a cut-off or damaged one is found before anything in the volume is touched)
+list=$(mktemp); trap 'rm -f "$list"' EXIT
+{src} | tar {dec} -t > "$list" 2>/dev/null || {{ echo "❌ Couldn't read the whole tarball (damaged, cut off, or a wrong passphrase?) — the volume wasn't touched"; exit 1; }}
+first=$(head -n 1 "$list")
+[ -n "$first" ] || {{ echo "❌ The tarball is empty — the volume wasn't touched"; exit 1; }}
 strip=$(printf '%s' "${{first%/}}" | awk -F/ '{{print NF}}')
 echo ">>> The tarball holds $first — restoring its contents into "{mpq}
 {'sudo -n find ' + mpq + ' -mindepth 1 -delete && echo ">>> Emptied the volume"' if v['wipe'] else ':'}
@@ -2512,6 +2519,13 @@ echo ">>> ✅ Restored {name} — start its containers again."
                     blockers.append("podman-compose isn't installed (`podman compose` alone may hand the work to "
                                     "Docker's compose tool — talking to Docker, not Podman).")
             names = [c["name"] for c in s.get("containers") or []]
+            # (the owner's choice, round 6: a stack that isn't running isn't moved — after the move there'd be nothing
+            # to check it against, and "worked" could not be told from "never came up". Start it under Docker first.)
+            # (one that's partly down is fine: a finished one-time step — an init or migrate service — isn't expected to
+            # run; what runs now must run under Podman)
+            if not any(c.get("state") == "running" for c in s.get("containers") or []):
+                blockers.append("This stack isn't running under Docker. Start it there first — the move checks that "
+                                "what runs now comes up under Podman, and can't tell that for a stack that's stopped.")
             infos = self.eng.inspect(*names) if names else []
             try:
                 unpriv = int(open("/proc/sys/net/ipv4/ip_unprivileged_port_start").read().strip())
@@ -2605,12 +2619,9 @@ echo ">>> ✅ Restored {name} — start its containers again."
     def _podman_verify(self, s: dict, info: dict, pcompose: list[str], names: list[str], undo: str,
                        ran: bool) -> None:
         nm = s["name"]
-        # (what ran under Docker — a one-shot service that exited (an init or migrate step) isn't expected to run)
-        # (what ran under Docker must run under Podman; a one-shot service that had exited isn't expected to. Nothing
-        # running under Docker: every service must at least be there under Podman — and the result says it wasn't
-        # started, never "all run")
+        # (what ran under Docker must run under Podman; a one-shot service that had exited isn't expected to)
         ran = stack_services([c for c in s.get("containers") or [] if c.get("state") == "running"])
-        want = ran or stack_services(s.get("containers") or [])
+        want = ran   # (only running stacks are moved — move_to_podman refuses the rest)
         missing = sorted(want)
         for _ in range(20):        # (up to ~40 s for everything to come up)
             missing = services_missing(want, podman_stack_services(nm, running_only=bool(ran)))

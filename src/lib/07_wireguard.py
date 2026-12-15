@@ -567,6 +567,8 @@ def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:
 WG_REMOTE_INSTALL = r"""
 S=; [ "$(id -u)" = 0 ] || S=sudo
 IF="$1"; START="$2"; INSTALL="$3"
+# (the device's private key in your home folder: gone whatever happens below — installed or not)
+trap 'rm -f "$HOME/.bm-wg-$IF.conf"' EXIT
 if ! command -v wg-quick >/dev/null 2>&1; then
   if [ "$INSTALL" = 1 ]; then
     echo ">>> Installing wireguard-tools…"

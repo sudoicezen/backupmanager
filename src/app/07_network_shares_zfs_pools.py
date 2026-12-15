@@ -324,7 +324,9 @@
                 def go(_v: dict) -> None:
                     if not self._prime_sudo():
                         return
-                    steps = [["sudo", "wipefs", "-a", d["path"]],
+                    # (the same-drive check right before the erase — a drive swapped while the password was typed is
+                    # never the one erased; its partitions' old records go too)
+                    steps = [*wipe_all_steps(d),
                              ["sudo", "zpool", "replace", name, old.split("|")[0], d["stable"]]]
                     ok = self._run_terminal_steps(steps, f"Replacing a disk of '{name}': ZFS copies the data onto "
                                                          f"{d['stable'].rsplit('/', 1)[-1]} from the other disks.")

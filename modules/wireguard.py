@@ -575,6 +575,8 @@ def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:
 WG_REMOTE_INSTALL = r"""
 S=; [ "$(id -u)" = 0 ] || S=sudo
 IF="$1"; START="$2"; INSTALL="$3"
+# (the device's private key in your home folder: gone whatever happens below — installed or not)
+trap 'rm -f "$HOME/.bm-wg-$IF.conf"' EXIT
 if ! command -v wg-quick >/dev/null 2>&1; then
   if [ "$INSTALL" = 1 ]; then
     echo ">>> Installing wireguard-tools…"
@@ -1125,8 +1127,20 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         t.setdefault("peers", []).append(peer)
         WG_CLIENT_DIR.mkdir(parents=True, exist_ok=True)
         os.chmod(WG_CLIENT_DIR, 0o700)
-        f = WG_CLIENT_DIR / f"{t['name']}-{sanitize_slug(name)}.conf"
-        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # (every device its own file — the one place all callers pass through (V17 came back through "deploy to
+        # hosts"): two devices whose names are written the same way (alice@nas and root@nas → "nas") never share one,
+        # and an existing file is never overwritten: it holds another device's private key)
+        taken = {str(p.get("conf_file", "")) for tt in self.state.get("wg_tunnels", []) for p in tt.get("peers", [])}
+        base, n = f"{t['name']}-{sanitize_slug(name) or 'device'}", 1
+        while True:
+            f = WG_CLIENT_DIR / (f"{base}.conf" if n == 1 else f"{base}-{n}.conf")
+            if str(f) not in taken:
+                try:
+                    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    break
+                except FileExistsError:
+                    pass
+            n += 1
         with os.fdopen(fd, "w") as fh:
             fh.write(conf)
         peer["conf_file"] = str(f)
@@ -1411,39 +1425,61 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             jobs = []
             for h in chosen:
                 key = self._remote_key(h)
+                # (a re-deploy: the old peer STAYS until the host has its new config — a failed copy or install must
+                # never cut off a host that worked, maybe the very one this SSH goes through)
                 old = next((p for p in t.get("peers", []) if p.get("host_key") == key), None)
-                if old:  # re-deploy: new key, same name
-                    t["peers"].remove(old)
                 name = h.get("alias") or h["host"]
                 peer, conf = self._wg_make_peer(t, name, v, "", key)
-                jobs.append((h, peer, conf))
+                jobs.append((h, peer, conf, old))
             ok, msg = apply_wg_tunnel(t)
             results = []
             with self.suspend():
                 print("\033[2J\033[H", end="")
                 print(f"📦 Deploying WireGuard '{t['name']}' to {len(jobs)} host(s)  ({msg})\n")
-                for h, peer, conf in jobs:
+                for h, peer, conf, old in jobs:
                     who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
                     print(f"━━━ {who} → {peer['allowed_ips']} ━━━", flush=True)
+                    installed_maybe = False   # (did the new config possibly reach /etc/wireguard on the host?)
                     try:
                         cp = subprocess.run(remote_ssh(h, f'umask 077; cat > "$HOME/.bm-wg-{iface}.conf"'),
                                             input=conf.encode(), timeout=120)
                         rc = cp.returncode
                         if rc == 0:
+                            installed_maybe = True
                             rc = subprocess.run(remote_ssh(h, "sh -c " + shlex.quote(WG_REMOTE_INSTALL) +
                                                            f" bm {shlex.quote(iface)} {int(v['start'])} {int(v['install'])}",
                                                            tty=True, raw=True), timeout=900).returncode
                     except (OSError, subprocess.TimeoutExpired) as e:
                         print(f"!!! {e}")
                         rc = -1
+                    # (3/4/5: stopped before the config was installed — nothing changed there. 6, a lost connection, a
+                    # timeout: the host may already use the new key — a restart over the tunnel cuts this very SSH)
+                    if rc in (3, 4, 5):
+                        installed_maybe = False
                     self._remote_close(h)
                     if rc == 0:
                         peer["deployed"] = who
                         print("    ✅ Done")
+                        if old and old in t.get("peers", []):   # (its replacement works: the old key goes)
+                            t["peers"].remove(old)
+                            if old.get("conf_file") and old["conf_file"] != peer["conf_file"]:
+                                with contextlib.suppress(OSError):
+                                    os.unlink(old["conf_file"])
+                    elif installed_maybe:
+                        # (unknown: BOTH peers stay, so the host works with whichever key it has now)
+                        print(f"    ⚠️ Not confirmed (exit {rc}) — the host may already use its new config. Both its "
+                              "old and new keys stay allowed here; check the host, then remove the device you don't "
+                              "need on the WireGuard page.")
                     else:
-                        print(f"    ❌ Failed (exit {rc}) — the config is kept in {peer['conf_file']}")
+                        # (the new peer goes; the old one, if any, stays — the host keeps working as before)
+                        t["peers"].remove(peer)
+                        with contextlib.suppress(OSError):
+                            os.unlink(peer["conf_file"])
+                        print(f"    ❌ Failed (exit {rc}) — nothing changed for this host" +
+                              (" (its working tunnel stays as it was)" if old else ""))
                     results.append((who, rc == 0))
                     print()
+                ok, msg = apply_wg_tunnel(t)   # (only the peers that made it — and the old ones kept)
                 try:
                     input("Press Enter to return to backupmanager… ")
                 except EOFError:

@@ -4,17 +4,17 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 4,
-   "sha256": "a6d65f073dc1fa683b0054e604ae05df8177b7ac18ae5f8dec899d8f6e0ee790",
+   "version": 5,
+   "sha256": "c04f81ca018a4e08139e6f3740531e5537a2bca322a8feb24110b17449b78f4f",
    "core_min": "2026.12.10.254",
-   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/…) is read for the check through sudo — never an empty one."
+   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/…) is read for the check through sudo — never an empty one. Picks the right Backrest container (a running one, the closest mount). A repository with no env, or a plan with one path as text, no longer crashes."
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 6,
-   "sha256": "6cd407cc754a15c41255a2f78df7e0ebbe8fd9427364ce032004fb6c0915560e",
+   "version": 7,
+   "sha256": "cfdae540d10ff76d516fca7151fa72775979e7eb45e5605e6187b6600b115512",
    "core_min": "2026.12.10.254",
-   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too."
+   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too. A stack that isn't running isn't moved to Podman (start it under Docker first). The Podman page uses podman-compose when it's there. A volume restore reads the whole tarball before emptying anything. Save images: a quote in the folder name is safe."
   },
   "disktools.py": {
    "id": "disktools",
@@ -74,10 +74,10 @@
   },
   "wireguard.py": {
    "id": "wireguard",
-   "version": 2,
-   "sha256": "a6893e4f862833d6bd7df5ae8032cbfd8ee27946bdd7d54f668ad9f56c745b12",
+   "version": 3,
+   "sha256": "2d2171f3a90a649e2b19a0bf23209b6ca1354c68faf7ff0556051eeb2133a13c",
    "core_min": "2026.12.10.254",
-   "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused — the second overwrote the first one's config and key."
+   "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused — the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails."
   }
  }
 }

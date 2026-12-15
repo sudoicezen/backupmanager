@@ -21,6 +21,15 @@ LOCK_DIR = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp")) / "rclone-s
 BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
 
+
+def _int_or(v, default: int) -> int:
+    """A saved number, or the default when it's missing or not a number ("", "abc", null — settings edited by hand):
+    a job's script is always written, never a crash for every job after it."""
+    try:
+        return int(v) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
 def excl_list(value) -> list[str]:
     """A job's exclude patterns. Saved one per line now (a folder named "Invoices, 2024" stays ONE pattern); a list
     saved by an older version — comma-separated, no line break — is read exactly as before."""

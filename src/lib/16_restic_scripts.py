@@ -1,4 +1,19 @@
 # --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
+
+def new_secret_file(folder, base: str, ext: str) -> tuple[int, str]:
+    """A NEW private file for a secret: <base><ext>, or <base>-2<ext>… — never one that exists (another job's password
+    file overwritten locks that job out of its backups). Returns (an open fd, its path); the caller writes and closes."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_slug(base) or "secret"
+    for n in range(1, 1000):
+        p = folder / (f"{stem}{ext}" if n == 1 else f"{stem}-{n}{ext}")
+        try:
+            return os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), str(p)
+        except FileExistsError:
+            continue
+    raise OSError(f"no free file name for {stem}{ext} in {folder}")
+
 def src_empty_bash() -> str:
     """One "source emptied" check for every engine (restic, Borg, Kopia, tar) — written once, so no engine is without
     it (review of 2026-12-15: syncs, Kopia and restic each missed theirs in turn). Sets SRC_EMPTY=1 when every
@@ -8,8 +23,26 @@ def src_empty_bash() -> str:
             "# good copy)\n"
             "SRC_EMPTY=1\n"
             'for S in "${SOURCE_DIRS[@]}"; do\n'
-            f'    [[ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name "{CRUMB_NAME}" -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0\n'
+            '    [[ -n "$(find "$S" -mindepth 1 "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0\n'
             "done")
+
+
+def src_empty_skip_bash(job: dict) -> str:
+    """What the "source emptied" check doesn't count as a file (round 6: an editor lock or a temp file left in an
+    emptied folder made it "not empty", and old backups were thinned): the same leftovers a sync leaves alone, the
+    marker and breadcrumb, and the job's own excludes that are a plain name or a full path. Counting too little only
+    means one run keeps every old backup — the safe side."""
+    args = []
+    for pat in [".sync", CRUMB_NAME, *RCLONE_BUILTIN_EXCLUDES]:
+        if "/" not in pat:
+            args += ["!", "-name", pat]
+    for ex in excl_list(job.get("excludes", "")):
+        ex = ex.strip().rstrip("/")
+        if ex.startswith("/") and ex not in ("", "/") and any(ex.startswith(s.rstrip("/") + "/") for s in job_sources(job)):
+            args += ["!", "-path", ex, "!", "-path", ex + "/*"]
+        elif ex and "/" not in ex:
+            args += ["!", "-name", ex, "!", "-path", f"*/{ex}/*"]
+    return "SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")"
 
 
 def keep_old_password(p: Path, new: str) -> None:
@@ -650,6 +683,7 @@ for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
     [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
 HOLD_PRUNE=0   # (many files gone: no destination removes anything this run — see below)
+{src_empty_skip_bash(job)}
 {src_empty_bash()}
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it

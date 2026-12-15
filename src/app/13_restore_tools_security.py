@@ -155,8 +155,10 @@
 
     # ----- ♻ restore a whole compose stack -----
     def _stack_restore(self, s: dict, cli: list[str], compose: list[str]) -> None:
-        sdir = os.path.realpath(os.path.expanduser(s.get("dir") or ""))
-        if not sdir or not compose:
+        # (checked BEFORE realpath: realpath("") is the folder the app runs in — usually your whole home)
+        raw = os.path.expanduser(str(s.get("dir") or "").strip())
+        sdir = os.path.realpath(raw) if raw.startswith("/") else ""
+        if not sdir or sdir == "/" or not compose:
             self._result("♻ Restore the stack", False, "This stack's folder isn't known, so it can't be restored here.")
             return
         # (a stack that's down or was removed has no containers to look at: its compose files still say which
@@ -557,7 +559,7 @@
                    "Backrest's own settings). Keep the old one working unless Backrest no longer runs this plan — "
                    "or change it in Backrest too (Repositories › edit) afterwards.[/yellow]") if kind == "backrest" else ""
         fields = [
-            {"kind": "note", "value": f"[bold]{repo}[/bold]\nThe new password is added and tested first; only then is "
+            {"kind": "note", "value": f"[bold]{_no_login(repo)}[/bold]\nThe new password is added and tested first; only then is "
                                       "the old one removed and the password file updated (the old file is kept, "
                                       "private, as a dated copy). No backup is touched." + br_note},
             {"kind": "select", "id": "how", "label": "New password:", "value": "gen",
@@ -685,30 +687,35 @@
                       for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == pf
                       and r2["repo"] != r["repo"]]
             target = pf
+            fd2 = None
             if shared:   # another repository uses the same file with the old password: give this one its own file
-                target = str(Path(pf).with_name(f"{job['name']}-{idx}.pass"))
+                # (a NEW file, never one that exists — another job's password file is never overwritten)
+                fd2, target = new_secret_file(Path(pf).parent, f"{job['name']}-{idx}", ".pass")
                 if idx == 1:
                     job["password_file"] = target
                 else:
                     job["extra_repos"][idx - 2]["password_file"] = target
                 save_state(self.state)
                 self._regenerate_job(kind, job)
-            if os.path.exists(target):
-                keep = f"{target}.old-{time.strftime('%Y%m%d-%H%M%S')}"
-                shutil.copy2(target, keep)
-                os.chmod(keep, 0o600)
-            fd2 = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            if fd2 is None:
+                if os.path.exists(target):
+                    keep = f"{target}.old-{time.strftime('%Y%m%d-%H%M%S')}"
+                    shutil.copy2(target, keep)
+                    os.chmod(keep, 0o600)
+                fd2 = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd2, "w") as fh:
                 fh.write(new + "\n")
             log.append(f"✅ password file updated: {target}" + (f" (its own now — {', '.join(shared)} keep(s) {pf})"
                                                                 if shared else ""))
+            # (every other job on this repository gets the new password BEFORE the old key goes — B7's order for
+            # them too: one that couldn't be updated still opens it with the old one)
+            log += self._also_new_password(kind, r["repo"], new, {pf, target})
             for c2, old2 in drop_old:
                 remove_old(c2, old2)
-            log += self._also_new_password(kind, r["repo"], new, {pf, target})
             log_activity("Security", f"Password changed for {_no_login(r['repo'])} ({job_title(kind, job)})")
-            done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or paper) — "
-                        "the old one no longer opens this repository.\n" if show else
-                        f"{r['repo']} now uses your new password.\n") +
+            done(True, (f"New password for {_no_login(r['repo'])}:\n\n    {new}\n\nSave it NOW (password manager or "
+                        "paper) — the old one no longer opens this repository.\n" if show else
+                        f"{_no_login(r['repo'])} now uses your new password.\n") +
                  "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one.")
         except Exception as e:  # noqa: BLE001
             # (the repository already takes the new password but the job's file may not have it: it's shown, or

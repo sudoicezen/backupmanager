@@ -288,8 +288,10 @@
             text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch, bases)
             SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
             path = SCRIPTS_DIR / f"restore-vm-{sanitize_slug(r['name']) or 'vm'}.sh"
-            path.write_text(text)
-            path.chmod(0o700)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o700)   # (private from the start:
+            os.fchmod(fd, 0o700)                                                                # its repository login)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(text)
             log_activity("VM restore script", f"{r['name']} from {job_title(p['kind'], p['job'])}", str(path))
             how = "" if fetch else ("\n\nFirst restore these from the job into " + into + " (keep full paths — "
                                     "♻️ Restore on the job, into that folder):\n" + "\n".join(

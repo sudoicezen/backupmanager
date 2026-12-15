@@ -440,7 +440,7 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # rules THIS job added — without it the next run clears every ignore rule, yours too
     for p in list(Path(log_dir).glob(f".{old}.*")) if Path(log_dir).is_dir() else []:
         rest = p.name[len(old) + 2:]   # (only the records the scripts write — "web" never takes "web.x"'s)
-        if re.fullmatch(r"(files|copied|pruned|skips|kopia-ignores\.[0-9a-f]{12})", rest):
+        if re.fullmatch(r"(files|copied|pruned|skips|(copied|pruned|kopia-ignores)\.[0-9a-f]{12})", rest):
             p.rename(p.with_name(f".{new}.{rest}"))
     kd = CONFIG_DIR / "kopia"
     for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:

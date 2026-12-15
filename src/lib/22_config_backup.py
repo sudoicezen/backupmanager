@@ -239,7 +239,11 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         return under(p, CFG) and not any(under(p, CFG + "/" + d) for d in ("venv", "modules", "official-plugins", "bin"))
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
-        return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (os.path.basename(d) == "v" and (
+        # (or exactly the file THIS computer's rclone uses — RCLONE_CONFIG may give it any name; never any other .conf:
+        # a systemd drop-in is one too)
+        here = os.environ.get("RCLONE_CONFIG", "")
+        return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (bool(here) and under(p, HOME) and
+                os.path.realpath(p) == os.path.realpath(here)) or (os.path.basename(d) == "v" and (
             under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
@@ -518,7 +522,17 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
     # your own add-ons come back, but not their approvals: each is shown and asked about again in the app (a changed
     # archive could otherwise bring one that runs as you, approved without asking)
     if [ "$dest" = "$HOME/.config/backupmanager/state.json" ]; then
-        python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.get("local_plugins") and d.update(local_plugins={}); json.dump(d, open(p, "w"), indent=2)' "$src" 2>/dev/null \
+        # (and this computer's own update trust stays — the signing key it trusts, the add-on versions it took — as the
+        # app's restore does: an older archive must never quietly drop the key)
+        python3 -I -c 'import json,os,sys; p,cur=sys.argv[1:3]; d=json.load(open(p)); d.get("local_plugins") and d.update(local_plugins={})
+o={}
+try: o=json.load(open(cur)) if os.path.isfile(cur) else {}
+except Exception: o={}
+o=o if isinstance(o,dict) else {}
+for k in ("update_signer","addon_updates"):
+    d.pop(k,None)
+    if k in o: d[k]=o[k]
+json.dump(d, open(p, "w"), indent=2)' "$src" "$dest" 2>/dev/null \
             || { warn "Couldn't read the saved settings to clear the add-on approvals - state.json left out; set it up again in the app."; continue; }
     fi
     if [ "$dest" = "$HOME/.config/backupmanager/state.json" ] && grep -q '"_secrets_left_out": true' "$src" 2>/dev/null; then
@@ -762,7 +776,8 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
 
 
 _URL_QS_SECRET_RE = re.compile(r"(?i)([?&](?:token|access_token|key|api_?key|password|pass|pwd|secret|sig|signature)=)[^&\s#]+")
-_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{0,64}):(\S*)@(?=[^\s@/]+)")
+# (user:password@ — a host:port followed by a path is never one: rest:http://nas:8000/alex@laptop keeps its address)
+_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{0,64}):(?!\d{1,5}(?:/|$|\s))(\S*)@(?=[^\s@/]+)")
 
 
 def _no_password_login(u: str) -> str:
@@ -834,6 +849,27 @@ def state_without_secrets(data: bytes) -> bytes:
     return json.dumps(st, indent=2).encode()
 
 
+SHOWN_SECRET_KEY_RE = re.compile(r"(?i)(password|passphrase|secret|token|webhook|api_?key|ntfy_url)(?!_file)")
+
+
+def shown_without_secrets(v):
+    """A copy of a job (or any settings) fit to SHOW: logins out of addresses, a Backrest plan's environment (cloud keys)
+    blanked but for its plain names, and any value whose name says secret blanked (never a password file's path)."""
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            if k == "env" and isinstance(x, dict):
+                out[k] = {e: (y if e in RESTIC_CTX_PLAIN_ENV else "<hidden>") for e, y in x.items()}
+            elif isinstance(k, str) and SHOWN_SECRET_KEY_RE.search(k) and isinstance(x, str) and x:
+                out[k] = "<hidden>"
+            else:
+                out[k] = shown_without_secrets(x)
+        return out
+    if isinstance(v, list):
+        return [shown_without_secrets(x) for x in v]
+    return _no_password_login(v) if isinstance(v, str) else v
+
+
 def cfgbak_keep_local_trust(new: dict, old: dict) -> dict:
     """After restoring settings: this computer's own update trust stays — the signing key it trusts and the add-on
     versions it took (an older backup would otherwise quietly drop the key, or bring back older add-ons)."""
@@ -873,7 +909,7 @@ def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
             for r, ro in zip(_job_repo_dicts(job), _job_repo_dicts(o)):
                 if r.get("repo") and ro.get("repo") and _no_password_login(ro["repo"]) == r["repo"]:
                     r["repo"] = ro["repo"]
-    new.update(_put_back_logins({k: v for k, v in new.items() if k not in ("backrest_jobs", "notify")}, old))
+    new.update(_put_back_logins({k: v for k, v in new.items() if k != "backrest_jobs"}, old))
     n_old, n_new = old.get("notify") or {}, new.get("notify")
     if isinstance(n_new, dict) and not n_new.get("ntfy_url") and n_old.get("ntfy_url"):
         n_new["ntfy_url"] = n_old["ntfy_url"]
@@ -1767,7 +1803,9 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         # back an older add-on)
         return under(CONFIG_DIR) and not any(under(CONFIG_DIR / d) for d in CFGBAK_PROGRAM_DIRS)
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
-        return (under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name) or (dest.parent.name == "v" and (
+        # (or exactly the file THIS computer's rclone uses — any name; never any other .conf: a systemd drop-in is one)
+        return (under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name) or (
+            under(HOME) and os.path.realpath(dest) == os.path.realpath(rclone_config_path())) or (dest.parent.name == "v" and (
             under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
                 x.startswith(".") for x in dest.relative_to(HOME).parts))))
     if cat == "units":

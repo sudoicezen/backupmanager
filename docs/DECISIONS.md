@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Coding practices: what the research changed, and what it didn't (decided 2026-12-15)](#coding-practices-what-the-research-changed-and-what-it-didnt-decided-2026-12-15)
 - [Logs rotate, kept copies have fixed rules, root's files are judged by root (decided 2026-12-15)](#logs-rotate-kept-copies-have-fixed-rules-roots-files-are-judged-by-root-decided-2026-12-15)
 - [One-way and copy syncs keep what they delete or replace (decided 2026-12-15)](#one-way-and-copy-syncs-keep-what-they-delete-or-replace-decided-2026-12-15)
 - [The full review of 2026-12-15: what was decided while fixing it (decided 2026-12-15)](#the-full-review-of-2026-12-15-what-was-decided-while-fixing-it-decided-2026-12-15)
@@ -79,6 +80,33 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 ---
 
 
+## Coding practices: what the research changed, and what it didn't (decided 2026-12-15)
+
+The owner asked for research on coding practices in general, in Python and in bash, applied here. Sources: Google's
+Shell Style Guide, Greg's Wiki BashFAQ/105 (`set -e`), the Fedora defensive-coding guide, DataCamp's coding
+practices guide, Ruff/mypy guidance. Measured against the code first (Ruff 0.17.7, ShellCheck 0.11 at warning level),
+then weighed:
+
+- **Already followed, now guarded by tests:** one place for each rule (DRY — the fix-loop rule), plain scripts
+  (KISS), the feature budget (YAGNI), tests for every fix, pinned tools, secrets never in code or argv, input
+  checked where it's used. New: `tests/test_code_rules.py` runs Ruff's bug-finding rules (bare except, mutable
+  defaults, return in finally, shell=True, eval, requests without timeout… — none in the code today); ShellCheck now
+  also fails on the warnings that are bugs in a backup script (`rm -rf "$X/"` with X empty, a `cd` that fails and goes
+  on, trap quoting, unquoted arrays — none today). Style rules stay off on purpose: generated scripts have deliberate
+  constants and split flag lists, and a formatter over 66,000 lines would bury every real change in a diff.
+- **Checked and kept as is:** Ruff's "loop variable in a closure" hits (24) are all used before the loop moves on;
+  the fixed-looking `/tmp` names carry random tokens; the unquoted expansions ShellCheck lists are flag lists and
+  numbers meant to split.
+- **Not adopted: `set -e` / "strict mode" in generated scripts.** The style guides that recommend it disagree with
+  BashFAQ/105: `set -e` is skipped inside `if`, `&&`, `||` and functions called from them, and changes between bash
+  versions. A backup script must decide on every exit code (rsync 23/24, restic 3, a held run) — the scripts check each
+  one by hand and use `pipefail` where a pipe's failure matters. Adding `set -e` now would make some failures exit
+  silently half-way (no alert, no log line).
+- **For the owner to decide (not changed):** splitting the five functions over 300 lines (the button dispatcher is
+  886) into smaller ones; logging the 79 places that swallow an error silently (most are "best effort" screen
+  refreshes); gradual type checking (mypy) — each is a large change with a regression risk, weighed against the
+  feature budget's "safety first".
+
 ## Logs rotate, kept copies have fixed rules, root's files are judged by root (decided 2026-12-15)
 
 The owner: logs must not fill a user's disk and should rotate; kept copies must really be deleted, with an opt-out;
@@ -109,7 +137,31 @@ and stop fix loops. Details in [REVIEW-2026-12-15.md](REVIEW-2026-12-15.md) (rou
   or refused is rewritten or refused, never left pointing into a home folder; command lines (`ssh =`) in a config
   going to root are checked like Backrest's options. Given up: a config reached through a link no longer shares token
   refreshes with root (a rotating OAuth token there may need the job saved again). (2) Moving a Docker stack to Podman
-  that isn't running is refused — "start it under Docker first, so the move can be checked".
+  that isn't running is refused — "start it under Docker first, so the move can be checked". A stack that is partly
+  down (a finished one-time step) still moves: what runs now must run under Podman.
+- **Kept copies nothing clears any more are offered for deletion (the owner, round 6):** removing a sync job, or
+  changing its destination (or mode), leaves its `.backupmanager-kept` folders with no run to clear them. The app
+  offers to delete them — their size shown, typed "I agree"; declined, they stay and the app says where (also in the
+  activity log). Dated folders of one-way and copy jobs now carry the job's tag, as two-way ones do, so two jobs into
+  one Path 2 never clear each other's; folders made before tags are still cleared by the job's days.
+- **The "source emptied" check has no exceptions (round 6, the C1 loop):** it ran only when a deletion limit was set,
+  only when its count worked, and not for sources over SSH — each gap let a mirror empty Path 2. Now the count runs
+  for every mirror; a count that fails or is stopped holds the run ("couldn't count — nothing was synced"); "0 = no
+  limit" means no number limit, never no check; an SSH source is listed over SSH. Rclone's leave-alone list is one
+  constant (`RCLONE_BUILTIN_EXCLUDES`) for the run, its preview and every check the app makes of a side. Backups'
+  check skips the same leftovers (editor locks, temp files) and the job's plain excludes — counting too little only
+  means one run keeps every old backup. Backrest plans got the check too.
+- **A sync mode that can't run as saved becomes "copy", never a mirror** (two-way with several destinations, an
+  unknown mode): copying never deletes; said in the activity log. Before, it became a mirror, which deletes on Path 2.
+- **Add-ons changed since the last release get the new app as their oldest supported version** — the build compares
+  each add-on with what the last release pinned, not with the last commit (round 6: built between releases, they
+  kept .254 and older apps would have taken code that needs the new one).
+- **A config backup never carries the program's own files** (`bin/`, `official-plugins/`, `modules/`, `venv/`):
+  an older copy put back there is code the timers run. The app and the kit each keep the list; a test keeps them
+  equal. **"Without passwords" cleans every text value** (a login up to the last `@`, `?token=` and similar), not a
+  list of fields — the third leak came from a field nobody had listed; on the same computer the app puts them back.
+  The standalone kit warns that it can't, and keeps this computer's update trust as the app does.
+- **Anonymous shares never act as root:** a root-owned folder's guests (Samba) and clients (NFS) act as nobody.
 - **Importing job files was removed (the owner, round 6):** it broke four times in one day (C3, V2, W7, then a job
   file's script path deleting any file, and Wake-on-LAN steps running commands) — a file from another computer could
   make this one run, write or delete what it said. An allow-list of the editor's own fields was weighed; removal was

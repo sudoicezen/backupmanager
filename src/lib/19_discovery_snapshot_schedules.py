@@ -580,8 +580,8 @@ def snapshot_rule_text(job: dict) -> str:
 
 def _snapshot_script(job: dict) -> str:
     slug = job["name"]
-    keep = max(1, int(job.get("keep", 24)))
-    days = max(0, int(job.get("max_days", 0) or 0))
+    keep = max(1, _int_or(job.get("keep"), 24))
+    days = max(0, _int_or(job.get("max_days"), 0))
     # Rotation: keep the newest KEEP automatic snapshots, and also drop any older than MAX_DAYS (0 = no age
     # limit). The newest one always survives. "--prune-only" rotates without taking a new snapshot.
     if job["fs"] == "zfs":

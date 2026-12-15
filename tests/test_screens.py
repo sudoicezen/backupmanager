@@ -204,7 +204,7 @@ def test_exclude_advice_and_checkin(tmp_path):
            "password_file": ""}
     st = {"restic_jobs": [job], "backup_jobs": [], "syncs": []}
     pats = {x["pattern"] for x in BM.exclude_advice("kopia", job, st, 10)["items"]}
-    assert "node_modules/" in pats and "/.cache" in pats
+    assert "node_modules/" in pats and str(home / ".cache") in pats   # (a full path: that folder only, round 6)
     pats = {x["pattern"] for x in BM.exclude_advice("restic", job, st, 10)["items"]}
     assert "node_modules" in pats and str(home / ".cache") in pats
     sh = BM.checkin_script({"kind": "hc", "base": "https://hc-ping.com", "key": "abcdefgh", "url_ok": "",
@@ -647,7 +647,10 @@ def test_review5_fixes(tmp_path, monkeypatch):
     assert BM.root_safe_dir("/usr/bin") and not BM.root_safe_dir(str(tmp_path))
     d = {"name": "p", "rclone_conf": str(BM.HOME / ".config" / "rclone" / "rclone.conf")}
     assert BM.br_rclone_conf(d) == str(BM.BR_SECRET_DIR / "p.rclone.conf")
-    assert BM.br_rclone_conf({"name": "p", "rclone_conf": "/etc/backrest/rclone.conf"}) == "/etc/backrest/rclone.conf"
+    # (the strict rule: a real root file in root's folders is used directly; one that isn't there gets root's copy)
+    assert BM.br_rclone_conf({"name": "p", "rclone_conf": "/etc/passwd"}) == "/etc/passwd"
+    assert BM.br_rclone_conf({"name": "p", "rclone_conf": "/etc/backrest-missing/rclone.conf"}) == \
+        str(BM.BR_SECRET_DIR / "p.rclone.conf")
     # VM restore: the copy goes next to the disk first; the current disk is kept under a name of its own each time
     vm = BM.vm_restore_script("web", ["/var/lib/libvirt/images/web.qcow2"], "/etc/libvirt/qemu/web.xml", "/tmp/r")
     assert "web.qcow2.restore-part" in vm and "web.qcow2.before-restore-\"$(date" in vm
@@ -1746,7 +1749,7 @@ def test_audit4_root_scripts_never_run_text(tmp_path, monkeypatch):
     assert BM.SAFE_ID_RE.fullmatch("-my.plan") and not BM.SAFE_ID_RE.fullmatch("..")
     assert not BM.generate_snapshot_job({"name": "s", "fs": "zfs", "target": "tank\nrm -rf /"})[0]
     sh = BM.pre_hook_script([{"type": "wake", "host": "nas$(touch x)", "mac": "aa:bb", "label": "w"}], "docker")
-    assert "nas\\$(touch x)" in sh
+    assert "touch x" not in sh and "isn't a plain name" in sh   # (refused where the script is written, round 6)
     # two USB sticks from one ISO share an id but aren't one filesystem — only Btrfs counts
     iso = [{"path": "/dev/sdd1", "type": "part", "children": [], "mounts": ["/media/x"], "fstype": "iso9660",
             "uuid": "I", "stable": "a", "parent": "/dev/sdd"},
@@ -2418,7 +2421,8 @@ def test_checks_and_drills_cover_every_destination(tmp_path, monkeypatch):
     sh = BM.check_script("backrest", keep, {})
     assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     assert ">>> /repos/r0" in sh and ">>> /repos/r1" in sh and "/repos/r2: switched off" in sh
-    assert "RCLONE_CONFIG=/conf/two.conf" in sh and str(BM.BR_SECRET_DIR / "p1") + ".pass" in sh
+    # (/conf/two.conf isn't there: root's own copy — the owner's strict rule, round 6)
+    assert f"RCLONE_CONFIG={BM.BR_SECRET_DIR / 'p1.rclone.conf'}" in sh and str(BM.BR_SECRET_DIR / "p1") + ".pass" in sh
     # run it with a stand-in restic: r1 is broken
     fake = tmp_path / "bin"
     fake.mkdir()
@@ -2434,7 +2438,7 @@ def test_checks_and_drills_cover_every_destination(tmp_path, monkeypatch):
     st = {"backrest_jobs": [keep], "restic_jobs": [], "backup_jobs": []}
     job, ctxs = BM._drill_ctxs(st, "backrest", "p0")
     assert [c["repo"] for c in ctxs] == ["/repos/r0", "/repos/r1"]
-    assert ctxs[1]["env"]["RCLONE_CONFIG"] == "/conf/two.conf" and ctxs[1]["pass_file"].endswith("/p1.pass")
+    assert ctxs[1]["env"]["RCLONE_CONFIG"] == str(BM.BR_SECRET_DIR / "p1.rclone.conf") and ctxs[1]["pass_file"].endswith("/p1.pass")
     assert [c["repo"] for c in BM._drill_ctxs(st, "backrest", "p1")[1]] == ["/repos/r1"]   # a merged plan's name
     rj = {"name": "multi", "source": "/tmp", "sources": ["/tmp"], "repo": "/r/a", "password_file": "/pa",
           "extra_repos": [{"repo": "/r/b", "password_file": "/pb", "mode": "copy"},
@@ -5931,7 +5935,7 @@ def test_two_way_baseline_keeps_the_older_copy(tmp_path):
     assert "running the baseline without it" in sh                   # (a kept folder that can't be made: without)
     assert run("nas:/srv/x", "2", "T") == "nas:/srv/.backupmanager-kept/x/T"          # (review: stays absolute)
     assert run("nomove:Docs/x", "2", "T") == ""        # (storage that can't move files on its own: none kept there)
-    assert '--exclude ".backupmanager-kept/**"' in sh
+    assert '.backupmanager-kept/**' in BM.RCLONE_BUILTIN_EXCLUDES and '@@RCLONE_BUILTIN_EXCL@@' in sh   # (one list)
     rclone = shutil.which("rclone")
     if not rclone or "--backup-dir1" not in subprocess.run([rclone, "bisync", "--help"], capture_output=True,
                                                           text=True).stdout:
@@ -7148,7 +7152,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     assert s.count("bm_locks_ours_and_old") >= 3   # (defined; before the backup; before the retry after a lock error)
     # hung connections noticed; Borg waits for another computer's lock
     sync = BM.SYNC_SCRIPT_TEMPLATE
-    assert sync.count("ServerAliveInterval=30") == 3 and "--timeout=600" in sync and "ROPTS+=(-s)" in sync
+    assert sync.count("ServerAliveInterval=30") == 4 and "--timeout=600" in sync and "ROPTS+=(-s)" in sync
     assert "--ask-password=false" in sync and "RCLONE_RC_USER=bm" in sync
     assert '"Copy":false "Move":false' in sync and "features-$(printf" in sync     # (only a real "can't" turns them off)
     src = (BM.Path(__file__).resolve().parents[1] / "src" / "lib" / "17_snapshots_engines.py").read_text()
@@ -9009,7 +9013,8 @@ def test_config_restore_never_brings_back_code_that_runs_as_you():
     plan = BM.plan_config_restore({"home": home, "files": files},
                                   {"m1": b"x", "m3": b"PLUGIN = {}", "m4": json.dumps(st).encode()})
     by = {p["path"].rsplit("/", 1)[-1]: p for p in plan}
-    assert by["bm-alert.py"]["status"] != "refused"
+    # (round 6: the program files in bin/ are never taken from an archive — the app writes its own after a restore)
+    assert by["bm-alert.py"]["status"] == "refused"
     assert json.loads(by["state.json"]["data"])["local_plugins"] == {}
     assert "d.update(local_plugins={})" in BM.RESTORE_KIT_SH          # (the standalone restore kit too)
 

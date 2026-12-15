@@ -152,7 +152,10 @@ def map_to_host(path: str, mounts: list[dict]) -> str | None:
     if not best:
         return None
     c = best["container"].rstrip("/")
-    return best["host"].rstrip("/") + p[len(c):] if c else best["host"].rstrip("/") + p
+    # (a mount of the whole computer — /hostfs from / — maps /hostfs to "/", never "": an empty path read as "this
+    # folder" or nothing at all)
+    out = best["host"].rstrip("/") + (p[len(c):] if c else p)
+    return out or "/"
 
 
 def br_real_path(path: str, maps: list[dict]) -> str | None:
@@ -523,7 +526,19 @@ for D in $(seq 0 $((NDEST - 1))); do
         RES_RC=0
     fi
     [ -n "$DRY" ] && exit 0
-    if [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
+    # (every folder empty but its .sync marker and breadcrumb — deleted by mistake, or ransomware: the snapshot is made,
+    # but old ones are NOT thinned this run — the same check every other engine has; folders only known inside the
+    # container count as not empty)
+    SRC_EMPTY=0
+    if [ "$REAL" = 1 ] && [ ${{#PATHS[@]}} -gt 0 ]; then
+        SRC_EMPTY=1
+        for S in "${{PATHS[@]}}"; do
+            [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
+        done
+    fi
+    if [ "$SRC_EMPTY" = 1 ]; then
+        echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
+    elif [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
         echo "--- retention: ${{KEEP[*]}} ---"
         if ! restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}"; then
             echo "      ⚠️ retention (removing old snapshots) failed" >> "$RES"; RES_RC=3
@@ -1099,7 +1114,7 @@ def log_activity(area: str, what: str, detail: str = "", links: list[dict] | Non
         if merge_secs and lines:
             try:
                 last = json.loads(lines[-1])
-                if last.get("what") == what and rec["t"] - last.get("t", 0) < merge_secs:
+                if isinstance(last, dict) and last.get("what") == what and rec["t"] - last.get("t", 0) < merge_secs:
                     rec["links"] = last.get("links") or rec["links"]   # keep the copy from BEFORE the first change
                     lines.pop()
             except ValueError:
@@ -1120,10 +1135,12 @@ def activity_items() -> list[dict]:
     try:
         for line in ACTIVITY_LOG.read_text().splitlines():
             try:
-                out.append(json.loads(line))
+                rec = json.loads(line)
             except ValueError:
                 continue
-    except OSError:
+            if isinstance(rec, dict):   # (a damaged line is skipped, never a crash of the Activity page)
+                out.append(rec)
+    except (OSError, UnicodeDecodeError):
         pass
     return out[::-1]
 

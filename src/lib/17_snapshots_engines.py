@@ -754,10 +754,27 @@ def _kopia_keep(v) -> int:
     return 100000 if n < 0 else n
 
 
+def kopia_rules_per_source(job: dict) -> tuple[list[str], dict[str, list[str]]]:
+    """(rules for every folder, {folder: rules for that one alone}). An exclude that is a full path inside one of the
+    job's folders is a rule for that folder only (as "/rel", Kopia's anchored form); anything else — a name, a glob,
+    an older "/build" saved before full paths — applies to every folder, as it always did."""
+    srcs = [s.rstrip("/") or "/" for s in job_sources(job)]
+    common = [".sync", CRUMB_NAME] + (["*.bm-backup"] if vm_overlay_excluded(job) else [])
+    per: dict[str, list[str]] = {}
+    for ex in excl_list(job.get("excludes", "")):
+        owner = max((s for s in srcs if ex.startswith(s.rstrip("/") + "/")), key=len, default="")
+        if ex.startswith("/") and owner:
+            per.setdefault(owner, []).append("/" + ex[len(owner.rstrip("/")) + 1:].rstrip("/"))
+        else:
+            common.append(ex)
+    return common, per
+
+
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [".sync", CRUMB_NAME] + (["*.bm-backup"] if vm_overlay_excluded(job) else []) + \
-        excl_list(job.get("excludes", ""))   # (a VM's live-backup overlays: in the job that makes them)
+    excludes, per_source = kopia_rules_per_source(job)   # (a VM's live-backup overlays: in the job that makes them)
+    per_case = "".join(f'            "{_bash_dq(s)}"|"{_bash_dq(s)}/") printf "%s\\n" {" ".join(chr(34) + _bash_dq(r) + chr(34) for r in rs)} ;;\n'
+                       for s, rs in per_source.items())
     ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     return f"""
@@ -830,6 +847,10 @@ backup_current() {{
         OLD="$LOG_DIR/.{slug}.kopia-ignores.$(printf '%s' "$S" | md5sum | cut -c1-12)"
         NOW=$(mktemp)
         {{ printf '%s\\n' {" ".join(chr(34) + _bash_dq(ex) + chr(34) for ex in excludes) or "''"}
+           # (rules for this one folder: a full path the job leaves out, inside it)
+           case "$S" in
+{per_case}            *) ;;
+           esac
            # (a mount inside this folder: its path from here, special characters escaped as Kopia reads them)
            for M in "${{NETS[@]}}"; do
                [[ "$M" == "${{S%/}}"/* ]] && printf '%s\\n' "${{M#"${{S%/}}"}}" | sed 's/[][*?\\]/\\\\&/g'
@@ -1146,14 +1167,34 @@ backup_current() {{
 """ + _engine_driver("Tar", "archives")
 
 
+def kopia_make_local_folders(job: dict) -> None:
+    """Kopia makes a repository only in a folder that's there: a new local one (main or extra destination — round 6:
+    extras added under 🗂️ Destinations failed every run) is made when the job is saved, while you're here — never by
+    its runs, where a missing folder means an unplugged disk and must stay an error. Only inside a folder that exists,
+    and not in an empty, unmounted folder where disks are usually mounted (a disk that isn't plugged in)."""
+    if job.get("engine") != "kopia":
+        return
+    for r in restic_repos(job):
+        repo = str(r.get("repo") or "")
+        par = os.path.dirname(repo)
+        if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo) or not os.path.isdir(par):
+            continue
+        if re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par):
+            continue
+        with contextlib.suppress(OSError):
+            os.mkdir(repo, 0o700)
+
+
 def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     engine = job["engine"]
     slug = job["name"]
+    kopia_make_local_folders(job)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     log_dir = backup_logs_dir(engine)
     log_dir.mkdir(parents=True, exist_ok=True)
     unit_base = backup_unit_base(engine, slug)
-    body = {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
+    body = src_empty_skip_bash(job) + "\n" + \
+        {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
         label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),

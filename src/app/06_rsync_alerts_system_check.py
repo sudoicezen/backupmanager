@@ -128,10 +128,12 @@
                 self.restart_log_stream()
             self.set_status(f"Removed sync job {job['id']}" + (f" ({'; '.join(notes)})" if notes else "")
                             + ". The .sync markers and your files were left alone.")
+            self._sync_kept_offer(job, "the job was removed")
 
         self._confirm("Remove sync job?", f"Remove [bold]{job.get('label') or job['id']}[/bold]\n"
                       f"{job['source']} → {job['dest']}\n\nIts script, service and cron entry are "
-                      "removed. No files are deleted on either side.", "Remove", go, footer=AGREE_RESTORABLE)
+                      "removed. No files are deleted on either side (if it kept copies of files it deleted or replaced, "
+                      "you're asked about those next).", "Remove", go, footer=AGREE_RESTORABLE)
 
     def _rsync_preview(self, job: dict) -> None:
         # (the job's own leave-alones, from the same list its run uses — never "would be deleted" for what the run

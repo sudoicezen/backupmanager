@@ -265,7 +265,7 @@ def test_kept_folder_rules_in_the_scripts():
     assert 'bm_kept_root_ok "$D" .backupmanager-kept' in text and '! -L "$K" && -w "$K"' in text
     assert "--modify-window=1" in text and '--exclude ".backupmanager-kept" ' in text
     rc = BM.render_sync_script({"syncs": [{**job, "tool": "rclone"}]}, {**job, "tool": "rclone"})
-    assert '            --exclude ".backupmanager-kept"\n' in rc and '--exclude ".backupmanager-kept/**"' in rc
+    assert '--exclude ".backupmanager-kept" ' in rc and '--exclude ".backupmanager-kept/**"' in rc
     src = (ROOT / "src" / "app" / "06_rsync_alerts_system_check.py").read_text()
     assert "*rsync_job_excludes(job)" in src and ".backupmanager-kept" in BM.RSYNC_BUILTIN_EXCLUDES
 
@@ -588,3 +588,136 @@ def test_file_history_index_is_checked(monkeypatch):
     BM._fh_index_path().write_text("[1, 2]")
     assert BM.fh_load()["versions"] == []
     BM._fh_index_path().unlink()
+
+
+def test_every_erase_goes_through_the_guarded_helper():
+    """Round 6: ZFS "Replace a disk" ran its own wipefs without the same-drive check (B20 → V16 → again). The shared
+    place is wipe_all_steps (its guard first); a raw wipefs anywhere else in the shipped code fails here."""
+    import re
+    root = BM.Path(__file__).resolve().parents[1]
+    bad = []
+    hand = [root / "modules" / f"{n}.py" for n in ("container_common", "docker", "podman", "plugin_immich")]
+    for f in sorted((root / "src").rglob("*.py")) + hand:   # (built add-ons come from src/)
+        if f.name == "06_disks.py":
+            continue
+        for n, ln in enumerate(f.read_text().splitlines(), 1):
+            if re.search(r"""["']wipefs["']""", ln):
+                bad.append(f"{f.relative_to(root)}:{n}")
+    assert not bad, f"raw wipefs outside wipe_all_steps: {bad}"
+
+
+def test_backrest_plan_skips_thinning_when_its_folders_are_emptied(tmp_path):
+    """Round 6: every engine had the "source emptied" check but Backrest plans — an emptied folder (rm -rf, ransomware)
+    made a snapshot and then thinned the good ones out. The plan's own lines, cut from its script, run here."""
+    job = {"name": "docs", "plan_id": "docs", "uri": str(tmp_path / "repo"), "env": {}, "rclone_conf": "",
+           "paths": [str(tmp_path / "d")], "maps": [], "tags": ["plan:docs"], "excludes": [], "iexcludes": [],
+           "flags": [], "repo_flags": [], "retention": {"keep-last": 3}, "host": "h", "webhook": ""}
+    text = BM.br_script(job)
+    i = text.index("    SRC_EMPTY=0\n")
+    block = text[i:text.index('    elif [ ${#KEEP[@]} -gt 0 ]', i)] + "    fi\n"
+    d = tmp_path / "d"
+    d.mkdir()
+    (d / ".sync").write_text("")
+    (d / "~$report.docx").write_text("lock")
+
+    def run() -> str:
+        res = tmp_path / "res"
+        res.write_text("")
+        subprocess.run(["bash", "-c", f'REAL=1; PATHS=({BM.shlex.quote(str(d))}); RES={BM.shlex.quote(str(res))}; RES_RC=0\n'
+                        f'{block}\necho "E=$SRC_EMPTY"'], capture_output=True, text=True, timeout=20)
+        return res.read_text()
+    assert "NOT thinned" in run()
+    (d / "real.txt").write_text("data")
+    assert run() == ""
+
+
+def test_kept_copies_are_this_jobs_and_every_destinations(tmp_path):
+    """Round 6: the kept-copies page looked only at the first destination, and its clean could take another job's
+    folders in a shared place; one-way dated folders had no job tag, so two copy jobs into one Path 2 cleared each
+    other's. Now: every destination, only this job's folders (its tag, or none from before tags)."""
+    d1, d2 = tmp_path / "nas1", tmp_path / "nas2"
+    job = {"id": "photos", "source": str(tmp_path / "src"), "dest": f"{d1},{d2}", "dests": [str(d1), str(d2)],
+           "mode": "copy", "tool": "rclone"}
+    tag, other = BM.sync_job_tag(job), BM.sync_job_tag({"id": "other"})
+    for d in (d1, d2):
+        k = d / ".backupmanager-kept"
+        (k / f"2026-12-01_101010-{tag}").mkdir(parents=True)
+        (k / f"2026-12-01_101010-{other}").mkdir()
+        (k / "2026-11-01_101010").mkdir()          # (before tags)
+        (k / "not-a-kept-folder").mkdir()
+    names = sorted((BM.Path(f["where"]).parent.name, f["name"]) for f in BM.sync_kept_folders(job))
+    assert names == [("nas1", "2026-11-01_101010"), ("nas1", f"2026-12-01_101010-{tag}"),
+                     ("nas2", "2026-11-01_101010"), ("nas2", f"2026-12-01_101010-{tag}")]
+    text = BM.render_sync_script({"syncs": [job]}, job)
+    assert 'bm_jt() { printf' in text and '"$K/$2-$(bm_jt)"' in text
+
+
+async def test_removing_a_sync_offers_to_delete_its_kept_copies(tmp_path):
+    """The owner's choice (round 6): a removed job's kept copies have no run to clear them — offered for deletion
+    (typed I agree); declined, they stay and where they are is said."""
+    from textual.widgets import Button
+    d = tmp_path / "nas"
+    job = {"id": "gone", "label": "gone", "source": str(tmp_path / "src"), "dest": str(d), "dests": [str(d)],
+           "mode": "oneway", "tool": "rclone", "trigger": "manual"}
+    kept = d / ".backupmanager-kept" / f"2026-12-01_101010-{BM.sync_job_tag(job)}"
+    kept.mkdir(parents=True)
+    (kept / "old.txt").write_text("x")
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        app._sync_kept_offer(job, "the job was removed")
+        for _ in range(50):
+            await pilot.pause(0.05)
+            if isinstance(app.screen, BM.AgreeModal):
+                break
+        assert isinstance(app.screen, BM.AgreeModal), type(app.screen)
+        app.screen.dismiss(False)                       # (declined: nothing deleted, where they are is said)
+        await pilot.pause(0.2)
+        assert kept.exists()
+        app.pop_screen()
+        await pilot.pause(0.1)
+        app._sync_kept_delete(job, BM.sync_kept_folders(job))
+        for _ in range(50):
+            await pilot.pause(0.05)
+            if not kept.exists():
+                break
+        assert not kept.exists()
+
+
+def test_round6_review_of_the_fixes():
+    """The review of round 6's fixes: sftp's own server-side settings (md5sum_command…) never refuse a config going to
+    root; an address with a port and an @ in its path keeps its address; the SSH prune's tagged glob is a glob."""
+    assert BM.root_conf_problem(b"[nas]\ntype = sftp\nmd5sum_command = md5sum\nsha1sum_command = sha1sum\n"
+                                b"server_command = /usr/lib/sftp-server\nshell_type = unix\n") is None
+    assert BM.root_conf_problem(b"[x]\ntype = webdav\nbearer_token_command = /home/a/t.sh\n")
+    assert BM._no_password_login("rest:http://nas:8000/alex@laptop") == "rest:http://nas:8000/alex@laptop"
+    assert BM._no_password_login("rest:http://u:pw@nas:8000/x") == "rest:http://nas:8000/x"
+    job = {"id": "s", "label": "s", "source": "/a", "dest": "me@nas:/b", "mode": "oneway", "tool": "rsync",
+           "trigger": "manual"}
+    text = BM.render_sync_script({"syncs": [job]}, job)
+    assert 'ls -1d ????-??-??_?????? ????-??-??_??????-"$3"' in text
+
+
+def test_mirror_with_an_unreadable_folder_still_runs(tmp_path):
+    """The review of round 6's fixes: an unreadable folder with nothing in Path 2 yet (lost+found on a data disk) made
+    rsync's count exit 23 — "couldn't count" at every run. A count with read errors is good (rsync itself deletes
+    nothing in such a run)."""
+    import shutil
+    if not shutil.which("rsync") or os.geteuid() == 0:
+        import pytest
+        pytest.skip("needs rsync, and not root")
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    for d in (src, dst):
+        d.mkdir()
+        assert BM.ensure_sync_marker(str(d))[0]
+    (src / "ok.txt").write_text("x")
+    (src / "locked").mkdir()
+    (src / "locked" / "f").write_text("y")
+    (src / "locked").chmod(0)
+    try:
+        job = {"id": "unr", "label": "unr", "source": str(src), "dest": str(dst), "mode": "oneway", "tool": "rsync",
+               "trigger": "manual", "keep_deleted_days": 0}
+        assert BM.apply_sync_job({"syncs": [job]}, job)[0]
+        r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=120)
+        assert (dst / "ok.txt").exists(), r.stdout[-1500:] + r.stderr[-800:]
+    finally:
+        (src / "locked").chmod(0o755)

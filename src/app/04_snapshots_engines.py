@@ -36,12 +36,14 @@
         return False
 
     def _confirm(self, title: str, body: str, confirm_label: str, on_yes, variant: str = "error",
-                 footer: str | None = None) -> None:
+                 footer: str | None = None, on_cancel=None) -> None:
         """Red (variant 'error') = can lose data: the "I agree" window (footer = what's lost / that it's restorable).
-        Others: a plain yes / cancel."""
+        Others: a plain yes / cancel. on_cancel: run when it's declined."""
         def run(ok) -> None:          # never hand Textual an awaitable (e.g. a dismiss) to await in a callback
             if ok:
                 on_yes()
+            elif on_cancel:
+                on_cancel()
         if variant == "error":
             self.push_screen(AgreeModal(title, body, confirm_label, footer), run)
             return
@@ -160,6 +162,7 @@
         self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
         if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists():
             install_job_script_copy()   # the timers run this copy; keep it current with the running version
+        install_alert_helper()   # (written only when missing or different: never from an archive — round 6)
         self.discovery_results: list[dict] = []
         self._disc_progress: dict = {}
         self._disc_cancel: threading.Event | None = None

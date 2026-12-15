@@ -174,30 +174,34 @@ bm_kept_root() {   # bm_kept_root DEST [rsync] → Path 2's .backupmanager-kept,
 bm_mirror_kept() {   # bm_mirror_kept DEST TAG [rsync] → this run's dated folder, or nothing
     (( ${KEEP_DAYS:-0} > 0 )) || return 0
     local K; K=$(bm_kept_root "$1" "${3:-}") || return 0
-    [[ -n "$K" ]] && printf '%s' "$K/$2"
+    # (with this job's tag: two jobs into one Path 2 — copy jobs share one often — never clear each other's copies)
+    [[ -n "$K" ]] && printf '%s' "$K/$2-$(bm_jt)"
     return 0
 }
+bm_jt() { printf '%s' "$JOB_ID" | md5sum | cut -c1-6; }   # this job's tag on its dated folders
 bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders older than KEEP_DAYS go (by their name: a
     # kept file keeps its own old modification time)
-    local KR="$1" CUT KN
+    # (only this job's dated folders — and untagged ones from before tags, which no job can tell apart)
+    local KR="$1" CUT KN JT
+    JT=$(bm_jt)
     CUT=$(date -d "${KEEP_DAYS:-14} days ago" +%Y-%m-%d 2>/dev/null)   # (0 days: every day before today)
     [[ -n "$CUT" && -n "$KR" && "$KR" == *.backupmanager-kept* ]] || return 0
     if [[ -n "${2:-}" ]]; then   # (rsync over SSH: on the server, in its own folder — names checked there too)
         local Q; Q=$(printf '%s' "$KR" | sed "s/'/'\\\\''/g")   # (the folder in single quotes for the far side's shell)
         # (the steps go to a plain sh on its input: the server's login shell may be csh or fish)
-        ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q' $CUT" >/dev/null 2>&1 <<'BMPRUNE'
+        ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q' $CUT $JT" >/dev/null 2>&1 <<'BMPRUNE'
 cd -- "$1" 2>/dev/null || exit 0
-ls -1d ????-??-??_?????? 2>/dev/null | awk -v c="$2" 'substr($0,1,10) < c' | while IFS= read -r d; do rm -rf -- "$d"; done
+ls -1d ????-??-??_?????? ????-??-??_??????-"$3" 2>/dev/null | awk -v c="$2" 'substr($0,1,10) < c' | while IFS= read -r d; do rm -rf -- "$d"; done
 BMPRUNE
     elif [[ "$KR" == /* ]]; then
         [[ -d "$KR" && ! -L "$KR" ]] || return 0   # (a link put in its place is never followed)
-        for KN in "$KR"/????-??-??_??????; do
+        for KN in "$KR"/????-??-??_?????? "$KR"/????-??-??_??????-"$JT"; do
             [[ -d "$KN" && ! -L "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
         done
     else
         rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
             KN="${KN%/}"
-            [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ && "${KN:0:10}" < "$CUT" ]] && \
+            [[ ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ || ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}-[0-9a-f]{6}$ && "${KN:18}" == "$JT" ) ) && "${KN:0:10}" < "$CUT" ]] && \
                 rclone purge "$KR/$KN" >/dev/null 2>&1
         done
     fi
@@ -362,6 +366,13 @@ append_log_file() {
         if [[ -f "$F" ]] && (( $(stat -c %s -- "$F" 2>/dev/null || echo 0) > @@DAY_LOG_MB@@ * 1048576 )); then
             grep -q "details of later runs left out" "$F" 2>/dev/null || \
                 echo "$(date): (today's log reached @@DAY_LOG_MB@@ MB - details of later runs left out today; their summary lines go on)" >> "$F"
+        elif (( $(stat -c %s -- "$1" 2>/dev/null || echo 0) > @@DAY_LOG_MB@@ * 1048576 )); then
+            # (this ONE run's list is past the cap — a first sync of a million files: its first and last lines and
+            # every error, never hundreds of MB at once)
+            { head -n 200 -- "$1"
+              echo "$(date): (this run's full list was $(( $(stat -c %s -- "$1") / 1048576 )) MB - only its start, its errors and its end are kept here)"
+              grep -E "ERROR|NOTICE|Failed|failed|error" -- "$1" | head -n 2000
+              tail -n 200 -- "$1"; } >> "$F"
         else
             cat "$1" >> "$F"
         fi
@@ -999,22 +1010,32 @@ sync_worker() {
                 DRC=$?
                 NDEL=$(grep -c '^\*deleting' "$DRYF")
                 # (an unreadable file or two: rsync says so and deletes nothing that run — the count is still good)
-                grep -q "skipping file deletion" "$DRYF" && DRC=0
+                # (23: some files or folders couldn't be read — lost+found; 24: files vanished while it looked: the count
+                # is still good, and rsync itself deletes nothing in a run with read errors)
+                { grep -q "skipping file deletion" "$DRYF" || (( DRC == 23 || DRC == 24 )); } && DRC=0
+                (( DRC != 0 )) && tail -n 20 -- "$DRYF" > "$RUN_LOG.count"   # (rsync's own reason, for the log)
                 rm -f "$DRYF"
                 (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few —
                 # on another computer too; what rsync itself would send, with the same excludes: anything but a folder
                 # line — "d…" — is a file)
-                if (( DRC == 0 && NDEL > 0 )) && [[ -z "$(@@VR@@rsync -r --list-only -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null | grep -v '^d' | head -n 1)" ]]; then
-                    EMPTIED_SRC=1
+                if (( DRC == 0 && NDEL > 0 )); then
+                    local LST LRC
+                    LST=$(@@VR@@rsync -r --list-only -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null); LRC=$?
+                    if (( LRC != 0 && LRC != 23 && LRC != 24 )); then
+                        DRC=$LRC   # (couldn't look: held as "couldn't count", never as "emptied")
+                    elif [[ -z "$(grep -v '^d' <<< "$LST" | head -n 1)" ]]; then
+                        EMPTIED_SRC=1
+                    fi
                 fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 ROPTS+=(--max-delete="$ALLOW_MAX")
             fi
-            if (( DRC != 0 && DRC != 24 )); then   # (24: files vanished while it looked — normal for a folder in use)
+            if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
-                echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced" > "$RUN_LOG"
+                { echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced"
+                  cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
@@ -1400,6 +1421,7 @@ sync_worker() {
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
                 grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
+                (( DRC != 0 )) && tail -n 20 -- "$DRY" > "$RUN_LOG.count"   # (rclone's own reason, for the log)
                 rm -f "$DRY"
                 (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
@@ -1413,7 +1435,8 @@ sync_worker() {
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't count what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
-                echo "ERROR: couldn't count the deletions first (rclone exit $DRC) - nothing was synced" > "$RUN_LOG"
+                { echo "ERROR: couldn't count the deletions first (rclone exit $DRC) - nothing was synced"
+                  cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
@@ -1774,12 +1797,16 @@ def normalize_sync_jobs(state: dict) -> bool:
             local_src = not is_rclone_remote(s.get("source", ""))
             s["trigger"] = "realtime" if legacy_service and local_src else "manual"
             changed = True
-        if s.get("mode") not in ("oneway", "bisync", "copy"):
-            s["mode"] = "oneway"
+        # (a mode that can't be run as saved becomes "copy" — never a mirror, which deletes on Path 2: copying never
+        # deletes anything anywhere. Said in the activity log.)
+        if s.get("mode") not in ("oneway", "bisync", "copy") or (s.get("mode") == "bisync" and len(sync_dests(s)) > 1):
+            was = s.get("mode")
+            s["mode"] = "copy"
             changed = True
-        if s.get("mode") == "bisync" and len(sync_dests(s)) > 1:
-            s["mode"] = "oneway"
-            changed = True
+            s["_mode_fixed"] = True   # (load_state saves it once — the note is never logged at every load)
+            with contextlib.suppress(Exception):
+                log_activity("Sync", f"Sync {s.get('label') or s.get('id')} set to copy (it was {was!r}, which can't run "
+                             "with these destinations) — nothing is deleted; check it in the sync editor")
         s.setdefault("schedule", "0 * * * *")
     return changed
 
@@ -1893,7 +1920,32 @@ def root_read_foreign_folders(job: dict) -> list[str]:
     return out
 
 
-ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|.*_command)$", re.I)
+# (programs rclone runs on THIS computer — never the server-side ones sftp's own setup saves: md5sum_command,
+# sha1sum_command and server_command run on the server)
+ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|(?!(md5sum|sha1sum|server)_command$).*_command)$", re.I)
+
+
+def _rclone_conf_plain(data: bytes) -> str | None:
+    """An encrypted rclone config's settings, read with the password stored for jobs (RCLONE_PASS_FILE) — through
+    rclone's environment, never a command line; a private temporary copy. None when it can't be read."""
+    try:
+        pw = RCLONE_PASS_FILE.read_text().strip()
+    except OSError:
+        return None
+    if not pw or not shutil.which("rclone"):
+        return None
+    fd, tmp = tempfile.mkstemp(prefix="bm-rc-", suffix=".conf")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        r = subprocess.run(["rclone", "--config", tmp, "config", "show"], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "RCLONE_CONFIG_PASS": pw, "RCLONE_ASK_PASSWORD": "false"})
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def root_conf_problem(data: bytes) -> str | None:
@@ -1902,7 +1954,9 @@ def root_conf_problem(data: bytes) -> str | None:
     Backrest plan's own options (round 6, the owner's strict rule)."""
     text = data.decode("utf-8", "replace")
     if rclone_conf_encrypted(text):
-        return None
+        text = _rclone_conf_plain(data)   # (read with its stored password; none stored: root couldn't open it either)
+        if text is None:
+            return None
     for ln in text.splitlines():
         kv = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", ln)
         if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
@@ -3280,39 +3334,53 @@ def sync_emptied(job: dict) -> int:
         return 0
 
 
+def sync_job_tag(job: dict) -> str:
+    """The tag a job's scripts put on their dated kept folders (md5 of its id, 6 characters — bm_jt / JT)."""
+    return hashlib.md5(str(job.get("id", "")).encode()).hexdigest()[:6]
+
+
 def sync_kept_locations(job: dict) -> list[str]:
-    """Where a two-way sync keeps copies it didn't throw away — the other version of a file a baseline settled, what
-    a held deletion moved aside: the dated folders under each of these (the same places its script uses)."""
-    import hashlib
-    out = []
-    for n, side in ((1, job.get("source", "")), (2, (sync_dests(job) or [""])[0])):
-        if not side:
-            continue
-        pair = hashlib.md5(f"{job.get('source', '')}|{side if n == 2 else (sync_dests(job) or [''])[0]}"
-                           .encode()).hexdigest()[:12]
-        if side.startswith("/"):
-            out.append(str(sync_run_dirs(job)["bisync"] / "kept" / f"{pair}-path{n}"))
-            out.append(side.rstrip("/") + "/.backupmanager-kept")
-            s = side.rstrip("/")
-            if s and os.path.dirname(s) != s:      # (beside it — where its script keeps them when it may write there)
-                out.append(os.path.join(os.path.dirname(s), ".backupmanager-kept", os.path.basename(s)))
-        elif ":" in side:
-            r, p = side.split(":", 1)
-            a = "/" if p.startswith("/") else ""
-            p = p.strip("/")
-            if p:
-                d, b = os.path.dirname(p), os.path.basename(p)
-                out.append(f"{r}:{a}{d + '/' if d else ''}.backupmanager-kept/{b}")
-            out.append(f"{side}.backupmanager-kept" if side.endswith(":") else f"{side.rstrip('/')}/.backupmanager-kept")
-    return out
+    """Where a sync keeps copies it didn't throw away — the same places its script uses, for EVERY destination
+    (round 6: only the first was looked at): a mirror / copy inside each Path 2 (.backupmanager-kept); a two-way
+    sync beside each side, plus the places older versions used."""
+    out: list[str] = []
+    dests = sync_dests(job)
+    if job.get("mode") != "bisync":
+        for d in dests:
+            if d.startswith("/"):
+                out.append(d.rstrip("/") + "/.backupmanager-kept")
+            elif ":" in d and job.get("tool", "rclone") == "rclone":   # (rsync over SSH: not listed from here)
+                out.append(d + ".backupmanager-kept" if d.endswith(":") else d.rstrip("/") + "/.backupmanager-kept")
+        return out
+    src = job.get("source", "")
+    for d in dests:
+        for n, side in ((1, src), (2, d)):
+            if not side:
+                continue
+            pair = hashlib.md5(f"{src}|{d}".encode()).hexdigest()[:12]
+            if side.startswith("/"):
+                out.append(str(sync_run_dirs(job)["bisync"] / "kept" / f"{pair}-path{n}"))
+                out.append(side.rstrip("/") + "/.backupmanager-kept")
+                s = side.rstrip("/")
+                if s and os.path.dirname(s) != s:      # (beside it — where its script keeps them when it may write there)
+                    out.append(os.path.join(os.path.dirname(s), ".backupmanager-kept", os.path.basename(s)))
+            elif ":" in side:
+                r, p = side.split(":", 1)
+                a = "/" if p.startswith("/") else ""
+                p = p.strip("/")
+                if p:
+                    dd, b = os.path.dirname(p), os.path.basename(p)
+                    out.append(f"{r}:{a}{dd + '/' if dd else ''}.backupmanager-kept/{b}")
+                out.append(f"{side}.backupmanager-kept" if side.endswith(":") else f"{side.rstrip('/')}/.backupmanager-kept")
+    return list(dict.fromkeys(out))
 
 
 KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}(-[0-9a-f]{6})?$")   # (two-way: "-<job>" since 2026-12-15)
 
 
 def sync_kept_folders(job: dict) -> list[dict]:
-    """The dated kept-copy folders that exist now: {where, name, path, date (time.struct or None)}."""
-    res = []
+    """This job's dated kept-copy folders that exist now: {where, name, path, date (time.struct)}."""
+    res, tag = [], sync_job_tag(job)
     for loc in sync_kept_locations(job):
         if loc.startswith("/"):
             try:
@@ -3323,10 +3391,28 @@ def sync_kept_folders(job: dict) -> list[dict]:
             rc, outp = _run_quiet(["rclone", "lsf", "--dirs-only", "--max-depth", "1", loc], timeout=120)
             names = [x.strip().rstrip("/") for x in outp.splitlines() if x.strip()] if rc == 0 else []
         for name in names:
-            m = KEPT_DATE_RE.search(name)
+            m = KEPT_DATE_RE.fullmatch(name) or re.fullmatch(r"(?:deleted|replaced)-(\d{4}-\d{2}-\d{2})_\d{6}", name)
+            # (only what this job made: its own tag, or none (made before tags) — another job's folders sharing this
+            # place are never listed, so never deleted from here)
+            if not m or (m.lastindex and m.lastindex >= 2 and m.group(2) and m.group(2)[1:] != tag):
+                continue
             res.append({"where": loc, "name": name, "path": f"{loc.rstrip('/')}/{name}",
-                        "date": time.strptime(m.group(1), "%Y-%m-%d") if m else None})
+                        "date": time.strptime(m.group(1), "%Y-%m-%d")})
     return res
+
+
+def sync_kept_size(folders: list[dict]) -> str:
+    """How much the kept folders take (local ones; remote ones aren't measured — they're said as such)."""
+    local = [f["path"] for f in folders if f["path"].startswith("/")]
+    total = 0
+    for p in local:
+        rc, out = _run_quiet(["du", "-sb", "--", p], timeout=120)
+        with contextlib.suppress(ValueError, IndexError):
+            total += int(out.split()[0]) if rc == 0 else 0
+    txt = human_size(total) if local else ""
+    if len(local) < len(folders):
+        txt += (" + " if txt else "") + f"{len(folders) - len(local)} on a remote (not measured)"
+    return txt or "0 B"
 
 
 def sync_hold(job: dict) -> dict | None:

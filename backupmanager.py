@@ -578,6 +578,15 @@ LOCK_DIR = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp")) / "rclone-s
 BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
 
+
+def _int_or(v, default: int) -> int:
+    """A saved number, or the default when it's missing or not a number ("", "abc", null — settings edited by hand):
+    a job's script is always written, never a crash for every job after it."""
+    try:
+        return int(v) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
 def excl_list(value) -> list[str]:
     """A job's exclude patterns. Saved one per line now (a folder named "Invoices, 2024" stays ONE pattern); a list
     saved by an older version — comma-separated, no line break — is read exactly as before."""
@@ -3745,7 +3754,10 @@ def map_to_host(path: str, mounts: list[dict]) -> str | None:
     if not best:
         return None
     c = best["container"].rstrip("/")
-    return best["host"].rstrip("/") + p[len(c):] if c else best["host"].rstrip("/") + p
+    # (a mount of the whole computer — /hostfs from / — maps /hostfs to "/", never "": an empty path read as "this
+    # folder" or nothing at all)
+    out = best["host"].rstrip("/") + (p[len(c):] if c else p)
+    return out or "/"
 
 
 def br_real_path(path: str, maps: list[dict]) -> str | None:
@@ -4116,7 +4128,19 @@ for D in $(seq 0 $((NDEST - 1))); do
         RES_RC=0
     fi
     [ -n "$DRY" ] && exit 0
-    if [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
+    # (every folder empty but its .sync marker and breadcrumb — deleted by mistake, or ransomware: the snapshot is made,
+    # but old ones are NOT thinned this run — the same check every other engine has; folders only known inside the
+    # container count as not empty)
+    SRC_EMPTY=0
+    if [ "$REAL" = 1 ] && [ ${{#PATHS[@]}} -gt 0 ]; then
+        SRC_EMPTY=1
+        for S in "${{PATHS[@]}}"; do
+            [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
+        done
+    fi
+    if [ "$SRC_EMPTY" = 1 ]; then
+        echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
+    elif [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
         echo "--- retention: ${{KEEP[*]}} ---"
         if ! restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}"; then
             echo "      ⚠️ retention (removing old snapshots) failed" >> "$RES"; RES_RC=3
@@ -4692,7 +4716,7 @@ def log_activity(area: str, what: str, detail: str = "", links: list[dict] | Non
         if merge_secs and lines:
             try:
                 last = json.loads(lines[-1])
-                if last.get("what") == what and rec["t"] - last.get("t", 0) < merge_secs:
+                if isinstance(last, dict) and last.get("what") == what and rec["t"] - last.get("t", 0) < merge_secs:
                     rec["links"] = last.get("links") or rec["links"]   # keep the copy from BEFORE the first change
                     lines.pop()
             except ValueError:
@@ -4713,10 +4737,12 @@ def activity_items() -> list[dict]:
     try:
         for line in ACTIVITY_LOG.read_text().splitlines():
             try:
-                out.append(json.loads(line))
+                rec = json.loads(line)
             except ValueError:
                 continue
-    except OSError:
+            if isinstance(rec, dict):   # (a damaged line is skipped, never a crash of the Activity page)
+                out.append(rec)
+    except (OSError, UnicodeDecodeError):
         pass
     return out[::-1]
 
@@ -5716,6 +5742,16 @@ def state_repair_types(data: dict) -> list[str]:
         if k in data and isinstance(dv, (list, dict)) and not isinstance(data[k], type(dv)):
             data[k] = copy.deepcopy(dv)
             fixed.append(k)
+    # (settings not in DEFAULT_STATE that start-up code reads by kind: a list where an object belongs crashed every start)
+    for k, kind, dv in (("local_plugins", dict, {}), ("official_off", list, []), ("discord_webhook", str, ""),
+                        ("plugins_enabled", list, [])):
+        if k in data and not isinstance(data[k], kind):
+            data[k] = copy.deepcopy(dv)
+            fixed.append(k)
+    n = data.get("notify")
+    if isinstance(n, dict) and "channels" in n and not isinstance(n["channels"], list):
+        n["channels"] = []
+        fixed.append("notify.channels")
     for k in STATE_JOB_LISTS:
         v = data.get(k)
         if k in data and not isinstance(v, list):
@@ -5751,11 +5787,20 @@ def load_state() -> dict:
                 if "mode" not in s:
                     s["mode"] = "oneway"
             normalize_sync_jobs(data)
+            if [s.pop("_mode_fixed") for s in data.get("syncs", []) if isinstance(s, dict) and "_mode_fixed" in s]:
+                with contextlib.suppress(OSError):
+                    save_state(data)
             merge_measured(data)
             if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
                 with contextlib.suppress(OSError):
                     save_state(data)
             return _remember_state(data)
+        except OSError as e:
+            # (a read error — a bad sector, a full or vanished disk: never treated as "no settings" — a save would
+            # overwrite the real file with an empty setup. Said, and the app stops.)
+            print(f"ERROR: couldn't read {STATE_FILE}: {e.strerror or e} - nothing was changed. Check the disk, then "
+                  "start backupmanager again.", file=sys.stderr)
+            raise SystemExit(1)
         except (json.JSONDecodeError, UnicodeDecodeError):
             # Keep the broken file instead of silently overwriting it on the next save
             # (restic jobs are not re-discoverable from disk).
@@ -8543,30 +8588,34 @@ bm_kept_root() {   # bm_kept_root DEST [rsync] → Path 2's .backupmanager-kept,
 bm_mirror_kept() {   # bm_mirror_kept DEST TAG [rsync] → this run's dated folder, or nothing
     (( ${KEEP_DAYS:-0} > 0 )) || return 0
     local K; K=$(bm_kept_root "$1" "${3:-}") || return 0
-    [[ -n "$K" ]] && printf '%s' "$K/$2"
+    # (with this job's tag: two jobs into one Path 2 — copy jobs share one often — never clear each other's copies)
+    [[ -n "$K" ]] && printf '%s' "$K/$2-$(bm_jt)"
     return 0
 }
+bm_jt() { printf '%s' "$JOB_ID" | md5sum | cut -c1-6; }   # this job's tag on its dated folders
 bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders older than KEEP_DAYS go (by their name: a
     # kept file keeps its own old modification time)
-    local KR="$1" CUT KN
+    # (only this job's dated folders — and untagged ones from before tags, which no job can tell apart)
+    local KR="$1" CUT KN JT
+    JT=$(bm_jt)
     CUT=$(date -d "${KEEP_DAYS:-14} days ago" +%Y-%m-%d 2>/dev/null)   # (0 days: every day before today)
     [[ -n "$CUT" && -n "$KR" && "$KR" == *.backupmanager-kept* ]] || return 0
     if [[ -n "${2:-}" ]]; then   # (rsync over SSH: on the server, in its own folder — names checked there too)
         local Q; Q=$(printf '%s' "$KR" | sed "s/'/'\\\\''/g")   # (the folder in single quotes for the far side's shell)
         # (the steps go to a plain sh on its input: the server's login shell may be csh or fish)
-        ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q' $CUT" >/dev/null 2>&1 <<'BMPRUNE'
+        ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q' $CUT $JT" >/dev/null 2>&1 <<'BMPRUNE'
 cd -- "$1" 2>/dev/null || exit 0
-ls -1d ????-??-??_?????? 2>/dev/null | awk -v c="$2" 'substr($0,1,10) < c' | while IFS= read -r d; do rm -rf -- "$d"; done
+ls -1d ????-??-??_?????? ????-??-??_??????-"$3" 2>/dev/null | awk -v c="$2" 'substr($0,1,10) < c' | while IFS= read -r d; do rm -rf -- "$d"; done
 BMPRUNE
     elif [[ "$KR" == /* ]]; then
         [[ -d "$KR" && ! -L "$KR" ]] || return 0   # (a link put in its place is never followed)
-        for KN in "$KR"/????-??-??_??????; do
+        for KN in "$KR"/????-??-??_?????? "$KR"/????-??-??_??????-"$JT"; do
             [[ -d "$KN" && ! -L "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
         done
     else
         rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
             KN="${KN%/}"
-            [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ && "${KN:0:10}" < "$CUT" ]] && \
+            [[ ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ || ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}-[0-9a-f]{6}$ && "${KN:18}" == "$JT" ) ) && "${KN:0:10}" < "$CUT" ]] && \
                 rclone purge "$KR/$KN" >/dev/null 2>&1
         done
     fi
@@ -8731,6 +8780,13 @@ append_log_file() {
         if [[ -f "$F" ]] && (( $(stat -c %s -- "$F" 2>/dev/null || echo 0) > @@DAY_LOG_MB@@ * 1048576 )); then
             grep -q "details of later runs left out" "$F" 2>/dev/null || \
                 echo "$(date): (today's log reached @@DAY_LOG_MB@@ MB - details of later runs left out today; their summary lines go on)" >> "$F"
+        elif (( $(stat -c %s -- "$1" 2>/dev/null || echo 0) > @@DAY_LOG_MB@@ * 1048576 )); then
+            # (this ONE run's list is past the cap — a first sync of a million files: its first and last lines and
+            # every error, never hundreds of MB at once)
+            { head -n 200 -- "$1"
+              echo "$(date): (this run's full list was $(( $(stat -c %s -- "$1") / 1048576 )) MB - only its start, its errors and its end are kept here)"
+              grep -E "ERROR|NOTICE|Failed|failed|error" -- "$1" | head -n 2000
+              tail -n 200 -- "$1"; } >> "$F"
         else
             cat "$1" >> "$F"
         fi
@@ -9368,22 +9424,32 @@ sync_worker() {
                 DRC=$?
                 NDEL=$(grep -c '^\*deleting' "$DRYF")
                 # (an unreadable file or two: rsync says so and deletes nothing that run — the count is still good)
-                grep -q "skipping file deletion" "$DRYF" && DRC=0
+                # (23: some files or folders couldn't be read — lost+found; 24: files vanished while it looked: the count
+                # is still good, and rsync itself deletes nothing in a run with read errors)
+                { grep -q "skipping file deletion" "$DRYF" || (( DRC == 23 || DRC == 24 )); } && DRC=0
+                (( DRC != 0 )) && tail -n 20 -- "$DRYF" > "$RUN_LOG.count"   # (rsync's own reason, for the log)
                 rm -f "$DRYF"
                 (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few —
                 # on another computer too; what rsync itself would send, with the same excludes: anything but a folder
                 # line — "d…" — is a file)
-                if (( DRC == 0 && NDEL > 0 )) && [[ -z "$(@@VR@@rsync -r --list-only -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null | grep -v '^d' | head -n 1)" ]]; then
-                    EMPTIED_SRC=1
+                if (( DRC == 0 && NDEL > 0 )); then
+                    local LST LRC
+                    LST=$(@@VR@@rsync -r --list-only -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null); LRC=$?
+                    if (( LRC != 0 && LRC != 23 && LRC != 24 )); then
+                        DRC=$LRC   # (couldn't look: held as "couldn't count", never as "emptied")
+                    elif [[ -z "$(grep -v '^d' <<< "$LST" | head -n 1)" ]]; then
+                        EMPTIED_SRC=1
+                    fi
                 fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 ROPTS+=(--max-delete="$ALLOW_MAX")
             fi
-            if (( DRC != 0 && DRC != 24 )); then   # (24: files vanished while it looked — normal for a folder in use)
+            if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
-                echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced" > "$RUN_LOG"
+                { echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced"
+                  cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
@@ -9769,6 +9835,7 @@ sync_worker() {
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
                 grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
+                (( DRC != 0 )) && tail -n 20 -- "$DRY" > "$RUN_LOG.count"   # (rclone's own reason, for the log)
                 rm -f "$DRY"
                 (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
@@ -9782,7 +9849,8 @@ sync_worker() {
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't count what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
-                echo "ERROR: couldn't count the deletions first (rclone exit $DRC) - nothing was synced" > "$RUN_LOG"
+                { echo "ERROR: couldn't count the deletions first (rclone exit $DRC) - nothing was synced"
+                  cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
@@ -10143,12 +10211,16 @@ def normalize_sync_jobs(state: dict) -> bool:
             local_src = not is_rclone_remote(s.get("source", ""))
             s["trigger"] = "realtime" if legacy_service and local_src else "manual"
             changed = True
-        if s.get("mode") not in ("oneway", "bisync", "copy"):
-            s["mode"] = "oneway"
+        # (a mode that can't be run as saved becomes "copy" — never a mirror, which deletes on Path 2: copying never
+        # deletes anything anywhere. Said in the activity log.)
+        if s.get("mode") not in ("oneway", "bisync", "copy") or (s.get("mode") == "bisync" and len(sync_dests(s)) > 1):
+            was = s.get("mode")
+            s["mode"] = "copy"
             changed = True
-        if s.get("mode") == "bisync" and len(sync_dests(s)) > 1:
-            s["mode"] = "oneway"
-            changed = True
+            s["_mode_fixed"] = True   # (load_state saves it once — the note is never logged at every load)
+            with contextlib.suppress(Exception):
+                log_activity("Sync", f"Sync {s.get('label') or s.get('id')} set to copy (it was {was!r}, which can't run "
+                             "with these destinations) — nothing is deleted; check it in the sync editor")
         s.setdefault("schedule", "0 * * * *")
     return changed
 
@@ -10262,7 +10334,32 @@ def root_read_foreign_folders(job: dict) -> list[str]:
     return out
 
 
-ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|.*_command)$", re.I)
+# (programs rclone runs on THIS computer — never the server-side ones sftp's own setup saves: md5sum_command,
+# sha1sum_command and server_command run on the server)
+ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|(?!(md5sum|sha1sum|server)_command$).*_command)$", re.I)
+
+
+def _rclone_conf_plain(data: bytes) -> str | None:
+    """An encrypted rclone config's settings, read with the password stored for jobs (RCLONE_PASS_FILE) — through
+    rclone's environment, never a command line; a private temporary copy. None when it can't be read."""
+    try:
+        pw = RCLONE_PASS_FILE.read_text().strip()
+    except OSError:
+        return None
+    if not pw or not shutil.which("rclone"):
+        return None
+    fd, tmp = tempfile.mkstemp(prefix="bm-rc-", suffix=".conf")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        r = subprocess.run(["rclone", "--config", tmp, "config", "show"], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "RCLONE_CONFIG_PASS": pw, "RCLONE_ASK_PASSWORD": "false"})
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def root_conf_problem(data: bytes) -> str | None:
@@ -10271,7 +10368,9 @@ def root_conf_problem(data: bytes) -> str | None:
     Backrest plan's own options (round 6, the owner's strict rule)."""
     text = data.decode("utf-8", "replace")
     if rclone_conf_encrypted(text):
-        return None
+        text = _rclone_conf_plain(data)   # (read with its stored password; none stored: root couldn't open it either)
+        if text is None:
+            return None
     for ln in text.splitlines():
         kv = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", ln)
         if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
@@ -11649,39 +11748,53 @@ def sync_emptied(job: dict) -> int:
         return 0
 
 
+def sync_job_tag(job: dict) -> str:
+    """The tag a job's scripts put on their dated kept folders (md5 of its id, 6 characters — bm_jt / JT)."""
+    return hashlib.md5(str(job.get("id", "")).encode()).hexdigest()[:6]
+
+
 def sync_kept_locations(job: dict) -> list[str]:
-    """Where a two-way sync keeps copies it didn't throw away — the other version of a file a baseline settled, what
-    a held deletion moved aside: the dated folders under each of these (the same places its script uses)."""
-    import hashlib
-    out = []
-    for n, side in ((1, job.get("source", "")), (2, (sync_dests(job) or [""])[0])):
-        if not side:
-            continue
-        pair = hashlib.md5(f"{job.get('source', '')}|{side if n == 2 else (sync_dests(job) or [''])[0]}"
-                           .encode()).hexdigest()[:12]
-        if side.startswith("/"):
-            out.append(str(sync_run_dirs(job)["bisync"] / "kept" / f"{pair}-path{n}"))
-            out.append(side.rstrip("/") + "/.backupmanager-kept")
-            s = side.rstrip("/")
-            if s and os.path.dirname(s) != s:      # (beside it — where its script keeps them when it may write there)
-                out.append(os.path.join(os.path.dirname(s), ".backupmanager-kept", os.path.basename(s)))
-        elif ":" in side:
-            r, p = side.split(":", 1)
-            a = "/" if p.startswith("/") else ""
-            p = p.strip("/")
-            if p:
-                d, b = os.path.dirname(p), os.path.basename(p)
-                out.append(f"{r}:{a}{d + '/' if d else ''}.backupmanager-kept/{b}")
-            out.append(f"{side}.backupmanager-kept" if side.endswith(":") else f"{side.rstrip('/')}/.backupmanager-kept")
-    return out
+    """Where a sync keeps copies it didn't throw away — the same places its script uses, for EVERY destination
+    (round 6: only the first was looked at): a mirror / copy inside each Path 2 (.backupmanager-kept); a two-way
+    sync beside each side, plus the places older versions used."""
+    out: list[str] = []
+    dests = sync_dests(job)
+    if job.get("mode") != "bisync":
+        for d in dests:
+            if d.startswith("/"):
+                out.append(d.rstrip("/") + "/.backupmanager-kept")
+            elif ":" in d and job.get("tool", "rclone") == "rclone":   # (rsync over SSH: not listed from here)
+                out.append(d + ".backupmanager-kept" if d.endswith(":") else d.rstrip("/") + "/.backupmanager-kept")
+        return out
+    src = job.get("source", "")
+    for d in dests:
+        for n, side in ((1, src), (2, d)):
+            if not side:
+                continue
+            pair = hashlib.md5(f"{src}|{d}".encode()).hexdigest()[:12]
+            if side.startswith("/"):
+                out.append(str(sync_run_dirs(job)["bisync"] / "kept" / f"{pair}-path{n}"))
+                out.append(side.rstrip("/") + "/.backupmanager-kept")
+                s = side.rstrip("/")
+                if s and os.path.dirname(s) != s:      # (beside it — where its script keeps them when it may write there)
+                    out.append(os.path.join(os.path.dirname(s), ".backupmanager-kept", os.path.basename(s)))
+            elif ":" in side:
+                r, p = side.split(":", 1)
+                a = "/" if p.startswith("/") else ""
+                p = p.strip("/")
+                if p:
+                    dd, b = os.path.dirname(p), os.path.basename(p)
+                    out.append(f"{r}:{a}{dd + '/' if dd else ''}.backupmanager-kept/{b}")
+                out.append(f"{side}.backupmanager-kept" if side.endswith(":") else f"{side.rstrip('/')}/.backupmanager-kept")
+    return list(dict.fromkeys(out))
 
 
 KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}(-[0-9a-f]{6})?$")   # (two-way: "-<job>" since 2026-12-15)
 
 
 def sync_kept_folders(job: dict) -> list[dict]:
-    """The dated kept-copy folders that exist now: {where, name, path, date (time.struct or None)}."""
-    res = []
+    """This job's dated kept-copy folders that exist now: {where, name, path, date (time.struct)}."""
+    res, tag = [], sync_job_tag(job)
     for loc in sync_kept_locations(job):
         if loc.startswith("/"):
             try:
@@ -11692,10 +11805,28 @@ def sync_kept_folders(job: dict) -> list[dict]:
             rc, outp = _run_quiet(["rclone", "lsf", "--dirs-only", "--max-depth", "1", loc], timeout=120)
             names = [x.strip().rstrip("/") for x in outp.splitlines() if x.strip()] if rc == 0 else []
         for name in names:
-            m = KEPT_DATE_RE.search(name)
+            m = KEPT_DATE_RE.fullmatch(name) or re.fullmatch(r"(?:deleted|replaced)-(\d{4}-\d{2}-\d{2})_\d{6}", name)
+            # (only what this job made: its own tag, or none (made before tags) — another job's folders sharing this
+            # place are never listed, so never deleted from here)
+            if not m or (m.lastindex and m.lastindex >= 2 and m.group(2) and m.group(2)[1:] != tag):
+                continue
             res.append({"where": loc, "name": name, "path": f"{loc.rstrip('/')}/{name}",
-                        "date": time.strptime(m.group(1), "%Y-%m-%d") if m else None})
+                        "date": time.strptime(m.group(1), "%Y-%m-%d")})
     return res
+
+
+def sync_kept_size(folders: list[dict]) -> str:
+    """How much the kept folders take (local ones; remote ones aren't measured — they're said as such)."""
+    local = [f["path"] for f in folders if f["path"].startswith("/")]
+    total = 0
+    for p in local:
+        rc, out = _run_quiet(["du", "-sb", "--", p], timeout=120)
+        with contextlib.suppress(ValueError, IndexError):
+            total += int(out.split()[0]) if rc == 0 else 0
+    txt = human_size(total) if local else ""
+    if len(local) < len(folders):
+        txt += (" + " if txt else "") + f"{len(folders) - len(local)} on a remote (not measured)"
+    return txt or "0 B"
 
 
 def sync_hold(job: dict) -> dict | None:
@@ -13117,6 +13248,21 @@ def opposing_sync_problem(res: dict, syncs: list[dict], mounts: list[dict], edit
                             "copied, and files get lost. Use one two-way sync instead, or Copy mode (never deletes).")
     return None
 # --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
+
+def new_secret_file(folder, base: str, ext: str) -> tuple[int, str]:
+    """A NEW private file for a secret: <base><ext>, or <base>-2<ext>… — never one that exists (another job's password
+    file overwritten locks that job out of its backups). Returns (an open fd, its path); the caller writes and closes."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_slug(base) or "secret"
+    for n in range(1, 1000):
+        p = folder / (f"{stem}{ext}" if n == 1 else f"{stem}-{n}{ext}")
+        try:
+            return os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), str(p)
+        except FileExistsError:
+            continue
+    raise OSError(f"no free file name for {stem}{ext} in {folder}")
+
 def src_empty_bash() -> str:
     """One "source emptied" check for every engine (restic, Borg, Kopia, tar) — written once, so no engine is without
     it (review of 2026-12-15: syncs, Kopia and restic each missed theirs in turn). Sets SRC_EMPTY=1 when every
@@ -13126,8 +13272,26 @@ def src_empty_bash() -> str:
             "# good copy)\n"
             "SRC_EMPTY=1\n"
             'for S in "${SOURCE_DIRS[@]}"; do\n'
-            f'    [[ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name "{CRUMB_NAME}" -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0\n'
+            '    [[ -n "$(find "$S" -mindepth 1 "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0\n'
             "done")
+
+
+def src_empty_skip_bash(job: dict) -> str:
+    """What the "source emptied" check doesn't count as a file (round 6: an editor lock or a temp file left in an
+    emptied folder made it "not empty", and old backups were thinned): the same leftovers a sync leaves alone, the
+    marker and breadcrumb, and the job's own excludes that are a plain name or a full path. Counting too little only
+    means one run keeps every old backup — the safe side."""
+    args = []
+    for pat in [".sync", CRUMB_NAME, *RCLONE_BUILTIN_EXCLUDES]:
+        if "/" not in pat:
+            args += ["!", "-name", pat]
+    for ex in excl_list(job.get("excludes", "")):
+        ex = ex.strip().rstrip("/")
+        if ex.startswith("/") and ex not in ("", "/") and any(ex.startswith(s.rstrip("/") + "/") for s in job_sources(job)):
+            args += ["!", "-path", ex, "!", "-path", ex + "/*"]
+        elif ex and "/" not in ex:
+            args += ["!", "-name", ex, "!", "-path", f"*/{ex}/*"]
+    return "SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")"
 
 
 def keep_old_password(p: Path, new: str) -> None:
@@ -13768,6 +13932,7 @@ for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
     [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
 HOLD_PRUNE=0   # (many files gone: no destination removes anything this run — see below)
+{src_empty_skip_bash(job)}
 {src_empty_bash()}
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it
@@ -14860,10 +15025,27 @@ def _kopia_keep(v) -> int:
     return 100000 if n < 0 else n
 
 
+def kopia_rules_per_source(job: dict) -> tuple[list[str], dict[str, list[str]]]:
+    """(rules for every folder, {folder: rules for that one alone}). An exclude that is a full path inside one of the
+    job's folders is a rule for that folder only (as "/rel", Kopia's anchored form); anything else — a name, a glob,
+    an older "/build" saved before full paths — applies to every folder, as it always did."""
+    srcs = [s.rstrip("/") or "/" for s in job_sources(job)]
+    common = [".sync", CRUMB_NAME] + (["*.bm-backup"] if vm_overlay_excluded(job) else [])
+    per: dict[str, list[str]] = {}
+    for ex in excl_list(job.get("excludes", "")):
+        owner = max((s for s in srcs if ex.startswith(s.rstrip("/") + "/")), key=len, default="")
+        if ex.startswith("/") and owner:
+            per.setdefault(owner, []).append("/" + ex[len(owner.rstrip("/")) + 1:].rstrip("/"))
+        else:
+            common.append(ex)
+    return common, per
+
+
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [".sync", CRUMB_NAME] + (["*.bm-backup"] if vm_overlay_excluded(job) else []) + \
-        excl_list(job.get("excludes", ""))   # (a VM's live-backup overlays: in the job that makes them)
+    excludes, per_source = kopia_rules_per_source(job)   # (a VM's live-backup overlays: in the job that makes them)
+    per_case = "".join(f'            "{_bash_dq(s)}"|"{_bash_dq(s)}/") printf "%s\\n" {" ".join(chr(34) + _bash_dq(r) + chr(34) for r in rs)} ;;\n'
+                       for s, rs in per_source.items())
     ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     return f"""
@@ -14936,6 +15118,10 @@ backup_current() {{
         OLD="$LOG_DIR/.{slug}.kopia-ignores.$(printf '%s' "$S" | md5sum | cut -c1-12)"
         NOW=$(mktemp)
         {{ printf '%s\\n' {" ".join(chr(34) + _bash_dq(ex) + chr(34) for ex in excludes) or "''"}
+           # (rules for this one folder: a full path the job leaves out, inside it)
+           case "$S" in
+{per_case}            *) ;;
+           esac
            # (a mount inside this folder: its path from here, special characters escaped as Kopia reads them)
            for M in "${{NETS[@]}}"; do
                [[ "$M" == "${{S%/}}"/* ]] && printf '%s\\n' "${{M#"${{S%/}}"}}" | sed 's/[][*?\\]/\\\\&/g'
@@ -15252,14 +15438,34 @@ backup_current() {{
 """ + _engine_driver("Tar", "archives")
 
 
+def kopia_make_local_folders(job: dict) -> None:
+    """Kopia makes a repository only in a folder that's there: a new local one (main or extra destination — round 6:
+    extras added under 🗂️ Destinations failed every run) is made when the job is saved, while you're here — never by
+    its runs, where a missing folder means an unplugged disk and must stay an error. Only inside a folder that exists,
+    and not in an empty, unmounted folder where disks are usually mounted (a disk that isn't plugged in)."""
+    if job.get("engine") != "kopia":
+        return
+    for r in restic_repos(job):
+        repo = str(r.get("repo") or "")
+        par = os.path.dirname(repo)
+        if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo) or not os.path.isdir(par):
+            continue
+        if re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par):
+            continue
+        with contextlib.suppress(OSError):
+            os.mkdir(repo, 0o700)
+
+
 def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     engine = job["engine"]
     slug = job["name"]
+    kopia_make_local_folders(job)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     log_dir = backup_logs_dir(engine)
     log_dir.mkdir(parents=True, exist_ok=True)
     unit_base = backup_unit_base(engine, slug)
-    body = {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
+    body = src_empty_skip_bash(job) + "\n" + \
+        {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
         label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
@@ -18033,8 +18239,8 @@ def snapshot_rule_text(job: dict) -> str:
 
 def _snapshot_script(job: dict) -> str:
     slug = job["name"]
-    keep = max(1, int(job.get("keep", 24)))
-    days = max(0, int(job.get("max_days", 0) or 0))
+    keep = max(1, _int_or(job.get("keep"), 24))
+    days = max(0, _int_or(job.get("max_days"), 0))
     # Rotation: keep the newest KEEP automatic snapshots, and also drop any older than MAX_DAYS (0 = no age
     # limit). The newest one always survives. "--prune-only" rotates without taking a new snapshot.
     if job["fs"] == "zfs":
@@ -18251,7 +18457,7 @@ set -uo pipefail
 R=({' '.join(q(x) for x in ssh)})
 SRC={q(job['source'])}
 DST={q(job['target'])}
-KEEP={max(2, int(job.get('keep', 7) or 7))}   # (never fewer than 2 — 0 would have removed every snapshot there)
+KEEP={max(2, _int_or(job.get('keep'), 7) or 7)}   # (never fewer than 2 — 0 would have removed every snapshot there)
 NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
 {outbox_bash("replication", job['name'], "Replication")}
 SNAP_MADE=""
@@ -19096,7 +19302,11 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         return under(p, CFG) and not any(under(p, CFG + "/" + d) for d in ("venv", "modules", "official-plugins", "bin"))
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
-        return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (os.path.basename(d) == "v" and (
+        # (or exactly the file THIS computer's rclone uses — RCLONE_CONFIG may give it any name; never any other .conf:
+        # a systemd drop-in is one too)
+        here = os.environ.get("RCLONE_CONFIG", "")
+        return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (bool(here) and under(p, HOME) and
+                os.path.realpath(p) == os.path.realpath(here)) or (os.path.basename(d) == "v" and (
             under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
@@ -19375,7 +19585,17 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
     # your own add-ons come back, but not their approvals: each is shown and asked about again in the app (a changed
     # archive could otherwise bring one that runs as you, approved without asking)
     if [ "$dest" = "$HOME/.config/backupmanager/state.json" ]; then
-        python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.get("local_plugins") and d.update(local_plugins={}); json.dump(d, open(p, "w"), indent=2)' "$src" 2>/dev/null \
+        # (and this computer's own update trust stays — the signing key it trusts, the add-on versions it took — as the
+        # app's restore does: an older archive must never quietly drop the key)
+        python3 -I -c 'import json,os,sys; p,cur=sys.argv[1:3]; d=json.load(open(p)); d.get("local_plugins") and d.update(local_plugins={})
+o={}
+try: o=json.load(open(cur)) if os.path.isfile(cur) else {}
+except Exception: o={}
+o=o if isinstance(o,dict) else {}
+for k in ("update_signer","addon_updates"):
+    d.pop(k,None)
+    if k in o: d[k]=o[k]
+json.dump(d, open(p, "w"), indent=2)' "$src" "$dest" 2>/dev/null \
             || { warn "Couldn't read the saved settings to clear the add-on approvals - state.json left out; set it up again in the app."; continue; }
     fi
     if [ "$dest" = "$HOME/.config/backupmanager/state.json" ] && grep -q '"_secrets_left_out": true' "$src" 2>/dev/null; then
@@ -19619,7 +19839,8 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
 
 
 _URL_QS_SECRET_RE = re.compile(r"(?i)([?&](?:token|access_token|key|api_?key|password|pass|pwd|secret|sig|signature)=)[^&\s#]+")
-_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{0,64}):(\S*)@(?=[^\s@/]+)")
+# (user:password@ — a host:port followed by a path is never one: rest:http://nas:8000/alex@laptop keeps its address)
+_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{0,64}):(?!\d{1,5}(?:/|$|\s))(\S*)@(?=[^\s@/]+)")
 
 
 def _no_password_login(u: str) -> str:
@@ -19691,6 +19912,27 @@ def state_without_secrets(data: bytes) -> bytes:
     return json.dumps(st, indent=2).encode()
 
 
+SHOWN_SECRET_KEY_RE = re.compile(r"(?i)(password|passphrase|secret|token|webhook|api_?key|ntfy_url)(?!_file)")
+
+
+def shown_without_secrets(v):
+    """A copy of a job (or any settings) fit to SHOW: logins out of addresses, a Backrest plan's environment (cloud keys)
+    blanked but for its plain names, and any value whose name says secret blanked (never a password file's path)."""
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            if k == "env" and isinstance(x, dict):
+                out[k] = {e: (y if e in RESTIC_CTX_PLAIN_ENV else "<hidden>") for e, y in x.items()}
+            elif isinstance(k, str) and SHOWN_SECRET_KEY_RE.search(k) and isinstance(x, str) and x:
+                out[k] = "<hidden>"
+            else:
+                out[k] = shown_without_secrets(x)
+        return out
+    if isinstance(v, list):
+        return [shown_without_secrets(x) for x in v]
+    return _no_password_login(v) if isinstance(v, str) else v
+
+
 def cfgbak_keep_local_trust(new: dict, old: dict) -> dict:
     """After restoring settings: this computer's own update trust stays — the signing key it trusts and the add-on
     versions it took (an older backup would otherwise quietly drop the key, or bring back older add-ons)."""
@@ -19730,7 +19972,7 @@ def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
             for r, ro in zip(_job_repo_dicts(job), _job_repo_dicts(o)):
                 if r.get("repo") and ro.get("repo") and _no_password_login(ro["repo"]) == r["repo"]:
                     r["repo"] = ro["repo"]
-    new.update(_put_back_logins({k: v for k, v in new.items() if k not in ("backrest_jobs", "notify")}, old))
+    new.update(_put_back_logins({k: v for k, v in new.items() if k != "backrest_jobs"}, old))
     n_old, n_new = old.get("notify") or {}, new.get("notify")
     if isinstance(n_new, dict) and not n_new.get("ntfy_url") and n_old.get("ntfy_url"):
         n_new["ntfy_url"] = n_old["ntfy_url"]
@@ -20624,7 +20866,9 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         # back an older add-on)
         return under(CONFIG_DIR) and not any(under(CONFIG_DIR / d) for d in CFGBAK_PROGRAM_DIRS)
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
-        return (under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name) or (dest.parent.name == "v" and (
+        # (or exactly the file THIS computer's rclone uses — any name; never any other .conf: a systemd drop-in is one)
+        return (under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name) or (
+            under(HOME) and os.path.realpath(dest) == os.path.realpath(rclone_config_path())) or (dest.parent.name == "v" and (
             under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
                 x.startswith(".") for x in dest.relative_to(HOME).parts))))
     if cat == "units":
@@ -24690,6 +24934,9 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 "else",
                 f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: {st['type']} dump of {name}\"; FAIL=1",
                 "fi", ""]
+        elif st["type"] == "wake" and not re.fullmatch(r"[A-Za-z0-9_.-]{1,253}", str(st.get("host") or "")):
+            # (the editor's own rule, checked where the script is written too: a host is only ever a name — never shell)
+            lines += ["echo \"    FAILED: a Wake-on-LAN step's computer name isn't a plain name - edit the step\"; FAIL=1", ""]
         elif st["type"] == "wake":
             host, port, wait = st["host"], int(st.get("port") or 22), int(st.get("wait") or 180)
             after = st.get("sleep_after") or ""
@@ -25614,6 +25861,7 @@ bm_outbox() {{   # bm_outbox TITLE COLOR DETAIL [ok|fail] [REPORT] — REPORT: a
       '   # (your account only: your main group is shared — no ACLs here: your group, as before, never unread)')}
     mv -f "$F.tmp" "$F.json" || return 1
     find "$BM_OUTBOX" -maxdepth 1 \\( -name '*.json' -o -name '*--20*.txt' \\) -type f -mtime +{OUTBOX_KEEP_DAYS} -delete 2>/dev/null
+    find "$BM_OUTBOX" -maxdepth 1 -name '*.tmp' -type f -mmin +60 -delete 2>/dev/null   # (left by a run killed mid-write)
     return 0
 }}"""
 
@@ -29274,6 +29522,26 @@ def run_health_alerts() -> int:
 
 
 # --- speed limits & run conditions ---
+
+def snap_epoch(s: str) -> float:
+    """A snapshot's time as seconds: WITH its zone (Kopia gives UTC — …Z; restic its own offset); one without a zone is
+    local time. 0 when it can't be read. (Read as local, a UTC time west of UTC made fresh edits look like a bad
+    restore, and east of it a bad restore look like an edit.)"""
+    s = str(s or "").strip()
+    if not s:
+        return 0.0
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?", s)
+    if not m:
+        return 0.0
+    try:
+        z = m.group(3)
+        if not z:
+            return time.mktime(time.strptime(f"{m.group(1)}T{m.group(2)}", "%Y-%m-%dT%H:%M:%S"))
+        z = "+00:00" if z == "Z" else (z if ":" in z else z[:3] + ":" + z[3:])
+        return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}{z}").timestamp()
+    except ValueError:
+        return 0.0
+
 def restic_selinux_skip() -> list[str]:
     """A test restore into a scratch folder under SELinux: restic can't set a file's SELinux label there, and fails
     the whole restore over it (the files came back fine) — so a drill would say ❌ for nothing. Left out (restic 0.17+)."""
@@ -29766,12 +30034,13 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
         return 0, 0, 1
     pick = random.sample(files, min(n_files, len(files)))
     log(f"Testing {len(pick)} random file(s) (of {len(files)} candidates)…")
-    snap_time = 0.0
-    try:
-        snap_time = time.mktime(time.strptime(snap.get("time", "")[:19], "%Y-%m-%dT%H:%M:%S"))
-    except ValueError:
-        pass
+    snap_time = snap_epoch(snap.get("time", ""))
     sudo = bool(ctx.get("sudo"))
+    if sudo and ctx["kind"] != "tar":
+        # (root restoring into a folder your user owns: a link placed there meanwhile makes root write elsewhere —
+        # root's drills use root's own drill script, made when the plan is saved)
+        log("❌ This drill needs root — run it from the plan's own drill (🧪 on the Backrest page), not as your user.")
+        return 0, 0, 1
     ok = changed = bad = 0
     with tempfile.TemporaryDirectory(prefix="bm-drill-") as td:
         os.chmod(td, 0o755 if sudo else 0o700)
@@ -31657,7 +31926,8 @@ def _rule_for(path: str, name: str) -> dict | None:
 def tar_archive_base(names: list[str], sources: list[str], default: str = "/") -> str:
     """The folder a tar archive's paths are relative to. Stored by full path (several folders: home/alex/Photos/…)
     → "/"; one folder stored as <name>/… → the folder that holds it."""
-    tops = {n.lstrip("./").split("/")[0] for n in names if n.strip("./")}
+    # (a leading "./" or "/" goes — never the dot of a hidden folder: .config/x is in ".config", not "config")
+    tops = {t for t in (re.sub(r"^(?:\./|/)+", "", n).split("/")[0] for n in names) if t not in ("", ".")}
     if not tops:
         return default
     full = {s.strip("/").split("/")[0] for s in sources if s.strip("/")}
@@ -31675,8 +31945,9 @@ def exclude_pattern(kind: str, path: str, source: str, name_wide: str = "", tar_
     if name_wide:
         return {"borg": f"*/{name_wide}", "kopia": f"{name_wide}/"}.get(kind, name_wide)
     if kind == "kopia":
-        rel = os.path.relpath(path, source)
-        return "/" + rel if rel != "." else "/"
+        # (the full path: the script turns it into a rule for the ONE folder that holds it — a "/build" rule went to
+        # every folder of the job, and left out ~/Documents/build too)
+        return path if os.path.relpath(path, source) != "." else "/"
     if kind == "tar":
         return os.path.relpath(path, tar_base)
     return path
@@ -35732,7 +36003,7 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # rules THIS job added — without it the next run clears every ignore rule, yours too
     for p in list(Path(log_dir).glob(f".{old}.*")) if Path(log_dir).is_dir() else []:
         rest = p.name[len(old) + 2:]   # (only the records the scripts write — "web" never takes "web.x"'s)
-        if re.fullmatch(r"(files|copied|pruned|skips|kopia-ignores\.[0-9a-f]{12})", rest):
+        if re.fullmatch(r"(files|copied|pruned|skips|(copied|pruned|kopia-ignores)\.[0-9a-f]{12})", rest):
             p.rename(p.with_name(f".{new}.{rest}"))
     kd = CONFIG_DIR / "kopia"
     for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:
@@ -42366,6 +42637,11 @@ class BackupManagerApp(App):
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)
+        if ok and old:
+            # (a destination dropped or changed, or a mode change: those places' kept copies have no run to clear them)
+            gone = set(sync_kept_locations(old)) - set(sync_kept_locations(job))
+            if gone:
+                self.call_from_thread(self._sync_kept_offer, old, "its destination changed", gone)
         if not ok and old and job["id"] not in SYNC_TORN_DOWN:
             # refused before anything changed: the job keeps running the way it did, so it's shown that way too
             job.clear()
@@ -42593,46 +42869,74 @@ class BackupManagerApp(App):
         self.run_worker(work, thread=True, group="sync-preview")
 
     def _sync_kept(self, job: dict) -> None:
-        """🗂 What a two-way sync kept instead of throwing away — and cleaning out the old ones (they're never
-        cleared by themselves)."""
+        """🗂 What a sync kept instead of throwing away — cleared by its script after the job's days; here, all of it
+        can go now (typed "I agree")."""
         self.set_status("⏳ Looking for kept copies…")
 
         def work() -> None:
             folders = sync_kept_folders(job)
-            self.call_from_thread(show, folders)
+            self.call_from_thread(show, folders, sync_kept_size(folders) if folders else "")
 
-        def show(folders: list[dict]) -> None:
+        def show(folders: list[dict], size: str) -> None:
             if not folders:
-                self._result("🗂 Kept copies", True, "Nothing kept for this job — no file was settled the other way "
-                             "and no deletion was moved aside.")
+                self._result("🗂 Kept copies", True, "Nothing kept for this job — no file it deleted or replaced is "
+                             "waiting.")
                 return
-            cutoff = time.time() - 30 * 86400
-            old = [f for f in folders if f["date"] and time.mktime(f["date"]) < cutoff]
-            text = ("Copies this two-way sync kept instead of throwing away (the other version of a file a baseline "
-                    "settled; what an approved deletion moved aside). They're never cleared by themselves:\n\n" +
-                    "\n".join(f"  {f['path']}" for f in folders))
-            if not old:
-                self._show_text("🗂 Kept copies", text + "\n\nNone is older than 30 days.")
-                return
+            kd = sync_keep_days(job)
+            text = ("What this sync deleted or replaced, kept in dated folders "
+                    + (f"for {kd} days — each run clears what's older by itself" if kd else
+                       "— keeping is off for this job: its next run clears them")
+                    + f" (and at once when that disk has less than 10% free). {len(folders)} folder(s), {size}:\n\n"
+                    + "\n".join(f"  {f['path']}" for f in folders))
+            self._confirm(f"🗂 {len(folders)} kept folder(s)", text + "\n\nDelete them all now? What's in them is "
+                          "gone for good.", f"Delete All {len(folders)} Now",
+                          lambda: self._sync_kept_delete(job, folders), variant="error")
+        self.run_worker(work, thread=True, group="sync-kept")
 
-            def clean() -> None:
-                def gone() -> None:
-                    bad = []
-                    for f in old:
-                        if f["path"].startswith("/"):
-                            rc = subprocess.run(["rm", "-rf", "--", f["path"]], capture_output=True).returncode
-                        else:
-                            rc = _run_quiet(["rclone", "purge", f["path"]], timeout=600)[0]
-                        if rc != 0:
-                            bad.append(f["path"])
-                    log_activity("Sync", f"Cleaned {len(old) - len(bad)} kept-copy folder(s) of "
-                                 f"{job.get('label') or job['id']}", ", ".join(bad))
-                    self.call_from_thread(self._result, "🧹 Kept copies", not bad,
-                                          f"Deleted {len(old) - len(bad)} folder(s) older than 30 days." +
-                                          (f"\nCouldn't delete: {', '.join(bad)}" if bad else ""))
-                self.run_worker(gone, thread=True, group="sync-kept")
-            self._confirm(f"🗂 {len(folders)} kept folder(s)", text + f"\n\n{len(old)} of them are older than "
-                          "30 days.", f"Delete the {len(old)} Older Than 30 Days", clean, variant="error")
+    def _sync_kept_delete(self, job: dict, folders: list[dict], then=None) -> None:
+        """Delete the given kept folders of a job (already agreed to), in the background; then() after, if given."""
+        def gone() -> None:
+            bad = []
+            for f in folders:
+                if f["path"].startswith("/"):
+                    p = f["path"]
+                    # (only a real folder named as the script names them — never a link put in its place)
+                    rc = 1 if os.path.islink(p) or ".backupmanager-kept" not in p else \
+                        subprocess.run(["rm", "-rf", "--", p], capture_output=True).returncode
+                else:
+                    rc = _run_quiet(["rclone", "purge", f["path"]], timeout=600)[0]
+                if rc != 0:
+                    bad.append(f["path"])
+            log_activity("Sync", f"Deleted {len(folders) - len(bad)} kept-copy folder(s) of "
+                         f"{job.get('label') or job['id']}", ", ".join(bad))
+            self.call_from_thread(self._result, "🧹 Kept copies", not bad,
+                                  f"Deleted {len(folders) - len(bad)} kept folder(s)." +
+                                  (f"\nCouldn't delete: {', '.join(bad)}" if bad else ""))
+            if then:
+                self.call_from_thread(then)
+        self.run_worker(gone, thread=True, group="sync-kept")
+
+    def _sync_kept_offer(self, job: dict, why: str, only: set[str] | None = None) -> None:
+        """The owner's choice (round 6): a removed job, or one whose destination changed, has no script left to clear
+        its kept copies — offer to delete them (size shown, typed "I agree"); declined: where they are is said."""
+        def work() -> None:
+            folders = [f for f in sync_kept_folders(job) if only is None or f["where"] in only]
+            if folders:
+                self.call_from_thread(ask, folders, sync_kept_size(folders))
+
+        def ask(folders: list[dict], size: str) -> None:
+            where = "\n".join(f"  {f['path']}" for f in folders)
+
+            def declined() -> None:
+                log_activity("Sync", f"Kept copies of {job.get('label') or job['id']} left in place ({why})", where)
+                self._show_text("🗂 Kept copies left in place", "Nothing clears these any more — delete them by hand "
+                                "when you no longer need them:\n\n" + where)
+            self._confirm(f"🗂 Delete this job's kept copies too? ({size})",
+                          f"{why.capitalize()}: no run of it clears its kept copies any more. {len(folders)} dated "
+                          f"folder(s) of files it deleted or replaced, {size}:\n\n{where}\n\nDelete them now? "
+                          "What's in them is gone for good. (No: they stay, and you're told where.)",
+                          f"Delete {len(folders)} Kept Folder(s)", lambda: self._sync_kept_delete(job, folders),
+                          variant="error", on_cancel=declined)
         self.run_worker(work, thread=True, group="sync-kept")
 
     def _sync_hold_apply(self, job: dict) -> None:
@@ -42643,6 +42947,9 @@ class BackupManagerApp(App):
         if not h:
             self._result("Held sync", True, "Nothing is waiting — the last run went through.")
             return
+        # (the job's own keeping — 7/14/30 days, or off — never a number written here)
+        kd = sync_keep_days(job)
+        kept = f"kept {kd} days" if kd else "kept only until the next run (keeping is off for this job)"
         if h["kind"] == "deletes":
             what = (f"{h['n']} files that are no longer in {job['source']} will be DELETED in {h['dest']} "
                     "(more than the mirror's limit, or everything — its source is empty but for its .sync marker: "
@@ -42652,20 +42959,20 @@ class BackupManagerApp(App):
             what = (f"Every file in one side of {job['source']} ⇄ {h['dest']} changed since the last run, so rclone "
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
                     "— open a few files first. If the change is right, approving copies it across once; what's "
-                    "overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
+                    "overwritten on the other side goes into a dated .backupmanager-kept folder, " + kept + ".")
         elif h["kind"] == "manychanged":
             what = (f"{h.get('changed', '?')} of the {h.get('total', '?')} files one side of {job['source']} ⇄ "
                     f"{h['dest']} already had were changed or deleted since its list of the day — more than this sync "
                     "lets through on its own, so it stopped instead of copying that to the other side. Ransomware "
                     "encrypting files looks like this — open a few of them first (the sync's log names the side). If "
                     "the change is right (you reorganised, re-tagged or edited many files), approving copies it across "
-                    "once; what's overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
+                    "once; what's overwritten on the other side goes into a dated .backupmanager-kept folder, " + kept + ".")
         elif h["kind"] == "join":
             what = (f"A two-way baseline of {job['source']} and {h['dest']} (its first sync, or one rebuilt after its "
                     "saved state was lost) found files that differ on the two sides (their names are in the sync's log). Nobody can tell from here which copy is the right one — "
                     "an old copy brought over from a USB stick has a fresh file time. Approving keeps the NEWER copy of "
-                    "each (by file time) and puts the other aside in a dated .backupmanager-kept folder beside it, kept "
-                    "30 days. Check the listed files first; not sure? copy the right versions into one side by hand, "
+                    "each (by file time) and puts the other aside in a dated .backupmanager-kept folder beside it, "
+                    + (f"kept {kd} days" if kd else "kept until the next run") + ". Check the listed files first; not sure? copy the right versions into one side by hand, "
                     "then approve.")
         else:
             what = ("Many files were deleted (or a big folder renamed) on one side. Approving copies that to the other "
@@ -44067,12 +44374,14 @@ class BackupManagerApp(App):
         return False
 
     def _confirm(self, title: str, body: str, confirm_label: str, on_yes, variant: str = "error",
-                 footer: str | None = None) -> None:
+                 footer: str | None = None, on_cancel=None) -> None:
         """Red (variant 'error') = can lose data: the "I agree" window (footer = what's lost / that it's restorable).
-        Others: a plain yes / cancel."""
+        Others: a plain yes / cancel. on_cancel: run when it's declined."""
         def run(ok) -> None:          # never hand Textual an awaitable (e.g. a dismiss) to await in a callback
             if ok:
                 on_yes()
+            elif on_cancel:
+                on_cancel()
         if variant == "error":
             self.push_screen(AgreeModal(title, body, confirm_label, footer), run)
             return
@@ -44191,6 +44500,7 @@ class BackupManagerApp(App):
         self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
         if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists():
             install_job_script_copy()   # the timers run this copy; keep it current with the running version
+        install_alert_helper()   # (written only when missing or different: never from an archive — round 6)
         self.discovery_results: list[dict] = []
         self._disc_progress: dict = {}
         self._disc_cancel: threading.Event | None = None
@@ -44793,6 +45103,12 @@ class BackupManagerApp(App):
         self.call_from_thread(self._cfgbak_restored, rep, cats, note)
 
     def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
+        # (the programs the timers run — bm-alert.py, backupmanager.py's copy — are never taken from an archive:
+        # written now from this running version, so restored jobs send their alerts at once)
+        install_alert_helper()
+        if self.state.get("cfgbak_jobs") or self.state.get("monitors") or any(
+                self.state.get(k) for k in ("restic_jobs", "backup_jobs", "backrest_jobs", "syncs")):
+            install_job_script_copy()
         if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
             self.state = cfgbak_keep_local_trust(cfgbak_keep_secrets(load_state(), self.state), self.state)
             save_state(self.state)
@@ -45869,10 +46185,12 @@ class BackupManagerApp(App):
                 self.restart_log_stream()
             self.set_status(f"Removed sync job {job['id']}" + (f" ({'; '.join(notes)})" if notes else "")
                             + ". The .sync markers and your files were left alone.")
+            self._sync_kept_offer(job, "the job was removed")
 
         self._confirm("Remove sync job?", f"Remove [bold]{job.get('label') or job['id']}[/bold]\n"
                       f"{job['source']} → {job['dest']}\n\nIts script, service and cron entry are "
-                      "removed. No files are deleted on either side.", "Remove", go, footer=AGREE_RESTORABLE)
+                      "removed. No files are deleted on either side (if it kept copies of files it deleted or replaced, "
+                      "you're asked about those next).", "Remove", go, footer=AGREE_RESTORABLE)
 
     def _rsync_preview(self, job: dict) -> None:
         # (the job's own leave-alones, from the same list its run uses — never "would be deleted" for what the run
@@ -46431,7 +46749,9 @@ class BackupManagerApp(App):
                 def go(_v: dict) -> None:
                     if not self._prime_sudo():
                         return
-                    steps = [["sudo", "wipefs", "-a", d["path"]],
+                    # (the same-drive check right before the erase — a drive swapped while the password was typed is
+                    # never the one erased; its partitions' old records go too)
+                    steps = [*wipe_all_steps(d),
                              ["sudo", "zpool", "replace", name, old.split("|")[0], d["stable"]]]
                     ok = self._run_terminal_steps(steps, f"Replacing a disk of '{name}': ZFS copies the data onto "
                                                          f"{d['stable'].rsplit('/', 1)[-1]} from the other disks.")
@@ -48592,16 +48912,27 @@ class BackupManagerApp(App):
                 if draft_cb:   # not saved yet: test a temporary copy
                     cli = ("docker" if shutil.which("docker") else "podman") if kind == "backrest" else \
                         (container_cli_plain() or "docker")
+                    text = pre_hook_script(steps, cli)
                     fd, tmp = tempfile.mkstemp(prefix="bm-presteps-", suffix=".sh")
                     with os.fdopen(fd, "w") as fh:
-                        fh.write(pre_hook_script(steps, cli))
+                        fh.write(text)
                     os.chmod(tmp, 0o700)
                     hook = Path(tmp)
+                    want = hashlib.sha256(text.encode()).hexdigest()
                 else:
                     install_pre_hook(kind, job)
                     hook = pre_hook_path(kind, job)
-                cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "bash", str(hook)] if kind == "backrest" else \
-                    ["bash", str(hook)]
+                    want = ""
+                if kind == "backrest" and want:
+                    # (root never runs a file you could change: root copies it into its own place, checks it's exactly
+                    # what the app wrote, and runs that copy)
+                    cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "sh", "-c",
+                           'T=$(mktemp) && trap \'rm -f "$T"\' EXIT && cat -- "$1" > "$T" && '
+                           'echo "$2  $T" | sha256sum -c --quiet - && bash "$T"', "sh", str(hook), want]
+                elif kind == "backrest":
+                    cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "bash", str(hook)]
+                else:
+                    cmd = ["bash", str(hook)]
                 self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, {**os.environ, "BM_PRESTEP_TEST": "1"})
 
         self.push_screen(ActionMenuModal(items, None, title), go)
@@ -50563,8 +50894,10 @@ class BackupManagerApp(App):
 
     # ----- ♻ restore a whole compose stack -----
     def _stack_restore(self, s: dict, cli: list[str], compose: list[str]) -> None:
-        sdir = os.path.realpath(os.path.expanduser(s.get("dir") or ""))
-        if not sdir or not compose:
+        # (checked BEFORE realpath: realpath("") is the folder the app runs in — usually your whole home)
+        raw = os.path.expanduser(str(s.get("dir") or "").strip())
+        sdir = os.path.realpath(raw) if raw.startswith("/") else ""
+        if not sdir or sdir == "/" or not compose:
             self._result("♻ Restore the stack", False, "This stack's folder isn't known, so it can't be restored here.")
             return
         # (a stack that's down or was removed has no containers to look at: its compose files still say which
@@ -50965,7 +51298,7 @@ class BackupManagerApp(App):
                    "Backrest's own settings). Keep the old one working unless Backrest no longer runs this plan — "
                    "or change it in Backrest too (Repositories › edit) afterwards.[/yellow]") if kind == "backrest" else ""
         fields = [
-            {"kind": "note", "value": f"[bold]{repo}[/bold]\nThe new password is added and tested first; only then is "
+            {"kind": "note", "value": f"[bold]{_no_login(repo)}[/bold]\nThe new password is added and tested first; only then is "
                                       "the old one removed and the password file updated (the old file is kept, "
                                       "private, as a dated copy). No backup is touched." + br_note},
             {"kind": "select", "id": "how", "label": "New password:", "value": "gen",
@@ -51093,30 +51426,35 @@ class BackupManagerApp(App):
                       for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == pf
                       and r2["repo"] != r["repo"]]
             target = pf
+            fd2 = None
             if shared:   # another repository uses the same file with the old password: give this one its own file
-                target = str(Path(pf).with_name(f"{job['name']}-{idx}.pass"))
+                # (a NEW file, never one that exists — another job's password file is never overwritten)
+                fd2, target = new_secret_file(Path(pf).parent, f"{job['name']}-{idx}", ".pass")
                 if idx == 1:
                     job["password_file"] = target
                 else:
                     job["extra_repos"][idx - 2]["password_file"] = target
                 save_state(self.state)
                 self._regenerate_job(kind, job)
-            if os.path.exists(target):
-                keep = f"{target}.old-{time.strftime('%Y%m%d-%H%M%S')}"
-                shutil.copy2(target, keep)
-                os.chmod(keep, 0o600)
-            fd2 = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            if fd2 is None:
+                if os.path.exists(target):
+                    keep = f"{target}.old-{time.strftime('%Y%m%d-%H%M%S')}"
+                    shutil.copy2(target, keep)
+                    os.chmod(keep, 0o600)
+                fd2 = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd2, "w") as fh:
                 fh.write(new + "\n")
             log.append(f"✅ password file updated: {target}" + (f" (its own now — {', '.join(shared)} keep(s) {pf})"
                                                                 if shared else ""))
+            # (every other job on this repository gets the new password BEFORE the old key goes — B7's order for
+            # them too: one that couldn't be updated still opens it with the old one)
+            log += self._also_new_password(kind, r["repo"], new, {pf, target})
             for c2, old2 in drop_old:
                 remove_old(c2, old2)
-            log += self._also_new_password(kind, r["repo"], new, {pf, target})
             log_activity("Security", f"Password changed for {_no_login(r['repo'])} ({job_title(kind, job)})")
-            done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or paper) — "
-                        "the old one no longer opens this repository.\n" if show else
-                        f"{r['repo']} now uses your new password.\n") +
+            done(True, (f"New password for {_no_login(r['repo'])}:\n\n    {new}\n\nSave it NOW (password manager or "
+                        "paper) — the old one no longer opens this repository.\n" if show else
+                        f"{_no_login(r['repo'])} now uses your new password.\n") +
                  "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one.")
         except Exception as e:  # noqa: BLE001
             # (the repository already takes the new password but the job's file may not have it: it's shown, or
@@ -53376,7 +53714,7 @@ class BackupManagerApp(App):
             if not m:
                 return True
             if bid == "btn-trash-show":
-                ent = json.dumps(m.get("entry"), indent=2, default=str)
+                ent = json.dumps(shown_without_secrets(m.get("entry")), indent=2, default=str)   # (no keys or logins)
                 files = "\n".join(f"  {'🔒 ' if f.get('root') else ''}{f['path']}" for f in m.get("files", []))
                 units = "\n".join(f"  {u['name']} ({u['scope']}, {'enabled' if u.get('enabled') else 'not enabled'})"
                                   for u in m.get("units", []))
@@ -54907,8 +55245,9 @@ class BackupManagerApp(App):
             on = run_systemctl_system_active(f"{base}.timer")
             rc, out = _run_quiet(["sudo", "-n", "systemctl", "disable" if on else "enable", "--now", f"{base}.timer"],
                                  timeout=30)
-            job["timer_enabled"] = not on
-            save_state(self.state)
+            if rc == 0:   # (saved only when systemd did it — the setting never says the opposite of what runs)
+                job["timer_enabled"] = not on
+                save_state(self.state)
             self.refresh_backrest_page()
             self.set_status((f"⏸ Timer off for {job['plan_id']}." if on else f"▶ Timer on for {job['plan_id']}.")
                             if rc == 0 else f"❌ {out.strip()[-200:]}")
@@ -58682,18 +59021,7 @@ class BackupManagerApp(App):
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
         self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
         self.state["backup_jobs"].append(job)
-        # (kopia makes a repository only in a folder that's there: a new local one is made now, while you're here
-        # — never by its runs, where a missing folder means an unplugged disk and must stay an error. Only inside a
-        # folder that exists: a whole missing path is likely a disk that isn't plugged in.)
-        par = os.path.dirname(repo)
-        if engine == "kopia" and repo.startswith("/") and not os.path.exists(repo) and os.path.isdir(par) and \
-                not (re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par)):
-            # (an empty folder where disks are usually mounted, that isn't mounted: likely a disk not plugged in)
-            try:
-                os.mkdir(repo, 0o700)
-            except OSError:
-                pass
-        save_state(self.state)
+        save_state(self.state)   # (a new local kopia folder: made by generate_engine_backup_files, for every destination)
         ok, msg = generate_engine_backup_files(job, self.state)
         self.refresh_all()
         if self.selected_log_unit == "ALL" and self.log_streaming:
@@ -63688,8 +64016,10 @@ class BackupManagerApp(App):
             text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch, bases)
             SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
             path = SCRIPTS_DIR / f"restore-vm-{sanitize_slug(r['name']) or 'vm'}.sh"
-            path.write_text(text)
-            path.chmod(0o700)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o700)   # (private from the start:
+            os.fchmod(fd, 0o700)                                                                # its repository login)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(text)
             log_activity("VM restore script", f"{r['name']} from {job_title(p['kind'], p['job'])}", str(path))
             how = "" if fetch else ("\n\nFirst restore these from the job into " + into + " (keep full paths — "
                                     "♻️ Restore on the job, into that folder):\n" + "\n".join(

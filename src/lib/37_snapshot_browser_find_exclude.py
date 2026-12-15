@@ -431,7 +431,8 @@ def _rule_for(path: str, name: str) -> dict | None:
 def tar_archive_base(names: list[str], sources: list[str], default: str = "/") -> str:
     """The folder a tar archive's paths are relative to. Stored by full path (several folders: home/alex/Photos/…)
     → "/"; one folder stored as <name>/… → the folder that holds it."""
-    tops = {n.lstrip("./").split("/")[0] for n in names if n.strip("./")}
+    # (a leading "./" or "/" goes — never the dot of a hidden folder: .config/x is in ".config", not "config")
+    tops = {t for t in (re.sub(r"^(?:\./|/)+", "", n).split("/")[0] for n in names) if t not in ("", ".")}
     if not tops:
         return default
     full = {s.strip("/").split("/")[0] for s in sources if s.strip("/")}
@@ -449,8 +450,9 @@ def exclude_pattern(kind: str, path: str, source: str, name_wide: str = "", tar_
     if name_wide:
         return {"borg": f"*/{name_wide}", "kopia": f"{name_wide}/"}.get(kind, name_wide)
     if kind == "kopia":
-        rel = os.path.relpath(path, source)
-        return "/" + rel if rel != "." else "/"
+        # (the full path: the script turns it into a rule for the ONE folder that holds it — a "/build" rule went to
+        # every folder of the job, and left out ~/Documents/build too)
+        return path if os.path.relpath(path, source) != "." else "/"
     if kind == "tar":
         return os.path.relpath(path, tar_base)
     return path

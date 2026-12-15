@@ -140,6 +140,17 @@ def addon_index(module_texts: dict[str, str], index_src: str) -> tuple[str, str,
     file_id = {f: i for i, f in ids.items()}
     new_core = old.get("core") != ver
     problems = []
+    # (each add-on as the LAST RELEASE pinned it — before this build re-pins them: what changed since then is compared
+    # with this, never with the last commit (round 6: add-ons changed between releases kept an old core_min, and the
+    # release build saw "unchanged since HEAD" — older apps would have taken add-ons that need the new one))
+    # (read from the last COMMIT's piece: a second build before the commit — the routine — sees this build's re-pinned
+    # piece in src/, and would put core_min back)
+    pinned = index_src
+    if new_core:
+        r = subprocess.run(["git", "show", f"HEAD:src/{INDEX_PIECE}"], cwd=ROOT, capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout:
+            pinned = r.stdout
+    released_sha = dict(re.findall(r'"file": "([A-Za-z0-9_.-]+\.py)",\s*"sha256": "([0-9a-f]{64})"', pinned))
     if new_core:     # (a new app version: it pins every add-on as it is now, and their versions)
         index_src = fix_fingerprints(index_src, module_texts)
         base = {i: int(vers.get(i, {}).get("version", 1)) for i in ids}
@@ -162,7 +173,7 @@ def addon_index(module_texts: dict[str, str], index_src: str) -> tuple[str, str,
         core_min = str(v.get("core_min", ver))
         # (changed in the same build as a new app version: it may use what's new in the app — never offered to an
         # older one. The review of .254: a stale core_min crashed older apps with a NameError)
-        if new_core and prev and prev.get("sha256") != sha:
+        if new_core and released_sha.get(file) and released_sha[file] != sha:
             core_min = ver
         entries[file] = {"id": mid, "version": version, "sha256": sha, "core_min": core_min,
                          "notes": str(v.get("notes", ""))}

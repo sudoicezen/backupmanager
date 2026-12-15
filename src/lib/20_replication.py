@@ -28,7 +28,7 @@ set -uo pipefail
 R=({' '.join(q(x) for x in ssh)})
 SRC={q(job['source'])}
 DST={q(job['target'])}
-KEEP={max(2, int(job.get('keep', 7) or 7))}   # (never fewer than 2 — 0 would have removed every snapshot there)
+KEEP={max(2, _int_or(job.get('keep'), 7) or 7)}   # (never fewer than 2 — 0 would have removed every snapshot there)
 NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
 {outbox_bash("replication", job['name'], "Replication")}
 SNAP_MADE=""

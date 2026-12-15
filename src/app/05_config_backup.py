@@ -465,6 +465,12 @@
         self.call_from_thread(self._cfgbak_restored, rep, cats, note)
 
     def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
+        # (the programs the timers run — bm-alert.py, backupmanager.py's copy — are never taken from an archive:
+        # written now from this running version, so restored jobs send their alerts at once)
+        install_alert_helper()
+        if self.state.get("cfgbak_jobs") or self.state.get("monitors") or any(
+                self.state.get(k) for k in ("restic_jobs", "backup_jobs", "backrest_jobs", "syncs")):
+            install_job_script_copy()
         if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
             self.state = cfgbak_keep_local_trust(cfgbak_keep_secrets(load_state(), self.state), self.state)
             save_state(self.state)

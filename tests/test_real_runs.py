@@ -2660,6 +2660,39 @@ def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
     assert json.loads(pol.stdout)["retention"]["keepLatest"] == 1, pol.stdout[:400]
 
 
+def test_kopia_exclude_of_one_folder_leaves_the_others_whole(home):
+    """Round 6: an exclude for ~/Projects/build was a "/build" rule on EVERY folder of the job — ~/Documents/build went
+    missing from every backup, unsaid. A full path is a rule for the one folder that holds it."""
+    if not shutil.which("kopia"):
+        pytest.skip("kopia isn't installed")
+    import json
+    tmp_path, _src, pw = home
+    docs, proj = tmp_path / "Documents", tmp_path / "Projects"
+    for d in (docs, proj):
+        (d / "build").mkdir(parents=True)
+        (d / "build" / "f.txt").write_text("x\n")
+        (d / "top.txt").write_text("t\n")
+        assert BM.ensure_sync_marker(str(d))[0]
+    repo = tmp_path / "kopia-excl"
+    repo.mkdir()
+    job = {**_job(tmp_path, docs, pw, repo=str(repo), engine="kopia"), "name": "kexcl",
+           "sources": [str(docs), str(proj)],
+           "excludes": BM.exclude_pattern("kopia", str(proj / "build"), str(proj))}
+    st = {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []}
+    BM.generate_engine_backup_files(job, st)
+    _run(next(BM.SCRIPTS_DIR.glob("kopia-backup-kexcl*.sh")))
+    env = {**os.environ, "KOPIA_CONFIG_PATH": str(BM.kopia_config_path(job, str(repo))),
+           "KOPIA_PASSWORD": pw.read_text().strip(), "KOPIA_CHECK_FOR_UPDATES": "false"}
+
+    def files(folder) -> set[str]:
+        snap = json.loads(subprocess.run(["kopia", "snapshot", "list", str(folder), "--json"], env=env,
+                                         capture_output=True, text=True, timeout=120).stdout)[-1]
+        r = subprocess.run(["kopia", "ls", "-r", snap["id"]], env=env, capture_output=True, text=True, timeout=120)
+        return {ln.strip().rstrip("/").split("/", 1)[-1] for ln in r.stdout.splitlines()}   # (without the root id)
+    assert "build/f.txt" in files(docs), "Documents/build was left out by Projects' exclude"
+    assert "build/f.txt" not in files(proj) and "top.txt" in files(proj)
+
+
 def test_mirror_into_a_folder_whose_name_has_a_comma(tmp_path):
     """#5 of the review of 2026-12-15: Path 2 named 'Photos, 2024' is one place — the mirror copies there, and nothing
     is made in a folder called 'Photos' or ' 2024'."""

@@ -282,8 +282,9 @@
             on = run_systemctl_system_active(f"{base}.timer")
             rc, out = _run_quiet(["sudo", "-n", "systemctl", "disable" if on else "enable", "--now", f"{base}.timer"],
                                  timeout=30)
-            job["timer_enabled"] = not on
-            save_state(self.state)
+            if rc == 0:   # (saved only when systemd did it — the setting never says the opposite of what runs)
+                job["timer_enabled"] = not on
+                save_state(self.state)
             self.refresh_backrest_page()
             self.set_status((f"⏸ Timer off for {job['plan_id']}." if on else f"▶ Timer on for {job['plan_id']}.")
                             if rc == 0 else f"❌ {out.strip()[-200:]}")

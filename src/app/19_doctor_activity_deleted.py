@@ -927,7 +927,7 @@
             if not m:
                 return True
             if bid == "btn-trash-show":
-                ent = json.dumps(m.get("entry"), indent=2, default=str)
+                ent = json.dumps(shown_without_secrets(m.get("entry")), indent=2, default=str)   # (no keys or logins)
                 files = "\n".join(f"  {'🔒 ' if f.get('root') else ''}{f['path']}" for f in m.get("files", []))
                 units = "\n".join(f"  {u['name']} ({u['scope']}, {'enabled' if u.get('enabled') else 'not enabled'})"
                                   for u in m.get("units", []))

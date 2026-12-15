@@ -297,16 +297,27 @@
                 if draft_cb:   # not saved yet: test a temporary copy
                     cli = ("docker" if shutil.which("docker") else "podman") if kind == "backrest" else \
                         (container_cli_plain() or "docker")
+                    text = pre_hook_script(steps, cli)
                     fd, tmp = tempfile.mkstemp(prefix="bm-presteps-", suffix=".sh")
                     with os.fdopen(fd, "w") as fh:
-                        fh.write(pre_hook_script(steps, cli))
+                        fh.write(text)
                     os.chmod(tmp, 0o700)
                     hook = Path(tmp)
+                    want = hashlib.sha256(text.encode()).hexdigest()
                 else:
                     install_pre_hook(kind, job)
                     hook = pre_hook_path(kind, job)
-                cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "bash", str(hook)] if kind == "backrest" else \
-                    ["bash", str(hook)]
+                    want = ""
+                if kind == "backrest" and want:
+                    # (root never runs a file you could change: root copies it into its own place, checks it's exactly
+                    # what the app wrote, and runs that copy)
+                    cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "sh", "-c",
+                           'T=$(mktemp) && trap \'rm -f "$T"\' EXIT && cat -- "$1" > "$T" && '
+                           'echo "$2  $T" | sha256sum -c --quiet - && bash "$T"', "sh", str(hook), want]
+                elif kind == "backrest":
+                    cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "bash", str(hook)]
+                else:
+                    cmd = ["bash", str(hook)]
                 self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, {**os.environ, "BM_PRESTEP_TEST": "1"})
 
         self.push_screen(ActionMenuModal(items, None, title), go)

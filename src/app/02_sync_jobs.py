@@ -346,6 +346,11 @@
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)
+        if ok and old:
+            # (a destination dropped or changed, or a mode change: those places' kept copies have no run to clear them)
+            gone = set(sync_kept_locations(old)) - set(sync_kept_locations(job))
+            if gone:
+                self.call_from_thread(self._sync_kept_offer, old, "its destination changed", gone)
         if not ok and old and job["id"] not in SYNC_TORN_DOWN:
             # refused before anything changed: the job keeps running the way it did, so it's shown that way too
             job.clear()
@@ -573,46 +578,74 @@
         self.run_worker(work, thread=True, group="sync-preview")
 
     def _sync_kept(self, job: dict) -> None:
-        """🗂 What a two-way sync kept instead of throwing away — and cleaning out the old ones (they're never
-        cleared by themselves)."""
+        """🗂 What a sync kept instead of throwing away — cleared by its script after the job's days; here, all of it
+        can go now (typed "I agree")."""
         self.set_status("⏳ Looking for kept copies…")
 
         def work() -> None:
             folders = sync_kept_folders(job)
-            self.call_from_thread(show, folders)
+            self.call_from_thread(show, folders, sync_kept_size(folders) if folders else "")
 
-        def show(folders: list[dict]) -> None:
+        def show(folders: list[dict], size: str) -> None:
             if not folders:
-                self._result("🗂 Kept copies", True, "Nothing kept for this job — no file was settled the other way "
-                             "and no deletion was moved aside.")
+                self._result("🗂 Kept copies", True, "Nothing kept for this job — no file it deleted or replaced is "
+                             "waiting.")
                 return
-            cutoff = time.time() - 30 * 86400
-            old = [f for f in folders if f["date"] and time.mktime(f["date"]) < cutoff]
-            text = ("Copies this two-way sync kept instead of throwing away (the other version of a file a baseline "
-                    "settled; what an approved deletion moved aside). They're never cleared by themselves:\n\n" +
-                    "\n".join(f"  {f['path']}" for f in folders))
-            if not old:
-                self._show_text("🗂 Kept copies", text + "\n\nNone is older than 30 days.")
-                return
+            kd = sync_keep_days(job)
+            text = ("What this sync deleted or replaced, kept in dated folders "
+                    + (f"for {kd} days — each run clears what's older by itself" if kd else
+                       "— keeping is off for this job: its next run clears them")
+                    + f" (and at once when that disk has less than 10% free). {len(folders)} folder(s), {size}:\n\n"
+                    + "\n".join(f"  {f['path']}" for f in folders))
+            self._confirm(f"🗂 {len(folders)} kept folder(s)", text + "\n\nDelete them all now? What's in them is "
+                          "gone for good.", f"Delete All {len(folders)} Now",
+                          lambda: self._sync_kept_delete(job, folders), variant="error")
+        self.run_worker(work, thread=True, group="sync-kept")
 
-            def clean() -> None:
-                def gone() -> None:
-                    bad = []
-                    for f in old:
-                        if f["path"].startswith("/"):
-                            rc = subprocess.run(["rm", "-rf", "--", f["path"]], capture_output=True).returncode
-                        else:
-                            rc = _run_quiet(["rclone", "purge", f["path"]], timeout=600)[0]
-                        if rc != 0:
-                            bad.append(f["path"])
-                    log_activity("Sync", f"Cleaned {len(old) - len(bad)} kept-copy folder(s) of "
-                                 f"{job.get('label') or job['id']}", ", ".join(bad))
-                    self.call_from_thread(self._result, "🧹 Kept copies", not bad,
-                                          f"Deleted {len(old) - len(bad)} folder(s) older than 30 days." +
-                                          (f"\nCouldn't delete: {', '.join(bad)}" if bad else ""))
-                self.run_worker(gone, thread=True, group="sync-kept")
-            self._confirm(f"🗂 {len(folders)} kept folder(s)", text + f"\n\n{len(old)} of them are older than "
-                          "30 days.", f"Delete the {len(old)} Older Than 30 Days", clean, variant="error")
+    def _sync_kept_delete(self, job: dict, folders: list[dict], then=None) -> None:
+        """Delete the given kept folders of a job (already agreed to), in the background; then() after, if given."""
+        def gone() -> None:
+            bad = []
+            for f in folders:
+                if f["path"].startswith("/"):
+                    p = f["path"]
+                    # (only a real folder named as the script names them — never a link put in its place)
+                    rc = 1 if os.path.islink(p) or ".backupmanager-kept" not in p else \
+                        subprocess.run(["rm", "-rf", "--", p], capture_output=True).returncode
+                else:
+                    rc = _run_quiet(["rclone", "purge", f["path"]], timeout=600)[0]
+                if rc != 0:
+                    bad.append(f["path"])
+            log_activity("Sync", f"Deleted {len(folders) - len(bad)} kept-copy folder(s) of "
+                         f"{job.get('label') or job['id']}", ", ".join(bad))
+            self.call_from_thread(self._result, "🧹 Kept copies", not bad,
+                                  f"Deleted {len(folders) - len(bad)} kept folder(s)." +
+                                  (f"\nCouldn't delete: {', '.join(bad)}" if bad else ""))
+            if then:
+                self.call_from_thread(then)
+        self.run_worker(gone, thread=True, group="sync-kept")
+
+    def _sync_kept_offer(self, job: dict, why: str, only: set[str] | None = None) -> None:
+        """The owner's choice (round 6): a removed job, or one whose destination changed, has no script left to clear
+        its kept copies — offer to delete them (size shown, typed "I agree"); declined: where they are is said."""
+        def work() -> None:
+            folders = [f for f in sync_kept_folders(job) if only is None or f["where"] in only]
+            if folders:
+                self.call_from_thread(ask, folders, sync_kept_size(folders))
+
+        def ask(folders: list[dict], size: str) -> None:
+            where = "\n".join(f"  {f['path']}" for f in folders)
+
+            def declined() -> None:
+                log_activity("Sync", f"Kept copies of {job.get('label') or job['id']} left in place ({why})", where)
+                self._show_text("🗂 Kept copies left in place", "Nothing clears these any more — delete them by hand "
+                                "when you no longer need them:\n\n" + where)
+            self._confirm(f"🗂 Delete this job's kept copies too? ({size})",
+                          f"{why.capitalize()}: no run of it clears its kept copies any more. {len(folders)} dated "
+                          f"folder(s) of files it deleted or replaced, {size}:\n\n{where}\n\nDelete them now? "
+                          "What's in them is gone for good. (No: they stay, and you're told where.)",
+                          f"Delete {len(folders)} Kept Folder(s)", lambda: self._sync_kept_delete(job, folders),
+                          variant="error", on_cancel=declined)
         self.run_worker(work, thread=True, group="sync-kept")
 
     def _sync_hold_apply(self, job: dict) -> None:
@@ -623,6 +656,9 @@
         if not h:
             self._result("Held sync", True, "Nothing is waiting — the last run went through.")
             return
+        # (the job's own keeping — 7/14/30 days, or off — never a number written here)
+        kd = sync_keep_days(job)
+        kept = f"kept {kd} days" if kd else "kept only until the next run (keeping is off for this job)"
         if h["kind"] == "deletes":
             what = (f"{h['n']} files that are no longer in {job['source']} will be DELETED in {h['dest']} "
                     "(more than the mirror's limit, or everything — its source is empty but for its .sync marker: "
@@ -632,20 +668,20 @@
             what = (f"Every file in one side of {job['source']} ⇄ {h['dest']} changed since the last run, so rclone "
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
                     "— open a few files first. If the change is right, approving copies it across once; what's "
-                    "overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
+                    "overwritten on the other side goes into a dated .backupmanager-kept folder, " + kept + ".")
         elif h["kind"] == "manychanged":
             what = (f"{h.get('changed', '?')} of the {h.get('total', '?')} files one side of {job['source']} ⇄ "
                     f"{h['dest']} already had were changed or deleted since its list of the day — more than this sync "
                     "lets through on its own, so it stopped instead of copying that to the other side. Ransomware "
                     "encrypting files looks like this — open a few of them first (the sync's log names the side). If "
                     "the change is right (you reorganised, re-tagged or edited many files), approving copies it across "
-                    "once; what's overwritten on the other side is kept in a dated .backupmanager-kept folder (30 days).")
+                    "once; what's overwritten on the other side goes into a dated .backupmanager-kept folder, " + kept + ".")
         elif h["kind"] == "join":
             what = (f"A two-way baseline of {job['source']} and {h['dest']} (its first sync, or one rebuilt after its "
                     "saved state was lost) found files that differ on the two sides (their names are in the sync's log). Nobody can tell from here which copy is the right one — "
                     "an old copy brought over from a USB stick has a fresh file time. Approving keeps the NEWER copy of "
-                    "each (by file time) and puts the other aside in a dated .backupmanager-kept folder beside it, kept "
-                    "30 days. Check the listed files first; not sure? copy the right versions into one side by hand, "
+                    "each (by file time) and puts the other aside in a dated .backupmanager-kept folder beside it, "
+                    + (f"kept {kd} days" if kd else "kept until the next run") + ". Check the listed files first; not sure? copy the right versions into one side by hand, "
                     "then approve.")
         else:
             what = ("Many files were deleted (or a big folder renamed) on one side. Approving copies that to the other "

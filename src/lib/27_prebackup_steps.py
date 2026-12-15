@@ -437,6 +437,9 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 "else",
                 f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: {st['type']} dump of {name}\"; FAIL=1",
                 "fi", ""]
+        elif st["type"] == "wake" and not re.fullmatch(r"[A-Za-z0-9_.-]{1,253}", str(st.get("host") or "")):
+            # (the editor's own rule, checked where the script is written too: a host is only ever a name — never shell)
+            lines += ["echo \"    FAILED: a Wake-on-LAN step's computer name isn't a plain name - edit the step\"; FAIL=1", ""]
         elif st["type"] == "wake":
             host, port, wait = st["host"], int(st.get("port") or 22), int(st.get("wait") or 180)
             after = st.get("sleep_after") or ""

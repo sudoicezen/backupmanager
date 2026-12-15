@@ -31,6 +31,7 @@ def find_backrest_containers() -> tuple[list[dict], str]:
                       for m in info.get("Mounts", []) if m.get("Source") and m.get("Destination")]
             env = dict(e.split("=", 1) for e in (info.get("Config") or {}).get("Env") or [] if "=" in e)
             found.append({"id": f[0], "name": f[1], "image": f[2], "status": f[3] if len(f) > 3 else "",
+                          "running": len(f) > 3 and f[3].startswith("Up"),
                           "mounts": mounts, "env": env, "cli": cli})
     return found, ""
 
@@ -138,7 +139,7 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     """Everything needed to migrate one plan, with problems listed."""
     repo = next((r for r in cfg.get("repos", []) if r.get("id") == plan.get("repo")), {}) or {}
     problems: list[str] = []
-    env = dict(e.split("=", 1) for e in repo.get("env", []) if "=" in e)
+    env = dict(e.split("=", 1) for e in (repo.get("env") or []) if isinstance(e, str) and "=" in e)
     password = repo.get("password", "") or env.pop("RESTIC_PASSWORD", "")
     pass_file_host = ""
     if not password and env.get("RESTIC_PASSWORD_FILE"):
@@ -555,15 +556,16 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             def work_() -> None:
                 found, _err = find_backrest_containers()
                 real = os.path.realpath(f)
-                match = None
+                # (the container whose mount holds config.json most closely — a running one first: an old stopped
+                # Backrest, or one mounting / or a whole home, would bring the wrong mappings)
+                match, best = None, None
                 for c in found:
                     for m in c["mounts"]:
                         h = os.path.realpath(m["host"])
                         if real == h or real.startswith(h.rstrip("/") + "/"):
-                            match = c
-                            break
-                    if match:
-                        break
+                            score = (bool(c.get("running")), len(h))
+                            if best is None or score > best:
+                                match, best = c, score
                 self.call_from_thread(self._br_file_mappings, f, match)
 
             self.run_worker(work_, thread=True, group="backrest")
@@ -578,8 +580,13 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         text, _e = read_root_file(cfg_path)
         cfg, _e = load_backrest_config(text)
         needed: list[str] = []
-        for pl in cfg.get("plans", []):
-            for x in pl.get("paths", []):
+        for pl in cfg.get("plans") or []:
+            if not isinstance(pl, dict):
+                continue
+            paths = pl.get("paths") or []
+            for x in ([paths] if isinstance(paths, str) else paths):   # (one text value: one path, as the lib reads it)
+                if not isinstance(x, str) or not x:
+                    continue
                 x = br_rel_abs(x) if not x.startswith("/") else x
                 x = x.rstrip("/") or "/"
                 if x not in needed:

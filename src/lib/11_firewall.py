@@ -99,6 +99,16 @@ def state_repair_types(data: dict) -> list[str]:
         if k in data and isinstance(dv, (list, dict)) and not isinstance(data[k], type(dv)):
             data[k] = copy.deepcopy(dv)
             fixed.append(k)
+    # (settings not in DEFAULT_STATE that start-up code reads by kind: a list where an object belongs crashed every start)
+    for k, kind, dv in (("local_plugins", dict, {}), ("official_off", list, []), ("discord_webhook", str, ""),
+                        ("plugins_enabled", list, [])):
+        if k in data and not isinstance(data[k], kind):
+            data[k] = copy.deepcopy(dv)
+            fixed.append(k)
+    n = data.get("notify")
+    if isinstance(n, dict) and "channels" in n and not isinstance(n["channels"], list):
+        n["channels"] = []
+        fixed.append("notify.channels")
     for k in STATE_JOB_LISTS:
         v = data.get(k)
         if k in data and not isinstance(v, list):
@@ -134,11 +144,20 @@ def load_state() -> dict:
                 if "mode" not in s:
                     s["mode"] = "oneway"
             normalize_sync_jobs(data)
+            if [s.pop("_mode_fixed") for s in data.get("syncs", []) if isinstance(s, dict) and "_mode_fixed" in s]:
+                with contextlib.suppress(OSError):
+                    save_state(data)
             merge_measured(data)
             if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
                 with contextlib.suppress(OSError):
                     save_state(data)
             return _remember_state(data)
+        except OSError as e:
+            # (a read error — a bad sector, a full or vanished disk: never treated as "no settings" — a save would
+            # overwrite the real file with an empty setup. Said, and the app stops.)
+            print(f"ERROR: couldn't read {STATE_FILE}: {e.strerror or e} - nothing was changed. Check the disk, then "
+                  "start backupmanager again.", file=sys.stderr)
+            raise SystemExit(1)
         except (json.JSONDecodeError, UnicodeDecodeError):
             # Keep the broken file instead of silently overwriting it on the next save
             # (restic jobs are not re-discoverable from disk).

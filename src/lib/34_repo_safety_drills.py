@@ -1,4 +1,24 @@
 # --- speed limits & run conditions ---
+
+def snap_epoch(s: str) -> float:
+    """A snapshot's time as seconds: WITH its zone (Kopia gives UTC — …Z; restic its own offset); one without a zone is
+    local time. 0 when it can't be read. (Read as local, a UTC time west of UTC made fresh edits look like a bad
+    restore, and east of it a bad restore look like an edit.)"""
+    s = str(s or "").strip()
+    if not s:
+        return 0.0
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?", s)
+    if not m:
+        return 0.0
+    try:
+        z = m.group(3)
+        if not z:
+            return time.mktime(time.strptime(f"{m.group(1)}T{m.group(2)}", "%Y-%m-%dT%H:%M:%S"))
+        z = "+00:00" if z == "Z" else (z if ":" in z else z[:3] + ":" + z[3:])
+        return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}{z}").timestamp()
+    except ValueError:
+        return 0.0
+
 def restic_selinux_skip() -> list[str]:
     """A test restore into a scratch folder under SELinux: restic can't set a file's SELinux label there, and fails
     the whole restore over it (the files came back fine) — so a drill would say ❌ for nothing. Left out (restic 0.17+)."""
@@ -491,12 +511,13 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
         return 0, 0, 1
     pick = random.sample(files, min(n_files, len(files)))
     log(f"Testing {len(pick)} random file(s) (of {len(files)} candidates)…")
-    snap_time = 0.0
-    try:
-        snap_time = time.mktime(time.strptime(snap.get("time", "")[:19], "%Y-%m-%dT%H:%M:%S"))
-    except ValueError:
-        pass
+    snap_time = snap_epoch(snap.get("time", ""))
     sudo = bool(ctx.get("sudo"))
+    if sudo and ctx["kind"] != "tar":
+        # (root restoring into a folder your user owns: a link placed there meanwhile makes root write elsewhere —
+        # root's drills use root's own drill script, made when the plan is saved)
+        log("❌ This drill needs root — run it from the plan's own drill (🧪 on the Backrest page), not as your user.")
+        return 0, 0, 1
     ok = changed = bad = 0
     with tempfile.TemporaryDirectory(prefix="bm-drill-") as td:
         os.chmod(td, 0o755 if sudo else 0o700)

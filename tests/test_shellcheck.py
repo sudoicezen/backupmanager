@@ -48,4 +48,13 @@ def test_generated_and_shipped_scripts_pass_shellcheck(tmp_path):
     assert len(scripts) >= 20, [p.name for p in scripts]
     r = subprocess.run([SHELLCHECK, "-S", "error", "-f", "gcc", *map(str, scripts)], capture_output=True, text=True,
                        timeout=300)
+    # (and the warnings that are bugs in a backup script, whatever their level — none today, none ever: rm -rf "$X/"
+    # with X empty (SC2115), a cd that fails and carries on (SC2164), a trap expanded too early (SC2064), "$@"/arrays
+    # unquoted or split (SC2068, SC2145, SC2206, SC2207), redirections in the wrong order (SC2069), looping over ls
+    # (SC2045), a variable with a path in ${x#…} unquoted (SC2295). Style warnings stay off: generated code has
+    # deliberate constants and split flag lists.)
+    risky = "SC2115,SC2164,SC2064,SC2068,SC2145,SC2206,SC2207,SC2069,SC2045,SC2216,SC2233,SC2295"
+    r2 = subprocess.run([SHELLCHECK, "-S", "style", "-i", risky, "-f", "gcc", *map(str, scripts)], capture_output=True,
+                        text=True, timeout=300)
+    assert r2.returncode == 0, r2.stdout[-3000:]
     assert r.returncode == 0, "ShellCheck errors:\n" + r.stdout[-4000:]

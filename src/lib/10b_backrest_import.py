@@ -23,6 +23,7 @@ def find_backrest_containers() -> tuple[list[dict], str]:
                       for m in info.get("Mounts", []) if m.get("Source") and m.get("Destination")]
             env = dict(e.split("=", 1) for e in (info.get("Config") or {}).get("Env") or [] if "=" in e)
             found.append({"id": f[0], "name": f[1], "image": f[2], "status": f[3] if len(f) > 3 else "",
+                          "running": len(f) > 3 and f[3].startswith("Up"),
                           "mounts": mounts, "env": env, "cli": cli})
     return found, ""
 
@@ -130,7 +131,7 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     """Everything needed to migrate one plan, with problems listed."""
     repo = next((r for r in cfg.get("repos", []) if r.get("id") == plan.get("repo")), {}) or {}
     problems: list[str] = []
-    env = dict(e.split("=", 1) for e in repo.get("env", []) if "=" in e)
+    env = dict(e.split("=", 1) for e in (repo.get("env") or []) if isinstance(e, str) and "=" in e)
     password = repo.get("password", "") or env.pop("RESTIC_PASSWORD", "")
     pass_file_host = ""
     if not password and env.get("RESTIC_PASSWORD_FILE"):

@@ -268,3 +268,17 @@ def test_sync_destinations_are_a_list():
                                       ["/srv/Photos, 2024"])]}
     BM.normalize_sync_jobs(st)
     assert st["syncs"][0]["mode"] == "bisync"
+
+
+def test_kept_folder_rules_in_the_scripts():
+    """Round 3 review: root keeps only in a folder that's root's alone; an existing kept folder must be a real one this
+    run can write (a NAS share maps owners); FAT / exFAT drives compare times to the second; the rsync preview leaves
+    what was kept alone; the name is excluded as a file too."""
+    job = {"id": "k", "label": "k", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "manual", "tool": "rsync"}
+    text = BM.render_sync_script({"syncs": [job]}, job)
+    assert 'bm_kept_root_ok "$D" .backupmanager-kept' in text and '! -L "$K" && -w "$K"' in text
+    assert "--modify-window=1" in text and '--exclude ".backupmanager-kept" ' in text
+    rc = BM.render_sync_script({"syncs": [{**job, "tool": "rclone"}]}, {**job, "tool": "rclone"})
+    assert '            --exclude ".backupmanager-kept"\n' in rc and '--exclude ".backupmanager-kept/**"' in rc
+    src = (ROOT / "src" / "app" / "06_rsync_alerts_system_check.py").read_text()
+    assert '"--exclude", ".backupmanager-kept"' in src

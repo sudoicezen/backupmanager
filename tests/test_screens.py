@@ -431,7 +431,7 @@ def test_review2_tier2_and_3(tmp_path, monkeypatch):
     plan["merged_plans"] = [_br_plan("q", "/repos/b")]
     br = BM.br_script(plan)
     assert 'DS=$(seq 0 $((NDEST - 1)))' in br and "switched off - not pruned" in br
-    assert subprocess.run(["bash", "-n", "-c", br]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=br, text=True).returncode == 0
     # repository check: no login in what's printed; each repository in a subshell
     env = tmp_path / "rest.env"
     env.write_text("AWS_ACCESS_KEY_ID=x\n")
@@ -440,12 +440,12 @@ def test_review2_tier2_and_3(tmp_path, monkeypatch):
     ck = BM.check_script("restic", job, {})
     echoes = "\n".join(l for l in ck.splitlines() if "echo" in l or "FAILED+=" in l)
     assert "S3cretPW" not in echoes and "rest:https://host/c" in ck
-    assert subprocess.run(["bash", "-n", "-c", ck]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=ck, text=True).returncode == 0
     # restic backup script: the previous destination's env settings are cleared
     st = {"restic_jobs": [job]}
     BM.generate_restic_backup_files({**job, "sources": [str(tmp_path)]}, st)
     sh = next(BM.SCRIPTS_DIR.glob("restic-backup-c*.sh")).read_text()
-    assert 'unset $BM_ENV_SET' in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert 'unset $BM_ENV_SET' in sh and subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     fn = sh[sh.index("BM_ENV_SET=\"\""):sh.index("ALLOW_INIT=")] + "}"
     out = subprocess.run(["bash", "-c", "REPOS=(a b); PASS_FILES=(p q); ENV_FILES=(" + str(env) + " ''); ALLOW_INITS=(0 0)\n"
                           + fn + "\nuse_repo 0; echo \"1:$AWS_ACCESS_KEY_ID\"; use_repo 1; echo \"2:${AWS_ACCESS_KEY_ID:-}\""],
@@ -530,7 +530,7 @@ def test_review3_fixes(tmp_path, monkeypatch):
     # Btrfs: a ~ target works on any shell; a failed incremental is retried as a full copy
     rs = BM.rep_script({"name": "r", "fs": "btrfs", "source": "/data", "target": "~/snaps", "host": "nas",
                         "user": "alex", "keep": 5, "port": 22, "key_file": "/k"})
-    assert "trying a full copy" in rs and subprocess.run(["bash", "-n", "-c", rs]).returncode == 0
+    assert "trying a full copy" in rs and subprocess.run(["bash", "-n"], input=rs, text=True).returncode == 0
     i = rs.index("RDST=")
     out = subprocess.run(["bash", "-c", "DST='~/snaps'\n" + rs[i:rs.index("\n", rs.index("QDST=", i))] +
                           "\nsh -c \"echo $QDST\""], capture_output=True, text=True).stdout.strip()
@@ -565,7 +565,7 @@ def test_review4_fixes(tmp_path, monkeypatch):
     sh = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "s", "source": str(tmp_path), "dest": "gd:x",
                                                              "mode": "oneway", "trigger": "realtime"})
     assert 'cd -P -- "${T%/*}/"' in sh and 'chown -h -- "$OWNER" "./${T##*/}"' in sh
-    assert 'rm -f "$INW_ERR"' in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert 'rm -f "$INW_ERR"' in sh and subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     red = BM.Redactor([])
     for leak, secret in (("target=https://status.home.lan/api?token=hunter2xyz, every=1", "hunter2xyz"),
                          ("Environment=RCLONE_CONFIG_NAS_PASS=hunter2", "hunter2"),
@@ -614,7 +614,7 @@ def test_review4_fixes(tmp_path, monkeypatch):
     BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
     rs = next(BM.SCRIPTS_DIR.glob("restic-backup-y*.sh")).read_text()
     assert "every destination is switched off" in rs and 'RESTIC_FROM_REPOSITORY="$FROM"' in rs
-    assert subprocess.run(["bash", "-n", "-c", rs]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=rs, text=True).returncode == 0
     # closing: no shared connection of ours = nothing to close (never your own master)
     monkeypatch.setattr(BM, "ssh_control_dir", lambda: None)
     assert BM.remote_ssh_close({"host": "nas", "user": "alex", "alias": "nas"}) == []
@@ -643,7 +643,7 @@ def test_review5_fixes(tmp_path, monkeypatch):
     sh = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "r", "source": "/srv/a", "dest": "gd:x",
                                                              "mode": "oneway", "trigger": "cron-root"})
     assert f'RCLONE_CONFIG="{BM.ROOT_RCLONE_CONFIG}"' in sh and str(BM.rclone_config_path()) not in sh
-    assert 'if [[ "1" == 1 ]]; then' in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert 'if [[ "1" == 1 ]]; then' in sh and subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     assert BM.root_safe_dir("/usr/bin") and not BM.root_safe_dir(str(tmp_path))
     d = {"name": "p", "rclone_conf": str(BM.HOME / ".config" / "rclone" / "rclone.conf")}
     assert BM.br_rclone_conf(d) == str(BM.BR_SECRET_DIR / "p.rclone.conf")
@@ -651,7 +651,7 @@ def test_review5_fixes(tmp_path, monkeypatch):
     # VM restore: the copy goes next to the disk first; the current disk is kept under a name of its own each time
     vm = BM.vm_restore_script("web", ["/var/lib/libvirt/images/web.qcow2"], "/etc/libvirt/qemu/web.xml", "/tmp/r")
     assert "web.qcow2.restore-part" in vm and "web.qcow2.before-restore-\"$(date" in vm
-    assert subprocess.run(["bash", "-n", "-c", vm]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=vm, text=True).returncode == 0
     # restore commands: login settings come from the login file, not the command line
     env = tmp_path / "rest.env"
     env.write_text("AWS_SECRET_ACCESS_KEY=Sup3rSecretKey\n")
@@ -817,14 +817,14 @@ def test_restore_kit_restore_commands(tmp_path):
     assert "p0.env" in cmd[("backrest:p0", "1")] and "RCLONE_CONFIG=/c.conf" in cmd[("backrest:p0", "1")]
     assert "b2:c" in cmd[("backrest:p0", "2")] and "p1.pass" in cmd[("backrest:p0", "2")]
     for c in cmd.values():
-        assert subprocess.run(["bash", "-n", "-c", c]).returncode == 0, c
+        assert subprocess.run(["bash", "-n"], input=c, text=True).returncode == 0, c
 
 
 def test_restore_kit_embedded_matches_tools_copy():
     kit = (BM.Path(__file__).resolve().parents[1] / "tools" / "backupmanager-restore.sh").read_text()
     assert BM.RESTORE_KIT_SH == kit, "run /tmp/work/embed_kit.py: the embedded restore script is out of date"
     import subprocess
-    assert subprocess.run(["bash", "-n", "-c", kit]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=kit, text=True).returncode == 0
 
 
 def test_hand_edit_guard_and_artifacts():
@@ -881,7 +881,7 @@ def test_merge_same_folder_jobs():
     BM.generate_restic_backup_files(a, st)
     sh = (BM.SCRIPTS_DIR / "restic-backup-photos-nas.sh").read_text()
     assert "MODES=(" in sh and "restic copy --from-repo" in sh and "photos-cloud" in sh
-    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
 
 
 def test_merge_borg_tar_sync_and_notes():
@@ -908,7 +908,7 @@ def test_merge_borg_tar_sync_and_notes():
     for job in (a, t1):
         BM.generate_engine_backup_files(job, st)
         sh = BM.backup_script_path(job["engine"], job["name"]).read_text()
-        assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+        assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     borg = BM.backup_script_path("borg", "b1").read_text()
     assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX$BORG_GLOB_SUFFIX"' in borg and '"30 4 6 0"' in borg
     tar = BM.backup_script_path("tar", "t1").read_text()
@@ -924,7 +924,7 @@ def test_autostart_block_roundtrip(tmp_path, monkeypatch):
     ok, _m = BM.autostart_apply("ssh", True, "/opt/bm/backupmanager.py")
     assert ok and BM.autostart_status()["mode"] == "ssh" and BM.autostart_status()["ask"]
     t = (tmp_path / ".bashrc").read_text()
-    assert t.startswith("alias ll") and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert t.startswith("alias ll") and subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     BM.autostart_apply("off", False, "/opt/bm/backupmanager.py")
     assert BM.autostart_status()["mode"] == "off" and (tmp_path / ".bashrc").read_text() == "alias ll='ls -l'\n"
 
@@ -1911,7 +1911,7 @@ def test_breadcrumbs(tmp_path):
     BM.generate_restic_backup_files(job, st)
     sh = (BM.SCRIPTS_DIR / "restic-backup-pics.sh").read_text()
     assert "crumb_guard source" in sh and "CRUMB_SRC_IDS=(" in sh and "DELETE_ALERT=500" in sh
-    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     # the guard itself: right crumb ok; drive gone → refused; different drive → refused
     fn = BM.CRUMB_BASH.replace("@@STATE@@", str(BM.CRUMB_STATE_DIR)).replace("@@JOB@@", "restic:pics")
     sid = ids[str(src)]
@@ -1964,9 +1964,9 @@ def test_stop_busy_kills_a_stuck_process():
 def test_db_restore_helpers(tmp_path):
     import subprocess
     sh = BM.db_load_bash(["docker"], "app-db", "postgres", "postgres", str(tmp_path / "app-db-1.sql.gz"))
-    assert "psql" in sh and "app-db" in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert "psql" in sh and "app-db" in sh and subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     sh = BM.db_load_bash(["podman"], "wiki db", "mariadb", "root", "/tmp/x y.sql.gz")
-    assert "mariadb" in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert "mariadb" in sh and subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     assert BM.dump_prefix("my db/1") == "my_db_1"
     (tmp_path / "app-db-2026-01-02_030405.sql.gz").write_text("x")
     assert BM.dumps_on_disk({"folder": str(tmp_path), "container": "app-db"})[0].name == "app-db-2026-01-02_030405.sql.gz"
@@ -1983,7 +1983,7 @@ def test_append_only_skips_prune(tmp_path):
     BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
     sh = (BM.SCRIPTS_DIR / "restic-backup-ao.sh").read_text()
     assert "APPEND_ONLY=(1 0)" in sh and "append-only" in sh
-    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
 
 
 def test_monthly_report(tmp_path):
@@ -2133,11 +2133,11 @@ def test_replication_and_servers(tmp_path):
         j = {"name": "r1", "fs": fs, "source": src, "user": "me", "host": "nas", "port": 22, "key_file": "/k",
              "target": tgt, "schedule": "hourly", "keep": 7, "remote_sudo": fs == "btrfs"}
         t = BM.rep_script(j, "me")
-        assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+        assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
         assert ('zfs send ${RAW:--c} -i' in t) if fs == "zfs" else ("btrfs send -q -p" in t)
         assert ("zfs allow" in BM.rep_remote_prep(j)) if fs == "zfs" else ("sudoers" in BM.rep_remote_prep(j))
     sh = BM.rest_server_setup_sh("pc", "/srv/restic", 8000, True)
-    assert "--append-only" in sh and "htpasswd -B -i" in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert "--append-only" in sh and "htpasswd -B -i" in sh and subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     env = tmp_path / "r.env"
     env.write_text(BM.rest_server_env_text("pc", "s3cr3t", "nas", 8000))
     assert BM.read_env_file(str(env))["RESTIC_REPOSITORY"] == "rest:http://pc:s3cr3t@nas:8000/pc/"
@@ -2149,10 +2149,10 @@ def test_replication_and_servers(tmp_path):
     BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
     t = (BM.SCRIPTS_DIR / "restic-backup-envj.sh").read_text()
     assert "ENV_FILES=(" in t and str(env) in t and "s3cr3t" not in t           # the login stays in its file
-    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     p = {"name": "p", "repository": "b@pbs@h:s", "password_file": "/x", "fingerprint": "aa", "namespace": "ns1",
          "sources": ["/home/me", "/etc"], "schedule": "manual", "keep": {"daily": 7}}
-    assert subprocess.run(["bash", "-n", "-c", BM.pbs_script(p)]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=BM.pbs_script(p), text=True).returncode == 0
     assert BM.provider_repo("hetzner", "borg", "u1", "u1.your-storagebox.de", "pc") == \
         "ssh://u1@u1.your-storagebox.de:23/./borg/pc"
     assert BM.provider_repo("borgbase", "restic", "a", "a.repo.borgbase.com", "pc") == ""
@@ -2172,7 +2172,7 @@ def test_uninstall_plan_and_forecast(tmp_path):
     assert any(f.endswith("restic-backup-un.sh") for f in plan["files"])
     assert not any(str(pw) == f for f in plan["files"])                 # never the password files
     sh = BM.uninstall_script(plan, False, False)
-    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     assert str(BM.CONFIG_DIR) not in sh.split("rm -rf")[-1] if "rm -rf" in sh else True
     assert "rm -rf " + str(BM.CONFIG_DIR) in BM.uninstall_script(plan, True, False).replace("'", "")
     now = _t.time()
@@ -2249,13 +2249,13 @@ def test_backrest_plans_merge_and_split():
     assert sched == "hourly" and "own repository" in notes[0]
     keep["merged_plans"] = [dict(o) for o in others]
     t = BM.br_script(keep)
-    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     assert "NDEST=4" in t and all(f"/repos/r{i}" in t for i in range(4))
     assert "--tag plan:p3" in t and t.count("export RESTIC_PASSWORD_FILE=") == 4
     assert BM.job_dest_uris("backrest", keep) == [f"/repos/r{i}" for i in range(4)] or \
         sorted(BM.job_dest_uris("backrest", keep)) == [f"/repos/r{i}" for i in range(4)]
     single = BM.br_script(_br_plan("solo", "/repos/solo"))
-    assert "NDEST=1" in single and subprocess.run(["bash", "-n", "-c", single]).returncode == 0
+    assert "NDEST=1" in single and subprocess.run(["bash", "-n"], input=single, text=True).returncode == 0
 
 
 def test_always_unlock_survives_a_merge_and_covers_every_destination(tmp_path):
@@ -2282,7 +2282,7 @@ def test_always_unlock_survives_a_merge_and_covers_every_destination(tmp_path):
     plans = [_br_plan(f"p{i}", f"/repos/r{i}") for i in range(3)]
     keep = dict(plans[0], merged_plans=[dict(p) for p in plans[1:]])
     t = BM.br_script(keep)
-    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     loop = t[t.index("for D in $(seq 0"):]
     assert loop.index('use_dest "$D"') < loop.index("bm-stale-unlock") < loop.index("RC=${PIPESTATUS[0]}")
     assert BM.job_repo_set({}, "backrest", keep) == {BM._norm_repo(f"/repos/r{i}") for i in range(3)}
@@ -2421,7 +2421,7 @@ def test_checks_and_drills_cover_every_destination(tmp_path, monkeypatch):
     keep = dict(plans[0], merged_plans=[dict(p) for p in plans[1:]])
     keep["merged_plans"][1]["disabled"] = True
     sh = BM.check_script("backrest", keep, {})
-    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     assert ">>> /repos/r0" in sh and ">>> /repos/r1" in sh and "/repos/r2: switched off" in sh
     assert "RCLONE_CONFIG=/conf/two.conf" in sh and str(BM.BR_SECRET_DIR / "p1") + ".pass" in sh
     # run it with a stand-in restic: r1 is broken
@@ -2656,7 +2656,7 @@ def test_backrest_merge_with_different_container_paths_and_switches():
     a["merged_plans"] = [b]
     b["disabled"] = True
     t = BM.br_script(a)
-    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     # (2026.12.10.212: --rbind — a dataset nested in the folder came out empty with a plain bind)
     # (2026.12.10.220: root opens the folder it was saved with, checks what it really opened, mounts THAT)
     assert "exec 7</srv/data/." in t and "mount -c --rbind /proc/self/fd/7 /data" in t and \
@@ -2681,7 +2681,7 @@ def test_restic_destination_switch(tmp_path):
     t = (BM.SCRIPTS_DIR / "restic-backup-sw.sh").read_text()
     assert "ENABLED=(0 1)" in t and "switched off" in t
     assert 'MODES=("backup" "backup")' in t   # first one off: nothing to copy from
-    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
 
 
 def test_menu_regrouped_without_duplicates():
@@ -2765,7 +2765,7 @@ def test_rename_keeps_the_history(tmp_path):
     assert job["name"] == "newname" and job["tag"] == "oldname"
     assert not (BM.SCRIPTS_DIR / "restic-backup-oldname.sh").exists()
     t = (BM.SCRIPTS_DIR / "restic-backup-newname.sh").read_text()
-    assert 'REPO_TAGS=("oldname")' in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert 'REPO_TAGS=("oldname")' in t and subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     assert job["password_file"].endswith("newname.pass") and BM.Path(job["password_file"]).exists()
     assert (BM.RESTIC_LOGS_DIR / "newname-2026-12-01_02-00-00.log").exists()
     assert "restic:newname" in st["repo_sizes"] and notes
@@ -3182,7 +3182,7 @@ def test_vm_storage_zvol_btrfs_and_full_restore(tmp_path):
     import subprocess
     for kind, where in (("zvol", "tank/bmlab"), ("btrfs", "/data/bmlab-vms"), ("dir", "/var/lib/libvirt/images/bmlab")):
         sh = BM.vm_store_sh(kind, where)
-        assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+        assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     sh = BM.vm_store_sh("zvol", "tank/bmdr")
     assert "volmode=dev" in sh and "volblocksize=16K" in sh and "zfs create -s -V" in sh       # thin, tuned for VMs
     assert BM.vm_store_problem("zvol", "tank/bmdr") is None and BM.vm_store_problem("zvol", "not a name!")
@@ -3314,7 +3314,7 @@ def test_vm_step_costs_cli_kit_and_plain_symbols(tmp_path, capsys):
     from rich.cells import cell_len
     for mode in ("snapshot", "pause", "shutdown"):
         sh = BM.pre_hook_script([{"type": "vm", "vm": "win11", "mode": mode, "folder": "/srv/vm defs"}], "docker")
-        assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0, mode
+        assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0, mode
         assert "RESUME=" in sh and "bm_resume_containers" in sh
     assert "blockcommit" in BM.VM_COMMIT_SH and "--disk-only" in "\n".join(BM.vm_step_bash({"vm": "a"}))
     st = {"restic_jobs": [{"name": "pics", "source": "/srv", "sources": ["/srv"], "repo": "b2:bk:pics",
@@ -3959,7 +3959,7 @@ def test_old_webhooks_become_named_discord_channels(monkeypatch, tmp_path):
     BM._remember_state(st)
     t = BM.render_sync_script(st, st["syncs"][0])
     assert own not in t and str(tmp_path / "ch" / "photos.url") in t and "send_extras" in t
-    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     r = subprocess.run(["bash", "-c", "DISCORD_WEBHOOK=" + BM.job_webhook_bash(st, st["syncs"][2])
                         + '; printf %s "$DISCORD_WEBHOOK"'], capture_output=True, text=True)
     assert r.stdout == g
@@ -4483,7 +4483,7 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
     # the scripts are valid bash, and the drill valid Python
     for path, text in files.items():
         if path.endswith(".sh"):
-            assert BM.subprocess.run(["bash", "-n", "-c", text]).returncode == 0, path
+            assert BM.subprocess.run(["bash", "-n"], input=text, text=True).returncode == 0, path
     compile(drill, "drill.py", "exec")
 
 
@@ -4562,7 +4562,7 @@ def test_own_sync_job_run_with_sudo_runs_as_you():
     mine = {"id": "mine", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "manual"}
     t = BM.render_sync_script(st, mine)
     assert f'exec setpriv --reuid="{BM.os.getuid()}"' in t and '"$0" "$@"' in t
-    assert "@@" not in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert "@@" not in t and subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     head = t.split("JOB_ID=")[0]
     assert f'[[ $EUID -eq 0 && "0" != 1 && "{BM.os.getuid()}" != 0 && -z "${{BM_AS_OWNER:-}}" ]]' in head
     root = BM.render_sync_script(st, {**mine, "trigger": "cron-root"})
@@ -4580,7 +4580,7 @@ def test_review6_fixes(tmp_path, monkeypatch):
     vm = BM.vm_restore_script("web", ["/vm/web.qcow2"], "/etc/libvirt/qemu/web.xml", "/tmp/r")
     i, j = vm.index("cp --sparse=always"), vm.index("before-restore-")
     assert i < j and "the current disk was not changed" in vm
-    assert subprocess.run(["bash", "-n", "-c", vm]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=vm, text=True).returncode == 0
     # SSH-blocking firewall rules
     assert BM.rule_blocks_ssh("22", "tcp", "", ["22"], "10.0.0.5")
     assert BM.rule_blocks_ssh("20:30", "tcp", "", ["22"], "10.0.0.5")
@@ -4643,7 +4643,7 @@ def test_review6_fixes(tmp_path, monkeypatch):
            "target": "b/d", "schedule": "hourly", "keep": 7}
     zs = BM.rep_script(rep)
     assert 'SNAP_MADE="$SRC@$NOW"' in zs and 'zfs destroy "$SNAP_MADE"' in zs
-    assert subprocess.run(["bash", "-n", "-c", zs]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=zs, text=True).returncode == 0
     assert "command -v btrfs" in BM.rep_remote_prep({**rep, "fs": "btrfs"})
     # the restore kit never writes back a crontab it couldn't read
     assert "no crontab" in BM.RESTORE_KIT_SH and 'CRC=$?' in BM.RESTORE_KIT_SH
@@ -5020,7 +5020,7 @@ def test_review9_step3(monkeypatch, tmp_path):
     sh = BM.render_sync_script({"syncs": [], "mounts": []}, job)
     assert 'OWN_EXCL=(--exclude "/' in sh and '"${OWN_EXCL[@]}"' in sh
     assert 'printf \'%s\' "$FILTER_SIG" > "$BISYNC_MARKER"' in sh   # a changed filter set → a safe new baseline
-    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     assert "no such file" in BM.MARKER_CHECK_BASH and '|no such|' not in BM.MARKER_CHECK_BASH
     # stopped part-way: the status says so
     src, dst = tmp_path / "a", tmp_path / "b"
@@ -5080,7 +5080,7 @@ def test_review9_step4(monkeypatch, tmp_path):
     assert "$$$$" in script and "${{PIPESTATUS[0]}}".replace("{{", "{").replace("}}", "}").replace("$", "$$") in script
     plain = script.replace("$$", "$")
     assert '"$D/log"' in plain and "trap \"\" INT TERM" in plain
-    assert subprocess.run(["bash", "-n", "-c", plain]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=plain, text=True).returncode == 0
     # root's rclone copy: its key file is root's own copy too
     key = tmp_path / "id"
     key.write_text("KEY")
@@ -5109,7 +5109,7 @@ def test_review9_step5(monkeypatch, tmp_path):
     for fs, extra in (("zfs", {"target": "tank/d"}), ("btrfs", {"target": "/srv/d", "dest_dir": "/srv/.snaps"})):
         sh = BM._snapshot_script({"name": "s", "fs": fs, "keep": 3, **extra})
         assert 'bm_outbox "" "" "" ok' in sh and "snap_fail" in sh, fs
-        assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0, fs
+        assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0, fs
     plan = BM.uninstall_plan({"syncs": [], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []})
     assert isinstance(plan["root_units"], list)   # (the disk health units are listed when they're installed)
     assert "machine_wide" in plan
@@ -5219,7 +5219,7 @@ def test_review9_step8_link_races():
     assert "mine_restore_cmd(" in src and '"chown", "-R"' not in src
     assert '"dump", "--archive", "tar"' in inspect.getsource(BM.mine_restore_cmd)
     assert 'a folder root owns — not written as root' in BM.PRESTEP_WRITE_BASH
-    assert subprocess.run(["bash", "-n", "-c", BM.PRESTEP_WRITE_BASH]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=BM.PRESTEP_WRITE_BASH, text=True).returncode == 0
 
 
 def test_review9_step8_restore_as_you(tmp_path):
@@ -6794,7 +6794,7 @@ def test_review11_step5_rest(tmp_path, monkeypatch):
     assert not any(g.endswith((".pre.sh", ".limits.sh")) for g in BM._OUR_SCRIPT_GLOBS)
     dh = BM.disk_health_script({})
     assert "HRC & 8" in dh and 'grep -qiE "FAILED|FAILING"' not in dh
-    assert subprocess.run(["bash", "-n", "-c", dh]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=dh, text=True).returncode == 0
     # a not-yet-made destination: the same id in two jobs
     d = str(tmp_path / "new-repo")
     j1 = {"name": "a", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": d}
@@ -6861,13 +6861,13 @@ def test_data_safety_net_mounts_and_kopia(tmp_path, monkeypatch):
            "password_file": str(pw)}
     BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
     t = (BM.SCRIPTS_DIR / "restic-backup-nm.sh").read_text()
-    assert "--exclude-caches" in t and "bm_net_mounts" in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert "--exclude-caches" in t and "bm_net_mounts" in t and subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     for kind in ("borg", "kopia", "tar"):
         j = {"name": f"nm{kind}", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / kind),
              "password_file": str(pw), "engine": kind, "excludes": "*.tmp, build"}
         ok, msg = BM.generate_engine_backup_files(j, {"backup_jobs": [j]})
         s = (BM.SCRIPTS_DIR / f"{kind}-backup-nm{kind}.sh").read_text()
-        assert ok and "net_mount_note" in s and subprocess.run(["bash", "-n", "-c", s]).returncode == 0, kind
+        assert ok and "net_mount_note" in s and subprocess.run(["bash", "-n"], input=s, text=True).returncode == 0, kind
     k = (BM.SCRIPTS_DIR / "kopia-backup-nmkopia.sh").read_text()
     assert "--compression=zstd" in k and "--remove-ignore" in k and k.count("--clear-ignore") == 1
 
@@ -6949,10 +6949,10 @@ def test_data_safety_firewall_auto_revert(tmp_path):
     s = BM.fw_revert_script(d, ufw=True)
     assert "cat > /etc/ufw/user.rules <<'BM_RULES_" in s and "--dport 22" in s and "ufw --force enable" in s
     assert "/etc/evil" not in s and str(BM.HOME) not in s and "bm_outbox" in s
-    assert subprocess.run(["bash", "-n", "-c", s]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=s, text=True).returncode == 0
     s2 = BM.fw_revert_script(d, ufw=False)
     assert "iptables-restore <<'BM_RULES_" in s2 and "/etc/ufw/user.rules" not in s2
-    assert subprocess.run(["bash", "-n", "-c", s2]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=s2, text=True).returncode == 0
 
 
 def test_changelog_moved_but_update_notes_still_found():
@@ -7016,7 +7016,7 @@ def test_alerts_work_without_the_app(tmp_path, monkeypatch):
         srv.shutdown()
     hook = BM.notify_hook_line()
     assert str(BM.ALERT_BIN) in hook and "BM_ALERTS_SENT=1" in hook
-    assert subprocess.run(["bash", "-n", "-c", "TITLE=a; " + hook]).returncode == 0
+    assert subprocess.run(["bash", "-n"], input="TITLE=a; " + hook, text=True).returncode == 0
     assert str(BM.ALERT_BIN) in BM.outbox_units()[0]
 
 
@@ -7138,7 +7138,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     # (protected: never RUNS zfs receive -A — it may only tell you to run it there)
     assert "zfs destroy \\\"\\$s\\\"" not in tp and 'zfs receive -A $DST" >/dev/null' not in tp
     for x in (t, tp):
-        assert subprocess.run(["bash", "-n", "-c", x]).returncode == 0
+        assert subprocess.run(["bash", "-n"], input=x, text=True).returncode == 0
     assert "create,mount,receive,hold,readonly " in BM.rep_remote_prep({**j, "protect": True})
     rows = BM.ransom_report({"replications": [j, {**j, "name": "p", "protect": True}]})
     assert [r["grade"] for r in rows] == ["🟡", "✅"]
@@ -7151,7 +7151,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     assert s.count("bm_locks_ours_and_old") >= 3   # (defined; before the backup; before the retry after a lock error)
     # hung connections noticed; Borg waits for another computer's lock
     sync = BM.SYNC_SCRIPT_TEMPLATE
-    assert sync.count("ServerAliveInterval=30") == 2 and "--timeout=600" in sync and "ROPTS+=(-s)" in sync
+    assert sync.count("ServerAliveInterval=30") == 3 and "--timeout=600" in sync and "ROPTS+=(-s)" in sync
     assert "--ask-password=false" in sync and "RCLONE_RC_USER=bm" in sync
     assert '"Copy":false "Move":false' in sync and "features-$(printf" in sync     # (only a real "can't" turns them off)
     src = (BM.Path(__file__).resolve().parents[1] / "src" / "lib" / "17_snapshots_engines.py").read_text()
@@ -9660,7 +9660,7 @@ def test_backrest_plan_from_a_snapshot_script_and_doctor(monkeypatch):
     assert "bm_view" not in off and "VIEWRUN" not in off
     for real in (False, True):
         t = BM.br_script({**base, "snap_view": True, "real_paths": real})
-        assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+        assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
         call = next(ln for ln in t.splitlines() if "bm_view_start bm-view-backrest-" in ln)
         assert "/tank/data" in call                                   # (the real folder is what's snapshotted)
         assert "the live files are backed up instead" in t and "bm_view_end" in t
@@ -9776,7 +9776,7 @@ def test_root_one_way_sync_from_a_snapshot_script():
     assert "bm_view" not in off and "VIEWRUN" not in off
     on = BM.render_sync_script({"syncs": [job]}, {**job, "snap_view": True})
     assert subprocess.run(["bash", "-n"], input=on, text=True).returncode == 0   # (from a file / stdin, as it runs)
-    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 5 and on.count("$VIEWRUN rsync") == 3
+    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 5 and on.count("$VIEWRUN rsync") == 4
     # (review of .217: the emptied-source check reads the same snapshot as the copy — an app started again right after
     # the snapshot could write one file live and slip past it)
     assert on.count("$VIEWRUN find") == 0 and '$(@@VR@@' not in on
@@ -9886,7 +9886,7 @@ def test_plan_and_agreed_sync_refuse_a_folder_swapped_for_a_link(tmp_path):
     real = str(home / "data")
     for extra in ({}, {"real_paths": True}, {"snap_view": True}):
         t = BM.br_script({**base, **extra})
-        assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+        assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
         assert f"# bm-place: {host} -> {real}" in t
         if extra.get("real_paths"):
             assert f"{host}::{real}" in t and 'bm_same_place "${SAVED[@]}" || exit 22' in t
@@ -10239,9 +10239,9 @@ def test_sync_speed_limit_and_priority():
     t = BM.render_sync_script({"syncs": []}, base)
     assert "renice -n 10 -p $$" in t and "ionice -c 2 -n 7" in t and "--bwlimit" not in t
     t = BM.render_sync_script({"syncs": []}, {**base, "bwlimit": 20})
-    assert "--bwlimit=20480K" in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert "--bwlimit=20480K" in t and subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
     t = BM.render_sync_script({"syncs": []}, {**base, "tool": "rsync", "dest": "/b", "bwlimit": 2.5})
-    assert "--timeout=600 --bwlimit=2560 " in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert "--timeout=600 --bwlimit=2560 " in t and subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
 
 
 def test_two_way_sync_holds_when_many_files_changed_like_ransomware(tmp_path):

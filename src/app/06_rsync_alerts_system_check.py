@@ -135,7 +135,10 @@
 
     def _rsync_preview(self, job: dict) -> None:
         opts = ["-a", "--dry-run", "--itemize-changes", "--human-readable", "--stats",
-                "--exclude", ".sync", "--exclude", "*.tmp", "--exclude", "*.part", "--exclude", "*~"]
+                "--exclude", ".sync", "--exclude", "*.tmp", "--exclude", "*.part", "--exclude", "*~",
+                # (as the job's own run leaves them alone: what it kept, its breadcrumb — never "would be deleted")
+                "--exclude", ".backupmanager-kept", "--exclude", ".backupmanager-crumb.json",
+                "--exclude", ".rsync-partial/"]
         if job.get("mode", "oneway") == "oneway":
             opts.append("--delete")
         with self.suspend():

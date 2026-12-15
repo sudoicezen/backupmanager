@@ -2565,13 +2565,22 @@ def test_one_way_sync_keeps_what_it_deletes_or_replaces(tmp_path, tool, mode):
         assert kept.get("gone.txt") == "keep me" and not (dest / "gone.txt").exists()
     assert all(p.name[:4].isdigit() for p in kept_root.iterdir()), "kept files belong in dated folders"
     assert not (tmp_path / ".backupmanager-kept").exists(), "nothing beside Path 2"
-    # 0 = off: nothing more is kept
+    # 0 = off: nothing more is kept — and what was kept before today goes (today's stays until tomorrow's run)
     job["keep_deleted_days"] = 0
     assert BM.apply_sync_job(st, job)[0]
+    older = kept_root / "2001-01-01_000000"
+    older.mkdir()
+    (older / "y").write_text("old")
     n_before = sum(1 for _ in kept_root.rglob("*"))
     (src / "a.txt").write_text("v3")
     run()
-    assert sum(1 for _ in kept_root.rglob("*")) == n_before and (dest / "a.txt").read_text() == "v3"
+    assert not older.exists() and (dest / "a.txt").read_text() == "v3"
+    assert sum(1 for _ in kept_root.rglob("*")) == n_before - 2      # (only that old folder and its file went)
+    # a FILE called .backupmanager-kept in the source (anything that can write there could make one) is never synced
+    # over the kept folder
+    (src / ".backupmanager-kept").write_text("not a folder")
+    r = run()
+    assert kept_root.is_dir() and any(kept_root.iterdir()), r.stdout[-800:]
 
 
 def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):

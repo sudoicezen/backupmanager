@@ -82,14 +82,18 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 The owner agreed to the changes suggested after the review. The worst findings (C1, C2) ended with a mirror deleting
 Path 2; any future bug of that kind would too. So what a one-way or copy run deletes or overwrites in Path 2 is moved
-(rclone `--backup-dir`, rsync `--backup --backup-dir`) into `.backupmanager-kept/<folder>/<date>` **beside** Path 2,
-like two-way syncs already did, and dated folders past the job's days are cleared.
+(rclone `--backup-dir`, rsync `--backup --backup-dir`) into `.backupmanager-kept/<date>` **inside** Path 2 — a folder
+every sync leaves alone — and dated folders past the job's days are cleared (also after a failed run).
+- **Inside, not beside** (as two-way jobs keep theirs): the first version kept them beside Path 2, and a review of it
+  showed that fails — an rsync mirror to a server folder whose parent is root's failed every run, an rclone mirror to
+  a bucket's root failed every run, and a drive mounted at Path 2 had its kept files copied onto the parent's disk
+  (`/`, or your home folder). Inside is always the same disk and as writable as the sync itself is.
 - **14 days by default**; the job's editor offers 7, 14, 30 or off. Given up: space — a folder whose big files change
-  every run (a VM disk, a database) keeps a copy per run for that long; the editor and the help say so, and 0 turns it
-  off for such a job.
-- **Never into your home folder:** when there's no place beside Path 2 (its parent isn't writable, root's run finds a
-  folder others could change, the storage can't move files on its own), nothing is kept and the log says so — a big
-  mirror's deletions would otherwise fill the home disk.
+  every run (a VM disk, a database) keeps a copy per run for that long; the editor and the help say so, and off turns
+  it off for such a job.
+- A storage that can't move files on its own keeps nothing (said in the log); a kept folder that's there but isn't
+  this run's own (a link, someone else's) keeps nothing; a run that fails because of the kept folder runs again
+  without it.
 - **Existing syncs get it** with the same one-time rewrite of job files (settings format 41).
 
 Also from the same suggestions: ShellCheck (errors only) on every generated script in the tests, and a test that every

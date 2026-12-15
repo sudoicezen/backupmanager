@@ -8,6 +8,7 @@ import asyncio
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -2530,8 +2531,9 @@ def test_scheduled_config_backup_leaves_root_job_scripts_to_be_rebuilt(tmp_path,
 @pytest.mark.parametrize("mode", ["oneway", "copy"])
 def test_one_way_sync_keeps_what_it_deletes_or_replaces(tmp_path, tool, mode):
     """Review of 2026-12-15: a mirror (or copy) that deletes or overwrites in Path 2 moves those files into a dated
-    folder BESIDE it (.backupmanager-kept/<name>/<date>) and keeps them the job's days — an emptied or wrong source,
-    or ransomware-encrypted files, never take Path 2's copies with them. Dated folders past that are cleared; 0 = off."""
+    folder INSIDE it (.backupmanager-kept/<date>, left alone by every sync) and keeps them the job's days — an emptied
+    or wrong source, or ransomware-encrypted files, never take Path 2's copies with them. Dated folders past that are
+    cleared; 0 = off."""
     if not shutil.which(tool):
         pytest.skip(f"{tool} isn't installed")
     src, dest = tmp_path / "src", tmp_path / "dest"
@@ -2541,7 +2543,7 @@ def test_one_way_sync_keeps_what_it_deletes_or_replaces(tmp_path, tool, mode):
     (src / "gone.txt").write_text("keep me")
     for loc in (str(src), str(dest)):
         assert BM.write_marker(loc, BM.new_marker_info(loc))[0]
-    kept_root = tmp_path / ".backupmanager-kept" / "dest"
+    kept_root = dest / ".backupmanager-kept"
     old = kept_root / "2000-01-01_000000"            # (a dated folder long past the limit: cleared by the next run)
     old.mkdir(parents=True)
     (old / "x").write_text("old")
@@ -2562,7 +2564,7 @@ def test_one_way_sync_keeps_what_it_deletes_or_replaces(tmp_path, tool, mode):
     if mode == "oneway":
         assert kept.get("gone.txt") == "keep me" and not (dest / "gone.txt").exists()
     assert all(p.name[:4].isdigit() for p in kept_root.iterdir()), "kept files belong in dated folders"
-    assert not (dest / ".backupmanager-kept").exists(), "never inside Path 2"
+    assert not (tmp_path / ".backupmanager-kept").exists(), "nothing beside Path 2"
     # 0 = off: nothing more is kept
     job["keep_deleted_days"] = 0
     assert BM.apply_sync_job(st, job)[0]
@@ -2634,3 +2636,93 @@ def test_mirror_into_a_folder_whose_name_has_a_comma(tmp_path):
     _run(Path(job["script_path"]))
     assert (dest / "a.jpg").exists()
     assert not (tmp_path / "Photos").exists() and not (tmp_path / " 2024").exists()
+
+
+
+@pytest.mark.parametrize("tool", ["rsync", "rclone"])
+def test_mirror_keeps_inside_path_2_even_when_its_parent_is_read_only(tmp_path, tool):
+    """Review of round 2: the first version kept files BESIDE Path 2 — a parent folder that isn't yours (a NAS share,
+    a server's /srv) made every run fail, and a drive mounted at Path 2 had its files copied onto the parent's disk.
+    Now inside Path 2 (.backupmanager-kept/<date>, left alone by every sync): the mirror works, the deleted file is
+    kept there, and old dated folders are cleared. (rsync's relative folder for a server is read the same way: from
+    the destination.)"""
+    if not shutil.which(tool):
+        pytest.skip(f"{tool} isn't installed")
+    parent = tmp_path / "srv"
+    dest = parent / "me"
+    src = tmp_path / "src"
+    for d in (src, dest):
+        d.mkdir(parents=True)
+    (src / "keep.txt").write_text("k")
+    (src / "gone.txt").write_text("g")
+    old = dest / ".backupmanager-kept" / "2000-01-01_000000"
+    old.mkdir(parents=True)
+    for loc in (str(src), str(dest)):
+        assert BM.write_marker(loc, BM.new_marker_info(loc))[0]
+    parent.chmod(0o555)                                  # (the folder above Path 2 isn't yours)
+    try:
+        job = BM.set_sync_dests({"id": f"ro-{tool}", "label": "r", "source": str(src), "mode": "oneway",
+                                 "trigger": "manual", "tool": tool}, [str(dest)])
+        st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+        assert BM.apply_sync_job(st, job)[0]
+
+        def log() -> str:
+            return "\n".join(p.read_text(errors="replace")[-1500:] for p in BM.sync_run_dirs(job)["log"].glob("*"))
+        _run(Path(job["script_path"]))
+        assert (dest / "gone.txt").exists() and not old.exists(), log()
+        (src / "gone.txt").unlink()
+        _run(Path(job["script_path"]))
+        kept = list((dest / ".backupmanager-kept").rglob("gone.txt"))
+        assert not (dest / "gone.txt").exists() and kept, log()
+        assert sorted(p.name for p in dest.iterdir() if p.name != BM.CRUMB_NAME) == [".backupmanager-kept", ".sync", "keep.txt"]
+    finally:
+        parent.chmod(0o755)
+
+
+def test_mirror_to_a_buckets_root_keeps_inside_the_bucket(tmp_path):
+    """Review of round 2: a mirror to a whole bucket (s3:mybucket) asked for its kept folder beside it —
+    s3:.backupmanager-kept, a bucket that can't exist — and failed at every run. Now inside the bucket. Run against
+    rclone's own S3 server, on this computer only."""
+    real = shutil.which("rclone")
+    if not real:
+        pytest.skip("rclone isn't installed")
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    root = tmp_path / "s3root"
+    (root / "bkt").mkdir(parents=True)
+    srv = subprocess.Popen([real, "serve", "s3", str(root), "--addr", f"127.0.0.1:{port}"],   # (this computer only)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        env = {**os.environ, "RCLONE_CONFIG_BMS3_TYPE": "s3", "RCLONE_CONFIG_BMS3_PROVIDER": "Rclone",
+               "RCLONE_CONFIG_BMS3_ENDPOINT": f"http://127.0.0.1:{port}"}
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "keep.txt").write_text("k")
+        (src / "gone.txt").write_text("g")
+        assert BM.write_marker(str(src), BM.new_marker_info(str(src)))[0]
+        info = BM.new_marker_info("bms3:bkt")              # (written straight into the server's folder)
+        (root / "bkt" / ".sync").write_text(BM.MARKER_HEADER + "".join(
+            f"{k}={info[k]}\n" for k in ("id", "created", "generation", "host", "location") if info.get(k)))
+        time.sleep(2)
+        job = BM.set_sync_dests({"id": "bucket", "label": "b", "source": str(src), "mode": "oneway",
+                                 "trigger": "manual", "tool": "rclone"}, ["bms3:bkt"])
+        st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+        assert BM.apply_sync_job(st, job)[0]
+        run = lambda: subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300,  # noqa: E731
+                                     env=env)
+
+        def log() -> str:
+            return "\n".join(p.read_text(errors="replace")[-2000:] for p in BM.sync_run_dirs(job)["log"].glob("*"))
+        run()
+        assert (root / "bkt" / "gone.txt").exists(), log()
+        (src / "gone.txt").unlink()
+        r = run()
+        kept = list((root / "bkt" / ".backupmanager-kept").rglob("gone.txt"))
+        assert not (root / "bkt" / "gone.txt").exists() and kept, log() + r.stderr[-500:]
+        assert not (root / ".backupmanager-kept").exists()
+    finally:
+        os.killpg(srv.pid, 9)
+        srv.wait()

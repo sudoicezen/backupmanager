@@ -138,9 +138,9 @@ class SyncJobModal(ModalScreen[dict | None]):
                 yield Select([("for 7 days", "7"), ("for 14 days", "14"), ("for 30 days", "30"), ("no — delete it", "0")]
                              + ([(f"for {kd} days", str(kd))] if kd not in (0, 7, 14, 30) else []),
                              value=str(kd), allow_blank=False, id="s-keepdays")
-            yield Label("Moved into a dated folder beside Path 2 (.backupmanager-kept), never inside it — a source "
-                        "emptied by mistake or files encrypted by ransomware can't take Path 2's copies with them. "
-                        "Uses space there for that long.", classes="check-hint")
+            yield Label("Moved into a dated folder inside Path 2 (.backupmanager-kept — every sync leaves it alone): a "
+                        "source emptied by mistake or files encrypted by ransomware can't take Path 2's copies with "
+                        "them. Uses space there for that long.", classes="check-hint")
             yield Checkbox("📸 Sync from a snapshot (ZFS)", value=bool(s.get("snap_view")), id="s-snapview")
             yield Label("Root's schedule, one-way or copy, from a folder on ZFS: every file from one moment (the "
                         "snapshot is removed afterwards). If one can't be taken, the live files are synced and the "

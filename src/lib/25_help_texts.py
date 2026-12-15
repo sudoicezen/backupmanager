@@ -650,10 +650,10 @@ Each mount needs its own service name and its own empty mount point.
 - **Two-way** keeps two places in step (for example a folder here and the same folder on your own server). It's
   not a replacement for a provider's own sync app: when every file on one side is deleted it holds the sync and asks
   you (apply it on the other side — moved aside there, not destroyed — or bring the files back).
-- **One-way and Copy keep what they delete or replace** in Path 2 — moved into a dated folder **beside** it,
-  `.backupmanager-kept/<folder>/<date>`, and kept 14 days (the job's editor: 7, 14, 30 days or off). A source
-  emptied by mistake, or files encrypted by ransomware, can't take Path 2's copies with them: get a file back by
-  copying it out of that folder. Nothing is kept when there's no place beside Path 2 (the log says so).
+- **One-way and Copy keep what they delete or replace** in Path 2 — moved into a dated folder inside it,
+  `.backupmanager-kept/<date>` (every sync leaves that folder alone), and kept 14 days (the job's editor: 7, 14,
+  30 days or off). A source emptied by mistake, or files encrypted by ransomware, can't take Path 2's copies with
+  them: get a file back by copying it out of that folder.
 - **📏 After you add a job** it measures (in the background) how much it copies, how much changes a day, and
   whether that fits where it goes — a warning if it won't fit or leaves less than 10% free.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.

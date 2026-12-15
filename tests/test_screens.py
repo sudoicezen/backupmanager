@@ -10814,3 +10814,107 @@ async def test_sync_started_here_shows_under_running_now(bm, tmp_path):
             if modal.done:
                 break
         assert app._manual_sync_units() == [] and modal.done
+
+
+def test_guide_presets_for_an_app_a_database_and_a_vm(monkeypatch, tmp_path):
+    """The owner, 2026-12-14 ("go ahead with everything else"): the first-backup guide backs up an app, a database or
+    a VM, not only folders — each made into a preset, the way a plugin's (Immich) is. With the review's fixes: a
+    container mounting / or your home never makes the app a whole-computer backup; the app's database is dumped even
+    from a named volume; a root-owned stack folder dumps into your home; only this VM's files, with its base image."""
+    monkeypatch.setattr(BM, "container_cli_plain", lambda: "docker")
+    db = {"name": "nextcloud-db", "kind": "postgres", "image": "postgres:16", "user": "nc"}
+    p, why = BM.fb_kind_preset("db", db)
+    assert not why and p["pre_strict"] and p["pre_steps"][0]["user"] == "nc" and p["pre_steps"][0]["type"] == "postgres"
+    assert BM.Path(p["sources"][0]).is_dir() and p["sources"][0] == p["pre_steps"][0]["folder"]
+    stack = tmp_path / "stacks" / "nextcloud"
+    stack.mkdir(parents=True)
+    media = tmp_path / "media"
+    media.mkdir()
+    info = [{"Name": "/nc", "Config": {"Labels": {"com.docker.compose.project": "nextcloud"}},
+             "Mounts": [{"Type": "bind", "Source": str(media)}, {"Type": "bind", "Source": "/"},
+                        {"Type": "bind", "Source": str(BM.HOME)}, {"Type": "bind", "Source": "/var/run/docker.sock"},
+                        {"Type": "volume", "Name": "nc_db", "Source": "/var/lib/docker/volumes/nc_db/_data"}]}]
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=20, **k: (0, "abc\n") if "ps" in cmd else
+                        (0, BM.json.dumps(info)))
+    fi = BM.app_folders({"name": "nextcloud", "dir": str(stack)})
+    assert fi["extra"] == [str(media)] and "/" in fi["refused"] and str(BM.HOME) in fi["refused"]
+    assert fi["vols"] == ["nc_db"]
+    # (its database lives in a named volume — no folder in the backup — and it's still dumped: it's this app's)
+    monkeypatch.setattr(BM, "detect_databases", lambda folders, ex=None: {"dbs": [
+        dict(db, related=False, link="config", compose_dir=str(stack), live_data=[])], "notes": [], "stopped": []})
+    p, why = BM.fb_kind_preset("app", {"name": "nextcloud", "dir": str(stack)}, extra=[], info=fi)
+    assert p["sources"] == [str(stack)] and p["pre_steps"][0]["container"] == "nextcloud-db"
+    assert p["pre_steps"][0]["folder"] == f"{stack}/db-dumps" and "/" not in p["sources"]
+    assert "nc_db" in p["note"] and "Left out: /" in p["note"]
+    stack.chmod(0o555)                                   # (a root-owned /opt/<app>: the dumps go to your home)
+    try:
+        p, why = BM.fb_kind_preset("app", {"name": "nextcloud", "dir": str(stack)}, extra=[str(media)], info=fi)
+    finally:
+        stack.chmod(0o755)
+    dumps = str(BM.HOME / "db-dumps" / "nextcloud")
+    assert p["pre_steps"][0]["folder"] == dumps and p["sources"] == [str(stack), str(media), dumps]
+    monkeypatch.setattr(BM, "container_cli_plain", lambda: "")
+    p, why = BM.fb_kind_preset("db", db)
+    assert p is None and "only answers to root" in why and "docker group isn't the fix" in why
+    p, why = BM.fb_kind_preset("vm", {"name": "win", "disks": [{"type": "block", "path": "/dev/zvol/x"}]})
+    assert p is None and "block device" in why
+    imgs, base = tmp_path / "vms", tmp_path / "bases"
+    imgs.mkdir()
+    base.mkdir()
+    (imgs / "win.qcow2").write_text("x")
+    (imgs / "other.qcow2").write_text("x")
+    (base / "debian.qcow2").write_text("x")
+    disk = {"type": "file", "path": str(imgs / "win.qcow2"), "backing": [str(base / "debian.qcow2")]}
+    p, why = BM.fb_kind_preset("vm", {"name": "win", "disks": [disk]}, "pause")
+    assert str(imgs) in p["sources"] and str(base) in p["sources"]          # (with its base image)
+    assert str(imgs / "other.qcow2") in p["excludes"] and "*.bm-backup" in p["excludes"]   # (only this VM)
+    assert p["pre_steps"][0]["type"] == "vm" and p["pre_steps"][0]["mode"] == "pause"
+    (imgs / "win.qcow2").chmod(0o000)
+    try:
+        if not BM.os.access(imgs / "win.qcow2", BM.os.R_OK):
+            p, why = BM.fb_kind_preset("vm", {"name": "win", "disks": [disk]})
+            assert p is None and "Only root can read" in why               # (never "proven" without its disks)
+    finally:
+        (imgs / "win.qcow2").chmod(0o644)
+
+
+async def test_guide_walks_an_app_to_where(bm, monkeypatch, tmp_path):
+    stack = tmp_path / "web"
+    stack.mkdir()
+    monkeypatch.setattr(bm, "dr_host_stacks", lambda: [{"name": "web", "file": str(stack / "compose.yaml"),
+                                                        "dir": str(stack)}])
+    media = tmp_path / "media"
+    monkeypatch.setattr(bm, "container_cli_plain", lambda: "docker")
+    monkeypatch.setattr(bm, "app_folders", lambda item: {"cli": "docker", "dir": str(stack), "extra": [str(media)],
+                                                         "refused": ["/"], "vols": []})
+    got = {}
+    monkeypatch.setattr(bm, "fb_kind_preset", lambda kind, item, mode="snapshot", extra=None, info=None: (
+        got.update(extra=extra) or {"title": "App web", "name": "web", "sources": [str(stack)] + (extra or []),
+                                    "pre_steps": [], "excludes": [], "note": "web: its compose folder."}, ""))
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot)                                    # restic
+        await _fb_step(app, pilot, {"what_kind": "app"})
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if isinstance(app.screen, bm.FormModal) and "Which app" in app.screen.title_text:
+                break
+        await _fb_step(app, pilot)                                    # web
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if isinstance(app.screen, bm.FormModal) and "data folders" in app.screen.title_text:
+                break
+        assert "data folders" in app.screen.title_text and "Not offered" in str(app.screen.fields)
+        await _fb_step(app, pilot, {"x0": False})                     # (the media folder: not this time)
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if isinstance(app.screen, bm.FormModal) and "Where" in app.screen.title_text:
+                break
+        assert "Where" in app.screen.title_text and "App web" in str(app.screen.fields)
+        assert app._fb["sources"] == [str(stack)] and got["extra"] == []
+        await _fb_step(app, pilot, press="#f-fb-back")                # ‹ Back: what to back up again
+        assert "What should be backed up" in app.screen.title_text

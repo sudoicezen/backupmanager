@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.252"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.253"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -38150,6 +38150,139 @@ Your backup is encrypted with it: without the password nobody can read it — in
 • For a restore on ANOTHER computer (after this one is lost) you need it too: keep a copy somewhere else — a
   password manager, or the printed 🧾 Disaster-Recovery Sheet (Recovery page).""",
 }
+
+
+# whole-system places an app's container may mount (node-exporter, a file browser: `/:/host`) — never a backup's whole
+# source from this guide: they'd turn "this app" into "the whole computer" (and every database on it)
+APP_NEVER_WHOLE = ("/", "/usr", "/var", "/var/lib", "/opt", "/srv", "/mnt", "/media", "/root", "/home", "/boot", "/tmp",
+                   "/run", "/etc", "/dev", "/proc", "/sys", "/var/lib/docker", "/var/lib/containers")
+
+
+def _project_mounts(cli: list[str], project: str) -> tuple[list[str], list[str]]:
+    """(data folders, named volumes) the containers of one compose app use."""
+    rc, ids = _run_quiet(cli + ["ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"], timeout=20)
+    if rc != 0 or not ids.split():
+        return [], []
+    rc, out = _run_quiet(cli + ["inspect", *ids.split()], timeout=30)
+    try:
+        infos = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else []
+    except ValueError:
+        infos = []
+    folders, vols = [], []
+    for info in infos:
+        for m in info.get("Mounts") or []:
+            if m.get("Type") == "volume":
+                vols.append(str(m.get("Name") or ""))
+        folders += [p for p in _data_mounts(info)
+                    if not any(_inside(p, x) for x in ("/var/lib/docker", "/var/lib/containers", "/dev", "/proc",
+                                                       "/sys", "/etc", "/run"))]
+    return sorted(set(folders)), sorted(set(v for v in vols if v))
+
+
+def app_folders(item: dict) -> dict:
+    """What a compose app keeps where: {"cli": plain docker/podman (or ""), "dir", "extra": data folders outside its
+    compose folder (offered, ticked by the user), "refused": whole-system ones (never offered), "vols"}."""
+    sdir = item["dir"].rstrip("/")
+    plain = container_cli_plain()
+    cli = [plain] if plain else (_container_cli() or [])
+    data, vols = _project_mounts(cli, item["name"]) if cli else ([], [])
+    home = str(HOME).rstrip("/")
+    refused = [d for d in data if d.rstrip("/") in APP_NEVER_WHOLE or _inside(home, d)]
+    extra = [d for d in data if d not in refused and not _inside(d, sdir)]
+    extra = [d for d in extra if not any(_inside(d, o) and d != o for o in extra)]
+    return {"cli": plain, "dir": sdir, "extra": extra, "refused": refused, "vols": vols}
+
+
+def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[str] | None = None,
+                   info: dict | None = None) -> tuple[dict | None, str]:
+    """The first-backup guide's preset for an app (compose stack), a database or a VM — like a plugin's (Immich):
+    what's backed up, the steps before each backup, what's left out. (preset, "") or (None, why not).
+    extra / info (an app): the data folders you ticked, and app_folders()."""
+    if kind in ("app", "db") and not container_cli_plain():
+        return None, ("Docker / Podman here only answers to root (sudo), so a backup running as you can't reach the "
+                      "database to dump it. Use rootless Podman or Docker for the app — or back up its folders as "
+                      "files (📁) and set up the dump where root can run it. (Joining the docker group isn't the "
+                      "fix: that group can do anything root can.)")
+    if kind == "db":
+        dumps = str(HOME / "db-dumps" / sanitize_slug(item["name"]))
+        os.makedirs(dumps, mode=0o700, exist_ok=True)
+        label = "PostgreSQL" if item["kind"] == "postgres" else "MySQL/MariaDB"
+        return {"title": f"Database {item['name']}", "name": f"db-{item['name']}", "sources": [dumps],
+                "pre_strict": True,   # (no dump, no backup: an old dump would be backed up as if it were new)
+                "excludes": [],
+                "note": f"{label} in {item['name']}: dumped to {dumps} before every backup (the newest 7 kept), and "
+                        "the dumps are backed up. A dump restores; the database's live files usually don't.",
+                "pre_steps": [{"type": item["kind"], "container": item["name"], "user": item.get("user") or
+                               ("postgres" if item["kind"] == "postgres" else "root"), "folder": dumps, "keep": 7,
+                               "label": f"{label} dump of '{item['name']}' → {dumps} (keep 7)"}]}, ""
+    if kind == "app":
+        info = info or app_folders(item)
+        sdir = info["dir"]
+        sources = [sdir] + [d for d in (extra or []) if d in info["extra"]]
+        res = detect_databases(sources)
+        # (its databases by the app they belong to — a database in a named volume has no folder in the backup, and
+        # it's still this app's)
+        dbs = [d for d in res.get("dbs", []) if d.get("related") or
+               (d.get("compose_dir") or "").rstrip("/") == sdir]
+        # (dumps next to its compose file when you may write there; a root-owned /opt/<app>: in your home folder)
+        dumps = sdir + "/db-dumps" if os.access(sdir, os.W_OK) else str(HOME / "db-dumps" / sanitize_slug(item["name"]))
+        steps = [{"type": d["kind"], "container": d["name"], "user": d["user"], "folder": dumps, "keep": 7,
+                  "label": f"{'PostgreSQL' if d['kind'] == 'postgres' else 'MySQL/MariaDB'} dump of '{d['name']}' "
+                           f"→ {dumps} (keep 7)"} for d in dbs]
+        if steps:
+            os.makedirs(dumps, mode=0o700, exist_ok=True)
+            if not any(_inside(dumps, x) for x in sources):
+                sources.append(dumps)
+        live = sorted({m for d in dbs for m in d.get("live_data") or []})
+        note = (f"{item['name']}: its compose folder ({sdir})" + (f", {len(sources) - 1 - (dumps in sources)} data "
+                f"folder(s) you ticked" if len(sources) > 1 + (dumps in sources) else "") +
+                (f", and its database(s) {', '.join(d['name'] for d in dbs)} dumped before every backup" if dbs else
+                 "") + ".")
+        if info["vols"]:
+            note += (f" ⚠️ It also keeps data in named volume(s) ({', '.join(info['vols'])}) — in a folder only root "
+                     "may open, so the files there aren't in this backup" + (" (its database is: dumped)" if dbs else
+                                                                              "") + ". Back them up from the Docker "
+                     "page (💾 Volumes) or move them to a folder.")
+        if info["refused"]:
+            note += (f" Left out: {', '.join(info['refused'])} — a whole-system folder a container mounts isn't backed "
+                     "up as part of an app.")
+        return {"title": f"App {item['name']}", "name": item["name"], "sources": sources, "pre_steps": steps,
+                "pre_strict": bool(steps), "excludes": live, "note": note}, ""
+    # a virtual machine
+    if any(d.get("type") == "block" for d in item.get("disks") or []):
+        return None, (f"A disk of {item['name']} is a block device (a ZFS zvol or an LVM volume), not a file — a file "
+                      "backup can't read it. Use ZFS snapshots and replication, or back up from inside the VM.")
+    disks = [d["path"] for d in item.get("disks") or []]
+    if not disks:
+        return None, f"{item['name']} has no disk files to back up."
+    bases = [b for d in item.get("disks") or [] for b in d.get("backing") or []]
+    mine = set(disks) | set(bases)
+    unread = [d for d in sorted(mine) if not os.access(d, os.R_OK)]
+    if unread:
+        return None, (f"Only root can read {item['name']}'s disk files ({', '.join(unread[:3])}), so a backup running as "
+                      "you would save its definition and none of its disks. 💻 Virtual Machines › this VM › 🛡 "
+                      "Protect offers to let your user read them (shown before it's done) — then come back here.")
+    defs = str(HOME / "vm-definitions")
+    os.makedirs(defs, exist_ok=True)
+    dirs = sorted({os.path.dirname(d) for d in mine})
+    # (only this VM: other VMs' disks in the same folder would be copied unfrozen — torn — and the snapshot's
+    # overlay is being written while the backup runs)
+    others = []
+    for d in dirs:
+        try:
+            others += [os.path.join(d, f) for f in os.listdir(d)
+                       if os.path.join(d, f) not in mine and os.path.isfile(os.path.join(d, f))]
+        except OSError:
+            pass
+    step = {"type": "vm", "vm": item["name"], "mode": mode, "uri": item.get("uri") or VM_URI, "folder": defs,
+            "label": f"VM {item['name']}: " + dict(snapshot="live snapshot", pause="paused",
+                                                   shutdown="shut down")[mode] + " during the backup"}
+    note = (f"{item['name']}: its disk(s)" + (" and the base image(s) they're layered on" if bases else "") +
+            f", and its definition (saved to {defs}); the VM is " +
+            dict(snapshot="snapshotted live", pause="paused", shutdown="shut down")[mode] + " while it's copied." +
+            (f" Other files in its disk folder are left out ({len(others)})." if others else ""))
+    return {"title": f"VM {item['name']}", "name": f"vm-{item['name']}", "sources": dirs + [defs],
+            "pre_steps": [step], "pre_strict": False, "excludes": sorted(others) + ["*.bm-backup"], "note": note}, ""
 # --- 🏠 BACK UP SOMEONE ELSE HERE: RETIRED (owner, 2026-12-11 — hosting other people's backups is a security risk
 # not worth carrying). What's left: guests set up by 2026.12.10.176–.188 can still be revoked — their key removed,
 # their account locked — so no one's access is ever left behind. Nothing new can be set up. ---
@@ -63171,6 +63304,12 @@ class BackupManagerApp(App):
         named = [n for n in ("Documents", "Pictures", "Desktop", "Music", "Videos") if (home / n).is_dir()]
         prev = self._fb.get("what") or {}
         fields = [
+            {"kind": "select", "id": "what_kind", "label": "What kind of thing?", "value": prev.get("what_kind", "files"),
+             "options": [("📁 Files and folders (choose them below)", "files"),
+                         ("🐳 An app running in Docker / Podman (a compose stack) — its folders and database", "app"),
+                         ("🗄️ A database in a container (PostgreSQL, MySQL / MariaDB) — dumped before each backup",
+                          "db"),
+                         ("💻 A virtual machine — its disks, kept still while they're copied", "vm")]},
             {"kind": "checkbox", "id": "home_all", "label": f"🏠 My whole home folder ({home}) — caches and the "
                                                              "trash are skipped (recommended)",
              "value": prev.get("home_all", True)},
@@ -63184,6 +63323,8 @@ class BackupManagerApp(App):
         ]
 
         def validate(v: dict) -> str | None:
+            if v.get("what_kind", "files") != "files":
+                return None
             more = os.path.expanduser(v["more"].strip())
             if more and (not more.startswith("/") or not Path(more).is_dir()):
                 return "That other folder doesn't exist (type its full path, or 📂 Browse)."
@@ -63193,6 +63334,11 @@ class BackupManagerApp(App):
 
         def ok(v: dict) -> None:
             self._fb["what"] = v
+            kind = v.get("what_kind", "files")
+            self._fb.pop("preset", None)
+            if kind != "files":        # (an app, a database or a VM: its own short step, then "where")
+                self._fb_kind_find(kind)
+                return
             more = os.path.expanduser(v["more"].strip()).rstrip("/")
             if v["home_all"]:
                 srcs = [str(home)] + ([more] if more and not more.startswith(str(home) + "/") else [])
@@ -63204,7 +63350,93 @@ class BackupManagerApp(App):
         self._fb_form(2, "What should be backed up?", fields, ok, "what", validate=validate,
                       back=None if self._fb.get("tool_fixed") else self._fb_tool)
 
-    # 2. where
+    # 2b. an app, a database or a virtual machine: found here, picked, made into the guide's preset (like a plugin's)
+    @work(thread=True, exclusive=True, group="fb-kind")
+    def _fb_kind_find(self, kind: str) -> None:
+        self.call_from_thread(self.set_status, "🔍 Looking for " + {"app": "compose apps", "db": "databases",
+                                                                   "vm": "virtual machines"}[kind] + "…")
+        try:
+            if kind == "app":
+                found = dr_host_stacks()
+            elif kind == "db":
+                found = [d for d in detect_databases([]).get("dbs", [])]
+            else:
+                found = vm_rows(self.state)
+        except Exception as e:  # noqa: BLE001
+            found, err = [], str(e)
+        else:
+            err = ""
+        self.call_from_thread(self._fb_kind_pick, kind, found, err)
+
+    def _fb_kind_pick(self, kind: str, found: list, err: str = "") -> None:
+        self.set_status("")
+        if not found:
+            what = {"app": "No compose apps are running here (Docker / Podman compose — or not without a password).",
+                    "db": "No PostgreSQL or MySQL / MariaDB container is running here.",
+                    "vm": "No virtual machines were found (libvirt)."}[kind]
+            self._menu_fns(f"🔍 {what}" + (f"\n\n{err}" if err else ""), [
+                ("‹ Back — choose what to back up", self._fb_what)])
+            return
+        if kind == "app":
+            opts = [(f"{x['name']}  ({x['dir']})", x["name"]) for x in found]
+            title, label = "Which app?", "Its compose folder, the data folders its containers use, and its database:"
+        elif kind == "db":
+            opts = [(f"{x['name']}  ({x['kind']}, {x['image']})", x["name"]) for x in found]
+            title, label = "Which database?", "Dumped before each backup (a copy that restores — not its live files):"
+        else:
+            opts = [(f"{x['name']}  ({x.get('state', '')})", x["name"]) for x in found]
+            title, label = "Which virtual machine?", "Its disks and definition:"
+        fields = [{"kind": "select", "id": "pick", "label": label, "options": opts, "value": opts[0][1]}]
+        if kind == "vm":
+            fields.append({"kind": "select", "id": "mode", "label": "How to keep it still while it's copied:",
+                           "value": "snapshot", "options": [
+                               ("📸 Live snapshot — keeps running; the backup reads the frozen disks", "snapshot"),
+                               ("⏸ Pause it during the backup (seconds to minutes of standstill)", "pause"),
+                               ("⏹ Shut it down during the backup (the safest copy; started again after)",
+                                "shutdown")]})
+
+        def ok(v: dict) -> None:
+            item = next(x for x in found if x["name"] == v["pick"])
+            self._fb_kind_build(kind, item, v.get("mode", "snapshot"))
+        self._fb_form(2, title, fields, ok, "what", back=self._fb_what)
+
+    @work(thread=True, exclusive=True, group="fb-kind")
+    def _fb_kind_build(self, kind: str, item: dict, mode: str = "snapshot", extra: list | None = None,
+                       info: dict | None = None) -> None:
+        try:
+            if kind == "app" and info is None:     # (first: which of its data folders — your choice)
+                info = app_folders(item)
+                if info["extra"] and container_cli_plain():
+                    self.call_from_thread(self._fb_app_folders, item, info)
+                    return
+            preset, problem = fb_kind_preset(kind, item, mode, extra, info)
+        except Exception as e:  # noqa: BLE001
+            preset, problem = None, str(e)
+        self.call_from_thread(self._fb_kind_ready, preset, problem)
+
+    def _fb_app_folders(self, item: dict, info: dict) -> None:
+        """An app's data folders outside its compose folder: ticked by you (a media library can be terabytes)."""
+        fields = [{"kind": "note", "value": f"Its compose folder ({info['dir']}) is backed up. Its containers also "
+                                            "keep data here — tick what this backup should hold (a big media "
+                                            "library may belong in a backup of its own):"}]
+        fields += [{"kind": "checkbox", "id": f"x{i}", "label": d, "value": True} for i, d in enumerate(info["extra"])]
+        if info["refused"]:
+            fields.append({"kind": "note", "value": "[dim]Not offered (whole-system folders a container mounts): "
+                                                    + ", ".join(info["refused"]) + "[/dim]"})
+
+        def ok(v: dict) -> None:
+            self._fb_kind_build("app", item, extra=[d for i, d in enumerate(info["extra"]) if v.get(f"x{i}")],
+                                info=info)
+        self._fb_form(2, f"{item['name']}: its data folders", fields, ok, "what", back=self._fb_what)
+
+    def _fb_kind_ready(self, preset: dict | None, problem: str) -> None:
+        if not preset:
+            self._menu_fns(f"⚠️ {problem}", [("‹ Back — choose what to back up", self._fb_what)])
+            return
+        self._fb.update(preset=preset, sources=list(preset["sources"]), home_all=False)
+        self._fb_where()
+
+    # 3. where
     def _fb_where(self) -> None:
         eng = self._fb.get("engine") or "restic"
         dests = [x for x in FB_DESTS if eng in FB_ENGINE_FOR.get(x[0], ["restic"])]
@@ -63232,7 +63464,7 @@ class BackupManagerApp(App):
             fields.insert(0, {"kind": "note", "value": f"[b]{self._fb['preset']['title']}:[/b] "
                                                       f"{self._fb['preset'].get('note', '')}"})
         self._fb_form(3, "Where should the backup go?", fields, ok, "where",
-                      back=None if self._fb.get("preset") else self._fb_what)
+                      back=None if self._fb.get("tool_fixed") else self._fb_what)
 
     def _fb_inside_sources(self, path: str) -> bool:
         p = os.path.realpath(os.path.expanduser(path))
@@ -63621,8 +63853,15 @@ class BackupManagerApp(App):
                 ("‹ Choose another place", self._fb_where), ("‹ Choose another tool", self._fb_tool)])
             return
         if (self._fb.get("preset") or {}).get("excludes") and eng not in ("restic", "borg"):
-            self._fb["engine"] = "restic"     # (a plugin's left-out folders are full paths: restic takes them)
-            eng = "restic"
+            # (what this backup must leave out is given as full paths — a database's live files, other VMs' disks:
+            # Kopia's and tar's rules don't take those. Asked, never switched behind your back)
+            def use_restic() -> None:
+                self._fb["engine"] = "restic"
+                self._fb_engine()
+            self._menu_fns(f"📦 This backup has to leave some folders out ({len(self._fb['preset']['excludes'])}, "
+                           f"e.g. a database's live files) — {eng.capitalize()} can't be told to by their full path.", [
+                ("🛡 Use restic for this backup", use_restic), ("‹ Choose another tool", self._fb_tool)])
+            return
         gone = self._fb_engine_missing(eng)
         if not gone:
             self._fb_when()
@@ -63903,7 +64142,16 @@ class BackupManagerApp(App):
             pass
         self.set_status("")
         got = [ln.strip() for ln in lines if ln.strip().startswith(("✅", "↻"))]
-        if code == 0:
+        partial = restic and rc == 3
+        if code == 0 and partial:
+            self._menu_fns(
+                f"⚠️ Your backup works — but it couldn't read everything.\n\n{len(got)} of its files were restored "
+                "and matched yours, but some files or folders couldn't be read, so they aren't in it. 📜 Logs › 📄 "
+                "Skipped Files lists them and why; the job's 🔍 What can it read? says how to fix it.",
+                [("📄 Show what was skipped", lambda: self._switch_to_view("view-logs")),
+                 ("🛟 Show my Recovery Scorecard", lambda: self._switch_to_view("view-recovery")),
+                 ("✅ Done", lambda: None)])
+        elif code == 0:
             self._menu_fns(
                 f"✅ Your backup works.\n\n'{name}' ran, and {len(got)} of its files were restored from it into a "
                 "temporary folder and matched yours:\n" + "\n".join(got[:3]) + "\n\nThe temporary copies are gone. "

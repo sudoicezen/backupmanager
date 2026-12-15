@@ -217,3 +217,136 @@ Your backup is encrypted with it: without the password nobody can read it — in
 • For a restore on ANOTHER computer (after this one is lost) you need it too: keep a copy somewhere else — a
   password manager, or the printed 🧾 Disaster-Recovery Sheet (Recovery page).""",
 }
+
+
+# whole-system places an app's container may mount (node-exporter, a file browser: `/:/host`) — never a backup's whole
+# source from this guide: they'd turn "this app" into "the whole computer" (and every database on it)
+APP_NEVER_WHOLE = ("/", "/usr", "/var", "/var/lib", "/opt", "/srv", "/mnt", "/media", "/root", "/home", "/boot", "/tmp",
+                   "/run", "/etc", "/dev", "/proc", "/sys", "/var/lib/docker", "/var/lib/containers")
+
+
+def _project_mounts(cli: list[str], project: str) -> tuple[list[str], list[str]]:
+    """(data folders, named volumes) the containers of one compose app use."""
+    rc, ids = _run_quiet(cli + ["ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"], timeout=20)
+    if rc != 0 or not ids.split():
+        return [], []
+    rc, out = _run_quiet(cli + ["inspect", *ids.split()], timeout=30)
+    try:
+        infos = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else []
+    except ValueError:
+        infos = []
+    folders, vols = [], []
+    for info in infos:
+        for m in info.get("Mounts") or []:
+            if m.get("Type") == "volume":
+                vols.append(str(m.get("Name") or ""))
+        folders += [p for p in _data_mounts(info)
+                    if not any(_inside(p, x) for x in ("/var/lib/docker", "/var/lib/containers", "/dev", "/proc",
+                                                       "/sys", "/etc", "/run"))]
+    return sorted(set(folders)), sorted(set(v for v in vols if v))
+
+
+def app_folders(item: dict) -> dict:
+    """What a compose app keeps where: {"cli": plain docker/podman (or ""), "dir", "extra": data folders outside its
+    compose folder (offered, ticked by the user), "refused": whole-system ones (never offered), "vols"}."""
+    sdir = item["dir"].rstrip("/")
+    plain = container_cli_plain()
+    cli = [plain] if plain else (_container_cli() or [])
+    data, vols = _project_mounts(cli, item["name"]) if cli else ([], [])
+    home = str(HOME).rstrip("/")
+    refused = [d for d in data if d.rstrip("/") in APP_NEVER_WHOLE or _inside(home, d)]
+    extra = [d for d in data if d not in refused and not _inside(d, sdir)]
+    extra = [d for d in extra if not any(_inside(d, o) and d != o for o in extra)]
+    return {"cli": plain, "dir": sdir, "extra": extra, "refused": refused, "vols": vols}
+
+
+def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[str] | None = None,
+                   info: dict | None = None) -> tuple[dict | None, str]:
+    """The first-backup guide's preset for an app (compose stack), a database or a VM — like a plugin's (Immich):
+    what's backed up, the steps before each backup, what's left out. (preset, "") or (None, why not).
+    extra / info (an app): the data folders you ticked, and app_folders()."""
+    if kind in ("app", "db") and not container_cli_plain():
+        return None, ("Docker / Podman here only answers to root (sudo), so a backup running as you can't reach the "
+                      "database to dump it. Use rootless Podman or Docker for the app — or back up its folders as "
+                      "files (📁) and set up the dump where root can run it. (Joining the docker group isn't the "
+                      "fix: that group can do anything root can.)")
+    if kind == "db":
+        dumps = str(HOME / "db-dumps" / sanitize_slug(item["name"]))
+        os.makedirs(dumps, mode=0o700, exist_ok=True)
+        label = "PostgreSQL" if item["kind"] == "postgres" else "MySQL/MariaDB"
+        return {"title": f"Database {item['name']}", "name": f"db-{item['name']}", "sources": [dumps],
+                "pre_strict": True,   # (no dump, no backup: an old dump would be backed up as if it were new)
+                "excludes": [],
+                "note": f"{label} in {item['name']}: dumped to {dumps} before every backup (the newest 7 kept), and "
+                        "the dumps are backed up. A dump restores; the database's live files usually don't.",
+                "pre_steps": [{"type": item["kind"], "container": item["name"], "user": item.get("user") or
+                               ("postgres" if item["kind"] == "postgres" else "root"), "folder": dumps, "keep": 7,
+                               "label": f"{label} dump of '{item['name']}' → {dumps} (keep 7)"}]}, ""
+    if kind == "app":
+        info = info or app_folders(item)
+        sdir = info["dir"]
+        sources = [sdir] + [d for d in (extra or []) if d in info["extra"]]
+        res = detect_databases(sources)
+        # (its databases by the app they belong to — a database in a named volume has no folder in the backup, and
+        # it's still this app's)
+        dbs = [d for d in res.get("dbs", []) if d.get("related") or
+               (d.get("compose_dir") or "").rstrip("/") == sdir]
+        # (dumps next to its compose file when you may write there; a root-owned /opt/<app>: in your home folder)
+        dumps = sdir + "/db-dumps" if os.access(sdir, os.W_OK) else str(HOME / "db-dumps" / sanitize_slug(item["name"]))
+        steps = [{"type": d["kind"], "container": d["name"], "user": d["user"], "folder": dumps, "keep": 7,
+                  "label": f"{'PostgreSQL' if d['kind'] == 'postgres' else 'MySQL/MariaDB'} dump of '{d['name']}' "
+                           f"→ {dumps} (keep 7)"} for d in dbs]
+        if steps:
+            os.makedirs(dumps, mode=0o700, exist_ok=True)
+            if not any(_inside(dumps, x) for x in sources):
+                sources.append(dumps)
+        live = sorted({m for d in dbs for m in d.get("live_data") or []})
+        note = (f"{item['name']}: its compose folder ({sdir})" + (f", {len(sources) - 1 - (dumps in sources)} data "
+                f"folder(s) you ticked" if len(sources) > 1 + (dumps in sources) else "") +
+                (f", and its database(s) {', '.join(d['name'] for d in dbs)} dumped before every backup" if dbs else
+                 "") + ".")
+        if info["vols"]:
+            note += (f" ⚠️ It also keeps data in named volume(s) ({', '.join(info['vols'])}) — in a folder only root "
+                     "may open, so the files there aren't in this backup" + (" (its database is: dumped)" if dbs else
+                                                                              "") + ". Back them up from the Docker "
+                     "page (💾 Volumes) or move them to a folder.")
+        if info["refused"]:
+            note += (f" Left out: {', '.join(info['refused'])} — a whole-system folder a container mounts isn't backed "
+                     "up as part of an app.")
+        return {"title": f"App {item['name']}", "name": item["name"], "sources": sources, "pre_steps": steps,
+                "pre_strict": bool(steps), "excludes": live, "note": note}, ""
+    # a virtual machine
+    if any(d.get("type") == "block" for d in item.get("disks") or []):
+        return None, (f"A disk of {item['name']} is a block device (a ZFS zvol or an LVM volume), not a file — a file "
+                      "backup can't read it. Use ZFS snapshots and replication, or back up from inside the VM.")
+    disks = [d["path"] for d in item.get("disks") or []]
+    if not disks:
+        return None, f"{item['name']} has no disk files to back up."
+    bases = [b for d in item.get("disks") or [] for b in d.get("backing") or []]
+    mine = set(disks) | set(bases)
+    unread = [d for d in sorted(mine) if not os.access(d, os.R_OK)]
+    if unread:
+        return None, (f"Only root can read {item['name']}'s disk files ({', '.join(unread[:3])}), so a backup running as "
+                      "you would save its definition and none of its disks. 💻 Virtual Machines › this VM › 🛡 "
+                      "Protect offers to let your user read them (shown before it's done) — then come back here.")
+    defs = str(HOME / "vm-definitions")
+    os.makedirs(defs, exist_ok=True)
+    dirs = sorted({os.path.dirname(d) for d in mine})
+    # (only this VM: other VMs' disks in the same folder would be copied unfrozen — torn — and the snapshot's
+    # overlay is being written while the backup runs)
+    others = []
+    for d in dirs:
+        try:
+            others += [os.path.join(d, f) for f in os.listdir(d)
+                       if os.path.join(d, f) not in mine and os.path.isfile(os.path.join(d, f))]
+        except OSError:
+            pass
+    step = {"type": "vm", "vm": item["name"], "mode": mode, "uri": item.get("uri") or VM_URI, "folder": defs,
+            "label": f"VM {item['name']}: " + dict(snapshot="live snapshot", pause="paused",
+                                                   shutdown="shut down")[mode] + " during the backup"}
+    note = (f"{item['name']}: its disk(s)" + (" and the base image(s) they're layered on" if bases else "") +
+            f", and its definition (saved to {defs}); the VM is " +
+            dict(snapshot="snapshotted live", pause="paused", shutdown="shut down")[mode] + " while it's copied." +
+            (f" Other files in its disk folder are left out ({len(others)})." if others else ""))
+    return {"title": f"VM {item['name']}", "name": f"vm-{item['name']}", "sources": dirs + [defs],
+            "pre_steps": [step], "pre_strict": False, "excludes": sorted(others) + ["*.bm-backup"], "note": note}, ""

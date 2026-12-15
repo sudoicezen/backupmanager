@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [The first-backup guide backs up apps, databases and VMs too (decided 2026-12-14)](#the-first-backup-guide-backs-up-apps-databases-and-vms-too-decided-2026-12-14)
 - [Syncs show their progress like backups (decided 2026-12-14)](#syncs-show-their-progress-like-backups-decided-2026-12-14)
 - [The first-backup guide starts with the tool (decided 2026-12-14)](#the-first-backup-guide-starts-with-the-tool-decided-2026-12-14)
 - [Restic is the one backup tool for new jobs; Borg, Kopia and tar become an add-on (decided 2026-12-14)](#restic-is-the-one-backup-tool-for-new-jobs-borg-kopia-and-tar-become-an-add-on-decided-2026-12-14)
@@ -69,6 +70,18 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## The first-backup guide backs up apps, databases and VMs too (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.253 (the owner: "go ahead with everything else", after the tool-first guide).
+
+- **Inside "what", not a new front door:** the tool stays step 1 (the owner's choice); "What kind of thing?" adds an
+  app, a database or a VM next to folders. Each becomes a preset — what's backed up, the steps before each backup,
+  what's left out — exactly the path a plugin's preset (Immich) takes, so where / when / password / proof are shared.
+- **Built on what exists:** running compose apps (`dr_host_stacks`), database detection with the user to dump as
+  (`detect_databases`), the dump and VM steps, the VM page's rules (block devices can't be file-backed).
+- **Named volumes are said, not followed:** their folder is root's; backing it up needs a root job or a move to a
+  folder — the Docker page has both. A dump makes a database restorable; its live files are left out.
 
 ## Syncs show their progress like backups (decided 2026-12-14)
 

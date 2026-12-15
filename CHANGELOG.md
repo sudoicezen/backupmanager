@@ -4,6 +4,28 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.253
+
+**🚀 Set Up a Backup can back up an app, a database or a virtual machine** — not only folders. "What should be backed
+up?" starts with "What kind of thing?":
+- **🐳 An app running in Docker / Podman:** pick a running compose app — its compose folder and the data folders its
+  containers use are backed up, its database is dumped before every backup (and its live database files left out),
+  and data kept in named volumes is named (root-only folders: not in a file backup — said, never silently skipped).
+- **🗄️ A database in a container** (PostgreSQL, MySQL / MariaDB): dumped before every backup (the newest 7 kept),
+  and the dumps backed up — no dump, no backup.
+- **💻 A virtual machine:** its disks and definition, with a live snapshot, a pause or a shut-down while they're
+  copied (a disk on a zvol or LVM volume is explained, not attempted).
+- Then the usual steps — where, how often, the password — and the proof at the end (a few files restored and
+  compared).
+- Made safe before release (an independent review): the data folders an app's containers use are **ticked by you**
+  (a media library may belong in its own backup), and a container that mounts `/` or your home folder never turns
+  "this app" into "the whole computer"; an app's database is dumped even when it lives in a named volume; a stack in
+  a root-owned folder (`/opt/<app>`) dumps into your home folder; a VM gets its base image too and only its own
+  disks (not other VMs' in the same folder); a VM whose disks only root can read is explained, not "proven"; Docker
+  that only answers to sudo is said up front; and a backup that couldn't read everything ends with ⚠️, not ✅.
+- Kopia or tar picked in step 1 and a backup that must leave folders out by full path: you're asked to use restic
+  for it, never switched silently.
+
 ### 2026.12.10.252
 
 **Syncs show their progress like backups.**

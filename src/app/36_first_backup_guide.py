@@ -87,6 +87,12 @@
         named = [n for n in ("Documents", "Pictures", "Desktop", "Music", "Videos") if (home / n).is_dir()]
         prev = self._fb.get("what") or {}
         fields = [
+            {"kind": "select", "id": "what_kind", "label": "What kind of thing?", "value": prev.get("what_kind", "files"),
+             "options": [("📁 Files and folders (choose them below)", "files"),
+                         ("🐳 An app running in Docker / Podman (a compose stack) — its folders and database", "app"),
+                         ("🗄️ A database in a container (PostgreSQL, MySQL / MariaDB) — dumped before each backup",
+                          "db"),
+                         ("💻 A virtual machine — its disks, kept still while they're copied", "vm")]},
             {"kind": "checkbox", "id": "home_all", "label": f"🏠 My whole home folder ({home}) — caches and the "
                                                              "trash are skipped (recommended)",
              "value": prev.get("home_all", True)},
@@ -100,6 +106,8 @@
         ]
 
         def validate(v: dict) -> str | None:
+            if v.get("what_kind", "files") != "files":
+                return None
             more = os.path.expanduser(v["more"].strip())
             if more and (not more.startswith("/") or not Path(more).is_dir()):
                 return "That other folder doesn't exist (type its full path, or 📂 Browse)."
@@ -109,6 +117,11 @@
 
         def ok(v: dict) -> None:
             self._fb["what"] = v
+            kind = v.get("what_kind", "files")
+            self._fb.pop("preset", None)
+            if kind != "files":        # (an app, a database or a VM: its own short step, then "where")
+                self._fb_kind_find(kind)
+                return
             more = os.path.expanduser(v["more"].strip()).rstrip("/")
             if v["home_all"]:
                 srcs = [str(home)] + ([more] if more and not more.startswith(str(home) + "/") else [])
@@ -120,7 +133,93 @@
         self._fb_form(2, "What should be backed up?", fields, ok, "what", validate=validate,
                       back=None if self._fb.get("tool_fixed") else self._fb_tool)
 
-    # 2. where
+    # 2b. an app, a database or a virtual machine: found here, picked, made into the guide's preset (like a plugin's)
+    @work(thread=True, exclusive=True, group="fb-kind")
+    def _fb_kind_find(self, kind: str) -> None:
+        self.call_from_thread(self.set_status, "🔍 Looking for " + {"app": "compose apps", "db": "databases",
+                                                                   "vm": "virtual machines"}[kind] + "…")
+        try:
+            if kind == "app":
+                found = dr_host_stacks()
+            elif kind == "db":
+                found = [d for d in detect_databases([]).get("dbs", [])]
+            else:
+                found = vm_rows(self.state)
+        except Exception as e:  # noqa: BLE001
+            found, err = [], str(e)
+        else:
+            err = ""
+        self.call_from_thread(self._fb_kind_pick, kind, found, err)
+
+    def _fb_kind_pick(self, kind: str, found: list, err: str = "") -> None:
+        self.set_status("")
+        if not found:
+            what = {"app": "No compose apps are running here (Docker / Podman compose — or not without a password).",
+                    "db": "No PostgreSQL or MySQL / MariaDB container is running here.",
+                    "vm": "No virtual machines were found (libvirt)."}[kind]
+            self._menu_fns(f"🔍 {what}" + (f"\n\n{err}" if err else ""), [
+                ("‹ Back — choose what to back up", self._fb_what)])
+            return
+        if kind == "app":
+            opts = [(f"{x['name']}  ({x['dir']})", x["name"]) for x in found]
+            title, label = "Which app?", "Its compose folder, the data folders its containers use, and its database:"
+        elif kind == "db":
+            opts = [(f"{x['name']}  ({x['kind']}, {x['image']})", x["name"]) for x in found]
+            title, label = "Which database?", "Dumped before each backup (a copy that restores — not its live files):"
+        else:
+            opts = [(f"{x['name']}  ({x.get('state', '')})", x["name"]) for x in found]
+            title, label = "Which virtual machine?", "Its disks and definition:"
+        fields = [{"kind": "select", "id": "pick", "label": label, "options": opts, "value": opts[0][1]}]
+        if kind == "vm":
+            fields.append({"kind": "select", "id": "mode", "label": "How to keep it still while it's copied:",
+                           "value": "snapshot", "options": [
+                               ("📸 Live snapshot — keeps running; the backup reads the frozen disks", "snapshot"),
+                               ("⏸ Pause it during the backup (seconds to minutes of standstill)", "pause"),
+                               ("⏹ Shut it down during the backup (the safest copy; started again after)",
+                                "shutdown")]})
+
+        def ok(v: dict) -> None:
+            item = next(x for x in found if x["name"] == v["pick"])
+            self._fb_kind_build(kind, item, v.get("mode", "snapshot"))
+        self._fb_form(2, title, fields, ok, "what", back=self._fb_what)
+
+    @work(thread=True, exclusive=True, group="fb-kind")
+    def _fb_kind_build(self, kind: str, item: dict, mode: str = "snapshot", extra: list | None = None,
+                       info: dict | None = None) -> None:
+        try:
+            if kind == "app" and info is None:     # (first: which of its data folders — your choice)
+                info = app_folders(item)
+                if info["extra"] and container_cli_plain():
+                    self.call_from_thread(self._fb_app_folders, item, info)
+                    return
+            preset, problem = fb_kind_preset(kind, item, mode, extra, info)
+        except Exception as e:  # noqa: BLE001
+            preset, problem = None, str(e)
+        self.call_from_thread(self._fb_kind_ready, preset, problem)
+
+    def _fb_app_folders(self, item: dict, info: dict) -> None:
+        """An app's data folders outside its compose folder: ticked by you (a media library can be terabytes)."""
+        fields = [{"kind": "note", "value": f"Its compose folder ({info['dir']}) is backed up. Its containers also "
+                                            "keep data here — tick what this backup should hold (a big media "
+                                            "library may belong in a backup of its own):"}]
+        fields += [{"kind": "checkbox", "id": f"x{i}", "label": d, "value": True} for i, d in enumerate(info["extra"])]
+        if info["refused"]:
+            fields.append({"kind": "note", "value": "[dim]Not offered (whole-system folders a container mounts): "
+                                                    + ", ".join(info["refused"]) + "[/dim]"})
+
+        def ok(v: dict) -> None:
+            self._fb_kind_build("app", item, extra=[d for i, d in enumerate(info["extra"]) if v.get(f"x{i}")],
+                                info=info)
+        self._fb_form(2, f"{item['name']}: its data folders", fields, ok, "what", back=self._fb_what)
+
+    def _fb_kind_ready(self, preset: dict | None, problem: str) -> None:
+        if not preset:
+            self._menu_fns(f"⚠️ {problem}", [("‹ Back — choose what to back up", self._fb_what)])
+            return
+        self._fb.update(preset=preset, sources=list(preset["sources"]), home_all=False)
+        self._fb_where()
+
+    # 3. where
     def _fb_where(self) -> None:
         eng = self._fb.get("engine") or "restic"
         dests = [x for x in FB_DESTS if eng in FB_ENGINE_FOR.get(x[0], ["restic"])]
@@ -148,7 +247,7 @@
             fields.insert(0, {"kind": "note", "value": f"[b]{self._fb['preset']['title']}:[/b] "
                                                       f"{self._fb['preset'].get('note', '')}"})
         self._fb_form(3, "Where should the backup go?", fields, ok, "where",
-                      back=None if self._fb.get("preset") else self._fb_what)
+                      back=None if self._fb.get("tool_fixed") else self._fb_what)
 
     def _fb_inside_sources(self, path: str) -> bool:
         p = os.path.realpath(os.path.expanduser(path))
@@ -537,8 +636,15 @@
                 ("‹ Choose another place", self._fb_where), ("‹ Choose another tool", self._fb_tool)])
             return
         if (self._fb.get("preset") or {}).get("excludes") and eng not in ("restic", "borg"):
-            self._fb["engine"] = "restic"     # (a plugin's left-out folders are full paths: restic takes them)
-            eng = "restic"
+            # (what this backup must leave out is given as full paths — a database's live files, other VMs' disks:
+            # Kopia's and tar's rules don't take those. Asked, never switched behind your back)
+            def use_restic() -> None:
+                self._fb["engine"] = "restic"
+                self._fb_engine()
+            self._menu_fns(f"📦 This backup has to leave some folders out ({len(self._fb['preset']['excludes'])}, "
+                           f"e.g. a database's live files) — {eng.capitalize()} can't be told to by their full path.", [
+                ("🛡 Use restic for this backup", use_restic), ("‹ Choose another tool", self._fb_tool)])
+            return
         gone = self._fb_engine_missing(eng)
         if not gone:
             self._fb_when()
@@ -819,7 +925,16 @@
             pass
         self.set_status("")
         got = [ln.strip() for ln in lines if ln.strip().startswith(("✅", "↻"))]
-        if code == 0:
+        partial = restic and rc == 3
+        if code == 0 and partial:
+            self._menu_fns(
+                f"⚠️ Your backup works — but it couldn't read everything.\n\n{len(got)} of its files were restored "
+                "and matched yours, but some files or folders couldn't be read, so they aren't in it. 📜 Logs › 📄 "
+                "Skipped Files lists them and why; the job's 🔍 What can it read? says how to fix it.",
+                [("📄 Show what was skipped", lambda: self._switch_to_view("view-logs")),
+                 ("🛟 Show my Recovery Scorecard", lambda: self._switch_to_view("view-recovery")),
+                 ("✅ Done", lambda: None)])
+        elif code == 0:
             self._menu_fns(
                 f"✅ Your backup works.\n\n'{name}' ran, and {len(got)} of its files were restored from it into a "
                 "temporary folder and matched yours:\n" + "\n".join(got[:3]) + "\n\nThe temporary copies are gone. "

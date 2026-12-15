@@ -338,6 +338,28 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.253
+
+**🚀 Set Up a Backup can back up an app, a database or a virtual machine** — not only folders. "What should be backed
+up?" starts with "What kind of thing?":
+- **🐳 An app running in Docker / Podman:** pick a running compose app — its compose folder and the data folders its
+  containers use are backed up, its database is dumped before every backup (and its live database files left out),
+  and data kept in named volumes is named (root-only folders: not in a file backup — said, never silently skipped).
+- **🗄️ A database in a container** (PostgreSQL, MySQL / MariaDB): dumped before every backup (the newest 7 kept),
+  and the dumps backed up — no dump, no backup.
+- **💻 A virtual machine:** its disks and definition, with a live snapshot, a pause or a shut-down while they're
+  copied (a disk on a zvol or LVM volume is explained, not attempted).
+- Then the usual steps — where, how often, the password — and the proof at the end (a few files restored and
+  compared).
+- Made safe before release (an independent review): the data folders an app's containers use are **ticked by you**
+  (a media library may belong in its own backup), and a container that mounts `/` or your home folder never turns
+  "this app" into "the whole computer"; an app's database is dumped even when it lives in a named volume; a stack in
+  a root-owned folder (`/opt/<app>`) dumps into your home folder; a VM gets its base image too and only its own
+  disks (not other VMs' in the same folder); a VM whose disks only root can read is explained, not "proven"; Docker
+  that only answers to sudo is said up front; and a backup that couldn't read everything ends with ⚠️, not ✅.
+- Kopia or tar picked in step 1 and a backup that must leave folders out by full path: you're asked to use restic
+  for it, never switched silently.
+
 ### 2026.12.10.252
 
 **Syncs show their progress like backups.**
@@ -410,18 +432,6 @@ Recovery Scorecard counts the restore as proven from day one. "Just run the firs
 - **🚀 Set Up a Backup, first page:** the extra-folder box now says what it does — "You can also choose another folder
   here — it's added to what you picked above, or backed up on its own if you untick everything above" (it read like
   you could only pick one way).
-
-### 2026.12.10.248
-
-- **No more prices.** 🛟 Recovery Scorecard › 💰 Costs & Restore Times is now **⏱ Restore Times**: how long getting
-  each backup back takes at your download speed. The built-in price list (B2, S3, Wasabi…) and the prices you could
-  type in are gone: prices change, and a wrong figure in a backup tool is worse than none — your provider's price
-  page has the real ones. The recovery runbook and `backupmanager.py restore-times` say the same (`costs` still
-  works as its old name).
-- **A check for code that would crash** (`tests/test_lint.py`, in CI): every file that ships is read for names that
-  don't exist and variables used before they're set — the mistake behind the "Turn a container into a compose
-  stack" crash fixed in .247, which no screen test reached. The add-ons are checked joined to the main script, the
-  way they run.
 <!-- recent-changes:end -->
 
 ## License

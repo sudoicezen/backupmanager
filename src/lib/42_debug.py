@@ -772,7 +772,7 @@ def sync_name(j: dict) -> str:
 
 
 def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
-    a["dest"] = ",".join(sync_dests(a) + [d for d in sync_dests(b) if d not in sync_dests(a)])
+    set_sync_dests(a, sync_dests(a) + [d for d in sync_dests(b) if d not in sync_dests(a)])
     if trigger_from is b:
         for k in ("trigger", "schedule", "settle_seconds", "max_wait_seconds"):
             if k in b:

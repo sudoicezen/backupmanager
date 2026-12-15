@@ -107,8 +107,11 @@ Every finding and fix is in [REVIEW-2026-12-15.md](REVIEW-2026-12-15.md). The ca
   system runs plans imported by an early release. Variables programs read settings from (TMPDIR, XDG_*) stay allowed.
 - **A Borg repository append-only on this computer is 🟡, not ✅.** `borg config` only works there, and this computer
   can switch it back or delete the folder: it slows a mistake, it doesn't stop ransomware.
-- **A comma in Path 2 is refused** rather than changing how destinations are stored (a list): no settings change for
-  existing syncs, and no folder name we've seen needs a comma there.
+- **A sync's destinations are a list** (`dests`, written by the editor, filled in once for older settings when they
+  load), next to `dest`, the same joined for everything that only shows it. First the comma was refused (the quick
+  fix); the owner then asked for the list. Given up: nothing — but `sync_dests()` uses the list only while it still
+  matches `dest`, so code that changes `dest` alone is read the old way and never syncs to a stale list. Extra
+  destinations in the editor are separated by commas, or by `;` when one has a comma in its name.
 - **Kopia, source empty: that run keeps every snapshot** (keep-latest set high, put back on the next run) rather than
   skipping the snapshot — the run still says the folders are empty, and nothing is pushed out. Not run with real Kopia
   yet (not installed on the test machine).

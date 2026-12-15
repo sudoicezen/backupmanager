@@ -302,7 +302,7 @@
                         root_kept.append(s.get("label") or s["id"])
                 elif len(remaining_dests) < len(dest_parts):   # (only some destinations used it: the rest stay)
                     old = dict(s)
-                    s["dest"] = ",".join(remaining_dests)
+                    set_sync_dests(s, remaining_dests)
                     apply_sync_job(self.state, s, old)
                     removed_syncs += 1
 

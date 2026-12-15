@@ -85,7 +85,8 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield from self._side("src", "Path 1 — from (source)", s.get("source", ""))
             yield from self._side("dst", "Path 2 — to (destination)", dests[0] if dests else "")
             yield Label("Also send Path 1 to (optional, one-way/copy only — full locations, comma-separated):")
-            yield Input(value=", ".join(dests[1:]), id="s-extra",
+            # (separated by commas — or by ; when one of them has a comma in its name)
+            yield Input(value=("; " if any("," in d for d in dests[1:]) else ", ").join(dests[1:]), id="s-extra",
                         placeholder="e.g. /mnt/usb/photos, me@nas:/backup/photos" if self.tool == "rsync"
                         else "e.g. gdrive:Backups/Photos, /mnt/usb/photos")
             yield Label("[bold]Skip these[/bold] — one per line: a name (node_modules), a path from the top of Path 1 "
@@ -403,7 +404,8 @@ class SyncJobModal(ModalScreen[dict | None]):
             if not loc or (not is_remote_location(loc) and not os.path.isabs(loc)):
                 self.app.notify(f"{name}: type a full local path (starting with /) or pick a remote.", severity="error")
                 return
-        extra = [x.strip() for x in self.query_one("#s-extra", Input).value.split(",") if x.strip()]
+        ev = self.query_one("#s-extra", Input).value
+        extra = [x.strip() for x in ev.split(";" if ";" in ev else ",") if x.strip()]
         extra = [x if is_remote_location(x) else os.path.expanduser(x) for x in extra]
         if any(not is_remote_location(x) and not os.path.isabs(x) for x in extra):
             self.app.notify("Extra destinations must be full paths (/…), remote:path or user@host:/path.", severity="error")
@@ -457,7 +459,8 @@ class SyncJobModal(ModalScreen[dict | None]):
                 self.app.notify("'Sync anyway after' must be at least as long as the wait after the last change.",
                                 severity="error")
                 return
-            problem = realtime_watch_problem({"source": src, "dest": ",".join([dst] + extra), "mode": mode,
+            problem = realtime_watch_problem({"source": src, "dests": [dst] + extra, "dest": ",".join([dst] + extra),
+                                              "mode": mode,
                                               "watch": watch}, self._timing_value("bisync_poll_seconds"))
             if not problem and tool == "rsync" and is_ssh_location(src):
                 problem = ("Real-time rsync watches Path 1 for changes, so Path 1 must be on this computer — "
@@ -492,12 +495,6 @@ class SyncJobModal(ModalScreen[dict | None]):
             self.app.notify("Speed limit: a number of MB/s from 0.1 up (like 20), or empty for none.", severity="error")
             return
         bw = int(bw) if bw == int(bw) else bw
-        # (destinations are kept as one comma-separated line: a comma inside a path would split it into two places —
-        # '~/Photos, 2024' became ~/Photos and 2024, and a two-way job with two places turns into a mirror)
-        if any("," in x for x in [dst, *extra]):   # (Path 1 is never split — only the destinations are)
-            self.app.notify("A Path 2 can't contain a comma here — rename the folder, or pick its parent.",
-                            severity="error", timeout=10)
-            return
         res = {
             "skip": skip,
             "label": self.query_one("#s-label", Input).value.strip(),
@@ -505,6 +502,8 @@ class SyncJobModal(ModalScreen[dict | None]):
             "alert_extras": self.query_one("#s-alert-extras", Checkbox).value,
             "alert_repeat": str(self.query_one("#s-alert-repeat", Select).value),
             "source": src.rstrip("/") if src != "/" else src,
+            # (the list is what counts — '~/Photos, 2024' is one place; "dest" is the same joined, for showing)
+            "dests": [dst] + extra,
             "dest": ",".join([dst] + extra),
             "mode": mode,
             "tool": tool,

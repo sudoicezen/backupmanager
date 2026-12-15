@@ -2614,3 +2614,23 @@ def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
     pol = subprocess.run(["kopia", "policy", "show", str(src), "--json"], env=env, capture_output=True, text=True,
                          timeout=120)
     assert json.loads(pol.stdout)["retention"]["keepLatest"] == 1, pol.stdout[:400]
+
+
+def test_mirror_into_a_folder_whose_name_has_a_comma(tmp_path):
+    """#5 of the review of 2026-12-15: Path 2 named 'Photos, 2024' is one place — the mirror copies there, and nothing
+    is made in a folder called 'Photos' or ' 2024'."""
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    src, dest = tmp_path / "src", tmp_path / "Photos, 2024"
+    for d in (src, dest):
+        d.mkdir()
+    (src / "a.jpg").write_text("x")
+    for loc in (str(src), str(dest)):
+        assert BM.write_marker(loc, BM.new_marker_info(loc))[0]
+    job = BM.set_sync_dests({"id": "comma", "label": "c", "source": str(src), "mode": "oneway", "trigger": "manual",
+                             "tool": "rclone"}, [str(dest)])
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    assert BM.apply_sync_job(st, job)[0]
+    _run(Path(job["script_path"]))
+    assert (dest / "a.jpg").exists()
+    assert not (tmp_path / "Photos").exists() and not (tmp_path / " 2024").exists()

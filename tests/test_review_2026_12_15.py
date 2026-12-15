@@ -246,3 +246,25 @@ def test_rsync_kept_folders_are_cleared_on_the_far_side(tmp_path):
     r = subprocess.run(["bash", "-c", f'KEEP_DAYS=14\n{fn}\nbm_kept_prune "$KR" user@host'], capture_output=True,
                        text=True, env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "KR": str(kept)})
     assert sorted(p.name for p in kept.iterdir()) == ["2999-01-01_000000", "notadate"], r.stderr
+
+
+def test_sync_destinations_are_a_list():
+    """#5: a sync's destinations are a list — '~/Photos, 2024' is one place. The list counts only while it matches
+    "dest" (code that changes "dest" alone is read the old way, never a stale list); older settings get it once."""
+    job = BM.set_sync_dests({"id": "s"}, ["/srv/Photos, 2024"])
+    assert job["dest"] == "/srv/Photos, 2024" and BM.sync_dests(job) == ["/srv/Photos, 2024"]
+    two = BM.set_sync_dests({"id": "t"}, ["/a", "nas:b"])
+    assert BM.sync_dests(two) == ["/a", "nas:b"]
+    two["dest"] = "/c"                                   # (changed without the list: the list isn't used)
+    assert BM.sync_dests(two) == ["/c"]
+    st = {"syncs": [{"id": "old", "source": "/x", "dest": "/a,/b", "mode": "oneway", "trigger": "manual"}]}
+    BM.normalize_sync_jobs(st)
+    assert st["syncs"][0]["dests"] == ["/a", "/b"] and BM.sync_dests(st["syncs"][0]) == ["/a", "/b"]
+    a = BM.set_sync_dests({"id": "a", "source": "/x"}, ["/p, q"])
+    BM.merge_syncs(a, BM.set_sync_dests({"id": "b", "source": "/x"}, ["/r"]), a)
+    assert a["dests"] == ["/p, q", "/r"] and BM.sync_dests(a) == ["/p, q", "/r"]
+    # a two-way job with one destination whose name has a comma stays two-way (it used to become a mirror)
+    st = {"syncs": [BM.set_sync_dests({"id": "bi", "source": "/x", "mode": "bisync", "trigger": "manual"},
+                                      ["/srv/Photos, 2024"])]}
+    BM.normalize_sync_jobs(st)
+    assert st["syncs"][0]["mode"] == "bisync"

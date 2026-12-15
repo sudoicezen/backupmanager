@@ -798,8 +798,8 @@
 
         def encrypt() -> None:
             def switch(crypt: str) -> None:
-                r = {**res, "dest": ",".join(crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
-                                             for d in sync_dests(res))}
+                r = set_sync_dests(dict(res), [crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
+                                               for d in sync_dests(res)])
                 why = self._validate_sync_job(r, None)      # (the new place: another job may already use it)
                 if why:
                     self._result("🔐 Encrypted folder", False, why + "\nThe sync job wasn't saved.")
@@ -863,8 +863,8 @@
 
         def switch(crypt: str) -> None:
             old = json.loads(json.dumps(job))
-            job["dest"] = ",".join(crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
-                                   for d in sync_dests(job))
+            set_sync_dests(job, [crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
+                                 for d in sync_dests(job)])
             ok, msg = apply_sync_job(self.state, job, old)
             for d in sync_dests(job):
                 if d.startswith(crypt + ":"):

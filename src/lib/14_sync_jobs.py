@@ -1554,7 +1554,21 @@ exit 75
 
 
 def sync_dests(job: dict) -> list[str]:
+    """A sync's destinations. Kept as a list ("dests", since the review of 2026-12-15 — a folder name with a comma is
+    one place, never two) next to "dest", the same joined for everything that shows it. The list counts only while
+    it still matches "dest": code that changes "dest" alone is read the old way — never a stale list."""
+    lst = job.get("dests")
+    if isinstance(lst, list) and lst and all(isinstance(d, str) and d.strip() for d in lst) and \
+            ",".join(lst) == str(job.get("dest", "")):
+        return [d.strip() for d in lst]
     return [d.strip() for d in str(job.get("dest", "")).split(",") if d.strip()]
+
+
+def set_sync_dests(job: dict, dests: list[str]) -> dict:
+    """Set a sync's destinations — the list and the joined text together (see sync_dests)."""
+    dests = [str(d).strip() for d in dests if str(d).strip()]
+    job["dests"], job["dest"] = dests, ",".join(dests)
+    return job
 
 
 def sync_scripts_dir(state: dict) -> Path:
@@ -1606,6 +1620,9 @@ def normalize_sync_jobs(state: dict) -> bool:
         if not s.get("id"):
             s["id"] = make_sync_id(s, taken)
             taken.add(s["id"])
+            changed = True
+        if not isinstance(s.get("dests"), list) and s.get("dest"):   # (older settings: the list, once)
+            set_sync_dests(s, sync_dests(s))
             changed = True
         if s.get("trigger") not in dict(SYNC_TRIGGERS):
             local_src = not is_rclone_remote(s.get("source", ""))

@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Round 7 of the review: what was decided while fixing it (decided 2026-12-15)](#round-7-of-the-review-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [A plan backed up from a ZFS snapshot stays a root plan (decided 2026-12-15)](#a-plan-backed-up-from-a-zfs-snapshot-stays-a-root-plan-decided-2026-12-15)
 - [Job scripts stay self-contained: no shared script library (decided 2026-12-15)](#job-scripts-stay-self-contained-no-shared-script-library-decided-2026-12-15)
 - [Coding practices: what the research changed, and what it didn't (decided 2026-12-15)](#coding-practices-what-the-research-changed-and-what-it-didnt-decided-2026-12-15)
@@ -81,6 +82,25 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## Round 7 of the review: what was decided while fixing it (decided 2026-12-15)
+
+- **bm-alert.py and bm-checkin.sh go back into config backups** (round 6 had left all of bin/ out): a restore with
+  the kit alone must still send alerts and check-ins — "never depend on backupmanager to restore". backupmanager.py's
+  copy and everything else in bin/ stay out; the app writes its own bm-alert.py over an older one at its next start.
+  The risk weighed: an archive could bring back a changed helper — but an archive's units already name what runs.
+- **A password change keeps the old key** whenever any job or plan on the repository couldn't get the new one (said,
+  with what to do) — a locked-out job is worse than an old key left valid.
+- **Kopia's repository folder is made only when you add the destination**, never when job files are written again: a
+  rewrite with the disk unplugged must never put a repository on the internal disk.
+- **The emptied check for imported Backrest plans** runs on the real folders only when every folder of the plan maps
+  to one that's there; otherwise no check — never a hold on a guess (the owner's main system runs such plans).
+- **Drill and check logs are kept 400 days** (the scorecard needs the last drill for 90).
+- **A sync's kept-folder tag includes this computer's name** (`uname -n`, not machine-id: a reinstall or restore
+  usually keeps the name, so its old kept copies stay its own).
+- **WireGuard re-deploy keeps the host's tunnel address**: both keys listed, the old one last (WireGuard gives an
+  address to the last peer naming it) until the new one is confirmed.
+- **An add-on's core_min never goes down** between builds (the last committed index is the floor).
 
 ## A plan backed up from a ZFS snapshot stays a root plan (decided 2026-12-15)
 

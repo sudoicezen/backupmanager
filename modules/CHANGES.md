@@ -5,6 +5,9 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **8** (2026-12-15, not released yet) — the Podman page works with podman-compose (it has no --project-directory:
+  run from the stack's folder; its relative compose file names are read as full paths); a move whose steps failed is
+  put back at once.
 - **7** (2026-12-15, not released yet) — a stack that isn't running isn't moved to Podman ("start it under Docker
   first": after the move there'd be nothing to check it against); the Podman page uses podman-compose when it's there
   (`podman compose` can hand the work to Docker's tool); a volume restore reads the whole tarball before emptying
@@ -72,6 +75,8 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **4** (2026-12-15, not released yet) — a re-deploy keeps the host's tunnel address (its old key keeps it until the new
+  one is confirmed); every older key of that host goes once the new one works.
 - **3** (2026-12-15, not released yet) — every device gets its own config file (deploy to hosts too: `alice@nas` and
   `root@nas` shared one, with its private key); a re-deploy keeps the host's working tunnel until the new one is in
   place; the key copied to a host is removed even when installing fails.

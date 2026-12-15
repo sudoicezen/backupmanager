@@ -178,7 +178,8 @@ bm_mirror_kept() {   # bm_mirror_kept DEST TAG [rsync] → this run's dated fold
     [[ -n "$K" ]] && printf '%s' "$K/$2-$(bm_jt)"
     return 0
 }
-bm_jt() { printf '%s' "$JOB_ID" | md5sum | cut -c1-6; }   # this job's tag on its dated folders
+bm_jt() { printf '%s %s' "$JOB_ID" "$(uname -n)" | md5sum | cut -c1-6; }   # this job's tag on its dated folders (+ this
+# computer's name: two computers' jobs with the same label, copying into one NAS folder, never prune each other's)
 bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders older than KEEP_DAYS go (by their name: a
     # kept file keeps its own old modification time)
     # (only this job's dated folders — and untagged ones from before tags, which no job can tell apart)
@@ -1012,7 +1013,7 @@ sync_worker() {
                 # (an unreadable file or two: rsync says so and deletes nothing that run — the count is still good)
                 # (23: some files or folders couldn't be read — lost+found; 24: files vanished while it looked: the count
                 # is still good, and rsync itself deletes nothing in a run with read errors)
-                { grep -q "skipping file deletion" "$DRYF" || (( DRC == 23 || DRC == 24 )); } && DRC=0
+                (( DRC == 23 || DRC == 24 )) && DRC=0   # ("skipping file deletion" comes with 23: no other exit trusted)
                 (( DRC != 0 )) && tail -n 20 -- "$DRYF" > "$RUN_LOG.count"   # (rsync's own reason, for the log)
                 rm -f "$DRYF"
                 (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
@@ -1206,7 +1207,7 @@ sync_worker() {
                 # (and the folders "apply the deletion" / "bring them back" made inside each side — deleted-<date>,
                 # replaced-<date>: the same days, and cleared at once on a disk with less than 10% free; the owner,
                 # 2026-12-15)
-                local KS KC
+                local KS KC KD
                 for KS in "$SOURCE" "$DEST"; do
                     KS="${KS%/}"
                     [[ "$KS" == *: ]] && KR="${KS}.backupmanager-kept" || KR="$KS/.backupmanager-kept"
@@ -1214,6 +1215,8 @@ sync_worker() {
                     [[ "$KR" == /* ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
                     [[ -n "$KC" ]] || continue
                     if [[ "$KR" == /* ]]; then
+                        # (root deletes only inside a root-only folder: a side that's yours is left as it is)
+                        if [[ $EUID -eq 0 ]]; then KD=$(bm_kept_root_ok "$KS" deleted-x) || continue; KR="$KD/.backupmanager-kept"; fi
                         [[ -d "$KR" && ! -L "$KR" ]] || continue
                         for KN in "$KR"/deleted-* "$KR"/replaced-*; do
                             KB=$(basename -- "$KN")
@@ -1730,7 +1733,13 @@ def sync_dests(job: dict) -> list[str]:
     if isinstance(lst, list) and lst and all(isinstance(d, str) and d.strip() for d in lst) and \
             ",".join(lst) == str(job.get("dest", "")):
         return [d.strip() for d in lst]
-    return [d.strip() for d in str(job.get("dest", "")).split(",") if d.strip()]
+    whole = str(job.get("dest", "")).strip()
+    parts = [d.strip() for d in whole.split(",") if d.strip()]
+    # (older settings: a comma joined several places — each a full path or a remote. A piece that's neither
+    # ("/mnt/nas/Photos, 2024" → " 2024") means the comma was part of ONE folder's name)
+    if len(parts) > 1 and not all(p.startswith("/") or re.match(r"^[\w.@-]+:", p) for p in parts):
+        return [whole]
+    return parts
 
 
 def set_sync_dests(job: dict, dests: list[str]) -> dict:
@@ -1957,11 +1966,20 @@ def root_conf_problem(data: bytes) -> str | None:
         text = _rclone_conf_plain(data)   # (read with its stored password; none stored: root couldn't open it either)
         if text is None:
             return None
+    encrypted = rclone_conf_encrypted(data.decode("utf-8", "replace"))
     for ln in text.splitlines():
         kv = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", ln)
         if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
             return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
                     "Use rclone's own SSH (key_file) for that remote, or run this job as you")
+        # (an encrypted config can't be given root's own copies of the files it names — root_rclone_conf_copy
+        # rewrites plain text only: a key file root may not use as it is would be read from your folders)
+        if encrypted and kv and kv.group(1).lower().endswith("_file"):
+            val = os.path.expanduser(kv.group(2))
+            if val.startswith("/") and not os.path.isdir(val) and not root_may_read(val):
+                return (f"it's encrypted and its `{kv.group(1)}` is {val} — a file root would read from your folders "
+                        "at every run. Move that file somewhere only root can change, or use a config that isn't "
+                        "encrypted, or run this job as you")
     return None
 
 
@@ -3335,8 +3353,9 @@ def sync_emptied(job: dict) -> int:
 
 
 def sync_job_tag(job: dict) -> str:
-    """The tag a job's scripts put on their dated kept folders (md5 of its id, 6 characters — bm_jt / JT)."""
-    return hashlib.md5(str(job.get("id", "")).encode()).hexdigest()[:6]
+    """The tag a job's scripts put on their dated kept folders (md5 of its id and this computer's name, 6
+    characters — bm_jt / JT: the same text as `printf '%s %s' "$JOB_ID" "$(uname -n)"`)."""
+    return hashlib.md5(f"{job.get('id', '')} {os.uname().nodename}".encode()).hexdigest()[:6]
 
 
 def sync_kept_locations(job: dict) -> list[str]:
@@ -3378,9 +3397,17 @@ def sync_kept_locations(job: dict) -> list[str]:
 KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}(-[0-9a-f]{6})?$")   # (two-way: "-<job>" since 2026-12-15)
 
 
-def sync_kept_folders(job: dict) -> list[dict]:
-    """This job's dated kept-copy folders that exist now: {where, name, path, date (time.struct)}."""
+def sync_kept_folders(job: dict, state: dict | None = None) -> list[dict]:
+    """This job's dated kept-copy folders that exist now: {where, name, path, date (time.struct)}. Only what this job
+    made: its own tag; folders with no tag (made before tags, or "apply the deletion" / "bring them back" of a two-way
+    sync — deleted-/replaced-<date>) only where no other job of `state` keeps copies too — they can't be told apart."""
     res, tag = [], sync_job_tag(job)
+    shared: set[str] = set()
+    for o in (state or {}).get("syncs") or []:
+        if isinstance(o, dict) and o.get("id") != job.get("id"):
+            shared.update(sync_kept_locations(o))
+    sides = {(s.rstrip("/") + "/.backupmanager-kept") for s in [job.get("source", ""), *sync_dests(job)] if s} \
+        if job.get("mode") == "bisync" else set()
     for loc in sync_kept_locations(job):
         if loc.startswith("/"):
             try:
@@ -3391,11 +3418,17 @@ def sync_kept_folders(job: dict) -> list[dict]:
             rc, outp = _run_quiet(["rclone", "lsf", "--dirs-only", "--max-depth", "1", loc], timeout=120)
             names = [x.strip().rstrip("/") for x in outp.splitlines() if x.strip()] if rc == 0 else []
         for name in names:
-            m = KEPT_DATE_RE.fullmatch(name) or re.fullmatch(r"(?:deleted|replaced)-(\d{4}-\d{2}-\d{2})_\d{6}", name)
-            # (only what this job made: its own tag, or none (made before tags) — another job's folders sharing this
-            # place are never listed, so never deleted from here)
-            if not m or (m.lastindex and m.lastindex >= 2 and m.group(2) and m.group(2)[1:] != tag):
-                continue
+            m = KEPT_DATE_RE.fullmatch(name)
+            if m:
+                if m.group(2) and m.group(2)[1:] != tag:
+                    continue          # (another job's — or the same job's on another computer)
+                if not m.group(2) and loc in shared:
+                    continue          # (no tag, in a place another job uses too: could be its)
+            else:
+                # deleted-/replaced-<date>: a two-way sync's own, made inside one of its sides — never a mirror's
+                m = re.fullmatch(r"(?:deleted|replaced)-(\d{4}-\d{2}-\d{2})_\d{6}", name)
+                if not m or loc not in sides or loc in shared:
+                    continue
             res.append({"where": loc, "name": name, "path": f"{loc.rstrip('/')}/{name}",
                         "date": time.strptime(m.group(1), "%Y-%m-%d")})
     return res

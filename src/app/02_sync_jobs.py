@@ -583,7 +583,7 @@
         self.set_status("⏳ Looking for kept copies…")
 
         def work() -> None:
-            folders = sync_kept_folders(job)
+            folders = sync_kept_folders(job, self.state)
             self.call_from_thread(show, folders, sync_kept_size(folders) if folders else "")
 
         def show(folders: list[dict], size: str) -> None:
@@ -610,7 +610,8 @@
                 if f["path"].startswith("/"):
                     p = f["path"]
                     # (only a real folder named as the script names them — never a link put in its place)
-                    rc = 1 if os.path.islink(p) or ".backupmanager-kept" not in p else \
+                    legacy = str(sync_run_dirs(job)["bisync"] / "kept") + "/"   # (where older versions kept them)
+                    rc = 1 if os.path.islink(p) or (".backupmanager-kept" not in p and not p.startswith(legacy)) else \
                         subprocess.run(["rm", "-rf", "--", p], capture_output=True).returncode
                 else:
                     rc = _run_quiet(["rclone", "purge", f["path"]], timeout=600)[0]
@@ -629,7 +630,7 @@
         """The owner's choice (round 6): a removed job, or one whose destination changed, has no script left to clear
         its kept copies — offer to delete them (size shown, typed "I agree"); declined: where they are is said."""
         def work() -> None:
-            folders = [f for f in sync_kept_folders(job) if only is None or f["where"] in only]
+            folders = [f for f in sync_kept_folders(job, self.state) if only is None or f["where"] in only]
             if folders:
                 self.call_from_thread(ask, folders, sync_kept_size(folders))
 

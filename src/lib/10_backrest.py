@@ -301,6 +301,14 @@ def br_script(job: dict) -> str:
             # real one — left as it was, it would match nothing and the folder would be backed up after all
             return br_real_path(br_rel_abs(e), d_maps) or e
         d_paths = " ".join(q(x) for x in (br_live_paths(d) if d_real else d.get("paths") or []))
+        # (the folders the "emptied" check looks at, on this computer: a plan still on container paths too (round 7 —
+        # imported plans had no check), but only when EVERY one of its folders maps to a real one — one known only
+        # inside the container: no check (never a guess that holds thinning))
+        chk = br_live_paths(d) if d_real else (
+            [x for p in d.get("paths") or [] for x in (br_expand(p, d.get("maps") or []) or [p])]
+            if all(br_real_path(p, d.get("maps") or []) or br_expand(p, d.get("maps") or [])
+                   for p in d.get("paths") or []) else [])
+        chk = [x for x in chk if x.startswith("/")] if all(x.startswith("/") for x in chk) else []
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
         cases.append(f"""    {i}) export RESTIC_REPOSITORY={br_repo_bash(d)}
@@ -321,6 +329,7 @@ def br_script(job: dict) -> str:
        BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
+       EMPTYCHK=({' '.join(q(x) for x in dict.fromkeys(chk))})
        SAVED=({' '.join(q(x + '::' + r) for x, r in (br_places(d, single=True).items() if d_real else []))})
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
@@ -476,8 +485,8 @@ mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
 {LOG_TIDY_BASH}
 # (root's logs in /var/log never fill it: this plan's own, its checks' and drills' — 60 days, the newest 200 at most)
 bm_log_tidy {q(str(BR_LOG_DIR))} "{base}-{LOG_DATE_GLOB}.log"
-bm_log_tidy {q(str(BR_LOG_DIR))} "check-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log"
-bm_log_tidy {q(str(BR_LOG_DIR))} "drill-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "check-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log" 400
+bm_log_tidy {q(str(BR_LOG_DIR))} "drill-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log" 400
 LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
@@ -527,12 +536,13 @@ for D in $(seq 0 $((NDEST - 1))); do
     fi
     [ -n "$DRY" ] && exit 0
     # (every folder empty but its .sync marker and breadcrumb — deleted by mistake, or ransomware: the snapshot is made,
-    # but old ones are NOT thinned this run — the same check every other engine has; folders only known inside the
-    # container count as not empty)
+    # but old ones are NOT thinned this run — the same check every other engine has; a folder only known inside the
+    # container, or one that isn't there, counts as not empty: never held on a guess)
     SRC_EMPTY=0
-    if [ "$REAL" = 1 ] && [ ${{#PATHS[@]}} -gt 0 ]; then
+    if [ ${{#EMPTYCHK[@]}} -gt 0 ]; then
         SRC_EMPTY=1
-        for S in "${{PATHS[@]}}"; do
+        for S in "${{EMPTYCHK[@]}}"; do
+            [ -d "$S" ] || {{ SRC_EMPTY=0; break; }}
             [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
         done
     fi

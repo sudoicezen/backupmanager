@@ -2,9 +2,9 @@
  "_about": "Each add-on's version (bump it when its file changes \u2014 tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
  "modules": {
   "container_common": {
-   "version": 7,
+   "version": 8,
    "core_min": "2026.12.10.254",
-   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too. A stack that isn't running isn't moved to Podman (start it under Docker first). The Podman page uses podman-compose when it's there. A volume restore reads the whole tarball before emptying anything. Save images: a quote in the folder name is safe."
+   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too. A stack that isn't running isn't moved to Podman (start it under Docker first). The Podman page uses podman-compose when it's there. A volume restore reads the whole tarball before emptying anything. Save images: a quote in the folder name is safe. The Podman page works with podman-compose (it has no --project-directory: run from the stack's folder); a stack's compose files are kept as full paths; a move whose steps failed is put back at once."
   },
   "docker": {
    "version": 1,
@@ -22,9 +22,9 @@
    "notes": "Removing or ending a rehearsal says exactly what couldn't be removed (restored files, a disk) and keeps it listed to end again \u2014 it said \"gone\" whatever happened; the monthly run's report says so too. Plus version 2's fixes."
   },
   "wireguard": {
-   "version": 3,
+   "version": 4,
    "core_min": "2026.12.10.254",
-   "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused \u2014 the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails."
+   "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused \u2014 the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed); every older key of that host goes once the new one works."
   },
   "firewall": {
    "version": 1,

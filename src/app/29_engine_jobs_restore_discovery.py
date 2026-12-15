@@ -219,7 +219,10 @@
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
         self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
         self.state["backup_jobs"].append(job)
-        save_state(self.state)   # (a new local kopia folder: made by generate_engine_backup_files, for every destination)
+        save_state(self.state)
+        # (a new local kopia folder: made now, while you're here — only for destinations new in this save)
+        kopia_make_local_folders(job, {r["repo"] for r in restic_repos(job)} -
+                                 {r["repo"] for r in (restic_repos(previous) if previous else [])})
         ok, msg = generate_engine_backup_files(job, self.state)
         self.refresh_all()
         if self.selected_log_unit == "ALL" and self.log_streaming:

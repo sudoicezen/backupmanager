@@ -23,16 +23,20 @@ def src_empty_bash() -> str:
             "# good copy)\n"
             "SRC_EMPTY=1\n"
             'for S in "${SOURCE_DIRS[@]}"; do\n'
-            '    [[ -n "$(find "$S" -mindepth 1 "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit 2>/dev/null)" ]] && SRC_EMPTY=0\n'
+            '    [[ -n "$(find "$S" -mindepth 1 \\( -type d \\( "${SRC_EMPTY_PRUNE[@]:--false}" \\) -prune \\) -o '
+            '\\( "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit \\) 2>/dev/null)" ]] && SRC_EMPTY=0\n'
             "done")
 
 
-def src_empty_skip_bash(job: dict) -> str:
+def src_empty_skip_bash(job: dict, engine: str = "restic") -> str:
     """What the "source emptied" check doesn't count as a file (round 6: an editor lock or a temp file left in an
     emptied folder made it "not empty", and old backups were thinned): the same leftovers a sync leaves alone, the
     marker and breadcrumb, and the job's own excludes that are a plain name or a full path. Counting too little only
-    means one run keeps every old backup — the safe side."""
-    args = []
+    means one run keeps every old backup — the safe side.
+    A plain name: restic, Borg and tar match it anywhere in the path — a folder ABOVE the source too, and then back up
+    nothing, so the check agrees. Kopia's rules start at each source: there it only counts below it (SRC_EMPTY_PRUNE,
+    folders of that name skipped) — "*/name/*" matched the source's own parent and held thinning for ever (round 7)."""
+    args, prune = [], ["-false"]
     for pat in [".sync", CRUMB_NAME, *RCLONE_BUILTIN_EXCLUDES]:
         if "/" not in pat:
             args += ["!", "-name", pat]
@@ -41,8 +45,13 @@ def src_empty_skip_bash(job: dict) -> str:
         if ex.startswith("/") and ex not in ("", "/") and any(ex.startswith(s.rstrip("/") + "/") for s in job_sources(job)):
             args += ["!", "-path", ex, "!", "-path", ex + "/*"]
         elif ex and "/" not in ex:
-            args += ["!", "-name", ex, "!", "-path", f"*/{ex}/*"]
-    return "SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")"
+            if engine == "kopia":
+                args += ["!", "-name", ex]
+                prune += ["-o", "-name", ex]
+            else:
+                args += ["!", "-name", ex, "!", "-path", f"*/{ex}/*"]
+    return ("SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")\n"
+            "SRC_EMPTY_PRUNE=(" + " ".join(shlex.quote(a) for a in prune) + ")")
 
 
 def keep_old_password(p: Path, new: str) -> None:
@@ -584,8 +593,8 @@ fi
 
 {LOG_TIDY_BASH}
 bm_log_tidy "$LOG_DIR" "{slug}-{LOG_DATE_GLOB}.log"   # (its logs: 60 days, and the newest 200 at most)
-bm_log_tidy "$LOG_DIR" "check-{job_stem("restic", job)}-{LOG_DATE_GLOB}.log"   # (its checks and restore drills too)
-bm_log_tidy "$LOG_DIR" "drill-{job_stem("restic", job)}-{LOG_DATE_GLOB}.log"
+bm_log_tidy "$LOG_DIR" "check-{job_stem("restic", job)}-{LOG_DATE_GLOB}.log" 400   # (its checks and restore drills too)
+bm_log_tidy "$LOG_DIR" "drill-{job_stem("restic", job)}-{LOG_DATE_GLOB}.log" 400
 
 IDX=$(( ${{REPO_INDEX:-1}} - 1 ))
 if (( IDX < 0 || IDX >= ${{#REPOS[@]}} )); then

@@ -705,6 +705,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         # each repository in its own subshell: one's login file never carries over to the next
         body += [f"echo; echo {q('>>> ' + show)}", "sleep 1; L0=$(wc -l < \"$LOG\")", "if ("]
         if envf.get(repo):
+            # (an address from the environment you started it in never counts — only the login file's, or the job's)
+            body.append("unset RESTIC_REPOSITORY RESTIC_REPOSITORY_FILE")
             body.append(f"set -a; [ -f {q(envf[repo])} ] && . {q(envf[repo])}; set +a")
         if kind in ("restic", "backrest"):
             # (a login file may name the address itself — a rest-server's, with its login — or only hold cloud keys

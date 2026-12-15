@@ -663,8 +663,11 @@
                 plans = [d2 for j2 in self.state.get("backrest_jobs", []) for d2 in br_dests(j2)
                          if d2.get("uri") == job["uri"]]
                 # your own restic jobs on it (the plans' own files are updated just below)
-                log += self._also_new_password("restic", job["uri"], new,
+                also = self._also_new_password("restic", job["uri"], new,
                                                {str(BR_SECRET_DIR / d2["name"]) + ".pass" for d2 in plans})
+                log += also
+                if any(n.startswith("⚠️") for n in also):   # (a job still has only the old one: it stays valid)
+                    drop_old.clear()
                 for j2 in plans:
                     f2 = Path(str(BR_SECRET_DIR / j2["name"]) + ".pass")
                     subprocess.run(["sudo", "-n", "cp", "-p", str(f2), f"{f2}.old-{stamp}"], capture_output=True)
@@ -709,12 +712,21 @@
                                                                 if shared else ""))
             # (every other job on this repository gets the new password BEFORE the old key goes — B7's order for
             # them too: one that couldn't be updated still opens it with the old one)
-            log += self._also_new_password(kind, r["repo"], new, {pf, target})
+            # (moved to a file of its own: the old file isn't "done" — other jobs on THIS repository that use it are
+            # found and said, since it opens another repository too, and keep the old key valid below)
+            also = self._also_new_password(kind, r["repo"], new, {target} if target != pf else {pf})
+            log += also
+            kept_old = bool(drop_old) and any(n.startswith("⚠️") for n in also)
+            if kept_old:   # (one of them still has only the old password: taking it away would lock that job out)
+                drop_old.clear()
+                log.append("ℹ️ The old password still opens this repository too — a job above has only the old one. "
+                           "Give it the new password, then change the password again to remove the old one.")
             for c2, old2 in drop_old:
                 remove_old(c2, old2)
             log_activity("Security", f"Password changed for {_no_login(r['repo'])} ({job_title(kind, job)})")
             done(True, (f"New password for {_no_login(r['repo'])}:\n\n    {new}\n\nSave it NOW (password manager or "
-                        "paper) — the old one no longer opens this repository.\n" if show else
+                        "paper)" + (" — the old one still opens it too, for the job that couldn't be updated.\n"
+                                    if kept_old else " — the old one no longer opens this repository.\n") if show else
                         f"{_no_login(r['repo'])} now uses your new password.\n") +
                  "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one.")
         except Exception as e:  # noqa: BLE001

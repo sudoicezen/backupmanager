@@ -1114,17 +1114,24 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             {"kind": "input", "id": "dns", "label": "DNS for the device (optional):", "value": dns},
         ]
 
-    def _wg_make_peer(self, t: dict, name: str, v: dict, behind: str = "", host_key: str = "") -> tuple[dict, str]:
-        """Create a peer on server tunnel t; returns (peer, client config text)."""
+    def _wg_make_peer(self, t: dict, name: str, v: dict, behind: str = "", host_key: str = "",
+                      addr: str = "", before: dict | None = None) -> tuple[dict, str]:
+        """Create a peer on server tunnel t; returns (peer, client config text). addr: keep this tunnel address (a
+        re-deploy); before: list the new peer ahead of this one (the old peer — the LAST peer with an address gets it
+        from WireGuard, so the host keeps working on its old key until the new one is confirmed)."""
         priv, pub = wg_genkey()
-        addr = wg_next_address(t)
+        addr = addr or wg_next_address(t)
         lan = local_lan_networks()
         nets = lan if v["route"] == "lan" else []
         routing = {"mode": "full" if v["route"] == "full" else "split", "nets": nets, "dns": v.get("dns", "").strip()}
         peer = {"name": name, "public_key": pub, "allowed_ips": ", ".join([addr] + ([behind] if behind else [])),
                 "host_key": host_key, "route": v["route"], "dns": v.get("dns", "").strip()}
         conf = wg_client_conf(t, peer, priv, v["endpoint"].strip(), routing)
-        t.setdefault("peers", []).append(peer)
+        peers = t.setdefault("peers", [])
+        if before is not None and before in peers:
+            peers.insert(peers.index(before), peer)
+        else:
+            peers.append(peer)
         WG_CLIENT_DIR.mkdir(parents=True, exist_ok=True)
         os.chmod(WG_CLIENT_DIR, 0o700)
         # (every device its own file — the one place all callers pass through (V17 came back through "deploy to
@@ -1427,16 +1434,21 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 key = self._remote_key(h)
                 # (a re-deploy: the old peer STAYS until the host has its new config — a failed copy or install must
                 # never cut off a host that worked, maybe the very one this SSH goes through)
-                old = next((p for p in t.get("peers", []) if p.get("host_key") == key), None)
+                # (every peer of this host is "old" — an earlier re-deploy that wasn't confirmed left two). The new
+                # one keeps the host's tunnel address: SSH entries, syncs and backups that name it go on working
+                olds = [p for p in t.get("peers", []) if key and p.get("host_key") == key]
+                old = olds[-1] if olds else None
+                addr = str(old.get("allowed_ips", "")).split(",")[0].strip() if old else ""
                 name = h.get("alias") or h["host"]
-                peer, conf = self._wg_make_peer(t, name, v, "", key)
-                jobs.append((h, peer, conf, old))
+                peer, conf = self._wg_make_peer(t, name, v, "", key, addr=addr, before=olds[0] if olds else None)
+                jobs.append((h, peer, conf, olds))
             ok, msg = apply_wg_tunnel(t)
             results = []
             with self.suspend():
                 print("\033[2J\033[H", end="")
                 print(f"📦 Deploying WireGuard '{t['name']}' to {len(jobs)} host(s)  ({msg})\n")
-                for h, peer, conf, old in jobs:
+                for h, peer, conf, olds in jobs:
+                    old = olds[-1] if olds else None
                     who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
                     print(f"━━━ {who} → {peer['allowed_ips']} ━━━", flush=True)
                     installed_maybe = False   # (did the new config possibly reach /etc/wireguard on the host?)
@@ -1460,13 +1472,18 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     if rc == 0:
                         peer["deployed"] = who
                         print("    ✅ Done")
-                        if old and old in t.get("peers", []):   # (its replacement works: the old key goes)
-                            t["peers"].remove(old)
-                            if old.get("conf_file") and old["conf_file"] != peer["conf_file"]:
-                                with contextlib.suppress(OSError):
-                                    os.unlink(old["conf_file"])
+                        for o in olds:   # (its replacement works: the old keys go — the address is the new one's)
+                            if o in t.get("peers", []):
+                                t["peers"].remove(o)
+                                if o.get("conf_file") and o["conf_file"] != peer["conf_file"]:
+                                    with contextlib.suppress(OSError):
+                                        os.unlink(o["conf_file"])
                     elif installed_maybe:
-                        # (unknown: BOTH peers stay, so the host works with whichever key it has now)
+                        # (unknown: BOTH peers stay, so the host works with whichever key it has now — the address
+                        # goes to the new key, listed last: the config most likely got there)
+                        if peer in t.get("peers", []):
+                            t["peers"].remove(peer)
+                            t["peers"].append(peer)
                         print(f"    ⚠️ Not confirmed (exit {rc}) — the host may already use its new config. Both its "
                               "old and new keys stay allowed here; check the host, then remove the device you don't "
                               "need on the WireGuard page.")

@@ -465,9 +465,13 @@
         self.call_from_thread(self._cfgbak_restored, rep, cats, note)
 
     def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
-        # (the programs the timers run — bm-alert.py, backupmanager.py's copy — are never taken from an archive:
-        # written now from this running version, so restored jobs send their alerts at once)
+        # (the programs the timers run are written now from this running version — bm-alert.py over the archive's
+        # older copy, backupmanager.py's copy (never in an archive) — so restored jobs send their alerts at once)
         install_alert_helper()
+        with contextlib.suppress(Exception):   # (check-ins on: bm-checkin.sh written from the restored settings)
+            cc = checkin_cfg()
+            if cc["kind"] != "off":
+                checkin_install(cc)
         if self.state.get("cfgbak_jobs") or self.state.get("monitors") or any(
                 self.state.get(k) for k in ("restic_jobs", "backup_jobs", "backrest_jobs", "syncs")):
             install_job_script_copy()
@@ -1394,6 +1398,7 @@
                 job.setdefault("extra_repos", []).append(
                     {"repo": repo, "password_file": pass_path, "import_existing": imported})
                 save_state(self.state)
+                kopia_make_local_folders(job, {repo})   # (a new local kopia folder: made now, never by a rewrite)
                 ok, msg = self._regenerate_job(kind, job)
                 self.refresh_all()
                 self.update_dependency_indicator()

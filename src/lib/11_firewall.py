@@ -100,14 +100,17 @@ def state_repair_types(data: dict) -> list[str]:
             data[k] = copy.deepcopy(dv)
             fixed.append(k)
     # (settings not in DEFAULT_STATE that start-up code reads by kind: a list where an object belongs crashed every start)
-    for k, kind, dv in (("local_plugins", dict, {}), ("official_off", list, []), ("discord_webhook", str, ""),
-                        ("plugins_enabled", list, [])):
+    if "plugins_enabled" in data and not isinstance(data["plugins_enabled"], list):
+        data.pop("plugins_enabled")   # (gone, not []: the first start then turns on what this computer uses)
+        fixed.append("plugins_enabled")
+    for k, kind, dv in (("local_plugins", dict, {}), ("official_off", list, []), ("discord_webhook", str, "")):
         if k in data and not isinstance(data[k], kind):
             data[k] = copy.deepcopy(dv)
             fixed.append(k)
     n = data.get("notify")
-    if isinstance(n, dict) and "channels" in n and not isinstance(n["channels"], list):
-        n["channels"] = []
+    if isinstance(n, dict) and "channels" in n and (not isinstance(n["channels"], list)
+                                                    or not all(isinstance(c, str) for c in n["channels"])):
+        n["channels"] = [c for c in n["channels"] if isinstance(c, str)] if isinstance(n["channels"], list) else []
         fixed.append("notify.channels")
     for k in STATE_JOB_LISTS:
         v = data.get(k)
@@ -128,14 +131,30 @@ def load_state() -> dict:
     scrub_activity_log()
     if STATE_FILE.exists():
         try:
-            raw = json.loads(STATE_FILE.read_text())
-            # ([] / null / bytes that aren't text — a bad sector: as unreadable as broken JSON. Only the reading is
-            # judged here: a fault further down never moves good settings aside)
+            blob = STATE_FILE.read_bytes()
+        except OSError as e:
+            # (a read error — a bad sector, a full or vanished disk: never treated as "no settings" — a save would
+            # overwrite the real file with an empty setup. Said, and the app stops. Only the READING is judged here:
+            # a write that fails further down (a migration on a full disk) isn't "couldn't read")
+            print(f"ERROR: couldn't read {STATE_FILE}: {e.strerror or e} - nothing was changed. Check the disk, then "
+                  "start backupmanager again.", file=sys.stderr)
+            raise SystemExit(1)
+        try:
+            raw = json.loads(blob.decode("utf-8"))
+            # ([] / null / bytes that aren't text — a bad sector: as unreadable as broken JSON)
             if not isinstance(raw, dict):
                 raise json.JSONDecodeError("not a settings object", "", 0)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # Keep the broken file instead of silently overwriting it on the next save
+            # (restic jobs are not re-discoverable from disk).
+            backup = STATE_FILE.with_name(f"state.corrupt-{int(time.time())}.json")
+            with contextlib.suppress(FileNotFoundError):   # (another process moved it aside first)
+                STATE_FILE.rename(backup)
+            print(f"WARNING: {STATE_FILE} was unreadable; moved to {backup}", file=sys.stderr)
+        else:
             global LOADED_SETTINGS_FORMAT
             try:
-                LOADED_SETTINGS_FORMAT = int(raw.get("settings_format") or 0) if isinstance(raw, dict) else 0
+                LOADED_SETTINGS_FORMAT = int(raw.get("settings_format") or 0)
             except (TypeError, ValueError):
                 LOADED_SETTINGS_FORMAT = 0
             data = {**copy.deepcopy(DEFAULT_STATE), **raw}
@@ -148,23 +167,13 @@ def load_state() -> dict:
                 with contextlib.suppress(OSError):
                     save_state(data)
             merge_measured(data)
-            if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
-                with contextlib.suppress(OSError):
-                    save_state(data)
+            try:
+                if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
+                    with contextlib.suppress(OSError):
+                        save_state(data)
+            except OSError:
+                pass   # (it couldn't write the channel files — a full disk: tried again at the next start)
             return _remember_state(data)
-        except OSError as e:
-            # (a read error — a bad sector, a full or vanished disk: never treated as "no settings" — a save would
-            # overwrite the real file with an empty setup. Said, and the app stops.)
-            print(f"ERROR: couldn't read {STATE_FILE}: {e.strerror or e} - nothing was changed. Check the disk, then "
-                  "start backupmanager again.", file=sys.stderr)
-            raise SystemExit(1)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            # Keep the broken file instead of silently overwriting it on the next save
-            # (restic jobs are not re-discoverable from disk).
-            backup = STATE_FILE.with_name(f"state.corrupt-{int(time.time())}.json")
-            with contextlib.suppress(FileNotFoundError):   # (another process moved it aside first)
-                STATE_FILE.rename(backup)
-            print(f"WARNING: {STATE_FILE} was unreadable; moved to {backup}", file=sys.stderr)
     fresh = copy.deepcopy(DEFAULT_STATE)
     # a new setup has nothing old to put right — but one whose settings file was unreadable still has the scripts
     # and units older versions wrote: that one isn't stamped (it goes through the fix-ups like any old setup)

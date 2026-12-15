@@ -31,6 +31,10 @@ CFGBAK_REMAP_CATS = {"app", "units", "scripts", "kopia", "ssh", "system", "rclon
 # the program's own files in its settings folder: never backed up, never put back from an archive (an older or changed
 # copy there is code the timers or the app would run) — the app writes its own
 CFGBAK_PROGRAM_DIRS = ("venv", "modules", "official-plugins", "bin")
+# …except the two small helpers restored timers run, which only the app could write again: a restore with the kit
+# alone (no backupmanager) must still send alerts (bm-alert.py) and check-ins (bm-checkin.sh — it holds the check-in
+# key: filed with the passwords). The app writes its own bm-alert.py over an older one at its next start.
+CFGBAK_BIN_KEPT = ("bm-alert.py", "bm-checkin.sh")
 
 def rclone_config_path() -> Path:
     if shutil.which("rclone"):
@@ -236,13 +240,19 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
                            ".repo")) or ".rclone-" in n
     if cat in ("app", "secrets", "kopia"):
         # (never the program's own files: venv, add-ons, the copies timers run — backupmanager's CFGBAK_PROGRAM_DIRS)
+        if p in (CFG + "/bin/bm-alert.py", CFG + "/bin/bm-checkin.sh"):   # (backupmanager's CFGBAK_BIN_KEPT)
+            return True
         return under(p, CFG) and not any(under(p, CFG + "/" + d) for d in ("venv", "modules", "official-plugins", "bin"))
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
         # (or exactly the file THIS computer's rclone uses — RCLONE_CONFIG may give it any name; never any other .conf:
         # a systemd drop-in is one too)
         here = os.environ.get("RCLONE_CONFIG", "")
-        return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (bool(here) and under(p, HOME) and
+        # (a file named like an rclone config: never in a "*.d" folder — systemd's and environment.d's drop-ins
+        # are .conf files that decide what your services run — and inside ~/.config only in its rclone folder)
+        named = under(p, HOME) and n.endswith(".conf") and "rclone" in n and not d.endswith(".d") and (
+            not under(p, HOME + "/.config") or under(p, HOME + "/.config/rclone"))
+        return named or (bool(here) and under(p, HOME) and
                 os.path.realpath(p) == os.path.realpath(here)) or (os.path.basename(d) == "v" and (
             under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
@@ -752,7 +762,8 @@ LUKS_HEADER_DIR = CONFIG_DIR / "luks-headers"
 CFGBAK_SECRET_FILES = {"notify-secrets.json", "ai-key", "status-web.key", "status-actions.key", "bm-checkin.sh"}
 
 
-_COPY_SUFFIX = re.compile(r"(\.(old|bak|hand-edited|tmp|part)(-[^/]*)?|\.bak-backupmanager|"
+_COPY_SUFFIX = re.compile(r"(\.(old|bak|hand-edited|tmp|part|before-restore)(-[^/]*)?|\.bak-backupmanager|"
+                          r"\.(orig|save|swp|dpkg-[a-z]+|rpm[a-z]+)|\.\d{1,3}|"
                           r"\.\d{4}-\d\d-\d\d[^/]*|\.\d{8}[-_]?\d*|~)$")
 
 
@@ -775,9 +786,13 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
         base in CFGBAK_SECRET_FILES or fn.endswith(ext) or base.endswith(ext) or base == ".env"
 
 
-_URL_QS_SECRET_RE = re.compile(r"(?i)([?&](?:token|access_token|key|api_?key|password|pass|pwd|secret|sig|signature)=)[^&\s#]+")
+# (any query key that names a secret: token, access_token, api_key, client_secret, X-Amz-Signature, auth, passwd…)
+_URL_QS_SECRET_RE = re.compile(r"(?i)([?&][a-z0-9_.-]*(?:token|key|pass|pwd|secret|sig|auth|credential)[a-z0-9_.-]*=)"
+                               r"[^&\s#]+")
 # (user:password@ — a host:port followed by a path is never one: rest:http://nas:8000/alex@laptop keeps its address)
-_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{0,64}):(?!\d{1,5}(?:/|$|\s))(\S*)@(?=[^\s@/]+)")
+# (a user never holds "[" — that's an IPv6 address: rest:http://[::1]:8000/alex@laptop is left whole. A ":digits/"
+# right after the user is a port, as URLs read it — a password starting with digits and "/" must be %-encoded anyway)
+_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@\[\]]{0,256}):(?!\d{1,5}(?:/|$|\s))(\S*)@(?=[^\s@/]+)")
 
 
 def _no_password_login(u: str) -> str:
@@ -810,8 +825,32 @@ def _put_back_logins(new, old):
         return old if new != old and _no_password_login(old) == new else new
     if isinstance(new, dict) and isinstance(old, dict):
         return {k: (_put_back_logins(x, old[k]) if k in old else x) for k, x in new.items()}
-    if isinstance(new, list) and isinstance(old, list) and len(new) == len(old):
-        return [_put_back_logins(a, b) for a, b in zip(new, old)]
+    if isinstance(new, list) and isinstance(old, list):
+        # items matched by what names them (a job, monitor or mount added since the backup doesn't shift the rest);
+        # by place only when nothing names them and the lists are as long
+        def ident(x):
+            if isinstance(x, dict):
+                return next(((k, str(x[k])) for k in ("id", "name", "label", "plan_id", "uuid")
+                             if isinstance(x.get(k), (str, int)) and x.get(k) != ""), None)
+            return None
+        by_id: dict = {}
+        for b in old:
+            i = ident(b)
+            if i is not None:
+                by_id.setdefault(i, []).append(b)
+        out = []
+        for n, a in enumerate(new):
+            i = ident(a)
+            if i is not None and len(by_id.get(i, [])) == 1:
+                out.append(_put_back_logins(a, by_id[i][0]))
+            elif isinstance(a, str):   # (a plain text item: the one old item it's the cleaned form of)
+                hits = [b for b in old if isinstance(b, str) and b != a and _no_password_login(b) == a]
+                out.append(hits[0] if len(hits) == 1 else a)
+            elif i is None and len(new) == len(old):
+                out.append(_put_back_logins(a, old[n]))
+            else:
+                out.append(a)
+        return out
     return new
 
 
@@ -939,8 +978,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
     skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
-                 "modules", "official-plugins",   # (add-on files: checked by their own fingerprints, never restored)
-                 "bin"}   # (the program copies the timers run — backupmanager.py, bm-alert.py: the app writes its own)
+                 "modules", "official-plugins"}   # (add-on files: checked by their own fingerprints, never restored)
+    # bin/: the program copies the timers run — only CFGBAK_BIN_KEPT go along (backupmanager.py's copy never)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())
@@ -953,7 +992,10 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
             rel_parts = Path(dirpath).relative_to(CONFIG_DIR).parts
             dirnames[:] = [d for d in dirnames if d not in skip_dirs]
             for fn in filenames:
-                if fn.endswith((".tmp", ".lock", ".log")) or fn.startswith("state.corrupt-") or ".bak-" in fn:
+                if fn.endswith((".tmp", ".lock", ".log")) or fn.startswith("state.corrupt-") or ".bak-" in fn \
+                        or ".before-restore-" in fn:   # (the restore kit's copies of what it replaced)
+                    continue
+                if rel_parts[:1] == ("bin",) and (len(rel_parts) > 1 or fn not in CFGBAK_BIN_KEPT):
                     continue
                 top = rel_parts[0] if rel_parts else ""
                 cat = {"restic-secrets": "secrets", "kopia": "kopia", "file-history": "history"}.get(top, "app")
@@ -1137,7 +1179,8 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
                 else:
                     manifest["skipped"].append({"path": e["path"], "error": str(ex)})
                 continue
-            if "secrets" not in cats and str(e["path"]) == str(STATE_FILE):
+            if "secrets" not in cats and Path(e["path"]).parent == STATE_FILE.parent and \
+                    secret_base_name(Path(e["path"]).name) == STATE_FILE.name:   # (state.json and any copy of it)
                 data = state_without_secrets(data)   # (passwords left out: the settings' logins too)
             portable = _portable_path(Path(e["path"]))
             member = _member_name(portable)
@@ -1612,8 +1655,13 @@ def _post_discord(webhook: str, title: str, text: str, ok: bool, source: str = "
         urllib.request.urlopen(req, timeout=20).read()
     except Exception as e:  # noqa: BLE001 — an alert that can't go must never stop the job that sent it
         debug_swallowed("Discord message")
-        why = getattr(e, "reason", None) or e
-        return (f"{type(e).__name__}: {why}").replace(webhook, "<webhook>")[:200]
+        # (only what can't carry the address: an error's own text may quote the webhook, or a login in it)
+        if getattr(e, "code", None):
+            return f"Discord answered HTTP {e.code}"
+        why = getattr(e, "reason", None)
+        if isinstance(why, OSError):
+            return f"can't reach Discord ({why.strerror or type(why).__name__})"
+        return f"couldn't send ({type(e).__name__})"
     return ""
 
 
@@ -1805,10 +1853,16 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat in ("app", "secrets", "kopia"):
         # (never the program's add-on files: they're checked by their own fingerprints — an archive must never bring
         # back an older add-on)
+        if dest.parent == CONFIG_DIR / "bin" and dest.name in CFGBAK_BIN_KEPT:
+            return True
         return under(CONFIG_DIR) and not any(under(CONFIG_DIR / d) for d in CFGBAK_PROGRAM_DIRS)
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         # (or exactly the file THIS computer's rclone uses — any name; never any other .conf: a systemd drop-in is one)
-        return (under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name) or (
+        # (a file named like an rclone config: never in a "*.d" folder — systemd's and environment.d's drop-ins
+        # are .conf files that decide what your services run — and inside ~/.config only in its rclone folder)
+        named = under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name and \
+            not dest.parent.name.endswith(".d") and (not under(HOME / ".config") or under(HOME / ".config" / "rclone"))
+        return named or (
             under(HOME) and os.path.realpath(dest) == os.path.realpath(rclone_config_path())) or (dest.parent.name == "v" and (
             under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
                 x.startswith(".") for x in dest.relative_to(HOME).parts))))

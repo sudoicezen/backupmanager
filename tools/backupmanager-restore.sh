@@ -166,13 +166,19 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
                            ".repo")) or ".rclone-" in n
     if cat in ("app", "secrets", "kopia"):
         # (never the program's own files: venv, add-ons, the copies timers run — backupmanager's CFGBAK_PROGRAM_DIRS)
+        if p in (CFG + "/bin/bm-alert.py", CFG + "/bin/bm-checkin.sh"):   # (backupmanager's CFGBAK_BIN_KEPT)
+            return True
         return under(p, CFG) and not any(under(p, CFG + "/" + d) for d in ("venv", "modules", "official-plugins", "bin"))
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
         # (or exactly the file THIS computer's rclone uses — RCLONE_CONFIG may give it any name; never any other .conf:
         # a systemd drop-in is one too)
         here = os.environ.get("RCLONE_CONFIG", "")
-        return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (bool(here) and under(p, HOME) and
+        # (a file named like an rclone config: never in a "*.d" folder — systemd's and environment.d's drop-ins
+        # are .conf files that decide what your services run — and inside ~/.config only in its rclone folder)
+        named = under(p, HOME) and n.endswith(".conf") and "rclone" in n and not d.endswith(".d") and (
+            not under(p, HOME + "/.config") or under(p, HOME + "/.config/rclone"))
+        return named or (bool(here) and under(p, HOME) and
                 os.path.realpath(p) == os.path.realpath(here)) or (os.path.basename(d) == "v" and (
             under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":

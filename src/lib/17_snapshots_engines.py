@@ -399,8 +399,8 @@ fi
 
 {LOG_TIDY_BASH}
 bm_log_tidy "$LOG_DIR" "{slug}-{LOG_DATE_GLOB}.log"   # (its logs: 60 days, and the newest 200 at most)
-bm_log_tidy "$LOG_DIR" "check-{unit_base}-{LOG_DATE_GLOB}.log"   # (its checks and restore drills too)
-bm_log_tidy "$LOG_DIR" "drill-{unit_base}-{LOG_DATE_GLOB}.log"
+bm_log_tidy "$LOG_DIR" "check-{unit_base}-{LOG_DATE_GLOB}.log" 400   # (its checks and restore drills too)
+bm_log_tidy "$LOG_DIR" "drill-{unit_base}-{LOG_DATE_GLOB}.log" 400
 
 {marker_check_bash()}
 require_source() {{
@@ -1167,15 +1167,20 @@ backup_current() {{
 """ + _engine_driver("Tar", "archives")
 
 
-def kopia_make_local_folders(job: dict) -> None:
+def kopia_make_local_folders(job: dict, only: list[str] | set[str] | None = None) -> None:
     """Kopia makes a repository only in a folder that's there: a new local one (main or extra destination — round 6:
     extras added under 🗂️ Destinations failed every run) is made when the job is saved, while you're here — never by
     its runs, where a missing folder means an unplugged disk and must stay an error. Only inside a folder that exists,
-    and not in an empty, unmounted folder where disks are usually mounted (a disk that isn't plugged in)."""
+    and not in an empty, unmounted folder where disks are usually mounted (a disk that isn't plugged in).
+    `only`: the destinations NEW in this save — called where you add them, never when the job's files are written again
+    (round 7: a rewrite with the disk unplugged made the folder on the internal disk, and the next run a new repository
+    there)."""
     if job.get("engine") != "kopia":
         return
     for r in restic_repos(job):
         repo = str(r.get("repo") or "")
+        if only is not None and repo not in only:
+            continue
         par = os.path.dirname(repo)
         if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo) or not os.path.isdir(par):
             continue
@@ -1188,12 +1193,11 @@ def kopia_make_local_folders(job: dict) -> None:
 def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     engine = job["engine"]
     slug = job["name"]
-    kopia_make_local_folders(job)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     log_dir = backup_logs_dir(engine)
     log_dir.mkdir(parents=True, exist_ok=True)
     unit_base = backup_unit_base(engine, slug)
-    body = src_empty_skip_bash(job) + "\n" + \
+    body = src_empty_skip_bash(job, engine) + "\n" + \
         {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(

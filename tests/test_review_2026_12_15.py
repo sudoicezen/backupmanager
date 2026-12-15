@@ -623,7 +623,7 @@ def test_backrest_plan_skips_thinning_when_its_folders_are_emptied(tmp_path):
     def run() -> str:
         res = tmp_path / "res"
         res.write_text("")
-        subprocess.run(["bash", "-c", f'REAL=1; PATHS=({BM.shlex.quote(str(d))}); RES={BM.shlex.quote(str(res))}; RES_RC=0\n'
+        subprocess.run(["bash", "-c", f'REAL=1; PATHS=({BM.shlex.quote(str(d))}); EMPTYCHK=("${{PATHS[@]}}"); RES={BM.shlex.quote(str(res))}; RES_RC=0\n'
                         f'{block}\necho "E=$SRC_EMPTY"'], capture_output=True, text=True, timeout=20)
         return res.read_text()
     assert "NOT thinned" in run()
@@ -755,3 +755,90 @@ def test_cleanups_quiet_errors_discord_and_inside(monkeypatch):
     assert i("/a/b", "/a/b/") and i("/a/b/", "/a/b") and i("/a/b/c", "/a") and i("/home", "/") and i("/", "/")
     assert not i("/a/bc", "/a/b") and not i("/a", "") and not i("", "/a") and not i("", "")
     assert BM._int_or("x") == 0 and BM._int_or("", 7) == 7 and BM._int_or("3", 7) == 3
+
+
+def test_round7_config_backup_and_secrets(tmp_path):
+    """Round 7: a kit-only restore needs bm-alert.py (and the check-in script) back — they go in config backups, the
+    rest of bin/ never; the kit's *.before-restore-* copies (old settings with every login) never do; any copy of
+    state.json is cleaned like it; IPv6 addresses stay whole; more query secrets go; logins come back by name."""
+    cfg = BM.CONFIG_DIR
+    (cfg / "bin").mkdir(parents=True, exist_ok=True)
+    for n in ("bm-alert.py", "bm-checkin.sh", "backupmanager.py"):
+        (cfg / "bin" / n).write_text("x")
+    (cfg / "state.json.before-restore-20261215-101010").write_text("{}")
+    (cfg / "notify-secrets.json.before-restore-1").write_text("{}")
+    found = {BM.Path(e["path"]).name: e["cat"] for e in BM.collect_config_files(dict(BM.DEFAULT_STATE))}
+    assert found.get("bm-alert.py") == "app" and found.get("bm-checkin.sh") == "secrets"
+    assert "backupmanager.py" not in found and not any("before-restore" in n for n in found)
+    assert BM._cfgbak_allowed_dest("app", cfg / "bin" / "bm-alert.py")
+    assert not BM._cfgbak_allowed_dest("app", cfg / "bin" / "backupmanager.py")
+    assert 'CFG + "/bin/bm-alert.py"' in BM.RESTORE_KIT_SH
+    assert BM.cfgbak_is_secret((), "x.pass.1") and BM.cfgbak_is_secret((), "notify-secrets.json.orig")
+    assert BM.secret_base_name("state.json.save") == "state.json"
+    # (an rclone-named .conf never in a drop-in folder)
+    home = BM.HOME
+    assert not BM._cfgbak_allowed_dest("rclone", home / ".config/systemd/user/x.service.d/rclone.conf")
+    assert not BM._cfgbak_allowed_dest("rclone", home / ".config/environment.d/rclone.conf")
+    assert BM._cfgbak_allowed_dest("rclone", home / ".config/rclone/rclone.conf")
+    f = BM._no_password_login
+    assert f("rest:http://[::1]:8000/alex@laptop") == "rest:http://[::1]:8000/alex@laptop"
+    assert "abc" not in f("s3://h/b?X-Amz-Signature=abc&x=1") and "zz" not in f("https://h/?client_secret=zz")
+    old = [{"name": "a", "url": "https://u:p@h/x"}]
+    new = [{"name": "new", "url": "https://h2"}, {"name": "a", "url": f(old[0]["url"])}]
+    assert BM._put_back_logins(new, old)[1]["url"] == "https://u:p@h/x"
+    # (a Discord error never carries the webhook, not even part of it, and the debug log hides it)
+    assert "TOKEN" not in BM.Redactor([])("unknown url type: 'x/api/webhooks/123/SECRETTOKEN x'")
+    # (a settings channel list with a number in it: cleaned, never a crash at every start)
+    st = {"notify": {"channels": ["discord", 1]}, "plugins_enabled": None}
+    BM.state_repair_types(st)
+    assert st["notify"]["channels"] == ["discord"] and "plugins_enabled" not in st
+
+
+def test_round7_syncs(tmp_path):
+    """Round 7: a copy job's kept list never holds a two-way job's deleted-/replaced- folders, nor untagged folders in
+    a place another job uses; an old destination with a comma in its name stays one folder."""
+    x = tmp_path / "x"
+    k = x / ".backupmanager-kept"
+    (k / "deleted-2026-12-10_101010").mkdir(parents=True)
+    (k / "2026-12-01_101010").mkdir()
+    copy = {"id": "c", "source": str(tmp_path / "s"), "dest": str(x), "dests": [str(x)], "mode": "copy",
+            "tool": "rclone"}
+    two = {"id": "t", "source": str(tmp_path / "s2"), "dest": str(x), "dests": [str(x)], "mode": "bisync",
+           "tool": "rclone"}
+    assert BM.sync_kept_folders(copy, {"syncs": [copy, two]}) == []
+    assert [f["name"] for f in BM.sync_kept_folders(copy, {"syncs": [copy]})] == ["2026-12-01_101010"]
+    assert {f["name"] for f in BM.sync_kept_folders(two, {"syncs": [two]})} == {"deleted-2026-12-10_101010",
+                                                                                 "2026-12-01_101010"}
+    assert BM.sync_dests({"dest": "/mnt/nas/Photos, 2024"}) == ["/mnt/nas/Photos, 2024"]
+    assert BM.sync_dests({"dest": "/a,/b"}) == ["/a", "/b"]
+    assert BM.sync_dests({"dest": "/a,nas:b"}) == ["/a", "nas:b"]
+
+
+def test_round7_engines(tmp_path):
+    """Round 7: a Kopia plain-name exclude that also names a folder ABOVE the source never makes the source look
+    emptied (thinning held for ever); Backrest plans on container paths get the emptied check when every folder maps;
+    drill and check logs outlive the scorecard's 90 days."""
+    src = tmp_path / "srv" / "data"
+    (src / "data").mkdir(parents=True)
+    (src / "keep.txt").write_text("x")
+    job = {"sources": [str(src)], "source": str(src), "excludes": "data"}
+
+    def empty(engine):
+        sc = f'SOURCE_DIRS=("{src}")\n' + BM.src_empty_skip_bash(job, engine) + "\n" + BM.src_empty_bash() + \
+             "\necho $SRC_EMPTY"
+        return subprocess.run(["bash", "-c", sc], capture_output=True, text=True).stdout.strip()
+    assert empty("kopia") == "0"
+    (src / "keep.txt").unlink()
+    (src / "data" / "only-excluded").write_text("x")
+    assert empty("kopia") == "1"
+    maps = [{"host": "/home/alex/a", "snap": "/a"}]
+    base = dict(env={}, excludes=[], iexcludes=[], flags=[], repo_flags=[], host="backrest", tags=["plan:p"],
+                retention={"keep-daily": 30})
+    plan = {**base, "name": "p1", "plan_id": "p", "repo_id": "r", "uri": "/r", "paths": ["/a"], "maps": maps,
+            "schedule": "daily", "timer_enabled": True,
+            "merged_plans": [{**base, "name": "q", "plan_id": "q", "repo_id": "q", "uri": "/q", "paths": ["/a", "/z"],
+                              "maps": maps}]}
+    lines = [ln.strip() for ln in BM.br_script(plan).splitlines() if "EMPTYCHK=(" in ln]
+    assert lines == ["EMPTYCHK=(/home/alex/a)", "EMPTYCHK=()"]
+    assert '"drill-' in BM.br_script(plan) and 'LOG_DATE_GLOB' not in BM.br_script(plan)
+    assert any(ln.endswith(" 400") for ln in BM.br_script(plan).splitlines() if 'bm_log_tidy' in ln and '"drill-' in ln)

@@ -193,6 +193,8 @@ class Redactor:
             t = t.replace(a, b)
         # secrets first
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
+        # (any webhook path, whatever the host or quoting around it — an error message may quote only part of it)
+        t = re.sub(r"(?i)(/api/webhooks/)[^\s\"'<>]+", r"\1<secret>", t)
         # private keys: the whole block
         t = self._private_keys(t)
         # an address whose path IS the secret: ping / push / webhook URLs (hc-ping, ntfy topics, n8n, Gotify…)

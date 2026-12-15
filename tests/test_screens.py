@@ -9008,13 +9008,16 @@ def test_config_restore_never_brings_back_code_that_runs_as_you():
     home = str(BM.HOME)
     st = {"local_plugins": {"mine.py": "a" * 64, "official:evil.py": "b" * 64}, "restic_jobs": []}
     files = [{"cat": "app", "path": str(BM.CONFIG_DIR / "bin" / "bm-alert.py"), "member": "m1", "mode": 0o755},
+             {"cat": "app", "path": str(BM.CONFIG_DIR / "bin" / "backupmanager.py"), "member": "m2", "mode": 0o755},
              {"cat": "app", "path": str(BM.CONFIG_DIR / "plugins" / "official:evil.py"), "member": "m3", "mode": 0o644},
              {"cat": "app", "path": str(BM.STATE_FILE), "member": "m4", "mode": 0o600}]
     plan = BM.plan_config_restore({"home": home, "files": files},
-                                  {"m1": b"x", "m3": b"PLUGIN = {}", "m4": json.dumps(st).encode()})
+                                  {"m1": b"x", "m2": b"y", "m3": b"PLUGIN = {}", "m4": json.dumps(st).encode()})
     by = {p["path"].rsplit("/", 1)[-1]: p for p in plan}
-    # (round 6: the program files in bin/ are never taken from an archive — the app writes its own after a restore)
-    assert by["bm-alert.py"]["status"] == "refused"
+    # (round 6: the program files in bin/ are never taken from an archive — round 7: except bm-alert.py and
+    # bm-checkin.sh, which a kit-only restore needs for alerts and check-ins; the app's own copy never)
+    assert by["bm-alert.py"]["status"] != "refused"
+    assert by["backupmanager.py"]["status"] == "refused"
     assert json.loads(by["state.json"]["data"])["local_plugins"] == {}
     assert "d.update(local_plugins={})" in BM.RESTORE_KIT_SH          # (the standalone restore kit too)
 

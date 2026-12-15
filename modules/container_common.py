@@ -345,8 +345,9 @@ def stacks_from(containers: list[dict]) -> list[dict]:
         # folder, and only files inside it count; nothing outside it is ever offered for deleting)
         d = lab.get("com.docker.compose.project.working_dir", "")
         d = d if isinstance(d, str) and d.startswith("/") and "\n" not in d else ""
-        files = [f for f in str(lab.get("com.docker.compose.project.config_files", "")).split(",")
-                 if f and d and _inside(os.path.join(d, f), d)]
+        # (as full paths: podman-compose writes them relative to the folder — compose.yaml → <folder>/compose.yaml)
+        files = [os.path.join(d, f) for f in (x.strip() for x in str(lab.get(
+                 "com.docker.compose.project.config_files", "")).split(",")) if f and d and _inside(os.path.join(d, f), d)]
         s = st.setdefault(proj, {"name": proj, "dir": d, "files": ",".join(files), "containers": [], "running": 0})
         s["containers"].append(c)
         s["running"] += c["state"] == "running"
@@ -1551,6 +1552,9 @@ class Page:
             self.app._result("Compose", False, f"Neither '{self.eng.name} compose' nor '{self.eng.name}-compose' is "
                                                "installed, so stacks can't be managed from here.")
             return None
+        if s["dir"] and any(os.path.basename(c) == "podman-compose" for c in self.eng.compose):
+            # (podman-compose has no --project-directory: run from the stack's folder — the move's own way)
+            return self._podman_up_cmd(s, list(self.eng.compose), *args)
         cmd = list(self.eng.compose) + ["-p", s["name"]]
         if s["dir"]:
             cmd += ["--project-directory", s["dir"]]
@@ -2619,16 +2623,19 @@ echo ">>> ✅ Restored {name} — start its containers again."
     def _podman_verify(self, s: dict, info: dict, pcompose: list[str], names: list[str], undo: str,
                        ran: bool) -> None:
         nm = s["name"]
+        steps_ok = ran   # (did the terminal steps succeed? — not: no wait for a stack that was never started)
         # (what ran under Docker must run under Podman; a one-shot service that had exited isn't expected to)
         ran = stack_services([c for c in s.get("containers") or [] if c.get("state") == "running"])
         want = ran   # (only running stacks are moved — move_to_podman refuses the rest)
         missing = sorted(want)
-        for _ in range(20):        # (up to ~40 s for everything to come up)
+        for _ in range(20 if steps_ok else 0):        # (up to ~40 s for everything to come up)
             missing = services_missing(want, podman_stack_services(nm, running_only=bool(ran)))
             if ran and not missing:
                 break
             time.sleep(2)
-        if ran and not missing:
+        if not steps_ok:
+            missing = missing or ["the move's steps didn't all finish"]
+        if steps_ok and ran and not missing:
             extra = ""
             if info["restart"]:
                 rc = subprocess.run(["systemctl", "--user", "enable", "--now", "podman-restart.service"],

@@ -171,6 +171,12 @@ def addon_index(module_texts: dict[str, str], index_src: str) -> tuple[str, str,
         elif prev and prev.get("sha256") != sha and int(prev.get("version", 0)) == version:
             problems.append(f"modules/{file} changed again — raise its version in modules/versions.json (now {version})")
         core_min = str(v.get("core_min", ver))
+        # (never lower than the last committed index said: a raised core_min lives only there — the next build, or
+        # CI's --check of the release commit, must keep it. Review round 7: it went back to versions.json's)
+        def vt(s: str) -> tuple:
+            return tuple(int(x) for x in re.findall(r"\d+", s))
+        if prev.get("core_min") and vt(str(prev["core_min"])) > vt(core_min):
+            core_min = str(prev["core_min"])
         # (changed in the same build as a new app version: it may use what's new in the app — never offered to an
         # older one. The review of .254: a stale core_min crashed older apps with a NameError)
         if new_core and released_sha.get(file) and released_sha[file] != sha:

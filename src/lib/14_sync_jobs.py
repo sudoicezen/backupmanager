@@ -1880,15 +1880,12 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
         kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.+?)\s*$", ln)
         if kv and section:
             val = os.path.expanduser(kv.group(4))
-            if val.startswith("/") and os.path.isfile(val) and not root_may_read(val):
-                try:
-                    fdata = Path(val).read_bytes()
-                except OSError:
-                    fdata = None
-                if fdata is not None:
-                    dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
-                    extra.append((fdata, dest))
-                    ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
+            if val.startswith("/") and os.path.lexists(val) and not root_may_read(val):
+                # (one reader for root's files — a root-only key in a home folder too; one that can't be read is
+                # said by the caller, never quietly left pointing into a home folder)
+                dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
+                extra.append((read_bytes_maybe_root(val), dest))
+                ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
         out.append(ln)
     return ("\n".join(out) + "\n").encode(), extra
 
@@ -1954,6 +1951,8 @@ def install_root_rclone_config() -> tuple[bool, str]:
     except OSError:
         return True, ""   # no rclone config (rsync jobs): nothing to copy
     data, extra = root_rclone_conf_copy(data, ROOT_SYNC_STATE_DIR, f"rclone-{os.getuid()}")
+    if any(fdata is None for fdata, _d in extra):   # (a key file it names can't be read: nothing changed, said)
+        return False, "a key file your rclone config names can't be read — root's copy wasn't changed"
     # (copies of key files the config no longer names: removed first)
     subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-name",
                     f"rclone-{os.getuid()}-*", "-type", "f", "-delete"], capture_output=True)

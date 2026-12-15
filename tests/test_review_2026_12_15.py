@@ -438,7 +438,9 @@ def test_round5_cycle1_fixes(tmp_path, monkeypatch):
             raise PermissionError(13, "denied")
         return real_stat(p, *a, **k)
     monkeypatch.setattr(BM.os, "stat", stat)
-    assert BM.root_may_read("/root/.config/rclone/rclone.conf") is True
+    # (/root is root's own — but what's inside is asked of root; with no sudo at hand here: a copy, the safe answer)
+    assert BM.root_may_read("/root/.config/rclone/rclone.conf") is False
+    assert BM.root_may_read(str(BM.HOME / "x.conf")) is False
     monkeypatch.undo()
     d = tmp_path / "logs"
     d.mkdir()
@@ -469,3 +471,52 @@ def test_round5_cycle1_fixes(tmp_path, monkeypatch):
                                                        "dests": ["/old"], "mode": "oneway", "trigger": "manual"}}
     _k, job, _n = BM.import_job_bundle(st, b)
     assert BM.sync_dests(job) == ["/new"]
+
+
+def test_root_files_decided_as_root(tmp_path, monkeypatch):
+    """Round 5 cycle 2 (the root-files loop): whether root may use a file directly is asked of root — a /root path
+    that leads into a home folder gets a copy; root's own (root's folders all the way) is used directly; nothing
+    known (no sudo) means a copy. A source that's gone keeps the copy root already has; a rename never goes through
+    a link."""
+    real_stat = os.stat
+    answers = {}
+
+    def stat(p, *a, **k):
+        if str(p).startswith("/root/"):
+            raise PermissionError(13, "denied")
+        return real_stat(p, *a, **k)
+
+    class R:
+        def __init__(self, rc, out=""):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+
+    def run(cmd, *a, **k):
+        key = tuple(cmd[2:3])
+        if cmd[:2] == ["sudo", "-n"] and cmd[2] in answers:
+            return answers[cmd[2]](cmd)
+        return R(1)
+    monkeypatch.setattr(BM.os, "stat", stat)
+    monkeypatch.setattr(BM.subprocess, "run", run)
+    answers["realpath"] = lambda c: R(0, str(BM.HOME) + "/.config/rclone/rclone.conf\n")
+    assert BM.root_may_read("/root/.config/rclone/rclone.conf") is False       # (a link into a home folder)
+    answers["realpath"] = lambda c: R(0, "/root/.config/rclone/rclone.conf\n")
+    answers["stat"] = lambda c: R(0, "0 600\n")
+    monkeypatch.setattr(BM, "root_safe_dir_as_root", lambda d: True)
+    assert BM.root_may_read("/root/.config/rclone/rclone.conf") is True        # (root's own, as root sees it)
+    answers.clear()
+    assert BM.root_may_read("/root/.config/rclone/rclone.conf") is False       # (no sudo: a copy)
+    # a plan whose source config is gone, root's copy already there: kept, not an error
+    monkeypatch.setattr(BM, "br_dests", lambda job: [{"name": "p", "rclone_conf": "/srv/gone/rclone.conf"}])
+    monkeypatch.setattr(BM, "br_rclone_conf", lambda d: "/etc/backupmanager/backrest/p.rclone.conf")
+    monkeypatch.setattr(BM, "br_repo_file", lambda d: "")
+    answers["test"] = lambda c: R(0)
+    assert BM.br_ensure_root_files({"name": "p"}, refresh=True) == (True, "")
+    answers["test"] = lambda c: R(1)
+    ok, why = BM.br_ensure_root_files({"name": "p"}, refresh=True)
+    assert ok is False and "can't be read" in why
+    # a rename of root's config through a link: refused
+    answers["realpath"] = lambda c: R(0, "/root/.config/rclone/rclone.conf\n")
+    monkeypatch.setattr(BM, "read_root_file", lambda p: ("[a]\ntype = local\n", ""))
+    monkeypatch.setattr(BM, "read_maybe_root", lambda p: "[a]\ntype = local\n", raising=False)
+    ok, why = BM.rclone_conf_rename("/home/x/linked/rclone.conf", "a", "b", sudo=True)
+    assert ok is False

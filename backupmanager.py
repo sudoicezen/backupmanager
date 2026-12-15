@@ -4193,21 +4193,33 @@ def br_remove_side_units(plan: dict) -> None:
 
 
 def root_may_read(path: str) -> bool:
-    """May root use this file directly? Only when root owns it and nobody else could change it or the folders above
-    it. A file in a folder only root can open counts as root's own."""
+    """May root use this file directly (at every run), not a copy of its own made when the job is saved? Only when the
+    file and every folder from it up to / belong to root alone — as ROOT sees it: what your user can't look into is
+    asked of root (sudo), never guessed (review of 2026-12-15: /root/.config/rclone may be a link into a home folder).
+    Anything not known — no sudo at hand — means a copy."""
     p = os.path.abspath(str(path))
-    # (people's home folders — /root is root's own: a native Backrest keeps its rclone.conf there)
+    if p.startswith(str(BR_SECRET_DIR).rstrip("/") + "/"):
+        return True                                   # (root's own copies)
     homes = {str(HOME).rstrip("/"), "/home", "/var/home"}
-    in_home = any(p == h or p.startswith(h + "/") for h in homes)
+
+    def in_home(x: str) -> bool:
+        return any(x == h or x.startswith(h + "/") for h in homes)
+    if in_home(p):
+        return False
     try:
         st = os.stat(path)
+        real = os.path.realpath(path)
+        return not in_home(real) and st.st_uid == 0 and not st.st_mode & 0o022 and root_safe_dir(str(Path(real).parent))
     except PermissionError:
-        # (a folder you can't open — but one in a home folder is still yours to rename or swap: root uses its own
-        # copy then, never the file there; outside home folders (/etc/…) a root-only folder is root's own)
-        return not in_home
-    except OSError:   # not there (yet): only a file in a home folder needs a copy
-        return not in_home
-    return st.st_uid == 0 and not st.st_mode & 0o022 and root_safe_dir(str(Path(path).parent))
+        pass
+    except OSError:   # not there (yet): outside home folders, nothing to copy
+        return True
+    r = subprocess.run(["sudo", "-n", "realpath", "-e", "--", p], capture_output=True, text=True)
+    real = r.stdout.strip()
+    if r.returncode != 0 or not real.startswith("/") or in_home(real):
+        return False
+    s = subprocess.run(["sudo", "-n", "stat", "-c", "%u %a", "--", real], capture_output=True, text=True).stdout.split()
+    return len(s) == 2 and s[0] == "0" and not int(s[1], 8) & 0o022 and root_safe_dir_as_root(str(Path(real).parent))
 
 
 def br_rclone_conf(d: dict) -> str:
@@ -4247,14 +4259,15 @@ def read_bytes_maybe_root(path: str) -> bytes | None:
 
 def br_root_copies(job: dict) -> list[tuple[bytes | None, Path]]:
     """The files root keeps for a plan's destinations: its copies of rclone configs and login addresses. A source
-    that couldn't be read comes back as (None, where) — never quietly left out."""
+    that couldn't be read comes back as (None, root's copy) — never quietly left out (br_ensure_root_files keeps a
+    copy root already has, or says so)."""
     out = []
     for d in br_dests(job):
         rc = d.get("rclone_conf", "")
         if rc and br_rclone_conf(d) != rc:
             data = read_bytes_maybe_root(rc)
             if data is None:
-                out.append((None, Path(rc)))
+                out.append((None, Path(br_rclone_conf(d))))
             else:
                 conf, extra = root_rclone_conf_copy(data, BR_SECRET_DIR, f"{d['name']}.rclone")
                 out += extra + [(conf, Path(br_rclone_conf(d)))]   # (key files first, then the config naming them)
@@ -4267,9 +4280,12 @@ def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     """Make root's copies (all of them with refresh, else the missing ones: a plan installed by an older version).
     Needs cached sudo."""
     for data, dest in br_root_copies(job):
-        if data is None:
-            return False, f"Couldn't read {dest} to give root its own copy — nothing was changed for it"
-        if not refresh and subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0:
+        have = subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0
+        if data is None:   # (its source is gone or can't be read: the copy root has stays; none at all → said)
+            if have:
+                continue
+            return False, f"Couldn't make root's own copy {dest.name}: the file it's copied from can't be read"
+        if not refresh and have:
             continue
         subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(dest.parent)], capture_output=True)
         ok, err = _sudo_install_bytes(data, dest, 0o600)
@@ -6780,9 +6796,13 @@ def rclone_conf_rename(path: str, old: str, new: str, copy: bool = False, sudo: 
     if sudo:
         # (as root only in a folder that's root's alone — anyone who can write beside the file could put a link where
         # the copy or the file goes, and root would write through it: rename it there with 'rclone config' instead)
-        if not root_safe_dir_as_root(str(Path(path).parent)):
-            return False, (f"{Path(path).parent} isn't root's alone, so backupmanager won't change {Path(path).name} "
-                           "there as root — rename the remote there with 'rclone config'")
+        # (the file exactly where it is — no link on the way (it could be pointed elsewhere between this check and
+        # root writing), and every folder up to / root's alone, as root sees it)
+        rr = subprocess.run(["sudo", "-n", "realpath", "-e", "--", path], capture_output=True, text=True)
+        if rr.returncode != 0 or rr.stdout.strip() != os.path.abspath(path) or \
+                not root_safe_dir_as_root(str(Path(path).parent)):
+            return False, (f"{path} goes through a link, or {Path(path).parent} isn't root's alone (or sudo isn't at "
+                           "hand), so backupmanager won't change it as root — rename the remote there with 'rclone config'")
         subprocess.run(["sudo", "-n", "cp", "-p", "--remove-destination", path, path + ".bak-backupmanager"],
                        capture_output=True)
         st = subprocess.run(["sudo", "-n", "stat", "-c", "%a %u %g", path], capture_output=True, text=True).stdout.split()
@@ -10226,15 +10246,12 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
         kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.+?)\s*$", ln)
         if kv and section:
             val = os.path.expanduser(kv.group(4))
-            if val.startswith("/") and os.path.isfile(val) and not root_may_read(val):
-                try:
-                    fdata = Path(val).read_bytes()
-                except OSError:
-                    fdata = None
-                if fdata is not None:
-                    dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
-                    extra.append((fdata, dest))
-                    ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
+            if val.startswith("/") and os.path.lexists(val) and not root_may_read(val):
+                # (one reader for root's files — a root-only key in a home folder too; one that can't be read is
+                # said by the caller, never quietly left pointing into a home folder)
+                dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
+                extra.append((read_bytes_maybe_root(val), dest))
+                ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
         out.append(ln)
     return ("\n".join(out) + "\n").encode(), extra
 
@@ -10300,6 +10317,8 @@ def install_root_rclone_config() -> tuple[bool, str]:
     except OSError:
         return True, ""   # no rclone config (rsync jobs): nothing to copy
     data, extra = root_rclone_conf_copy(data, ROOT_SYNC_STATE_DIR, f"rclone-{os.getuid()}")
+    if any(fdata is None for fdata, _d in extra):   # (a key file it names can't be read: nothing changed, said)
+        return False, "a key file your rclone config names can't be read — root's copy wasn't changed"
     # (copies of key files the config no longer names: removed first)
     subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-name",
                     f"rclone-{os.getuid()}-*", "-type", "f", "-delete"], capture_output=True)

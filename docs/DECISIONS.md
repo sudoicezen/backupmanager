@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Logs rotate, kept copies have fixed rules, root's files are judged by root (decided 2026-12-15)](#logs-rotate-kept-copies-have-fixed-rules-roots-files-are-judged-by-root-decided-2026-12-15)
 - [One-way and copy syncs keep what they delete or replace (decided 2026-12-15)](#one-way-and-copy-syncs-keep-what-they-delete-or-replace-decided-2026-12-15)
 - [The full review of 2026-12-15: what was decided while fixing it (decided 2026-12-15)](#the-full-review-of-2026-12-15-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [Versions carry the real release date (decided 2026-12-15)](#versions-carry-the-real-release-date-decided-2026-12-15)
@@ -77,6 +78,28 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## Logs rotate, kept copies have fixed rules, root's files are judged by root (decided 2026-12-15)
+
+The owner: logs must not fill a user's disk and should rotate; kept copies must really be deleted, with an opt-out;
+and stop fix loops. Details in [REVIEW-2026-12-15.md](REVIEW-2026-12-15.md) (round 5).
+- **Logs:** every job's own logs (backups, syncs, root's Backrest plans, checks, drills) 60 days and the newest 200,
+  by one shared helper in every script; the syncs' day log stops taking full detail past 20 MB and all sync logs stay
+  under 200 MB; what no script reaches (copy logs, logs of removed jobs, the app's update copies) is tidied in the
+  background at start-up; half-written dumps go after a day. Given up: very old logs — 60 days covers a month's
+  problems, and the activity log keeps the history of changes.
+- **Kept copies:** seven fixed rules (KI1–KI7: only what the sync would delete or replace; on Path 2's own disk, never
+  home; deleted after the job's days, also after failed runs and when switched off; nothing kept below 10% free;
+  never the cause of a failed run; never written by root into a folder that isn't root's alone; per-job 7/14/30/off).
+  A finding that breaks a rule is a bug; one no rule covers goes to the owner; a rule breaking again on a new kind of
+  storage switches keeping off there instead of a new design.
+- **Root's files:** whether root may use a file directly (an rclone.conf at every run) is decided by root itself (sudo)
+  in one place; with no sudo at hand root uses its own copy; a copy root has is kept when its source goes away. "Always
+  a copy" was not taken: OAuth remotes that rotate their refresh token (OneDrive) would break on a native Backrest that
+  shares /root's config. This area changed three times in one day — a fourth regression goes to the owner as a choice.
+- **Fixes go into the shared place** every caller passes through (an imported job checked like the editor's; the
+  same-drive check inside the disk-write step builder; one exclude list for a run and its preview; one "source
+  emptied" check for every engine) — six repeats in round 5 came from fixes made at one caller.
 
 ## One-way and copy syncs keep what they delete or replace (decided 2026-12-15)
 

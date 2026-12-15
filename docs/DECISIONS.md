@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Job scripts stay self-contained: no shared script library (decided 2026-12-15)](#job-scripts-stay-self-contained-no-shared-script-library-decided-2026-12-15)
 - [Coding practices: what the research changed, and what it didn't (decided 2026-12-15)](#coding-practices-what-the-research-changed-and-what-it-didnt-decided-2026-12-15)
 - [Logs rotate, kept copies have fixed rules, root's files are judged by root (decided 2026-12-15)](#logs-rotate-kept-copies-have-fixed-rules-roots-files-are-judged-by-root-decided-2026-12-15)
 - [One-way and copy syncs keep what they delete or replace (decided 2026-12-15)](#one-way-and-copy-syncs-keep-what-they-delete-or-replace-decided-2026-12-15)
@@ -79,6 +80,23 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## Job scripts stay self-contained: no shared script library (decided 2026-12-15)
+
+Weighed: splitting the generated scripts into one shared bash library plus thin per-job scripts. The owner agreed
+with the recommendation not to.
+
+- **What it would have bought:** shorter job scripts, a fix reaching every job without rewriting files, one copy of
+  the shared bash to check. Little of that is new: the shared code already lives once, in the app's Python, and is
+  written into each script; a fix that old scripts need raises `SETTINGS_FORMAT`, which rewrites every job file
+  (a file that fails is a ⚠️ note); ShellCheck already checks every script the app writes.
+- **What it would have cost:** a script that can't be read, copied to a rescue machine and run on its own (against
+  "guide, don't own"); one bad library update breaking every job at once, scheduled ones included, where a rewrite
+  fails file by file and says which; version mismatches between old scripts and a new library; a second root-owned
+  copy for sealed root jobs; one file every job — root's too — runs code from, a high-value target.
+- **What it means:** each job script keeps everything it needs. If scripts get hard to read, the answer is clearer
+  section headers and comments in the generated text, not a library. Revisit only if the format rewrite stops being
+  enough.
 
 ## Coding practices: what the research changed, and what it didn't (decided 2026-12-15)
 

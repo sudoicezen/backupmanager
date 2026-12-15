@@ -2219,11 +2219,6 @@ def test_job_copy_password_page_syncthing(tmp_path):
     b = BM.export_job_bundle("restic", job, True)
     assert b["passwords"][str(tmp_path / "repo")] == "hunter2-long-password"
     assert "passwords" not in BM.export_job_bundle("restic", job, False)
-    st = {"restic_jobs": [dict(job)]}
-    kind, new, notes = BM.import_job_bundle(st, json.loads(json.dumps(b)))
-    assert kind == "restic" and new["name"] == "cp-2" and new["import_existing"] is True
-    assert BM.Path(new["password_file"]).read_text().strip() == "hunter2-long-password"
-    assert (BM.Path(new["password_file"]).stat().st_mode & 0o777) == 0o600
     rows = BM.password_sheet({"restic_jobs": [job]})
     assert rows and rows[0][2] == "hunter2-long-password"
     h = BM.password_sheet_html([("x", "<b>", "p&w")])

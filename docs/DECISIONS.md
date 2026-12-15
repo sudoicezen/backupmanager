@@ -103,6 +103,18 @@ and stop fix loops. Details in [REVIEW-2026-12-15.md](REVIEW-2026-12-15.md) (rou
   free; (2) the safest option: with keeping off, a two-way job still keeps the copies a baseline rebuild or a forced
   "every file changed" run settles — the riskiest moment — and clears them at the next run (never on a disk below
   10% free).
+- **Two loops ended by the owner's choice (round 6, the 4th regression in each):** (1) root's files — the strict
+  rule: any link on the way to a file root would use, or a file that's missing, means root's own copy (a native
+  Backrest's real /root/.config/rclone/rclone.conf is still used directly); a key file a config names that's missing
+  or refused is rewritten or refused, never left pointing into a home folder; command lines (`ssh =`) in a config
+  going to root are checked like Backrest's options. Given up: a config reached through a link no longer shares token
+  refreshes with root (a rotating OAuth token there may need the job saved again). (2) Moving a Docker stack to Podman
+  that isn't running is refused — "start it under Docker first, so the move can be checked".
+- **Importing job files was removed (the owner, round 6):** it broke four times in one day (C3, V2, W7, then a job
+  file's script path deleting any file, and Wake-on-LAN steps running commands) — a file from another computer could
+  make this one run, write or delete what it said. An allow-list of the editor's own fields was weighed; removal was
+  chosen (the feature budget: fewer things to keep safe). Exporting a job's settings stays, without passwords — to
+  read, or to set the job up by hand elsewhere.
 - **Fixes go into the shared place** every caller passes through (an imported job checked like the editor's; the
   same-drive check inside the disk-write step builder; one exclude list for a run and its preview; one "source
   emptied" check for every engine) — six repeats in round 5 came from fixes made at one caller.

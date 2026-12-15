@@ -592,11 +592,10 @@
     def _job_export(self, kind: str, job: dict) -> None:
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         fields = [
-            {"kind": "note", "value": "Writes this job's settings to a small file you import on the other computer "
-                                      "(📥 Import a Job, on the Config Backup page). The repository there is used as "
-                                      "it is — nothing new is created."},
-            {"kind": "checkbox", "id": "pw", "value": False,
-             "label": "Include the repository password(s) — the file is then as secret as the passwords"},
+            {"kind": "note", "value": "Writes this job's settings to a small file — to read, or to set the same job up "
+                                      "by hand on another computer (its folders, where it goes, how often, what it "
+                                      "keeps). No passwords are written into it. (Importing job files was removed: a "
+                                      "file from elsewhere could make this computer run what it says.)"},
             {"kind": "select", "id": "to", "label": "Send it:", "value": "",
              "options": [("Just save it here (in my home folder)", "")] +
                         [(f"To {h['user']}@{h['host']} (its home folder, over SSH)", str(i)) for i, h in enumerate(hosts)]}]
@@ -604,7 +603,7 @@
         def go(v: dict | None) -> None:
             if not v:
                 return
-            b = export_job_bundle(kind, job, bool(v["pw"]))
+            b = export_job_bundle(kind, job, False)
             name = job.get("name") or job.get("id")
             f = Path.home() / f"backupmanager-job-{name}.json"
             fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -617,35 +616,10 @@
                                       str(h.get("port") or 22), str(f), f"{h['user']}@{h['host']}:"], timeout=60)
                 msg += (f"\nCopied to {h['host']}: ~/{f.name}" if rc == 0 else f"\n⚠️ Copying failed: {out.strip()[-200:]}")
             log_activity("Copy job", f"Exported {job_title(kind, job)}", msg)
-            self._result("📤 Copy a job", True, msg + "\n\nOn the other computer: backupmanager › Config Backup › 📥 "
-                         "Import a Job." + ("\n\nThe file holds passwords: delete it once imported." if v["pw"] else ""))
+            self._result("📤 Copy a job", True, msg + "\n\nOn the other computer, set the job up with these settings "
+                         "(🚀 Set Up a Backup, or the job's own page).")
         self.push_screen(FormModal(f"📤 Copy '{job.get('name') or job.get('id')}' to another computer", fields,
                                    "Export", "primary"), go)
-
-    def _job_import(self) -> None:
-        found = sorted(Path.home().glob("backupmanager-job-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-        fields = [{"kind": "input", "id": "file", "label": "The job file:",
-                   "value": str(found[0]) if found else str(Path.home() / "backupmanager-job-NAME.json")}]
-
-        def go(v: dict | None) -> None:
-            if not v:
-                return
-            try:
-                bundle = json.loads(Path(os.path.expanduser(v["file"].strip())).read_text())
-                kind, job, notes = import_job_bundle(self.state, bundle)
-            except (OSError, ValueError, KeyError) as e:
-                self._result("📥 Import a job", False, f"Couldn't import it: {e}")
-                return
-            if kind == "sync":
-                ok, msg = apply_sync_job(self.state, job)
-            else:
-                ok, msg = self._regenerate_job(kind, job)
-            save_state(self.state)
-            self.refresh_all()
-            log_activity("Copy job", f"Imported {job_title(kind, job)} from {bundle.get('from', '?')}", msg)
-            self._result("📥 Imported", ok or "timer" in msg, f"{job_title(kind, job)} '{job.get('name') or job.get('id')}'"
-                         f" from {bundle.get('from', 'another computer')}.\n{msg}\n" + "\n".join(notes))
-        self.push_screen(FormModal("📥 Import a job from another computer", fields, "Import", "success"), go)
 
     # ----- 🔑 printable password page -----
     def _password_page(self) -> None:

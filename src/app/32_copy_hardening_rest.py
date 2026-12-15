@@ -1184,8 +1184,8 @@
                 {"btn-st-start": self._st_start, "btn-st-share": self._st_share,
                  "btn-st-refresh": self._st_refresh}[bid]()
             return
-        if bid in ("btn-cfgbak-import-job", "btn-rec-passwords"):
-            self._job_import() if bid == "btn-cfgbak-import-job" else self._password_page()
+        if bid == "btn-rec-passwords":
+            self._password_page()
             return
         if bid in ("btn-srv-rest", "btn-srv-pbs", "btn-srv-provider"):
             {"btn-srv-rest": self._srv_rest_new, "btn-srv-pbs": self._srv_pbs_menu,

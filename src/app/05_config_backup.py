@@ -23,7 +23,6 @@
                 yield Button("♻️ Restore Selected Backup…", variant="warning", id="btn-cfgbak-restore")
                 yield Button("🗑 Delete Selected Backup…", variant="error", id="btn-cfgbak-delete")
                 yield Button("🔍 Refresh the Backups List", variant="primary", id="btn-cfgbak-list")
-                yield Button("📥 Import a Job…", id="btn-cfgbak-import-job")
                 yield Button("🧹 Prune Old Backups…", id="btn-cfgbak-prune")
                 yield Button("🔄 Rescan Files", id="btn-cfgbak-rescan")
                 yield Button("📂 Look for Backups Elsewhere…", id="btn-cfgbak-browse")

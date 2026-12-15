@@ -72,7 +72,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             if not self._prime_sudo():
                 return
             dev = d["path"]
-            steps = [*wipe_all_steps(dev), ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
+            # (the sudo password may have taken a while: still the same drive? — as Wipe and NUKE check)
+            steps = [*same_disk_guard(d), *wipe_all_steps(dev), ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
             part = ""
             if v["one"]:
                 part = partition_path(dev, 1)
@@ -172,7 +173,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         def go(v: dict) -> None:
             if not self._prime_sudo():
                 return
-            ok = self._run_terminal_steps([["sudo", "parted", "-s", d["parent"], "rm", m.group(1)],
+            ok = self._run_terminal_steps([*same_disk_guard(d), ["sudo", "parted", "-s", d["parent"], "rm", m.group(1)],
                                            ["sudo", "sh", "-c", "partprobe 2>/dev/null; udevadm settle 2>/dev/null; true"]],
                                           f"Deleting partition {m.group(1)} of {d['parent']}.")
             self.set_status(f"✅ Deleted {d['path']}." if ok else "⚠️ Deleting failed — see the terminal output.")
@@ -346,7 +347,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             def run(v2: dict) -> None:
                 if not self._prime_sudo():
                     return
-                ok = self._run_terminal_steps(steps + mkfs, f"Guided partitioning of {d['stable']} ({dev}) — "
+                ok = self._run_terminal_steps([*same_disk_guard(d)] + steps + mkfs,
+                                              f"Guided partitioning of {d['stable']} ({dev}) — "
                                                             "everything on it is erased.")
                 note = ""
                 if any(fs.startswith("luks:") for _s, fs, _l, _f in parts):

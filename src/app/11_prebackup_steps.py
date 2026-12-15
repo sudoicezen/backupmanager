@@ -566,12 +566,18 @@
         else:
             ctx = self._restic_ctx_for_job(job, 1)
 
-            def _k(v) -> str:     # -1 = keep all: 'unlimited' to restic 0.16+ (which refuses -1)
+            def _k(v) -> str:     # -1 = keep all: 'unlimited' to restic 0.16+; older: a number no schedule reaches
                 n = int(v or 0)
-                return "unlimited" if n < 0 and restic_version() >= (0, 16, 0) else str(n)
-            cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job), "--group-by", "host,tags",
-                                 *(f"--keep-{w}={_k(job.get(f'keep_{w}', d))}"
-                                   for w, d in (("daily", 7), ("weekly", 4), ("monthly", 6), ("yearly", 0))))
+                return ("unlimited" if restic_version() >= (0, 16, 0) else "999999") if n < 0 else str(n)
+            # (the same as the job's own forget: held snapshots kept, this computer's (or the plan's) host, and the
+            # hourly / last rules a converted plan has — else the preview lists more than the job removes)
+            r1 = restic_repos(job)[0]
+            extra = [f"--keep-{w}={_k(r1.get(f'keep_{w}'))}" for w in ("hourly", "last") if int(r1.get(f"keep_{w}") or 0)]
+            cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job),
+                                 "--host", r1.get("host") or socket.gethostname(), "--group-by", "host,tags",
+                                 "--keep-tag", "bm-held",
+                                 *(f"--keep-{w}={_k(r1.get(f'keep_{w}', job.get(f'keep_{w}', d)))}"
+                                   for w, d in (("daily", 7), ("weekly", 4), ("monthly", 6), ("yearly", 0))), *extra)
         self.set_status("🗓 Working out what retention would remove…")
 
         def work_() -> None:

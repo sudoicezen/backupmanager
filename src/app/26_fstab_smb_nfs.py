@@ -457,9 +457,14 @@
                 def go_toggle() -> None:
                     self._fs_save(text, f"{'Disabled' if off else 'Enabled'} {e['file']}.", based_on=base)
 
+                problem = None if off else fstab_source_problem(e)   # (switched back on: is its disk here?)
                 if off and self._fs_is_system(e):
                     self._confirm("Disable a system entry?", f"[bold red]{e['file']}[/bold red] is a system mount; "
                                   "disabling it can stop the computer from booting.", "Disable", go_toggle, "warning")
+                elif problem:
+                    self._confirm("Turn it on anyway?", f"{problem}\n\nWith this entry on, the next start waits for "
+                                  f"the disk and may stop in emergency mode. Plug it in first, or add [bold]nofail[/bold] "
+                                  f"to its options (✏️ Edit).", "Turn It On", go_toggle, "error")
                 else:
                     go_toggle()
             elif bid == "btn-fs-del":

@@ -74,7 +74,10 @@ def excl_text(items) -> str:
 #   restic over SFTP and for replication.
 # Format 32 (2026.12.10.230): a restic lock from before this boot is removed even while another user's restic runs.
 # Format 33 (2026.12.10.231): the stuck-job watchdog in restic, Backrest, sync and replication scripts.
-SETTINGS_FORMAT = 40
+# Format 41 (review of 2026-12-15): a mirror's "source emptied" check uses the sync's own exclude list; "keep all" on
+# restic < 0.16; the scheduled restic check finds its address; copy destinations thinned by repository 1's host; Kopia
+# keeps every snapshot on a run whose source is empty.
+SETTINGS_FORMAT = 41
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

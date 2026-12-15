@@ -323,7 +323,9 @@ def stacks_from(containers: list[dict]) -> list[dict]:
     for c in containers:
         lab = c["labels"]
         proj = lab.get("com.docker.compose.project") or lab.get("io.podman.compose.project")
-        if not proj:
+        # (compose only makes names like this — anything else is a label set by hand (an image's own labels are
+        # inherited), never a stack: its name ends up in shell commands)
+        if not proj or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", proj):
             continue
         s = st.setdefault(proj, {"name": proj, "dir": lab.get("com.docker.compose.project.working_dir", ""),
                                  "files": lab.get("com.docker.compose.project.config_files", ""),
@@ -541,13 +543,44 @@ def podman_move_check(stack: dict, infos: list[dict], uid: int, home: str, unpri
             "restart": restart, "policies": policies}
 
 
+def stack_services(containers: list[dict]) -> dict[str, int]:
+    """How many containers each service of a stack has, from compose's labels."""
+    out: dict[str, int] = {}
+    for c in containers:
+        sv = (c.get("labels") or {}).get("com.docker.compose.service") or c.get("name", "")
+        out[sv] = out.get(sv, 0) + 1
+    return out
+
+
+def podman_stack_services(project: str, running_only: bool = True) -> dict[str, int]:
+    """The same count for a stack podman-compose started (by its labels — it names containers proj_svc_1, not Docker's
+    proj-svc-1, so names can't be compared)."""
+    r = subprocess.run(["podman", "ps", *([] if running_only else ["-a"]), "--filter",
+                        f"label=io.podman.compose.project={project}", "--format",
+                        '{{index .Labels "com.docker.compose.service"}}'], capture_output=True, text=True, timeout=30)
+    out: dict[str, int] = {}
+    for sv in r.stdout.split() if r.returncode == 0 else []:
+        out[sv] = out.get(sv, 0) + 1
+    return out
+
+
+def services_missing(want: dict[str, int], have: dict[str, int]) -> list[str]:
+    return sorted(sv for sv, n in want.items() if have.get(sv, 0) < n)
+
+
 def podman_undo_script(owners: list[tuple[str, str]], uid: int, gid: int) -> str:
     """The exact undo of giving folders to you: one chown per entry whose owner was someone else. owners: (uid:gid,
     path) as `find -printf '%U:%G\\0%p\\0'` gave them."""
-    lines = ["#!/bin/sh", "# Puts back who owned each file before the move to Podman (run it with sudo).", "set -e"]
+    # (every line on its own: a file the app deleted or renamed since — a log, a journal — is said and skipped, never
+    # the end of the undo; the exit code says whether anything was skipped)
+    lines = ["#!/bin/sh", "# Puts back who owned each file before the move to Podman (run it with sudo).", "bad=0"]
     for og, path in owners:
         if og != f"{uid}:{gid}":
-            lines.append(f"chown -h {shlex.quote(og)} {shlex.quote(path)}")
+            q = shlex.quote(path)
+            lines.append(f"chown -h {shlex.quote(og)} {q} 2>/dev/null || {{ echo \"skipped (gone or changed): \"{q}; "
+                         "bad=1; }")
+    lines.append('[ "$bad" = 0 ] && echo "All owners put back." || echo "Done — the files above were skipped."')
+    lines.append('exit "$bad"')
     return "\n".join(lines) + "\n"
 
 
@@ -2024,8 +2057,8 @@ class Page:
         cmds = []
         for s in stacks:
             pull, up = self._compose(s, "pull"), self._compose(s, "up", "-d")
-            cmds.append(f"echo '>>> {s['name']}' && {shlex.join(pull)} && {shlex.join(up)} || "
-                        f"echo '❌ {s['name']} failed'")
+            cmds.append(f"echo {shlex.quote('>>> ' + s['name'])} && {shlex.join(pull)} && {shlex.join(up)} || "
+                        f"echo {shlex.quote('❌ ' + s['name'] + ' failed')}")
         self.app._confirm(f"⬆ Update {len(stacks)} stack(s)?", "Pulls newer images for every running stack and "
                           "recreates the containers whose image changed (a short restart each):\n\n"
                           + "\n".join(f"• {s['name']}" for s in stacks), "Update All",
@@ -2464,9 +2497,11 @@ echo ">>> ✅ Restored {name} — start its containers again."
             if pod:
                 r = subprocess.run(["podman", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True,
                                    timeout=30)
-                clash = sorted(set(r.stdout.split()) & set(names))
+                clash = sorted(set(r.stdout.split()) & set(names))   # (services with their own container_name)
                 if clash:
                     blockers.append(f"Podman already has container(s) called {', '.join(clash)}.")
+                if podman_stack_services(s["name"], running_only=False):   # (podman-compose names them proj_svc_1)
+                    blockers.append(f"Podman already has a stack called {s['name']}.")
             info["blockers"] = blockers + info["blockers"]
             self.app.call_from_thread(self._podman_plan, s, info, pcompose, names)
         self.app.run_worker(work, thread=True, group=f"{self.p}-op")
@@ -2504,6 +2539,12 @@ echo ">>> ✅ Restored {name} — start its containers again."
             for d in info["folders"]:
                 r = subprocess.run(["sudo", "-n", "find", d, "-printf", "%U:%G\\0%p\\0"], capture_output=True,
                                    timeout=1800)
+                if r.returncode != 0 or not r.stdout:   # (no record, no undo: nothing is changed)
+                    self.app.call_from_thread(self.app._result, f"🔄 {nm}", False,
+                                              f"Couldn't record who owns the files in {d} (needed for the undo "
+                                              "script) — nothing was changed.\n\n" +
+                                              r.stderr.decode("utf-8", "replace")[-400:])
+                    return
                 parts = r.stdout.decode("utf-8", "surrogateescape").split("\0")
                 owners += list(zip(parts[0::2], parts[1::2]))
             mdir = bm.CONFIG_DIR / "podman-moves"
@@ -2540,14 +2581,15 @@ echo ">>> ✅ Restored {name} — start its containers again."
     def _podman_verify(self, s: dict, info: dict, pcompose: list[str], names: list[str], undo: str,
                        ran: bool) -> None:
         nm = s["name"]
-        running = set()
+        # (what ran under Docker — a one-shot service that exited (an init or migrate step) isn't expected to run)
+        want = stack_services([c for c in s.get("containers") or [] if c.get("state") == "running"])
+        missing = sorted(want)
         for _ in range(20):        # (up to ~40 s for everything to come up)
-            r = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=30)
-            running = set(r.stdout.split())
-            if ran and set(names) <= running:
+            missing = services_missing(want, podman_stack_services(nm))
+            if ran and not missing:
                 break
             time.sleep(2)
-        if ran and set(names) <= running:
+        if ran and not missing:
             extra = ""
             if info["restart"]:
                 rc = subprocess.run(["systemctl", "--user", "enable", "--now", "podman-restart.service"],
@@ -2572,24 +2614,45 @@ echo ">>> ✅ Restored {name} — start its containers again."
             return
         # (it didn't come up: back the way it was — Podman's copy down, Docker's restart settings as they were (compose
         # doesn't notice a `docker update` — tested), then Docker's copy started)
+        # (back the way it was: the old owners too, before Docker starts it — an image that runs as its own user may
+        # not start on folders that are now yours)
         back = [self._podman_up_cmd(s, pcompose, "down")] + \
+            ([["sudo", "sh", undo]] if s.get("_moved_folders") else []) + \
             [self.eng.base + ["update", "--restart", pol, n] for n, pol in sorted((info.get("policies") or {}).items())
              if n in names] + [self._compose(s, "up", "-d") or []]
-        self.app.call_from_thread(self._podman_rollback, s, back, undo, sorted(set(names) - running))
+        self.app.call_from_thread(self._podman_rollback, s, back, undo, missing, want)
 
-    def _podman_rollback(self, s: dict, back: list[list[str]], undo: str, missing: list[str]) -> None:
+    def _podman_rollback(self, s: dict, back: list[list[str]], undo: str, missing: list[str],
+                         want: dict[str, int] | None = None) -> None:
         # (each step on its own: Podman's copy failing to come down must never keep Docker's from starting again)
         intro = (f"🔄 '{s['name']}' didn't start under Podman ({', '.join(missing) or 'the move stopped'}) — putting "
                  "it back on Docker.")
-        ok = True
         for i, b in enumerate([b for b in back if b]):
-            ok = self.app._run_terminal_steps([b], intro if i == 0 else "")
-        self.app._result(f"🔄 {s['name']}: back on Docker", False,
-                         ("The Docker copy runs again, with its restart setting as it was." if ok else
-                          "⚠️ Putting it back didn't finish — check the Docker page (▶ Up starts it with its own "
-                          "settings).") + (f"\n\nIts folders were given to you; to put the old owners back: "
-                                           f"sudo sh {undo}" if s.get("_moved_folders") else ""))
-        self.refresh(True)
+            self.app._run_terminal_steps([b], intro if i == 0 else "")
+
+        def check() -> None:   # (said only when Docker really runs it again — `up` returning 0 isn't that)
+            down = sorted(want or {})
+            for _ in range(15):
+                have: dict[str, int] = {}
+                r = subprocess.run(self.eng.base + ["ps", "--filter", f"label=com.docker.compose.project={s['name']}",
+                                                    "--format", '{{.Label "com.docker.compose.service"}}'],
+                                   capture_output=True, text=True, timeout=30)
+                for sv in r.stdout.split() if r.returncode == 0 else []:
+                    have[sv] = have.get(sv, 0) + 1
+                down = services_missing(want or {}, have)
+                if not down:
+                    break
+                time.sleep(2)
+            self.app.call_from_thread(
+                self.app._result, f"🔄 {s['name']}: back on Docker", False,
+                ("The Docker copy runs again, with its restart setting " +
+                 ("and its folders' owners " if s.get("_moved_folders") else "") + "as they were." if not down else
+                 f"⚠️ Putting it back didn't finish — not running under Docker: {', '.join(down)}. Check the Docker "
+                 "page (▶ Up starts it with its own settings).") +
+                (f"\n\nWho owned what before the move: {undo} (run with sudo sh if the owners weren't put back)"
+                 if s.get("_moved_folders") else ""))
+            self.app.call_from_thread(self.refresh, True)
+        self.app.run_worker(check, thread=True, group=f"{self.p}-op")
 
     # -- stacks we've seen stay listed after ▶ Down (their folder is remembered)
     def _known(self) -> dict:
@@ -3612,7 +3675,7 @@ rm -f "$out"
             down = self._compose(s, "down", "--remove-orphans", *(["-v"] if rm_vols else [])) if self.eng.compose else None
             label = f"label=com.docker.compose.project={s['name']}"
             base = shlex.join(self.eng.base)
-            lines = ["set -u", f"echo '>>> Taking {s['name']} down'"]
+            lines = ["set -u", f"echo {shlex.quote('>>> Taking ' + s['name'] + ' down')}"]
             fallback = (f"ids=$({base} ps -aq --filter {shlex.quote(label)}); "
                         f"[ -z \"$ids\" ] || {base} rm -f $ids")
             lines.append(f"{shlex.join(down)} || {{ echo '(compose down failed — removing its containers directly)'; "
@@ -3621,14 +3684,15 @@ rm -f "$out"
                 lines.append(f"{base} volume rm {' '.join(shlex.quote(x) for x in vols)} 2>/dev/null; true")
             if whole:
                 q = shlex.quote(os.path.realpath(s["dir"]))
-                lines.append(f"echo '>>> Deleting {s['dir']}'; rm -rf -- {q} 2>/dev/null || sudo -n rm -rf -- {q}")
+                lines.append(f"echo {shlex.quote('>>> Deleting ' + s['dir'])}; rm -rf -- {q} 2>/dev/null || "
+                             f"sudo -n rm -rf -- {q}")
             else:
                 for f in files:
                     q = shlex.quote(f)
                     lines.append(f"rm -f -- {q} 2>/dev/null || sudo -n rm -f -- {q}")
                 if s.get("dir"):
                     lines.append(f"rmdir -- {shlex.quote(s['dir'])} 2>/dev/null; true")
-            lines.append(f"echo '>>> ✅ {s['name']} deleted. {kept or ''}'")
+            lines.append(f"echo {shlex.quote('>>> ✅ ' + s['name'] + ' deleted. ' + (kept or ''))}")
             self._known().pop(s["name"], None)
             bm.save_state(self.app.state)
             self._progress(f"🗑 Deleting {s['name']}", ["bash", "-c", "\n".join(lines)])

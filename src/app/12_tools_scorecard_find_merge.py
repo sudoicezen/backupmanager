@@ -236,12 +236,15 @@
             return []
         items = [("📖 How to protect this kind of storage", lambda: self._show_text(
             "📖 Protecting backups from ransomware", RANSOM_GUIDE))]
-        if r["engine"] == "borg" and r["grade"] != "✅":
+        remote = r["repo"].startswith("ssh://") or is_ssh_location(r["repo"])
+        on = r.get("why") == BORG_LOCAL_APPEND_ONLY
+        # (`borg config` works only on a repository on this computer: over SSH it's the server's key line instead)
+        if r["engine"] == "borg" and not remote and not on:
             items.insert(0, ("🔒 Make this Borg repository append-only…", lambda: self._borg_append_only(r)))
-        if r["engine"] == "borg" and (r["repo"].startswith("ssh://") or is_ssh_location(r["repo"])):
-            items.insert(1, ("📋 The authorized_keys line that forces append-only on the server",
+        if r["engine"] == "borg" and remote:
+            items.insert(0, ("📋 The authorized_keys line that forces append-only on the server",
                              lambda: self._borg_ssh_line(r)))
-        if r["grade"] == "✅" and r["engine"] == "borg":
+        if r["engine"] == "borg" and not remote and on:
             items.insert(0, ("🔓 Allow deletions again (prune)…", lambda: self._borg_append_only(r, off=True)))
         return items
 

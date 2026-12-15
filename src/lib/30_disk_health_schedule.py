@@ -136,6 +136,9 @@ STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()
 for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     command -v smartctl >/dev/null || break
+    # (no SMART to read: compressed-memory swap, loop / network block devices, a virtual machine's own disks — else a
+    # "can't be read for a week" line every day that never goes away)
+    case "$(basename "$d")" in zram*|loop*|nbd*|ram*|vd*|xvd*) continue ;; esac
     # (one question, and none to a disk that's asleep: asking would spin it up — it's checked on a day it's awake;
     # -n standby,7: exit status 7 = it was asleep, left alone)
     # (-l error / -l selftest: only when the logs are read does smartctl's exit status report errors in them and a

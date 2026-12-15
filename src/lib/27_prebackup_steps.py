@@ -693,6 +693,10 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         if envf.get(repo):
             body.append(f"set -a; [ -f {q(envf[repo])} ] && . {q(envf[repo])}; set +a")
         if kind in ("restic", "backrest"):
+            # (a login file may name the address itself — a rest-server's, with its login — or only hold cloud keys
+            # (AWS_*, B2_*: a converted Backrest plan's): then it's the job's own address, never an empty one)
+            if envf.get(repo):
+                body.append(f'[ -n "${{RESTIC_REPOSITORY:-}}" ] || RESTIC_REPOSITORY={q(repo)}')
             env = (f"RESTIC_REPOSITORY={q(repo)}" if not envf.get(repo) else 'RESTIC_REPOSITORY="$RESTIC_REPOSITORY"') \
                 + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
             rflags = " ".join(q(f) for f in br_split_flags(job.get("repo_flags"))) if kind == "backrest" else ""

@@ -1177,7 +1177,13 @@ build() {
     BASE="$IMGDIR/base-ubuntu.img"
     if ! $SUDO test -f "$BASE"; then
         echo "Downloading Ubuntu 24.04 (once)..."
-        $SUDO curl -fL -o "$BASE.part" "@@IMGURL@@" && $SUDO mv "$BASE.part" "$BASE" || die "the download failed"
+        # (checked against the SHA256SUMS published next to it before it's used)
+        IMGURL="@@IMGURL@@"
+        WANT=$(curl -fsSL "${IMGURL%/*}/SHA256SUMS" | awk -v f="${IMGURL##*/}" '$2 == f || $2 == "*" f {print $1}')
+        [[ "$WANT" =~ ^[0-9a-f]{64}$ ]] || die "couldn't read the image's published checksum"
+        $SUDO curl -fL -o "$BASE.part" "$IMGURL" || die "the download failed"
+        echo "$WANT  $BASE.part" | $SUDO sha256sum -c - >/dev/null || { $SUDO rm -f "$BASE.part"; die "the download doesn't match its published checksum"; }
+        $SUDO mv "$BASE.part" "$BASE" || die "the download failed"
     fi
     disk_root "$VM" @@DISK@@ "$BASE" || die "couldn't make the VM's disk in $STORE"
     sed "s|__PUBKEY__|$(cat id_dr.pub)|" user-data.yaml > "/tmp/$VM.yaml"

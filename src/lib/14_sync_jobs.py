@@ -717,18 +717,9 @@ sync_worker() {
                 log_msg "Leaving out $NM (a network / cloud drive mounted inside $NS)"
             done < <(bm_net_mounts "$NS")
         done
-        local OPTS=(
-            --ask-password=false     # (an encrypted rclone config: a clear "set RCLONE_CONFIG_PASS" error, not a hang)
-            # (a file still being written on this computer is copied as it is — the next run copies it again — rather
-            # than failing the run: a two-way sync then lost its saved state, and only a start-over brought it back,
-            # with files you'd deleted; a mirror failed at every run while a log or database in it was in use)
-            --local-no-check-updated
-            --transfers=4
-            --checkers=16
-            --timeout=1m
-            --contimeout=30s@@BWLIMIT_RCLONE@@
-            --retries=3
-            --low-level-retries=10
+        # what the sync leaves out — ONE list, also for the "source emptied" check (a source with only a file the sync
+        # skips, like Word's ~$report.docx lock, has nothing to sync: it counts as emptied)
+        local SYNC_EXCL=(
             --exclude "*.tmp"
             --exclude "*.part"
             --exclude "*.partial"
@@ -746,6 +737,20 @@ sync_worker() {
             "${OWN_EXCL[@]}"
             "${NETX[@]}"
             "${SKIP_EXCL[@]}"
+        )
+        local OPTS=(
+            --ask-password=false     # (an encrypted rclone config: a clear "set RCLONE_CONFIG_PASS" error, not a hang)
+            # (a file still being written on this computer is copied as it is — the next run copies it again — rather
+            # than failing the run: a two-way sync then lost its saved state, and only a start-over brought it back,
+            # with files you'd deleted; a mirror failed at every run while a log or database in it was in use)
+            --local-no-check-updated
+            --transfers=4
+            --checkers=16
+            --timeout=1m
+            --contimeout=30s@@BWLIMIT_RCLONE@@
+            --retries=3
+            --low-level-retries=10
+            "${SYNC_EXCL[@]}"
             --rc
             --rc-addr="127.0.0.1:${RC_PORT}"
             --stats=1m
@@ -839,12 +844,15 @@ sync_worker() {
             # (--partial-dir: a transfer that's cut off never replaces the good copy with half a file)
             # (rsync before 3.2.4 splits a remote path with spaces in it unless told not to)
             local RSV; RSV=$(rsync --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+            # (one exclude list — also for the "source emptied" check below; kept copies + the shared-folder lock:
+            # never mirrored away)
+            local RSX=(--exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
+                       --exclude "*~" --exclude ".rsync-partial/" --exclude ".backupmanager-kept/" \
+                       --exclude "*.partial" --exclude "~\$*" --exclude ".~lock.*#" --exclude ".*.sw[po]" \
+                       --exclude ".#*" --exclude "*.crdownload" --exclude ".goutputstream-*" \
+                       "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
             local ROPTS=(-a --timeout=600@@BWLIMIT_RSYNC@@ --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
-                         --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
-                         --exclude "*~" --exclude ".rsync-partial/" --exclude ".backupmanager-kept/" \
-                         --exclude "*.partial" --exclude "~\$*" --exclude ".~lock.*#" --exclude ".*.sw[po]" \
-                         --exclude ".#*" --exclude "*.crdownload" --exclude ".goutputstream-*" \
-                         "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")   # (kept copies + the shared-folder lock: never mirrored away)
+                         "${RSX[@]}")
             # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
             [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
@@ -854,7 +862,8 @@ sync_worker() {
                 NDEL=$(@@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
                 ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few)
-                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(@@VR@@find "$SOURCE" -mindepth 1 ! -type d ! -name .sync ! -name .backupmanager-crumb.json ! -name '*.tmp' ! -name '*.part' ! -name '*~' -print -quit 2>/dev/null)" ]]; then
+                # (what rsync itself would send, with the same excludes: anything but a folder line — "d…" — is a file)
+                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(@@VR@@rsync -r --list-only "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null | grep -v '^d' | head -n 1)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
@@ -1178,7 +1187,7 @@ sync_worker() {
                 MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
                 # a listing that fails says nothing, so it holds too — the safe side)
-                if (( NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**" --exclude "*.tmp" --exclude "*.part" --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
+                if (( NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" "${SYNC_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then

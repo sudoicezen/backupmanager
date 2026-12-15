@@ -426,9 +426,10 @@
         where = f"{self._scp_target(h)}:{dst.rstrip('/')}/{name}" if direction == "up" else os.path.join(dst, name)
         if exists:
             self._confirm("Overwrite?", f"{where} already exists. Copying replaces it — and for a folder, the files "
-                          "with the same names inside it.", "Overwrite", lambda: self._scp_run(h, direction, src, dst, o))
+                          "with the same names inside it.", "Overwrite",
+                          lambda: self._scp_run(h, direction, src, dst, o, existed=True))
         else:
-            self._scp_run(h, direction, src, dst, o)
+            self._scp_run(h, direction, src, dst, o, existed=False)
 
     def _scp_mux(self) -> list[str]:
         """Share one SSH connection between scp and the size checks (no extra logins)."""
@@ -487,9 +488,9 @@
             self._result("🗑 Partial copy", ok, f"Deleted {where}." if ok else f"Couldn't delete {where}: {out[-300:]}")
         self._confirm("Delete the partial copy?", f"The transfer was stopped, so {where} is incomplete. It didn't "
                       "exist before this transfer started, so deleting it removes only the unfinished copy.",
-                      "Delete It", rm, "warning")
+                      "Delete It", rm, "error")
 
-    def _scp_run(self, h: dict, direction: str, src: str, dst: str, o: dict) -> None:
+    def _scp_run(self, h: dict, direction: str, src: str, dst: str, o: dict, existed: bool = True) -> None:
         t = self._scp_target(h)
         args = ["scp"] + self._scp_mux() + self._scp_args(h) + ["-r", "-q"]
         if o.get("preserve"):
@@ -588,6 +589,8 @@
             self.call_from_thread(modal.finish, ok, msg)
             self.call_from_thread(self.notify, msg.splitlines()[0], severity="information" if ok else "error",
                                   timeout=10)
-            if run["cancelled"] and not before:      # it wasn't there before: offer to remove the partial copy
+            # (it wasn't there before — as the overwrite check found, never judged by a measured size of 0: a size check
+            # that timed out on a big folder says 0 too): offer to remove the partial copy
+            if run["cancelled"] and not existed and not before:
                 self.call_from_thread(self._scp_cleanup_partial, h, direction, target, name)
         self.run_worker(work, thread=True, group="scp")

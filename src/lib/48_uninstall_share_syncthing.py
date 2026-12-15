@@ -226,18 +226,28 @@ def import_job_bundle(state: dict, bundle: dict) -> tuple[str, dict, list[str]]:
         state.setdefault("syncs", []).append(job)
     else:
         names = {j["name"] for k, j in all_jobs(state) if k in ("restic", "borg", "kopia", "tar")}
+        job["name"] = sanitize_slug(str(job.get("name") or "")) or "imported"   # (from a file: it names files here)
         base, n = job["name"], 2
         while job["name"] in names:
             job["name"], n = f"{base}-{n}", n + 1
         if job["name"] != base:
             notes.append(f"Renamed to {job['name']} ({base} exists here).")
         pws = bundle.get("passwords") or {}
+        # (password files any job here uses: an imported password never goes over one — nor over a file a removed
+        # job left behind, the only key to its backups)
+        used = {os.path.expanduser(r2.get("password_file") or "") for _k, j2 in all_jobs(state)
+                if _k in ("restic", "borg", "kopia", "tar") for r2 in restic_repos(j2)}
+        stem = job["name"] if kind == "restic" else f"{job.get('engine') or kind}-{job['name']}"
         for i, r in enumerate(restic_repos(job)):
             target = job if i == 0 else job["extra_repos"][i - 1]
             if r["repo"] in pws:
                 RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
-                pf = RESTIC_SECRETS_DIR / f"{job['name']}{'' if i == 0 else '-' + str(i + 1)}.pass"
-                fd = os.open(pf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                want, m = f"{stem}{'' if i == 0 else '-' + str(i + 1)}", 2
+                pf = RESTIC_SECRETS_DIR / f"{want}.pass"
+                while pf.exists() or str(pf) in used:
+                    pf, m = RESTIC_SECRETS_DIR / f"{want}-imported-{m}.pass", m + 1
+                used.add(str(pf))
+                fd = os.open(pf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as fh:
                     fh.write(pws[r["repo"]] + "\n")
                 target["password_file"] = str(pf)

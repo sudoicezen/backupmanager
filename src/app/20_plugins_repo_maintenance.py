@@ -737,7 +737,9 @@
                 return
             self._repair_run(kind, job, step or int(v["step"]), bool(v["check"]))
 
-        self.push_screen(FormModal("🛠 Repair Repository", fields, label, variant), go)
+        # (step 3 rewrites snapshots for good: the typed "I agree" — also when it's picked from the list straight away)
+        self.push_screen(FormModal("🛠 Repair Repository", fields, label, variant,
+                                   agree=(step == 3) if step else (lambda v: v.get("step") == "3")), go)
 
     @work(group="repo-repair")
     async def _repair_run(self, kind: str, job: dict, step: int, do_check: bool) -> None:

@@ -166,8 +166,10 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
                            ".repo")) or ".rclone-" in n
     if cat in ("app", "secrets", "kopia"):
         return under(p, CFG) and not under(p, CFG + "/venv")
-    if cat == "rclone":
-        return under(p, HOME) and n.endswith(".conf")
+    if cat == "rclone":   # (rclone.conf — or 🗂 an earlier copy of it, kept where the history rule allows)
+        rel = p[len(HOME) + 1:] if under(p, HOME) else ""
+        return (under(p, HOME) and n.endswith(".conf")) or (os.path.basename(d) == "v" and (
+            under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
@@ -201,7 +203,24 @@ elif cmd == "files":   # member \t real path \t mode \t root \t category  (only 
         if not allowed(f.get("cat", ""), p):
             print(f"  refused (not a place a config backup writes to): {f['path']}", file=sys.stderr)
             continue
-        print("\t".join([f["member"], p, oct(f.get("mode") or 0o600)[2:], "1" if f.get("root") else "0", f.get("cat","")]))
+        # (what the archive says is checked, not trusted: its member inside files/, its contents as recorded, only
+        # permission bits, root only for root's own job files and Backrest's private folder)
+        m = f.get("member")
+        if not isinstance(m, str) or not m.startswith("files/") or ".." in m.split("/") or any(c in m for c in "\t\n"):
+            print(f"  refused (a damaged entry): {f['path']}", file=sys.stderr)
+            continue
+        import hashlib
+        try:
+            ok_sum = hashlib.sha256(open(os.path.join(X, m), "rb").read()).hexdigest() == f.get("sha256")
+        except OSError:
+            ok_sum = False
+        if not ok_sum:
+            print(f"  refused (its contents changed since the backup was made): {f['path']}", file=sys.stderr)
+            continue
+        mode = f.get("mode") if isinstance(f.get("mode"), int) and not isinstance(f.get("mode"), bool) else 0o600
+        root = f.get("root") is True and (f.get("cat") == "system" or (
+            f.get("cat") == "secrets" and p.startswith("/etc/backupmanager/backrest/")))
+        print("\t".join([m, p, oct((mode & 0o777) or 0o600)[2:], "1" if root else "0", f.get("cat","")]))
 elif cmd == "rebuilt":   # root job scripts this backup didn't copy (made from the settings again)
     for f in man.get("rebuilt") or []:
         print(f.get("path", ""))

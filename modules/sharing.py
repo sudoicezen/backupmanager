@@ -328,13 +328,13 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         names = {s["name"].lower() for s in mine}
         self.smb_rows = []
         for sh in mine:
-            names = ", ".join(sh.get("users", []))
+            who = ", ".join(sh.get("users", []))   # (not `names`: that's the set of shares made here, used below)
             if sh.get("guest"):
-                access = "⚠️ anonymous read & write" + (f" + {names}" if names else "")
+                access = "⚠️ anonymous read & write" + (f" + {who}" if who else "")
             elif sh.get("anon_ro"):
-                access = (names + " + " if names else "") + "⚠️ anonymous read-only"
+                access = (who + " + " if who else "") + "⚠️ anonymous read-only"
             else:
-                access = names or "?"
+                access = who or "?"
             t.add_row(sh["name"], sh["path"], access, "read-only" if sh.get("readonly") else "read-write",
                       "✅ backupmanager")
             self.smb_rows.append(sh)

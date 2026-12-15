@@ -1350,7 +1350,13 @@ build() {
     BASE="$IMGDIR/base-ubuntu.img"
     if ! $SUDO test -f "$BASE"; then
         echo "Downloading Ubuntu 24.04 (once)..."
-        $SUDO curl -fL -o "$BASE.part" "@@IMGURL@@" && $SUDO mv "$BASE.part" "$BASE" || die "the download failed"
+        # (checked against the SHA256SUMS published next to it before it's used)
+        IMGURL="@@IMGURL@@"
+        WANT=$(curl -fsSL "${IMGURL%/*}/SHA256SUMS" | awk -v f="${IMGURL##*/}" '$2 == f || $2 == "*" f {print $1}')
+        [[ "$WANT" =~ ^[0-9a-f]{64}$ ]] || die "couldn't read the image's published checksum"
+        $SUDO curl -fL -o "$BASE.part" "$IMGURL" || die "the download failed"
+        echo "$WANT  $BASE.part" | $SUDO sha256sum -c - >/dev/null || { $SUDO rm -f "$BASE.part"; die "the download doesn't match its published checksum"; }
+        $SUDO mv "$BASE.part" "$BASE" || die "the download failed"
     fi
     disk_root "$VM" @@DISK@@ "$BASE" || die "couldn't make the VM's disk in $STORE"
     sed "s|__PUBKEY__|$(cat id_dr.pub)|" user-data.yaml > "/tmp/$VM.yaml"
@@ -1882,8 +1888,10 @@ def dr_stage(folder: Path) -> int:
         dest = sy["dest"]
         if dest.startswith("/") or dest.startswith("~"):
             dest = os.path.expanduser(dest)
-            ok = subprocess.run(_dr_sudo() + ["mount", "--bind", dest, str(mp)]).returncode == 0 and \
-                subprocess.run(_dr_sudo() + ["mount", "-o", "remount,bind,ro", str(mp)]).returncode == 0
+            bound = subprocess.run(_dr_sudo() + ["mount", "--bind", dest, str(mp)]).returncode == 0
+            ok = bound and subprocess.run(_dr_sudo() + ["mount", "-o", "remount,bind,ro", str(mp)]).returncode == 0
+            if bound and not ok:   # (never left WRITABLE: the real copy would be inside the folder deleted at the end)
+                subprocess.run(_dr_sudo() + ["umount", str(mp)])
         else:
             ok = subprocess.run(["rclone", "mount", dest, str(mp), "--read-only", "--allow-other", "--daemon",
                                  "--vfs-cache-mode", "off"]).returncode == 0
@@ -1916,6 +1924,22 @@ def dr_stage(folder: Path) -> int:
     return rc_all
 
 
+def _mounts_under(folder: Path) -> list[str]:
+    """Mount points inside a folder (from /proc/self/mountinfo: the 5th field, spaces written as \\040)."""
+    base = os.path.realpath(str(folder)).rstrip("/") + "/"
+    out = []
+    try:
+        for line in open("/proc/self/mountinfo", encoding="utf-8", errors="replace"):
+            parts = line.split()
+            if len(parts) > 4:
+                mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4])
+                if mp.startswith(base):
+                    out.append(mp)
+    except OSError:
+        return ["(the list of mounts couldn't be read)"]
+    return out
+
+
 def dr_unstage(folder: Path) -> int:
     """Close the read-only views and delete the restored files."""
     try:
@@ -1937,6 +1961,13 @@ def dr_unstage(folder: Path) -> int:
         with contextlib.suppress(OSError, ValueError, ProcessLookupError):
             os.kill(int(pidf.read_text()), signal.SIGTERM)
     time.sleep(1)
+    # (a view that couldn't be closed still shows a real copy inside the folder about to be deleted: nothing is
+    # deleted then — said, to be closed by hand)
+    left = _mounts_under(stage)
+    if left:
+        print("Not deleting the rehearsal's files: still mounted inside it — " + ", ".join(left) +
+              f". Close them (sudo umount <path>), then end the rehearsal again.")
+        return 1
     root = (stage / ".root").exists()
     if root:
         subprocess.run(_dr_sudo() + ["rm", "-rf", "--one-file-system", str(stage)])
@@ -2215,6 +2246,20 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             d = os.path.expanduser(v["dir"].strip())
             if os.path.isdir(d) and os.listdir(d) and not os.path.exists(os.path.join(d, "rehearse.sh")):
                 return "That folder has other things in it — pick an empty or new one."
+            # (the VM, its stage folder and its timer are named from the rehearsal's name: two names that come out the
+            # same would share them — running one would take the other's VM down and delete its restored files)
+            slug = dr_slug(v["name"].strip())
+            recs = self.state.get("rehearsals") or []
+            here = next((r for r in recs if os.path.realpath(r.get("dir", "")) == os.path.realpath(d)), None)
+            twin = next((r for r in recs if r is not here and dr_slug(r.get("name", "")) == slug), None)
+            if twin:
+                return (f"The rehearsal '{twin.get('name')}' would use the same VM ({'bmdr-' + slug}) — pick a "
+                        "different name.")
+            if os.path.exists(os.path.join(d, "rehearse.sh")) and (not here or dr_slug(here.get("name", "")) != slug):
+                # (re-planned into another rehearsal's folder: its VM, restored copies and timer would be left
+                # behind with nothing pointing at them)
+                return ("That folder holds another rehearsal's scripts — pick a new folder, or end and remove that "
+                        "rehearsal first.")
             if not str(v.get("store", "")).strip():
                 return "Choose where the VM's disks go: a ZFS pool, a Btrfs file system or a folder."
             sk, sw, _f = vm_store_choice(store_opts, v)

@@ -34,7 +34,10 @@ def ensure_restic_password_file(
             # A custom path that doesn't exist yet would make every restic call fail.
             p.parent.mkdir(parents=True, exist_ok=True)
             keep_old_password(p, raw_password)
-            p.write_text((raw_password or secrets.token_urlsafe(32)) + "\n")
+            # (made private from the start: a custom path may be in a folder others can read)
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write((raw_password or secrets.token_urlsafe(32)) + "\n")
             p.chmod(0o600)
         return p
 
@@ -109,7 +112,9 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
 bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+; older restic took -1 but then
     # forgot snapshots it should have kept (restic #2565) — so there a number no schedule reaches
-    if [[ "$1" == -1 ]]; then restic forget --help 2>&1 | grep -q unlimited && echo unlimited || echo 999999
+    # (the keep options' own wording: other help lines say 'unlimited' too — --max-unused, --limit-download — and
+    # are in older restic, which refuses '--keep-daily unlimited')
+    if [[ "$1" == -1 ]]; then restic forget --help 2>&1 | grep -q "keep-last.*unlimited" && echo unlimited || echo 999999
     else echo "${1:-0}"; fi
 }
 # (old snapshots: only this computer's — another computer backing up into the same repository with the same job name
@@ -339,7 +344,8 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
                                                             ("keep_yearly", keep_yearly), ("keep_hourly", 0),
                                                             ("keep_last", 0)))
              for r in repos]
-    hosts = [str(r.get("host") or "") for r in repos]
+    # (a copy holds repository 1's snapshots, with ITS host name — a converted plan's is Backrest's: thinned by that)
+    hosts = [str((repos[0] if m == "copy" else r).get("host") or "") for r, m in zip(repos, modes)]
 
     script_content = f"""#!/usr/bin/env bash
 set -o pipefail

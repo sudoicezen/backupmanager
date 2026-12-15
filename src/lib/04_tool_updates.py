@@ -467,7 +467,8 @@ def rclone_upstream_package_steps(family: str) -> list[list[str]]:
         url, inst = f"https://downloads.rclone.org/rclone-current-linux-{arch}.deb", "sudo apt-get install -y"
     elif family in ("fedora", "rhel", "suse"):
         url, inst = (f"https://downloads.rclone.org/rclone-current-linux-{arch}.rpm",
-                     "sudo zypper -n install" if family == "suse" else "sudo dnf install -y")
+                     # (rclone's rpm isn't signed — zypper refuses it without being told; its checksum is checked first)
+                     "sudo zypper -n install --allow-unsigned-rpm" if family == "suse" else "sudo dnf install -y")
     else:
         return []
     ext = url.rsplit(".", 1)[1]

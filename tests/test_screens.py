@@ -6650,6 +6650,19 @@ def test_review11_step2_review_fixes(tmp_path, monkeypatch):
     assert not list(BM.CONFIG_DIR.glob(".state-*.tmp"))
 
 
+def _kit_members(x, files: list[dict], contents: dict | None = None) -> None:
+    """Make a test archive's entries like a real one's (the kit checks them since the review of 2026-12-15): each
+    member under files/, its contents there, and their SHA-256 in the manifest."""
+    import hashlib
+    for f in files:
+        data = (contents or {}).get(f["member"], b"x")
+        f["member"] = "files/" + f["member"]
+        p = x / f["member"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        f["sha256"] = hashlib.sha256(data).hexdigest()
+
+
 def test_review11_restore_kit_safety(tmp_path, monkeypatch):
     """Review 11 #8/#14/#15: the restore kit refuses places a config backup never writes (sudoers, root's keys, a
     foreign system unit), gives a Backrest address with a login to restic in a file (never on a command line or the
@@ -6672,9 +6685,8 @@ def test_review11_restore_kit_safety(tmp_path, monkeypatch):
               "mode": 0o644, "root": True},
              {"cat": "secrets", "path": "/root/.ssh/authorized_keys", "member": "f/e3", "mode": 0o600, "root": True},
              {"cat": "app", "path": "~/.config/backupmanager/../../.bashrc", "member": "f/e4", "mode": 0o644}]
+    _kit_members(x, files, {"f/state.json": json.dumps(st).encode()})
     (x / "manifest.json").write_text(json.dumps({"files": files, "home": home}))
-    (x / "f").mkdir()
-    (x / "f" / "state.json").write_text(json.dumps(st))
     h = lambda *a: subprocess.run(["python3", str(tmp_path / "h.py"), str(x), *a], capture_output=True, text=True,  # noqa: E731
                                   env={**BM.os.environ, "HOME": home}, timeout=60)
     r = h("files")
@@ -6711,6 +6723,7 @@ def test_review11_step3_review_fixes(tmp_path):
              {"cat": "sshkeys", "path": "~/keys/id_srv", "member": "c"},
              {"cat": "sshkeys", "path": "~/.bashrc", "member": "d"},
              {"cat": "history", "path": "~/.config/backupmanager/file-history/v/1", "member": "e"}]
+    _kit_members(x, files)
     (x / "manifest.json").write_text(json.dumps({"files": files, "home": home}))
     h = lambda *a: subprocess.run(["python3", str(tmp_path / "h.py"), str(x), *a], capture_output=True, text=True,  # noqa: E731
                                   env={**BM.os.environ, "HOME": home}, timeout=60).stdout
@@ -9763,10 +9776,10 @@ def test_root_one_way_sync_from_a_snapshot_script():
     assert "bm_view" not in off and "VIEWRUN" not in off
     on = BM.render_sync_script({"syncs": [job]}, {**job, "snap_view": True})
     assert subprocess.run(["bash", "-n"], input=on, text=True).returncode == 0   # (from a file / stdin, as it runs)
-    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 4 and on.count("$VIEWRUN rsync") == 2
+    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 4 and on.count("$VIEWRUN rsync") == 3
     # (review of .217: the emptied-source check reads the same snapshot as the copy — an app started again right after
     # the snapshot could write one file live and slip past it)
-    assert on.count("$VIEWRUN find") == 1 and '$(@@VR@@' not in on
+    assert on.count("$VIEWRUN find") == 0 and '$(@@VR@@' not in on
     run = on.split("bm_view_start bm-view-sync-", 1)[1]
     assert run.index("bm_resume_containers") < run.index("run_job 0") and "syncing the live files" in run
     assert on.index('PRE_HOOK="') < on.index("if bm_view_start bm-view-sync-")     # (a dump is in the snapshot)

@@ -483,6 +483,12 @@ class SyncJobModal(ModalScreen[dict | None]):
             self.app.notify("Speed limit: a number of MB/s from 0.1 up (like 20), or empty for none.", severity="error")
             return
         bw = int(bw) if bw == int(bw) else bw
+        # (destinations are kept as one comma-separated line: a comma inside a path would split it into two places —
+        # '~/Photos, 2024' became ~/Photos and 2024, and a two-way job with two places turns into a mirror)
+        if any("," in x for x in [dst, *extra]):   # (Path 1 is never split — only the destinations are)
+            self.app.notify("A Path 2 can't contain a comma here — rename the folder, or pick its parent.",
+                            severity="error", timeout=10)
+            return
         res = {
             "skip": skip,
             "label": self.query_one("#s-label", Input).value.strip(),

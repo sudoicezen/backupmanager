@@ -12,6 +12,14 @@ BR_LOG_DIR = Path("/var/log/backupmanager")
 BR_SKIPPED_DIR = BR_LOG_DIR / "skipped"   # 📄 what a plan's run didn't back up (root's copy; yours comes with the alert)
 
 
+
+def br_rel_abs(p: str) -> str:
+    """A relative path in a Backrest plan ("dockhand/", "./x") as restic stores it: from / (its container runs there).
+    Only a leading "./" goes — never the dot of a hidden folder (".cache" is "/.cache", not "/cache")."""
+    p = re.sub(r"^(?:\./)+", "", p)
+    return "/" if p in ("", ".") else "/" + p
+
+
 def br_unit_base(job: dict) -> str:
     return f"backupmanager-backrest-{job['name']}"
 
@@ -288,7 +296,7 @@ def br_script(job: dict) -> str:
                 return br_real_path(e, d_maps) or e
             # 'immich/core/database' (matches anywhere) named a container folder: on the real folders it's the
             # real one — left as it was, it would match nothing and the folder would be backed up after all
-            return br_real_path("/" + e.lstrip("./"), d_maps) or e
+            return br_real_path(br_rel_abs(e), d_maps) or e
         d_paths = " ".join(q(x) for x in (br_live_paths(d) if d_real else d.get("paths") or []))
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
@@ -717,6 +725,12 @@ BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPT
                             r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|GIT_[A-Z_]*|RCLONE_CONFIG|"
                             r"RCLONE_[A-Z0-9_]*SSH[A-Z0-9_]*|RCLONE_[A-Z0-9_]*ARGS|"
                             r"[A-Z0-9_]*_(COMMAND|PROGRAM|CMD))$")
+# The plan script's own variables (its restic options, where it appends its report…): a plan's saved settings never
+# set them — left out of root's copy of those settings, with a note. Never a refusal: a plan imported by an old
+# release with such a name must keep being written (review of 2026-12-15).
+BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|KEEP|LOG|"
+                            r"MAXUNUSED|NDEST|NETX|OFF|ON|PATHS|PLAN|PRC|PRUNE_WEEKLY|RC|REAL|RES|RESD|RES_RC|RUN_LOG|"
+                            r"SAVED|SNAP|TAGS|UNREAD|VIEWRUN|WARNED|WHERE)$")
 
 
 def br_flags_problem(plans: list[dict]) -> str | None:
@@ -819,7 +833,8 @@ def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
         ok, err = _sudo_install_bytes(password.encode(), Path(str(secret) + ".pass"), 0o600)
         if not ok:
             return False, f"Couldn't store the password: {err}"
-    env_text = "".join(f"{k}={shlex.quote(v)}\n" for k, v in job.get("env", {}).items())
+    env_text = "".join(f"{k}={shlex.quote(v)}\n" for k, v in job.get("env", {}).items()
+                       if not BR_ENV_SKIP_RE.match(str(k)))
     ok, err = _sudo_install_bytes(env_text.encode(), Path(str(secret) + ".env"), 0o600)
     if not ok:
         return False, f"Couldn't store the environment: {err}"

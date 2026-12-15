@@ -77,6 +77,20 @@
             d = os.path.expanduser(v["dir"].strip())
             if os.path.isdir(d) and os.listdir(d) and not os.path.exists(os.path.join(d, "rehearse.sh")):
                 return "That folder has other things in it — pick an empty or new one."
+            # (the VM, its stage folder and its timer are named from the rehearsal's name: two names that come out the
+            # same would share them — running one would take the other's VM down and delete its restored files)
+            slug = dr_slug(v["name"].strip())
+            recs = self.state.get("rehearsals") or []
+            here = next((r for r in recs if os.path.realpath(r.get("dir", "")) == os.path.realpath(d)), None)
+            twin = next((r for r in recs if r is not here and dr_slug(r.get("name", "")) == slug), None)
+            if twin:
+                return (f"The rehearsal '{twin.get('name')}' would use the same VM ({'bmdr-' + slug}) — pick a "
+                        "different name.")
+            if os.path.exists(os.path.join(d, "rehearse.sh")) and (not here or dr_slug(here.get("name", "")) != slug):
+                # (re-planned into another rehearsal's folder: its VM, restored copies and timer would be left
+                # behind with nothing pointing at them)
+                return ("That folder holds another rehearsal's scripts — pick a new folder, or end and remove that "
+                        "rehearsal first.")
             if not str(v.get("store", "")).strip():
                 return "Choose where the VM's disks go: a ZFS pool, a Btrfs file system or a folder."
             sk, sw, _f = vm_store_choice(store_opts, v)

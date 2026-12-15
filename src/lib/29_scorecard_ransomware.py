@@ -321,6 +321,10 @@ Ways to get there, from simplest:
 """
 
 
+BORG_LOCAL_APPEND_ONLY = ("Borg repository is append-only — but it's on this computer, which can switch that back or "
+                          "delete its folder: keep a copy it can't reach too")
+
+
 def ransom_assess(dest: str, engine: str) -> tuple[str, str]:
     """(grade, why) — can this computer delete what's stored at dest?"""
     d = (dest or "").strip()
@@ -329,7 +333,9 @@ def ransom_assess(dest: str, engine: str) -> tuple[str, str]:
     if engine == "borg":
         rc, out = _run_quiet(["borg", "config", d, "append_only"], timeout=30) if shutil.which("borg") else (1, "")
         if rc == 0 and out.strip() == "1":
-            return "✅", "Borg repository is append-only"
+            # (`borg config` works only on a repository on this computer — which this computer can switch back, or
+            # delete the folder of: append-only here slows a mistake, it doesn't stop ransomware)
+            return "🟡", BORG_LOCAL_APPEND_ONLY
         if d.startswith(("ssh://",)) or is_ssh_location(d):
             return "🟡", "Borg over SSH — protected only if the server forces --append-only for this key"
         return "❌", "Borg repository isn't append-only — this computer can delete or prune it"

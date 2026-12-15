@@ -715,7 +715,12 @@ def generate_snapshot_job(job: dict) -> tuple[bool, str]:
         except OSError:
             pass
     install_outbox()   # a failed run sends an alert, a good one checks in (📮 outbox)
-    job.setdefault("unit_base", f"backupmanager-snap-{job['name']}")
+    if "unit_base" not in job:
+        # (a schedule from before the rename keeps its own name — written again under a new one, its old timer would
+        # go on running the old script next to it, and removing the schedule would never reach it)
+        legacy = f"rclone-tui-snap-{job['name']}"
+        job["unit_base"] = legacy if Path(f"/etc/systemd/system/{legacy}.timer").exists() else \
+            f"backupmanager-snap-{job['name']}"
     base = snapshot_unit_base(job)
     script_dest = _snapshot_lib_dir(base) / f"{base}.sh"
     what = f"{job['fs'].upper()} snapshots of {job['target']}"
@@ -749,6 +754,17 @@ WantedBy=timers.target
                          capture_output=True, text=True)
     if res.returncode != 0:
         return False, f"Installed, but enabling {base}.timer failed: {(res.stderr or res.stdout).strip()}"
-    return True, f"Enabled {base}.timer ({job['schedule']}; {snapshot_rule_text(job)})."
+    # (a schedule from before the rename that was already written again under the new name — its old timer kept
+    # running the old script next to the new one: taken away now that the new one runs)
+    legacy = f"rclone-tui-snap-{job['name']}"
+    note = ""
+    if base != legacy and Path(f"/etc/systemd/system/{legacy}.timer").exists():
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{legacy}.timer"], capture_output=True)
+        for p in (Path(f"/etc/systemd/system/{legacy}.timer"), Path(f"/etc/systemd/system/{legacy}.service"),
+                  _LEGACY_ROOT_LIB_DIR / f"{legacy}.sh"):
+            subprocess.run(["sudo", "-n", "rm", "-f", "--", str(p)], capture_output=True)
+        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+        note = f" Its old timer ({legacy}) was removed."
+    return True, f"Enabled {base}.timer ({job['schedule']}; {snapshot_rule_text(job)}).{note}"
 
 

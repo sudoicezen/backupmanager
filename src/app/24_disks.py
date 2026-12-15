@@ -283,7 +283,7 @@
             steps = []
             if v.get("sha", "").strip():
                 steps.append(["sh", "-c", f"echo '>>> Checking the SHA-256…'; echo {shlex.quote(v['sha'].strip().lower())}"
-                                          f"'  '{shlex.quote(f)} | sha256sum -c - || {{ echo '❌ The image doesn't "
+                                          f"'  '{shlex.quote(f)} | sha256sum -c - || {{ echo '❌ The image does not "
                                           "match the SHA-256 — download it again. Nothing was written.'; exit 1; }"])
             # (after the SHA-256 check, which can take minutes: still the same drive? — and written by its own name)
             steps += [*same_disk_guard(d), *wipe_all_steps(dev),

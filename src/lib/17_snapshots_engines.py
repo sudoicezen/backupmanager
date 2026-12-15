@@ -816,8 +816,12 @@ backup_current() {{
     local S M R OLD NOW
     local -a NETS=()
     mapfile -t NETS < <(net_mount_note)
+    # (Kopia thins old snapshots by itself right after making one: with the folders EMPTY (deleted by mistake?) the
+    # empty snapshot would push the good ones out — so this run keeps every one; the next normal run sets it back)
+    local KL=1
+    [[ "$SRC_EMPTY" == 1 ]] && KL=999999
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
-        kopia policy set "$S" --keep-latest 1 --keep-hourly 0 \\
+        kopia policy set "$S" --keep-latest "$KL" --keep-hourly 0 \\
             --keep-daily {_kopia_keep(job.get('keep_daily', 7))} --keep-weekly {_kopia_keep(job.get('keep_weekly', 4))} \\
             --keep-monthly {_kopia_keep(job.get('keep_monthly', 6))} --keep-annual {_kopia_keep(job.get('keep_yearly', 0))} \\
             --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1

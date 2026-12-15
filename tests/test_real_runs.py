@@ -440,11 +440,14 @@ def test_skip_list_names_with_brackets_and_braces_are_left_alone(home, tool):
         assert (dest / k).exists(), f"{tool} deleted {k}, which is on the skip list"
 
 
-@pytest.mark.parametrize("tool", ["rclone", "rsync"])
-def test_mirror_never_empties_the_destination_when_its_source_was_emptied(home, tool):
+@pytest.mark.parametrize("tool,leftover", [("rclone", ""), ("rsync", ""), ("rclone", "~$report.docx"),
+                                           ("rsync", "~$report.docx"), ("rsync", ".~lock.notes.odt#")])
+def test_mirror_never_empties_the_destination_when_its_source_was_emptied(home, tool, leftover):
     """Test campaign, 2026-12-11: a mirror whose source was emptied but for its .sync marker (rm -rf Folder/*)
     deleted everything on the other side — the only guard was the deletion limit (1000 by default), so a smaller
-    folder was never protected. Now it holds, like a two-way sync does; approving it in backupmanager lets it go."""
+    folder was never protected. Now it holds, like a two-way sync does; approving it in backupmanager lets it go.
+    Review 2026-12-15: a file the sync itself skips (Word's ~$ lock of a document still open) left behind made the
+    source "not empty" — the check now uses the sync's own exclude list."""
     if not shutil.which(tool):
         pytest.skip(f"{tool} isn't installed")
     tmp_path, src, _pw = home
@@ -463,6 +466,8 @@ def test_mirror_never_empties_the_destination_when_its_source_was_emptied(home, 
     for p in list(src.iterdir()):                                   # (everything but its .sync marker)
         if p.name != ".sync":
             shutil.rmtree(p) if p.is_dir() else p.unlink()
+    if leftover:
+        (src / leftover).write_text("lock")
     r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300,
                        env={**os.environ, "HOME": os.environ["HOME"]})
     after = sorted(p.relative_to(dest) for p in dest.rglob("*") if p.is_file() and p.name != ".sync")
@@ -2376,6 +2381,10 @@ async def test_first_backup_guide_review_of_251(home, monkeypatch):
     tmp_path, src, pw = home
     job = {**_job(tmp_path, src, pw, repo=str(tmp_path / "b")), "engine": "borg"}
     app = BM.BackupManagerApp()
+    # (a fresh test home: the first start's 🚀 Guided Setup and "🧩 Found on this computer" come up over the guide's
+    # form below — a setup that has chosen its plugins already, asked about everything found)
+    app.state.update(plugins_enabled=["restic", "borg"], plugins_known=list(BM.PLUGINS),
+                     plugins_offered=sorted(BM.PLUGINS) + [f"official:{k}" for k in BM.OFFICIAL_PLUGINS])
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.3)
         monkeypatch.setattr(BM, "generate_engine_backup_files", lambda *a, **k: (True, ""))
@@ -2472,7 +2481,7 @@ async def test_stop_reaches_every_destination_of_a_sync(tmp_path):
         await pilot.pause(0.3)
         app.state["syncs"] = [job]
         app.trigger_manual_sync(job)
-        for _ in range(80):
+        for _ in range(300):   # (each destination counts its deletions first — slower under a full parallel test run)
             await pilot.pause(0.1)
             if len(rclones()) >= 2:
                 break

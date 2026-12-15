@@ -712,25 +712,31 @@
     @work(group="stop-sync")
     async def _stop_manual_sync(self, m: dict) -> None:
         """SIGINT to the run's process group (rclone finishes the file it's on and stops, the script writes its
-        status), SIGTERM after 20 s if anything is still there. A root run: through sudo (its processes are root's)."""
+        status), SIGTERM after 20 s if anything is still there. A root run: through sudo (its processes are root's).
+        Also when the script itself has ended: a step it ran in the background ignores SIGINT (bash does that to "&"
+        jobs) and would go on to the real sync — whatever is left in its group gets SIGTERM at once."""
         pgid = m["proc"].pid          # (its own session: the group id is the script's — or sudo's — pid)
-        for sig, wait in ((signal.SIGINT, 20), (signal.SIGTERM, 0)):
-            if m["proc"].returncode is not None:
-                return
+
+        async def send(sig) -> bool:
             if m.get("root"):
                 if not await asyncio.to_thread(self._prime_sudo_quiet):
                     self.set_status("❌ A sync run as root can only be stopped with your sudo password — open the "
                                     "Syncs page's ⚡ Active Running Sync Jobs, or stop it in a terminal.")
-                    return
+                    return False
                 await asyncio.to_thread(_run_quiet, ["sudo", "-n", "kill", f"-{sig.name[3:]}", "--", f"-{pgid}"],
                                         timeout=15)
             else:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(pgid, sig)
-            for _ in range(wait * 2):
-                if m["proc"].returncode is not None:
-                    return
-                await asyncio.sleep(0.5)
+            return True
+
+        if m["proc"].returncode is not None or not await send(signal.SIGINT):
+            return
+        for _ in range(40):
+            if m["proc"].returncode is not None:
+                break
+            await asyncio.sleep(0.5)
+        await send(signal.SIGTERM)    # (what's still running: the script after 20 s, or a step it left behind)
 
     def _prime_sudo_quiet(self) -> bool:
         return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0

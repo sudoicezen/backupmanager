@@ -4,24 +4,24 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 1,
-   "sha256": "e978b1d5a669a3ba1c4187fe251bf23b9ae38d62841efad656afc4cd4b6e9f4b",
+   "version": 2,
+   "sha256": "85138ac71245ae427e496a5b0135654fc12746d4b920d14688b508c700dcb582",
    "core_min": "2026.12.10.254",
-   "notes": ""
+   "notes": "Hidden folders in a plan's paths and excludes (.cache) keep their dot — they were mapped to the wrong folder."
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 3,
-   "sha256": "8f3f17dea707edbb37369823c2d1db4def549d1ce08578b57c9e1475bf8cb785",
+   "version": 4,
+   "sha256": "374aaf3c386f29f271849e8563de1261ecc2ca0deafa1c018b33426ef13171ee",
    "core_min": "2026.12.10.254",
-   "notes": "🔄 Move a compose stack from Docker to rootless Podman — checks first, an undo script written before anything changes, the Docker copy stopped (never restarted by a reboot) and kept until you remove it; if Podman can't start it, it's put back on Docker as it was."
+   "notes": "Fixes from a full review: a move to Podman that worked is no longer undone (containers are matched by their compose service, not by name); the undo script goes on past files that are gone; nothing changes if who-owns-what couldn't be recorded; a rollback puts the old owners back before Docker starts the stack and checks it really runs; a stack name set by hand in an image's labels can never run as a command."
   },
   "disktools.py": {
    "id": "disktools",
-   "version": 1,
-   "sha256": "827720c5b12f0450395575ebec8eac51a4caacbee38fa6ef1807b7b5ececeb1b",
+   "version": 2,
+   "sha256": "9befacf55abfeae8f267af3ae07defa22a06bf8e003d34bdbc5e0038d5c96fc6",
    "core_min": "2026.12.10.254",
-   "notes": ""
+   "notes": "New partition table, guided partitioning and deleting a partition check the drive is still the same one right before writing (as Wipe does) — after the password prompt, another disk may have taken its name."
   },
   "docker.py": {
    "id": "docker",
@@ -53,10 +53,10 @@
   },
   "sharing.py": {
    "id": "sharing",
-   "version": 1,
-   "sha256": "76a7bb9d1e2ae82a9191f3299e289c8ebec1e604e3b0c5b2ac4ef51017a7223b",
+   "version": 2,
+   "sha256": "419815210a9f389c92d7c126ad716ee4ac4d0659d09bf2182882dcbec6ab642f",
    "core_min": "2026.12.10.254",
-   "notes": ""
+   "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\"."
   },
   "uptime.py": {
    "id": "uptime",
@@ -67,10 +67,10 @@
   },
   "vmlab.py": {
    "id": "vmlab",
-   "version": 1,
-   "sha256": "289662457177752f6dc953934395d4241640444fe11c78a7bc88eb76aa8c6777",
+   "version": 2,
+   "sha256": "9febb374b89038be9b12c8fb9af4702edc8db336cfbbbfd2ce720bbca3e97b7a",
    "core_min": "2026.12.10.254",
-   "notes": ""
+   "notes": "Review fixes: two rehearsals can no longer share one VM (names that come out the same are refused), re-planning into another rehearsal's folder is refused (its VM and restored files would be left behind), and ending a rehearsal never deletes through a view that's still mounted."
   },
   "wireguard.py": {
    "id": "wireguard",

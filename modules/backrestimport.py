@@ -204,7 +204,7 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     raw_paths = plan.get("paths") or []
     if isinstance(raw_paths, str):          # (one path written as text, not a list)
         raw_paths = [raw_paths]
-    paths = [("/" + x.lstrip("./")).rstrip("/") or "/" if not x.startswith("/") else (x.rstrip("/") or "/")
+    paths = [br_rel_abs(x).rstrip("/") or "/" if not x.startswith("/") else (x.rstrip("/") or "/")
              for x in raw_paths if isinstance(x, str) and x]
     if not paths:
         problems.append("This plan names no folders (a Docker-volume plan?) — refused: there's nothing to back up. "
@@ -370,7 +370,7 @@ def br_convert_excludes(d: dict) -> list[str]:
         if e.startswith("/"):
             out.append(br_real_path(e, d.get("maps") or []) or e)
         else:
-            out.append(br_real_path("/" + e.lstrip("./"), d.get("maps") or []) or e)
+            out.append(br_real_path(br_rel_abs(e), d.get("maps") or []) or e)
     return list(dict.fromkeys(out))
 
 
@@ -578,7 +578,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         needed: list[str] = []
         for pl in cfg.get("plans", []):
             for x in pl.get("paths", []):
-                x = ("/" + x.lstrip("./")) if not x.startswith("/") else x
+                x = br_rel_abs(x) if not x.startswith("/") else x
                 x = x.rstrip("/") or "/"
                 if x not in needed:
                     needed.append(x)

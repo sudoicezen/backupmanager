@@ -134,33 +134,6 @@
 
         self.push_screen(FormModal(f"✏️ Edit '{job['plan_id']}'", fields, "Save", "success", validate), go)
 
-    def _br_restore(self, job: dict) -> None:
-        fields = [
-            {"kind": "input", "id": "snap", "label": "Snapshot ID (see 📜 Snapshots) or 'latest':", "value": "latest"},
-            {"kind": "input", "browse": "folder", "id": "target", "label": "Restore into this folder:",
-             "value": str(HOME / f"restore-{job['name']}")},
-            {"kind": "input", "id": "include", "label": "Only this path inside the snapshot (optional, e.g. /sonarr):",
-             "value": ""},
-            {"kind": "note", "value": "[dim]Files come back under their snapshot paths, e.g. <folder>/sonarr/…, "
-                                      "owned as they were backed up. Copy what you need into place afterwards.[/dim]"},
-        ]
-
-        def validate(v: dict) -> str | None:
-            t = os.path.expanduser(v["target"].strip())
-            if not os.path.isabs(t):
-                return "Use a full path."
-            g = path_guard(t)
-            return f"Not into {t}: {g}." if g else None
-
-        def go(v: dict | None) -> None:
-            if not v or not self._prime_sudo():
-                return
-            t = os.path.expanduser(v["target"].strip())
-            args = ["--restore", v["snap"].strip() or "latest", t] + ([v["include"].strip()] if v["include"].strip() else [])
-            self._br_run_progress(job, f"♻️ Restoring {job['plan_id']} into {t}", args)
-
-        self.push_screen(FormModal(f"♻️ Restore '{job['plan_id']}'", fields, "Restore", "warning", validate, agree=True), go)
-
     @work(group="br-run")
     async def _br_run_progress(self, job: dict, title: str, args: list[str]) -> None:
         """Run the root job script with the in-app progress window (restic progress lines, live log)."""

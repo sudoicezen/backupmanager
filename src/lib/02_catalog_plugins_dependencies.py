@@ -729,7 +729,8 @@ DEPENDENCIES.extend([
 DEPENDENCY_BY_ID: dict[str, dict] = {d["id"]: d for d in DEPENDENCIES}
 
 # RHEL / Rocky / AlmaLinux / CentOS Stream / Oracle: these come from EPEL (Fedora has them itself).
-EPEL_DEPS = {"rclone", "restic", "borg", "inotifywait", "clipboard", "apprise", "ufw", "qrencode", "ntfs"}
+EPEL_DEPS = {"rclone", "restic", "borg", "inotifywait", "clipboard", "apprise", "ufw", "qrencode", "ntfs",
+             "podman"}   # (podman itself is in AppStream; podman-compose only in EPEL on Rocky / Alma 9)
 # Arch family: not in the official repos; the AUR package names.
 AUR_DEPS = {"kopia": "kopia-bin", "zfs": "zfs-dkms zfs-utils"}
 # Per-distro "can't be installed automatically" notes; shown instead of installing a package.

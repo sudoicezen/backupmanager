@@ -2,6 +2,11 @@
 # --- 🏠 YOUR OWN BACKUP SERVER (rest-server), PROXMOX BACKUP SERVER, BACKUP PROVIDERS ---
 # =========================================================================================
 REST_SERVER_VERSION = "0.14.0"
+# (its release's own SHA256SUMS, checked against GitHub's digests 2026-12-15: a download is installed as root only
+# when it matches — raise them together with the version)
+REST_SERVER_SHA256 = {"amd64": "4c9c95bc079a0334e81fad379b19dc5c3353c71c2c88d652cafce2081c2b1c66",
+                      "arm64": "cef139cbe8b27b16bda731d17f093b0aa466b8c60b136c12d78b6f2bff3daf22",
+                      "armv7": "1b01b6a98b59d68ae8cf472189a92c2c17d0a49f8a3542fc986ea7a921e55742"}
 SERVER_SECRETS_DIR = CONFIG_DIR / "secrets"
 
 
@@ -18,9 +23,17 @@ if ! command -v rest-server >/dev/null 2>&1; then
     if command -v apt-get >/dev/null && apt-get install -y restic-rest-server >/dev/null 2>&1; then
         systemctl disable --now restic-rest-server >/dev/null 2>&1 || true   # we run our own service below
     else
-        case "$(uname -m)" in x86_64) A=amd64 ;; aarch64) A=arm64 ;; armv7l) A=armv7 ;; *) A=amd64 ;; esac
+        case "$(uname -m)" in
+            x86_64) A=amd64; S={REST_SERVER_SHA256["amd64"]} ;;
+            aarch64) A=arm64; S={REST_SERVER_SHA256["arm64"]} ;;
+            armv7l) A=armv7; S={REST_SERVER_SHA256["armv7"]} ;;
+            *) echo "No rest-server download for this kind of computer ($(uname -m)) — install rest-server yourself, then run this again."; exit 1 ;;
+        esac
         T=$(mktemp -d)
-        curl -fsSL "https://github.com/restic/rest-server/releases/download/v{REST_SERVER_VERSION}/rest-server_{REST_SERVER_VERSION}_linux_$A.tar.gz" | tar -xz -C "$T"
+        curl -fsSL -o "$T/rs.tar.gz" "https://github.com/restic/rest-server/releases/download/v{REST_SERVER_VERSION}/rest-server_{REST_SERVER_VERSION}_linux_$A.tar.gz"
+        # (installed as root only if it's exactly the published release)
+        echo "$S  $T/rs.tar.gz" | sha256sum -c - >/dev/null || {{ echo "The rest-server download doesn't match its published checksum — nothing was installed."; rm -rf "$T"; exit 1; }}
+        tar -xzf "$T/rs.tar.gz" -C "$T"
         install -m 755 "$(find "$T" -type f -name rest-server | head -1)" /usr/local/bin/rest-server
     fi
 fi

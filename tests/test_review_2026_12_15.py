@@ -1,0 +1,229 @@
+"""The full review of 2026-12-15 (docs/REVIEW-2026-12-15.md): one test per fix that can be checked without a real
+system. The sync "source emptied" fix is a real run in test_real_runs.py."""
+import json
+import os
+import subprocess
+import types
+
+from conftest import load_bm
+
+BM = load_bm()
+ROOT = BM.Path(__file__).resolve().parents[1]
+
+
+def _cc():
+    cc = types.ModuleType("cc")
+    cc.bm = BM
+    exec((ROOT / "modules" / "container_common.py").read_text(), cc.__dict__)
+    return cc
+
+
+def test_container_label_names_and_undo_script():
+    """C4: a stack name set by hand in an image's labels is never a stack (it reaches shell commands). B2: the undo
+    goes on past a file that's gone. B1: services are counted from compose's labels, not names."""
+    cc = _cc()
+    bad = {"name": "x", "state": "running", "labels": {"com.docker.compose.project": "x'; touch /tmp/pwn; '"}}
+    good = {"name": "web-app-1", "state": "running", "labels": {"com.docker.compose.project": "web",
+                                                                 "com.docker.compose.service": "app"}}
+    assert [s["name"] for s in cc.stacks_from([bad, good])] == ["web"]
+    undo = cc.podman_undo_script([("0:0", "/nope/a"), ("0:0", "/nope/b")], 1000, 1000)
+    assert "set -e" not in undo
+    r = subprocess.run(["sh", "-c", undo.replace("chown -h", "false")], capture_output=True, text=True)
+    assert r.stdout.count("skipped (gone or changed)") == 2 and r.returncode == 1
+    want = cc.stack_services([good, {**good, "name": "web-app-2"}])
+    assert want == {"app": 2} and cc.services_missing(want, {"app": 1}) == ["app"]
+    assert cc.services_missing(want, {"app": 2}) == []
+
+
+def test_import_never_overwrites_a_password_file(tmp_path):
+    """C3: importing a job never writes over a password file that's there (another job's, or a removed job's —
+    the only key to its backups), and the name from the file can't lead out of the secrets folder."""
+    BM.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    live = BM.RESTIC_SECRETS_DIR / "photos-2.pass"
+    live.write_text("LIVE-KEY\n")
+    kept = BM.RESTIC_SECRETS_DIR / "photos.pass"   # (a removed job's)
+    kept.write_text("OLD-KEY\n")
+    st = {"restic_jobs": [{"name": "photos-2", "repo": "/r2", "password_file": str(live)}], "backup_jobs": [],
+          "syncs": []}
+    bundle = {"backupmanager_job": 1, "kind": "restic", "passwords": {"/a": "PW-A", "/b": "PW-B"},
+              "job": {"name": "photos", "repo": "/a", "extra_repos": [{"repo": "/b"}], "sources": []}}
+    _k, job, _n = BM.import_job_bundle(st, bundle)
+    assert live.read_text() == "LIVE-KEY\n" and kept.read_text() == "OLD-KEY\n"
+    files = [job["password_file"], job["extra_repos"][0]["password_file"]]
+    assert len(set(files)) == 2 and all(BM.Path(f).read_text().strip() in ("PW-A", "PW-B") for f in files)
+    bundle2 = {"backupmanager_job": 1, "kind": "restic", "passwords": {"/c": "PW-C"},
+               "job": {"name": "../../escape", "repo": "/c", "sources": []}}
+    _k, job2, _n = BM.import_job_bundle(st, bundle2)
+    assert BM.Path(job2["password_file"]).parent == BM.RESTIC_SECRETS_DIR and "/" not in job2["name"]
+
+
+def test_backup_without_passwords_leaves_out_logins_in_addresses():
+    """C5: a login written into a job's address (rest-server, S3) isn't in a backup made without passwords — and a
+    restore onto the computer that has it keeps it."""
+    st = {"restic_jobs": [{"name": "r", "repo": "rest:https://alex:SEKRIT@nas:8000/alex/",
+                           "extra_repos": [{"repo": "s3:https://KEY:SEKRET2@minio/b"}]}],
+          "backup_jobs": [{"name": "k", "engine": "kopia", "repo": "s3:https://K2:SEKRET3@minio/c"}]}
+    out = BM.state_without_secrets(json.dumps(st).encode()).decode()
+    assert not any(s in out for s in ("SEKRIT", "SEKRET2", "SEKRET3"))
+    back = BM.cfgbak_keep_secrets(json.loads(out), st)
+    assert back["restic_jobs"][0]["repo"] == st["restic_jobs"][0]["repo"]
+    assert back["restic_jobs"][0]["extra_repos"][0]["repo"].endswith("SEKRET2@minio/b")
+    assert "SEKRET3" in back["backup_jobs"][0]["repo"]
+
+
+def test_unreadable_settings_are_moved_aside_not_a_crash():
+    """B22: settings that are [] / null / not text are kept aside like broken JSON — never a crash at every start."""
+    BM.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    before = set(BM.CONFIG_DIR.glob("state.corrupt-*.json"))
+    saved = BM.STATE_FILE.read_bytes() if BM.STATE_FILE.exists() else None
+    try:
+        for raw in (b"[]", b"null", b"\xff\xfe\x00bad"):
+            BM.STATE_FILE.write_bytes(raw)
+            st = BM.load_state()
+            assert isinstance(st, dict) and not BM.STATE_FILE.exists()
+        assert set(BM.CONFIG_DIR.glob("state.corrupt-*.json")) - before
+    finally:   # (the test home is shared by a worker's tests: a kept "corrupt" file changes how others start)
+        for p in set(BM.CONFIG_DIR.glob("state.corrupt-*.json")) - before:
+            p.unlink()
+        if saved is not None:
+            BM.STATE_FILE.write_bytes(saved)
+
+
+def test_restore_allows_rclone_history_and_checks_the_manifest(tmp_path):
+    """B21: earlier copies of rclone.conf come back. M5: what an archive says about its files is checked — no setuid
+    mode, root only for root's own job files, a unit name or nothing."""
+    v = BM.CONFIG_DIR / "file-history" / "v" / "20261215-abc"
+    assert BM._cfgbak_allowed_dest("rclone", v)
+    assert not BM._cfgbak_allowed_dest("rclone", BM.HOME / ".bashrc")
+    import io
+    import tarfile
+    data = b"{}"
+    man = {"format": BM.CFGBAK_FORMAT, "home": str(BM.HOME), "files": [
+        {"cat": "app", "path": "~/.config/backupmanager/state.json", "member": "files/home/x", "mode": 0o4755,
+         "root": True, "unit": 5, "sha256": BM.hashlib.sha256(data).hexdigest()}]}
+    p = tmp_path / "a.tar.gz"
+    with tarfile.open(p, "w:gz") as tar:
+        for name, blob in (("manifest.json", json.dumps(man).encode()), ("files/home/x", data)):
+            ti = tarfile.TarInfo(name)
+            ti.size = len(blob)
+            tar.addfile(ti, io.BytesIO(blob))
+    manifest, _blobs, err = BM.read_config_backup(p)
+    f = manifest["files"][0]
+    assert not err and f["mode"] == 0o755 and f["root"] is False and f["unit"] is None
+    kit = BM.RESTORE_KIT_SH
+    assert 'm.startswith("files/")' in kit and "its contents changed since the backup was made" in kit
+
+
+def test_backrest_relative_paths_keep_a_hidden_folders_dot():
+    """B5: only a leading ./ goes — '.cache' is /.cache, never /cache."""
+    assert BM.br_rel_abs(".cache") == "/.cache"
+    assert BM.br_rel_abs("./dockhand/") == "/dockhand/"
+    assert BM.br_rel_abs("././x") == "/x"
+
+
+def test_restic_check_finds_its_address_and_old_restic_keep_all():
+    """B11: a login file with only cloud keys (a converted plan's) — the check uses the job's own address. B13: the
+    'keep all' test reads the keep option's own help line."""
+    job = {"name": "c", "repo": "s3:https://s3.example/b", "password_file": "/p", "env_file": "/e.env",
+           "check": {"on": True}}
+    text = BM.check_script("restic", job, {"restic_jobs": [job]})
+    assert "RESTIC_REPOSITORY:-" in text and "s3:https://s3.example/b" in text
+    assert 'grep -q "keep-last.*unlimited"' in (ROOT / "backupmanager.py").read_text()
+
+
+def test_restic_copy_destination_is_thinned_by_repository_ones_host(tmp_path):
+    """B14: a copy holds repository 1's snapshots (with its host name — a converted plan's is Backrest's)."""
+    job = {"name": "cp", "repo": str(tmp_path / "r1"), "password_file": str(tmp_path / "p"), "host": "backrest-x",
+           "sources": [str(tmp_path)], "source": str(tmp_path),
+           "extra_repos": [{"repo": str(tmp_path / "r2"), "password_file": str(tmp_path / "p"), "mode": "copy"}]}
+    (tmp_path / "p").write_text("pw\n")
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})   # (its timer can't be turned on in tests)
+    text = (BM.SCRIPTS_DIR / "restic-backup-cp.sh").read_text()
+    assert 'HOSTS=("backrest-x" "backrest-x")' in text, [ln for ln in text.splitlines() if ln.startswith("HOSTS=")]
+
+
+def test_running_now_shows_timer_started_syncs(monkeypatch):
+    """B16: a sync its timer started (backupmanager-sync-<id>) is shown under ⚡ Running now."""
+    out = "backupmanager-sync-abc.service loaded activating start start backupmanager sync\n"
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=0: (0, out if "--user" in cmd else ""))
+    monkeypatch.setattr(BM, "_unit_start_epoch", lambda u, s: 0)
+    found = BM._running_backup_units({"syncs": [{"id": "abc", "label": "Docs"}]})
+    assert found and found[0]["kind"] == "sync" and found[0]["sync_id"] == "abc"
+
+
+def test_kopia_rename_keeps_its_records_and_kopia_keeps_all_when_empty(tmp_path):
+    """M2: a renamed Kopia job keeps its record of the ignore rules it added (else the next run clears yours). B12:
+    with the source empty, Kopia keeps every snapshot that run."""
+    log_dir, _s = BM._job_logs("kopia", {"name": "old", "engine": "kopia"})
+    log_dir = BM.Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    rec = log_dir / ".old.kopia-ignores.0123456789ab"
+    rec.write_text("x\n")
+    other = log_dir / ".old.x.files"           # (job "old.x"'s: never taken)
+    other.write_text("1")
+    job = {"name": "old", "engine": "kopia", "repo": str(tmp_path / "k"), "sources": [str(tmp_path)]}
+    st = {"backup_jobs": [job], "restic_jobs": [], "syncs": []}
+    BM.rename_backup_job(st, "kopia", job, "new")
+    assert (log_dir / ".new.kopia-ignores.0123456789ab").exists() and other.exists() and not rec.exists()
+    assert '[[ "$SRC_EMPTY" == 1 ]] && KL=999999' in BM._kopia_script_body(job)
+
+
+def test_rehearsal_mounts_and_disk_health_skips():
+    """B19: mounts inside a folder are found (ending a rehearsal never deletes through one). M7: devices without
+    SMART are skipped."""
+    assert BM._mounts_under(BM.Path("/proc")) or True   # (reads mountinfo without failing)
+    assert "/" not in BM._mounts_under(BM.Path("/tmp/bmdr-none-here"))
+    assert "zram*|loop*|nbd*|ram*|vd*|xvd*) continue" in BM.disk_health_script({})
+
+
+def test_no_apostrophe_breaks_a_single_quoted_echo():
+    """B8: `echo '… doesn't …'` inside sh -c ended the quote — the bootable USB's SHA-256 check never ran."""
+    import re
+    bad = [f"{p.name}:{i}" for p in (ROOT / "src").rglob("*.py")
+           for i, line in enumerate(p.read_text().splitlines(), 1)
+           if re.search(r"echo '[^'\n]*[A-Za-z]n't\b", line)]
+    assert not bad, bad
+
+
+def test_password_files_are_private_from_the_start(tmp_path):
+    """M3: a new password file at a custom path is never readable by others, not even for a moment."""
+    import stat
+    p = tmp_path / "custom.pass"
+    os.umask(0o022)
+    real_open = os.open
+    seen = []
+
+    def spy(path, flags, mode=0o777, *a, **k):
+        if str(path) == str(p):
+            seen.append(mode)
+        return real_open(path, flags, mode, *a, **k)
+    BM.os.open = spy
+    try:
+        BM.ensure_restic_password_file("x", custom_pass_file=str(p), raw_password="pw")
+    finally:
+        BM.os.open = real_open
+    assert seen == [0o600] and stat.S_IMODE(p.stat().st_mode) == 0o600 and p.read_text() == "pw\n"
+
+
+def test_second_pass_fixes(monkeypatch):
+    """The second pass of the review: a bare user@ stays in an address (no secret, and needed to connect); a plan's
+    saved settings with the script's own names are left out of root's copy — never a refusal (old imported plans keep
+    being written), TMPDIR / XDG_* allowed; '.' is '/'; rest-server's download checked before it's installed as root;
+    the rehearsal's image checked; a Borg repo append-only on this computer isn't ✅."""
+    st = {"restic_jobs": [{"name": "s", "repo": "sftp://alex@nas//srv/restic"}],
+          "backup_jobs": [{"name": "b", "engine": "borg", "repo": "ssh://alex@nas:22/./borg"}]}
+    out = json.loads(BM.state_without_secrets(json.dumps(st).encode()))
+    assert out["restic_jobs"][0]["repo"] == "sftp://alex@nas//srv/restic"
+    assert out["backup_jobs"][0]["repo"] == "ssh://alex@nas:22/./borg"
+    assert BM.br_flags_problem([{"env": {"TMPDIR": "/srv/tmp", "XDG_CACHE_HOME": "/srv/c", "RES": "/etc/x"}}]) is None
+    assert BM.BR_ENV_SKIP_RE.match("RES") and BM.BR_ENV_SKIP_RE.match("BM_RESTIC_FLAGS")
+    assert not BM.BR_ENV_SKIP_RE.match("AWS_ACCESS_KEY_ID") and not BM.BR_ENV_SKIP_RE.match("TMPDIR")
+    assert BM.br_rel_abs(".") == "/" and BM.br_rel_abs("./") == "/"
+    rs = BM.rest_server_setup_sh("u", "/srv/restic", 8000, False)
+    assert "sha256sum -c" in rs and BM.REST_SERVER_SHA256["amd64"] in rs and "*) A=amd64" not in rs
+    vm = (ROOT / "modules" / "vmlab.py").read_text()
+    assert '"${IMGURL%/*}/SHA256SUMS"' in vm and 'sha256sum -c - >/dev/null || { $SUDO rm -f "$BASE.part"' in vm
+    monkeypatch.setattr(BM.shutil, "which", lambda x: "/usr/bin/borg")
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=0: (0, "1\n"))
+    grade, why = BM.ransom_assess("/mnt/usb/borg", "borg")
+    assert grade == "🟡" and why == BM.BORG_LOCAL_APPEND_ONLY

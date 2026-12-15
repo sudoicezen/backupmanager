@@ -92,6 +92,10 @@ def load_state() -> dict:
     if STATE_FILE.exists():
         try:
             raw = json.loads(STATE_FILE.read_text())
+            # ([] / null / bytes that aren't text — a bad sector: as unreadable as broken JSON. Only the reading is
+            # judged here: a fault further down never moves good settings aside)
+            if not isinstance(raw, dict):
+                raise json.JSONDecodeError("not a settings object", "", 0)
             global LOADED_SETTINGS_FORMAT
             try:
                 LOADED_SETTINGS_FORMAT = int(raw.get("settings_format") or 0) if isinstance(raw, dict) else 0
@@ -107,7 +111,7 @@ def load_state() -> dict:
                 with contextlib.suppress(OSError):
                     save_state(data)
             return _remember_state(data)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             # Keep the broken file instead of silently overwriting it on the next save
             # (restic jobs are not re-discoverable from disk).
             backup = STATE_FILE.with_name(f"state.corrupt-{int(time.time())}.json")

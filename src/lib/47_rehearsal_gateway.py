@@ -343,8 +343,10 @@ def dr_stage(folder: Path) -> int:
         dest = sy["dest"]
         if dest.startswith("/") or dest.startswith("~"):
             dest = os.path.expanduser(dest)
-            ok = subprocess.run(_dr_sudo() + ["mount", "--bind", dest, str(mp)]).returncode == 0 and \
-                subprocess.run(_dr_sudo() + ["mount", "-o", "remount,bind,ro", str(mp)]).returncode == 0
+            bound = subprocess.run(_dr_sudo() + ["mount", "--bind", dest, str(mp)]).returncode == 0
+            ok = bound and subprocess.run(_dr_sudo() + ["mount", "-o", "remount,bind,ro", str(mp)]).returncode == 0
+            if bound and not ok:   # (never left WRITABLE: the real copy would be inside the folder deleted at the end)
+                subprocess.run(_dr_sudo() + ["umount", str(mp)])
         else:
             ok = subprocess.run(["rclone", "mount", dest, str(mp), "--read-only", "--allow-other", "--daemon",
                                  "--vfs-cache-mode", "off"]).returncode == 0
@@ -377,6 +379,22 @@ def dr_stage(folder: Path) -> int:
     return rc_all
 
 
+def _mounts_under(folder: Path) -> list[str]:
+    """Mount points inside a folder (from /proc/self/mountinfo: the 5th field, spaces written as \\040)."""
+    base = os.path.realpath(str(folder)).rstrip("/") + "/"
+    out = []
+    try:
+        for line in open("/proc/self/mountinfo", encoding="utf-8", errors="replace"):
+            parts = line.split()
+            if len(parts) > 4:
+                mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4])
+                if mp.startswith(base):
+                    out.append(mp)
+    except OSError:
+        return ["(the list of mounts couldn't be read)"]
+    return out
+
+
 def dr_unstage(folder: Path) -> int:
     """Close the read-only views and delete the restored files."""
     try:
@@ -398,6 +416,13 @@ def dr_unstage(folder: Path) -> int:
         with contextlib.suppress(OSError, ValueError, ProcessLookupError):
             os.kill(int(pidf.read_text()), signal.SIGTERM)
     time.sleep(1)
+    # (a view that couldn't be closed still shows a real copy inside the folder about to be deleted: nothing is
+    # deleted then — said, to be closed by hand)
+    left = _mounts_under(stage)
+    if left:
+        print("Not deleting the rehearsal's files: still mounted inside it — " + ", ".join(left) +
+              f". Close them (sudo umount <path>), then end the rehearsal again.")
+        return 1
     root = (stage / ".root").exists()
     if root:
         subprocess.run(_dr_sudo() + ["rm", "-rf", "--one-file-system", str(stage)])

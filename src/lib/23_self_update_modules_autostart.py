@@ -138,7 +138,10 @@ def _yours_alone(p: Path) -> bool:
             me = pwd.getpwuid(os.getuid()).pw_name
         except (KeyError, ImportError):
             return False
-        return st.st_gid == os.getgid() and set(g.gr_mem) <= {me}
+        # (gr_mem lists only extra members: on openSUSE everyone's MAIN group is "users" — nobody else may have this
+        # group as theirs either)
+        others_main = any(u.pw_gid == st.st_gid and u.pw_uid != os.getuid() for u in pwd.getpwall())
+        return st.st_gid == os.getgid() and set(g.gr_mem) <= {me} and not others_main
     return True
 
 

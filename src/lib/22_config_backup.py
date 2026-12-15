@@ -231,8 +231,10 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
                            ".repo")) or ".rclone-" in n
     if cat in ("app", "secrets", "kopia"):
         return under(p, CFG) and not under(p, CFG + "/venv")
-    if cat == "rclone":
-        return under(p, HOME) and n.endswith(".conf")
+    if cat == "rclone":   # (rclone.conf — or 🗂 an earlier copy of it, kept where the history rule allows)
+        rel = p[len(HOME) + 1:] if under(p, HOME) else ""
+        return (under(p, HOME) and n.endswith(".conf")) or (os.path.basename(d) == "v" and (
+            under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))))
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
@@ -266,7 +268,24 @@ elif cmd == "files":   # member \t real path \t mode \t root \t category  (only 
         if not allowed(f.get("cat", ""), p):
             print(f"  refused (not a place a config backup writes to): {f['path']}", file=sys.stderr)
             continue
-        print("\t".join([f["member"], p, oct(f.get("mode") or 0o600)[2:], "1" if f.get("root") else "0", f.get("cat","")]))
+        # (what the archive says is checked, not trusted: its member inside files/, its contents as recorded, only
+        # permission bits, root only for root's own job files and Backrest's private folder)
+        m = f.get("member")
+        if not isinstance(m, str) or not m.startswith("files/") or ".." in m.split("/") or any(c in m for c in "\t\n"):
+            print(f"  refused (a damaged entry): {f['path']}", file=sys.stderr)
+            continue
+        import hashlib
+        try:
+            ok_sum = hashlib.sha256(open(os.path.join(X, m), "rb").read()).hexdigest() == f.get("sha256")
+        except OSError:
+            ok_sum = False
+        if not ok_sum:
+            print(f"  refused (its contents changed since the backup was made): {f['path']}", file=sys.stderr)
+            continue
+        mode = f.get("mode") if isinstance(f.get("mode"), int) and not isinstance(f.get("mode"), bool) else 0o600
+        root = f.get("root") is True and (f.get("cat") == "system" or (
+            f.get("cat") == "secrets" and p.startswith("/etc/backupmanager/backrest/")))
+        print("\t".join([m, p, oct((mode & 0o777) or 0o600)[2:], "1" if root else "0", f.get("cat","")]))
 elif cmd == "rebuilt":   # root job scripts this backup didn't copy (made from the settings again)
     for f in man.get("rebuilt") or []:
         print(f.get("path", ""))
@@ -714,6 +733,19 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
         fn.endswith((".pass", ".env", ".key", ".cred", ".psk", ".url"))
 
 
+def _no_password_login(u: str) -> str:
+    """An address without a password in it: user:password@ goes (rest:https://u:pw@nas/x → rest:https://nas/x); a
+    bare user@ (ssh://alex@nas/…, sftp:alex@nas:/…) stays — it's no secret, and without it the job can't connect."""
+    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s:]*:[^/@\s]*@", r"\1", u or "", flags=re.I)
+
+
+def _job_repo_dicts(job: dict) -> list[dict]:
+    """The job itself (its first repository) and each extra one — the dicts that hold a "repo" address."""
+    if not isinstance(job, dict):
+        return []
+    return [job, *[r for r in job.get("extra_repos") or [] if isinstance(r, dict)]]
+
+
 def state_without_secrets(data: bytes) -> bytes:
     """The settings file as a backup without passwords carries it: Backrest plans' cloud keys and logins in their
     addresses, and the ntfy topic (it works as a password), left out — marked, so a restore on a computer that
@@ -728,6 +760,12 @@ def state_without_secrets(data: bytes) -> bytes:
                 d["env"] = {k: (v if k in RESTIC_CTX_PLAIN_ENV else "") for k, v in d["env"].items()}
             if d.get("uri"):
                 d["uri"] = _no_login(d["uri"])
+    # (your own jobs too: a login written into an address — rest:https://user:pw@nas/…, s3:https://KEY:SECRET@…)
+    for key in ("restic_jobs", "backup_jobs"):
+        for job in st.get(key) or []:
+            for r in _job_repo_dicts(job):
+                if isinstance(r.get("repo"), str) and r["repo"]:
+                    r["repo"] = _no_password_login(r["repo"])
     if isinstance(st.get("notify"), dict) and st["notify"].get("ntfy_url"):
         st["notify"]["ntfy_url"] = ""
     st["_secrets_left_out"] = True
@@ -753,6 +791,15 @@ def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
                 d["env"] = {k: (v or o["env"].get(k, "")) for k, v in d["env"].items()}
             if d.get("uri") and o.get("uri") and _no_login(o["uri"]) == d["uri"]:
                 d["uri"] = o["uri"]
+    for key in ("restic_jobs", "backup_jobs"):   # (the same job, the same address but for its login)
+        olds_j = {(j.get("engine"), j.get("name")): j for j in old.get(key) or [] if isinstance(j, dict)}
+        for job in new.get(key) or []:
+            o = olds_j.get((job.get("engine"), job.get("name"))) if isinstance(job, dict) else None
+            if not o:
+                continue
+            for r, ro in zip(_job_repo_dicts(job), _job_repo_dicts(o)):
+                if r.get("repo") and ro.get("repo") and _no_password_login(ro["repo"]) == r["repo"]:
+                    r["repo"] = ro["repo"]
     n_old, n_new = old.get("notify") or {}, new.get("notify")
     if isinstance(n_new, dict) and not n_new.get("ntfy_url") and n_old.get("ntfy_url"):
         n_new["ntfy_url"] = n_old["ntfy_url"]
@@ -1054,7 +1101,18 @@ def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, pr
             elif not out_dir.is_dir():
                 return False, f"{out_dir} doesn't exist (drive not plugged in?)", ""
             dest = out_dir / name
-            shutil.copyfile(path, dest)
+            # (private from its first byte, and never through a link someone placed there: a new file of its own,
+            # then moved into place — a shared folder or USB drive may be readable by others)
+            tmp = out_dir / f".{name}.{os.getpid()}.part"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+                    shutil.copyfileobj(src, out)
+                os.replace(tmp, dest)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                raise
             os.chmod(dest, 0o600)
             write_restore_kit(out_dir)   # so the archive can be restored without backupmanager
         except OSError as ex:
@@ -1496,8 +1554,16 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                         used = where.rsplit("/", 1)[0].split(":", 1)[1]
                         if used.strip("/") != d["folder"].strip("/"):
                             say(f"ℹ️ {label} couldn't be created, so the folder is now {where.rsplit('/', 1)[0]}")
+                            # (only this destination's folder, in the settings as they are NOW: this run's copy
+                            # was read when it started — saving it would undo a change made in the app meanwhile)
+                            fresh = load_state()
+                            fj = next((j for j in fresh.get("cfgbak_jobs", []) if j.get("name") == job["name"]), None)
+                            fd_ = next((x for x in (fj or {}).get("dests", []) if x.get("source") == d["source"]
+                                        and x.get("folder") == d["folder"]), None)
                             d["folder"] = used
-                            save_state(state)
+                            if fd_ is not None:
+                                fd_["folder"] = used
+                                save_state(fresh)
                     say(f"✅ {where}")
                     keep, days = int(job.get("keep", 0) or 0), int(job.get("max_days", 0) or 0)
                     if keep or days:
@@ -1577,6 +1643,16 @@ def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], s
                 return None, {}, "This config backup's list of files is damaged — try an older backup."
             if manifest.get("format", 0) > CFGBAK_FORMAT:
                 return None, {}, "This backup was made by a newer backupmanager; update the script first."
+            # (what an archive says about its files is checked, not trusted — a changed archive could otherwise ask
+            # for a setuid file, or for root to write where only root's jobs live): permission bits only, root only
+            # for root's own job files and Backrest's private folder, a unit name or nothing
+            for f in manifest.get("files", []):
+                mode = f.get("mode")
+                f["mode"] = (mode & 0o777) if isinstance(mode, int) and not isinstance(mode, bool) else 0o600
+                f["root"] = f.get("root") is True and (f.get("cat") == "system" or (
+                    f.get("cat") == "secrets" and str(f.get("path", "")).startswith(str(BR_SECRET_DIR) + "/")))
+                if not isinstance(f.get("unit"), str):
+                    f["unit"] = None
             blobs: dict[str, bytes] = {}
             for f in manifest.get("files", []):
                 fh = tar.extractfile(f["member"])
@@ -1612,8 +1688,10 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         return True   # a Backrest plan's password / login / steps (root-only, put back with sudo)
     if cat in ("app", "secrets", "kopia"):
         return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")
-    if cat == "rclone":
-        return under(HOME) and dest.name.endswith(".conf")
+    if cat == "rclone":   # (rclone.conf — or 🗂 an earlier copy of it, kept where the history rule allows)
+        return (under(HOME) and dest.name.endswith(".conf")) or (dest.parent.name == "v" and (
+            under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
+                x.startswith(".") for x in dest.relative_to(HOME).parts))))
     if cat == "units":
         return dest.parent == SYSTEMD_USER_DIR and dest.suffix in (".service", ".timer", ".path")
     if cat == "scripts":

@@ -92,7 +92,7 @@
         needed: list[str] = []
         for pl in cfg.get("plans", []):
             for x in pl.get("paths", []):
-                x = ("/" + x.lstrip("./")) if not x.startswith("/") else x
+                x = br_rel_abs(x) if not x.startswith("/") else x
                 x = x.rstrip("/") or "/"
                 if x not in needed:
                     needed.append(x)

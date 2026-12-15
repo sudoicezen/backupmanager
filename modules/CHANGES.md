@@ -5,6 +5,11 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **4** (2026-12-15, not released yet) — review fixes: a move to Podman that worked is no longer rolled back
+  (podman-compose names containers `proj_svc_1`, Docker `proj-svc-1`: now matched by compose service); the undo
+  script goes on past files that are gone and says which; nothing changes when the owners couldn't be recorded; a
+  rollback puts the old owners back before Docker starts the stack, then checks it runs; a stack name from a hand-set
+  label (an image's own) is ignored and every name is quoted in shell commands.
 - **3** (2026-12-14) — 🔄 **Move a compose stack from Docker to rootless Podman** (a stack's menu): checks first and
   refuses with the reason (it manages Docker through its socket, data in a named volume, a host port below 1024, a
   folder that isn't yours alone, no podman-compose); the plan is shown and agreed to; an undo script of who owned
@@ -20,3 +25,24 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 docker, podman, vmlab, wireguard, firewall, sharing, backrestimport, disktools, remotehealth, uptime: **1** — the
 versions in backupmanager 2026.12.10.254.
+
+## Sharing (`sharing`)
+
+- **2** (2026-12-15, not released yet) — shares made here were listed twice (the second as "other (smb.conf)").
+
+## Backrest importer (`backrestimport`)
+
+- **2** (2026-12-15, not released yet) — a plan's relative paths and excludes that start with a dot (`.cache`) keep it
+  (they were mapped to `/cache` — the wrong folder). Needs the next backupmanager (`br_rel_abs`).
+
+## Rehearsal (`vmlab`)
+
+- **2** (2026-12-15, not released yet) — two rehearsals whose names come out the same (`bmdr-<name>`, cut to 24
+  characters) are refused (one would take the other's VM down and delete its restored files); re-planning into another
+  rehearsal's folder is refused; a sync's view that couldn't be made read-only is unmounted at once, and ending a
+  rehearsal deletes nothing while something is still mounted inside it.
+
+## Disk tools (`disktools`)
+
+- **2** (2026-12-15, not released yet) — New Partition Table, Guided Partitioning and Delete Partition check right
+  before writing that the drive's own name still leads to the same /dev/sdX (Wipe and NUKE already did).

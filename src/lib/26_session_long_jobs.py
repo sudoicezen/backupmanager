@@ -429,6 +429,8 @@ def _running_backup_units(state: dict) -> list[dict]:
                             "restic": eng == "restic"}
                 elif name.startswith("rclone-sync-"):
                     item = _sync_unit_item(state, name[12:])
+                elif name.startswith("backupmanager-sync-"):   # (a sync's timer run — named so since .229)
+                    item = _sync_unit_item(state, name[19:])
                 elif name.startswith("backupmanager-cfgbak-"):
                     item = {"kind": "config", "label": f"config backup '{name[21:]}'", "slug": "", "log_dir": None,
                             "restic": False}
@@ -440,6 +442,8 @@ def _running_backup_units(state: dict) -> list[dict]:
                             "restic": True}
                 elif name.startswith("rclone-sync-"):     # (a sync you chose to run as root)
                     item = _sync_unit_item(state, name[12:])
+                elif name.startswith("backupmanager-sync-"):   # (a root sync's timer run)
+                    item = _sync_unit_item(state, name[19:])
                 elif name.startswith("backupmanager-snap-"):
                     item = {"kind": "snapshot", "label": f"snapshot schedule '{name[19:]}'", "slug": "",
                             "log_dir": None, "restic": False}

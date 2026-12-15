@@ -2486,7 +2486,9 @@ async def test_stop_reaches_every_destination_of_a_sync(tmp_path):
             await pilot.pause(0.1)
             if len(rclones()) >= 2:
                 break
-        assert len(rclones()) >= 2, "both destinations should be copying"
+        if len(rclones()) < 2:   # (said with the run's own log — a start that's slow differs from one that never ran)
+            logs = "\n".join(p.read_text(errors="replace")[-1500:] for p in BM.sync_run_dirs(job)["log"].glob("*"))
+            raise AssertionError(f"both destinations should be copying (found {len(rclones())}):\n{logs}")
         u = app._manual_sync_units()[0]
         app._stop_unit(u)
         for _ in range(250):

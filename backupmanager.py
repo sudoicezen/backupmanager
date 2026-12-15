@@ -2456,7 +2456,8 @@ SMB_SHARES_CONF = Path("/etc/samba/backupmanager-shares.conf")
 SMB_INCLUDE_LINE = f"include = {SMB_SHARES_CONF}"
 NFS_EXPORTS_FILE = Path("/etc/exports.d/backupmanager.exports")  # exports.d only reads *.exports
 SYSTEM_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/home", "none", "swap"}
-NETWORK_FS = {"cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "davfs", "glusterfs", "ceph"}
+# (one list for every page: a second one, further down, had replaced it — davfs and sshfs weren't "network" there)
+NETWORK_FS = {"cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fuse.rclone", "davfs", "9p", "glusterfs", "ceph"}
 
 
 def fstab_escape(s: str) -> str:
@@ -9593,7 +9594,7 @@ sync_worker() {
                 local KTAG KD1 KD2 KN JT KP1 KP2
                 # (this job's own dated folders — "<date>-<job>": two two-way jobs sharing a side never clear each
                 # other's (KI3); older ones without the job part are cleared by any job, as before)
-                JT=$(printf '%s' "$JOB_ID" | md5sum | cut -c1-6)
+                JT=$(bm_jt)
                 KTAG="$(date +%Y-%m-%d_%H%M%S)-$JT"
                 KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
                 KP1="${KD1%/*}"; KP2="${KD2%/*}"
@@ -10170,7 +10171,7 @@ def sync_dests(job: dict) -> list[str]:
     parts = [d.strip() for d in whole.split(",") if d.strip()]
     # (older settings: a comma joined several places — each a full path or a remote. A piece that's neither
     # ("/mnt/nas/Photos, 2024" → " 2024") means the comma was part of ONE folder's name)
-    if len(parts) > 1 and not all(p.startswith("/") or re.match(r"^[\w.@-]+:", p) for p in parts):
+    if len(parts) > 1 and not all(p.startswith(("/", "~")) or is_remote_location(p) for p in parts):
         return [whole]
     return parts
 
@@ -15503,27 +15504,42 @@ backup_current() {{
 """ + _engine_driver("Tar", "archives")
 
 
-def kopia_make_local_folders(job: dict, only: list[str] | set[str] | None = None) -> None:
+def kopia_make_local_folders(job: dict, only: list[str] | set[str] | None = None) -> list[str]:
     """Kopia makes a repository only in a folder that's there: a new local one (main or extra destination — round 6:
     extras added under 🗂️ Destinations failed every run) is made when the job is saved, while you're here — never by
     its runs, where a missing folder means an unplugged disk and must stay an error. Only inside a folder that exists,
     and not in an empty, unmounted folder where disks are usually mounted (a disk that isn't plugged in).
     `only`: the destinations NEW in this save — called where you add them, never when the job's files are written again
     (round 7: a rewrite with the disk unplugged made the folder on the internal disk, and the next run a new repository
-    there)."""
+    there). One that couldn't be made (the disk wasn't in) is marked, and tried again at your next save — without the
+    mark saving again did nothing, and every run failed. Returns those, to be said."""
+    missing: list[str] = []
     if job.get("engine") != "kopia":
-        return
+        return missing
+    todo = set(job.pop("kopia_folders_todo", None) or [])   # (on the job: the main destination's entry is made anew)
     for r in restic_repos(job):
         repo = str(r.get("repo") or "")
-        if only is not None and repo not in only:
+        if only is not None and repo not in only and repo not in todo:
+            continue
+        if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo):
             continue
         par = os.path.dirname(repo)
-        if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo) or not os.path.isdir(par):
-            continue
-        if re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par):
-            continue
-        with contextlib.suppress(OSError):
+        unplugged = re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par)
+        try:
+            if unplugged or not os.path.isdir(par):
+                raise OSError
             os.mkdir(repo, 0o700)
+        except OSError:
+            missing.append(repo)
+    if missing:
+        job["kopia_folders_todo"] = missing
+    return missing
+
+
+def kopia_folder_note(missing: list[str]) -> str:
+    """What to say when a Kopia destination's folder couldn't be made ("" when all were)."""
+    return (f" ⚠️ Couldn't make the folder {', '.join(missing)} (is its disk plugged in?) — its backups fail until it's "
+            "there: plug the disk in and save the job again.") if missing else ""
 
 
 def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
@@ -20980,8 +20996,8 @@ CFGBAK_ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-b
 
 
 # An SSH key, by its first line (private: OpenSSH / PEM / PuTTY; public: OpenSSH / SSH2) — the kit has the same pattern.
-SSH_KEY_RE = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
-                        rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
+CFGBAK_SSH_KEY_RE = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
+                               rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
 # Files an archive may put in ordinary folders of yours: never runnable there (a key or an old version isn't a program).
 CFGBAK_NOEXEC_CATS = ("sshkeys", "history", "rclone")
 
@@ -21085,7 +21101,7 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
         if f["cat"] == "reference":
             item["dest"] = str(CFGBAK_REFERENCE_DIR / (dest.name + ".from-backup"))
             item["status"] = "reference"
-        elif not _cfgbak_allowed_dest(f["cat"], dest) or (f["cat"] == "sshkeys" and not SSH_KEY_RE.match(data)):
+        elif not _cfgbak_allowed_dest(f["cat"], dest) or (f["cat"] == "sshkeys" and not CFGBAK_SSH_KEY_RE.match(data)):
             item["status"] = "refused"
         else:
             # (Backrest's private files sit in a folder only root can open: asked with sudo, never a crash — and
@@ -26919,7 +26935,6 @@ How the scorecard counts:
   replace a versioned backup.
 """
 OFFSITE_PREFIX = ("sftp:", "s3:", "b2:", "azure:", "gs:", "swift:", "rest:", "rclone:", "ssh://", "sftp://")
-NETWORK_FS = ("nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.rclone", "9p", "glusterfs", "ceph")
 
 
 def _mount_of(path: str) -> tuple[str, str, str]:
@@ -46201,14 +46216,15 @@ class BackupManagerApp(App):
                         generate_if_missing=not imported))
                 job.setdefault("extra_repos", []).append(
                     {"repo": repo, "password_file": pass_path, "import_existing": imported})
+                no_folder = kopia_make_local_folders(job, {repo})   # (made now, while you're here — never by a rewrite)
                 save_state(self.state)
-                kopia_make_local_folders(job, {repo})   # (a new local kopia folder: made now, never by a rewrite)
                 ok, msg = self._regenerate_job(kind, job)
                 self.refresh_all()
                 self.update_dependency_indicator()
                 state = ("existing repository" if imported else "new — created on the next run") if has_pass \
                     else "archives go there from the next run"
-                self.set_status(f"✅ Added {repo} to '{job['name']}' ({state})." if ok else f"⚠️ {msg}")
+                self.set_status((f"✅ Added {repo} to '{job['name']}' ({state})." if ok else f"⚠️ {msg}")
+                                + kopia_folder_note(no_folder))
                 self._open_destinations(kind, job)
 
             if not has_pass:
@@ -59206,16 +59222,19 @@ class BackupManagerApp(App):
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
         self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
         self.state["backup_jobs"].append(job)
+        # (a new local kopia folder: made now, while you're here — only for destinations new in this save, or one that
+        # couldn't be made the last time)
+        if previous and previous.get("kopia_folders_todo"):
+            job["kopia_folders_todo"] = list(previous["kopia_folders_todo"])
+        no_folder = kopia_make_local_folders(job, {r["repo"] for r in restic_repos(job)} -
+                                             {r["repo"] for r in (restic_repos(previous) if previous else [])})
         save_state(self.state)
-        # (a new local kopia folder: made now, while you're here — only for destinations new in this save)
-        kopia_make_local_folders(job, {r["repo"] for r in restic_repos(job)} -
-                                 {r["repo"] for r in (restic_repos(previous) if previous else [])})
         ok, msg = generate_engine_backup_files(job, self.state)
         self.refresh_all()
         if self.selected_log_unit == "ALL" and self.log_streaming:
             self.restart_log_stream()
         extra = f" (Keyfile: {pass_file})" if pass_file and not v.get("import") else ""
-        self.set_status(f"✅ {msg}{extra}" if ok else f"⚠️ {msg}")
+        self.set_status((f"✅ {msg}{extra}" if ok else f"⚠️ {msg}") + kopia_folder_note(no_folder))
         # Make sure any tool this particular job needs (rclone, gpg, zstd, ssh...) is present.
         self.update_dependency_indicator()
         self._job_markers(engine, job, after_save=True)

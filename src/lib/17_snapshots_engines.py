@@ -1171,27 +1171,42 @@ backup_current() {{
 """ + _engine_driver("Tar", "archives")
 
 
-def kopia_make_local_folders(job: dict, only: list[str] | set[str] | None = None) -> None:
+def kopia_make_local_folders(job: dict, only: list[str] | set[str] | None = None) -> list[str]:
     """Kopia makes a repository only in a folder that's there: a new local one (main or extra destination — round 6:
     extras added under 🗂️ Destinations failed every run) is made when the job is saved, while you're here — never by
     its runs, where a missing folder means an unplugged disk and must stay an error. Only inside a folder that exists,
     and not in an empty, unmounted folder where disks are usually mounted (a disk that isn't plugged in).
     `only`: the destinations NEW in this save — called where you add them, never when the job's files are written again
     (round 7: a rewrite with the disk unplugged made the folder on the internal disk, and the next run a new repository
-    there)."""
+    there). One that couldn't be made (the disk wasn't in) is marked, and tried again at your next save — without the
+    mark saving again did nothing, and every run failed. Returns those, to be said."""
+    missing: list[str] = []
     if job.get("engine") != "kopia":
-        return
+        return missing
+    todo = set(job.pop("kopia_folders_todo", None) or [])   # (on the job: the main destination's entry is made anew)
     for r in restic_repos(job):
         repo = str(r.get("repo") or "")
-        if only is not None and repo not in only:
+        if only is not None and repo not in only and repo not in todo:
+            continue
+        if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo):
             continue
         par = os.path.dirname(repo)
-        if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo) or not os.path.isdir(par):
-            continue
-        if re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par):
-            continue
-        with contextlib.suppress(OSError):
+        unplugged = re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par)
+        try:
+            if unplugged or not os.path.isdir(par):
+                raise OSError
             os.mkdir(repo, 0o700)
+        except OSError:
+            missing.append(repo)
+    if missing:
+        job["kopia_folders_todo"] = missing
+    return missing
+
+
+def kopia_folder_note(missing: list[str]) -> str:
+    """What to say when a Kopia destination's folder couldn't be made ("" when all were)."""
+    return (f" ⚠️ Couldn't make the folder {', '.join(missing)} (is its disk plugged in?) — its backups fail until it's "
+            "there: plug the disk in and save the job again.") if missing else ""
 
 
 def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:

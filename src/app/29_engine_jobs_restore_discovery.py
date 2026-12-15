@@ -219,16 +219,19 @@
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
         self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
         self.state["backup_jobs"].append(job)
+        # (a new local kopia folder: made now, while you're here — only for destinations new in this save, or one that
+        # couldn't be made the last time)
+        if previous and previous.get("kopia_folders_todo"):
+            job["kopia_folders_todo"] = list(previous["kopia_folders_todo"])
+        no_folder = kopia_make_local_folders(job, {r["repo"] for r in restic_repos(job)} -
+                                             {r["repo"] for r in (restic_repos(previous) if previous else [])})
         save_state(self.state)
-        # (a new local kopia folder: made now, while you're here — only for destinations new in this save)
-        kopia_make_local_folders(job, {r["repo"] for r in restic_repos(job)} -
-                                 {r["repo"] for r in (restic_repos(previous) if previous else [])})
         ok, msg = generate_engine_backup_files(job, self.state)
         self.refresh_all()
         if self.selected_log_unit == "ALL" and self.log_streaming:
             self.restart_log_stream()
         extra = f" (Keyfile: {pass_file})" if pass_file and not v.get("import") else ""
-        self.set_status(f"✅ {msg}{extra}" if ok else f"⚠️ {msg}")
+        self.set_status((f"✅ {msg}{extra}" if ok else f"⚠️ {msg}") + kopia_folder_note(no_folder))
         # Make sure any tool this particular job needs (rclone, gpg, zstd, ssh...) is present.
         self.update_dependency_indicator()
         self._job_markers(engine, job, after_save=True)

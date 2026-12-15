@@ -10,7 +10,8 @@ SMB_SHARES_CONF = Path("/etc/samba/backupmanager-shares.conf")
 SMB_INCLUDE_LINE = f"include = {SMB_SHARES_CONF}"
 NFS_EXPORTS_FILE = Path("/etc/exports.d/backupmanager.exports")  # exports.d only reads *.exports
 SYSTEM_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/home", "none", "swap"}
-NETWORK_FS = {"cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "davfs", "glusterfs", "ceph"}
+# (one list for every page: a second one, further down, had replaced it — davfs and sshfs weren't "network" there)
+NETWORK_FS = {"cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fuse.rclone", "davfs", "9p", "glusterfs", "ceph"}
 
 
 def fstab_escape(s: str) -> str:

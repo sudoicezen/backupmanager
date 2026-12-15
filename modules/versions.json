@@ -22,9 +22,9 @@
    "notes": "Removing or ending a rehearsal says exactly what couldn't be removed (restored files, a disk) and keeps it listed to end again \u2014 it said \"gone\" whatever happened; the monthly run's report says so too. Plus version 2's fixes."
   },
   "wireguard": {
-   "version": 4,
+   "version": 5,
    "core_min": "2026.12.10.254",
-   "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused \u2014 the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed); every older key of that host goes once the new one works."
+   "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused \u2014 the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed); every older key of that host goes once the new one works. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed; when the connection is lost, the host is asked which key it uses, never guessed); every older key of that host goes once the new one works."
   },
   "firewall": {
    "version": 1,

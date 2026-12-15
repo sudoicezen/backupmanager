@@ -1848,8 +1848,8 @@ CFGBAK_ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-b
 
 
 # An SSH key, by its first line (private: OpenSSH / PEM / PuTTY; public: OpenSSH / SSH2) — the kit has the same pattern.
-SSH_KEY_RE = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
-                        rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
+CFGBAK_SSH_KEY_RE = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
+                               rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
 # Files an archive may put in ordinary folders of yours: never runnable there (a key or an old version isn't a program).
 CFGBAK_NOEXEC_CATS = ("sshkeys", "history", "rclone")
 
@@ -1953,7 +1953,7 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
         if f["cat"] == "reference":
             item["dest"] = str(CFGBAK_REFERENCE_DIR / (dest.name + ".from-backup"))
             item["status"] = "reference"
-        elif not _cfgbak_allowed_dest(f["cat"], dest) or (f["cat"] == "sshkeys" and not SSH_KEY_RE.match(data)):
+        elif not _cfgbak_allowed_dest(f["cat"], dest) or (f["cat"] == "sshkeys" and not CFGBAK_SSH_KEY_RE.match(data)):
             item["status"] = "refused"
         else:
             # (Backrest's private files sit in a folder only root can open: asked with sudo, never a crash — and

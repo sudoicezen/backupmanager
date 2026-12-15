@@ -46,6 +46,9 @@ def test_code_has_none_of_the_bug_patterns():
         for ln in r.stdout.splitlines()[:60])
 
 
+REASSIGNED = {"VIEW_TO_CATEGORY", "SUB_VIEW_LABELS", "_DEBUG_HOOK"}   # (filled in again on purpose, right after)
+
+
 def _defs(tree) -> tuple[dict, dict]:
     """Top-level names a file defines (functions, classes) and the app methods it brings."""
     import ast
@@ -53,6 +56,13 @@ def _defs(tree) -> tuple[dict, dict]:
     for n in tree.body:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             top.setdefault(n.name, []).append(n.lineno)
+        # (constants too — a second SSH_KEY_RE, bytes instead of text, broke every SSH key page for an hour; a plain
+        # "x = something" at the top level only: wrappers like f = keep(f) re-use their own name on purpose)
+        if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+            used = {x.id for x in ast.walk(n.value) if isinstance(x, ast.Name)}
+            for tg in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                if isinstance(tg, ast.Name) and tg.id.isupper() and tg.id not in used and tg.id not in REASSIGNED:
+                    top.setdefault(tg.id, []).append(n.lineno)
         if isinstance(n, ast.ClassDef) and n.name in ("BackupManagerApp", "_ModuleAppMethods"):
             for x in n.body:
                 if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)):

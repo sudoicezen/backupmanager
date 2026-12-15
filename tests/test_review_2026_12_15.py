@@ -866,4 +866,47 @@ def test_round7_restore_puts_only_keys_and_saved_versions_in_ordinary_folders():
     # (the kit's copies of the two patterns)
     assert BM.FH_STORED_RE.pattern in BM.RESTORE_KIT_SH
     for part in (b"PRIVATE KEY-----|PuTTY", b"(ssh|ecdsa|sk-ssh|sk-ecdsa)"):
-        assert part in BM.SSH_KEY_RE.pattern and part.decode() in BM.RESTORE_KIT_SH
+        assert part in BM.CFGBAK_SSH_KEY_RE.pattern and part.decode() in BM.RESTORE_KIT_SH
+
+
+def test_round7_review_of_the_fixes(tmp_path, monkeypatch):
+    """The narrow review of round 7's fixes: a Kopia folder that couldn't be made (the disk wasn't in) is made at the
+    next save, never by a rewrite; remotes with a space or + in their name are still separate destinations."""
+    disk = tmp_path / "usb"
+    job = {"engine": "kopia", "name": "k", "repo": str(disk / "kopia"), "extra_repos": []}
+    assert BM.kopia_make_local_folders(job, {job["repo"]}) == [job["repo"]] and "plug the disk in" in \
+        BM.kopia_folder_note([job["repo"]])
+    disk.mkdir()
+    assert BM.kopia_make_local_folders(job, set()) == [] and (disk / "kopia").is_dir()
+    assert "kopia_folders_todo" not in job
+    (disk / "kopia").rmdir()
+    assert BM.kopia_make_local_folders(job, set()) == [] and not (disk / "kopia").exists()   # (an established one: never)
+    for d in (["My Drive:Backup", "/mnt/usb/x"], ["g+x:a", "/b"], ["me@nas:/srv/x", "/b"], ["~/x", "/b"]):
+        assert BM.sync_dests({"dest": ",".join(d)}) == d
+    assert BM.SSH_KEY_RE is not BM.CFGBAK_SSH_KEY_RE and BM.SSH_KEY_RE.search("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 a@b")
+
+
+def test_wireguard_redeploy_keeps_the_address_and_never_guesses(tmp_path, monkeypatch):
+    """Round 7 and its review: the old key keeps the host's address until the new one is known to be in place; after a
+    lost connection the host is asked. The server's config names the key that works last (it gets the address)."""
+    ask = BM.wg_installed_answer
+    assert ask("NEWKEY=\nBM_WG_ASKED\n", "NEWKEY=") is True and ask("OTHER=\nBM_WG_ASKED\n", "NEWKEY=") is False
+    assert ask("BM_WG_ASKED\n", "NEWKEY=") is False and ask("", "NEWKEY=") is None
+    # (the two remote pieces, for real in a throw-away home: what the installer leaves is what's asked for)
+    home = tmp_path / "h"
+    home.mkdir()
+    env = {**os.environ, "HOME": str(home)}
+
+    def asked() -> str:
+        return subprocess.run(["sh", "-c", BM.WG_REMOTE_ASK % ("wg0", "wg0")], env=env, capture_output=True,
+                              text=True, timeout=20).stdout
+    (home / ".bm-wg-wg0.conf").write_text("[Interface]")
+    assert ask(asked(), "K1=") is False and not (home / ".bm-wg-wg0.conf").exists()
+    line = next(ln for ln in BM.WG_REMOTE_INSTALL.splitlines() if ".installed" in ln and "printf" in ln)
+    subprocess.run(["sh", "-c", "IF=wg0; KEY=K1=; " + line], env=env, check=True, timeout=20)
+    assert ask(asked(), "K1=") is True and ask(asked(), "K2=") is False
+    app = BM.BackupManagerApp
+    a, b = {"n": 1}, {"n": 2}
+    t = {"peers": [b, a]}
+    app._wg_peer_last(t, b)
+    assert t["peers"] == [a, b]

@@ -1160,7 +1160,7 @@ sync_worker() {
                 local KTAG KD1 KD2 KN JT KP1 KP2
                 # (this job's own dated folders — "<date>-<job>": two two-way jobs sharing a side never clear each
                 # other's (KI3); older ones without the job part are cleared by any job, as before)
-                JT=$(printf '%s' "$JOB_ID" | md5sum | cut -c1-6)
+                JT=$(bm_jt)
                 KTAG="$(date +%Y-%m-%d_%H%M%S)-$JT"
                 KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
                 KP1="${KD1%/*}"; KP2="${KD2%/*}"
@@ -1737,7 +1737,7 @@ def sync_dests(job: dict) -> list[str]:
     parts = [d.strip() for d in whole.split(",") if d.strip()]
     # (older settings: a comma joined several places — each a full path or a remote. A piece that's neither
     # ("/mnt/nas/Photos, 2024" → " 2024") means the comma was part of ONE folder's name)
-    if len(parts) > 1 and not all(p.startswith("/") or re.match(r"^[\w.@-]+:", p) for p in parts):
+    if len(parts) > 1 and not all(p.startswith(("/", "~")) or is_remote_location(p) for p in parts):
         return [whole]
     return parts
 

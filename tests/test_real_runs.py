@@ -1515,6 +1515,39 @@ def test_two_way_sync_leaves_editor_junk_alone_and_conflict_copies_still_open(tm
     assert any(re.fullmatch(r"report\.conflict\d+\.docx", n) for n in names), names     # (still a .docx)
 
 
+def test_the_app_finds_what_real_runs_kept(tmp_path):
+    """Round 7's review: the two-way script made its dated folders with one tag and the app looked for another — "Nothing
+    kept", and no offer to delete them. Real runs of a mirror and a two-way sync; the app's own list of them."""
+    import re
+    import time
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    ver = re.search(r"v(\d+)\.(\d+)", subprocess.run(["rclone", "version"], capture_output=True, text=True,
+                                                    timeout=30).stdout or "")
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+")
+    for mode in ("oneway", "bisync"):
+        a, b = tmp_path / mode / "a", tmp_path / mode / "b"
+        for d in (a, b):
+            d.mkdir(parents=True)
+            assert BM.ensure_sync_marker(str(d))[0]
+        for n in range(8):
+            (a / f"f{n}.txt").write_text(f"{n}\n")
+        job = {"id": f"kept-{mode}", "label": f"kept-{mode}", "source": str(a), "dest": str(b), "mode": mode,
+               "trigger": "manual"}
+        st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+        assert BM.apply_sync_job(st, job)[0]
+        for _ in range(2):
+            subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+        assert (b / "f0.txt").exists()
+        time.sleep(1.1)
+        (a / "f0.txt").unlink()
+        r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300)
+        assert not (b / "f0.txt").exists(), r.stdout[-2000:]
+        kept = [f for f in BM.sync_kept_folders(job, st) if (BM.Path(f["path"]) / "f0.txt").exists()]
+        assert len(kept) == 1, (mode, BM.sync_kept_folders(job, st))
+
+
 def test_baseline_hold_without_a_shared_checksum(tmp_path):
     """Review of .208: a side with no checksum both share (an encrypted remote, SFTP without md5sum) — rclone check
     compared sizes only, a same-size edit looked identical, and the old copy won the baseline. By size AND time then.

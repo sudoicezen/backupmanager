@@ -566,7 +566,7 @@ def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:
 
 WG_REMOTE_INSTALL = r"""
 S=; [ "$(id -u)" = 0 ] || S=sudo
-IF="$1"; START="$2"; INSTALL="$3"
+IF="$1"; START="$2"; INSTALL="$3"; KEY="$4"
 # (the device's private key in your home folder: gone whatever happens below — installed or not)
 trap 'rm -f "$HOME/.bm-wg-$IF.conf"' EXIT
 if ! command -v wg-quick >/dev/null 2>&1; then
@@ -586,6 +586,8 @@ $S install -d -m 700 /etc/wireguard || exit 4
 [ -f "/etc/wireguard/$IF.conf" ] && $S cp -p "/etc/wireguard/$IF.conf" "/etc/wireguard/$IF.conf.bak-backupmanager"
 $S install -m 600 "$HOME/.bm-wg-$IF.conf" "/etc/wireguard/$IF.conf" || exit 5
 rm -f "$HOME/.bm-wg-$IF.conf"
+# (which key is in place now — its PUBLIC half: asked for when this connection is lost before the end)
+printf '%s\n' "$KEY" > "$HOME/.bm-wg-$IF.installed"
 echo "    Installed /etc/wireguard/$IF.conf"
 if [ "$START" = 1 ]; then
   $S systemctl enable "wg-quick@$IF" >/dev/null 2>&1
@@ -593,7 +595,17 @@ if [ "$START" = 1 ]; then
   echo "    Started wg-quick@$IF (and enabled at boot)"
   $S wg show "$IF" 2>/dev/null | head -n 12
 fi
+rm -f "$HOME/.bm-wg-$IF.installed"
 echo BM_WG_OK
 """
+# After a deploy that wasn't confirmed: was the new config installed? (the copied config goes first: an install still
+# waiting — at a password question — can't put it in place after this was asked)
+WG_REMOTE_ASK = 'rm -f "$HOME/.bm-wg-%s.conf"; cat "$HOME/.bm-wg-%s.installed" 2>/dev/null; echo BM_WG_ASKED'
+
+
+def wg_installed_answer(out: str, key: str) -> bool | None:
+    """True: the host has this key's config in place; False: it answered, and it hasn't; None: no answer."""
+    lines = out.split()
+    return None if "BM_WG_ASKED" not in lines else key in lines
 
 

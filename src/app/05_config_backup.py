@@ -1397,14 +1397,15 @@
                         generate_if_missing=not imported))
                 job.setdefault("extra_repos", []).append(
                     {"repo": repo, "password_file": pass_path, "import_existing": imported})
+                no_folder = kopia_make_local_folders(job, {repo})   # (made now, while you're here — never by a rewrite)
                 save_state(self.state)
-                kopia_make_local_folders(job, {repo})   # (a new local kopia folder: made now, never by a rewrite)
                 ok, msg = self._regenerate_job(kind, job)
                 self.refresh_all()
                 self.update_dependency_indicator()
                 state = ("existing repository" if imported else "new — created on the next run") if has_pass \
                     else "archives go there from the next run"
-                self.set_status(f"✅ Added {repo} to '{job['name']}' ({state})." if ok else f"⚠️ {msg}")
+                self.set_status((f"✅ Added {repo} to '{job['name']}' ({state})." if ok else f"⚠️ {msg}")
+                                + kopia_folder_note(no_folder))
                 self._open_destinations(kind, job)
 
             if not has_pass:

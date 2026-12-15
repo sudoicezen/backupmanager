@@ -100,6 +100,9 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
   usually keeps the name, so its old kept copies stay its own).
 - **WireGuard re-deploy keeps the host's tunnel address**: both keys listed, the old one last (WireGuard gives an
   address to the last peer naming it) until the new one is confirmed.
+  Not confirmed (a lost connection): the host is asked which key it installed; no answer — the address stays with the
+  key that worked, never a guess.
+- **Fixes are committed only after the WHOLE suite ran** — a selection of tests let a crash of every SSH key page in.
 - **An add-on's core_min never goes down** between builds (the last committed index is the floor).
 - **What a config restore may put in ordinary folders** (the owner, after my recommendation): SSH keys only when the
   file really is one, 🗂 file history only as its own files (index.json, v/<version>), neither ever runnable. Normal

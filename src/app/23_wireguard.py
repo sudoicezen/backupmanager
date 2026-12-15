@@ -851,7 +851,8 @@
                         if rc == 0:
                             installed_maybe = True
                             rc = subprocess.run(remote_ssh(h, "sh -c " + shlex.quote(WG_REMOTE_INSTALL) +
-                                                           f" bm {shlex.quote(iface)} {int(v['start'])} {int(v['install'])}",
+                                                           f" bm {shlex.quote(iface)} {int(v['start'])} {int(v['install'])} "
+                                                           + shlex.quote(peer["public_key"]),
                                                            tty=True, raw=True), timeout=900).returncode
                     except (OSError, subprocess.TimeoutExpired) as e:
                         print(f"!!! {e}")
@@ -861,6 +862,22 @@
                     if rc in (3, 4, 5):
                         installed_maybe = False
                     self._remote_close(h)
+                    if rc != 0 and installed_maybe:
+                        # (never guessed — only one of the two keys can have the address: the host is asked which it
+                        # uses. First as it is (the old key has the address); no answer: perhaps it switched and this
+                        # SSH goes through the tunnel — the address goes to the new key, and it's asked again)
+                        got = self._wg_ask_installed(h, iface, peer["public_key"])
+                        if got is None and old:
+                            self._wg_peer_last(t, peer)
+                            apply_wg_tunnel(t)
+                            got = self._wg_ask_installed(h, iface, peer["public_key"])
+                            if got is not True:      # (still not known, or not installed: back to the key that worked)
+                                self._wg_peer_last(t, old)
+                                apply_wg_tunnel(t)
+                        if got is False:
+                            installed_maybe = False
+                        elif got:
+                            self._wg_peer_last(t, peer)
                     if rc == 0:
                         peer["deployed"] = who
                         print("    ✅ Done")
@@ -871,14 +888,16 @@
                                     with contextlib.suppress(OSError):
                                         os.unlink(o["conf_file"])
                     elif installed_maybe:
-                        # (unknown: BOTH peers stay, so the host works with whichever key it has now — the address
-                        # goes to the new key, listed last: the config most likely got there)
-                        if peer in t.get("peers", []):
-                            t["peers"].remove(peer)
-                            t["peers"].append(peer)
-                        print(f"    ⚠️ Not confirmed (exit {rc}) — the host may already use its new config. Both its "
-                              "old and new keys stay allowed here; check the host, then remove the device you don't "
-                              "need on the WireGuard page.")
+                        if got:
+                            print(f"    ⚠️ Its new config is in place, but WireGuard didn't start cleanly (exit {rc}). "
+                                  "The address belongs to its new key now; check the host "
+                                  f"(sudo systemctl status wg-quick@{iface}), then deploy again.")
+                        else:   # (both keys are kept; the address stays where it worked)
+                            print(f"    ⚠️ Not confirmed (exit {rc}), and the host doesn't answer. " + (
+                                  "Its tunnel address stays with its OLD key. If the host already uses the new config, "
+                                  "its tunnel is down until you deploy again or put the old config back there "
+                                  f"(/etc/wireguard/{iface}.conf.bak-backupmanager)." if old else
+                                  "Its new key is allowed here; deploy again when you can reach it."))
                     else:
                         # (the new peer goes; the old one, if any, stays — the host keeps working as before)
                         t["peers"].remove(peer)
@@ -900,6 +919,24 @@
                             + ("" if ok else f" ⚠️ Local tunnel: {msg}"))
 
         self.push_screen(FormModal(f"📦 Deploy '{t['name']}' to hosts", fields, "Deploy", "success", validate), go)
+
+    def _wg_ask_installed(self, h: dict, iface: str, key: str) -> bool | None:
+        """Ask a host whether the config with this key was installed (None: it doesn't answer)."""
+        try:
+            r = subprocess.run(remote_ssh(h, WG_REMOTE_ASK % (iface, iface), batch=True), capture_output=True,
+                               text=True, timeout=30)
+            return wg_installed_answer(r.stdout, key)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        finally:
+            self._remote_close(h)
+
+    @staticmethod
+    def _wg_peer_last(t: dict, peer: dict) -> None:
+        """List a peer last: WireGuard gives an address two peers name to the last one."""
+        if peer in t.get("peers", []):
+            t["peers"].remove(peer)
+            t["peers"].append(peer)
 
     def _wg_takeover(self) -> None:
         rows = self._wg_tunnels()

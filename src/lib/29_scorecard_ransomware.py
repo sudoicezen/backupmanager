@@ -20,7 +20,6 @@ How the scorecard counts:
   replace a versioned backup.
 """
 OFFSITE_PREFIX = ("sftp:", "s3:", "b2:", "azure:", "gs:", "swift:", "rest:", "rclone:", "ssh://", "sftp://")
-NETWORK_FS = ("nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.rclone", "9p", "glusterfs", "ceph")
 
 
 def _mount_of(path: str) -> tuple[str, str, str]:

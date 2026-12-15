@@ -398,9 +398,9 @@ if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/d
 fi
 
 {LOG_TIDY_BASH}
-bm_log_tidy "$LOG_DIR" "{slug}-[0-9][0-9][0-9][0-9]-*.log"   # (its logs: 60 days, and the newest 200 at most)
-bm_log_tidy "$LOG_DIR" "check-{unit_base}-[0-9][0-9][0-9][0-9]-*.log"   # (its checks and restore drills too)
-bm_log_tidy "$LOG_DIR" "drill-{unit_base}-[0-9][0-9][0-9][0-9]-*.log"
+bm_log_tidy "$LOG_DIR" "{slug}-{LOG_DATE_GLOB}.log"   # (its logs: 60 days, and the newest 200 at most)
+bm_log_tidy "$LOG_DIR" "check-{unit_base}-{LOG_DATE_GLOB}.log"   # (its checks and restore drills too)
+bm_log_tidy "$LOG_DIR" "drill-{unit_base}-{LOG_DATE_GLOB}.log"
 
 {marker_check_bash()}
 require_source() {{

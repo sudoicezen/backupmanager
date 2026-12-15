@@ -791,7 +791,7 @@ def rclone_conf_rename(path: str, old: str, new: str, copy: bool = False, sudo: 
     if sudo:
         # (as root only in a folder that's root's alone — anyone who can write beside the file could put a link where
         # the copy or the file goes, and root would write through it: rename it there with 'rclone config' instead)
-        if not root_safe_dir(str(Path(path).parent)):
+        if not root_safe_dir_as_root(str(Path(path).parent)):
             return False, (f"{Path(path).parent} isn't root's alone, so backupmanager won't change {Path(path).name} "
                            "there as root — rename the remote there with 'rclone config'")
         subprocess.run(["sudo", "-n", "cp", "-p", "--remove-destination", path, path + ".bak-backupmanager"],

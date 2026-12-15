@@ -2487,8 +2487,13 @@ async def test_stop_reaches_every_destination_of_a_sync(tmp_path):
             if len(rclones()) >= 2:
                 break
         if len(rclones()) < 2:   # (said with the run's own log — a start that's slow differs from one that never ran)
-            logs = "\n".join(p.read_text(errors="replace")[-1500:] for p in BM.sync_run_dirs(job)["log"].glob("*"))
-            raise AssertionError(f"both destinations should be copying (found {len(rclones())}):\n{logs}")
+            logs = "\n".join(l for p in BM.sync_run_dirs(job)["log"].glob("*")
+                             for l in p.read_text(errors="replace").splitlines() if "[stop2]" in l)
+            m = getattr(app, "_manual_syncs", {}).get("stop2") or {}
+            p = m.get("proc")
+            err = (await p.stderr.read()).decode(errors="replace")[-800:] if p and p.returncode is not None else ""
+            raise AssertionError(f"both destinations should be copying (found {len(rclones())}); launched: {bool(p)}, "
+                                 f"exit: {getattr(p, 'returncode', None)}, its stderr: {err!r}\n{logs}")
         u = app._manual_sync_units()[0]
         app._stop_unit(u)
         for _ in range(250):

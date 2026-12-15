@@ -472,9 +472,9 @@ esac
 mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
 {LOG_TIDY_BASH}
 # (root's logs in /var/log never fill it: this plan's own, its checks' and drills' — 60 days, the newest 200 at most)
-bm_log_tidy {q(str(BR_LOG_DIR))} "{base}-[0-9][0-9][0-9][0-9]-*.log"
-bm_log_tidy {q(str(BR_LOG_DIR))} "check-{job_stem("backrest", job)}-[0-9][0-9][0-9][0-9]-*.log"
-bm_log_tidy {q(str(BR_LOG_DIR))} "drill-{job_stem("backrest", job)}-[0-9][0-9][0-9][0-9]-*.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "{base}-{LOG_DATE_GLOB}.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "check-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "drill-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log"
 LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
@@ -603,7 +603,8 @@ def root_may_read(path: str) -> bool:
     """May root use this file directly? Only when root owns it and nobody else could change it or the folders above
     it. A file in a folder only root can open counts as root's own."""
     p = os.path.abspath(str(path))
-    homes = {str(HOME).rstrip("/"), "/home", "/root", "/var/home"}
+    # (people's home folders — /root is root's own: a native Backrest keeps its rclone.conf there)
+    homes = {str(HOME).rstrip("/"), "/home", "/var/home"}
     in_home = any(p == h or p.startswith(h + "/") for h in homes)
     try:
         st = os.stat(path)
@@ -639,17 +640,31 @@ def br_repo_bash(d: dict) -> str:
     return f'"$(cat {shlex.quote(br_repo_file(d))})"' if br_repo_file(d) else shlex.quote(d["uri"])
 
 
-def br_root_copies(job: dict) -> list[tuple[bytes, Path]]:
-    """The files root keeps for a plan's destinations: its copies of rclone configs and login addresses."""
+def read_bytes_maybe_root(path: str) -> bytes | None:
+    """A file's bytes — through sudo when your user can't read it (root's own, /root/…). None = couldn't. Every read of
+    a file root keeps goes through here (review of 2026-12-15: reads as your user failed quietly)."""
+    try:
+        return Path(path).read_bytes()
+    except PermissionError:
+        r = subprocess.run(["sudo", "-n", "cat", "--", path], capture_output=True)
+        return r.stdout if r.returncode == 0 else None
+    except OSError:
+        return None
+
+
+def br_root_copies(job: dict) -> list[tuple[bytes | None, Path]]:
+    """The files root keeps for a plan's destinations: its copies of rclone configs and login addresses. A source
+    that couldn't be read comes back as (None, where) — never quietly left out."""
     out = []
     for d in br_dests(job):
         rc = d.get("rclone_conf", "")
         if rc and br_rclone_conf(d) != rc:
-            try:
-                conf, extra = root_rclone_conf_copy(Path(rc).read_bytes(), BR_SECRET_DIR, f"{d['name']}.rclone")
+            data = read_bytes_maybe_root(rc)
+            if data is None:
+                out.append((None, Path(rc)))
+            else:
+                conf, extra = root_rclone_conf_copy(data, BR_SECRET_DIR, f"{d['name']}.rclone")
                 out += extra + [(conf, Path(br_rclone_conf(d)))]   # (key files first, then the config naming them)
-            except OSError:
-                pass
         if br_repo_file(d):
             out.append((d["uri"].encode() + b"\n", Path(br_repo_file(d))))
     return out
@@ -659,6 +674,8 @@ def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     """Make root's copies (all of them with refresh, else the missing ones: a plan installed by an older version).
     Needs cached sudo."""
     for data, dest in br_root_copies(job):
+        if data is None:
+            return False, f"Couldn't read {dest} to give root its own copy — nothing was changed for it"
         if not refresh and subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0:
             continue
         subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(dest.parent)], capture_output=True)
@@ -1507,8 +1524,8 @@ def _drop_all_but_newest(paths: list[Path], keep: int) -> int:
 def tidy_leftovers() -> int:
     """What no job's own script clears (owner, 2026-12-15: logs and leftovers must never fill a disk) — run in the
     background when the app starts: one-off copy logs (30 days, newest 20), logs of jobs that are gone (90 days — a
-    job's own run keeps its logs to 60 days and 200), the copies a self-update keeps of the app (newest 3), firewall
-    rule backups (newest 20). Returns how many went."""
+    job's own run keeps its logs to 60 days and 200), the copies a self-update keeps of the app (newest 3). Returns how
+    many went."""
     n, now = 0, time.time()
     with contextlib.suppress(OSError):
         if COPY_LOGS_DIR.is_dir():
@@ -1518,22 +1535,21 @@ def tidy_leftovers() -> int:
                     p.unlink()
                     n += 1
             n += _drop_all_but_newest([p for p in logs if p.exists()], 20)
-    logs_root = SCRIPTS_DIR / "logs"
-    with contextlib.suppress(OSError):
-        if logs_root.is_dir():
-            for d in logs_root.iterdir():
-                if d.is_dir() and not d.is_symlink():
-                    for p in d.glob("*.log"):
-                        if p.is_file() and now - p.stat().st_mtime > 90 * 86400:
-                            p.unlink()
-                            n += 1
+    # (only the app's own log folders, and only run logs by their name — <name>-YYYY-MM-DD_HH-MM-SS.log: a log of
+    # your own that happens to sit in ~/scripts/logs is never touched)
+    own = [SYNC_LOGS_DIR, RESTIC_LOGS_DIR, *(backup_logs_dir(e) for e in ("borg", "kopia", "tar"))]
+    name_ok = re.compile(r".+-\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.log$|sync-\d{4}-\d\d-\d\d\.log$")
+    for d in own:
+        with contextlib.suppress(OSError):
+            if d.is_dir() and not d.is_symlink():
+                for p in d.glob("*.log"):
+                    if name_ok.match(p.name) and p.is_file() and now - p.stat().st_mtime > 90 * 86400:
+                        p.unlink()
+                        n += 1
     with contextlib.suppress(OSError, NameError):
         me = running_script_path()
         n += _drop_all_but_newest([p for p in me.parent.glob(me.name + ".bak-*") if p.is_file()], 3)
-    with contextlib.suppress(OSError, NameError):
-        if FW_BACKUP_DIR.is_dir():
-            n += _drop_all_but_newest([p for p in FW_BACKUP_DIR.iterdir()], 20)
-    return n
+    return n   # (firewall rule backups: the firewall add-on keeps its newest 30 itself)
 
 
 TRASH_TIMER = "backupmanager-deleted-cleanup"

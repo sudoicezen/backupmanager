@@ -4065,9 +4065,9 @@ esac
 mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
 {LOG_TIDY_BASH}
 # (root's logs in /var/log never fill it: this plan's own, its checks' and drills' — 60 days, the newest 200 at most)
-bm_log_tidy {q(str(BR_LOG_DIR))} "{base}-[0-9][0-9][0-9][0-9]-*.log"
-bm_log_tidy {q(str(BR_LOG_DIR))} "check-{job_stem("backrest", job)}-[0-9][0-9][0-9][0-9]-*.log"
-bm_log_tidy {q(str(BR_LOG_DIR))} "drill-{job_stem("backrest", job)}-[0-9][0-9][0-9][0-9]-*.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "{base}-{LOG_DATE_GLOB}.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "check-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log"
+bm_log_tidy {q(str(BR_LOG_DIR))} "drill-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log"
 LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
@@ -4196,7 +4196,8 @@ def root_may_read(path: str) -> bool:
     """May root use this file directly? Only when root owns it and nobody else could change it or the folders above
     it. A file in a folder only root can open counts as root's own."""
     p = os.path.abspath(str(path))
-    homes = {str(HOME).rstrip("/"), "/home", "/root", "/var/home"}
+    # (people's home folders — /root is root's own: a native Backrest keeps its rclone.conf there)
+    homes = {str(HOME).rstrip("/"), "/home", "/var/home"}
     in_home = any(p == h or p.startswith(h + "/") for h in homes)
     try:
         st = os.stat(path)
@@ -4232,17 +4233,31 @@ def br_repo_bash(d: dict) -> str:
     return f'"$(cat {shlex.quote(br_repo_file(d))})"' if br_repo_file(d) else shlex.quote(d["uri"])
 
 
-def br_root_copies(job: dict) -> list[tuple[bytes, Path]]:
-    """The files root keeps for a plan's destinations: its copies of rclone configs and login addresses."""
+def read_bytes_maybe_root(path: str) -> bytes | None:
+    """A file's bytes — through sudo when your user can't read it (root's own, /root/…). None = couldn't. Every read of
+    a file root keeps goes through here (review of 2026-12-15: reads as your user failed quietly)."""
+    try:
+        return Path(path).read_bytes()
+    except PermissionError:
+        r = subprocess.run(["sudo", "-n", "cat", "--", path], capture_output=True)
+        return r.stdout if r.returncode == 0 else None
+    except OSError:
+        return None
+
+
+def br_root_copies(job: dict) -> list[tuple[bytes | None, Path]]:
+    """The files root keeps for a plan's destinations: its copies of rclone configs and login addresses. A source
+    that couldn't be read comes back as (None, where) — never quietly left out."""
     out = []
     for d in br_dests(job):
         rc = d.get("rclone_conf", "")
         if rc and br_rclone_conf(d) != rc:
-            try:
-                conf, extra = root_rclone_conf_copy(Path(rc).read_bytes(), BR_SECRET_DIR, f"{d['name']}.rclone")
+            data = read_bytes_maybe_root(rc)
+            if data is None:
+                out.append((None, Path(rc)))
+            else:
+                conf, extra = root_rclone_conf_copy(data, BR_SECRET_DIR, f"{d['name']}.rclone")
                 out += extra + [(conf, Path(br_rclone_conf(d)))]   # (key files first, then the config naming them)
-            except OSError:
-                pass
         if br_repo_file(d):
             out.append((d["uri"].encode() + b"\n", Path(br_repo_file(d))))
     return out
@@ -4252,6 +4267,8 @@ def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     """Make root's copies (all of them with refresh, else the missing ones: a plan installed by an older version).
     Needs cached sudo."""
     for data, dest in br_root_copies(job):
+        if data is None:
+            return False, f"Couldn't read {dest} to give root its own copy — nothing was changed for it"
         if not refresh and subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0:
             continue
         subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(dest.parent)], capture_output=True)
@@ -5100,8 +5117,8 @@ def _drop_all_but_newest(paths: list[Path], keep: int) -> int:
 def tidy_leftovers() -> int:
     """What no job's own script clears (owner, 2026-12-15: logs and leftovers must never fill a disk) — run in the
     background when the app starts: one-off copy logs (30 days, newest 20), logs of jobs that are gone (90 days — a
-    job's own run keeps its logs to 60 days and 200), the copies a self-update keeps of the app (newest 3), firewall
-    rule backups (newest 20). Returns how many went."""
+    job's own run keeps its logs to 60 days and 200), the copies a self-update keeps of the app (newest 3). Returns how
+    many went."""
     n, now = 0, time.time()
     with contextlib.suppress(OSError):
         if COPY_LOGS_DIR.is_dir():
@@ -5111,22 +5128,21 @@ def tidy_leftovers() -> int:
                     p.unlink()
                     n += 1
             n += _drop_all_but_newest([p for p in logs if p.exists()], 20)
-    logs_root = SCRIPTS_DIR / "logs"
-    with contextlib.suppress(OSError):
-        if logs_root.is_dir():
-            for d in logs_root.iterdir():
-                if d.is_dir() and not d.is_symlink():
-                    for p in d.glob("*.log"):
-                        if p.is_file() and now - p.stat().st_mtime > 90 * 86400:
-                            p.unlink()
-                            n += 1
+    # (only the app's own log folders, and only run logs by their name — <name>-YYYY-MM-DD_HH-MM-SS.log: a log of
+    # your own that happens to sit in ~/scripts/logs is never touched)
+    own = [SYNC_LOGS_DIR, RESTIC_LOGS_DIR, *(backup_logs_dir(e) for e in ("borg", "kopia", "tar"))]
+    name_ok = re.compile(r".+-\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.log$|sync-\d{4}-\d\d-\d\d\.log$")
+    for d in own:
+        with contextlib.suppress(OSError):
+            if d.is_dir() and not d.is_symlink():
+                for p in d.glob("*.log"):
+                    if name_ok.match(p.name) and p.is_file() and now - p.stat().st_mtime > 90 * 86400:
+                        p.unlink()
+                        n += 1
     with contextlib.suppress(OSError, NameError):
         me = running_script_path()
         n += _drop_all_but_newest([p for p in me.parent.glob(me.name + ".bak-*") if p.is_file()], 3)
-    with contextlib.suppress(OSError, NameError):
-        if FW_BACKUP_DIR.is_dir():
-            n += _drop_all_but_newest([p for p in FW_BACKUP_DIR.iterdir()], 20)
-    return n
+    return n   # (firewall rule backups: the firewall add-on keeps its newest 30 itself)
 
 
 TRASH_TIMER = "backupmanager-deleted-cleanup"
@@ -6764,7 +6780,7 @@ def rclone_conf_rename(path: str, old: str, new: str, copy: bool = False, sudo: 
     if sudo:
         # (as root only in a folder that's root's alone — anyone who can write beside the file could put a link where
         # the copy or the file goes, and root would write through it: rename it there with 'rclone config' instead)
-        if not root_safe_dir(str(Path(path).parent)):
+        if not root_safe_dir_as_root(str(Path(path).parent)):
             return False, (f"{Path(path).parent} isn't root's alone, so backupmanager won't change {Path(path).name} "
                            "there as root — rename the remote there with 'rclone config'")
         subprocess.run(["sudo", "-n", "cp", "-p", "--remove-destination", path, path + ".bak-backupmanager"],
@@ -8374,6 +8390,8 @@ bm_log_cap() {   # bm_log_cap DIR PATTERN MB — the oldest go until all of them
         while read -r _ s f; do (( tot <= max )) && break; rm -f -- "$f"; tot=$(( tot - s )); done
     return 0
 }'''
+# a run log's name: <name>-YYYY-MM-DD_HH-MM-SS.log — matched whole, so job "home" never takes "home-2024"'s logs
+LOG_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
 SYNC_DAY_LOG_MB = 20     # a sync day log past this: only one line per run from then on (that day)
 
 
@@ -9675,7 +9693,7 @@ sync_worker() {
                         log_msg "Every file changed on one side ($( (( ALLOWED == 1 )) && echo "approved" || echo "a small folder - $NF file(s)")) - applying it (--force); what's overwritten is kept in ${KD1:-} ${KD2:-}"
                         bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPA[@]}" --log-file="$RUN_LOG"
                         EXIT_CODE=$?
-                        (( ALLOWED == 1 || EXIT_CODE != 0 )) || send_sync_warning "Every file changed in a small synced folder" "Every file changed on one side of $SOURCE <-> $DEST ($NF file(s)) and was copied across. If that wasn't you, the copies from before are in ${KD1:-}${KD2:+ $KD2} for $KEEP_DAYS days."
+                        (( ALLOWED == 1 || EXIT_CODE != 0 )) || send_sync_warning "Every file changed in a small synced folder" "Every file changed on one side of $SOURCE <-> $DEST ($NF file(s)) and was copied across. If that wasn't you, the copies from before are in ${KD1:-}${KD2:+ $KD2} $( (( KEEP_DAYS > 0 )) && echo "for $KEEP_DAYS days" || echo "until the next run")."
                     else
                         hold "allchanged" "Every file changed on one side since the last run - rclone's two-way sync stops instead of copying that across (it can mean ransomware). Nothing was changed. Check the files; if the change is right, approve it once in backupmanager (what's overwritten is kept aside)."
                     fi
@@ -10110,6 +10128,28 @@ def root_safe_dir(d: str) -> bool:
         return True
     except OSError:
         return False
+
+
+def root_safe_dir_as_root(d: str) -> bool:
+    """root_safe_dir as root sees it — for a folder your user can't open (root's own, /root/…): every folder from it
+    up to / belongs to root, isn't writable by others, and isn't a link. Needs cached sudo; anything unknown = no."""
+    if root_safe_dir(d):
+        return True
+    r = subprocess.run(["sudo", "-n", "realpath", "-e", "--", d], capture_output=True, text=True)
+    p = r.stdout.strip()
+    if r.returncode != 0 or not p.startswith("/"):
+        return False
+    parts = [str(q) for q in (Path(p), *Path(p).parents)]
+    r = subprocess.run(["sudo", "-n", "stat", "-c", "%u %a", "--", *parts], capture_output=True, text=True)
+    lines = r.stdout.split("\n")
+    if r.returncode != 0 or len([x for x in lines if x.strip()]) != len(parts):
+        return False
+    for ln in lines:
+        if ln.strip():
+            uid, mode = ln.split()
+            if uid != "0" or int(mode, 8) & 0o022:
+                return False
+    return True
 
 
 def rclone_bin_version(path: str) -> tuple[int, ...] | None:
@@ -11548,7 +11588,7 @@ def sync_kept_locations(job: dict) -> list[str]:
     return out
 
 
-KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}$")
+KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}(-[0-9a-f]{6})?$")   # (two-way: "-<job>" since 2026-12-15)
 
 
 def sync_kept_folders(job: dict) -> list[dict]:
@@ -13117,8 +13157,15 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
 }
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
 bm_last2() {   # bm_last2 TAG → this computer's two newest snapshots of the tag (older first), whatever folders each had
-    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -c 'import json, sys
-s = sorted(json.load(sys.stdin) or [], key=lambda x: x.get("time", ""))
+    # (by the moment each was made — compared as times, not text: an autumn clock change would misorder text)
+    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -c 'import json, re, sys
+from datetime import datetime
+def when(x):
+    try:
+        return datetime.strptime(re.sub(r"\.\d+", "", x.get("time", "")), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except ValueError:
+        return 0
+s = sorted(json.load(sys.stdin) or [], key=when)
 print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
 }
 bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+; older restic took -1 but then
@@ -13536,9 +13583,9 @@ if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/d
 fi
 
 {LOG_TIDY_BASH}
-bm_log_tidy "$LOG_DIR" "{slug}-[0-9][0-9][0-9][0-9]-*.log"   # (its logs: 60 days, and the newest 200 at most)
-bm_log_tidy "$LOG_DIR" "check-{job_stem("restic", job)}-[0-9][0-9][0-9][0-9]-*.log"   # (its checks and restore drills too)
-bm_log_tidy "$LOG_DIR" "drill-{job_stem("restic", job)}-[0-9][0-9][0-9][0-9]-*.log"
+bm_log_tidy "$LOG_DIR" "{slug}-{LOG_DATE_GLOB}.log"   # (its logs: 60 days, and the newest 200 at most)
+bm_log_tidy "$LOG_DIR" "check-{job_stem("restic", job)}-{LOG_DATE_GLOB}.log"   # (its checks and restore drills too)
+bm_log_tidy "$LOG_DIR" "drill-{job_stem("restic", job)}-{LOG_DATE_GLOB}.log"
 
 IDX=$(( ${{REPO_INDEX:-1}} - 1 ))
 if (( IDX < 0 || IDX >= ${{#REPOS[@]}} )); then
@@ -14372,9 +14419,9 @@ if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/d
 fi
 
 {LOG_TIDY_BASH}
-bm_log_tidy "$LOG_DIR" "{slug}-[0-9][0-9][0-9][0-9]-*.log"   # (its logs: 60 days, and the newest 200 at most)
-bm_log_tidy "$LOG_DIR" "check-{unit_base}-[0-9][0-9][0-9][0-9]-*.log"   # (its checks and restore drills too)
-bm_log_tidy "$LOG_DIR" "drill-{unit_base}-[0-9][0-9][0-9][0-9]-*.log"
+bm_log_tidy "$LOG_DIR" "{slug}-{LOG_DATE_GLOB}.log"   # (its logs: 60 days, and the newest 200 at most)
+bm_log_tidy "$LOG_DIR" "check-{unit_base}-{LOG_DATE_GLOB}.log"   # (its checks and restore drills too)
+bm_log_tidy "$LOG_DIR" "drill-{unit_base}-{LOG_DATE_GLOB}.log"
 
 {marker_check_bash()}
 require_source() {{
@@ -19469,9 +19516,10 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
     """A file in your settings folder that holds a password, key, webhook or token — filed under 🔒 passwords in
     config backups (so leaving passwords out really leaves them out), wherever it sits (the trash of deleted jobs too),
     and any copy of one."""
+    ext = (".pass", ".env", ".key", ".cred", ".psk", ".url")
     base = secret_base_name(fn)
-    return any(p in CFGBAK_SECRET_DIRS for p in rel_parts) or base in CFGBAK_SECRET_FILES or \
-        base.endswith((".pass", ".env", ".key", ".cred", ".psk", ".url")) or base == ".env"
+    return any(p in CFGBAK_SECRET_DIRS for p in rel_parts) or fn in CFGBAK_SECRET_FILES or \
+        base in CFGBAK_SECRET_FILES or fn.endswith(ext) or base.endswith(ext) or base == ".env"
 
 
 def _no_password_login(u: str) -> str:
@@ -19580,7 +19628,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         found[key] = {"cat": cat, "path": key, "size": st.st_size, "mode": st.st_mode & 0o7777,
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
-    skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run"}   # (run: private settings for one command)
+    skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
+                 "modules"}   # (add-on files: checked by their own fingerprints, never restored from an archive)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())
@@ -29113,8 +29162,8 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
     lines = ["# Speed limits & run conditions — generated by backupmanager (≡ Actions → Limits & Conditions).",
              "type log_line >/dev/null 2>&1 || log_line() { echo \"$(date): $*\"; }",
              'if [[ "${BM_MANUAL:-0}" != 1 ]]; then   # Backup Now in the app ignores these rules']
-    if lim.get("window"):
-        a, b = (int(x) for x in lim["window"].split("-"))
+    a, b = (int(x) for x in lim["window"].split("-")) if lim.get("window") else (0, 0)
+    if lim.get("window") and a != b:   # (9-9 — saved before the form refused it, or imported: no window, not "never")
         lines += [f"    H=$((10#$(date +%H)))",
                   f"    if {{ (( {a} <= {b} )) && ! (( H >= {a} && H < {b} )); }} || {{ (( {a} > {b} )) && ! (( H >= {a} || H < {b} )); }}; then",
                   f"        log_line \"SKIPPED: outside the allowed hours ({a:02d}:00–{b:02d}:00).\"; exit 0",
@@ -38261,8 +38310,7 @@ def import_job_bundle(state: dict, bundle: dict) -> tuple[str, dict, list[str]]:
         if job.get("trigger") != "manual":
             notes.append("It runs by hand until you give it a schedule (its editor) — nothing runs on its own yet.")
         job["trigger"] = "manual"
-        if isinstance(job.get("dests"), list):
-            set_sync_dests(job, [str(d) for d in job["dests"]])
+        set_sync_dests(job, sync_dests(job))   # (its own list only while it matches its dest — never a stale one)
         state.setdefault("syncs", []).append(job)
     else:
         names = {j["name"] for k, j in all_jobs(state) if k in ("restic", "borg", "kopia", "tar")}

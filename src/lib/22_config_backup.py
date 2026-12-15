@@ -744,9 +744,10 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
     """A file in your settings folder that holds a password, key, webhook or token — filed under 🔒 passwords in
     config backups (so leaving passwords out really leaves them out), wherever it sits (the trash of deleted jobs too),
     and any copy of one."""
+    ext = (".pass", ".env", ".key", ".cred", ".psk", ".url")
     base = secret_base_name(fn)
-    return any(p in CFGBAK_SECRET_DIRS for p in rel_parts) or base in CFGBAK_SECRET_FILES or \
-        base.endswith((".pass", ".env", ".key", ".cred", ".psk", ".url")) or base == ".env"
+    return any(p in CFGBAK_SECRET_DIRS for p in rel_parts) or fn in CFGBAK_SECRET_FILES or \
+        base in CFGBAK_SECRET_FILES or fn.endswith(ext) or base.endswith(ext) or base == ".env"
 
 
 def _no_password_login(u: str) -> str:
@@ -855,7 +856,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         found[key] = {"cat": cat, "path": key, "size": st.st_size, "mode": st.st_mode & 0o7777,
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
-    skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run"}   # (run: private settings for one command)
+    skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
+                 "modules"}   # (add-on files: checked by their own fingerprints, never restored from an archive)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())

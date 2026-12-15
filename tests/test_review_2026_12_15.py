@@ -425,3 +425,47 @@ def test_tidy_leftovers(tmp_path, monkeypatch):
     BM.tidy_leftovers()
     assert len(list(BM.COPY_LOGS_DIR.glob("copy-*.log"))) == 20
     assert len(list(tmp_path.glob("backupmanager.py.bak-*"))) == 3
+
+
+def test_round5_cycle1_fixes(tmp_path, monkeypatch):
+    """Cycle 1 of round 5: /root is root's own (a native Backrest keeps its rclone.conf there); job "home" never
+    takes "home-2024"'s logs; a dated .pass is still a secret; a saved 9-9 window is no window; the undo puts back the
+    stack folder's own owner; the tidy-up never touches a log of your own; an imported sync's stale list is ignored."""
+    real_stat = os.stat
+
+    def stat(p, *a, **k):
+        if str(p).startswith("/root/"):
+            raise PermissionError(13, "denied")
+        return real_stat(p, *a, **k)
+    monkeypatch.setattr(BM.os, "stat", stat)
+    assert BM.root_may_read("/root/.config/rclone/rclone.conf") is True
+    monkeypatch.undo()
+    d = tmp_path / "logs"
+    d.mkdir()
+    mine = d / "home-2026-12-15_10-00-00.log"
+    other = d / "home-2024-2026-12-15_10-00-00.log"
+    for p in (mine, other):
+        p.write_text("x")
+        os.utime(p, (1_000_000_000, 1_000_000_000))
+    subprocess.run(["bash", "-c", BM.LOG_TIDY_BASH + f'\nbm_log_tidy "{d}" "home-{BM.LOG_DATE_GLOB}.log"'])
+    assert not mine.exists() and other.exists()
+    assert BM.cfgbak_is_secret((), "home.2026-12-15.pass") and BM.cfgbak_is_secret((), "x.pass")
+    assert "SKIPPED: outside the allowed hours" not in BM.limits_script("restic", {"window": "9-9"}, {"name": "j"})
+    assert "SKIPPED: outside the allowed hours" in BM.limits_script("restic", {"window": "9-17"}, {"name": "j"})
+    cc = _cc()
+    top = tmp_path / "stack"
+    top.mkdir()
+    undo = cc.podman_undo_script([("0:0", str(top))], 1000, 1000, [str(top)])
+    r = subprocess.run(["sh", "-c", undo.replace("chown -h", "echo CHOWN")], capture_output=True, text=True)
+    assert "CHOWN 0:0" in r.stdout and r.returncode == 0, r.stdout
+    BM.SYNC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    own = BM.SYNC_LOGS_DIR / "my-notes.log"
+    own.write_text("mine")
+    os.utime(own, (1_000_000_000, 1_000_000_000))
+    BM.tidy_leftovers()
+    assert own.exists()
+    st = {"syncs": [], "restic_jobs": [], "backup_jobs": []}
+    b = {"backupmanager_job": 1, "kind": "sync", "job": {"id": "s", "label": "s", "source": "/a", "dest": "/new",
+                                                       "dests": ["/old"], "mode": "oneway", "trigger": "manual"}}
+    _k, job, _n = BM.import_job_bundle(st, b)
+    assert BM.sync_dests(job) == ["/new"]

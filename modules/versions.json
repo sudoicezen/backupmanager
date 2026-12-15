@@ -2,9 +2,9 @@
  "_about": "Each add-on's version (bump it when its file changes \u2014 tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
  "modules": {
   "container_common": {
-   "version": 5,
+   "version": 6,
    "core_min": "2026.12.10.254",
-   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes."
+   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too."
   },
   "docker": {
    "version": 1,
@@ -37,9 +37,9 @@
    "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\"."
   },
   "backrestimport": {
-   "version": 3,
+   "version": 4,
    "core_min": "2026.12.10.254",
-   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder \u2014 it backed up the outer mount's empty mountpoint folder before; a plan path of / works."
+   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder \u2014 it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/\u2026) is read for the check through sudo \u2014 never an empty one."
   },
   "disktools": {
    "version": 3,

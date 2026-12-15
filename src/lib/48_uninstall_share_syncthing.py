@@ -239,8 +239,7 @@ def import_job_bundle(state: dict, bundle: dict) -> tuple[str, dict, list[str]]:
         if job.get("trigger") != "manual":
             notes.append("It runs by hand until you give it a schedule (its editor) — nothing runs on its own yet.")
         job["trigger"] = "manual"
-        if isinstance(job.get("dests"), list):
-            set_sync_dests(job, [str(d) for d in job["dests"]])
+        set_sync_dests(job, sync_dests(job))   # (its own list only while it matches its dest — never a stale one)
         state.setdefault("syncs", []).append(job)
     else:
         names = {j["name"] for k, j in all_jobs(state) if k in ("restic", "borg", "kopia", "tar")}

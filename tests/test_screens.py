@@ -5927,14 +5927,16 @@ def test_two_way_baseline_keeps_the_older_copy(tmp_path):
     stub = """rclone() { [[ "$3" == nomove: ]] && echo '"Copy": false, "Move": false,' || echo '"Move": true,'; }\n"""
     run = lambda *a: subprocess.run(["bash", "-c", stub + 'BISYNC_STATE_DIR=/state; PAIR_HASH=abcdef0123456789\n' + fn +
                                      '\nbm_kept_dir "$@"', "x", *a], capture_output=True, text=True).stdout
-    assert run("/home/a/Documents", "1", "T") == "/state/kept/abcdef012345-path1/T"
+    # (a local side with no writable place beside it on the same disk: nothing kept — never the job's state folder in
+    # your home, review of 2026-12-15 KI2)
+    assert run("/home/a/Documents", "1", "T") == ""
     assert run("hub:my-folders/Documents", "2", "T") == "hub:my-folders/.backupmanager-kept/Documents/T"
     assert run("hub:Docs/x", "2", "T") == "hub:Docs/.backupmanager-kept/x/T" and run("hub:", "2", "T") == ""
     assert run("gdrive:Documents", "2", "T") == "gdrive:.backupmanager-kept/Documents/T"   # (top folders keep theirs)
     assert "running the baseline without it" in sh                   # (a kept folder that can't be made: without)
     assert run("nas:/srv/x", "2", "T") == "nas:/srv/.backupmanager-kept/x/T"          # (review: stays absolute)
     assert run("nomove:Docs/x", "2", "T") == ""        # (storage that can't move files on its own: none kept there)
-    assert 'mkdir -p -m 700 "$BISYNC_STATE_DIR/kept"' in sh and '--exclude ".backupmanager-kept/**"' in sh
+    assert '--exclude ".backupmanager-kept/**"' in sh
     rclone = shutil.which("rclone")
     if not rclone or "--backup-dir1" not in subprocess.run([rclone, "bisync", "--help"], capture_output=True,
                                                           text=True).stdout:
@@ -6931,7 +6933,7 @@ def test_data_safety_backrest_net_mounts_and_borg_names():
         "bm_net_mounts" in inspect.getsource(BM)
     body = BM._borg_script_body({"name": "b", "source": "/s", "repo": "/r",
                                  "excludes": "build, *.tmp, a/b, re:\\.bak$, sh:**/cache"})
-    assert '--exclude "*/build"' in body and '--exclude "*.tmp"' in body and '--exclude "a/b"' in body
+    assert '--exclude "*/build"' in body and '--exclude "*.tmp"' in body and '--exclude "*/a/b"' in body
     assert '"*/re:' not in body and '--exclude "re:' in body and '--exclude "sh:**/cache"' in body   # (kept as written)
 
 

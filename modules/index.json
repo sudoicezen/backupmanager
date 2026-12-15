@@ -4,17 +4,17 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 3,
-   "sha256": "1f382c374c0a04b07c72dfc77d581845bbe68463643b1462558d70ed754cf518",
+   "version": 4,
+   "sha256": "a6d65f073dc1fa683b0054e604ae05df8177b7ac18ae5f8dec899d8f6e0ee790",
    "core_min": "2026.12.10.254",
-   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works."
+   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/…) is read for the check through sudo — never an empty one."
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 5,
-   "sha256": "aa4f45ef0439cab10c66e06ce761c2d9363d7fdbf1f1e7523e44a056795f9532",
+   "version": 6,
+   "sha256": "6cd407cc754a15c41255a2f78df7e0ebbe8fd9427364ce032004fb6c0915560e",
    "core_min": "2026.12.10.254",
-   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes."
+   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too."
   },
   "disktools.py": {
    "id": "disktools",

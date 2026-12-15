@@ -124,8 +124,15 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
 }
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
 bm_last2() {   # bm_last2 TAG → this computer's two newest snapshots of the tag (older first), whatever folders each had
-    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -c 'import json, sys
-s = sorted(json.load(sys.stdin) or [], key=lambda x: x.get("time", ""))
+    # (by the moment each was made — compared as times, not text: an autumn clock change would misorder text)
+    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -c 'import json, re, sys
+from datetime import datetime
+def when(x):
+    try:
+        return datetime.strptime(re.sub(r"\.\d+", "", x.get("time", "")), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except ValueError:
+        return 0
+s = sorted(json.load(sys.stdin) or [], key=when)
 print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
 }
 bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+; older restic took -1 but then
@@ -543,9 +550,9 @@ if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/d
 fi
 
 {LOG_TIDY_BASH}
-bm_log_tidy "$LOG_DIR" "{slug}-[0-9][0-9][0-9][0-9]-*.log"   # (its logs: 60 days, and the newest 200 at most)
-bm_log_tidy "$LOG_DIR" "check-{job_stem("restic", job)}-[0-9][0-9][0-9][0-9]-*.log"   # (its checks and restore drills too)
-bm_log_tidy "$LOG_DIR" "drill-{job_stem("restic", job)}-[0-9][0-9][0-9][0-9]-*.log"
+bm_log_tidy "$LOG_DIR" "{slug}-{LOG_DATE_GLOB}.log"   # (its logs: 60 days, and the newest 200 at most)
+bm_log_tidy "$LOG_DIR" "check-{job_stem("restic", job)}-{LOG_DATE_GLOB}.log"   # (its checks and restore drills too)
+bm_log_tidy "$LOG_DIR" "drill-{job_stem("restic", job)}-{LOG_DATE_GLOB}.log"
 
 IDX=$(( ${{REPO_INDEX:-1}} - 1 ))
 if (( IDX < 0 || IDX >= ${{#REPOS[@]}} )); then

@@ -44,6 +44,8 @@ bm_log_cap() {   # bm_log_cap DIR PATTERN MB — the oldest go until all of them
         while read -r _ s f; do (( tot <= max )) && break; rm -f -- "$f"; tot=$(( tot - s )); done
     return 0
 }'''
+# a run log's name: <name>-YYYY-MM-DD_HH-MM-SS.log — matched whole, so job "home" never takes "home-2024"'s logs
+LOG_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
 SYNC_DAY_LOG_MB = 20     # a sync day log past this: only one line per run from then on (that day)
 
 
@@ -1345,7 +1347,7 @@ sync_worker() {
                         log_msg "Every file changed on one side ($( (( ALLOWED == 1 )) && echo "approved" || echo "a small folder - $NF file(s)")) - applying it (--force); what's overwritten is kept in ${KD1:-} ${KD2:-}"
                         bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPA[@]}" --log-file="$RUN_LOG"
                         EXIT_CODE=$?
-                        (( ALLOWED == 1 || EXIT_CODE != 0 )) || send_sync_warning "Every file changed in a small synced folder" "Every file changed on one side of $SOURCE <-> $DEST ($NF file(s)) and was copied across. If that wasn't you, the copies from before are in ${KD1:-}${KD2:+ $KD2} for $KEEP_DAYS days."
+                        (( ALLOWED == 1 || EXIT_CODE != 0 )) || send_sync_warning "Every file changed in a small synced folder" "Every file changed on one side of $SOURCE <-> $DEST ($NF file(s)) and was copied across. If that wasn't you, the copies from before are in ${KD1:-}${KD2:+ $KD2} $( (( KEEP_DAYS > 0 )) && echo "for $KEEP_DAYS days" || echo "until the next run")."
                     else
                         hold "allchanged" "Every file changed on one side since the last run - rclone's two-way sync stops instead of copying that across (it can mean ransomware). Nothing was changed. Check the files; if the change is right, approve it once in backupmanager (what's overwritten is kept aside)."
                     fi
@@ -1780,6 +1782,28 @@ def root_safe_dir(d: str) -> bool:
         return True
     except OSError:
         return False
+
+
+def root_safe_dir_as_root(d: str) -> bool:
+    """root_safe_dir as root sees it — for a folder your user can't open (root's own, /root/…): every folder from it
+    up to / belongs to root, isn't writable by others, and isn't a link. Needs cached sudo; anything unknown = no."""
+    if root_safe_dir(d):
+        return True
+    r = subprocess.run(["sudo", "-n", "realpath", "-e", "--", d], capture_output=True, text=True)
+    p = r.stdout.strip()
+    if r.returncode != 0 or not p.startswith("/"):
+        return False
+    parts = [str(q) for q in (Path(p), *Path(p).parents)]
+    r = subprocess.run(["sudo", "-n", "stat", "-c", "%u %a", "--", *parts], capture_output=True, text=True)
+    lines = r.stdout.split("\n")
+    if r.returncode != 0 or len([x for x in lines if x.strip()]) != len(parts):
+        return False
+    for ln in lines:
+        if ln.strip():
+            uid, mode = ln.split()
+            if uid != "0" or int(mode, 8) & 0o022:
+                return False
+    return True
 
 
 def rclone_bin_version(path: str) -> tuple[int, ...] | None:
@@ -3218,7 +3242,7 @@ def sync_kept_locations(job: dict) -> list[str]:
     return out
 
 
-KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}$")
+KEPT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_\d{6}(-[0-9a-f]{6})?$")   # (two-way: "-<job>" since 2026-12-15)
 
 
 def sync_kept_folders(job: dict) -> list[dict]:

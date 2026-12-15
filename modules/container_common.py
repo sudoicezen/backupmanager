@@ -593,7 +593,10 @@ def podman_undo_script(owners: list[tuple[str, str]], uid: int, gid: int, tops: 
     if tops:
         pats = " | ".join(shlex.quote(os.path.realpath(t).rstrip("/")) + "|" + shlex.quote(os.path.realpath(t).rstrip("/") + "/") + "*"
                           for t in tops)
-        lines.append(f'inside() {{ case "$(realpath -m -- "$(dirname -- "$1")")" in {pats}) return 0 ;; esac; return 1; }}')
+        tops_exact = " | ".join(shlex.quote(os.path.realpath(t).rstrip("/")) for t in tops)
+        # (a stack folder itself counts too — `find` lists it first; its own owner must come back)
+        lines.append(f'inside() {{ case "$(realpath -m -- "$1")" in {tops_exact}) return 0 ;; esac; '
+                     f'case "$(realpath -m -- "$(dirname -- "$1")")" in {pats}) return 0 ;; esac; return 1; }}')
     for og, path in owners:
         if og != f"{uid}:{gid}":
             q = shlex.quote(path)

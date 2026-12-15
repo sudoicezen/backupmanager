@@ -296,10 +296,9 @@ def br_probe(view: dict, password: str) -> dict:
         rcf = view.get("rclone_conf", "")
         if rcf and not root_may_read(rcf):   # root uses a copy of its own, never a file your user can change
             tmp_conf = BR_SECRET_DIR / f".probe-{os.getpid()}.rclone.conf"
-            try:
-                data = Path(rcf).read_bytes()
-            except OSError:
-                data = b""
+            data = read_bytes_maybe_root(rcf)
+            if data is None:   # (never an empty config: the probe would say "no such remote" for the wrong reason)
+                return {"error": f"couldn't read {rcf} (root's copy of it can't be made)"}
             subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
             _sudo_install_bytes(data, tmp_conf, 0o600)
             rcf = str(tmp_conf)

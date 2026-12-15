@@ -521,6 +521,18 @@ def run_health_alerts() -> int:
         text, nbad = monthly_report(state)
         send_notifications(state, f"🗓 Monthly backup report — {host}, {time.strftime('%B %Y')}" +
                            (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Monthly report")
+    # 📏 last: the alerts above never wait for it (it can take a while), and it writes only its own file —
+    # never the settings you may be changing in the app meanwhile
+    try:
+        if refresh_sizes(state):
+            save_measured(state)
+    except Exception as e:  # noqa: BLE001
+        print(f"size check: {e}", file=sys.stderr)
+    try:
+        limit_alerts(state)
+        save_measured(state, alerted_only=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"storage limits: {e}", file=sys.stderr)
     return 0
 
 

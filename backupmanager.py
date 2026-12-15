@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.248"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.249"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -5584,6 +5584,7 @@ def load_state() -> dict:
                 if "mode" not in s:
                     s["mode"] = "oneway"
             normalize_sync_jobs(data)
+            merge_measured(data)
             if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
                 with contextlib.suppress(OSError):
                     save_state(data)
@@ -5600,6 +5601,53 @@ def load_state() -> dict:
     if not list(CONFIG_DIR.glob("state.corrupt-*.json")) and not job_scripts_on_disk():
         fresh["settings_format"] = SETTINGS_FORMAT
     return _remember_state(fresh)
+
+
+# What the daily health check measures goes into a file of its own (the review of .249): the check runs for a while,
+# and saving the whole settings file from its copy would undo a job you added meanwhile — and the app's next save
+# would undo the check's sizes. Each writes only its own; loading takes the newest of each.
+MEASURED_FILE = CONFIG_DIR / "measured.json"
+MEASURED_KEYS = ("repo_sizes", "src_sizes")
+
+
+def _read_measured() -> dict:
+    try:
+        d = json.loads(MEASURED_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def merge_measured(state: dict) -> None:
+    """The daily check's measurements into the settings just loaded: per job, the newer one wins."""
+    m = _read_measured()
+    if not m:
+        return
+    for key in MEASURED_KEYS:
+        for k, e in (m.get(key) or {}).items():
+            mine = state.setdefault(key, {})
+            if isinstance(e, dict) and float(e.get("time") or 0) > float((mine.get(k) or {}).get("time") or 0):
+                mine[k] = e
+    if "limit_alerted" in m:                  # (only the daily check sends these)
+        state["limit_alerted"] = dict(m.get("limit_alerted") or {})
+
+
+def save_measured(state: dict, alerted_only: bool = False) -> None:
+    """The daily check's measurements and storage-limit alert steps — never the rest of the settings."""
+    private_config_dir()
+    m = _read_measured()
+    if not alerted_only:
+        for key in MEASURED_KEYS:
+            m[key] = state.get(key) or {}
+    m["limit_alerted"] = state.get("limit_alerted") or {}
+    fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".measured-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(m, indent=1))
+        os.replace(tmp, MEASURED_FILE)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def save_state(state: dict) -> None:
@@ -26419,9 +26467,18 @@ def _free_bytes(dest: str) -> int | None:
 PAY_PER_USE_TYPES = {"b2", "s3", "azureblob", "gcs", "swift", "oos", "storj", "qingstor", "cloudinary"}
 
 
-def dest_space(dest: str) -> tuple[int | None, int | None]:
+def dest_space(dest: str, state: dict | None = None) -> tuple[int | None, int | None]:
     """(free, total) bytes where a destination lives — a local disk, or a remote whose provider reports it
-    (rclone about). (None, None) when it can't be known (most per-use storage)."""
+    (rclone about), or under the limit you set for it (state given; the smaller of the two counts). (None, None) when
+    it can't be known (most per-use storage without a limit)."""
+    lim = limit_space(state, dest) if state else None
+    rep = _dest_space_reported(dest)
+    if lim and (rep[0] is None or lim[0] < rep[0]):
+        return lim
+    return rep
+
+
+def _dest_space_reported(dest: str) -> tuple[int | None, int | None]:
     d = os.path.expanduser(dest or "")
     if d.startswith("/"):
         for q in [Path(d), *Path(d).parents]:
@@ -26658,6 +26715,231 @@ def forecast_text(rows: list[dict]) -> str:
     return "\n".join(lines) or "No destination with enough size history yet (sizes are measured after backups)."
 
 
+# ----- 📐 your own storage limits (the owner, 2026-12-14): pay-per-use storage (Backblaze B2, S3, Wasabi…) has no
+# size of its own to report, so the space left there = the limit you set − what your backups there measure. A warning,
+# never a stop: only the provider's own caps (B2: Caps & Alerts) stop a bill.
+def dest_place(dest: str) -> str | None:
+    """The storage a destination lives in, as one key for a limit: b2:<bucket>, s3:<host>/<bucket>, rclone:<remote>,
+    sftp:<host>… — None for a local folder (its disk's real free space is known). Never a login or password."""
+    d = (dest or "").strip()
+    if not d or d.startswith(("/", "~")):
+        return None
+    m = re.match(r"^rclone:([^:/]+):", d)
+    if m:       # (remote,key=VALUE:path — the part after "," can be a secret: never kept)
+        return f"rclone:{m.group(1).split(',', 1)[0]}"
+    m = re.match(r"^(b2|azure|gs|swift):([^:/]+)", d)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    m = re.match(r"^s3:(?:https?://)?([^/]+)/([^/]+)", d)
+    if m:
+        return f"s3:{m.group(1)}/{m.group(2)}"
+    m = re.match(r"^(sftp|rest):(?://)?(?:https?://)?(?:[^@/]*@)?([^:/]+)", d)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    m = re.match(r"^ssh://(?:[^@/]*@)?([^/:]+)", d) or re.match(r"^[^/:@]*@([^/:]+):", d)
+    if m:
+        return f"ssh:{m.group(1)}"
+    m = re.match(r"^([A-Za-z0-9_.+-]+):", d)      # (a bare rclone remote: remote:path)
+    return f"rclone:{m.group(1)}" if m else None
+
+
+def _backup_dests(kind: str, job: dict) -> list[str]:
+    return [d.get("uri", "") for d in br_dests(job)] if kind == "backrest" else \
+        [r["repo"] for r in restic_repos(job) if not r.get("disabled")]
+
+
+BACKUP_KINDS = ("restic", "borg", "kopia", "tar", "backrest")
+
+
+def backup_places(state: dict) -> dict[str, list[str]]:
+    """Every storage place your backups use → the jobs in it."""
+    out: dict[str, list[str]] = {}
+    for kind, job in all_jobs(state):
+        if kind in BACKUP_KINDS:
+            for d in _backup_dests(kind, job):
+                k = dest_place(d)
+                if k and (job.get("plan_id") or job["name"]) not in out.setdefault(k, []):
+                    out[k].append(job.get("plan_id") or job["name"])
+    return out
+
+
+def place_usage(state: dict, key: str) -> dict:
+    """What your backups in one place measure: {used, rate (bytes/day, all of them together), jobs, unmeasured}.
+    (A job's size is its repository's as last measured — about the same at each of its destinations.)"""
+    sizes = state.get("repo_sizes") or {}
+    out = {"used": 0, "rate": 0.0, "jobs": [], "unmeasured": []}
+    per_repo: dict[str, tuple[int, float]] = {}   # (each repository once: plans sharing one count it once; a job with
+    for kind, job in all_jobs(state):             # two repositories there counts both)
+        if kind not in BACKUP_KINDS:
+            continue
+        here = [d for d in _backup_dests(kind, job) if dest_place(d) == key]
+        if not here:
+            continue
+        name = job.get("plan_id") or job["name"]
+        e = sizes.get(f"{kind}:{job['name']}") or {}
+        out["jobs"].append(name)
+        if not e.get("bytes"):
+            out["unmeasured"].append(name)
+            continue
+        rate = max(0.0, _growth_per_day(e.get("history")) or 0.0)
+        for d in here:
+            b, r = per_repo.get(d.rstrip("/"), (0, 0.0))
+            per_repo[d.rstrip("/")] = (max(b, int(e["bytes"])), max(r, rate))
+    out["used"] = sum(b for b, _r in per_repo.values())
+    out["rate"] = sum(r for _b, r in per_repo.values())
+    return out
+
+
+def limit_space(state: dict | None, dest: str) -> tuple[int, int] | None:
+    """(free, limit) under the limit you set for the place a destination is in; None without one."""
+    key = dest_place(dest)
+    lim = ((state or {}).get("dest_limits") or {}).get(key) if key else None
+    if not lim:
+        return None
+    return int(lim) - place_usage(state, key)["used"], int(lim)
+
+
+def limit_rows(state: dict) -> list[dict]:
+    out = []
+    for key, lim in sorted((state.get("dest_limits") or {}).items()):
+        if not lim:
+            continue
+        u = place_usage(state, key)
+        free = int(lim) - u["used"]
+        out.append({"place": key, "limit": int(lim), **u, "free": free, "pct": u["used"] / int(lim) * 100,
+                    "days": (free / u["rate"]) if (u["rate"] > 0 and free > 0) else None})
+    return out
+
+
+def limit_level(r: dict) -> int:
+    """0 fine, 1 full within 3 weeks, 2 at 90 % or more, 3 over the limit."""
+    return 3 if r["pct"] >= 100 else 2 if r["pct"] >= 90 else 1 if (r["days"] is not None and r["days"] < 21) else 0
+
+
+def limit_text(rows: list[dict]) -> str:
+    lines = []
+    for r in rows:
+        flag = ("❌", "⚠️", "⚠️", "✅")[3 - limit_level(r)]
+        line = (f"{flag} {r['place']}: {size_dec(r['used'])} of your {size_dec(r['limit'])} limit "
+                f"({r['pct']:.0f} %)")
+        if r["pct"] >= 100:
+            line += f" — {size_dec(-r['free'])} over"
+        elif r["days"] is not None:
+            line += f" — full in about {int(r['days'])} days (growing {size_dec(r['rate'])}/day)"
+        line += f"\n     {len(r['jobs'])} backup(s) there: {', '.join(r['jobs'])}"
+        if r["unmeasured"]:
+            line += (f"\n     not measured yet: {', '.join(r['unmeasured'])} (restic and Kopia are measured daily; "
+                     "Borg and root's plans with 📏 Measure Sizes on their page)")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def size_dec(n: int | float) -> str:
+    """A size in 1000-based units, the way storage providers count and bill (1 TB = 10¹² bytes): a limit typed as
+    "2 TB" is shown as 2 TB — never as 1.8 TB (1024-based), which saved again would shrink it."""
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1000:
+            return f"{n:.4g} {unit}"
+        n /= 1000
+    return f"{n:.4g} PB"
+
+
+def parse_size_bytes(text: str) -> int | None:
+    """'2 TB', '500GB', '1.5 TiB', '800 G' → bytes (TB/GB = 1000-based, as storage providers count; TiB/GiB =
+    1024-based). None when it isn't a size."""
+    m = re.match(r"^\s*(\d+(?:[.,]\d+)?)\s*([kmgtp]?)(i?)b?\s*$", (text or "").strip(), re.I)
+    if not m:
+        return None
+    n = float(m.group(1).replace(",", "."))
+    p = "kmgtp".find(m.group(2).lower()) + 1 if m.group(2) else 0
+    return int(n * ((1024 if m.group(3) else 1000) ** p)) or None
+
+
+def src_size_text(state: dict) -> str:
+    """What each backup copies, as last measured on this computer (sources, not the repository)."""
+    src = state.get("src_sizes") or {}
+    sizes = state.get("repo_sizes") or {}
+    lines = []
+    for kind, job in all_jobs(state):
+        if kind not in BACKUP_KINDS:
+            continue
+        key = f"{kind}:{job['name']}"
+        s, r = src.get(key) or {}, sizes.get(key) or {}
+        if not s.get("bytes") and not r.get("bytes"):
+            continue
+        lines.append(f"• {job.get('plan_id') or job['name']}: "
+                     + (f"copies {'at least ' if s.get('partial') else ''}{human_size(s['bytes'])} in "
+                        f"{s.get('files', 0):,} files" if s.get("bytes") else "its folders not measured yet")
+                     + (f" → its backup holds {human_size(r['bytes'])} (all versions, compressed)" if r.get("bytes")
+                        else ""))
+    return "\n".join(lines)
+
+
+SIZE_MAX_AGE = 20 * 3600
+
+
+def refresh_sizes(state: dict, budget: float = 1200.0) -> int:
+    """The daily look (in the health check, as you): sizes older than ~a day measured again — your own restic and
+    Kopia repositories (a read of their index; on B2 a few cheap API calls, never a bucket listing), tar archives in a
+    local folder, and the folders each backup copies (≤ 30 s each). Root's plans and Borg (it would hold a lock a
+    running backup waits for) only when you press 📏. Returns how many were measured."""
+    t0, n, now = time.monotonic(), 0, time.time()
+    sizes, srcs = state.setdefault("repo_sizes", {}), state.setdefault("src_sizes", {})
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "kopia", "tar") or time.monotonic() - t0 > budget:
+            continue
+        key = f"{kind}:{job['name']}"
+        if now - float((sizes.get(key) or {}).get("time") or 0) < SIZE_MAX_AGE:
+            continue
+        repos = restic_repos(job)
+        if not repos or (kind == "tar" and not repos[0]["repo"].startswith("/")):
+            continue
+        if kind in ("restic", "kopia") and not os.access(repos[0].get("password_file") or "", os.R_OK):
+            continue    # (a root job's password: not yours to read)
+        left = budget - (time.monotonic() - t0)
+        if left < 30:
+            break
+        size = measure_repo_size(kind, job, timeout=int(min(300, left)))   # (one stuck remote never holds the rest)
+        if size:
+            record_repo_size(state, key, size)
+            n += 1
+    for kind, job in all_jobs(state):
+        if kind not in BACKUP_KINDS or kind == "backrest" or time.monotonic() - t0 > budget:
+            continue
+        key = f"{kind}:{job['name']}"
+        if now - float((srcs.get(key) or {}).get("time") or 0) < SIZE_MAX_AGE:
+            continue
+        paths = [p for p in job_sources(job) if p.startswith("/")]
+        if paths:
+            m = measure_tree(paths, [], budget=30.0)
+            srcs[key] = {"bytes": m["bytes"], "files": m["files"], "partial": m["partial"], "time": now}
+            n += 1
+    return n
+
+
+def limit_alerts(state: dict) -> None:
+    """Told once per step (near full in 3 weeks → 90 % → over), again only after it went back down."""
+    told = state.setdefault("limit_alerted", {})
+    host = socket.gethostname()
+    for r in limit_rows(state):
+        lv = limit_level(r)
+        if lv > int(told.get(r["place"], 0)):
+            errs = send_notifications(state, ("❌ Over your storage limit" if lv == 3 else "⚠️ Near your storage limit")
+                               + f" — {r['place']} ({host})",
+                               limit_text([r]) + "\n\nThis is the limit you set in backupmanager (🛟 Recovery "
+                               "Scorecard › 💾 When Do the Destinations Fill Up?). Backups keep running: raise the "
+                               "limit, keep fewer old versions, or move a backup elsewhere.",
+                               ok=False, source="Storage limit")
+            if [e for e in errs or [] if not str(e).startswith("desktop:")]:
+                continue        # (not sent — the network down after a boot: tried again tomorrow)
+            told[r["place"]] = lv
+        elif lv == 0 and r["pct"] < 85:
+            told[r["place"]] = 0
+    for k in [k for k in told if k not in (state.get("dest_limits") or {})]:
+        told.pop(k)
+
+
 
 # =========================================================================================
 # --- 📋 ALL MY BACKUPS: every job of every kind in one table ---
@@ -26800,17 +27082,35 @@ def monthly_report(state: dict) -> tuple[str, int]:
         tips.append("💡 No restore drill this month — a drill proves the backups can actually be restored.")
     fc = [r for r in disk_forecast(state, remote=True) if r["days"] is not None or r["free"] is not None]
     fct = ("\n\n💾 Space at the destinations:\n" + forecast_text(fc)) if fc else ""
+    lr = limit_rows(state)
+    if lr:
+        fct += "\n\n📐 Your storage limits:\n" + limit_text(lr)
     return head + ("\n".join(lines) or "No backup jobs.") + fct + ("\n\n" + "\n".join(tips) if tips else ""), nbad
 
 
 # --- repository sizes ---
-def measure_repo_size(kind: str, job: dict) -> int | None:
+def _measure_env(r: dict) -> dict:
+    """What a repository needs to be reached without you: its own login file (B2 / S3 keys, a rest-server login) and
+    an encrypted rclone config's stored password — and never a password question (in a timer it would wait for ever)."""
+    env = {**os.environ, **read_env_file(r.get("env_file") or ""), "RCLONE_ASK_PASSWORD": "false"}
+    if not env.get("RCLONE_CONFIG_PASS"):
+        with contextlib.suppress(OSError):
+            pw = RCLONE_PASS_FILE.read_text().strip()
+            if pw:
+                env["RCLONE_CONFIG_PASS"] = pw
+    return env
+
+
+def measure_repo_size(kind: str, job: dict, timeout: int = 1800) -> int | None:
     try:
         if kind == "restic":
             r = restic_repos(job)[0]
-            out = subprocess.run(["restic", "stats", "--mode", "raw-data", "--json"], capture_output=True, text=True,
-                                 timeout=1800, env={**os.environ, "RESTIC_REPOSITORY": r["repo"],
-                                                    "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
+            # (--no-lock: it only reads — a lock held while it reads every snapshot could make a running backup's
+            # prune give up waiting)
+            out = subprocess.run(["restic", "--no-lock", "stats", "--mode", "raw-data", "--json"], capture_output=True,
+                                 text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                                 env={**_measure_env(r), "RESTIC_REPOSITORY": r["repo"],
+                                      "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
             return int(json.loads(out[out.index("{"):]).get("total_size"))
         if kind == "backrest":   # as root, with root's own copies and login file (nothing secret on the command line)
             br_ensure_root_files(job)
@@ -26833,10 +27133,10 @@ def measure_repo_size(kind: str, job: dict) -> int | None:
             return int(json.loads(out).get("bytes"))
         if kind == "kopia":
             r = restic_repos(job)[0]
-            env = {**os.environ, "KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])),
+            env = {**_measure_env(r), "KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])),
                    "KOPIA_PASSWORD": Path(r["password_file"]).read_text().strip(), "KOPIA_CHECK_FOR_UPDATES": "false"}
-            out = subprocess.run(["kopia", "content", "stats", "--raw"], capture_output=True, text=True, timeout=1800,
-                                 env=env).stdout
+            out = subprocess.run(["kopia", "content", "stats", "--raw"], capture_output=True, text=True,
+                                 timeout=timeout, env=env, stdin=subprocess.DEVNULL).stdout
             m = re.search(r"Total Packed:\s*(\d+)", out) or re.search(r"Total Bytes:\s*(\d+)", out)
             return int(m.group(1)) if m else None
     except Exception:
@@ -26864,9 +27164,10 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.service").write_text(
         f"[Unit]\nDescription=backupmanager: overdue-backup alerts and weekly digest\n\n"
-        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n")
+        f"[Service]\nType=oneshot\nTimeoutStartSec=2h\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n")
     timer = SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.timer"
-    if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly") or cfg.get("prometheus"):
+    if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly") or cfg.get("prometheus") or \
+            any((state.get("dest_limits") or {}).values()):
         timer.write_text("[Unit]\nDescription=Daily backupmanager health check\n\n[Timer]\nOnCalendar=*-*-* 09:07:00\n"
                          "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
         run_systemctl_user("daemon-reload")
@@ -27971,6 +28272,18 @@ def run_health_alerts() -> int:
         text, nbad = monthly_report(state)
         send_notifications(state, f"🗓 Monthly backup report — {host}, {time.strftime('%B %Y')}" +
                            (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Monthly report")
+    # 📏 last: the alerts above never wait for it (it can take a while), and it writes only its own file —
+    # never the settings you may be changing in the app meanwhile
+    try:
+        if refresh_sizes(state):
+            save_measured(state)
+    except Exception as e:  # noqa: BLE001
+        print(f"size check: {e}", file=sys.stderr)
+    try:
+        limit_alerts(state)
+        save_measured(state, alerted_only=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"storage limits: {e}", file=sys.stderr)
     return 0
 
 
@@ -48451,13 +48764,16 @@ class BackupManagerApp(App):
         def work() -> None:
             try:
                 m = measure_tree(srcs, skip)
+                if kind != "sync" and job.get("name"):     # (the forecast window shows what each backup copies)
+                    self.state.setdefault("src_sizes", {})[f"{kind}:{job['name']}"] = {
+                        "bytes": m["bytes"], "files": m["files"], "partial": m["partial"], "time": time.time()}
                 dests = []
                 for p in places:
                     bare = p.removeprefix("rclone:")
                     if dest_not_mounted(p):
                         dests.append((p, None, None, "unmounted"))
                         continue
-                    free, total = dest_space(p)
+                    free, total = dest_space(p, self.state)
                     dests.append((p, free, total, remote_type(bare) if is_rclone_remote(bare) else ""))
                 # (a sync to a place that already holds earlier copies: those aren't copied again)
                 have = {p: b for p in places if kind == "sync" and (b := dest_existing_bytes(p))}
@@ -51379,6 +51695,78 @@ class BackupManagerApp(App):
                 {"kind": "input", "id": "mbps", "label": "Your download speed (Mbit/s):",
                  "value": str(self.state.get("dl_mbps") or 100)}], "Save", "success"), go)
         show()
+
+    def _space_window(self) -> None:
+        """💾 Space at the destinations, your storage limits, and what each backup copies."""
+        def w() -> None:
+            t = forecast_text(disk_forecast(self.state, remote=True))
+            lr = limit_rows(self.state)
+            if lr:
+                t += "\n\n📐 Your storage limits\n" + limit_text(lr)
+            st = src_size_text(self.state)
+            if st:
+                t += "\n\n📏 What each backup copies\n" + st
+            t += ("\n\nSizes are measured daily by the health check (when alerts or a limit are on), or now with 📏 "
+                  "Measure Sizes on a job page; a forecast needs a day or more of history. You're warned 3 weeks "
+                  "before a destination or a limit is full, and at 90 %.")
+            self.call_from_thread(self.set_status, "")
+            self.call_from_thread(self._menu_fns, "💾 Space at the destinations\n\n" + t, [
+                ("📐 Set a storage limit (Backblaze B2, S3, any cloud)…", self._limit_dialog),
+                ("✅ Done", lambda: None)])
+        self.set_status("💾 Checking free space (cloud remotes can take a moment)…")
+        self.run_worker(w, thread=True, group="forecast")
+
+    def _limit_dialog(self) -> None:
+        places = backup_places(self.state)
+        if not places:
+            self._result("📐 Storage limit", False, "None of your backups goes to cloud storage or another computer — "
+                         "a local disk's real free space is used already.")
+            return
+        lims = self.state.get("dest_limits") or {}
+        opts = [(f"{k}  ({', '.join(v)[:50]})" + (f" — limit {size_dec(lims[k])}" if lims.get(k) else ""), k)
+                for k, v in sorted(places.items())]
+
+        def fill(key: str) -> str:
+            return size_dec(lims[key]) if lims.get(key) else ""
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            key, txt = v["place"], v["limit"].strip()
+            new = dict(self.state.get("dest_limits") or {})
+            if txt:
+                new[key] = parse_size_bytes(txt)
+            else:
+                new.pop(key, None)
+            self.state["dest_limits"] = new
+            (self.state.get("limit_alerted") or {}).pop(key, None)    # (a new limit: told afresh)
+            save_state(self.state)
+            save_measured(self.state, alerted_only=True)
+            log_activity("Settings", f"Storage limit for {key}: {size_dec(new[key]) if new.get(key) else 'none'}")
+            ok, msg = install_health_timer(self.state)      # (the daily check that measures and warns)
+            u = place_usage(self.state, key)
+            self._result("📐 Storage limit", ok, (
+                f"{key}: limit {size_dec(new[key])} — your backups there measure {size_dec(u['used'])} now."
+                if new.get(key) else f"{key}: no limit.") + f"\n\n{msg}" +
+                ("\n\nNot measured yet: " + ", ".join(u["unmeasured"]) + " (measured daily, or 📏 now)."
+                 if new.get(key) and u["unmeasured"] else ""))
+
+        def validate(v: dict) -> str | None:
+            if v["limit"].strip() and not parse_size_bytes(v["limit"]):
+                return "Write a size like 2 TB, 500 GB or 1.5 TiB — or leave it empty for no limit."
+            return None
+        first = opts[0][1]
+        self.push_screen(FormModal("📐 Storage limit", [
+            {"kind": "note", "value": "Pay-per-use storage (Backblaze B2, S3, Wasabi…) has no size of its own, so "
+                                      "nothing can say it's filling up. Set the most you want to store there: the "
+                                      "space left is your limit minus what your backups there measure (all of them "
+                                      "together). You're warned 3 weeks before it's reached, at 90 % and when it's "
+                                      "over — backups keep running. To make the provider itself stop charging more, "
+                                      "set its own cap too (Backblaze: Caps & Alerts in its web console)."},
+            {"kind": "select", "id": "place", "label": "Where:", "options": opts, "value": first,
+             "fill": {k: {"limit": fill(k)} for _l, k in opts}},
+            {"kind": "input", "id": "limit", "label": "Limit (e.g. 2 TB, 500 GB — empty = no limit):",
+             "value": fill(first)}], "Save", "success", validate), go)
 
     def _emergency_kit(self) -> None:
         jobs = health_jobs(self.state)
@@ -60905,13 +61293,7 @@ class BackupManagerApp(App):
             self._fleet_refresh()
             return
         if bid == "btn-rec-forecast":
-            def w() -> None:
-                t = forecast_text(disk_forecast(self.state, remote=True))
-                self.call_from_thread(self._show_text, "💾 Space at the destinations", t + "\n\nSizes are measured "
-                                      "after backups (📏 Measure Sizes on a job page); the forecast needs a day or "
-                                      "more of history. Overdue-backup alerts also warn 3 weeks before one is full.")
-            self.set_status("💾 Checking free space (cloud remotes can take a moment)…")
-            self.run_worker(w, thread=True, group="forecast")
+            self._space_window()
             return
         if bid in ("btn-rec-sheet", "btn-act-sheet"):
             self._recovery_sheet_make()
@@ -62595,10 +62977,12 @@ class BackupManagerApp(App):
             {"kind": "checkbox", "id": "home_all", "label": f"🏠 My whole home folder ({home}) — caches and the "
                                                              "trash are skipped (recommended)",
              "value": prev.get("home_all", True)},
-            {"kind": "note", "value": "…or untick that and choose folders in it:"},
+            {"kind": "note", "value": "…or untick it and pick the folders you want from it:"},
             *[{"kind": "checkbox", "id": f"d_{n}", "label": f"   {n}", "value": prev.get(f"d_{n}", False)}
               for n in named],
-            {"kind": "input", "browse": "folder", "id": "more", "label": "Another folder too (optional):",
+            {"kind": "input", "browse": "folder", "id": "more",
+             "label": "You can also choose another folder here (📂 Browse) — it's added to what you picked above, or "
+                      "backed up on its own if you untick everything above (optional):",
              "value": prev.get("more", "")},
         ]
 

@@ -533,6 +533,78 @@
                  "value": str(self.state.get("dl_mbps") or 100)}], "Save", "success"), go)
         show()
 
+    def _space_window(self) -> None:
+        """💾 Space at the destinations, your storage limits, and what each backup copies."""
+        def w() -> None:
+            t = forecast_text(disk_forecast(self.state, remote=True))
+            lr = limit_rows(self.state)
+            if lr:
+                t += "\n\n📐 Your storage limits\n" + limit_text(lr)
+            st = src_size_text(self.state)
+            if st:
+                t += "\n\n📏 What each backup copies\n" + st
+            t += ("\n\nSizes are measured daily by the health check (when alerts or a limit are on), or now with 📏 "
+                  "Measure Sizes on a job page; a forecast needs a day or more of history. You're warned 3 weeks "
+                  "before a destination or a limit is full, and at 90 %.")
+            self.call_from_thread(self.set_status, "")
+            self.call_from_thread(self._menu_fns, "💾 Space at the destinations\n\n" + t, [
+                ("📐 Set a storage limit (Backblaze B2, S3, any cloud)…", self._limit_dialog),
+                ("✅ Done", lambda: None)])
+        self.set_status("💾 Checking free space (cloud remotes can take a moment)…")
+        self.run_worker(w, thread=True, group="forecast")
+
+    def _limit_dialog(self) -> None:
+        places = backup_places(self.state)
+        if not places:
+            self._result("📐 Storage limit", False, "None of your backups goes to cloud storage or another computer — "
+                         "a local disk's real free space is used already.")
+            return
+        lims = self.state.get("dest_limits") or {}
+        opts = [(f"{k}  ({', '.join(v)[:50]})" + (f" — limit {size_dec(lims[k])}" if lims.get(k) else ""), k)
+                for k, v in sorted(places.items())]
+
+        def fill(key: str) -> str:
+            return size_dec(lims[key]) if lims.get(key) else ""
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            key, txt = v["place"], v["limit"].strip()
+            new = dict(self.state.get("dest_limits") or {})
+            if txt:
+                new[key] = parse_size_bytes(txt)
+            else:
+                new.pop(key, None)
+            self.state["dest_limits"] = new
+            (self.state.get("limit_alerted") or {}).pop(key, None)    # (a new limit: told afresh)
+            save_state(self.state)
+            save_measured(self.state, alerted_only=True)
+            log_activity("Settings", f"Storage limit for {key}: {size_dec(new[key]) if new.get(key) else 'none'}")
+            ok, msg = install_health_timer(self.state)      # (the daily check that measures and warns)
+            u = place_usage(self.state, key)
+            self._result("📐 Storage limit", ok, (
+                f"{key}: limit {size_dec(new[key])} — your backups there measure {size_dec(u['used'])} now."
+                if new.get(key) else f"{key}: no limit.") + f"\n\n{msg}" +
+                ("\n\nNot measured yet: " + ", ".join(u["unmeasured"]) + " (measured daily, or 📏 now)."
+                 if new.get(key) and u["unmeasured"] else ""))
+
+        def validate(v: dict) -> str | None:
+            if v["limit"].strip() and not parse_size_bytes(v["limit"]):
+                return "Write a size like 2 TB, 500 GB or 1.5 TiB — or leave it empty for no limit."
+            return None
+        first = opts[0][1]
+        self.push_screen(FormModal("📐 Storage limit", [
+            {"kind": "note", "value": "Pay-per-use storage (Backblaze B2, S3, Wasabi…) has no size of its own, so "
+                                      "nothing can say it's filling up. Set the most you want to store there: the "
+                                      "space left is your limit minus what your backups there measure (all of them "
+                                      "together). You're warned 3 weeks before it's reached, at 90 % and when it's "
+                                      "over — backups keep running. To make the provider itself stop charging more, "
+                                      "set its own cap too (Backblaze: Caps & Alerts in its web console)."},
+            {"kind": "select", "id": "place", "label": "Where:", "options": opts, "value": first,
+             "fill": {k: {"limit": fill(k)} for _l, k in opts}},
+            {"kind": "input", "id": "limit", "label": "Limit (e.g. 2 TB, 500 GB — empty = no limit):",
+             "value": fill(first)}], "Save", "success", validate), go)
+
     def _emergency_kit(self) -> None:
         jobs = health_jobs(self.state)
         if not jobs:

@@ -14,12 +14,13 @@ import pyflakes.messages as M  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 # mistakes, not style: an unused import or variable is left to taste
-ERRORS = (M.UndefinedName, M.UndefinedLocal, M.UndefinedExport, M.DuplicateArgument, M.ReturnOutsideFunction,
-          M.YieldOutsideFunction, M.ContinueOutsideLoop, M.BreakOutsideLoop, M.DefaultExceptNotLast,
-          M.TwoStarredExpressions, M.ForwardAnnotationSyntaxError, M.StringDotFormatMissingArgument,
-          M.StringDotFormatExtraPositionalArguments, M.StringDotFormatExtraNamedArguments,
-          M.PercentFormatMissingArgument, M.PercentFormatExtraNamedArguments, M.IsLiteral,
-          M.MultiValueRepeatedKeyLiteral)
+ERRORS = tuple(getattr(M, n) for n in (   # (by name: one an older pyflakes doesn't have is left out, not an error)
+    "UndefinedName", "UndefinedLocal", "UndefinedExport", "DuplicateArgument", "ReturnOutsideFunction",
+    "YieldOutsideFunction", "ContinueOutsideLoop", "BreakOutsideLoop", "DefaultExceptNotLast",
+    "TwoStarredExpressions", "ForwardAnnotationSyntaxError", "StringDotFormatMissingArgument",
+    "StringDotFormatExtraPositionalArguments", "StringDotFormatExtraNamedArguments",
+    "PercentFormatMissingArgument", "PercentFormatExtraNamedArguments", "IsLiteral",
+    "MultiValueRepeatedKeyLiteral") if hasattr(M, n))
 
 
 class _Collect:

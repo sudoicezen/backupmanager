@@ -102,6 +102,7 @@ def load_state() -> dict:
                 if "mode" not in s:
                     s["mode"] = "oneway"
             normalize_sync_jobs(data)
+            merge_measured(data)
             if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
                 with contextlib.suppress(OSError):
                     save_state(data)
@@ -118,6 +119,53 @@ def load_state() -> dict:
     if not list(CONFIG_DIR.glob("state.corrupt-*.json")) and not job_scripts_on_disk():
         fresh["settings_format"] = SETTINGS_FORMAT
     return _remember_state(fresh)
+
+
+# What the daily health check measures goes into a file of its own (the review of .249): the check runs for a while,
+# and saving the whole settings file from its copy would undo a job you added meanwhile — and the app's next save
+# would undo the check's sizes. Each writes only its own; loading takes the newest of each.
+MEASURED_FILE = CONFIG_DIR / "measured.json"
+MEASURED_KEYS = ("repo_sizes", "src_sizes")
+
+
+def _read_measured() -> dict:
+    try:
+        d = json.loads(MEASURED_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def merge_measured(state: dict) -> None:
+    """The daily check's measurements into the settings just loaded: per job, the newer one wins."""
+    m = _read_measured()
+    if not m:
+        return
+    for key in MEASURED_KEYS:
+        for k, e in (m.get(key) or {}).items():
+            mine = state.setdefault(key, {})
+            if isinstance(e, dict) and float(e.get("time") or 0) > float((mine.get(k) or {}).get("time") or 0):
+                mine[k] = e
+    if "limit_alerted" in m:                  # (only the daily check sends these)
+        state["limit_alerted"] = dict(m.get("limit_alerted") or {})
+
+
+def save_measured(state: dict, alerted_only: bool = False) -> None:
+    """The daily check's measurements and storage-limit alert steps — never the rest of the settings."""
+    private_config_dir()
+    m = _read_measured()
+    if not alerted_only:
+        for key in MEASURED_KEYS:
+            m[key] = state.get(key) or {}
+    m["limit_alerted"] = state.get("limit_alerted") or {}
+    fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".measured-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(m, indent=1))
+        os.replace(tmp, MEASURED_FILE)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def save_state(state: dict) -> None:

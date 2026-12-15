@@ -1278,13 +1278,7 @@
             self._fleet_refresh()
             return
         if bid == "btn-rec-forecast":
-            def w() -> None:
-                t = forecast_text(disk_forecast(self.state, remote=True))
-                self.call_from_thread(self._show_text, "💾 Space at the destinations", t + "\n\nSizes are measured "
-                                      "after backups (📏 Measure Sizes on a job page); the forecast needs a day or "
-                                      "more of history. Overdue-backup alerts also warn 3 weeks before one is full.")
-            self.set_status("💾 Checking free space (cloud remotes can take a moment)…")
-            self.run_worker(w, thread=True, group="forecast")
+            self._space_window()
             return
         if bid in ("btn-rec-sheet", "btn-act-sheet"):
             self._recovery_sheet_make()

@@ -139,17 +139,35 @@ def monthly_report(state: dict) -> tuple[str, int]:
         tips.append("💡 No restore drill this month — a drill proves the backups can actually be restored.")
     fc = [r for r in disk_forecast(state, remote=True) if r["days"] is not None or r["free"] is not None]
     fct = ("\n\n💾 Space at the destinations:\n" + forecast_text(fc)) if fc else ""
+    lr = limit_rows(state)
+    if lr:
+        fct += "\n\n📐 Your storage limits:\n" + limit_text(lr)
     return head + ("\n".join(lines) or "No backup jobs.") + fct + ("\n\n" + "\n".join(tips) if tips else ""), nbad
 
 
 # --- repository sizes ---
-def measure_repo_size(kind: str, job: dict) -> int | None:
+def _measure_env(r: dict) -> dict:
+    """What a repository needs to be reached without you: its own login file (B2 / S3 keys, a rest-server login) and
+    an encrypted rclone config's stored password — and never a password question (in a timer it would wait for ever)."""
+    env = {**os.environ, **read_env_file(r.get("env_file") or ""), "RCLONE_ASK_PASSWORD": "false"}
+    if not env.get("RCLONE_CONFIG_PASS"):
+        with contextlib.suppress(OSError):
+            pw = RCLONE_PASS_FILE.read_text().strip()
+            if pw:
+                env["RCLONE_CONFIG_PASS"] = pw
+    return env
+
+
+def measure_repo_size(kind: str, job: dict, timeout: int = 1800) -> int | None:
     try:
         if kind == "restic":
             r = restic_repos(job)[0]
-            out = subprocess.run(["restic", "stats", "--mode", "raw-data", "--json"], capture_output=True, text=True,
-                                 timeout=1800, env={**os.environ, "RESTIC_REPOSITORY": r["repo"],
-                                                    "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
+            # (--no-lock: it only reads — a lock held while it reads every snapshot could make a running backup's
+            # prune give up waiting)
+            out = subprocess.run(["restic", "--no-lock", "stats", "--mode", "raw-data", "--json"], capture_output=True,
+                                 text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                                 env={**_measure_env(r), "RESTIC_REPOSITORY": r["repo"],
+                                      "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
             return int(json.loads(out[out.index("{"):]).get("total_size"))
         if kind == "backrest":   # as root, with root's own copies and login file (nothing secret on the command line)
             br_ensure_root_files(job)
@@ -172,10 +190,10 @@ def measure_repo_size(kind: str, job: dict) -> int | None:
             return int(json.loads(out).get("bytes"))
         if kind == "kopia":
             r = restic_repos(job)[0]
-            env = {**os.environ, "KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])),
+            env = {**_measure_env(r), "KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])),
                    "KOPIA_PASSWORD": Path(r["password_file"]).read_text().strip(), "KOPIA_CHECK_FOR_UPDATES": "false"}
-            out = subprocess.run(["kopia", "content", "stats", "--raw"], capture_output=True, text=True, timeout=1800,
-                                 env=env).stdout
+            out = subprocess.run(["kopia", "content", "stats", "--raw"], capture_output=True, text=True,
+                                 timeout=timeout, env=env, stdin=subprocess.DEVNULL).stdout
             m = re.search(r"Total Packed:\s*(\d+)", out) or re.search(r"Total Bytes:\s*(\d+)", out)
             return int(m.group(1)) if m else None
     except Exception:
@@ -203,9 +221,10 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.service").write_text(
         f"[Unit]\nDescription=backupmanager: overdue-backup alerts and weekly digest\n\n"
-        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n")
+        f"[Service]\nType=oneshot\nTimeoutStartSec=2h\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n")
     timer = SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.timer"
-    if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly") or cfg.get("prometheus"):
+    if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly") or cfg.get("prometheus") or \
+            any((state.get("dest_limits") or {}).values()):
         timer.write_text("[Unit]\nDescription=Daily backupmanager health check\n\n[Timer]\nOnCalendar=*-*-* 09:07:00\n"
                          "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
         run_systemctl_user("daemon-reload")

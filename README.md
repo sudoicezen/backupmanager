@@ -334,6 +334,32 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.249
+
+**📐 Storage limits you set, and a daily size check.**
+- **Your own limit for cloud storage** (🛟 Recovery Scorecard › 💾 When Do the Destinations Fill Up? › 📐 Set a
+  storage limit): pay-per-use storage — Backblaze B2, S3, Wasabi — has no size of its own, so nothing could say it was
+  filling up. Set the most you want to store in a bucket (or an rclone remote, or another computer): the space left is
+  your limit minus what your backups there measure, all of them together. Sizes are in the provider's units (2 TB =
+  2,000 GB).
+- **Warned, never stopped:** 3 weeks before it's reached, at 90 % and when it's over — once each, again only after it
+  went back down. Backups keep running; to make the provider itself stop charging more, set its own cap too (Backblaze:
+  Caps & Alerts). The check after you save a new job, the weekly summary and the monthly report count the limit too.
+- **Sizes are measured every day** by the daily health check (it now runs when a limit is set, too): your restic and
+  Kopia repositories (a read of their index — on B2 a few cheap requests, never a listing of the bucket), tar archives
+  on a local disk, and the folders each backup copies (30 s at most each). The window shows what each backup copies
+  next to what its backup holds. Borg repositories and root's plans are still measured only with 📏 (Borg would hold
+  a lock a running backup waits for; root's need your password). The measuring reads without a lock (a running
+  backup's clean-up never waits for it), never asks for a password (an encrypted rclone config uses its stored one),
+  gives each repository 5 minutes at most, runs after the day's other alerts, and writes only a file of its own
+  (`measured.json`) — never your settings, so nothing you change in the app meanwhile is undone.
+- Repositories several jobs share (Backrest plans often do) are counted once; a limit alert that couldn't be sent
+  (no network after a boot) is tried again the next day.
+- Tests: the lint check installs on Python 3.10 too (.248's CI failed there only: the pyflakes it pinned needs 3.11).
+- **🚀 Set Up a Backup, first page:** the extra-folder box now says what it does — "You can also choose another folder
+  here — it's added to what you picked above, or backed up on its own if you untick everything above" (it read like
+  you could only pick one way).
+
 ### 2026.12.10.248
 
 - **No more prices.** 🛟 Recovery Scorecard › 💰 Costs & Restore Times is now **⏱ Restore Times**: how long getting
@@ -391,16 +417,6 @@ and a working app (with `podman-compose` too).
   often on a rescue computer that may be offline and can't download an add-on, so what's needed for that stays in
   the one file.
 - A new ZFS volume without the add-on is offered a plain format (whole volume) in place of a partition table.
-
-### 2026.12.10.244
-
-**The trim, part 4: the remote health monitor is an add-on** (live CPU, memory, disks and network of your other
-computers: useful, but it isn't backups).
-- **If you picked hosts to watch,** it stays on: its checked file is fetched once at the next start, with a note.
-- **If you never did,** the 📈 Health Monitor tab under SSH stays where it is and offers to turn the add-on on when you
-  open it.
-- Nothing ran in the background before, and nothing does now: it only looks while its page is open. The SSH pages
-  (keys, hosts, sessions, file copies) and the recovery scorecard's look at your other computers' backups stay core.
 <!-- recent-changes:end -->
 
 ## License

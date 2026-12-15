@@ -566,9 +566,18 @@ def _free_bytes(dest: str) -> int | None:
 PAY_PER_USE_TYPES = {"b2", "s3", "azureblob", "gcs", "swift", "oos", "storj", "qingstor", "cloudinary"}
 
 
-def dest_space(dest: str) -> tuple[int | None, int | None]:
+def dest_space(dest: str, state: dict | None = None) -> tuple[int | None, int | None]:
     """(free, total) bytes where a destination lives — a local disk, or a remote whose provider reports it
-    (rclone about). (None, None) when it can't be known (most per-use storage)."""
+    (rclone about), or under the limit you set for it (state given; the smaller of the two counts). (None, None) when
+    it can't be known (most per-use storage without a limit)."""
+    lim = limit_space(state, dest) if state else None
+    rep = _dest_space_reported(dest)
+    if lim and (rep[0] is None or lim[0] < rep[0]):
+        return lim
+    return rep
+
+
+def _dest_space_reported(dest: str) -> tuple[int | None, int | None]:
     d = os.path.expanduser(dest or "")
     if d.startswith("/"):
         for q in [Path(d), *Path(d).parents]:
@@ -803,6 +812,231 @@ def forecast_text(rows: list[dict]) -> str:
             lines.append(f"✅ {r['name']} → {r['dest']}: {human_size(r['free'])} free (not growing, or not measured "
                          "long enough yet)")
     return "\n".join(lines) or "No destination with enough size history yet (sizes are measured after backups)."
+
+
+# ----- 📐 your own storage limits (the owner, 2026-12-14): pay-per-use storage (Backblaze B2, S3, Wasabi…) has no
+# size of its own to report, so the space left there = the limit you set − what your backups there measure. A warning,
+# never a stop: only the provider's own caps (B2: Caps & Alerts) stop a bill.
+def dest_place(dest: str) -> str | None:
+    """The storage a destination lives in, as one key for a limit: b2:<bucket>, s3:<host>/<bucket>, rclone:<remote>,
+    sftp:<host>… — None for a local folder (its disk's real free space is known). Never a login or password."""
+    d = (dest or "").strip()
+    if not d or d.startswith(("/", "~")):
+        return None
+    m = re.match(r"^rclone:([^:/]+):", d)
+    if m:       # (remote,key=VALUE:path — the part after "," can be a secret: never kept)
+        return f"rclone:{m.group(1).split(',', 1)[0]}"
+    m = re.match(r"^(b2|azure|gs|swift):([^:/]+)", d)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    m = re.match(r"^s3:(?:https?://)?([^/]+)/([^/]+)", d)
+    if m:
+        return f"s3:{m.group(1)}/{m.group(2)}"
+    m = re.match(r"^(sftp|rest):(?://)?(?:https?://)?(?:[^@/]*@)?([^:/]+)", d)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    m = re.match(r"^ssh://(?:[^@/]*@)?([^/:]+)", d) or re.match(r"^[^/:@]*@([^/:]+):", d)
+    if m:
+        return f"ssh:{m.group(1)}"
+    m = re.match(r"^([A-Za-z0-9_.+-]+):", d)      # (a bare rclone remote: remote:path)
+    return f"rclone:{m.group(1)}" if m else None
+
+
+def _backup_dests(kind: str, job: dict) -> list[str]:
+    return [d.get("uri", "") for d in br_dests(job)] if kind == "backrest" else \
+        [r["repo"] for r in restic_repos(job) if not r.get("disabled")]
+
+
+BACKUP_KINDS = ("restic", "borg", "kopia", "tar", "backrest")
+
+
+def backup_places(state: dict) -> dict[str, list[str]]:
+    """Every storage place your backups use → the jobs in it."""
+    out: dict[str, list[str]] = {}
+    for kind, job in all_jobs(state):
+        if kind in BACKUP_KINDS:
+            for d in _backup_dests(kind, job):
+                k = dest_place(d)
+                if k and (job.get("plan_id") or job["name"]) not in out.setdefault(k, []):
+                    out[k].append(job.get("plan_id") or job["name"])
+    return out
+
+
+def place_usage(state: dict, key: str) -> dict:
+    """What your backups in one place measure: {used, rate (bytes/day, all of them together), jobs, unmeasured}.
+    (A job's size is its repository's as last measured — about the same at each of its destinations.)"""
+    sizes = state.get("repo_sizes") or {}
+    out = {"used": 0, "rate": 0.0, "jobs": [], "unmeasured": []}
+    per_repo: dict[str, tuple[int, float]] = {}   # (each repository once: plans sharing one count it once; a job with
+    for kind, job in all_jobs(state):             # two repositories there counts both)
+        if kind not in BACKUP_KINDS:
+            continue
+        here = [d for d in _backup_dests(kind, job) if dest_place(d) == key]
+        if not here:
+            continue
+        name = job.get("plan_id") or job["name"]
+        e = sizes.get(f"{kind}:{job['name']}") or {}
+        out["jobs"].append(name)
+        if not e.get("bytes"):
+            out["unmeasured"].append(name)
+            continue
+        rate = max(0.0, _growth_per_day(e.get("history")) or 0.0)
+        for d in here:
+            b, r = per_repo.get(d.rstrip("/"), (0, 0.0))
+            per_repo[d.rstrip("/")] = (max(b, int(e["bytes"])), max(r, rate))
+    out["used"] = sum(b for b, _r in per_repo.values())
+    out["rate"] = sum(r for _b, r in per_repo.values())
+    return out
+
+
+def limit_space(state: dict | None, dest: str) -> tuple[int, int] | None:
+    """(free, limit) under the limit you set for the place a destination is in; None without one."""
+    key = dest_place(dest)
+    lim = ((state or {}).get("dest_limits") or {}).get(key) if key else None
+    if not lim:
+        return None
+    return int(lim) - place_usage(state, key)["used"], int(lim)
+
+
+def limit_rows(state: dict) -> list[dict]:
+    out = []
+    for key, lim in sorted((state.get("dest_limits") or {}).items()):
+        if not lim:
+            continue
+        u = place_usage(state, key)
+        free = int(lim) - u["used"]
+        out.append({"place": key, "limit": int(lim), **u, "free": free, "pct": u["used"] / int(lim) * 100,
+                    "days": (free / u["rate"]) if (u["rate"] > 0 and free > 0) else None})
+    return out
+
+
+def limit_level(r: dict) -> int:
+    """0 fine, 1 full within 3 weeks, 2 at 90 % or more, 3 over the limit."""
+    return 3 if r["pct"] >= 100 else 2 if r["pct"] >= 90 else 1 if (r["days"] is not None and r["days"] < 21) else 0
+
+
+def limit_text(rows: list[dict]) -> str:
+    lines = []
+    for r in rows:
+        flag = ("❌", "⚠️", "⚠️", "✅")[3 - limit_level(r)]
+        line = (f"{flag} {r['place']}: {size_dec(r['used'])} of your {size_dec(r['limit'])} limit "
+                f"({r['pct']:.0f} %)")
+        if r["pct"] >= 100:
+            line += f" — {size_dec(-r['free'])} over"
+        elif r["days"] is not None:
+            line += f" — full in about {int(r['days'])} days (growing {size_dec(r['rate'])}/day)"
+        line += f"\n     {len(r['jobs'])} backup(s) there: {', '.join(r['jobs'])}"
+        if r["unmeasured"]:
+            line += (f"\n     not measured yet: {', '.join(r['unmeasured'])} (restic and Kopia are measured daily; "
+                     "Borg and root's plans with 📏 Measure Sizes on their page)")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def size_dec(n: int | float) -> str:
+    """A size in 1000-based units, the way storage providers count and bill (1 TB = 10¹² bytes): a limit typed as
+    "2 TB" is shown as 2 TB — never as 1.8 TB (1024-based), which saved again would shrink it."""
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1000:
+            return f"{n:.4g} {unit}"
+        n /= 1000
+    return f"{n:.4g} PB"
+
+
+def parse_size_bytes(text: str) -> int | None:
+    """'2 TB', '500GB', '1.5 TiB', '800 G' → bytes (TB/GB = 1000-based, as storage providers count; TiB/GiB =
+    1024-based). None when it isn't a size."""
+    m = re.match(r"^\s*(\d+(?:[.,]\d+)?)\s*([kmgtp]?)(i?)b?\s*$", (text or "").strip(), re.I)
+    if not m:
+        return None
+    n = float(m.group(1).replace(",", "."))
+    p = "kmgtp".find(m.group(2).lower()) + 1 if m.group(2) else 0
+    return int(n * ((1024 if m.group(3) else 1000) ** p)) or None
+
+
+def src_size_text(state: dict) -> str:
+    """What each backup copies, as last measured on this computer (sources, not the repository)."""
+    src = state.get("src_sizes") or {}
+    sizes = state.get("repo_sizes") or {}
+    lines = []
+    for kind, job in all_jobs(state):
+        if kind not in BACKUP_KINDS:
+            continue
+        key = f"{kind}:{job['name']}"
+        s, r = src.get(key) or {}, sizes.get(key) or {}
+        if not s.get("bytes") and not r.get("bytes"):
+            continue
+        lines.append(f"• {job.get('plan_id') or job['name']}: "
+                     + (f"copies {'at least ' if s.get('partial') else ''}{human_size(s['bytes'])} in "
+                        f"{s.get('files', 0):,} files" if s.get("bytes") else "its folders not measured yet")
+                     + (f" → its backup holds {human_size(r['bytes'])} (all versions, compressed)" if r.get("bytes")
+                        else ""))
+    return "\n".join(lines)
+
+
+SIZE_MAX_AGE = 20 * 3600
+
+
+def refresh_sizes(state: dict, budget: float = 1200.0) -> int:
+    """The daily look (in the health check, as you): sizes older than ~a day measured again — your own restic and
+    Kopia repositories (a read of their index; on B2 a few cheap API calls, never a bucket listing), tar archives in a
+    local folder, and the folders each backup copies (≤ 30 s each). Root's plans and Borg (it would hold a lock a
+    running backup waits for) only when you press 📏. Returns how many were measured."""
+    t0, n, now = time.monotonic(), 0, time.time()
+    sizes, srcs = state.setdefault("repo_sizes", {}), state.setdefault("src_sizes", {})
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "kopia", "tar") or time.monotonic() - t0 > budget:
+            continue
+        key = f"{kind}:{job['name']}"
+        if now - float((sizes.get(key) or {}).get("time") or 0) < SIZE_MAX_AGE:
+            continue
+        repos = restic_repos(job)
+        if not repos or (kind == "tar" and not repos[0]["repo"].startswith("/")):
+            continue
+        if kind in ("restic", "kopia") and not os.access(repos[0].get("password_file") or "", os.R_OK):
+            continue    # (a root job's password: not yours to read)
+        left = budget - (time.monotonic() - t0)
+        if left < 30:
+            break
+        size = measure_repo_size(kind, job, timeout=int(min(300, left)))   # (one stuck remote never holds the rest)
+        if size:
+            record_repo_size(state, key, size)
+            n += 1
+    for kind, job in all_jobs(state):
+        if kind not in BACKUP_KINDS or kind == "backrest" or time.monotonic() - t0 > budget:
+            continue
+        key = f"{kind}:{job['name']}"
+        if now - float((srcs.get(key) or {}).get("time") or 0) < SIZE_MAX_AGE:
+            continue
+        paths = [p for p in job_sources(job) if p.startswith("/")]
+        if paths:
+            m = measure_tree(paths, [], budget=30.0)
+            srcs[key] = {"bytes": m["bytes"], "files": m["files"], "partial": m["partial"], "time": now}
+            n += 1
+    return n
+
+
+def limit_alerts(state: dict) -> None:
+    """Told once per step (near full in 3 weeks → 90 % → over), again only after it went back down."""
+    told = state.setdefault("limit_alerted", {})
+    host = socket.gethostname()
+    for r in limit_rows(state):
+        lv = limit_level(r)
+        if lv > int(told.get(r["place"], 0)):
+            errs = send_notifications(state, ("❌ Over your storage limit" if lv == 3 else "⚠️ Near your storage limit")
+                               + f" — {r['place']} ({host})",
+                               limit_text([r]) + "\n\nThis is the limit you set in backupmanager (🛟 Recovery "
+                               "Scorecard › 💾 When Do the Destinations Fill Up?). Backups keep running: raise the "
+                               "limit, keep fewer old versions, or move a backup elsewhere.",
+                               ok=False, source="Storage limit")
+            if [e for e in errs or [] if not str(e).startswith("desktop:")]:
+                continue        # (not sent — the network down after a boot: tried again tomorrow)
+            told[r["place"]] = lv
+        elif lv == 0 and r["pct"] < 85:
+            told[r["place"]] = 0
+    for k in [k for k in told if k not in (state.get("dest_limits") or {})]:
+        told.pop(k)
 
 
 

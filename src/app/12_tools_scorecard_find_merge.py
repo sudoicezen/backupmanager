@@ -939,13 +939,16 @@
         def work() -> None:
             try:
                 m = measure_tree(srcs, skip)
+                if kind != "sync" and job.get("name"):     # (the forecast window shows what each backup copies)
+                    self.state.setdefault("src_sizes", {})[f"{kind}:{job['name']}"] = {
+                        "bytes": m["bytes"], "files": m["files"], "partial": m["partial"], "time": time.time()}
                 dests = []
                 for p in places:
                     bare = p.removeprefix("rclone:")
                     if dest_not_mounted(p):
                         dests.append((p, None, None, "unmounted"))
                         continue
-                    free, total = dest_space(p)
+                    free, total = dest_space(p, self.state)
                     dests.append((p, free, total, remote_type(bare) if is_rclone_remote(bare) else ""))
                 # (a sync to a place that already holds earlier copies: those aren't copied again)
                 have = {p: b for p in places if kind == "sync" and (b := dest_existing_bytes(p))}

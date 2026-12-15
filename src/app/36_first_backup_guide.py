@@ -44,10 +44,12 @@
             {"kind": "checkbox", "id": "home_all", "label": f"🏠 My whole home folder ({home}) — caches and the "
                                                              "trash are skipped (recommended)",
              "value": prev.get("home_all", True)},
-            {"kind": "note", "value": "…or untick that and choose folders in it:"},
+            {"kind": "note", "value": "…or untick it and pick the folders you want from it:"},
             *[{"kind": "checkbox", "id": f"d_{n}", "label": f"   {n}", "value": prev.get(f"d_{n}", False)}
               for n in named],
-            {"kind": "input", "browse": "folder", "id": "more", "label": "Another folder too (optional):",
+            {"kind": "input", "browse": "folder", "id": "more",
+             "label": "You can also choose another folder here (📂 Browse) — it's added to what you picked above, or "
+                      "backed up on its own if you untick everything above (optional):",
              "value": prev.get("more", "")},
         ]
 

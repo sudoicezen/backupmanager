@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Storage limits you set; sizes measured daily (decided 2026-12-14)](#storage-limits-you-set-sizes-measured-daily-decided-2026-12-14)
 - [No prices at all; restore times stay (decided 2026-12-14)](#no-prices-at-all-restore-times-stay-decided-2026-12-14)
 - [Containers write files as you: by default where the image is made for it, user: by choice (decided 2026-12-14)](#containers-write-files-as-you-by-default-where-the-image-is-made-for-it-user-by-choice-decided-2026-12-14)
 - [Home shows three things: get a file back, set up a backup, am I protected? (decided 2026-12-14)](#home-shows-three-things-get-a-file-back-set-up-a-backup-am-i-protected-decided-2026-12-14)
@@ -64,6 +65,29 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Storage limits you set; sizes measured daily (decided 2026-12-14)
+
+The owner: keep a sensor on source and destination sizes, estimate the space left on cloud storage, and let people set
+storage limits on storage like Backblaze.
+
+- **A limit belongs to a place, not a job:** a bucket (`b2:<bucket>`, `s3:<host>/<bucket>`), an rclone remote, another
+  computer. Several jobs in one bucket share it; used = the sum of their measured sizes (a job with two destinations
+  counts its size at each — about the same). Never a login in the key (`rest:` addresses can carry a password).
+- **Where the provider reports its size too** (rclone about: Drive, OneDrive…), the smaller free space counts.
+- **A warning, never a stop:** stopping backups to save money would trade the user's data for a bill. Only the
+  provider's own cap can stop the bill; the dialog says where (B2: Caps & Alerts).
+- **Provider units:** limits are shown and typed 1000-based (TB, GB), as providers bill. Shown 1024-based, "2 TB" came
+  back as "1.8 TB" and, saved again, shrank the limit (found in testing).
+- **Measured daily, by the health check as you:** restic and Kopia (index reads; on B2 a few class B/C requests a day —
+  never a bucket listing, which the "space checks" decision of 2026-12-10 ruled out), tar on a local disk, and the
+  sources (30 s each). Not Borg (its info takes a lock a running backup would wait for) and not root's plans (they need
+  sudo): those stay on 📏. A limit turns the daily check on by itself.
+- **From the review:** the check writes `measured.json`, never the settings file (a save from its copy, loaded up to
+  an hour earlier, would undo a job added meanwhile); loading takes the newest measurement of each. `restic --no-lock
+  stats` (a lock held while it reads could make a running backup's prune give up); the repository's own login file
+  and the stored rclone password, never a prompt; 5 minutes per repository, 20 in all, after the other alerts; each
+  repository counted once; an alert is marked sent only when it was.
 
 ## No prices at all; restore times stay (decided 2026-12-14)
 

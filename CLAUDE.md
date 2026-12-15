@@ -68,7 +68,11 @@ to run or restore their backups.
 
 ## Release routine (every change)
 
-1. Bump `APP_VERSION` in `src/lib/00_header_bootstrap.py` — format `YYYY.MM.DD.N`, N keeps counting up.
+1. Bump `APP_VERSION` in `src/lib/00_header_bootstrap.py` — `YYYY.MM.DD.N`: the **real release date** (two-digit month
+   and day) + that day's count from 1 (decided 2026-12-15; until then the date stayed `2026.12.10` and N kept counting
+   to .254). Never semantic versions or a dropped `.N`/padding: installed copies compare the numbers left to right
+   and show update notes only for four-part headings — `1.0.0`, `2026.12.15` or `2026.12.9.1` would strand them.
+   `test_version_is_the_release_date` checks it.
 2. Update `TESTING.md` (its "Last updated for version" line — a test checks it; the campaign table when a finding
    is fixed; the counts when they change).
 3. Add a changelog entry at the top of `CHANGELOG.md` (`### YYYY.MM.DD.N`), plain language; for a tough call,

@@ -1,8 +1,27 @@
 # Changelog
 
-Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entries for the tough calls say why that direction was taken.
+Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the release date and that day's count
+(from 2026.12.15.1 — before it the date part stayed `2026.12.10` while the count went up to .254). Entries for the tough calls say why that direction was taken.
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
+
+### 2026.12.15.1
+
+**A nightly config backup no longer fails over root's job scripts.** A scheduled 🛡 Config Backup runs as you, with no
+password, so the scripts root runs for your jobs (Backrest plans, their checks and restore drills, disk health — kept
+root-only on purpose) couldn't be read, and every night ended "made, but files were left out".
+- Those scripts are made from your settings, which are in the backup. So now they're listed as "made again from your
+  settings on restore", not as missing files, and the run is ✅ (anything else that can't be read is still a ⚠️, and
+  without the settings in the archive they're still counted as missing).
+- **After a restore** the app names them and opens 🩺 Setup Doctor › 🔄 Rewrite All Job Files, which writes them again
+  (it asks for your password). The plain-bash restore kit lists them and says the same (no settings rewrite needed
+  for it: every config backup carries its own copy of the kit, so the next one has it).
+- 🔄 Rewrite All Job Files now also brings back the daily disk-health check on a new computer (only its timer came back
+  from the backup; its script was rewritten only when it was already there).
+
+**Version numbers carry the real date again:** `2026.12.15.1` is the first release of December 15 (the date part had
+stayed `2026.12.10` since the 10th). Same shape as before, so every installed copy still sees it as newer and shows
+these notes. Versions are git tags; GitHub releases only for milestones.
 
 ### 2026.12.10.254
 

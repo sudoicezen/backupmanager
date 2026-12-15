@@ -1,6 +1,6 @@
 {
  "format": 1,
- "core": "2026.12.10.254",
+ "core": "2026.12.15.1",
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",

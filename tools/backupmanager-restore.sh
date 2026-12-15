@@ -202,6 +202,9 @@ elif cmd == "files":   # member \t real path \t mode \t root \t category  (only 
             print(f"  refused (not a place a config backup writes to): {f['path']}", file=sys.stderr)
             continue
         print("\t".join([f["member"], p, oct(f.get("mode") or 0o600)[2:], "1" if f.get("root") else "0", f.get("cat","")]))
+elif cmd == "rebuilt":   # root job scripts this backup didn't copy (made from the settings again)
+    for f in man.get("rebuilt") or []:
+        print(f.get("path", ""))
 elif cmd == "rootjobs":   # which kinds of jobs root runs (they need root's own copies made again)
     st = state()
     kinds = [w for w, on in (("replication", st.get("replications")), ("Backrest plans", st.get("backrest_jobs")),
@@ -594,6 +597,11 @@ fi
 if [ -n "$(H rootjobs 2>/dev/null)" ]; then
     warn "Jobs that root runs ($(H rootjobs)) need root's own copies of their keys and the alert outbox:"
     say "   open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files (it asks for your sudo password)."
+fi
+if [ -n "$(H rebuilt 2>/dev/null)" ]; then
+    warn "These root job scripts weren't in the backup (it ran without your password); their timers fail until they're made again:"
+    H rebuilt | sed 's/^/   /'
+    say "   open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files — it writes them from your settings."
 fi
 
 step "Done"

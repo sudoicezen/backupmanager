@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.254"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.15.1"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -18542,6 +18542,9 @@ elif cmd == "files":   # member \t real path \t mode \t root \t category  (only 
             print(f"  refused (not a place a config backup writes to): {f['path']}", file=sys.stderr)
             continue
         print("\t".join([f["member"], p, oct(f.get("mode") or 0o600)[2:], "1" if f.get("root") else "0", f.get("cat","")]))
+elif cmd == "rebuilt":   # root job scripts this backup didn't copy (made from the settings again)
+    for f in man.get("rebuilt") or []:
+        print(f.get("path", ""))
 elif cmd == "rootjobs":   # which kinds of jobs root runs (they need root's own copies made again)
     st = state()
     kinds = [w for w, on in (("replication", st.get("replications")), ("Backrest plans", st.get("backrest_jobs")),
@@ -18935,6 +18938,11 @@ if [ -n "$(H rootjobs 2>/dev/null)" ]; then
     warn "Jobs that root runs ($(H rootjobs)) need root's own copies of their keys and the alert outbox:"
     say "   open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files (it asks for your sudo password)."
 fi
+if [ -n "$(H rebuilt 2>/dev/null)" ]; then
+    warn "These root job scripts weren't in the backup (it ran without your password); their timers fail until they're made again:"
+    H rebuilt | sed 's/^/   /'
+    say "   open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files — it writes them from your settings."
+fi
 
 step "Done"
 # (an encrypted disk's header copy came back with the passwords: only needed if that disk won't open any more)
@@ -19152,6 +19160,14 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     return items
 
 
+def cfgbak_rebuildable(entry: dict) -> bool:
+    """A script backupmanager wrote for one of root's jobs (in root's own folder, root-only on purpose): 🩺 Setup
+    Doctor › 🔄 Rewrite All Job Files makes it again from the settings, so a backup without it loses nothing."""
+    p = Path(entry["path"])
+    return bool(entry.get("root")) and p.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and \
+        p.name.startswith(("backupmanager-", "rclone-tui-", "rclone-sync-"))
+
+
 def path_exists(p: Path, root: bool = False) -> bool:
     """Is it there? A file in a folder you can't open: asked with sudo (root=True), else counted as there.
     (Path.exists raises PermissionError on older Pythons and says False on newer ones — both wrong here.)"""
@@ -19220,7 +19236,7 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
     manifest = {
         "format": CFGBAK_FORMAT, "app_version": APP_VERSION, "created": time.strftime("%Y-%m-%d %H:%M:%S %z"),
         "hostname": socket.gethostname(), "user": os.environ.get("USER", ""), "home": str(HOME),
-        "files": [], "skipped": [], "job": tag,
+        "files": [], "skipped": [], "rebuilt": [], "job": tag,
     }
     tar_path = Path(workdir) / "backup.tar.gz"
     with tarfile.open(tar_path, "w:gz") as tar:
@@ -19230,7 +19246,12 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
             try:
                 data = _read_file_bytes(e["path"], e["root"])
             except Exception as ex:
-                manifest["skipped"].append({"path": e["path"], "error": str(ex)})
+                if "app" in cats and cfgbak_rebuildable(e):
+                    # (a root job's own script, root-only on purpose, on a run without your password: made from the
+                    # settings in this archive — a restore writes it again, so it isn't a missing file)
+                    manifest["rebuilt"].append({"path": e["path"], "error": str(ex)})
+                else:
+                    manifest["skipped"].append({"path": e["path"], "error": str(ex)})
                 continue
             if "secrets" not in cats and str(e["path"]) == str(STATE_FILE):
                 data = state_without_secrets(data)   # (passwords left out: the settings' logins too)
@@ -19286,11 +19307,14 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
         if not ok:
             return False, f"Encryption failed: {err}", None, ""
         final = enc
-    n_ok, n_skip = len(manifest["files"]), len(manifest["skipped"])
+    n_ok, n_skip, n_reb = len(manifest["files"]), len(manifest["skipped"]), len(manifest["rebuilt"])
     summary = f"{n_ok} file(s)" + (f", {n_skip} unreadable and skipped" if n_skip else "")
     if n_skip:   # (named: which ones, and why — a scheduled run says it as a ⚠️, never a quiet "ok")
         summary += ":\n" + "\n".join(f"   ⚠️ {x['path']} — {str(x['error'])[:120]}" for x in manifest["skipped"][:20]) + \
             (f"\n   … and {n_skip - 20} more" if n_skip > 20 else "")
+    if n_reb:   # (said, not a ⚠️: nothing is lost — 🔄 Rewrite All Job Files makes them from the settings)
+        summary += (f"\n   {n_reb} root job script(s) not copied (root-only, no password at hand) — a restore makes "
+                    "them again from your settings: " + ", ".join(Path(x["path"]).name for x in manifest["rebuilt"]))
     return True, summary, final, name
 
 
@@ -20092,7 +20116,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "430d87b23efc8dcb54591989a3cb64a605534e08aa6d04785c80bfd695c3ba2c", "requires": [], "view": "",
+                         "sha256": "8f3f17dea707edbb37369823c2d1db4def549d1ce08578b57c9e1475bf8cb785", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -20153,7 +20177,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 2, "docker": 1, "podman": 1, "vmlab": 1, "wireguard": 1, "firewall": 1, "sharing": 1, "backrestimport": 1, "disktools": 1, "remotehealth": 1, "uptime": 1}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 3, "docker": 1, "podman": 1, "vmlab": 1, "wireguard": 1, "firewall": 1, "sharing": 1, "backrestimport": 1, "disktools": 1, "remotehealth": 1, "uptime": 1}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 
@@ -29882,7 +29906,9 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             if not ok:
                 notes.append(f"⚠️ snapshot schedule {j.get('name')}: {_m}")
         dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
-        if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
+        # (on: its script is there — or, after a config restore on another computer, only its timer came back)
+        if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0 or \
+                Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.timer").exists():
             install_outbox()
             ok, _m = _sudo_install_file(disk_health_script(state), dh, "0700")
             if ok:   # (its service too: an older one started the script directly — under SELinux it never ran)
@@ -43891,6 +43917,11 @@ class BackupManagerApp(App):
         if manifest.get("skipped"):
             fields.append({"kind": "note", "value": f"[yellow]{len(manifest['skipped'])} file(s) couldn't be read "
                                                     "when this backup was made and aren't in it.[/yellow]"})
+        rebuilt = [str(x.get("path", "")) for x in manifest.get("rebuilt") or [] if isinstance(x, dict)]
+        if rebuilt:
+            fields.append({"kind": "note", "value": f"{len(rebuilt)} root job script(s) weren't copied (the backup ran "
+                                                    "without your password) — they're made again from your settings "
+                                                    "after the restore (🔄 Rewrite All Job Files)."})
         fields.append({"kind": "note", "value": "[bold]Restore:[/bold]"})
         for cat, label in CFGBAK_CATEGORIES:
             items = by_cat.get(cat)
@@ -43938,6 +43969,7 @@ class BackupManagerApp(App):
                     cats.discard("system")
                     note = "sudo wasn't available, so the system files were skipped."
             self.set_status("♻️ Restoring configuration…")
+            self._cfgbak_rebuilt = rebuilt if "app" in cats else []
             self._cfgbak_apply_worker(plan, cats, v["keep_bak"], v["reenable"], note)
 
         self.push_screen(FormModal(f"♻️ Restore {arch['name']}", fields, "Restore Selected", "warning",
@@ -43997,6 +44029,11 @@ class BackupManagerApp(App):
             lines += ["", "⏸️ Not turned on yet (missing tool):"] + [f"   {x}" for x in rep["skipped_enable"]]
         if rep["enable_failed"]:
             lines += ["", "⚠️ Couldn't turn on:"] + [f"   {x}" for x in rep["enable_failed"]]
+        rebuilt = getattr(self, "_cfgbak_rebuilt", []) if "app" in cats else []
+        self._cfgbak_rebuilt = []
+        if rebuilt:
+            lines += ["", "🔧 Not in this backup — made again from your settings by 🩺 Setup Doctor › 🔄 Rewrite All "
+                      "Job Files (asked next; their timers fail until then):"] + [f"   {x}" for x in rebuilt]
         if missing:
             lines += ["", "🧰 Your restored setup needs tools that aren't installed yet: " + ", ".join(missing),
                       "   Close this window to see the install command. Afterwards, use Start on the Mounts",
@@ -44007,6 +44044,8 @@ class BackupManagerApp(App):
             if missing:
                 self.check_utility_dependencies(silent_if_ok=True, force_prompt=True, dep_ids_override=missing,
                                                 label_override="Restored configuration")
+            elif rebuilt:
+                self._doctor_rewrite_all()
 
         self.push_screen(ResticSnapshotsModal("Config Restore Report", "\n".join(lines)), after)
 

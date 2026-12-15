@@ -397,6 +397,11 @@
         if manifest.get("skipped"):
             fields.append({"kind": "note", "value": f"[yellow]{len(manifest['skipped'])} file(s) couldn't be read "
                                                     "when this backup was made and aren't in it.[/yellow]"})
+        rebuilt = [str(x.get("path", "")) for x in manifest.get("rebuilt") or [] if isinstance(x, dict)]
+        if rebuilt:
+            fields.append({"kind": "note", "value": f"{len(rebuilt)} root job script(s) weren't copied (the backup ran "
+                                                    "without your password) — they're made again from your settings "
+                                                    "after the restore (🔄 Rewrite All Job Files)."})
         fields.append({"kind": "note", "value": "[bold]Restore:[/bold]"})
         for cat, label in CFGBAK_CATEGORIES:
             items = by_cat.get(cat)
@@ -444,6 +449,7 @@
                     cats.discard("system")
                     note = "sudo wasn't available, so the system files were skipped."
             self.set_status("♻️ Restoring configuration…")
+            self._cfgbak_rebuilt = rebuilt if "app" in cats else []
             self._cfgbak_apply_worker(plan, cats, v["keep_bak"], v["reenable"], note)
 
         self.push_screen(FormModal(f"♻️ Restore {arch['name']}", fields, "Restore Selected", "warning",
@@ -503,6 +509,11 @@
             lines += ["", "⏸️ Not turned on yet (missing tool):"] + [f"   {x}" for x in rep["skipped_enable"]]
         if rep["enable_failed"]:
             lines += ["", "⚠️ Couldn't turn on:"] + [f"   {x}" for x in rep["enable_failed"]]
+        rebuilt = getattr(self, "_cfgbak_rebuilt", []) if "app" in cats else []
+        self._cfgbak_rebuilt = []
+        if rebuilt:
+            lines += ["", "🔧 Not in this backup — made again from your settings by 🩺 Setup Doctor › 🔄 Rewrite All "
+                      "Job Files (asked next; their timers fail until then):"] + [f"   {x}" for x in rebuilt]
         if missing:
             lines += ["", "🧰 Your restored setup needs tools that aren't installed yet: " + ", ".join(missing),
                       "   Close this window to see the install command. Afterwards, use Start on the Mounts",
@@ -513,6 +524,8 @@
             if missing:
                 self.check_utility_dependencies(silent_if_ok=True, force_prompt=True, dep_ids_override=missing,
                                                 label_override="Restored configuration")
+            elif rebuilt:
+                self._doctor_rewrite_all()
 
         self.push_screen(ResticSnapshotsModal("Config Restore Report", "\n".join(lines)), after)
 

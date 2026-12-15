@@ -42,7 +42,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "430d87b23efc8dcb54591989a3cb64a605534e08aa6d04785c80bfd695c3ba2c", "requires": [], "view": "",
+                         "sha256": "8f3f17dea707edbb37369823c2d1db4def549d1ce08578b57c9e1475bf8cb785", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -103,7 +103,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 2, "docker": 1, "podman": 1, "vmlab": 1, "wireguard": 1, "firewall": 1, "sharing": 1, "backrestimport": 1, "disktools": 1, "remotehealth": 1, "uptime": 1}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 3, "docker": 1, "podman": 1, "vmlab": 1, "wireguard": 1, "firewall": 1, "sharing": 1, "backrestimport": 1, "disktools": 1, "remotehealth": 1, "uptime": 1}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 

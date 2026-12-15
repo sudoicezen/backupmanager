@@ -2484,3 +2484,34 @@ async def test_stop_reaches_every_destination_of_a_sync(tmp_path):
             if not rclones() and not app._manual_sync_units():
                 break
     assert rclones() == [], "an rclone kept running after Stop"
+
+
+def test_scheduled_config_backup_leaves_root_job_scripts_to_be_rebuilt(tmp_path, monkeypatch):
+    """A nightly config backup runs as you, with no password: root's own job scripts (root-only on purpose) can't be
+    read. They're made from the settings, so with the settings in the archive they're listed as "made again on
+    restore" — not a ⚠️ every night. Anything else unreadable (or without the settings) is still a skipped file."""
+    import json, tarfile
+    BM.save_state({"backrest_jobs": [], "syncs": []})
+    plan = BM.ROOT_LIB_DIR / "backupmanager-backrest-cloud.sh"
+    health = BM.ROOT_LIB_DIR / "backupmanager-disk-health.sh"
+    entries = [e for e in BM.collect_config_files({}) if e["path"] == str(BM.STATE_FILE)] + [
+        {"cat": "system", "path": str(p), "size": 0, "mode": 0o700, "root": True, "unit": None, "readable": False}
+        for p in (plan, health, Path("/etc/systemd/system/other.sh"))]
+
+    def read(path, root):
+        if root:
+            raise PermissionError(f"{path}: needs root to read (sudo: a password is required)")
+        return Path(path).read_bytes()
+    monkeypatch.setattr(BM, "_read_file_bytes", read)
+    ok, summary, path, _ = BM.build_config_archive(entries, {"app", "system"}, tmp_path)
+    with tarfile.open(path) as tar:
+        man = json.loads(tar.extractfile("manifest.json").read())
+    assert ok and [x["path"] for x in man["rebuilt"]] == [str(plan), str(health)]
+    assert [x["path"] for x in man["skipped"]] == ["/etc/systemd/system/other.sh"]
+    assert "makes them again from your settings" in summary and "backupmanager-backrest-cloud.sh" in summary
+    # without the settings in the archive nothing could rebuild them: skipped, as before
+    (tmp_path / "x").mkdir()
+    ok, summary, path, _ = BM.build_config_archive(entries, {"system"}, tmp_path / "x")
+    assert "3 unreadable and skipped" in summary and "again from your settings" not in summary
+    # the plain-bash restore kit names them and what to do
+    assert 'H rebuilt' in BM.RESTORE_KIT_SH and 'elif cmd == "rebuilt"' in BM.RESTORE_KIT_SH

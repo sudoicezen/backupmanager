@@ -416,7 +416,9 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             if not ok:
                 notes.append(f"⚠️ snapshot schedule {j.get('name')}: {_m}")
         dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
-        if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
+        # (on: its script is there — or, after a config restore on another computer, only its timer came back)
+        if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0 or \
+                Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.timer").exists():
             install_outbox()
             ok, _m = _sudo_install_file(disk_health_script(state), dh, "0700")
             if ok:   # (its service too: an older one started the script directly — under SELinux it never ran)

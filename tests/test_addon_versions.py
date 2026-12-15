@@ -108,3 +108,16 @@ def test_add_on_updates_offered_and_installed(tmp_path, monkeypatch):
         assert ups2 == [] and "isn't signed by a key you trust" in err2
     finally:
         BM.set_addon_accepted({})
+
+
+def test_version_is_the_release_date():
+    """Versions are YYYY.MM.DD.N with the real release date (2026-12-15): two-digit month and day (installed copies
+    compare the numbers and read update notes only from four-part headings) and newer than the version before it."""
+    import datetime, re
+    v = BM.APP_VERSION
+    assert re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.[1-9]\d*", v), v
+    datetime.date(*map(int, v.split(".")[:3]))   # (a real date)
+    heads = re.findall(r"^### (\d{4}\.\d{2}\.\d{2}\.\d+)\s*$", (ROOT / "CHANGELOG.md").read_text(), re.M)
+    assert heads[0] == v and BM.version_tuple(v) > BM.version_tuple(heads[1]), heads[:2]
+    if BM.version_tuple(v) > (2026, 12, 10, 254):   # (from the change on: not a date in the future)
+        assert datetime.date(*map(int, v.split(".")[:3])) <= datetime.date.today() + datetime.timedelta(days=1)

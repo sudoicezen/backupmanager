@@ -338,6 +338,24 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.15.1
+
+**A nightly config backup no longer fails over root's job scripts.** A scheduled 🛡 Config Backup runs as you, with no
+password, so the scripts root runs for your jobs (Backrest plans, their checks and restore drills, disk health — kept
+root-only on purpose) couldn't be read, and every night ended "made, but files were left out".
+- Those scripts are made from your settings, which are in the backup. So now they're listed as "made again from your
+  settings on restore", not as missing files, and the run is ✅ (anything else that can't be read is still a ⚠️, and
+  without the settings in the archive they're still counted as missing).
+- **After a restore** the app names them and opens 🩺 Setup Doctor › 🔄 Rewrite All Job Files, which writes them again
+  (it asks for your password). The plain-bash restore kit lists them and says the same (no settings rewrite needed
+  for it: every config backup carries its own copy of the kit, so the next one has it).
+- 🔄 Rewrite All Job Files now also brings back the daily disk-health check on a new computer (only its timer came back
+  from the backup; its script was rewritten only when it was already there).
+
+**Version numbers carry the real date again:** `2026.12.15.1` is the first release of December 15 (the date part had
+stayed `2026.12.10` since the 10th). Same shape as before, so every installed copy still sees it as newer and shows
+these notes. Versions are git tags; GitHub releases only for milestones.
+
 ### 2026.12.10.254
 
 **Add-ons have their own versions.** A fix to an add-on (Docker / Podman, firewall, WireGuard, the monitors, the disk
@@ -412,21 +430,6 @@ up?" starts with "What kind of thing?":
   when the job is made, not at step 1 (nothing is made before "Create it").
 - **New: [docs/FILES.md](docs/FILES.md)** — every place backupmanager writes (in your home folder and, only for what
   needs root, outside it), what's in each, and what it never touches. Linked from the README.
-
-### 2026.12.10.250
-
-**🚀 Set Up a Backup ends with proof.** Its last step's first choice is now "▶ Run the first backup now and prove it
-works": the backup runs with its progress window, then 3 of its files are restored into a temporary folder and
-compared with yours. "✅ Your backup works" lists them; a failed backup or restore says so plainly — a backup you
-can't restore from doesn't protect anything yet. The result is the same drill log 🧪 Restore Drill writes, so the 🛟
-Recovery Scorecard counts the restore as proven from day one. "Just run the first backup" is still there.
-
-**Restic is the backup tool for new jobs** (the owner's choice: every safety feature was being built four times).
-- 🚀 Set Up a Backup offers restic. Borg, Kopia and plain tar archives are now 🧩 Plugins › **📦 More backup tools**:
-  offered in the guide only when their plugin is on, and no longer switched on just because the program is
-  installed.
-- **Nothing changes for jobs you already have:** a Borg, Kopia or tar job keeps its plugin on, its page, its
-  schedule, editing, restores and drills. Their scripts never needed this app to run.
 <!-- recent-changes:end -->
 
 ## License

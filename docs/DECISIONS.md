@@ -3,11 +3,13 @@
 Why the app works the way it does, when the choice wasn't obvious. Each entry says what was chosen, what was given
 up, and what it means for people already using the app. Newest first.
 
-Dates are the day a decision was made. Releases are named by version (`YYYY.MM.DD.N`); since December 10 the date
-part of the version has stayed `2026.12.10` while the last number kept counting.
+Dates are the day a decision was made. Releases are named by version (`YYYY.MM.DD.N`); from December 10 to 14 the
+date part stayed `2026.12.10` while the last number kept counting (to .254); from 2026.12.15.1 it is the release date.
 
 ## Contents
 
+- [Versions carry the real release date (decided 2026-12-15)](#versions-carry-the-real-release-date-decided-2026-12-15)
+- [Root job scripts in a config backup without a password: rebuilt, not missing (decided 2026-12-15)](#root-job-scripts-in-a-config-backup-without-a-password-rebuilt-not-missing-decided-2026-12-15)
 - [Versions are tags only; no GitHub pre-releases (decided 2026-12-15)](#versions-are-tags-only-no-github-pre-releases-decided-2026-12-15)
 - [Add-ons have their own versions; every app version a pre-release; fewer, batched app versions (decided 2026-12-14)](#add-ons-have-their-own-versions-every-app-version-a-pre-release-fewer-batched-app-versions-decided-2026-12-14)
 - [Drive encryption stays as it is (decided 2026-12-14)](#drive-encryption-stays-as-it-is-decided-2026-12-14)
@@ -73,6 +75,32 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Versions carry the real release date (decided 2026-12-15)
+
+The owner asked for the format projects use. Checked against what installed copies do (they can't be changed after
+the fact): they turn a version into numbers compared left to right, and show update notes only for changelog headings
+shaped `YYYY.MM.DD.N`.
+- **Semantic versions (`1.0.0`) ruled out:** every installed copy would see 1 < 2026 and never update again; a bridge
+  release would still strand anyone who skipped it.
+- **Date only (`2026.12.15`):** offered as newer, but the update notes would be empty. **Unpadded (`2026.12.9.1`):**
+  seen as older than `.10.254`.
+- **Chosen:** the same four-part shape with the real release date and that day's count (`2026.12.15.1`). It is calendar
+  versioning, which tools that release often use; it says when a version came out, and every existing copy handles it.
+  The date had stayed `2026.12.10` by habit, not by a decision. A test checks each new version is a real date and newer
+  than the one before.
+- **For people using the app:** nothing to do; 2026.12.15.1 is offered as an ordinary update.
+
+## Root job scripts in a config backup without a password: rebuilt, not missing (decided 2026-12-15)
+
+A scheduled config backup runs as you; root's job scripts (`/usr/local/lib/backupmanager`, mode 0700 — kept root-only)
+can't be read without a password, so every nightly run reported them as left out. Options weighed: make them readable
+(changes the root jobs' design, and only fixes new installs); store the password (never); or treat them as what they
+are — made from the settings. **Chosen:** with the settings in the archive, an unreadable script backupmanager wrote
+for a root job is listed in the manifest as `rebuilt`, the run is ✅, and a restore (in the app or the bash kit) says
+which ones and runs/points to 🔄 Rewrite All Job Files. Given up: a script root runs that you edited by hand isn't in a
+password-less backup (run it once by hand to include it). The rewrite also brings back the disk-health check when only
+its timer was restored.
 
 ## Versions are tags only; no GitHub pre-releases (decided 2026-12-15)
 

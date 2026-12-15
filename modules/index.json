@@ -53,10 +53,10 @@
   },
   "sharing.py": {
    "id": "sharing",
-   "version": 2,
-   "sha256": "419815210a9f389c92d7c126ad716ee4ac4d0659d09bf2182882dcbec6ab642f",
+   "version": 3,
+   "sha256": "3fe1702df2657ea288e51602c4eaf4c0e370b619ef34b5b1959669c5bbb8d7ab",
    "core_min": "2026.12.10.254",
-   "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\"."
+   "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\". Anonymous access never acts as root: a root-owned folder's guests (Samba) and clients (NFS) act as nobody."
   },
   "uptime.py": {
    "id": "uptime",

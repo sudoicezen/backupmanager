@@ -32,9 +32,9 @@
    "notes": ""
   },
   "sharing": {
-   "version": 2,
+   "version": 3,
    "core_min": "2026.12.10.254",
-   "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\"."
+   "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\". Anonymous access never acts as root: a root-owned folder's guests (Samba) and clients (NFS) act as nobody."
   },
   "backrestimport": {
    "version": 4,

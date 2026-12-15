@@ -4193,33 +4193,30 @@ def br_remove_side_units(plan: dict) -> None:
 
 
 def root_may_read(path: str) -> bool:
-    """May root use this file directly (at every run), not a copy of its own made when the job is saved? Only when the
-    file and every folder from it up to / belong to root alone — as ROOT sees it: what your user can't look into is
-    asked of root (sudo), never guessed (review of 2026-12-15: /root/.config/rclone may be a link into a home folder).
-    Anything not known — no sudo at hand — means a copy."""
+    """May root use this file directly (at every run), not a copy of its own made when the job is saved? The owner's
+    strict rule (round 6): only a file that IS there, reached through no link at all, in folders that are root's alone
+    all the way up to / — as ROOT sees it (what your user can't look into is asked of root). Anything else — a link on
+    the way, a missing file, no sudo at hand — means root's own copy."""
     p = os.path.abspath(str(path))
     if p.startswith(str(BR_SECRET_DIR).rstrip("/") + "/"):
         return True                                   # (root's own copies)
     homes = {str(HOME).rstrip("/"), "/home", "/var/home"}
-
-    def in_home(x: str) -> bool:
-        return any(x == h or x.startswith(h + "/") for h in homes)
-    if in_home(p):
+    if any(p == h or p.startswith(h + "/") for h in homes):
         return False
     try:
-        st = os.stat(path)
-        real = os.path.realpath(path)
-        return not in_home(real) and st.st_uid == 0 and not st.st_mode & 0o022 and root_safe_dir(str(Path(real).parent))
+        st = os.lstat(path)
+        return os.path.realpath(p) == p and stat.S_ISREG(st.st_mode) and st.st_uid == 0 and \
+            not st.st_mode & 0o022 and root_safe_dir(str(Path(p).parent))
     except PermissionError:
         pass
-    except OSError:   # not there (yet): outside home folders, nothing to copy
-        return True
-    r = subprocess.run(["sudo", "-n", "realpath", "-e", "--", p], capture_output=True, text=True)
-    real = r.stdout.strip()
-    if r.returncode != 0 or not real.startswith("/") or in_home(real):
+    except OSError:   # not there: root would read whatever appears there later — a copy (or none) instead
         return False
-    s = subprocess.run(["sudo", "-n", "stat", "-c", "%u %a", "--", real], capture_output=True, text=True).stdout.split()
-    return len(s) == 2 and s[0] == "0" and not int(s[1], 8) & 0o022 and root_safe_dir_as_root(str(Path(real).parent))
+    r = subprocess.run(["sudo", "-n", "realpath", "-e", "--", p], capture_output=True, text=True)
+    if r.returncode != 0 or r.stdout.strip() != p:   # (not there, a link on the way, or no sudo: a copy)
+        return False
+    s = subprocess.run(["sudo", "-n", "stat", "-c", "%u %a %F", "--", p], capture_output=True, text=True).stdout.split(None, 2)
+    return len(s) == 3 and s[0] == "0" and not int(s[1], 8) & 0o022 and s[2].strip() == "regular file" and \
+        root_safe_dir_as_root(str(Path(p).parent))
 
 
 def br_rclone_conf(d: dict) -> str:
@@ -4279,6 +4276,12 @@ def br_root_copies(job: dict) -> list[tuple[bytes | None, Path]]:
 def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     """Make root's copies (all of them with refresh, else the missing ones: a plan installed by an older version).
     Needs cached sudo."""
+    for d in br_dests(job):   # (a config that would make root run a program: never installed — an old copy neither)
+        rc = d.get("rclone_conf", "")
+        data = read_bytes_maybe_root(rc) if rc and br_rclone_conf(d) != rc else None
+        why = root_conf_problem(data) if data else None
+        if why:
+            return False, f"{rc} can't go to root as it is: {why}"
     for data, dest in br_root_copies(job):
         have = subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0
         if data is None:   # (its source is gone or can't be read: the copy root has stays; none at all → said)
@@ -9226,21 +9229,7 @@ sync_worker() {
         # what the sync leaves out — ONE list, also for the "source emptied" check (a source with only a file the sync
         # skips, like Word's ~$report.docx lock, has nothing to sync: it counts as emptied)
         local SYNC_EXCL=(
-            --exclude "*.tmp"
-            --exclude "*.part"
-            --exclude "*.partial"
-            --exclude "*~"
-            --exclude "~\$*"
-            --exclude ".~lock.*#"
-            --exclude ".*.sw[po]"
-            --exclude ".#*"
-            --exclude "*.crdownload"
-            --exclude ".goutputstream-*"
-            --exclude ".sync"
-            --exclude ".backupmanager-crumb.json"
-            --exclude ".backupmanager-kept/**"
-            --exclude ".backupmanager-kept"
-            --exclude ".backupmanager-probe-*"
+            @@RCLONE_BUILTIN_EXCL@@
             "${OWN_EXCL[@]}"
             "${NETX[@]}"
             "${SKIP_EXCL[@]}"
@@ -9370,22 +9359,35 @@ sync_worker() {
             # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
             [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
-            local NDEL=0 EMPTIED_SRC=0
-            if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
-                # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
-                NDEL=$(@@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
-                ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
-                # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few)
-                # (what rsync itself would send, with the same excludes: anything but a folder line — "d…" — is a file)
-                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(@@VR@@rsync -r --list-only "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null | grep -v '^d' | head -n 1)" ]]; then
+            local NDEL=0 EMPTIED_SRC=0 DRC=0
+            if [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 0 )); then
+                # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
+                # that many and stops, and an emptied source must be caught however few files would go
+                local DRYF; DRYF=$(mktemp)
+                @@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$DRYF" 2>&1
+                DRC=$?
+                NDEL=$(grep -c '^\*deleting' "$DRYF")
+                # (an unreadable file or two: rsync says so and deletes nothing that run — the count is still good)
+                grep -q "skipping file deletion" "$DRYF" && DRC=0
+                rm -f "$DRYF"
+                (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
+                # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few —
+                # on another computer too; what rsync itself would send, with the same excludes: anything but a folder
+                # line — "d…" — is a file)
+                if (( DRC == 0 && NDEL > 0 )) && [[ -z "$(@@VR@@rsync -r --list-only -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null | grep -v '^d' | head -n 1)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 ROPTS+=(--max-delete="$ALLOW_MAX")
             fi
-            if [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
+            if (( DRC != 0 && DRC != 24 )); then   # (24: files vanished while it looked — normal for a folder in use)
+                # (the count failed or was stopped: never the real mirror without it — this run does nothing)
+                log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
+                echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced" > "$RUN_LOG"
+                EXIT_CODE=$DRC
+            elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
-            elif (( NDEL > MAX_DELETE )); then
+            elif (( MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
@@ -9653,11 +9655,7 @@ sync_worker() {
                     # baseline (never deletes). A side that HAD files and has none now - everything was deleted there:
                     # held, and you decide in backupmanager (apply it on the other side too - those files are moved
                     # aside, not destroyed - or bring them back). A side that can't be read: left alone.
-                    local FILT=(--exclude "*.tmp" --exclude "*.part" --exclude "*.partial" --exclude "*~"
-                                --exclude "~\$*" --exclude ".~lock.*#" --exclude ".*.sw[po]" --exclude ".#*"
-                                --exclude "*.crdownload" --exclude ".goutputstream-*" --exclude ".sync"
-                                --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**"
-                                "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+                    local FILT=("${SYNC_EXCL[@]}")   # (the same list the run uses)
                     local F1="" F2=""
                     if rclone lsf --max-depth 1 "$SOURCE" >/dev/null 2>&1 && rclone lsf --max-depth 1 "$DEST" >/dev/null 2>&1; then
                         F1=$(rclone lsf -R --files-only "${FILT[@]}" "$SOURCE" 2>/dev/null | head -n 1)
@@ -9760,26 +9758,35 @@ sync_worker() {
             bm_keep_after copy
         else
             bm_kept_tidy "$(bm_kept_root "$DEST")"   # (before any hold: a held run clears old copies too)
-            local MD=() NDEL=0 EMPTIED_SRC=0
-            if (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
-                # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
+            local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0
+            if (( ALLOWED == 0 )); then
+                # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
+                # that many and stops, and an emptied source must be caught however few files would go
                 local DRY
                 DRY=$(mktemp)
                 @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                DRC=$?
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
+                # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
+                grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
                 rm -f "$DRY"
-                MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
+                (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
                 # a listing that fails says nothing, so it holds too — the safe side)
-                if (( NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" "${SYNC_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
+                if (( DRC == 0 && NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" "${SYNC_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 MD=(--max-delete "$ALLOW_MAX")
             fi
-            if [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
+            if (( DRC != 0 )); then
+                # (the count failed or was stopped: never the real mirror without it — this run does nothing)
+                log_msg "ERROR: couldn't count what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
+                echo "ERROR: couldn't count the deletions first (rclone exit $DRC) - nothing was synced" > "$RUN_LOG"
+                EXIT_CODE=$DRC
+            elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
-            elif (( NDEL > MAX_DELETE )); then
+            elif (( MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 bm_keep_setup
@@ -10255,6 +10262,24 @@ def root_read_foreign_folders(job: dict) -> list[str]:
     return out
 
 
+ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|.*_command)$", re.I)
+
+
+def root_conf_problem(data: bytes) -> str | None:
+    """Why an rclone config must not go to root as it is: a setting that makes rclone RUN a program (an sftp remote's
+    `ssh = …`, a `…_command`) — root would run it at every run, and the config is yours to change. Checked like a
+    Backrest plan's own options (round 6, the owner's strict rule)."""
+    text = data.decode("utf-8", "replace")
+    if rclone_conf_encrypted(text):
+        return None
+    for ln in text.splitlines():
+        kv = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", ln)
+        if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
+            return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
+                    "Use rclone's own SSH (key_file) for that remote, or run this job as you")
+    return None
+
+
 def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes, list[tuple[bytes, Path]]]:
     """Root's copy of an rclone config, plus copies of the files its remotes name (an SSH key_file, a
     service_account_file, a known_hosts_file…) when your user could change them: root then never reads a file
@@ -10271,11 +10296,14 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
         kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.+?)\s*$", ln)
         if kv and section:
             val = os.path.expanduser(kv.group(4))
-            if val.startswith("/") and os.path.lexists(val) and not root_may_read(val):
-                # (one reader for root's files — a root-only key in a home folder too; one that can't be read is
-                # said by the caller, never quietly left pointing into a home folder)
+            # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
+            # remote's `remote = /home/…`) is left as it is. One root may not use directly is copied for root, read
+            # through the one reader; one that isn't there is said by the caller (None) — never left pointing into
+            # a home folder)
+            if kv.group(2).lower().endswith("_file") and val.startswith("/") and not os.path.isdir(val) \
+                    and not root_may_read(val):
                 dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
-                extra.append((read_bytes_maybe_root(val), dest))
+                extra.append((read_bytes_maybe_root(val) if os.path.lexists(val) else None, dest))
                 ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
         out.append(ln)
     return ("\n".join(out) + "\n").encode(), extra
@@ -10341,9 +10369,12 @@ def install_root_rclone_config() -> tuple[bool, str]:
         data = Path(src).read_bytes()
     except OSError:
         return True, ""   # no rclone config (rsync jobs): nothing to copy
+    why = root_conf_problem(data)
+    if why:
+        return False, f"Your rclone config can't go to root as it is: {why}"
     data, extra = root_rclone_conf_copy(data, ROOT_SYNC_STATE_DIR, f"rclone-{os.getuid()}")
     if any(fdata is None for fdata, _d in extra):   # (a key file it names can't be read: nothing changed, said)
-        return False, "a key file your rclone config names can't be read — root's copy wasn't changed"
+        return False, "a key file your rclone config names isn't there or can't be read — root's copy wasn't changed"
     # (copies of key files the config no longer names: removed first)
     subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-name",
                     f"rclone-{os.getuid()}-*", "-type", "f", "-delete"], capture_output=True)
@@ -10857,6 +10888,18 @@ RSYNC_BUILTIN_EXCLUDES = (".sync", ".backupmanager-crumb.json", "*.tmp", "*.part
                           ".goutputstream-*")
 
 
+# rclone's own leave-alones — ONE list for the run (SYNC_EXCL), its preview, and every check the app makes of a side
+# (emptied? apply the deletion, bring files back): they drifted apart three times (C1, K12, round 6)
+RCLONE_BUILTIN_EXCLUDES = ("*.tmp", "*.part", "*.partial", "*~", "~$*", ".~lock.*#", ".*.sw[po]", ".#*",
+                           "*.crdownload", ".goutputstream-*", ".sync", ".backupmanager-crumb.json",
+                           ".backupmanager-kept/**", ".backupmanager-kept", ".backupmanager-probe-*")
+
+
+def rclone_job_excludes(job: dict) -> list[str]:
+    """The patterns a job's rclone run leaves alone (but for drives mounted inside, found at run time)."""
+    return [*RCLONE_BUILTIN_EXCLUDES, *own_run_excludes(job), *skip_patterns(job, "rclone")]
+
+
 def rsync_job_excludes(job: dict) -> list[str]:
     """The --exclude arguments a job's rsync run uses (but for drives mounted inside, found at run time)."""
     out: list[str] = []
@@ -10917,6 +10960,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "KEEP_DAYS": str(sync_keep_days(job)),
         "DAY_LOG_MB": str(SYNC_DAY_LOG_MB),
         "RSYNC_BUILTIN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in RSYNC_BUILTIN_EXCLUDES),
+        "RCLONE_BUILTIN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in RCLONE_BUILTIN_EXCLUDES),
         "ROOT_RUN": "1" if job.get("trigger") == "cron-root" else "0",
         "SETTLE": str(sync_timing(state, job, "settle_seconds")),
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
@@ -10961,7 +11005,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN",
+        safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "RCLONE_BUILTIN_EXCL",
                                   "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "BWLIMIT_RCLONE",
                                   "BWLIMIT_RSYNC") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
@@ -11689,8 +11733,7 @@ def manychanged_restore_cmd(job: dict, side: int, stamp: str) -> list[str]:
     file there that's replaced or removed is MOVED into a hidden .backupmanager-kept/replaced-<date> folder on it
     (never synced, never destroyed: an edit of yours made meanwhile is in there too)."""
     here, other = (job["source"], job["dest"]) if side == 1 else (job["dest"], job["source"])
-    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job, "rclone") + own_run_excludes(job)
+    excl = rclone_job_excludes(job)   # (the run's own list: what it leaves alone never counts here either)
     local = not is_rclone_remote(here)
     if local:
         excl += [f"/{os.path.relpath(mp, here).strip('/')}/**" for mp, _t in net_mounts_inside(here)]
@@ -11704,8 +11747,7 @@ def emptied_move_cmd(job: dict, stamp: str) -> list[str]:
     .backupmanager-kept/deleted-<date> folder there (never synced), not destroyed. The .sync marker, the crumb and the
     job's skip list stay where they are."""
     other = job["dest"] if sync_emptied(job) == 1 else job["source"]
-    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job, "rclone") + own_run_excludes(job)
+    excl = rclone_job_excludes(job)   # (the run's own list: what it leaves alone never counts here either)
     local = not is_rclone_remote(other)
     if local:                     # (a drive mounted inside stays where it is — never carried off to this disk)
         excl += [f"/{os.path.relpath(mp, other).strip('/')}/**" for mp, _t in net_mounts_inside(other)]
@@ -11718,8 +11760,7 @@ def emptied_side_still_empty(job: dict) -> bool | None:
     """Right before "apply": is the emptied side STILL empty (no file put back meanwhile)? None = can't tell."""
     gone = sync_emptied(job)
     side = job["source"] if gone == 1 else job["dest"]
-    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job, "rclone") + own_run_excludes(job)
+    excl = rclone_job_excludes(job)   # (the run's own list: what it leaves alone never counts here either)
     rc, out = _run_quiet(["rclone", "lsf", "-R", "--files-only", side] + [x for p in excl for x in ("--exclude", p)],
                          timeout=600)
     return None if rc != 0 else not out.strip()
@@ -18843,6 +18884,11 @@ CFGBAK_SENSITIVE = {"secrets", "rclone", "sshkeys", "kopia", "history"}
 CFGBAK_REMAP_CATS = {"app", "units", "scripts", "kopia", "ssh", "system", "rclone"}
 
 
+
+# the program's own files in its settings folder: never backed up, never put back from an archive (an older or changed
+# copy there is code the timers or the app would run) — the app writes its own
+CFGBAK_PROGRAM_DIRS = ("venv", "modules", "official-plugins", "bin")
+
 def rclone_config_path() -> Path:
     if shutil.which("rclone"):
         try:
@@ -19046,7 +19092,8 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         return n.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
                            ".repo")) or ".rclone-" in n
     if cat in ("app", "secrets", "kopia"):
-        return under(p, CFG) and not under(p, CFG + "/venv") and not under(p, CFG + "/modules")
+        # (never the program's own files: venv, add-ons, the copies timers run — backupmanager's CFGBAK_PROGRAM_DIRS)
+        return under(p, CFG) and not any(under(p, CFG + "/" + d) for d in ("venv", "modules", "official-plugins", "bin"))
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
         return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (os.path.basename(d) == "v" and (
@@ -19331,6 +19378,11 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
         python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.get("local_plugins") and d.update(local_plugins={}); json.dump(d, open(p, "w"), indent=2)' "$src" 2>/dev/null \
             || { warn "Couldn't read the saved settings to clear the add-on approvals - state.json left out; set it up again in the app."; continue; }
     fi
+    if [ "$dest" = "$HOME/.config/backupmanager/state.json" ] && grep -q '"_secrets_left_out": true' "$src" 2>/dev/null; then
+        # (the app puts this computer's own passwords and logins back when it restores; this kit can't — said, and
+        # the settings you had stay beside as *.before-restore-*)
+        warn "These settings were saved without passwords and logins: open backupmanager and use Restore there to keep this computer's own, or enter them again (your old settings stay beside as state.json.before-restore-$STAMP)."
+    fi
     if [ "$root" = 1 ]; then
         if $SUDO test -f "$dest" && ! same "$SUDO" "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
         # Backrest's passwords and settings: the folder itself must stay root-only too
@@ -19566,10 +19618,43 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
         base in CFGBAK_SECRET_FILES or fn.endswith(ext) or base.endswith(ext) or base == ".env"
 
 
+_URL_QS_SECRET_RE = re.compile(r"(?i)([?&](?:token|access_token|key|api_?key|password|pass|pwd|secret|sig|signature)=)[^&\s#]+")
+_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{0,64}):(\S*)@(?=[^\s@/]+)")
+
+
 def _no_password_login(u: str) -> str:
-    """An address without a password in it: user:password@ goes (rest:https://u:pw@nas/x → rest:https://nas/x); a
-    bare user@ (ssh://alex@nas/…, sftp:alex@nas:/…) stays — it's no secret, and without it the job can't connect."""
-    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s:]*:[^/@\s]*@", r"\1", u or "", flags=re.I)
+    """Text without the password of any address in it: user:password@ goes — up to the LAST @ of the address (a
+    password with @ or / in it leaves nothing behind); a bare user@ (ssh://alex@nas/…) stays — no secret, and
+    without it the job can't connect. One function for every value a backup "without passwords" carries."""
+    if not isinstance(u, str):
+        return u
+    u = _URL_PW_RE.sub(r"\1", u)
+    # (and a secret in an address's query: ?token=…, &key=…, password=, secret=, sig=)
+    return _URL_QS_SECRET_RE.sub(r"\1", u)
+
+
+def _strip_all_logins(v):
+    """Every text value, anywhere in the settings — not a list of known fields (round 6: the third leak came from a
+    field nobody had listed)."""
+    if isinstance(v, str):
+        return _no_password_login(v)
+    if isinstance(v, list):
+        return [_strip_all_logins(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _strip_all_logins(x) for k, x in v.items()}
+    return v
+
+
+def _put_back_logins(new, old):
+    """After restoring onto the computer that had them: a value whose login was taken out comes back whole (same
+    place, same value but for the login) — a new computer keeps them without."""
+    if isinstance(new, str) and isinstance(old, str):
+        return old if new != old and _no_password_login(old) == new else new
+    if isinstance(new, dict) and isinstance(old, dict):
+        return {k: (_put_back_logins(x, old[k]) if k in old else x) for k, x in new.items()}
+    if isinstance(new, list) and isinstance(old, list) and len(new) == len(old):
+        return [_put_back_logins(a, b) for a, b in zip(new, old)]
+    return new
 
 
 def _job_repo_dicts(job: dict) -> list[dict]:
@@ -19601,6 +19686,7 @@ def state_without_secrets(data: bytes) -> bytes:
                     r["repo"] = _no_password_login(r["repo"])
     if isinstance(st.get("notify"), dict) and st["notify"].get("ntfy_url"):
         st["notify"]["ntfy_url"] = ""
+    st = _strip_all_logins(st)
     st["_secrets_left_out"] = True
     return json.dumps(st, indent=2).encode()
 
@@ -19644,6 +19730,7 @@ def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
             for r, ro in zip(_job_repo_dicts(job), _job_repo_dicts(o)):
                 if r.get("repo") and ro.get("repo") and _no_password_login(ro["repo"]) == r["repo"]:
                     r["repo"] = ro["repo"]
+    new.update(_put_back_logins({k: v for k, v in new.items() if k not in ("backrest_jobs", "notify")}, old))
     n_old, n_new = old.get("notify") or {}, new.get("notify")
     if isinstance(n_new, dict) and not n_new.get("ntfy_url") and n_old.get("ntfy_url"):
         n_new["ntfy_url"] = n_old["ntfy_url"]
@@ -19673,7 +19760,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
     skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
-                 "modules"}   # (add-on files: checked by their own fingerprints, never restored from an archive)
+                 "modules", "official-plugins",   # (add-on files: checked by their own fingerprints, never restored)
+                 "bin"}   # (the program copies the timers run — backupmanager.py, bm-alert.py: the app writes its own)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())
@@ -20534,7 +20622,7 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat in ("app", "secrets", "kopia"):
         # (never the program's add-on files: they're checked by their own fingerprints — an archive must never bring
         # back an older add-on)
-        return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv") and not under(CONFIG_DIR / "modules")
+        return under(CONFIG_DIR) and not any(under(CONFIG_DIR / d) for d in CFGBAK_PROGRAM_DIRS)
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         return (under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name) or (dest.parent.name == "v" and (
             under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
@@ -35738,13 +35826,37 @@ def fh_secret_path(path: str) -> bool:
         (p.startswith(str(ROOT_LIB_DIR).rstrip("/") + "/") and "backrest" in name)   # (older ones held logins)
 
 
+FH_STORED_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")
+
+
+def _fh_entry_ok(v) -> bool:
+    """A version record the app could have written: its copy's name exactly as the app makes them (never a path —
+    a crafted index from an archive made the app delete files elsewhere: "stored": "../../x")."""
+    return isinstance(v, dict) and isinstance(v.get("path", ""), str) and \
+        (v.get("stored") is None or (isinstance(v["stored"], str) and FH_STORED_RE.fullmatch(v["stored"]) is not None))
+
+
+def _fh_beside_ok(path: str, beside) -> bool:
+    """An "original kept beside" record: only <that same file>.old-<time>, never anything else."""
+    return isinstance(beside, str) and beside.startswith(path + ".old-") and "/" not in beside[len(path):]
+
+
 def fh_load() -> dict:
     try:
         idx = json.loads(_fh_index_path().read_text())
     except (OSError, ValueError):
         idx = {}
-    idx.setdefault("files", {})
-    idx.setdefault("versions", [])
+    if not isinstance(idx, dict):   # (damaged: never a crash, never history quietly stopping)
+        idx = {}
+    if not isinstance(idx.get("files"), dict):
+        idx["files"] = {}
+    if not isinstance(idx.get("versions"), list):
+        idx["versions"] = []
+    idx["versions"] = [v for v in idx["versions"] if _fh_entry_ok(v)]
+    idx["files"] = {k: r for k, r in idx["files"].items() if isinstance(k, str) and isinstance(r, dict)}
+    for k, r in idx["files"].items():
+        if r.get("beside") and not _fh_beside_ok(k, r["beside"]):
+            r["beside"] = ""
     vdir = fh_dir() / "v"
     if any(fh_secret_path(v.get("path", "")) for v in idx["versions"]) or any(fh_secret_path(k) for k in idx["files"]):
         # copies of secrets an older version kept: removed
@@ -42413,8 +42525,7 @@ class BackupManagerApp(App):
         self.push_screen(box)
 
         def work() -> None:
-            excl = [".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~", ".backupmanager-kept/**"] + \
-                skip_patterns(res)
+            excl = rclone_job_excludes(res)   # (the run's own list — the preview never shows deletes it won't do)
             copies, deletes, errs = 0, [], []
             dests = sync_dests(res)
             for n, d in enumerate(dests, 1):

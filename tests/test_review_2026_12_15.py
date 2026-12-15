@@ -472,7 +472,7 @@ def test_root_files_decided_as_root(tmp_path, monkeypatch):
     answers["realpath"] = lambda c: R(0, str(BM.HOME) + "/.config/rclone/rclone.conf\n")
     assert BM.root_may_read("/root/.config/rclone/rclone.conf") is False       # (a link into a home folder)
     answers["realpath"] = lambda c: R(0, "/root/.config/rclone/rclone.conf\n")
-    answers["stat"] = lambda c: R(0, "0 600\n")
+    answers["stat"] = lambda c: R(0, "0 600 regular file\n")
     monkeypatch.setattr(BM, "root_safe_dir_as_root", lambda d: True)
     assert BM.root_may_read("/root/.config/rclone/rclone.conf") is True        # (root's own, as root sees it)
     answers.clear()
@@ -524,3 +524,67 @@ def test_hand_made_kept_folders_follow_the_rules(tmp_path):
     run("95%")   # (nearly full: everything before today goes — today's stays until tomorrow's run)
     for side in (a, b):
         assert sorted(p.name for p in (side / ".backupmanager-kept").iterdir()) == ["mine", f"replaced-{today}_000000"]
+
+
+
+def test_root_files_strict_rule(tmp_path):
+    """The owner's strict rule (round 6): a link on the way to a file root would use — even one leading to a root-owned
+    file — or a missing file means root's own copy; a key file a config names that's missing is said (never left
+    pointing into a home folder); a folder a remote names is left as it is; a config that makes rclone run a program
+    never goes to root."""
+    link = tmp_path / "rclone.conf"
+    link.symlink_to("/etc/passwd")
+    assert BM.root_may_read(str(link)) is False
+    assert BM.root_may_read(str(tmp_path / "missing.conf")) is False
+    assert BM.root_may_read("/etc/passwd") is True   # (real, root's, root's folders all the way)
+    conf = (f"[nas]\ntype = sftp\nkey_file = {BM.HOME}/.ssh/notyet\n"
+            f"[vault]\ntype = crypt\nremote = {BM.HOME}/vault\n").encode()
+    (BM.HOME / "vault").mkdir(parents=True, exist_ok=True)
+    out, extra = BM.root_rclone_conf_copy(conf, tmp_path / "root", "t")
+    assert [d for d, _p in extra] == [None]                   # (the missing key: said, not left as it was)
+    assert f"remote = {BM.HOME}/vault" in out.decode()        # (a folder: untouched)
+    assert BM.root_conf_problem(b"[nas]\ntype = sftp\nssh = /tmp/evil\n")
+    assert BM.root_conf_problem(b"[nas]\ntype = sftp\nkey_file = /k\n") is None
+
+
+def test_program_files_never_in_config_backups():
+    """Round 6: bin/ (the copies timers run) and official-plugins/ went into config backups and came back from them —
+    an archive could bring back program code the timers run. Left out and refused, by the app and by the kit (which
+    keeps its own copy of the list — they must match)."""
+    for d in BM.CFGBAK_PROGRAM_DIRS:
+        assert not BM._cfgbak_allowed_dest("app", BM.CONFIG_DIR / d / "x.py")
+        kit_line = [ln for ln in BM.RESTORE_KIT_SH.split("def allowed(cat, p):", 1)[1].splitlines()
+                    if "under(p, CFG) and not any" in ln][0]
+        assert f'"{d}"' in kit_line
+    assert BM._cfgbak_allowed_dest("app", BM.CONFIG_DIR / "state.json")
+
+
+def test_logins_left_out_of_every_setting():
+    """Round 6: a backup "without passwords" kept user:password@ when the password had @ or / in it, and in fields
+    nobody had listed. Every text value is cleaned; on the same computer they come back whole."""
+    st = {"restic_jobs": [{"name": "r", "repo": "rest:https://u:p@ss/w@nas/x"}],
+          "monitors": [{"target": "https://user:pw@mon.example/h?token=abc&x=1"}],
+          "syncs": [{"dest": "sftp://alex@nas//x"}]}
+    out = json.loads(BM.state_without_secrets(json.dumps(st).encode()))
+    text = json.dumps(out)
+    assert "p@ss" not in text and "pw@" not in text and "abc" not in text
+    assert out["syncs"][0]["dest"] == "sftp://alex@nas//x"         # (a bare user: no secret)
+    back = BM.cfgbak_keep_secrets(out, st)
+    assert back["restic_jobs"][0]["repo"] == st["restic_jobs"][0]["repo"]
+    assert back["monitors"][0]["target"] == st["monitors"][0]["target"]
+
+
+def test_file_history_index_is_checked(monkeypatch):
+    """Round 6: the file-history index (restorable from an archive) was trusted: "stored": "../../x" made deleting a
+    version delete a file elsewhere; a "beside" path anywhere. Only names the app makes are kept."""
+    idx = {"files": {"/etc/fstab": {"beside": "/home/alex/.bashrc"}, 5: {}},
+           "versions": [{"path": "/etc/fstab", "stored": "../../state.json"},
+                        {"path": "/etc/fstab", "stored": None}, "junk"]}
+    BM.fh_dir().mkdir(parents=True, exist_ok=True)
+    BM._fh_index_path().write_text(json.dumps(idx))
+    got = BM.fh_load()
+    assert [v.get("stored") for v in got["versions"]] == [None]
+    assert got["files"]["/etc/fstab"]["beside"] == ""
+    BM._fh_index_path().write_text("[1, 2]")
+    assert BM.fh_load()["versions"] == []
+    BM._fh_index_path().unlink()

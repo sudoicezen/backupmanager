@@ -441,6 +441,32 @@ def test_skip_list_names_with_brackets_and_braces_are_left_alone(home, tool):
         assert (dest / k).exists(), f"{tool} deleted {k}, which is on the skip list"
 
 
+@pytest.mark.parametrize("tool", ["rclone", "rsync"])
+def test_emptied_source_is_held_with_no_deletion_limit(home, tool):
+    """Round 6: the "source emptied" hold sat inside "if there's a deletion limit" — with the limit at 0 (no limit),
+    rm -rf Folder/* made the next mirror delete everything. The check runs whatever the limit."""
+    if not shutil.which(tool):
+        pytest.skip(f"{tool} isn't installed")
+    tmp_path, src, _pw = home
+    dest = tmp_path / f"nolimit-{tool}"
+    dest.mkdir()
+    assert BM.ensure_sync_marker(str(dest))[0]
+    job = {"id": f"nolim-{tool}", "label": "nolim", "source": str(src), "dest": str(dest), "mode": "oneway",
+           "trigger": "manual", "tool": tool, "max_delete": 0, "keep_deleted_days": 0}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    assert BM.apply_sync_job(st, job)[0]
+    _run(Path(job["script_path"]))
+    before = sorted(p.relative_to(dest) for p in dest.rglob("*") if p.is_file() and p.name != ".sync")
+    assert before
+    for p in list(src.iterdir()):
+        if p.name not in (".sync", BM.CRUMB_NAME):
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+    subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300,
+                   env={**os.environ, "HOME": os.environ["HOME"]})
+    after = sorted(p.relative_to(dest) for p in dest.rglob("*") if p.is_file() and p.name != ".sync")
+    assert after == before, f"{tool} mirror with no deletion limit emptied Path 2"
+
+
 @pytest.mark.parametrize("tool,leftover", [("rclone", ""), ("rsync", ""), ("rclone", "~$report.docx"),
                                            ("rsync", "~$report.docx"), ("rsync", ".~lock.notes.odt#")])
 def test_mirror_never_empties_the_destination_when_its_source_was_emptied(home, tool, leftover):

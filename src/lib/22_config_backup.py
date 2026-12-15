@@ -27,6 +27,11 @@ CFGBAK_SENSITIVE = {"secrets", "rclone", "sshkeys", "kopia", "history"}
 CFGBAK_REMAP_CATS = {"app", "units", "scripts", "kopia", "ssh", "system", "rclone"}
 
 
+
+# the program's own files in its settings folder: never backed up, never put back from an archive (an older or changed
+# copy there is code the timers or the app would run) — the app writes its own
+CFGBAK_PROGRAM_DIRS = ("venv", "modules", "official-plugins", "bin")
+
 def rclone_config_path() -> Path:
     if shutil.which("rclone"):
         try:
@@ -230,7 +235,8 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         return n.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
                            ".repo")) or ".rclone-" in n
     if cat in ("app", "secrets", "kopia"):
-        return under(p, CFG) and not under(p, CFG + "/venv") and not under(p, CFG + "/modules")
+        # (never the program's own files: venv, add-ons, the copies timers run — backupmanager's CFGBAK_PROGRAM_DIRS)
+        return under(p, CFG) and not any(under(p, CFG + "/" + d) for d in ("venv", "modules", "official-plugins", "bin"))
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         rel = p[len(HOME) + 1:] if under(p, HOME) else ""
         return (under(p, HOME) and n.endswith(".conf") and "rclone" in n) or (os.path.basename(d) == "v" and (
@@ -515,6 +521,11 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
         python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.get("local_plugins") and d.update(local_plugins={}); json.dump(d, open(p, "w"), indent=2)' "$src" 2>/dev/null \
             || { warn "Couldn't read the saved settings to clear the add-on approvals - state.json left out; set it up again in the app."; continue; }
     fi
+    if [ "$dest" = "$HOME/.config/backupmanager/state.json" ] && grep -q '"_secrets_left_out": true' "$src" 2>/dev/null; then
+        # (the app puts this computer's own passwords and logins back when it restores; this kit can't — said, and
+        # the settings you had stay beside as *.before-restore-*)
+        warn "These settings were saved without passwords and logins: open backupmanager and use Restore there to keep this computer's own, or enter them again (your old settings stay beside as state.json.before-restore-$STAMP)."
+    fi
     if [ "$root" = 1 ]; then
         if $SUDO test -f "$dest" && ! same "$SUDO" "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
         # Backrest's passwords and settings: the folder itself must stay root-only too
@@ -750,10 +761,43 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
         base in CFGBAK_SECRET_FILES or fn.endswith(ext) or base.endswith(ext) or base == ".env"
 
 
+_URL_QS_SECRET_RE = re.compile(r"(?i)([?&](?:token|access_token|key|api_?key|password|pass|pwd|secret|sig|signature)=)[^&\s#]+")
+_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{0,64}):(\S*)@(?=[^\s@/]+)")
+
+
 def _no_password_login(u: str) -> str:
-    """An address without a password in it: user:password@ goes (rest:https://u:pw@nas/x → rest:https://nas/x); a
-    bare user@ (ssh://alex@nas/…, sftp:alex@nas:/…) stays — it's no secret, and without it the job can't connect."""
-    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s:]*:[^/@\s]*@", r"\1", u or "", flags=re.I)
+    """Text without the password of any address in it: user:password@ goes — up to the LAST @ of the address (a
+    password with @ or / in it leaves nothing behind); a bare user@ (ssh://alex@nas/…) stays — no secret, and
+    without it the job can't connect. One function for every value a backup "without passwords" carries."""
+    if not isinstance(u, str):
+        return u
+    u = _URL_PW_RE.sub(r"\1", u)
+    # (and a secret in an address's query: ?token=…, &key=…, password=, secret=, sig=)
+    return _URL_QS_SECRET_RE.sub(r"\1", u)
+
+
+def _strip_all_logins(v):
+    """Every text value, anywhere in the settings — not a list of known fields (round 6: the third leak came from a
+    field nobody had listed)."""
+    if isinstance(v, str):
+        return _no_password_login(v)
+    if isinstance(v, list):
+        return [_strip_all_logins(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _strip_all_logins(x) for k, x in v.items()}
+    return v
+
+
+def _put_back_logins(new, old):
+    """After restoring onto the computer that had them: a value whose login was taken out comes back whole (same
+    place, same value but for the login) — a new computer keeps them without."""
+    if isinstance(new, str) and isinstance(old, str):
+        return old if new != old and _no_password_login(old) == new else new
+    if isinstance(new, dict) and isinstance(old, dict):
+        return {k: (_put_back_logins(x, old[k]) if k in old else x) for k, x in new.items()}
+    if isinstance(new, list) and isinstance(old, list) and len(new) == len(old):
+        return [_put_back_logins(a, b) for a, b in zip(new, old)]
+    return new
 
 
 def _job_repo_dicts(job: dict) -> list[dict]:
@@ -785,6 +829,7 @@ def state_without_secrets(data: bytes) -> bytes:
                     r["repo"] = _no_password_login(r["repo"])
     if isinstance(st.get("notify"), dict) and st["notify"].get("ntfy_url"):
         st["notify"]["ntfy_url"] = ""
+    st = _strip_all_logins(st)
     st["_secrets_left_out"] = True
     return json.dumps(st, indent=2).encode()
 
@@ -828,6 +873,7 @@ def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
             for r, ro in zip(_job_repo_dicts(job), _job_repo_dicts(o)):
                 if r.get("repo") and ro.get("repo") and _no_password_login(ro["repo"]) == r["repo"]:
                     r["repo"] = ro["repo"]
+    new.update(_put_back_logins({k: v for k, v in new.items() if k not in ("backrest_jobs", "notify")}, old))
     n_old, n_new = old.get("notify") or {}, new.get("notify")
     if isinstance(n_new, dict) and not n_new.get("ntfy_url") and n_old.get("ntfy_url"):
         n_new["ntfy_url"] = n_old["ntfy_url"]
@@ -857,7 +903,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
     skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
-                 "modules"}   # (add-on files: checked by their own fingerprints, never restored from an archive)
+                 "modules", "official-plugins",   # (add-on files: checked by their own fingerprints, never restored)
+                 "bin"}   # (the program copies the timers run — backupmanager.py, bm-alert.py: the app writes its own)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())
@@ -1718,7 +1765,7 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat in ("app", "secrets", "kopia"):
         # (never the program's add-on files: they're checked by their own fingerprints — an archive must never bring
         # back an older add-on)
-        return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv") and not under(CONFIG_DIR / "modules")
+        return under(CONFIG_DIR) and not any(under(CONFIG_DIR / d) for d in CFGBAK_PROGRAM_DIRS)
     if cat == "rclone":   # (an rclone config — or 🗂 an earlier copy of it, kept where the history rule allows)
         return (under(HOME) and dest.name.endswith(".conf") and "rclone" in dest.name) or (dest.parent.name == "v" and (
             under(CONFIG_DIR / "file-history") or (under(HOME) and not any(

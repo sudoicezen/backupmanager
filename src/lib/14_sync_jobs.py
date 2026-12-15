@@ -860,21 +860,7 @@ sync_worker() {
         # what the sync leaves out — ONE list, also for the "source emptied" check (a source with only a file the sync
         # skips, like Word's ~$report.docx lock, has nothing to sync: it counts as emptied)
         local SYNC_EXCL=(
-            --exclude "*.tmp"
-            --exclude "*.part"
-            --exclude "*.partial"
-            --exclude "*~"
-            --exclude "~\$*"
-            --exclude ".~lock.*#"
-            --exclude ".*.sw[po]"
-            --exclude ".#*"
-            --exclude "*.crdownload"
-            --exclude ".goutputstream-*"
-            --exclude ".sync"
-            --exclude ".backupmanager-crumb.json"
-            --exclude ".backupmanager-kept/**"
-            --exclude ".backupmanager-kept"
-            --exclude ".backupmanager-probe-*"
+            @@RCLONE_BUILTIN_EXCL@@
             "${OWN_EXCL[@]}"
             "${NETX[@]}"
             "${SKIP_EXCL[@]}"
@@ -1004,22 +990,35 @@ sync_worker() {
             # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
             [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
-            local NDEL=0 EMPTIED_SRC=0
-            if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
-                # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
-                NDEL=$(@@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
-                ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
-                # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few)
-                # (what rsync itself would send, with the same excludes: anything but a folder line — "d…" — is a file)
-                if (( NDEL > 0 )) && [[ "$SOURCE" != *:* ]] && [[ -z "$(@@VR@@rsync -r --list-only "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null | grep -v '^d' | head -n 1)" ]]; then
+            local NDEL=0 EMPTIED_SRC=0 DRC=0
+            if [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 0 )); then
+                # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
+                # that many and stops, and an emptied source must be caught however few files would go
+                local DRYF; DRYF=$(mktemp)
+                @@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$DRYF" 2>&1
+                DRC=$?
+                NDEL=$(grep -c '^\*deleting' "$DRYF")
+                # (an unreadable file or two: rsync says so and deletes nothing that run — the count is still good)
+                grep -q "skipping file deletion" "$DRYF" && DRC=0
+                rm -f "$DRYF"
+                (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
+                # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few —
+                # on another computer too; what rsync itself would send, with the same excludes: anything but a folder
+                # line — "d…" — is a file)
+                if (( DRC == 0 && NDEL > 0 )) && [[ -z "$(@@VR@@rsync -r --list-only -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${RSX[@]}" "${SOURCE%/}/" 2>/dev/null | grep -v '^d' | head -n 1)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 ROPTS+=(--max-delete="$ALLOW_MAX")
             fi
-            if [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
+            if (( DRC != 0 && DRC != 24 )); then   # (24: files vanished while it looked — normal for a folder in use)
+                # (the count failed or was stopped: never the real mirror without it — this run does nothing)
+                log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
+                echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced" > "$RUN_LOG"
+                EXIT_CODE=$DRC
+            elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
-            elif (( NDEL > MAX_DELETE )); then
+            elif (( MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
@@ -1287,11 +1286,7 @@ sync_worker() {
                     # baseline (never deletes). A side that HAD files and has none now - everything was deleted there:
                     # held, and you decide in backupmanager (apply it on the other side too - those files are moved
                     # aside, not destroyed - or bring them back). A side that can't be read: left alone.
-                    local FILT=(--exclude "*.tmp" --exclude "*.part" --exclude "*.partial" --exclude "*~"
-                                --exclude "~\$*" --exclude ".~lock.*#" --exclude ".*.sw[po]" --exclude ".#*"
-                                --exclude "*.crdownload" --exclude ".goutputstream-*" --exclude ".sync"
-                                --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**"
-                                "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+                    local FILT=("${SYNC_EXCL[@]}")   # (the same list the run uses)
                     local F1="" F2=""
                     if rclone lsf --max-depth 1 "$SOURCE" >/dev/null 2>&1 && rclone lsf --max-depth 1 "$DEST" >/dev/null 2>&1; then
                         F1=$(rclone lsf -R --files-only "${FILT[@]}" "$SOURCE" 2>/dev/null | head -n 1)
@@ -1394,26 +1389,35 @@ sync_worker() {
             bm_keep_after copy
         else
             bm_kept_tidy "$(bm_kept_root "$DEST")"   # (before any hold: a held run clears old copies too)
-            local MD=() NDEL=0 EMPTIED_SRC=0
-            if (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
-                # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
+            local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0
+            if (( ALLOWED == 0 )); then
+                # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
+                # that many and stops, and an emptied source must be caught however few files would go
                 local DRY
                 DRY=$(mktemp)
                 @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                DRC=$?
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
+                # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
+                grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
                 rm -f "$DRY"
-                MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
+                (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
                 # a listing that fails says nothing, so it holds too — the safe side)
-                if (( NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" "${SYNC_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
+                if (( DRC == 0 && NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" "${SYNC_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
                     EMPTIED_SRC=1
                 fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 MD=(--max-delete "$ALLOW_MAX")
             fi
-            if [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
+            if (( DRC != 0 )); then
+                # (the count failed or was stopped: never the real mirror without it — this run does nothing)
+                log_msg "ERROR: couldn't count what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
+                echo "ERROR: couldn't count the deletions first (rclone exit $DRC) - nothing was synced" > "$RUN_LOG"
+                EXIT_CODE=$DRC
+            elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
-            elif (( NDEL > MAX_DELETE )); then
+            elif (( MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             else
                 bm_keep_setup
@@ -1889,6 +1893,24 @@ def root_read_foreign_folders(job: dict) -> list[str]:
     return out
 
 
+ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|.*_command)$", re.I)
+
+
+def root_conf_problem(data: bytes) -> str | None:
+    """Why an rclone config must not go to root as it is: a setting that makes rclone RUN a program (an sftp remote's
+    `ssh = …`, a `…_command`) — root would run it at every run, and the config is yours to change. Checked like a
+    Backrest plan's own options (round 6, the owner's strict rule)."""
+    text = data.decode("utf-8", "replace")
+    if rclone_conf_encrypted(text):
+        return None
+    for ln in text.splitlines():
+        kv = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", ln)
+        if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
+            return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
+                    "Use rclone's own SSH (key_file) for that remote, or run this job as you")
+    return None
+
+
 def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes, list[tuple[bytes, Path]]]:
     """Root's copy of an rclone config, plus copies of the files its remotes name (an SSH key_file, a
     service_account_file, a known_hosts_file…) when your user could change them: root then never reads a file
@@ -1905,11 +1927,14 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
         kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.+?)\s*$", ln)
         if kv and section:
             val = os.path.expanduser(kv.group(4))
-            if val.startswith("/") and os.path.lexists(val) and not root_may_read(val):
-                # (one reader for root's files — a root-only key in a home folder too; one that can't be read is
-                # said by the caller, never quietly left pointing into a home folder)
+            # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
+            # remote's `remote = /home/…`) is left as it is. One root may not use directly is copied for root, read
+            # through the one reader; one that isn't there is said by the caller (None) — never left pointing into
+            # a home folder)
+            if kv.group(2).lower().endswith("_file") and val.startswith("/") and not os.path.isdir(val) \
+                    and not root_may_read(val):
                 dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
-                extra.append((read_bytes_maybe_root(val), dest))
+                extra.append((read_bytes_maybe_root(val) if os.path.lexists(val) else None, dest))
                 ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
         out.append(ln)
     return ("\n".join(out) + "\n").encode(), extra
@@ -1975,9 +2000,12 @@ def install_root_rclone_config() -> tuple[bool, str]:
         data = Path(src).read_bytes()
     except OSError:
         return True, ""   # no rclone config (rsync jobs): nothing to copy
+    why = root_conf_problem(data)
+    if why:
+        return False, f"Your rclone config can't go to root as it is: {why}"
     data, extra = root_rclone_conf_copy(data, ROOT_SYNC_STATE_DIR, f"rclone-{os.getuid()}")
     if any(fdata is None for fdata, _d in extra):   # (a key file it names can't be read: nothing changed, said)
-        return False, "a key file your rclone config names can't be read — root's copy wasn't changed"
+        return False, "a key file your rclone config names isn't there or can't be read — root's copy wasn't changed"
     # (copies of key files the config no longer names: removed first)
     subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-name",
                     f"rclone-{os.getuid()}-*", "-type", "f", "-delete"], capture_output=True)
@@ -2491,6 +2519,18 @@ RSYNC_BUILTIN_EXCLUDES = (".sync", ".backupmanager-crumb.json", "*.tmp", "*.part
                           ".goutputstream-*")
 
 
+# rclone's own leave-alones — ONE list for the run (SYNC_EXCL), its preview, and every check the app makes of a side
+# (emptied? apply the deletion, bring files back): they drifted apart three times (C1, K12, round 6)
+RCLONE_BUILTIN_EXCLUDES = ("*.tmp", "*.part", "*.partial", "*~", "~$*", ".~lock.*#", ".*.sw[po]", ".#*",
+                           "*.crdownload", ".goutputstream-*", ".sync", ".backupmanager-crumb.json",
+                           ".backupmanager-kept/**", ".backupmanager-kept", ".backupmanager-probe-*")
+
+
+def rclone_job_excludes(job: dict) -> list[str]:
+    """The patterns a job's rclone run leaves alone (but for drives mounted inside, found at run time)."""
+    return [*RCLONE_BUILTIN_EXCLUDES, *own_run_excludes(job), *skip_patterns(job, "rclone")]
+
+
 def rsync_job_excludes(job: dict) -> list[str]:
     """The --exclude arguments a job's rsync run uses (but for drives mounted inside, found at run time)."""
     out: list[str] = []
@@ -2551,6 +2591,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "KEEP_DAYS": str(sync_keep_days(job)),
         "DAY_LOG_MB": str(SYNC_DAY_LOG_MB),
         "RSYNC_BUILTIN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in RSYNC_BUILTIN_EXCLUDES),
+        "RCLONE_BUILTIN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in RCLONE_BUILTIN_EXCLUDES),
         "ROOT_RUN": "1" if job.get("trigger") == "cron-root" else "0",
         "SETTLE": str(sync_timing(state, job, "settle_seconds")),
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
@@ -2595,7 +2636,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN",
+        safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "RCLONE_BUILTIN_EXCL",
                                   "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "BWLIMIT_RCLONE",
                                   "BWLIMIT_RSYNC") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
@@ -3323,8 +3364,7 @@ def manychanged_restore_cmd(job: dict, side: int, stamp: str) -> list[str]:
     file there that's replaced or removed is MOVED into a hidden .backupmanager-kept/replaced-<date> folder on it
     (never synced, never destroyed: an edit of yours made meanwhile is in there too)."""
     here, other = (job["source"], job["dest"]) if side == 1 else (job["dest"], job["source"])
-    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job, "rclone") + own_run_excludes(job)
+    excl = rclone_job_excludes(job)   # (the run's own list: what it leaves alone never counts here either)
     local = not is_rclone_remote(here)
     if local:
         excl += [f"/{os.path.relpath(mp, here).strip('/')}/**" for mp, _t in net_mounts_inside(here)]
@@ -3338,8 +3378,7 @@ def emptied_move_cmd(job: dict, stamp: str) -> list[str]:
     .backupmanager-kept/deleted-<date> folder there (never synced), not destroyed. The .sync marker, the crumb and the
     job's skip list stay where they are."""
     other = job["dest"] if sync_emptied(job) == 1 else job["source"]
-    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job, "rclone") + own_run_excludes(job)
+    excl = rclone_job_excludes(job)   # (the run's own list: what it leaves alone never counts here either)
     local = not is_rclone_remote(other)
     if local:                     # (a drive mounted inside stays where it is — never carried off to this disk)
         excl += [f"/{os.path.relpath(mp, other).strip('/')}/**" for mp, _t in net_mounts_inside(other)]
@@ -3352,8 +3391,7 @@ def emptied_side_still_empty(job: dict) -> bool | None:
     """Right before "apply": is the emptied side STILL empty (no file put back meanwhile)? None = can't tell."""
     gone = sync_emptied(job)
     side = job["source"] if gone == 1 else job["dest"]
-    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
-        skip_patterns(job, "rclone") + own_run_excludes(job)
+    excl = rclone_job_excludes(job)   # (the run's own list: what it leaves alone never counts here either)
     rc, out = _run_quiet(["rclone", "lsf", "-R", "--files-only", side] + [x for p in excl for x in ("--exclude", p)],
                          timeout=600)
     return None if rc != 0 else not out.strip()

@@ -505,8 +505,7 @@
         self.push_screen(box)
 
         def work() -> None:
-            excl = [".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~", ".backupmanager-kept/**"] + \
-                skip_patterns(res)
+            excl = rclone_job_excludes(res)   # (the run's own list — the preview never shows deletes it won't do)
             copies, deletes, errs = 0, [], []
             dests = sync_dests(res)
             for n, d in enumerate(dests, 1):

@@ -59,8 +59,10 @@ def smb_share_section(sh: dict) -> str:
         # Anonymous read & write. No "valid users" (it would turn anonymous visitors away); named users
         # can still log in. Everyone acts as the folder's owner so files stay usable.
         lines.append("   guest ok = yes")
+        # (anonymous writers never act as root — a root-owned folder (a freshly formatted disk) gave every guest root's
+        # rights there: then "nobody")
         if sh.get("force_user"):
-            lines.append(f"   force user = {sh['force_user']}")
+            lines.append(f"   force user = {'nobody' if sh['force_user'] == 'root' else sh['force_user']}")
     elif anon_ro:
         # No "valid users" here: it would turn the anonymous visitors away.
         lines.append("   guest ok = yes")
@@ -130,7 +132,10 @@ def nfs_export_line(ex: dict) -> str:
     if ex.get("squash") == "none":
         opts.append("no_root_squash")
     elif ex.get("squash") == "all":
-        opts += ["all_squash", f"anonuid={ex.get('anonuid', 65534)}", f"anongid={ex.get('anongid', 65534)}"]
+        # (every client acts as one account — never root (uid 0): a root-owned folder made every client root there,
+        # able to leave a setuid-root file for any local user; then nobody)
+        au, ag = int(ex.get("anonuid", 65534) or 65534), int(ex.get("anongid", 65534) or 65534)
+        opts += ["all_squash", f"anonuid={au or 65534}", f"anongid={ag or 65534}"]
     elif ex.get("squash") == "anon_ro":
         opts[0] = "ro"  # anonymous read-only is read-only whatever the checkbox says
         opts += ["all_squash", "anonuid=65534", "anongid=65534"]

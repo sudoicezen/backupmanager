@@ -77,13 +77,37 @@ def fh_secret_path(path: str) -> bool:
         (p.startswith(str(ROOT_LIB_DIR).rstrip("/") + "/") and "backrest" in name)   # (older ones held logins)
 
 
+FH_STORED_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")
+
+
+def _fh_entry_ok(v) -> bool:
+    """A version record the app could have written: its copy's name exactly as the app makes them (never a path —
+    a crafted index from an archive made the app delete files elsewhere: "stored": "../../x")."""
+    return isinstance(v, dict) and isinstance(v.get("path", ""), str) and \
+        (v.get("stored") is None or (isinstance(v["stored"], str) and FH_STORED_RE.fullmatch(v["stored"]) is not None))
+
+
+def _fh_beside_ok(path: str, beside) -> bool:
+    """An "original kept beside" record: only <that same file>.old-<time>, never anything else."""
+    return isinstance(beside, str) and beside.startswith(path + ".old-") and "/" not in beside[len(path):]
+
+
 def fh_load() -> dict:
     try:
         idx = json.loads(_fh_index_path().read_text())
     except (OSError, ValueError):
         idx = {}
-    idx.setdefault("files", {})
-    idx.setdefault("versions", [])
+    if not isinstance(idx, dict):   # (damaged: never a crash, never history quietly stopping)
+        idx = {}
+    if not isinstance(idx.get("files"), dict):
+        idx["files"] = {}
+    if not isinstance(idx.get("versions"), list):
+        idx["versions"] = []
+    idx["versions"] = [v for v in idx["versions"] if _fh_entry_ok(v)]
+    idx["files"] = {k: r for k, r in idx["files"].items() if isinstance(k, str) and isinstance(r, dict)}
+    for k, r in idx["files"].items():
+        if r.get("beside") and not _fh_beside_ok(k, r["beside"]):
+            r["beside"] = ""
     vdir = fh_dir() / "v"
     if any(fh_secret_path(v.get("path", "")) for v in idx["versions"]) or any(fh_secret_path(k) for k in idx["files"]):
         # copies of secrets an older version kept: removed

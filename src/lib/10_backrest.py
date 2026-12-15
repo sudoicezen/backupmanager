@@ -600,33 +600,30 @@ def br_remove_side_units(plan: dict) -> None:
 
 
 def root_may_read(path: str) -> bool:
-    """May root use this file directly (at every run), not a copy of its own made when the job is saved? Only when the
-    file and every folder from it up to / belong to root alone — as ROOT sees it: what your user can't look into is
-    asked of root (sudo), never guessed (review of 2026-12-15: /root/.config/rclone may be a link into a home folder).
-    Anything not known — no sudo at hand — means a copy."""
+    """May root use this file directly (at every run), not a copy of its own made when the job is saved? The owner's
+    strict rule (round 6): only a file that IS there, reached through no link at all, in folders that are root's alone
+    all the way up to / — as ROOT sees it (what your user can't look into is asked of root). Anything else — a link on
+    the way, a missing file, no sudo at hand — means root's own copy."""
     p = os.path.abspath(str(path))
     if p.startswith(str(BR_SECRET_DIR).rstrip("/") + "/"):
         return True                                   # (root's own copies)
     homes = {str(HOME).rstrip("/"), "/home", "/var/home"}
-
-    def in_home(x: str) -> bool:
-        return any(x == h or x.startswith(h + "/") for h in homes)
-    if in_home(p):
+    if any(p == h or p.startswith(h + "/") for h in homes):
         return False
     try:
-        st = os.stat(path)
-        real = os.path.realpath(path)
-        return not in_home(real) and st.st_uid == 0 and not st.st_mode & 0o022 and root_safe_dir(str(Path(real).parent))
+        st = os.lstat(path)
+        return os.path.realpath(p) == p and stat.S_ISREG(st.st_mode) and st.st_uid == 0 and \
+            not st.st_mode & 0o022 and root_safe_dir(str(Path(p).parent))
     except PermissionError:
         pass
-    except OSError:   # not there (yet): outside home folders, nothing to copy
-        return True
-    r = subprocess.run(["sudo", "-n", "realpath", "-e", "--", p], capture_output=True, text=True)
-    real = r.stdout.strip()
-    if r.returncode != 0 or not real.startswith("/") or in_home(real):
+    except OSError:   # not there: root would read whatever appears there later — a copy (or none) instead
         return False
-    s = subprocess.run(["sudo", "-n", "stat", "-c", "%u %a", "--", real], capture_output=True, text=True).stdout.split()
-    return len(s) == 2 and s[0] == "0" and not int(s[1], 8) & 0o022 and root_safe_dir_as_root(str(Path(real).parent))
+    r = subprocess.run(["sudo", "-n", "realpath", "-e", "--", p], capture_output=True, text=True)
+    if r.returncode != 0 or r.stdout.strip() != p:   # (not there, a link on the way, or no sudo: a copy)
+        return False
+    s = subprocess.run(["sudo", "-n", "stat", "-c", "%u %a %F", "--", p], capture_output=True, text=True).stdout.split(None, 2)
+    return len(s) == 3 and s[0] == "0" and not int(s[1], 8) & 0o022 and s[2].strip() == "regular file" and \
+        root_safe_dir_as_root(str(Path(p).parent))
 
 
 def br_rclone_conf(d: dict) -> str:
@@ -686,6 +683,12 @@ def br_root_copies(job: dict) -> list[tuple[bytes | None, Path]]:
 def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     """Make root's copies (all of them with refresh, else the missing ones: a plan installed by an older version).
     Needs cached sudo."""
+    for d in br_dests(job):   # (a config that would make root run a program: never installed — an old copy neither)
+        rc = d.get("rclone_conf", "")
+        data = read_bytes_maybe_root(rc) if rc and br_rclone_conf(d) != rc else None
+        why = root_conf_problem(data) if data else None
+        if why:
+            return False, f"{rc} can't go to root as it is: {why}"
     for data, dest in br_root_copies(job):
         have = subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0
         if data is None:   # (its source is gone or can't be read: the copy root has stays; none at all → said)

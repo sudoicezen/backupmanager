@@ -2559,8 +2559,10 @@ async def test_stop_reaches_every_destination_of_a_sync(tmp_path):
     assert BM.apply_sync_job(st, job, None)[0]
 
     def rclones() -> list[int]:
-        out = subprocess.run(["pgrep", "-f", f"rclone.*{a}"], capture_output=True, text=True).stdout.split()
-        return [int(x) for x in out]
+        # (the copies themselves: each destination first counts its deletions with a short --dry-run — two of those
+        # seen at once, one gone a moment later, failed this test on a busy machine)
+        out = subprocess.run(["pgrep", "-af", f"rclone.*{a}"], capture_output=True, text=True).stdout.splitlines()
+        return [int(x.split()[0]) for x in out if "--dry-run" not in x and " lsf " not in x]
     app = BM.BackupManagerApp()
     async with app.run_test(size=(160, 50)) as pilot:
         await pilot.pause(0.3)
@@ -2816,9 +2818,13 @@ def test_mirror_to_a_buckets_root_keeps_inside_the_bucket(tmp_path):
     """Review of round 2: a mirror to a whole bucket (s3:mybucket) asked for its kept folder beside it —
     s3:.backupmanager-kept, a bucket that can't exist — and failed at every run. Now inside the bucket. Run against
     rclone's own S3 server, on this computer only."""
+    import re
     real = shutil.which("rclone")
     if not real:
         pytest.skip("rclone isn't installed")
+    if not re.search(r"(?m)^\s+s3\s", subprocess.run([real, "serve", "--help"], capture_output=True, text=True,
+                                                    timeout=30).stdout):
+        pytest.skip("this rclone has no S3 server of its own (1.65+)")
     import socket
     s = socket.socket()
     s.bind(("127.0.0.1", 0))

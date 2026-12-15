@@ -2335,3 +2335,75 @@ async def test_first_backup_guide_failed_backup_is_said_not_proven(home, monkeyp
             if shown:
                 break
     assert shown and shown[0][0] is False and "didn't finish (exit 1)" in shown[0][1] and drills == []
+
+
+async def test_first_backup_guide_proves_a_borg_backup_too(home, monkeypatch):
+    """The tool comes first now (2026-12-14), so the proof at the end works for every tool — Borg here, for real."""
+    if not shutil.which("borg"):
+        pytest.skip("borg isn't installed")
+    tmp_path, src, pw = home
+    job = {**_job(tmp_path, src, pw, repo=str(tmp_path / "borg-repo")), "engine": "borg", "encrypt": True,
+           "compression": "zstd"}
+    st = BM.load_state()
+    st["backup_jobs"] = [job]
+    BM.save_state(st)
+    assert BM.generate_engine_backup_files(job, st)[0]
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        app.state["backup_jobs"] = [job]
+
+        async def backup(title, cmd, env, log_dir, slug, restic, job_key=""):
+            r = await asyncio.to_thread(_run, Path(cmd[0]))
+            return r.returncode, r.stdout
+        monkeypatch.setattr(app, "_run_backup_with_progress", backup)
+        shown = []
+        monkeypatch.setattr(app, "_menu_fns", lambda title, items: shown.append(title))
+        monkeypatch.setattr(app, "_result", lambda title, ok, text: shown.append(f"{title}\n{text}"))
+        app._firstrun_run_and_prove(job, "home", "borg")
+        for _ in range(900):
+            await pilot.pause(0.1)
+            if shown:
+                break
+    assert shown and shown[0].startswith("✅ Your backup works."), shown
+    assert BM.last_drill_result("borg", job).endswith("restored")
+
+
+async def test_first_backup_guide_review_of_251(home, monkeypatch):
+    """Review of .251: a Borg script's exit 1 is a failure (it already turns borg's warnings into 0) — never "proven";
+    "Just run the first backup" for Borg/Kopia/tar asks its worker to "run" (it crashed with "backup"); changing the
+    tool keeps a place the new tool can use."""
+    tmp_path, src, pw = home
+    job = {**_job(tmp_path, src, pw, repo=str(tmp_path / "b")), "engine": "borg"}
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        monkeypatch.setattr(BM, "generate_engine_backup_files", lambda *a, **k: (True, ""))
+        monkeypatch.setattr(BM, "backup_script_path", lambda e, n: tmp_path / "x.sh")
+        (tmp_path / "x.sh").write_text("#!/bin/sh\n")
+
+        async def backup(*a, **k):
+            return 1, "Partly Failed"
+        monkeypatch.setattr(app, "_run_backup_with_progress", backup)
+        drills, shown, ran = [], [], []
+        monkeypatch.setattr(BM, "run_restore_drill", lambda *a, **k: drills.append(a) or 0)
+        monkeypatch.setattr(app, "_result", lambda title, ok, text: shown.append((ok, text)))
+        app._firstrun_run_and_prove(job, "home", "borg")
+        for _ in range(50):
+            await pilot.pause(0.1)
+            if shown:
+                break
+        assert shown and shown[0][0] is False and drills == []
+        items = []
+        monkeypatch.setattr(app, "_menu_fns", lambda title, its: items.extend(its))
+        monkeypatch.setattr(app, "run_engine_script_worker", lambda eng, j, action, *a: ran.append(action))
+        app._firstrun_next(job, "home", "borg")
+        next(fn for label, fn in items if label.startswith("▶ Just run"))()
+        assert ran == ["run"]
+        app._fb = {"engine": "borg", "dest": {"kind": "ssh", "host": "nas"}}
+        app._fb_tool()
+        await pilot.pause(0.3)
+        app.screen.query_one("#f-engine", BM.Select).value = "restic"
+        app.screen.query_one("#form-ok", BM.Button).press()
+        await pilot.pause(0.3)
+        assert app._fb["dest"]["host"] == "nas"                        # (restic can use SSH too: kept)

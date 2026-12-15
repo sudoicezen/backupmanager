@@ -1237,13 +1237,14 @@ async def test_first_backup_guide_walks_to_a_job(bm, monkeypatch, tmp_path):
         assert not isinstance(app.screen, bm.FormModal) or "Step 1" not in str(app.screen.fields[0])
         app.pop_screen()
         await pilot.pause(0.2)
-        await _fb_step(app, pilot)                                    # 1. the whole home folder (the default)
-        await _fb_step(app, pilot, press="#f-fb-back")                # ‹ Back from step 2 …
-        assert "Step 1" in app.screen.fields[0]["value"]              # … is step 1 again
+        assert [o[1] for o in app.screen.fields[1]["options"]] == ["restic", "borg", "kopia", "tar"]
+        await _fb_step(app, pilot)                                    # 1. the tool: restic (the default)
+        await _fb_step(app, pilot)                                    # 2. the whole home folder (the default)
+        await _fb_step(app, pilot, press="#f-fb-back")                # ‹ Back from step 3 …
+        assert "Step 2" in app.screen.fields[0]["value"]              # … is step 2 again
         await _fb_step(app, pilot)
-        await _fb_step(app, pilot, {"kind": "folder"})                # 2. a folder on this computer
-        await _fb_step(app, pilot, {"path": str(dest)})               # 3. which folder
-        await _fb_step(app, pilot, {"engine": "restic"})              # 4. restic
+        await _fb_step(app, pilot, {"kind": "folder"})                # 3. a folder on this computer
+        await _fb_step(app, pilot, {"path": str(dest)})               # 4. which folder
         await _fb_step(app, pilot)                                    # 5. every night, standard keep
         await _fb_step(app, pilot)                                    # 6. make a password
         summary = app.screen.fields[1]["value"]
@@ -1256,14 +1257,16 @@ async def test_first_backup_guide_walks_to_a_job(bm, monkeypatch, tmp_path):
         if real_which("borg"):                                        # borg, when it's installed
             app._firstrun_guide()
             await pilot.pause(0.4)
+            await _fb_step(app, pilot, {"engine": "borg"})            # (its plugin: turned on with the job)
+            await close_popups(app, pilot) if not isinstance(app.screen, bm.FormModal) else None
             await _fb_step(app, pilot)
             await _fb_step(app, pilot, {"kind": "folder"})
             await _fb_step(app, pilot, {"path": str(tmp_path / "other")})
-            await _fb_step(app, pilot, {"engine": "borg"})
             await _fb_step(app, pilot)
             await _fb_step(app, pilot)
             await _fb_step(app, pilot)
             bj = next(j for j in app.state["backup_jobs"] if j.get("engine") == "borg")
+            assert "borg" in app.state["plugins_enabled"]
             # ("my-files" is the restic job's: this one is my-files-2, in a folder of its own)
             assert bj["repo"] == f"{tmp_path / 'other'}/homeserver-borg-my-files-2" and bj["password_file"]
 
@@ -1284,17 +1287,18 @@ async def test_first_backup_guide_cloud_and_remote(bm, monkeypatch, tmp_path):
         monkeypatch.setattr(app, "_fb_remote_check", lambda name, top: app._fb_engine())
         app._firstrun_guide()
         await pilot.pause(0.4)
+        await _fb_step(app, pilot)                                    # restic
         await _fb_step(app, pilot)
         await _fb_step(app, pilot, {"kind": "b2"})
         await _fb_step(app, pilot, {"account": "0012ab", "key": "K00bmS3cr3tMark", "bucket": "my-backups"})
         assert put["rtype"] == "b2" and put["values"]["key"][0] == "K00bmS3cr3tMark"
-        opts = [o[1] for o in app.screen.fields[1]["options"]]
-        assert opts[0] == "restic" and "borg" not in opts                     # (borg can't go to cloud storage)
+        assert "Step 5" in app.screen.fields[0]["value"]             # (no "which tool?" after the place)
         assert bm.fb_repo("restic", app._fb["dest"], "homeserver") == "rclone:b2-backup:my-backups/backups/homeserver-restic"
         await close_popups(app, pilot)
         # an rclone remote already set up: 📂 Browse opens its folders
         app._firstrun_guide()
         await pilot.pause(0.4)
+        await _fb_step(app, pilot)
         await _fb_step(app, pilot)
         await _fb_step(app, pilot, {"kind": "remote"})
         await pilot.click("#f-path-browse")
@@ -1324,15 +1328,21 @@ async def test_first_backup_guide_review_fixes(bm, monkeypatch, tmp_path):
         await close_popups(app, pilot)
         app._firstrun_guide()
         await pilot.pause(0.4)
+        await _fb_step(app, pilot, {"engine": "tar"})                 # 1. tar (turns its plugin on)
+        if not isinstance(app.screen, bm.FormModal):
+            await close_popups(app, pilot)
         await _fb_step(app, pilot)
         await _fb_step(app, pilot, {"kind": "folder"})
         await _fb_step(app, pilot, {"path": str(tmp_path / "t")})
-        await _fb_step(app, pilot, {"engine": "tar"})
         await _fb_step(app, pilot)                                    # 5 → (no password: on a drive) → 7
         assert "Step 7" in app.screen.fields[0]["value"] and "the last 7 archives" in app.screen.fields[1]["value"]
         await _fb_step(app, pilot, press="#f-fb-back")
         assert "Step 5" in app.screen.fields[0]["value"]             # (not the summary again)
-        await _fb_step(app, pilot, press="#f-fb-back")                # 5 → 4
+        await _fb_step(app, pilot, press="#f-fb-back")                # 5 → 4 (the folder)
+        assert "Step 4" in app.screen.fields[0]["value"]
+        for _ in range(3):                                            # 4 → 3 → 2 → 1
+            await _fb_step(app, pilot, press="#f-fb-back")
+        assert "Step 1" in app.screen.fields[0]["value"]
         await _fb_step(app, pilot, {"engine": "kopia"})               # not installed: offered, answers kept
         assert isinstance(app.screen, bm.ActionMenuModal) and app._fb["engine"] == "kopia"
         app.screen.dismiss("0")                                       # 📦 Install it now
@@ -1344,9 +1354,12 @@ async def test_first_backup_guide_review_fixes(bm, monkeypatch, tmp_path):
         await pilot.pause(0.2)
         app.pop_screen()
         await pilot.pause(0.2)
-        app._fb_engine()
+        app._fb_tool()
         await pilot.pause(0.3)
         await _fb_step(app, pilot, {"engine": "restic"})
+        await _fb_step(app, pilot)                                    # (what: as answered before)
+        await _fb_step(app, pilot, {"kind": "folder"})
+        await _fb_step(app, pilot, {"path": str(tmp_path / "t")})
         await _fb_step(app, pilot)
         await _fb_step(app, pilot, {"how": "own", "pw1": "correct horse battery", "pw2": "correct horse battery"})
         await _fb_step(app, pilot)                                    # Create
@@ -1378,15 +1391,19 @@ async def test_first_backup_guide_ssh_branch(bm, monkeypatch, tmp_path):
         await close_popups(app, pilot)
         app._firstrun_guide()
         await pilot.pause(0.4)
+        await _fb_step(app, pilot, {"engine": "borg"})
+        if not isinstance(app.screen, bm.FormModal):
+            await close_popups(app, pilot)
         await _fb_step(app, pilot)
+        opts = [o[1] for o in app.screen.fields[1]["options"]]
+        assert "ssh" in opts and "b2" not in opts and "consumer" not in opts   # (borg: no cloud storage offered)
         await _fb_step(app, pilot, {"kind": "ssh"})
         await _fb_step(app, pilot, {"host": "nas.local", "user": "alex", "path": "/volume1/backups"})
         await pilot.pause(0.6)
         assert any(c[0] == "sftp" for c in seen)
         d = app._fb["dest"]
         assert d["has_borg"] is False and d["key"] == str(key) and d["path"] == "/volume1/backups"
-        opts = [o[1] for o in app.screen.fields[1]["options"]]
-        assert opts[0] == "restic" and "borg" not in opts
+        assert isinstance(app.screen, bm.ActionMenuModal)              # borg isn't there: said, with the ways back
 
 
 def test_first_backup_guide_engines_and_places():
@@ -7757,6 +7774,7 @@ async def test_first_backup_guide_own_google_client_id(bm, monkeypatch):
         app._firstrun_guide()
         await pilot.pause(0.4)
         await _fb_step(app, pilot)
+        await _fb_step(app, pilot)
         await _fb_step(app, pilot, {"kind": "consumer"})
         await _fb_step(app, pilot, {"cid": "123-abc.apps.googleusercontent.com", "csecret": "GOCSPX-bmS3cr3tMark"})
         await pilot.pause(0.4)
@@ -7886,10 +7904,9 @@ async def test_first_backup_guide_preset_from_a_plugin(bm, monkeypatch, tmp_path
         await close_popups(app, pilot)
         app._firstrun_guide(preset=preset)
         await pilot.pause(0.4)
-        assert "Step 2" in app.screen.fields[0]["value"] or "Immich" in str(app.screen.fields)
+        assert "Step 3" in app.screen.fields[0]["value"] and "Immich" in str(app.screen.fields)
         await _fb_step(app, pilot, {"kind": "folder"})
         await _fb_step(app, pilot, {"path": str(tmp_path / "dest")})
-        await _fb_step(app, pilot, {"engine": "restic"})
         await _fb_step(app, pilot)
         await _fb_step(app, pilot)
         await _fb_step(app, pilot)
@@ -8389,9 +8406,9 @@ async def test_first_backup_guide_password_is_saved_elsewhere(bm, monkeypatch, t
         app._firstrun_guide()
         await pilot.pause(0.4)
         await _fb_step(app, pilot)
+        await _fb_step(app, pilot)
         await _fb_step(app, pilot, {"kind": "folder"})
         await _fb_step(app, pilot, {"path": str(tmp_path / "disk")})
-        await _fb_step(app, pilot, {"engine": "restic"})
         await _fb_step(app, pilot)
         await _fb_step(app, pilot)                                    # 6. make a password
         await _fb_step(app, pilot)                                    # 7. Create it

@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.251
+
+**🚀 Set Up a Backup starts with the tool** (the owner's idea: each backup tool is a choice to turn on).
+- Step 1 is "Which tool?": **restic** (recommended, always there) or Borg, Kopia or plain tar archives — picking one of
+  those turns its plugin on (📦 More backup tools), and offers to install the program if it's missing.
+- Then the guide is that tool's own: "Where?" lists only the places it can use (Borg: a drive, a folder or another
+  computer — no cloud storage), and there's no "which tool?" in the middle any more. Borg over SSH says right away
+  when borg isn't on the other computer, with the ways back.
+- The proof at the end (the first backup, then 3 of its files restored and compared) now works for every tool.
+- A plugin's preset (Immich) still starts at "where", with restic.
+- From the review: a Borg backup that failed is never "proven" (its script's exit 1 is a failure — borg's own warnings
+  are already 0); "Just run the first backup" no longer crashes for Borg, Kopia and tar (an old mistake, now on the
+  main path); changing the tool keeps the place you typed when the new tool can use it; a tool's plugin is turned on
+  when the job is made, not at step 1 (nothing is made before "Create it").
+- **New: [docs/FILES.md](docs/FILES.md)** — every place backupmanager writes (in your home folder and, only for what
+  needs root, outside it), what's in each, and what it never touches. Linked from the README.
+
 ### 2026.12.10.250
 
 **🚀 Set Up a Backup ends with proof.** Its last step's first choice is now "▶ Run the first backup now and prove it

@@ -89,7 +89,7 @@ app/32_copy_hardening_rest.py	    # --- One-off "Copy Files" (rclone copy) ---
 app/33_virtual_machines.py	    # ----- 🖥 virtual machines -----
 app/34_changed_files.py	    # ----- 🗂 changed files: originals & earlier versions -----
 app/35_locations_markers.py	    # ----- 📍 choose where a backup goes (point and click) -----
-app/36_first_backup_guide.py	    # ----- 🚀 first-backup guide: what → where → set that place up → which tool → how often → password → summary -----
+app/36_first_backup_guide.py	    # ----- 🚀 first-backup guide: which tool → what → where → set that place up → how often → password → summary
 app/37_host_for_others.py	    # ----- 🏠 Back Up Someone Else Here — RETIRED: only revoking the guests that are left -----
 app/38_local_plugins.py	    # ----- 🧩 your own plugins: approve a file once (its exact SHA-256), then its actions are here -----
 app/39_addons.py	    # ----- 🧩 add-ons: their menu entries, and the page an add-on describes (drawn here, the app's own way) -----

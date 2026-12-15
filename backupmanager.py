@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.250"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.251"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -62941,18 +62941,64 @@ class BackupManagerApp(App):
             self.set_status("")
             self._show_text(f"🔍 {job_title(kind, job)} — permissions check", text)
         self.run_worker(work_, thread=True, group="access-check", exclusive=False)
-    # ----- 🚀 first-backup guide: what → where → set that place up → which tool → how often → password → summary -----
+    # ----- 🚀 first-backup guide: which tool → what → where → set that place up → how often → password → summary
+    # (the tool first — the owner, 2026-12-14: each tool is a choice to turn on, and the guide is then that tool's
+    # own: only the places it can use, no "which tool?" in the middle) -----
     # (each step: ❓ Explain opens a short explanation (FB_LEARN), ‹ Back goes one step back; nothing is made until
     # the summary's "Create it")
     def _firstrun_guide(self, preset: dict | None = None) -> None:
         """preset (from a plugin, e.g. Immich): what to back up and the steps before each backup are decided —
         the guide starts at "where" (step 1 is shown as decided)."""
         self._fb = {"host": socket.gethostname().split(".")[0] or "this-computer", "preset": preset}
-        if preset:
-            self._fb.update(sources=list(preset["sources"]), home_all=False)
+        if preset:      # (a plugin's preset: restic — its left-out folders are full paths, which restic takes)
+            self._fb.update(sources=list(preset["sources"]), home_all=False, engine="restic", tool_fixed=True)
             self._fb_where()
             return
-        self._fb_what()
+        self._fb_tool()
+
+    # 1. which tool — each is a choice to turn on (restic always is)
+    def _fb_tool(self) -> None:
+        on = set(self.state.get("plugins_enabled") or [])
+        opts = [(FB_ENGINE_LABEL["restic"], "restic")] + [
+            (FB_ENGINE_LABEL[e] + ("" if e in on else "  — its plugin is turned on when the job is made"), e)
+            for e in MORE_ENGINES]
+        fields = [{"kind": "select", "id": "engine", "label": "Which tool should make your backup?", "options": opts,
+                   "value": self._fb.get("engine") or "restic"},
+                  {"kind": "text", "value": "Restic is the one this app is built around: encrypted, only changes are "
+                                            "stored, and it works with every kind of place — a drive, another "
+                                            "computer, any cloud. Not sure? Take it.\n\nBorg, Kopia and plain tar "
+                                            "archives are here for people who already use them. Every one of them "
+                                            "keeps several versions, runs on a schedule, and can be restored without "
+                                            "this app."}]
+
+        def ok(v: dict) -> None:
+            eng = v["engine"]
+            if (self._fb.get("dest") or {}).get("kind") not in {k for k, v in FB_ENGINE_FOR.items() if eng in v}:
+                self._fb.pop("dest", None)          # (only a place this tool can't use is forgotten: answers kept)
+            self._fb["engine"] = eng          # (its plugin is turned on when the job is made — nothing before that)
+            gone = [n for n in {"restic": ["restic"], "borg": ["borg"], "kopia": ["kopia"],
+                                "tar": ["tar", "zstd"]}[eng] if not shutil.which(n)]
+            if not gone:
+                self._fb_what()
+                return
+
+            def again() -> None:
+                still = [n for n in gone if not shutil.which(n)]
+                if still:
+                    self.notify(f"Still not installed: {', '.join(still)}.", timeout=6)
+                    self._fb_tool()
+                else:
+                    self._fb_what()
+
+            def install() -> None:
+                self._menu_fns(f"📦 Installing {', '.join(gone)} — when it's done:", [
+                    ("▶ Go on — it's installed now", again), ("‹ Back — choose another tool", self._fb_tool)])
+                self.check_utility_dependencies(force_prompt=True, dep_ids_override=gone,
+                                                label_override=f"the first-backup guide ({eng})")
+            self._menu_fns(f"📦 {eng} needs {', '.join(gone)} — install it, then go on (nothing is lost)", [
+                ("📦 Install it now", install), ("▶ Go on — it's installed now", again),
+                ("‹ Back — choose another tool", self._fb_tool)])
+        self._fb_form(1, "Which tool?", fields, ok, "engine")
 
     def _fb_form(self, step: int, title: str, fields: list[dict], on_ok, learn: str, back=None,
                  confirm: str = "Next ›", validate=None, variant: str = "primary") -> None:
@@ -63014,15 +63060,21 @@ class BackupManagerApp(App):
             self._fb["sources"] = list(dict.fromkeys(srcs))
             self._fb["home_all"] = bool(v["home_all"])
             self._fb_where()
-        self._fb_form(1, "What should be backed up?", fields, ok, "what", validate=validate)
+        self._fb_form(2, "What should be backed up?", fields, ok, "what", validate=validate,
+                      back=None if self._fb.get("tool_fixed") else self._fb_tool)
 
     # 2. where
     def _fb_where(self) -> None:
-        opts = [(f"{label}", kid) for kid, label, _hint in FB_DESTS] + \
+        eng = self._fb.get("engine") or "restic"
+        dests = [x for x in FB_DESTS if eng in FB_ENGINE_FOR.get(x[0], ["restic"])]
+        opts = [(f"{label}", kid) for kid, label, _hint in dests] + \
             [("♻ A backup I already have (find it and use it again)", "reconnect")]
-        hints = "\n".join(f"{label}: {hint}" for _k, label, hint in FB_DESTS)
+        hints = "\n".join(f"{label}: {hint}" for _k, label, hint in dests)
+        if len(dests) < len(FB_DESTS):
+            hints += f"\n\n[dim]{eng.capitalize()} can't store in cloud storage — restic can (step 1).[/dim]"
         fields = [{"kind": "select", "id": "kind", "label": "Choose one:", "options": opts,
-                   "value": self._fb.get("dest_kind", "drive")},
+                   "value": self._fb.get("dest_kind") if self._fb.get("dest_kind") in {d[0] for d in dests}
+                   else "drive"},
                   {"kind": "text", "value": hints}]
 
         def ok(v: dict) -> None:
@@ -63038,7 +63090,7 @@ class BackupManagerApp(App):
         if self._fb.get("preset"):   # (what is decided by the plugin: said here)
             fields.insert(0, {"kind": "note", "value": f"[b]{self._fb['preset']['title']}:[/b] "
                                                       f"{self._fb['preset'].get('note', '')}"})
-        self._fb_form(2, "Where should the backup go?", fields, ok, "where",
+        self._fb_form(3, "Where should the backup go?", fields, ok, "where",
                       back=None if self._fb.get("preset") else self._fb_what)
 
     def _fb_inside_sources(self, path: str) -> bool:
@@ -63088,7 +63140,7 @@ class BackupManagerApp(App):
             self._fb["dest"] = {"kind": "drive", "mp": v["mp"], "path": path,
                                 "label": f"the drive at {v['mp']}" if on_it else path}
             self._fb_engine()
-        self._fb_form(3, "Which drive?", fields, ok, "drive", back=self._fb_where, validate=validate)
+        self._fb_form(4, "Which drive?", fields, ok, "drive", back=self._fb_where, validate=validate)
 
     # 3. the place: a folder on this computer
     def _fb_folder(self, drive: bool = False) -> None:
@@ -63110,7 +63162,7 @@ class BackupManagerApp(App):
             p = os.path.expanduser(v["path"].strip()).rstrip("/")
             self._fb["dest"] = {"kind": "drive" if drive else "folder", "path": p, "label": p}
             self._fb_engine()
-        self._fb_form(3, "Which folder?", fields, ok, "drive" if drive else "folder", back=self._fb_where,
+        self._fb_form(4, "Which folder?", fields, ok, "drive" if drive else "folder", back=self._fb_where,
                       validate=validate)
 
     # 3. the place: another computer over SSH
@@ -63153,7 +63205,7 @@ class BackupManagerApp(App):
                                 "label": f"{v['user'].strip()}@{v['host'].strip()}"}
             self.set_status(f"🔑 Checking that {self._fb['dest']['label']} lets you in with a key…")
             self._fb_ssh_check()
-        self._fb_form(3, "Which computer?", fields, ok, "ssh", back=self._fb_where, validate=validate)
+        self._fb_form(4, "Which computer?", fields, ok, "ssh", back=self._fb_where, validate=validate)
 
     @work(thread=True, exclusive=True, group="fb-ssh")
     def _fb_ssh_check(self) -> None:
@@ -63233,7 +63285,7 @@ class BackupManagerApp(App):
             self._fb_make_remote(name, "b2", {"account": (v["account"].strip(), False),
                                               "key": (v["key"].strip(), False)},
                                  f"{v['bucket'].strip()}/{v['path'].strip().strip('/') or 'backups'}", "Backblaze B2")
-        self._fb_form(3, "Your Backblaze B2 bucket", fields, ok, "b2", back=self._fb_where, validate=validate)
+        self._fb_form(4, "Your Backblaze B2 bucket", fields, ok, "b2", back=self._fb_where, validate=validate)
 
     def _fb_s3(self) -> None:
         provs = [("Amazon S3", "AWS"), ("Wasabi", "Wasabi"), ("Cloudflare R2", "Cloudflare"),
@@ -63267,7 +63319,7 @@ class BackupManagerApp(App):
                 vals["endpoint"] = (v["endpoint"].strip(), False)
             self._fb_make_remote(self._fb_unique_remote("s3-backup"), "s3", vals,
                                  f"{v['bucket'].strip()}/{v['path'].strip().strip('/') or 'backups'}", provs[[p[1] for p in provs].index(v["prov"])][0])
-        self._fb_form(3, "Your S3 bucket", fields, ok, "s3", back=self._fb_where, validate=validate)
+        self._fb_form(4, "Your S3 bucket", fields, ok, "s3", back=self._fb_where, validate=validate)
 
     def _fb_need_rclone(self, retry) -> bool:
         """rclone is needed for cloud storage: offered for install right here, then on with your answers kept."""
@@ -63382,7 +63434,7 @@ class BackupManagerApp(App):
             path = v["path"].strip().strip("/") or "backups"
             self._fb["dest"] = {"kind": "consumer", "remote": name, "path": path, "label": f"{label} ({name}:{path})"}
             self._fb_engine()
-        self._fb_form(3, "Which account?", fields, ok, "consumer", back=self._fb_where, validate=validate)
+        self._fb_form(4, "Which account?", fields, ok, "consumer", back=self._fb_where, validate=validate)
 
     # 3. the place: an rclone remote already set up
     def _fb_remote(self) -> None:
@@ -63413,59 +63465,46 @@ class BackupManagerApp(App):
             self._fb["dest"] = {"kind": "remote", "remote": v["remote"], "path": path,
                                 "label": f"{v['remote']}:{path}"}
             self._fb_engine()
-        self._fb_form(3, "Which remote?", fields, ok, "remote", back=self._fb_where)
+        self._fb_form(4, "Which remote?", fields, ok, "remote", back=self._fb_where)
 
     def _fb_back_to_place(self) -> None:
         {"drive": self._fb_drive, "folder": self._fb_folder, "ssh": self._fb_ssh, "b2": self._fb_b2, "s3": self._fb_s3,
          "consumer": self._fb_consumer, "remote": self._fb_remote}[self._fb["dest_kind"]]()
 
-    # 4. which tool
+    # after the place: what the chosen tool needs there
     def _fb_engine(self) -> None:
-        d = self._fb["dest"]
-        more = set(self.state.get("plugins_enabled") or []) & set(MORE_ENGINES)
-        engines = fb_engines(d["kind"], d.get("has_borg", True), more)
-        if (self._fb.get("preset") or {}).get("excludes"):
-            # (a plugin's left-out folders are full paths: restic and borg take them; kopia's and tar's rules don't)
-            engines = [e for e in engines if e in ("restic", "borg")] or engines
-        missing = [e for e in engines if self._fb_engine_missing(e)]
-        opts = [(FB_ENGINE_LABEL[e] + ("  — not installed yet (offered next)" if e in missing else ""), e)
-                for e in engines]
-        note = ("[dim]Borg isn't offered: it isn't installed on that computer (restic and Kopia need nothing "
-                "there).[/dim]" if d["kind"] == "ssh" and not d.get("has_borg", True) and "borg" in more else
-                "[dim]Borg, Kopia and plain tar archives are in 🧩 Plugins › 📦 More backup tools, for people who "
-                "already use them.[/dim]" if not more else "")
-        fields = [{"kind": "select", "id": "engine", "label": "Choose one:", "options": opts,
-                   "value": self._fb.get("engine") if self._fb.get("engine") in engines else engines[0]},
-                  {"kind": "text", "value": "\n".join(f"• {FB_ENGINE_LABEL[e]}" for e in engines) +
-                   "\n\nAll of them keep several versions, run on a schedule, and can be restored without this "
-                   "program. Not sure? Take the recommended one."}] + \
-            ([{"kind": "note", "value": note}] if note else [])
+        d, eng = self._fb["dest"], self._fb.get("engine") or "restic"
+        if eng == "borg" and d["kind"] == "ssh" and not d.get("has_borg", True):
+            self._menu_fns(f"📦 Borg isn't installed on {d.get('label') or 'that computer'} — a Borg backup over SSH "
+                           "needs borg on both sides (restic and Kopia need nothing there).", [
+                ("‹ Choose another place", self._fb_where), ("‹ Choose another tool", self._fb_tool)])
+            return
+        if (self._fb.get("preset") or {}).get("excludes") and eng not in ("restic", "borg"):
+            self._fb["engine"] = "restic"     # (a plugin's left-out folders are full paths: restic takes them)
+            eng = "restic"
+        gone = self._fb_engine_missing(eng)
+        if not gone:
+            self._fb_when()
+            return
 
-        def ok(v: dict) -> None:
-            self._fb["engine"] = v["engine"]
-            gone = self._fb_engine_missing(v["engine"])
-            if not gone:
+        def again() -> None:
+            if self._fb_engine_missing(eng):
+                self.notify(f"Still not installed: {', '.join(self._fb_engine_missing(eng))}.", timeout=6)
+                self._fb_engine()
+            else:
                 self._fb_when()
-                return
 
-            def again() -> None:
-                if self._fb_engine_missing(v["engine"]):
-                    self.notify(f"Still not installed: {', '.join(self._fb_engine_missing(v['engine']))}.", timeout=6)
-                    self._fb_engine()
-                else:
-                    self._fb_when()
-            def install() -> None:
-                # (this menu first, the installer on top of it: when the installer closes, you're back here)
-                self._menu_fns(f"📦 Installing {', '.join(gone)} — when it's done:", [
-                    ("▶ Go on — it's installed now", again), ("‹ Back — choose another tool", self._fb_engine)])
-                self.check_utility_dependencies(force_prompt=True, dep_ids_override=gone,
-                                                label_override=f"the first-backup guide ({v['engine']})")
-            self._menu_fns(f"📦 Needed for {v['engine']}: {', '.join(gone)} — install it, then go on (your answers "
-                           "are kept)", [
-                ("📦 Install it now", install),
-                ("▶ Go on — it's installed now", again),
-                ("‹ Back — choose another tool", self._fb_engine)])
-        self._fb_form(4, "Which tool should make it?", fields, ok, "engine", back=self._fb_back_to_place)
+        def install() -> None:
+            # (this menu first, the installer on top of it: when the installer closes, you're back here)
+            self._menu_fns(f"📦 Installing {', '.join(gone)} — when it's done:", [
+                ("▶ Go on — it's installed now", again), ("‹ Back — choose another place", self._fb_where)])
+            self.check_utility_dependencies(force_prompt=True, dep_ids_override=gone,
+                                            label_override=f"the first-backup guide ({eng})")
+        self._menu_fns(f"📦 Needed for {eng} there: {', '.join(gone)} — install it, then go on (your answers "
+                       "are kept)", [
+            ("📦 Install it now", install),
+            ("▶ Go on — it's installed now", again),
+            ("‹ Back — choose another place", self._fb_where)])
 
     def _fb_engine_missing(self, engine: str) -> list[str]:
         """Programs a tool's job needs that aren't installed (plain archives: tar, zstd, and gpg when encrypted)."""
@@ -63490,7 +63529,7 @@ class BackupManagerApp(App):
         def ok(v: dict) -> None:
             self._fb["when"] = v
             self._fb_password()
-        self._fb_form(5, "How often?", fields, ok, "when", back=self._fb_engine)
+        self._fb_form(5, "How often?", fields, ok, "when", back=self._fb_back_to_place)
 
     # 6. the password
     def _fb_password(self) -> None:
@@ -63673,10 +63712,9 @@ class BackupManagerApp(App):
 
     def _firstrun_next(self, job: dict, name: str, engine: str = "restic") -> None:
         run = (lambda: self.run_restic_action_worker(job, mode="backup")) if engine == "restic" else \
-            (lambda: self.run_engine_script_worker(engine, job, "backup"))
+            (lambda: self.run_engine_script_worker(engine, job, "run"))
         first = [("▶ Run the first backup now and prove it works — then a few files are restored from it and "
-                  "compared with yours (recommended)", lambda: self._firstrun_run_and_prove(job, name))] \
-            if engine == "restic" else []
+                  "compared with yours (recommended)", lambda: self._firstrun_run_and_prove(job, name, engine))]
         self._menu_fns(f"✅ '{name}' is set up", first + [
             ("▶ Run the first backup now (then it runs on its schedule)" if not first else
              "▶ Just run the first backup now (no restore test)", run),
@@ -63686,22 +63724,26 @@ class BackupManagerApp(App):
             ("Later", lambda: None)])
 
     @work(group="restic-action")
-    async def _firstrun_run_and_prove(self, job: dict, name: str) -> None:
+    async def _firstrun_run_and_prove(self, job: dict, name: str, engine: str = "restic") -> None:
         """The first backup, then the proof (the owner, 2026-12-14): a few of its files restored into a temporary
         folder and compared with yours — "Am I protected?" answered on day one. Written to the drill log the
         Scorecard reads, so the restore counts as proven."""
-        if not shutil.which("restic"):
+        restic = engine == "restic"
+        if restic and not shutil.which("restic"):
             self.check_utility_dependencies("view-restic", silent_if_ok=False)
             return
-        script = SCRIPTS_DIR / f"restic-backup-{name}.sh"
+        script = SCRIPTS_DIR / f"restic-backup-{name}.sh" if restic else backup_script_path(engine, name)
         if not script.exists():
-            generate_restic_backup_files(job, self.state)
+            (generate_restic_backup_files if restic else generate_engine_backup_files)(job, self.state)
+        logs = RESTIC_LOGS_DIR if restic else backup_logs_dir(engine)
         self.set_status(f"⏳ First backup of '{name}'…")
         rc, _out = await self._run_backup_with_progress(
             f"💾 First backup — {name}", [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
-            RESTIC_LOGS_DIR, name, restic=True, job_key=f"restic:{name}")
+            logs, name, restic=restic, job_key=f"{engine}:{name}")
         self.refresh_all()
-        if rc not in (0, 3):
+        # (restic 3: some files couldn't be read — the backup is there, the ⚠️ report says which; borg 1: warnings)
+        # (the generated Borg script already turns borg's own warnings into 0: its 1 is a failure)
+        if rc not in ((0, 3) if restic else (0,)):
             self._result("🚀 First backup", False, f"The first backup of '{name}' didn't finish (exit {rc}) — the "
                          "progress window and 📜 Logs say why. Nothing was restored. Fix it, then ▶ run it again from "
                          "the job's menu (its ⋯ › 🧪 Restore Drill proves it afterwards).")
@@ -63709,12 +63751,12 @@ class BackupManagerApp(App):
         self.set_status(f"🧪 Proving '{name}': restoring a few files from it and comparing them with yours…")
         lines: list[str] = []
         try:
-            code = await asyncio.to_thread(run_restore_drill, "restic", name, 3, 50, lines.append)
+            code = await asyncio.to_thread(run_restore_drill, engine, name, 3, 50, lines.append)
         except Exception as e:  # noqa: BLE001
             code, lines = 1, lines + [f"❌ {e}"]
         try:     # (the drill log the Scorecard and the job's page read: "restore proven")
-            RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
-            (RESTIC_LOGS_DIR / f"drill-{job_stem('restic', job)}-{time.strftime('%Y-%m-%d_%H-%M-%S')}.log").write_text(
+            Path(logs).mkdir(parents=True, exist_ok=True)
+            (Path(logs) / f"drill-{job_stem(engine, job)}-{time.strftime('%Y-%m-%d_%H-%M-%S')}.log").write_text(
                 "\n".join(lines) + "\n")
         except OSError:
             pass

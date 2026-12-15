@@ -151,6 +151,10 @@ backupmanager is a guide that **writes ordinary files for you** — bash scripts
 lines, fstab entries, rclone remotes. Everything it sets up keeps working if you delete it, and every file is
 plain text you can read and edit.
 
+**Where it puts things:** scripts in `~/scripts/`, timers in `~/.config/systemd/user/`, settings and passwords in
+`~/.config/backupmanager/` — and outside your home folder only for what needs root, after you've seen the command.
+Every file and folder it writes, and what it never touches: **[docs/FILES.md](docs/FILES.md)**.
+
 To rebuild a computer **without** it, use the config backup plus `backupmanager-restore.sh` — a standalone bash
 script that's saved next to every config backup (and inside it, and in `tools/` here):
 
@@ -311,7 +315,7 @@ the tools, putting every file and setting in the right place, and then running i
 service. I knew there had to be a way to build a program that does that work for people, so others could benefit from
 what I'd learned.
 
-I'm not a programmer. I can write a decent script, not much more. So I turned to Claude, Anthropic's AI, which wrote
+I'm not a programmer. I can write a decent script, not much more. So I turned to Claude, which wrote
 the code while I set the direction. It wasn't always smooth. Some problems were page layouts; others came from what I
 didn't know about every Linux command and what the tools underneath can really do. I also had to learn how to work
 with AI: give it guide wires, a structure and an outline of what I wanted, and a rule that every part of the project
@@ -334,6 +338,23 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.251
+
+**🚀 Set Up a Backup starts with the tool** (the owner's idea: each backup tool is a choice to turn on).
+- Step 1 is "Which tool?": **restic** (recommended, always there) or Borg, Kopia or plain tar archives — picking one of
+  those turns its plugin on (📦 More backup tools), and offers to install the program if it's missing.
+- Then the guide is that tool's own: "Where?" lists only the places it can use (Borg: a drive, a folder or another
+  computer — no cloud storage), and there's no "which tool?" in the middle any more. Borg over SSH says right away
+  when borg isn't on the other computer, with the ways back.
+- The proof at the end (the first backup, then 3 of its files restored and compared) now works for every tool.
+- A plugin's preset (Immich) still starts at "where", with restic.
+- From the review: a Borg backup that failed is never "proven" (its script's exit 1 is a failure — borg's own warnings
+  are already 0); "Just run the first backup" no longer crashes for Borg, Kopia and tar (an old mistake, now on the
+  main path); changing the tool keeps the place you typed when the new tool can use it; a tool's plugin is turned on
+  when the job is made, not at step 1 (nothing is made before "Create it").
+- **New: [docs/FILES.md](docs/FILES.md)** — every place backupmanager writes (in your home folder and, only for what
+  needs root, outside it), what's in each, and what it never touches. Linked from the README.
+
 ### 2026.12.10.250
 
 **🚀 Set Up a Backup ends with proof.** Its last step's first choice is now "▶ Run the first backup now and prove it
@@ -411,16 +432,6 @@ can read; a container running as root writes files your backup skips. Now:
 Why these ways, tested for real on rootless Podman with a LinuxServer image: PUID alone wrote files as a sub-id that
 neither you nor root owns; keep-id alone, or PUID=0, broke the app; keep-id + `user: "0:0"` + PUID gave your files
 and a working app (with `podman-compose` too).
-
-### 2026.12.10.246
-
-**The trim, part 6 (the last): Home shows three things.**
-- Three buttons: **♻️ Get a File Back**, **🚀 Set Up a Backup** and **🛟 Am I Protected?** (new: it opens the Recovery
-  Scorecard; before, it was only a menu path). Your backups and sync jobs are listed under them, and "Running now"
-  shows only while something runs.
-- Moved off Home (still in ≡ Menu, unchanged): the mounts and remotes lists and the 🔔 Notifications button. Home no
-  longer checks every remote over the network every 5 minutes.
-- The welcome text is shorter.
 <!-- recent-changes:end -->
 
 ## License

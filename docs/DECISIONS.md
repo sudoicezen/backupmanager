@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [The first-backup guide starts with the tool (decided 2026-12-14)](#the-first-backup-guide-starts-with-the-tool-decided-2026-12-14)
 - [Restic is the one backup tool for new jobs; Borg, Kopia and tar become an add-on (decided 2026-12-14)](#restic-is-the-one-backup-tool-for-new-jobs-borg-kopia-and-tar-become-an-add-on-decided-2026-12-14)
 - [The first-backup guide ends with a restore (decided 2026-12-14)](#the-first-backup-guide-ends-with-a-restore-decided-2026-12-14)
 - [Storage limits you set; sizes measured daily (decided 2026-12-14)](#storage-limits-you-set-sizes-measured-daily-decided-2026-12-14)
@@ -67,6 +68,20 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## The first-backup guide starts with the tool (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.251.
+
+The owner: "what if each backup option was a choice to enable" — the guide was bloated by choosing the tool in the
+middle (which tool suits which place, borg missing on the server, a plugin's excludes, installing halfway through).
+
+- **The tool is step 1:** restic first and recommended; Borg, Kopia and tar each say they turn their plugin on. The
+  cost — a newcomer is asked something they can't judge yet — is met by "recommended" and restic being the default.
+- **Then the guide is that tool's:** "where" lists only the places the tool can use (FB_ENGINE_FOR), so nothing is
+  offered and then refused; what a tool needs at a place (borg on the server, rclone, gpg) is checked right after it.
+- **The proof at the end works for every tool** (the drill code handles all four).
+- A plugin's preset keeps restic and starts at "where" (its excludes are full paths).
 
 ## Restic is the one backup tool for new jobs; Borg, Kopia and tar become an add-on (decided 2026-12-14)
 

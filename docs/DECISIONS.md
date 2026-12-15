@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Versions are tags only; no GitHub pre-releases (decided 2026-12-15)](#versions-are-tags-only-no-github-pre-releases-decided-2026-12-15)
 - [Add-ons have their own versions; every app version a pre-release; fewer, batched app versions (decided 2026-12-14)](#add-ons-have-their-own-versions-every-app-version-a-pre-release-fewer-batched-app-versions-decided-2026-12-14)
 - [Drive encryption stays as it is (decided 2026-12-14)](#drive-encryption-stays-as-it-is-decided-2026-12-14)
 - [The first-backup guide backs up apps, databases and VMs too (decided 2026-12-14)](#the-first-backup-guide-backs-up-apps-databases-and-vms-too-decided-2026-12-14)
@@ -73,6 +74,15 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 ---
 
 
+## Versions are tags only; no GitHub pre-releases (decided 2026-12-15)
+
+The owner asked for this. Publishing every version as a GitHub pre-release (from 2026-12-14) notified everyone watching
+the repository's releases. A git tag alone notifies nobody. So the CI pre-release workflow was removed: each version
+is tagged as before and shows under the repository's Tags with its source. Milestones the owner names are still full
+releases (`tools/milestone-release.py`; 2026.12.10.254 was the first).
+- **Given up:** a downloadable `backupmanager.py` attached to every version (the tag's source still has it).
+- **For people using the app:** nothing changes. ⬆ Check for Updates reads the repository, not GitHub Releases.
+
 ## Add-ons have their own versions; every app version a pre-release; fewer, batched app versions (decided 2026-12-14)
 
 **Status:** shipped in 2026.12.10.254.
@@ -92,7 +102,7 @@ pre-releases".
   oldest app it works with (`core_min`); one needing a newer app isn't offered.
 - **The build guards it:** an add-on whose file changed without a raised version in `modules/versions.json` stops the
   build.
-- **GitHub:** CI publishes every version tag as a pre-release; milestones are promoted to full releases
+- **GitHub:** (superseded 2026-12-15: tags only, see above) CI published every version tag as a pre-release; milestones are promoted to full releases
   (`tools/milestone-release.py`). Checked: GitHub notifies release watchers about pre-releases too — so app versions
   are **batched** (a finished feature or a day's fixes, not one per fix), and add-on fixes make no release at all.
 - **Cost:** combinations — the tests run the newest app with the newest add-ons; an add-on's `core_min` must be

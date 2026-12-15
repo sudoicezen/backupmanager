@@ -34,6 +34,7 @@ built-in baseline.
 
 ## Releases on GitHub
 
-Every app version is tagged and published as a **pre-release** by CI; milestones are made full releases with
-`tools/milestone-release.py` (the repo's "Latest release" is always a milestone). GitHub tells people who watch
-releases about pre-releases too — one more reason app versions are batched, and add-on fixes make none.
+Every app version gets a git **tag** only (listed under the repository's Tags, with its source); milestones are made
+full releases with `tools/milestone-release.py` (the repo's "Latest release" is always a milestone). Only releases
+notify people who watch the repository; tags don't, so a new version stays quiet until a milestone. The in-app
+updater reads the repository itself, not GitHub Releases.

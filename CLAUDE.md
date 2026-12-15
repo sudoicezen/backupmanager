@@ -75,7 +75,7 @@ to run or restore their backups.
    say why. `tools/build.py` copies the newest 5 into the README (older installs read their update notes
    there); `--check` fails if they differ.
    **Batch app versions** (the owner, 2026-12-14): a finished feature or a day's fixes per version, not one per fix —
-   every version tag becomes a GitHub pre-release (CI), and GitHub tells release watchers about each.
+   versions are git tags only (no GitHub pre-releases since 2026-12-15: those notified every watcher).
    **An add-on-only change is not an app release:** raise its `version` (+ `notes`) in `modules/versions.json`, a line
    in `modules/CHANGES.md`, build (writes `modules/index.json`; the app file stays the same), test, commit, push — no
    APP_VERSION, no tag. See docs/ADDONS.md.

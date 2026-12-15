@@ -82,7 +82,7 @@ def main() -> int:
     asset.write_bytes(shown.stdout)
     exists = subprocess.run(["gh", "release", "view", tag], cwd=ROOT, capture_output=True).returncode == 0
     try:
-        if exists:   # (CI made it a pre-release when the tag was pushed: promoted to a full release)
+        if exists:   # (a release made by hand, or one CI made before .255: made the full release)
             r = subprocess.run(["gh", "release", "edit", tag, "--prerelease=false", "--latest", "--title", title,
                                 "--notes-file", str(notes_file)], cwd=ROOT)
         else:

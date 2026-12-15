@@ -10758,3 +10758,59 @@ def test_root_syncs_get_protect_home_where_it_cant_break_them():
     assert "ProtectHome=read-only" in svc and "HOME=/root" in svc
     svc, _t = BM.sync_timer_units(j(mode="bisync"), "/usr/local/lib/backupmanager/x.sh", "daily")
     assert "ProtectHome" not in svc and "HOME=/root" in svc
+
+
+def test_running_syncs_are_listed_with_their_live_numbers(monkeypatch):
+    """The owner, 2026-12-14: a running sync shows under ⚡ Running now and in 📈 progress like a backup — rclone's own
+    numbers while it runs (its log is written when it ends); rsync and a root sync say why there are none."""
+    st = {"syncs": [{"id": "abc", "label": "Photos to Seafile", "source": "/srv/photos", "dest": "seafile:Photos",
+                     "tool": "rclone"}], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    out = {False: "rclone-sync-abc.service loaded activating start Photos\n", True: ""}
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=15, **k: (0, out["--user" not in cmd]) if
+                        "list-units" in cmd else (0, ""))
+    monkeypatch.setattr(BM, "_unit_start_epoch", lambda unit, system: 1000.0)
+    BM._RUNNING_CACHE.update(t=0, v=None)
+    units = BM.running_backup_units(st, max_age=0)
+    assert [(u["kind"], u["label"], u["sync_id"]) for u in units] == [("sync", "sync 'Photos to Seafile'", "abc")]
+    procs = [{"pid": 7, "source": "/srv/other", "dest": "nas:x", "pct": 3.0},
+             {"pid": 8, "source": "/srv/photos", "dest": "usb:photos", "pct": 9.0, "rc_ok": True},   # (another sync)
+             {"pid": 9, "source": "/srv/photos/", "dest": "seafile:Photos", "pct": 41.5,
+              "progress": " 41.5% (4.1 GiB/10 GiB)", "speed": "98.20 MB/s", "eta": "1m2s", "activity": "x",
+              "rc_ok": True}]
+    live = BM.sync_live(st, "abc", procs)
+    assert live["pid"] == 9                                          # (its own rclone, not another sync's)
+    pct, line = BM.sync_live_text(live)
+    assert pct == 41.5 and "98.20 MB/s" in line and "ETA 1m2s" in line
+    assert "rsync doesn't report" in BM.sync_live_text(None, "rsync")[1]
+    assert "root" in BM.sync_live_text(None, "rclone")[1]
+    assert "root" in BM.sync_live_text({"rc_ok": False, "uid": 0, "progress": "Scanning..."})[1]
+    assert "starting" in BM.sync_live_text({"rc_ok": False, "uid": BM.os.getuid()})[1]
+
+
+async def test_sync_started_here_shows_under_running_now(bm, tmp_path):
+    script = tmp_path / "s.sh"
+    script.write_text("#!/bin/sh\nsleep 2\nexit 0\n")
+    script.chmod(0o755)
+    job = {"id": "m1", "label": "Docs mirror", "source": str(tmp_path), "dest": str(tmp_path / "d"),
+           "script_path": str(script), "tool": "rclone"}
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state.setdefault("syncs", []).append(job)
+        app.trigger_manual_sync(job)
+        await pilot.pause(0.5)
+        us = app._manual_sync_units()
+        assert [u["label"] for u in us] == ["sync 'Docs mirror'"] and us[0]["manual"]
+        assert any(t[0] == "sync 'Docs mirror'" and t[2] == "this window" for t in app._all_running())
+        app._watch_unit(us[0])
+        for _ in range(60):
+            await pilot.pause(0.1)
+            if not app._manual_sync_units():
+                break
+        modal = next(x for x in app.screen_stack if isinstance(x, bm.BackupProgressModal))
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if modal.done:
+                break
+        assert app._manual_sync_units() == [] and modal.done

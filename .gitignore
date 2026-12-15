@@ -12,3 +12,4 @@ CLAUDE.local.md
 *.bak-*
 *.part
 *.before-restore-*
+.milestone-notes.md

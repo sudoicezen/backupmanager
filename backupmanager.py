@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.251"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.252"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -7296,6 +7296,13 @@ def _format_bytes(num_bytes: float) -> str:
     return f"{num_bytes:.2f}PB"
 
 
+def _proc_uid(pid_dir: Path) -> int | None:
+    try:
+        return pid_dir.stat().st_uid
+    except OSError:
+        return None
+
+
 def _rc_login(pid_dir: Path) -> tuple[str, str] | None:
     """The live-progress login a run made up for itself (in its environment — readable by its own user only)."""
     try:
@@ -7417,6 +7424,7 @@ def get_active_sync_jobs() -> list[dict]:
             pass
 
         progress_str = "Scanning..."
+        pct_val = None
         speed_str = "-"
         eta_str = "-"
         latest_activity = f"[{subcmd}] Checking files..."
@@ -7433,10 +7441,10 @@ def get_active_sync_jobs() -> list[dict]:
             total_transfers = int(rc_stats.get("totalTransfers") or 0)
 
             if total_bytes > 0:
-                pct = min(100.0, (done_bytes / total_bytes) * 100.0)
+                pct = pct_val = min(100.0, (done_bytes / total_bytes) * 100.0)
                 progress_str = f"{pct:5.1f}% ({_format_bytes(done_bytes)}/{_format_bytes(total_bytes)})"
             elif total_transfers > 0:
-                pct = min(100.0, (transfers_done / total_transfers) * 100.0)
+                pct = pct_val = min(100.0, (transfers_done / total_transfers) * 100.0)
                 progress_str = f"{pct:5.1f}% ({transfers_done}/{total_transfers} files)"
             else:
                 progress_str = f"0.0% ({_format_bytes(done_bytes)})"
@@ -7481,6 +7489,9 @@ def get_active_sync_jobs() -> list[dict]:
             "dest": dest,
             "elapsed": elapsed_str,
             "progress": progress_str,
+            "pct": pct_val,
+            "rc_ok": bool(rc_stats),
+            "uid": _proc_uid(entry),
             "speed": speed_str,
             "eta": eta_str,
             "activity": latest_activity,
@@ -23251,6 +23262,46 @@ def running_backup_units(state: dict, max_age: float = 3.0) -> list[dict]:
     return [dict(x) for x in found]
 
 
+def _sync_unit_item(state: dict, sid: str) -> dict:
+    """A sync systemd is running (its timer, or ▶ from another window) — shown with backups (the owner, 2026-12-14)."""
+    job = next((j for j in state.get("syncs", []) if str(j.get("id")) == sid), None)
+    label = (job.get("label") or sid) if job else sid
+    return {"kind": "sync", "label": f"sync '{label}'", "slug": "", "log_dir": None, "restic": False,
+            "sync_id": sid, "tool": (job or {}).get("tool", "rclone")}
+
+
+def sync_live(state: dict, sid: str, procs: list[dict] | None = None) -> dict | None:
+    """The live numbers of a running sync (rclone's own stats, as it reports them while it runs — your own syncs: a
+    root sync's stats login is root's, never read). {pct, progress, speed, eta, activity} or None."""
+    job = next((j for j in state.get("syncs", []) if str(j.get("id")) == sid), None)
+    if not job:
+        return None
+    try:
+        procs = get_active_sync_jobs() if procs is None else procs
+    except Exception:  # noqa: BLE001
+        return None
+    norm = lambda p: os.path.expanduser(str(p or "")).rstrip("/")  # noqa: E731
+    dests = {norm(d) for d in (sync_dests(job) or [])}
+    # (the exact pair its script passes rclone: two syncs from one folder never swap numbers — or a Stop)
+    hits = [p for p in procs if norm(p.get("source")) == norm(job.get("source")) and norm(p.get("dest")) in dests]
+    return hits[0] if hits else None
+
+
+def sync_live_text(live: dict | None, tool: str = "rclone") -> tuple[float | None, str]:
+    """(percent, one line) for a running sync — what the progress window and Home show."""
+    if live and not live.get("rc_ok") and live.get("uid") not in (None, os.getuid()):
+        live = None          # (root's run: its numbers' login is root's)
+    elif live and not live.get("rc_ok"):
+        return None, "starting — counting what to copy…"
+    if not live:
+        return None, ("running — rsync doesn't report its progress while it runs; its log lists every file when it "
+                      "ends" if tool == "rsync" else "running — its numbers aren't readable yet (a sync run as root "
+                      "keeps them to itself; its log has them when it ends)")
+    bits = [live.get("progress") or "", live.get("speed") or "", ("ETA " + live["eta"]) if live.get("eta")
+            not in (None, "-", "") else ""]
+    return live.get("pct"), " · ".join(b.strip() for b in bits if b and b.strip() not in ("-",))
+
+
 def _running_backup_units(state: dict) -> list[dict]:
     found: list[dict] = []
     for system in (False, True):
@@ -23270,6 +23321,8 @@ def _running_backup_units(state: dict) -> list[dict]:
                     item = {"kind": eng, "label": f"{eng} job '{slug}'", "slug": slug,
                             "log_dir": RESTIC_LOGS_DIR if eng == "restic" else backup_logs_dir(eng),
                             "restic": eng == "restic"}
+                elif name.startswith("rclone-sync-"):
+                    item = _sync_unit_item(state, name[12:])
                 elif name.startswith("backupmanager-cfgbak-"):
                     item = {"kind": "config", "label": f"config backup '{name[21:]}'", "slug": "", "log_dir": None,
                             "restic": False}
@@ -23279,6 +23332,8 @@ def _running_backup_units(state: dict) -> list[dict]:
                     item = {"kind": "restic (root)", "label": f"restic plan '{job['plan_id'] if job else name[23:]}' "
                                                               f"⟵ Backrest", "slug": name, "log_dir": BR_LOG_DIR,
                             "restic": True}
+                elif name.startswith("rclone-sync-"):     # (a sync you chose to run as root)
+                    item = _sync_unit_item(state, name[12:])
                 elif name.startswith("backupmanager-snap-"):
                     item = {"kind": "snapshot", "label": f"snapshot schedule '{name[19:]}'", "slug": "",
                             "log_dir": None, "restic": False}
@@ -41894,9 +41949,22 @@ class BackupManagerApp(App):
         where = f"{job['source']} {arrow} {job['dest']}"
         self.set_status(f"{label} running: {where} ...")
         try:
+            # (its own process group: ⏹ Stop reaches everything it started — each destination runs in the
+            # background inside the script — the way systemd stops a timer's run)
             proc = await asyncio.create_subprocess_exec(      # (no keyboard: never a prompt on the app's screen)
-                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            _, stderr = await proc.communicate()
+                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                start_new_session=True)
+            # (shown under ⚡ Running now and in 📈 progress like a backup — the owner, 2026-12-14)
+            ms = self.__dict__.setdefault("_manual_syncs", {})
+            sid = str(job["id"])
+            self._stopped_units = getattr(self, "_stopped_units", set()) - {f"manual:{sid}"}
+            if sid not in ms or ms[sid]["proc"].returncode is not None:   # (▶ twice: the first run stays listed)
+                ms[sid] = {"proc": proc, "start": time.time(), "job": job, "root": job.get("trigger") == "cron-root"}
+            try:
+                _, stderr = await proc.communicate()
+            finally:
+                if (ms.get(sid) or {}).get("proc") is proc:
+                    ms.pop(sid, None)
             self.refresh_active_jobs_table()
             err = stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode == 0:
@@ -42257,9 +42325,21 @@ class BackupManagerApp(App):
                 units = running_backup_units(self.state)
             except Exception:  # noqa: BLE001
                 units = []
-        for u in units:
-            out.append((u["label"], u.get("since") or 0, "started by its timer", (lambda u=u: self._watch_unit(u))))
+        for u in units + self._manual_sync_units():
+            out.append((u["label"], u.get("since") or 0, "this window" if u.get("manual") else "started by its timer",
+                        (lambda u=u: self._watch_unit(u))))
         return sorted(out, key=lambda x: x[1])
+
+    def _manual_sync_units(self) -> list[dict]:
+        """Syncs started with ▶ here (not by systemd): listed like the running units."""
+        out = []
+        for sid, m in list(getattr(self, "_manual_syncs", {}).items()):
+            if m["proc"].returncode is None:
+                j = m["job"]
+                out.append({"kind": "sync", "label": f"sync '{j.get('label') or sid}'", "slug": "", "log_dir": None,
+                            "restic": False, "sync_id": sid, "tool": j.get("tool", "rclone"), "since": m["start"],
+                            "manual": True, "unit": "", "system": False})
+        return out
 
     def action_show_progress(self) -> None:
         """Pick any running backup / restore / repair and open its live progress."""
@@ -46427,8 +46507,13 @@ class BackupManagerApp(App):
 
         def work_() -> None:
             try:
-                units = running_backup_units(self.state)
+                units = running_backup_units(self.state) + self._manual_sync_units()
+                procs = get_active_sync_jobs() if any(u["kind"] == "sync" for u in units) else []
                 for u in units:
+                    if u["kind"] == "sync":        # (rclone's live numbers: a sync's log is written when it ends)
+                        u["pct"], line = sync_live_text(sync_live(self.state, u["sync_id"], procs), u.get("tool", ""))
+                        u["latest"] = line[:70]
+                        continue
                     tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
                     u["pct"] = progress_percent(tail) if u["restic"] else None
                     u["latest"] = (progress_detail(tail) or (tail[-1] if tail else ""))[:70]
@@ -46460,7 +46545,8 @@ class BackupManagerApp(App):
                 rows.append({"label": u["label"], "source": "started earlier / other window", "since": u["since"],
                              "pct": u.get("pct"), "latest": u.get("latest", ""), "task": u["task"]})
                 continue
-            rows.append({"label": u["label"], "source": "timer / systemd", "since": u["since"], "pct": u.get("pct"),
+            rows.append({"label": u["label"], "source": "this window" if u.get("manual") else "timer / systemd",
+                         "since": u["since"], "pct": u.get("pct"),
                          "latest": u.get("latest", ""), "unit": u})
         self.home_running = rows
         try:
@@ -46500,6 +46586,13 @@ class BackupManagerApp(App):
         return None
 
     def _stop_unit(self, u: dict) -> None:
+        if u.get("manual"):      # (a sync ▶ started here: its whole process group, as systemd stops a timer's run)
+            m = getattr(self, "_manual_syncs", {}).get(u["sync_id"])
+            if m and m["proc"].returncode is None:
+                self._stopped_units = getattr(self, "_stopped_units", set()) | {f"manual:{u['sync_id']}"}
+                self.set_status(f"⏹ Stopping {u['label']}…")
+                self._stop_manual_sync(m)
+            return
         # --no-block: systemd sends the stop signal and returns; restic then shuts down cleanly in the background
         if u["system"]:
             if not self._prime_sudo():
@@ -46512,27 +46605,68 @@ class BackupManagerApp(App):
         self.set_status(f"⏹ Stopping {u['label']}…" if rc == 0 else f"❌ Couldn't stop it: {out.strip()[-200:]}")
         self._home_running_tick()
 
+    @work(group="stop-sync")
+    async def _stop_manual_sync(self, m: dict) -> None:
+        """SIGINT to the run's process group (rclone finishes the file it's on and stops, the script writes its
+        status), SIGTERM after 20 s if anything is still there. A root run: through sudo (its processes are root's)."""
+        pgid = m["proc"].pid          # (its own session: the group id is the script's — or sudo's — pid)
+        for sig, wait in ((signal.SIGINT, 20), (signal.SIGTERM, 0)):
+            if m["proc"].returncode is not None:
+                return
+            if m.get("root"):
+                if not await asyncio.to_thread(self._prime_sudo_quiet):
+                    self.set_status("❌ A sync run as root can only be stopped with your sudo password — open the "
+                                    "Syncs page's ⚡ Active Running Sync Jobs, or stop it in a terminal.")
+                    return
+                await asyncio.to_thread(_run_quiet, ["sudo", "-n", "kill", f"-{sig.name[3:]}", "--", f"-{pgid}"],
+                                        timeout=15)
+            else:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, sig)
+            for _ in range(wait * 2):
+                if m["proc"].returncode is not None:
+                    return
+                await asyncio.sleep(0.5)
+
+    def _prime_sudo_quiet(self) -> bool:
+        return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+
     @work(group="watch-unit")
     async def _watch_unit(self, u: dict) -> None:
         """Progress window for a backup systemd is running: follows its log until it finishes."""
         title = f"📈 {u['label']}"
         modal = BackupProgressModal(title, lambda: self._stop_unit(u))
         self.push_screen(modal)
-        if not u["log_dir"]:
+        sync = u.get("kind") == "sync"
+        seen: list[str] = []
+        if not u["log_dir"] and not sync:
             modal.set_progress(None, "Running — this kind of job has no live log to follow.", [])
+        mproc = (getattr(self, "_manual_syncs", {}).get(u.get("sync_id", "")) or {}).get("proc") \
+            if u.get("manual") else None
         while True:
             state = "inactive"
-            cmd = ["systemctl"] + ([] if u["system"] else ["--user"]) + ["is-active", u["unit"]]
-            try:
-                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
-                                                            stderr=asyncio.subprocess.DEVNULL)
-                state = (await proc.communicate())[0].decode().strip()
-            except Exception:
-                pass
-            tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
-            pct = progress_percent(tail) if u["restic"] else None
+            if u.get("manual"):
+                state = "active" if mproc is not None and mproc.returncode is None else "inactive"
+            else:
+                cmd = ["systemctl"] + ([] if u["system"] else ["--user"]) + ["is-active", u["unit"]]
+                try:
+                    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                                stderr=asyncio.subprocess.DEVNULL)
+                    state = (await proc.communicate())[0].decode().strip()
+                except Exception:
+                    pass
             el = fmt_duration(int(time.time() - u["since"])) if u.get("since") else "?"
-            detail = progress_detail(tail)
+            if sync:      # (rclone's own numbers while it runs; the lines below: what it's copying, as it goes)
+                live = await asyncio.to_thread(sync_live, self.state, u["sync_id"])
+                pct, detail = sync_live_text(live, u.get("tool", ""))
+                act = (live or {}).get("activity") or ""
+                if act and (not seen or seen[-1] != act):
+                    seen.append(act)
+                tail = seen[-40:]
+            else:
+                tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
+                pct = progress_percent(tail) if u["restic"] else None
+                detail = progress_detail(tail)
             if modal.is_attached:
                 modal.set_progress(pct, (f"{pct:.1f}% · " if pct is not None else "") +
                                    (f"{detail} · " if detail else "") + f"running for {el}", tail)
@@ -46543,13 +46677,20 @@ class BackupManagerApp(App):
             if not modal.is_attached:
                 return
             await asyncio.sleep(2)
-        if modal.is_attached:
+        if modal.is_attached and u.get("manual"):
+            rc = mproc.returncode if mproc is not None else None
+            stopped = f"manual:{u['sync_id']}" in getattr(self, "_stopped_units", set())
+            modal.finish(rc == 0, "✅ Finished." if rc == 0 else "⏹ Stopped." if stopped else
+                         f"❌ Finished with exit {rc} — the status line and 📜 Logs say why.")
+        elif modal.is_attached:
             rc, out = _run_quiet(["systemctl"] + ([] if u["system"] else ["--user"]) +
                                  ["show", u["unit"], "-p", "Result", "--value"], timeout=10)
             res = out.strip()
             ok = res in ("success", "")
             modal.finish(ok, "✅ Finished." if ok else
-                         "⏹ Stopped. Nothing half-finished is kept — the next run carries on." if res in ("signal", "exit-code")
+                         ("⏹ Stopped. A sync stopped part-way does the rest on its next run." if u.get("kind") == "sync"
+                          else "⏹ Stopped. Nothing half-finished is kept — the next run carries on.")
+                         if res in ("signal", "exit-code")
                          and getattr(self, "_stopped_units", set()) & {u["unit"]} else
                          f"❌ Finished with result '{res}' — see the log.")
         self._home_running_tick()

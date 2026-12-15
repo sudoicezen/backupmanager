@@ -77,7 +77,9 @@ to run or restore their backups.
 4. `python3 tools/build.py`, run the tests, commit, then tag the release commit
    (`git tag -a vYYYY.MM.DD.N -m "Release YYYY.MM.DD.N"`) and push both (`git push && git push origin vYYYY.MM.DD.N`);
    check CI went green. Every release since the first has a `v…` tag (backfilled 2026-12-10; a version number used
-   twice got the newer commit). No GitHub release pages (the owner's choice: CHANGELOG.md is the notes).
+   twice got the newer commit). **GitHub Releases only for milestones the owner names** (decided 2026-12-14):
+   `python3 tools/milestone-release.py VERSION` (notes = changelog entries since the last release; `--dry-run`).
+   **Check the test result before committing** — never chain the commit after a test run without reading it.
 5. Keep demo mode (and any `@@MENU:view-…@@` tokens) in step with menu/feature changes.
 
 ## Design decisions record

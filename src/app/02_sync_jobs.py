@@ -1032,9 +1032,22 @@
         where = f"{job['source']} {arrow} {job['dest']}"
         self.set_status(f"{label} running: {where} ...")
         try:
+            # (its own process group: ⏹ Stop reaches everything it started — each destination runs in the
+            # background inside the script — the way systemd stops a timer's run)
             proc = await asyncio.create_subprocess_exec(      # (no keyboard: never a prompt on the app's screen)
-                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            _, stderr = await proc.communicate()
+                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                start_new_session=True)
+            # (shown under ⚡ Running now and in 📈 progress like a backup — the owner, 2026-12-14)
+            ms = self.__dict__.setdefault("_manual_syncs", {})
+            sid = str(job["id"])
+            self._stopped_units = getattr(self, "_stopped_units", set()) - {f"manual:{sid}"}
+            if sid not in ms or ms[sid]["proc"].returncode is not None:   # (▶ twice: the first run stays listed)
+                ms[sid] = {"proc": proc, "start": time.time(), "job": job, "root": job.get("trigger") == "cron-root"}
+            try:
+                _, stderr = await proc.communicate()
+            finally:
+                if (ms.get(sid) or {}).get("proc") is proc:
+                    ms.pop(sid, None)
             self.refresh_active_jobs_table()
             err = stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode == 0:
@@ -1395,9 +1408,21 @@
                 units = running_backup_units(self.state)
             except Exception:  # noqa: BLE001
                 units = []
-        for u in units:
-            out.append((u["label"], u.get("since") or 0, "started by its timer", (lambda u=u: self._watch_unit(u))))
+        for u in units + self._manual_sync_units():
+            out.append((u["label"], u.get("since") or 0, "this window" if u.get("manual") else "started by its timer",
+                        (lambda u=u: self._watch_unit(u))))
         return sorted(out, key=lambda x: x[1])
+
+    def _manual_sync_units(self) -> list[dict]:
+        """Syncs started with ▶ here (not by systemd): listed like the running units."""
+        out = []
+        for sid, m in list(getattr(self, "_manual_syncs", {}).items()):
+            if m["proc"].returncode is None:
+                j = m["job"]
+                out.append({"kind": "sync", "label": f"sync '{j.get('label') or sid}'", "slug": "", "log_dir": None,
+                            "restic": False, "sync_id": sid, "tool": j.get("tool", "rclone"), "since": m["start"],
+                            "manual": True, "unit": "", "system": False})
+        return out
 
     def action_show_progress(self) -> None:
         """Pick any running backup / restore / repair and open its live progress."""

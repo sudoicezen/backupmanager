@@ -2407,3 +2407,80 @@ async def test_first_backup_guide_review_of_251(home, monkeypatch):
         app.screen.query_one("#form-ok", BM.Button).press()
         await pilot.pause(0.3)
         assert app._fb["dest"]["host"] == "nas"                        # (restic can use SSH too: kept)
+
+
+def test_a_running_rclone_sync_reports_live_numbers(tmp_path):
+    """The owner, 2026-12-14 (sync progress like backups): while a real rclone sync runs (slowed by its speed limit),
+    the app reads its live numbers from rclone itself — percent, speed, ETA — for Home's ⚡ Running now and 📈."""
+    import time as _t
+    real = shutil.which("rclone", path="/usr/bin:/usr/local/bin:/snap/bin")
+    if not real:
+        pytest.skip("rclone isn't installed here")
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "big.bin").write_bytes(os.urandom(6 * 1024 * 1024))
+    st = {"syncs": []}
+    job = {"id": "live1", "label": "live", "source": str(a), "dest": str(b), "mode": "oneway", "trigger": "manual",
+           "create_marker": True, "tool": "rclone", "bwlimit": 1}
+    st["syncs"].append(job)
+    for loc in (str(a), str(b)):
+        assert BM.write_marker(loc, BM.new_marker_info(loc))[0]
+    assert BM.apply_sync_job(st, job, None)[0]
+    env = dict(os.environ, PATH=os.path.dirname(real) + ":" + os.environ["PATH"])
+    p = subprocess.Popen(["bash", job["script_path"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    live = None
+    try:
+        for _ in range(60):
+            _t.sleep(0.25)
+            live = BM.sync_live(st, "live1")
+            if live and live.get("pct") is not None:
+                break
+        assert live and live.get("pct") is not None, live
+        pct, line = BM.sync_live_text(live)
+        assert 0 <= pct <= 100 and "/s" in line
+    finally:
+        p.wait(timeout=60)
+    assert (b / "big.bin").stat().st_size == 6 * 1024 * 1024
+
+
+async def test_stop_reaches_every_destination_of_a_sync(tmp_path):
+    """Review of .252: a sync runs each destination in the background inside its script — stopping only the script left
+    them running (a mirror going on, deletes and all) while the window said "Stopped". ⏹ Stop now reaches the run's
+    whole process group, as systemd does for a timer's run. Real rclone, two destinations, slowed down."""
+    real = shutil.which("rclone", path="/usr/bin:/usr/local/bin:/snap/bin")
+    if not real:
+        pytest.skip("rclone isn't installed here")
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    for d in (a, b, c):
+        d.mkdir()
+    (a / "big.bin").write_bytes(os.urandom(8 * 1024 * 1024))
+    st = {"syncs": []}
+    job = {"id": "stop2", "label": "two", "source": str(a), "dest": f"{b},{c}", "mode": "oneway", "trigger": "manual",
+           "create_marker": True, "tool": "rclone", "bwlimit": 0.5}
+    st["syncs"].append(job)
+    for loc in (str(a), str(b), str(c)):
+        assert BM.write_marker(loc, BM.new_marker_info(loc))[0]
+    assert BM.apply_sync_job(st, job, None)[0]
+
+    def rclones() -> list[int]:
+        out = subprocess.run(["pgrep", "-f", f"rclone.*{a}"], capture_output=True, text=True).stdout.split()
+        return [int(x) for x in out]
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        app.state["syncs"] = [job]
+        app.trigger_manual_sync(job)
+        for _ in range(80):
+            await pilot.pause(0.1)
+            if len(rclones()) >= 2:
+                break
+        assert len(rclones()) >= 2, "both destinations should be copying"
+        u = app._manual_sync_units()[0]
+        app._stop_unit(u)
+        for _ in range(250):
+            await pilot.pause(0.1)
+            if not rclones() and not app._manual_sync_units():
+                break
+    assert rclones() == [], "an rclone kept running after Stop"

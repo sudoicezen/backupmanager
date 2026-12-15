@@ -368,6 +368,46 @@ def running_backup_units(state: dict, max_age: float = 3.0) -> list[dict]:
     return [dict(x) for x in found]
 
 
+def _sync_unit_item(state: dict, sid: str) -> dict:
+    """A sync systemd is running (its timer, or ▶ from another window) — shown with backups (the owner, 2026-12-14)."""
+    job = next((j for j in state.get("syncs", []) if str(j.get("id")) == sid), None)
+    label = (job.get("label") or sid) if job else sid
+    return {"kind": "sync", "label": f"sync '{label}'", "slug": "", "log_dir": None, "restic": False,
+            "sync_id": sid, "tool": (job or {}).get("tool", "rclone")}
+
+
+def sync_live(state: dict, sid: str, procs: list[dict] | None = None) -> dict | None:
+    """The live numbers of a running sync (rclone's own stats, as it reports them while it runs — your own syncs: a
+    root sync's stats login is root's, never read). {pct, progress, speed, eta, activity} or None."""
+    job = next((j for j in state.get("syncs", []) if str(j.get("id")) == sid), None)
+    if not job:
+        return None
+    try:
+        procs = get_active_sync_jobs() if procs is None else procs
+    except Exception:  # noqa: BLE001
+        return None
+    norm = lambda p: os.path.expanduser(str(p or "")).rstrip("/")  # noqa: E731
+    dests = {norm(d) for d in (sync_dests(job) or [])}
+    # (the exact pair its script passes rclone: two syncs from one folder never swap numbers — or a Stop)
+    hits = [p for p in procs if norm(p.get("source")) == norm(job.get("source")) and norm(p.get("dest")) in dests]
+    return hits[0] if hits else None
+
+
+def sync_live_text(live: dict | None, tool: str = "rclone") -> tuple[float | None, str]:
+    """(percent, one line) for a running sync — what the progress window and Home show."""
+    if live and not live.get("rc_ok") and live.get("uid") not in (None, os.getuid()):
+        live = None          # (root's run: its numbers' login is root's)
+    elif live and not live.get("rc_ok"):
+        return None, "starting — counting what to copy…"
+    if not live:
+        return None, ("running — rsync doesn't report its progress while it runs; its log lists every file when it "
+                      "ends" if tool == "rsync" else "running — its numbers aren't readable yet (a sync run as root "
+                      "keeps them to itself; its log has them when it ends)")
+    bits = [live.get("progress") or "", live.get("speed") or "", ("ETA " + live["eta"]) if live.get("eta")
+            not in (None, "-", "") else ""]
+    return live.get("pct"), " · ".join(b.strip() for b in bits if b and b.strip() not in ("-",))
+
+
 def _running_backup_units(state: dict) -> list[dict]:
     found: list[dict] = []
     for system in (False, True):
@@ -387,6 +427,8 @@ def _running_backup_units(state: dict) -> list[dict]:
                     item = {"kind": eng, "label": f"{eng} job '{slug}'", "slug": slug,
                             "log_dir": RESTIC_LOGS_DIR if eng == "restic" else backup_logs_dir(eng),
                             "restic": eng == "restic"}
+                elif name.startswith("rclone-sync-"):
+                    item = _sync_unit_item(state, name[12:])
                 elif name.startswith("backupmanager-cfgbak-"):
                     item = {"kind": "config", "label": f"config backup '{name[21:]}'", "slug": "", "log_dir": None,
                             "restic": False}
@@ -396,6 +438,8 @@ def _running_backup_units(state: dict) -> list[dict]:
                     item = {"kind": "restic (root)", "label": f"restic plan '{job['plan_id'] if job else name[23:]}' "
                                                               f"⟵ Backrest", "slug": name, "log_dir": BR_LOG_DIR,
                             "restic": True}
+                elif name.startswith("rclone-sync-"):     # (a sync you chose to run as root)
+                    item = _sync_unit_item(state, name[12:])
                 elif name.startswith("backupmanager-snap-"):
                     item = {"kind": "snapshot", "label": f"snapshot schedule '{name[19:]}'", "slug": "",
                             "log_dir": None, "restic": False}

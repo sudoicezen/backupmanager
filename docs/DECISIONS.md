@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [Syncs show their progress like backups (decided 2026-12-14)](#syncs-show-their-progress-like-backups-decided-2026-12-14)
 - [The first-backup guide starts with the tool (decided 2026-12-14)](#the-first-backup-guide-starts-with-the-tool-decided-2026-12-14)
 - [Restic is the one backup tool for new jobs; Borg, Kopia and tar become an add-on (decided 2026-12-14)](#restic-is-the-one-backup-tool-for-new-jobs-borg-kopia-and-tar-become-an-add-on-decided-2026-12-14)
 - [The first-backup guide ends with a restore (decided 2026-12-14)](#the-first-backup-guide-ends-with-a-restore-decided-2026-12-14)
@@ -68,6 +69,20 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## Syncs show their progress like backups (decided 2026-12-14)
+
+**Status:** shipped in 2026.12.10.252 (the owner asked for it while a long sync ran on their server; saved for later,
+then "go ahead").
+
+- **Running syncs join ⚡ Running now and 📈 progress:** systemd's running `rclone-sync-*` units (yours and root's),
+  plus syncs ▶ started in this window (not units — kept in the app while they run).
+- **Numbers from rclone's own stats while it runs** (every sync already runs with `--rc` on a local port with a
+  per-run login in its environment, readable only by its own user). The log isn't used: rclone writes into a
+  temporary file that's added to the log when the run ends.
+- **Not done, and said instead of a bar:** rsync (no live progress without changing every sync script and its log
+  size) and root syncs (their stats login is root's; reading it would need sudo every two seconds). Both could get a
+  progress file written by the script later — a job-file change, so a settings-format bump; not worth it until asked.
 
 ## The first-backup guide starts with the tool (decided 2026-12-14)
 
@@ -1274,8 +1289,12 @@ No plan to.
 
 - Every release commit gets an annotated tag `vYYYY.MM.DD.N`, pushed with it. Tags are rollback points, exact copies
   for a rescue machine, and a fixed reference for bug reports.
-- No GitHub release pages: several releases a day would clutter them, and `CHANGELOG.md` is the notes. The README
-  carries the newest 5 entries, because older installs read their update notes there.
+- **GitHub Releases for milestones only** (changed 2026-12-14 — before, no release pages at all): every build is
+  still tagged, but a release page is published only when the owner says so (after a batch of features), with every
+  changelog entry since the last release as its notes and `backupmanager.py` attached: `tools/milestone-release.py`.
+  Why the change: the project is being shown to testers — "Watch → Releases" tells them about real milestones (not
+  five builds a day), and the repo shows a latest release. A page per build would still clutter; `CHANGELOG.md` stays
+  the full notes, and the README carries the newest 5 entries (older installs read their update notes there).
 - The `bridge-1` tag is kept for good (see the settings format entry below).
 - Version numbers: the date part has stayed `2026.12.10` while the last number kept counting, so dates in this file
   come from the release commits, not from the version number.

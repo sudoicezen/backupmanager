@@ -4,6 +4,21 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.252
+
+**Syncs show their progress like backups.**
+- A running sync is listed under 🏠 Home › **⚡ Running now** (and in the top bar's ⏳ count) — started by its timer,
+  by ▶ Sync now, or from another window — with its percent, and **📈 Show Progress** opens its live window: how much is
+  copied, the speed, the time left, and the files it's on as it goes. ⏹ Stop works there too (rclone is stopped the
+  safe way first).
+- The numbers come from rclone itself while it runs (a sync's log is written when it ends). Two kinds can't report
+  them, and say so instead of a bar: **rsync** syncs (rsync tells nothing while it runs; its log lists every file at
+  the end) and syncs you chose to run **as root** (root's live numbers stay root's).
+- From the review, before release: ⏹ Stop on a sync started here now stops **everything** it started — each
+  destination runs on its own inside the script, and stopping only the script left them going (tested for real with
+  two destinations); a sync's numbers are matched by its exact source and destination (two syncs from one folder never
+  swap numbers — or a Stop); pressing ▶ twice keeps the first run listed; a root sync is stopped through sudo.
+
 ### 2026.12.10.251
 
 **🚀 Set Up a Backup starts with the tool** (the owner's idea: each backup tool is a choice to turn on).

@@ -310,6 +310,13 @@ def _format_bytes(num_bytes: float) -> str:
     return f"{num_bytes:.2f}PB"
 
 
+def _proc_uid(pid_dir: Path) -> int | None:
+    try:
+        return pid_dir.stat().st_uid
+    except OSError:
+        return None
+
+
 def _rc_login(pid_dir: Path) -> tuple[str, str] | None:
     """The live-progress login a run made up for itself (in its environment — readable by its own user only)."""
     try:
@@ -431,6 +438,7 @@ def get_active_sync_jobs() -> list[dict]:
             pass
 
         progress_str = "Scanning..."
+        pct_val = None
         speed_str = "-"
         eta_str = "-"
         latest_activity = f"[{subcmd}] Checking files..."
@@ -447,10 +455,10 @@ def get_active_sync_jobs() -> list[dict]:
             total_transfers = int(rc_stats.get("totalTransfers") or 0)
 
             if total_bytes > 0:
-                pct = min(100.0, (done_bytes / total_bytes) * 100.0)
+                pct = pct_val = min(100.0, (done_bytes / total_bytes) * 100.0)
                 progress_str = f"{pct:5.1f}% ({_format_bytes(done_bytes)}/{_format_bytes(total_bytes)})"
             elif total_transfers > 0:
-                pct = min(100.0, (transfers_done / total_transfers) * 100.0)
+                pct = pct_val = min(100.0, (transfers_done / total_transfers) * 100.0)
                 progress_str = f"{pct:5.1f}% ({transfers_done}/{total_transfers} files)"
             else:
                 progress_str = f"0.0% ({_format_bytes(done_bytes)})"
@@ -495,6 +503,9 @@ def get_active_sync_jobs() -> list[dict]:
             "dest": dest,
             "elapsed": elapsed_str,
             "progress": progress_str,
+            "pct": pct_val,
+            "rc_ok": bool(rc_stats),
+            "uid": _proc_uid(entry),
             "speed": speed_str,
             "eta": eta_str,
             "activity": latest_activity,

@@ -611,8 +611,13 @@
 
         def work_() -> None:
             try:
-                units = running_backup_units(self.state)
+                units = running_backup_units(self.state) + self._manual_sync_units()
+                procs = get_active_sync_jobs() if any(u["kind"] == "sync" for u in units) else []
                 for u in units:
+                    if u["kind"] == "sync":        # (rclone's live numbers: a sync's log is written when it ends)
+                        u["pct"], line = sync_live_text(sync_live(self.state, u["sync_id"], procs), u.get("tool", ""))
+                        u["latest"] = line[:70]
+                        continue
                     tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
                     u["pct"] = progress_percent(tail) if u["restic"] else None
                     u["latest"] = (progress_detail(tail) or (tail[-1] if tail else ""))[:70]
@@ -644,7 +649,8 @@
                 rows.append({"label": u["label"], "source": "started earlier / other window", "since": u["since"],
                              "pct": u.get("pct"), "latest": u.get("latest", ""), "task": u["task"]})
                 continue
-            rows.append({"label": u["label"], "source": "timer / systemd", "since": u["since"], "pct": u.get("pct"),
+            rows.append({"label": u["label"], "source": "this window" if u.get("manual") else "timer / systemd",
+                         "since": u["since"], "pct": u.get("pct"),
                          "latest": u.get("latest", ""), "unit": u})
         self.home_running = rows
         try:
@@ -684,6 +690,13 @@
         return None
 
     def _stop_unit(self, u: dict) -> None:
+        if u.get("manual"):      # (a sync ▶ started here: its whole process group, as systemd stops a timer's run)
+            m = getattr(self, "_manual_syncs", {}).get(u["sync_id"])
+            if m and m["proc"].returncode is None:
+                self._stopped_units = getattr(self, "_stopped_units", set()) | {f"manual:{u['sync_id']}"}
+                self.set_status(f"⏹ Stopping {u['label']}…")
+                self._stop_manual_sync(m)
+            return
         # --no-block: systemd sends the stop signal and returns; restic then shuts down cleanly in the background
         if u["system"]:
             if not self._prime_sudo():
@@ -696,27 +709,68 @@
         self.set_status(f"⏹ Stopping {u['label']}…" if rc == 0 else f"❌ Couldn't stop it: {out.strip()[-200:]}")
         self._home_running_tick()
 
+    @work(group="stop-sync")
+    async def _stop_manual_sync(self, m: dict) -> None:
+        """SIGINT to the run's process group (rclone finishes the file it's on and stops, the script writes its
+        status), SIGTERM after 20 s if anything is still there. A root run: through sudo (its processes are root's)."""
+        pgid = m["proc"].pid          # (its own session: the group id is the script's — or sudo's — pid)
+        for sig, wait in ((signal.SIGINT, 20), (signal.SIGTERM, 0)):
+            if m["proc"].returncode is not None:
+                return
+            if m.get("root"):
+                if not await asyncio.to_thread(self._prime_sudo_quiet):
+                    self.set_status("❌ A sync run as root can only be stopped with your sudo password — open the "
+                                    "Syncs page's ⚡ Active Running Sync Jobs, or stop it in a terminal.")
+                    return
+                await asyncio.to_thread(_run_quiet, ["sudo", "-n", "kill", f"-{sig.name[3:]}", "--", f"-{pgid}"],
+                                        timeout=15)
+            else:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, sig)
+            for _ in range(wait * 2):
+                if m["proc"].returncode is not None:
+                    return
+                await asyncio.sleep(0.5)
+
+    def _prime_sudo_quiet(self) -> bool:
+        return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+
     @work(group="watch-unit")
     async def _watch_unit(self, u: dict) -> None:
         """Progress window for a backup systemd is running: follows its log until it finishes."""
         title = f"📈 {u['label']}"
         modal = BackupProgressModal(title, lambda: self._stop_unit(u))
         self.push_screen(modal)
-        if not u["log_dir"]:
+        sync = u.get("kind") == "sync"
+        seen: list[str] = []
+        if not u["log_dir"] and not sync:
             modal.set_progress(None, "Running — this kind of job has no live log to follow.", [])
+        mproc = (getattr(self, "_manual_syncs", {}).get(u.get("sync_id", "")) or {}).get("proc") \
+            if u.get("manual") else None
         while True:
             state = "inactive"
-            cmd = ["systemctl"] + ([] if u["system"] else ["--user"]) + ["is-active", u["unit"]]
-            try:
-                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
-                                                            stderr=asyncio.subprocess.DEVNULL)
-                state = (await proc.communicate())[0].decode().strip()
-            except Exception:
-                pass
-            tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
-            pct = progress_percent(tail) if u["restic"] else None
+            if u.get("manual"):
+                state = "active" if mproc is not None and mproc.returncode is None else "inactive"
+            else:
+                cmd = ["systemctl"] + ([] if u["system"] else ["--user"]) + ["is-active", u["unit"]]
+                try:
+                    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                                stderr=asyncio.subprocess.DEVNULL)
+                    state = (await proc.communicate())[0].decode().strip()
+                except Exception:
+                    pass
             el = fmt_duration(int(time.time() - u["since"])) if u.get("since") else "?"
-            detail = progress_detail(tail)
+            if sync:      # (rclone's own numbers while it runs; the lines below: what it's copying, as it goes)
+                live = await asyncio.to_thread(sync_live, self.state, u["sync_id"])
+                pct, detail = sync_live_text(live, u.get("tool", ""))
+                act = (live or {}).get("activity") or ""
+                if act and (not seen or seen[-1] != act):
+                    seen.append(act)
+                tail = seen[-40:]
+            else:
+                tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
+                pct = progress_percent(tail) if u["restic"] else None
+                detail = progress_detail(tail)
             if modal.is_attached:
                 modal.set_progress(pct, (f"{pct:.1f}% · " if pct is not None else "") +
                                    (f"{detail} · " if detail else "") + f"running for {el}", tail)
@@ -727,13 +781,20 @@
             if not modal.is_attached:
                 return
             await asyncio.sleep(2)
-        if modal.is_attached:
+        if modal.is_attached and u.get("manual"):
+            rc = mproc.returncode if mproc is not None else None
+            stopped = f"manual:{u['sync_id']}" in getattr(self, "_stopped_units", set())
+            modal.finish(rc == 0, "✅ Finished." if rc == 0 else "⏹ Stopped." if stopped else
+                         f"❌ Finished with exit {rc} — the status line and 📜 Logs say why.")
+        elif modal.is_attached:
             rc, out = _run_quiet(["systemctl"] + ([] if u["system"] else ["--user"]) +
                                  ["show", u["unit"], "-p", "Result", "--value"], timeout=10)
             res = out.strip()
             ok = res in ("success", "")
             modal.finish(ok, "✅ Finished." if ok else
-                         "⏹ Stopped. Nothing half-finished is kept — the next run carries on." if res in ("signal", "exit-code")
+                         ("⏹ Stopped. A sync stopped part-way does the rest on its next run." if u.get("kind") == "sync"
+                          else "⏹ Stopped. Nothing half-finished is kept — the next run carries on.")
+                         if res in ("signal", "exit-code")
                          and getattr(self, "_stopped_units", set()) & {u["unit"]} else
                          f"❌ Finished with result '{res}' — see the log.")
         self._home_running_tick()

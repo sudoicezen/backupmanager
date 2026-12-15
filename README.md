@@ -338,6 +338,21 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.252
+
+**Syncs show their progress like backups.**
+- A running sync is listed under 🏠 Home › **⚡ Running now** (and in the top bar's ⏳ count) — started by its timer,
+  by ▶ Sync now, or from another window — with its percent, and **📈 Show Progress** opens its live window: how much is
+  copied, the speed, the time left, and the files it's on as it goes. ⏹ Stop works there too (rclone is stopped the
+  safe way first).
+- The numbers come from rclone itself while it runs (a sync's log is written when it ends). Two kinds can't report
+  them, and say so instead of a bar: **rsync** syncs (rsync tells nothing while it runs; its log lists every file at
+  the end) and syncs you chose to run **as root** (root's live numbers stay root's).
+- From the review, before release: ⏹ Stop on a sync started here now stops **everything** it started — each
+  destination runs on its own inside the script, and stopping only the script left them going (tested for real with
+  two destinations); a sync's numbers are matched by its exact source and destination (two syncs from one folder never
+  swap numbers — or a Stop); pressing ▶ twice keeps the first run listed; a root sync is stopped through sudo.
+
 ### 2026.12.10.251
 
 **🚀 Set Up a Backup starts with the tool** (the owner's idea: each backup tool is a choice to turn on).
@@ -407,31 +422,6 @@ Recovery Scorecard counts the restore as proven from day one. "Just run the firs
   don't exist and variables used before they're set — the mistake behind the "Turn a container into a compose
   stack" crash fixed in .247, which no screen test reached. The add-ons are checked joined to the main script, the
   way they run.
-
-### 2026.12.10.247
-
-**Containers that write files as you (Docker / Podman add-on).** A backup runs as you, so it can only read files you
-can read; a container running as root writes files your backup skips. Now:
-- **➕ Run a new container** and **➕ New stack** ask whose its files should be, and default to you where the image
-  is made for it: PUID/PGID for LinuxServer and hotio images; under Podman `userns_mode: keep-id` (plus
-  `user: "0:0"` for LinuxServer images). Plain images under rootless Podman need nothing: root inside is you outside.
-  Its folders are made by you before it starts (a folder Docker makes is root's).
-- `user: "you"` for any other image is your choice, not the default: not every image starts that way (the official
-  nginx doesn't — tested). A new stack gets the line written with a `#` in front, and how to switch it on.
-- **Enter on a container › 🧑 Make the files it writes yours** says who owns what it writes now, what to add to its
-  compose file, and the one-time command that gives the files it already made back to you — shown, never run, and
-  only for a folder of yours (inside your home or the stack's folder): never for `/`, a system or a shared folder.
-- **The compose check** flags a service that writes into your folders as root, with a 🪄 fix for `user:` (not for
-  read-only mounts, the Docker socket or the clock: `user:` would cut Traefik or Portainer off from the socket).
-- Under Podman a new container's image is pulled first, so its own user is known (it decides keep-id).
-- The 🔍 permissions check points to the new guide when it names a container.
-- Databases are left alone on purpose: they write as their own user; back them up with a dump step.
-- **Fixed:** 🧩 Turn a container into a compose stack failed before doing anything (a variable used before it was
-  set) — with or without "switch over now".
-
-Why these ways, tested for real on rootless Podman with a LinuxServer image: PUID alone wrote files as a sub-id that
-neither you nor root owns; keep-id alone, or PUID=0, broke the app; keep-id + `user: "0:0"` + PUID gave your files
-and a working app (with `podman-compose` too).
 <!-- recent-changes:end -->
 
 ## License

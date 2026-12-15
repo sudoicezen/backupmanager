@@ -3291,15 +3291,13 @@ def test_vm_step_costs_cli_kit_and_plain_symbols(tmp_path, capsys):
         assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0, mode
         assert "RESUME=" in sh and "bm_resume_containers" in sh
     assert "blockcommit" in BM.VM_COMMIT_SH and "--disk-only" in "\n".join(BM.vm_step_bash({"vm": "a"}))
-    assert BM.dest_provider("rclone:bb:x", {"bb": "b2"}) == "b2"
-    assert BM.dest_provider("rclone:gd:x", {"gd": "drive"}) == "plan"
-    assert BM.dest_provider("s3:s3.wasabisys.com/b/x", {}) == "wasabi" and BM.dest_provider("/mnt/usb", {}) == "own"
     st = {"restic_jobs": [{"name": "pics", "source": "/srv", "sources": ["/srv"], "repo": "b2:bk:pics",
                            "password_file": "/x"}], "backup_jobs": [], "backrest_jobs": [],
           "repo_sizes": {"restic:pics": {"bytes": 2 * 10 ** 12}}, "dl_mbps": 100}
-    row = BM.cost_rows(st)[0]
-    assert abs(row["month"] - 13.9) < 0.01 and row["restore"] == 0 and 44 < row["hours"] < 45
-    assert "pics" in BM.costs_text(st)
+    row = BM.restore_rows(st)[0]
+    assert 44 < row["hours"] < 45 and not row["local"]
+    t = BM.restore_times_text(st)
+    assert "pics" in t and "about 44" in t and "$" not in t and not hasattr(BM, "PRICES")
     page = BM.emergency_kit_html(st, [("restic", st["restic_jobs"][0])], "Sam", "Alex", False, "in the safe", "")
     assert "For Sam" in page and "b2:bk:pics" in page and "in the safe" in page and "restore latest" in page
     assert BM.run_cli(["help"]) == 0 and "backupmanager.py status" in capsys.readouterr().out

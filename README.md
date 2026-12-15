@@ -334,6 +334,18 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.248
+
+- **No more prices.** 🛟 Recovery Scorecard › 💰 Costs & Restore Times is now **⏱ Restore Times**: how long getting
+  each backup back takes at your download speed. The built-in price list (B2, S3, Wasabi…) and the prices you could
+  type in are gone: prices change, and a wrong figure in a backup tool is worse than none — your provider's price
+  page has the real ones. The recovery runbook and `backupmanager.py restore-times` say the same (`costs` still
+  works as its old name).
+- **A check for code that would crash** (`tests/test_lint.py`, in CI): every file that ships is read for names that
+  don't exist and variables used before they're set — the mistake behind the "Turn a container into a compose
+  stack" crash fixed in .247, which no screen test reached. The add-ons are checked joined to the main script, the
+  way they run.
+
 ### 2026.12.10.247
 
 **Containers that write files as you (Docker / Podman add-on).** A backup runs as you, so it can only read files you
@@ -389,25 +401,6 @@ computers: useful, but it isn't backups).
   open it.
 - Nothing ran in the background before, and nothing does now: it only looks while its page is open. The SSH pages
   (keys, hosts, sessions, file copies) and the recovery scorecard's look at your other computers' backups stay core.
-
-### 2026.12.10.243
-
-**The trim, part 3: the uptime monitor is an add-on** (as decided in the trim: it watches other things, not your
-backups).
-- **If you use it** (monitors, or the status web page), it stays on: the app fetches its checked file once at the next
-  start and says so. Your monitors keep running. If you'd turned its page off, the page stays off; only the file its
-  timer needs is fetched.
-- **If you never used it,** its page leaves the menu; 🧩 Plugins › Uptime monitor brings it back.
-- **If you use monitors: open (or restart) backupmanager once after this update.** That's when it fetches the
-  add-on's file. Until then the checks wait.
-- **The every-minute checks never download anything.** They run the add-on's file from your computer. If that file is
-  missing or doesn't match this version for more than 20 minutes, the checks don't just stop quietly: you get an
-  alert (once a day) and a ❌ row in 🩺 Setup Doctor saying open backupmanager once to fetch it. Alerts from root's
-  jobs (the 📮 outbox) still go out either way. The status web page waits quietly instead of restarting over and
-  over, and starts again on its own once the file is back.
-- Turning the Uptime page off later keeps the add-on's file up to date while your monitors still run.
-- Still core, with or without the add-on: `backupmanager status`, the health report's view of your backups, and the
-  alert when a backup suddenly changes far more than usual.
 <!-- recent-changes:end -->
 
 ## License

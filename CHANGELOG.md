@@ -4,6 +4,18 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.248
+
+- **No more prices.** 🛟 Recovery Scorecard › 💰 Costs & Restore Times is now **⏱ Restore Times**: how long getting
+  each backup back takes at your download speed. The built-in price list (B2, S3, Wasabi…) and the prices you could
+  type in are gone: prices change, and a wrong figure in a backup tool is worse than none — your provider's price
+  page has the real ones. The recovery runbook and `backupmanager.py restore-times` say the same (`costs` still
+  works as its old name).
+- **A check for code that would crash** (`tests/test_lint.py`, in CI): every file that ships is read for names that
+  don't exist and variables used before they're set — the mistake behind the "Turn a container into a compose
+  stack" crash fixed in .247, which no screen test reached. The add-ons are checked joined to the main script, the
+  way they run.
+
 ### 2026.12.10.247
 
 **Containers that write files as you (Docker / Podman add-on).** A backup runs as you, so it can only read files you

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.247"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.248"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -15,7 +15,7 @@ CLI_HELP = """backupmanager — command line (the full program: run it without a
   backupmanager.py run NAME [--wait]   start a backup job now (as its timer would)
   backupmanager.py doctor [--json]     Setup Doctor's findings (exit code 1 if anything is broken)
   backupmanager.py runbook             the recovery runbook as text (markdown)
-  backupmanager.py costs               what the cloud copies cost, and a full restore costs and takes
+  backupmanager.py restore-times       how long getting each backup back takes at your download speed
   backupmanager.py --no-plugins        start without any add-on (if one goes wrong at start-up)
 """
 if "--version" in sys.argv[1:]:

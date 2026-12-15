@@ -8,6 +8,7 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ## Contents
 
+- [No prices at all; restore times stay (decided 2026-12-14)](#no-prices-at-all-restore-times-stay-decided-2026-12-14)
 - [Containers write files as you: by default where the image is made for it, user: by choice (decided 2026-12-14)](#containers-write-files-as-you-by-default-where-the-image-is-made-for-it-user-by-choice-decided-2026-12-14)
 - [Home shows three things: get a file back, set up a backup, am I protected? (decided 2026-12-14)](#home-shows-three-things-get-a-file-back-set-up-a-backup-am-i-protected-decided-2026-12-14)
 - [Partitioning and secure wipe: an add-on, but what a recovery needs stays built in (decided 2026-12-14)](#partitioning-and-secure-wipe-an-add-on-but-what-a-recovery-needs-stays-built-in-decided-2026-12-14)
@@ -63,6 +64,17 @@ part of the version has stayed `2026.12.10` while the last number kept counting.
 
 ---
 
+
+## No prices at all; restore times stay (decided 2026-12-14)
+
+The 💰 Costs & Restore Times window (from before the 2026-12-10 "no prices" decision) still had a built-in price
+list. The owner: "dump the price list all together". Gone: the list, the prices you could type in (removed from
+settings the next time the download speed is saved), the monthly totals. Kept: how long a full restore takes at your
+download speed (only your own numbers) and a line that cloud storage may charge for downloads.
+
+**Also decided with it (the owner agreed to the order 2026-12-14):** a lint check in the tests (pyflakes, errors only)
+→ .248; limits you set on cloud storage (B2 and other pay-per-use storage reports no size) → .249; then the first-backup guide ending with a real restore of one file; then the
+decision on one recommended backup tool for new jobs.
 
 ## Containers write files as you: by default where the image is made for it, user: by choice (decided 2026-12-14)
 

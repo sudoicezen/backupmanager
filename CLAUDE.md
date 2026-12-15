@@ -60,6 +60,9 @@ to run or restore their backups.
 - GitHub Actions: `screens` job (build check + all tests), then `screenshots` (main only): runs
   `backupmanager.py --screenshots` (demo mode) and force-pushes the SVGs to the `screenshots` branch, which the
   README embeds.
+- `tests/test_lint.py` (pyflakes, errors only: undefined names, a variable read before it's set, bad format args)
+  reads everything that ships; built add-ons are checked joined to the main script. pyflakes is pinned in
+  `tests/requirements.txt`.
 - Before pushing, grep the tests for anything you changed (e.g. `LAB_PACKAGES`) — several tests assert on
   specific contents.
 

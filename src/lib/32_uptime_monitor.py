@@ -368,44 +368,9 @@ def retire_ai_assistant(state: dict) -> tuple[bool, str]:
                   "else changes: your backups, syncs and alerts work as before.")
 
 
-# --- 💰 what the cloud copies cost, and what a full restore costs and takes ---
-PRICES = {   # USD, approximate list prices — they change: check your provider, and set yours (💰 window)
-    "b2": {"name": "Backblaze B2", "store_tb": 6.95, "egress_gb": 0.0,
-           "note": "downloads free up to 3× what you store each month"},
-    "s3": {"name": "Amazon S3 Standard", "store_tb": 23.0, "egress_gb": 0.09},
-    "s3other": {"name": "S3-compatible (set its prices)", "store_tb": None, "egress_gb": None},
-    "wasabi": {"name": "Wasabi", "store_tb": 6.99, "egress_gb": 0.0, "note": "90-day minimum per object"},
-    "azureblob": {"name": "Azure Blob (hot)", "store_tb": 18.4, "egress_gb": 0.087},
-    "gcs": {"name": "Google Cloud Storage", "store_tb": 20.0, "egress_gb": 0.12},
-    "plan": {"name": "a storage plan (Drive, OneDrive, Dropbox, pCloud…)", "store_tb": None, "egress_gb": 0.0,
-             "note": "a fixed monthly plan"},
-    "own": {"name": "your own disk / server", "store_tb": 0.0, "egress_gb": 0.0},
-}
-_PLAN_TYPES = {"drive", "onedrive", "dropbox", "pcloud", "box", "mega", "koofr", "jottacloud", "icloud", "protondrive",
-               "yandex", "pikpak", "filen", "putio", "sharefile", "hidrive"}
-_OWN_TYPES = {"sftp", "local", "seafile", "smb", "webdav", "ftp", "nfs", "alias", "union", "combine", "hasher",
-              "chunker", "crypt", "compress", "http"}
-
-
-def dest_provider(repo: str, rtypes: dict[str, str]) -> str:
-    r = repo.strip()
-    if r.startswith("rclone:"):
-        t = rtypes.get(r[7:].split(":", 1)[0], "")
-        return "b2" if t == "b2" else "s3other" if t == "s3" else "azureblob" if t == "azureblob" else \
-            "gcs" if t == "google cloud storage" or t == "gcs" else "plan" if t in _PLAN_TYPES else "own"
-    if r.startswith("b2:"):
-        return "b2"
-    if r.startswith("s3:"):
-        return "b2" if "backblazeb2" in r else "wasabi" if "wasabisys" in r else "s3" if "amazonaws" in r else "s3other"
-    if r.startswith("azure:"):
-        return "azureblob"
-    if r.startswith("gs:"):
-        return "gcs"
-    return "own"
-
-
-def cost_rows(state: dict) -> list[dict]:
-    rtypes = {x["name"].rstrip(":"): x["type"].lower() for x in get_rclone_remotes_detailed()}
+# --- ⏱ how long getting everything back takes (the owner, 2026-12-14: no prices at all — they change, and a wrong
+# figure in a backup tool is worse than none; the provider's own page has the real ones)
+def restore_rows(state: dict) -> list[dict]:
     mbps = float(state.get("dl_mbps") or 100)
     sizes = state.get("repo_sizes") or {}
     out = []
@@ -413,41 +378,28 @@ def cost_rows(state: dict) -> list[dict]:
         size = (sizes.get(f"{kind}:{j['name']}") or {}).get("bytes")
         repos = [d.get("uri", "") for d in br_dests(j)] if kind == "backrest" else [r["repo"] for r in restic_repos(j)]
         for repo in repos:
-            prov = dest_provider(repo, rtypes)
-            pr = {**PRICES.get(prov, PRICES["own"]), **((state.get("prices") or {}).get(prov) or {})}
-            row = {"job": j.get("plan_id") or j["name"], "repo": repo, "provider": prov, "pname": pr["name"],
-                   "size": size, "note": pr.get("note", ""), "month": None, "restore": None, "hours": None}
-            if size:
-                if pr.get("store_tb") is not None:
-                    row["month"] = size / 1e12 * float(pr["store_tb"])
-                if pr.get("egress_gb") is not None:
-                    row["restore"] = size / 1e9 * float(pr["egress_gb"])
-                if prov != "own" or not repo.startswith(("/", "~")):
-                    row["hours"] = size * 8 / (mbps * 1e6) / 3600
-            out.append(row)
+            local = repo.startswith(("/", "~"))
+            out.append({"job": j.get("plan_id") or j["name"], "repo": repo, "size": size, "local": local,
+                        "hours": None if (local or not size) else size * 8 / (mbps * 1e6) / 3600})
     return out
 
 
-def costs_text(state: dict) -> str:
-    rows = cost_rows(state)
+def restore_times_text(state: dict) -> str:
+    rows = restore_rows(state)
     if not rows:
         return "No backup jobs."
     mbps = float(state.get("dl_mbps") or 100)
-    money = lambda x: "?" if x is None else f"${x:,.2f}"  # noqa: E731
-    lines = [f"(approximate list prices, a download speed of {mbps:g} Mbit/s; sizes as last measured)"]
-    tot = 0.0
+    lines = [f"(at a download speed of {mbps:g} Mbit/s; sizes as last measured)"]
     for r in rows:
         if not r["size"]:
             lines.append(f"• {r['job']} → {r['repo']}: size not measured yet (≡ Actions › Measure Repository Size)")
             continue
-        tot += r["month"] or 0
         t = r["hours"]
-        lines.append(f"• {r['job']} → {r['repo']} ({r['pname']}): {human_size(r['size'])} — "
-                     f"{'your plan' if r['provider'] == 'plan' else money(r['month']) + '/month'}; a full restore: "
-                     f"{money(r['restore'])} to download" + (f", about {t:.1f} h" if t is not None else
-                                                              ", local — as fast as the disk")
-                     + (f" ({r['note']})" if r["note"] else ""))
-    lines.append(f"Storage, all destinations together: about ${tot:,.2f} a month (fixed plans not counted).")
+        when = "local — as fast as the disk" if r["local"] else \
+            (f"about {t:.1f} h" if t < 48 else f"about {t / 24:.1f} days")
+        lines.append(f"• {r['job']} → {r['repo']}: {human_size(r['size'])} — a full restore: {when}")
+    if any(not r["local"] for r in rows):
+        lines.append("Cloud storage may also charge for downloading — your provider's price page says how much.")
     return "\n".join(lines)
 
 
@@ -501,7 +453,7 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
 
 
 # --- 🧾 command line: for scripts, cron and quick checks over ssh ---
-CLI_CMDS = ("status", "list", "run", "doctor", "runbook", "costs", "help")
+CLI_CMDS = ("status", "list", "run", "doctor", "runbook", "restore-times", "costs", "help")
 
 
 def run_cli(args: list[str]) -> int:
@@ -563,8 +515,8 @@ def run_cli(args: list[str]) -> int:
     if cmd == "runbook":
         print(recovery_sheet_markdown(recovery_sheet(state)))
         return 0
-    if cmd == "costs":
-        print(costs_text(state))
+    if cmd in ("restore-times", "costs"):    # ("costs": its old name)
+        print(restore_times_text(state))
         return 0
     print(CLI_HELP)
     return 2

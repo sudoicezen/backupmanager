@@ -1316,7 +1316,7 @@ class BackupManagerApp(App):
                     yield Button("📖 What's 3-2-1?", id="btn-rec-rule")
                     yield Button("🧾 Recovery Runbook (print)", id="btn-rec-sheet")
                     yield Button("✉️ Emergency Access Kit…", id="btn-rec-kit")
-                    yield Button("💰 Costs & Restore Times…", id="btn-rec-costs")
+                    yield Button("⏱ Restore Times…", id="btn-rec-costs")
                     yield Button("💾 When Do the Destinations Fill Up?", id="btn-rec-forecast")
                     yield Button("🔑 Printable Password Page…", id="btn-rec-passwords")
                 yield DataTable(id="rec-table")

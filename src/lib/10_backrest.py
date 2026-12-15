@@ -1353,7 +1353,7 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
                                                   (" — everything came back" if r.get("last_ok") else
                                                    " — came back with problems (see its report)")) for r in rh]))
     try:
-        sec.append(("What a full restore costs and takes (estimates)", [costs_text(state)]))
+        sec.append(("How long a full restore takes (estimates)", [restore_times_text(state)]))
     except Exception:  # noqa: BLE001
         pass
     if (state.get("runbook_note") or "").strip():

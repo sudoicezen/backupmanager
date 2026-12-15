@@ -508,41 +508,29 @@
             self._show_text("🧾 Disaster-recovery sheet", recovery_sheet_markdown(sec))
 
     def _costs_show(self) -> None:
+        """⏱ How long getting each backup back takes (no prices: the owner, 2026-12-14)."""
         def show() -> None:
-            self.set_status("💰 Working it out…")
+            self.set_status("⏱ Working it out…")
 
             def w() -> None:
-                t = costs_text(self.state)
+                t = restore_times_text(self.state)
                 self.call_from_thread(self.set_status, "")
-                self.call_from_thread(self._menu_fns, "💰 Costs & restore times\n\n" + t, [
-                    ("⚙️ My download speed / my prices…", settings), ("✅ Done", lambda: None)])
+                self.call_from_thread(self._menu_fns, "⏱ Restore times\n\n" + t, [
+                    ("⚙️ My download speed…", settings), ("✅ Done", lambda: None)])
             self.run_worker(w, thread=True, group="costs")
 
         def settings() -> None:
-            pr = self.state.get("prices") or {}
-            fields = [{"kind": "input", "id": "mbps", "label": "Your download speed (Mbit/s):",
-                       "value": str(self.state.get("dl_mbps") or 100)},
-                      {"kind": "note", "value": "Prices per provider, in your currency — storage per TB per month, "
-                                                "download per GB (blank = the built-in estimate):"}]
-            for k, v in PRICES.items():
-                if k in ("own", "plan"):
-                    continue
-                cur = {**v, **(pr.get(k) or {})}
-                fields += [{"kind": "input", "id": f"s_{k}", "label": f"{v['name']}: storage / TB-month",
-                            "value": "" if cur.get("store_tb") is None else str(cur["store_tb"])},
-                           {"kind": "input", "id": f"e_{k}", "label": "   download / GB",
-                            "value": "" if cur.get("egress_gb") is None else str(cur["egress_gb"])}]
-
             def go(v: dict | None) -> None:
                 if not v:
                     return
-                num = lambda x: float(x) if re.match(r"^\d+(\.\d+)?$", x.strip()) else None  # noqa: E731
-                self.state["dl_mbps"] = num(v["mbps"]) or 100
-                self.state["prices"] = {k: {"store_tb": num(v[f"s_{k}"]), "egress_gb": num(v[f"e_{k}"])}
-                                        for k in PRICES if f"s_{k}" in v}
+                x = v["mbps"].strip()
+                self.state["dl_mbps"] = float(x) if re.match(r"^\d+(\.\d+)?$", x) and float(x) > 0 else 100
+                self.state.pop("prices", None)      # (prices typed in before 2026.12.10.248: no longer used)
                 save_state(self.state)
                 show()
-            self.push_screen(FormModal("💰 Download speed & prices", fields, "Save", "success"), go)
+            self.push_screen(FormModal("⏱ Download speed", [
+                {"kind": "input", "id": "mbps", "label": "Your download speed (Mbit/s):",
+                 "value": str(self.state.get("dl_mbps") or 100)}], "Save", "success"), go)
         show()
 
     def _emergency_kit(self) -> None:

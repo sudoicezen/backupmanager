@@ -247,7 +247,7 @@ def zfs_dataset_users(state: dict, ds: dict, mounts: list[str] | None = None) ->
                    for d in vm.get("disks", [])):
                 out.append(f"virtual machine '{vm['name']}' (its disk)")
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("zfs_dataset_users: VM disks")
     return out
 
 

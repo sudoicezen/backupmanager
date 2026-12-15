@@ -1266,7 +1266,7 @@
             return
         if bid == "btn-doctor-rewrite":
             self._doctor_rewrite_all()
-            return True
+            return
         if bid == "btn-doctor-mergeall":
             self._merge_all()
             return
@@ -1366,6 +1366,13 @@
         if self._handle_extra_button(bid or ""):
             return
 
+        for handle in (self._handle_log_button, self._handle_remote_mount_button, self._handle_sync_button,
+                       self._handle_restic_button, self._handle_zfs_btrfs_button, self._handle_settings_button):
+            if handle(bid or ""):
+                return
+
+    def _handle_log_button(self, bid: str) -> bool:
+        """Buttons of the system check, copying the log, live view, clearing logs; False when the button isn't one of them."""
         if bid == "btn-check-current-deps":
             # Straight to the full summary: what's missing, which package provides it, what it's for.
             self.nav_cat = "cat-system"
@@ -1418,10 +1425,16 @@
             self.query_one("#log-selectable", TextArea).load_text("")
 
         # --- REMOTES & DISCOVERY ---
-        elif bid == "btn-rclone-config":
+        else:
+            return False
+        return True
+
+    def _handle_remote_mount_button(self, bid: str) -> bool:
+        """Buttons of rclone remotes, mounts and stopping running jobs; False when the button isn't one of them."""
+        if bid == "btn-rclone-config":
             if not shutil.which("rclone"):
                 self.check_utility_dependencies("view-remotes", silent_if_ok=False)
-                return
+                return True
             self._rclone_menu()
 
 
@@ -1429,7 +1442,7 @@
             rt = self.query_one("#remotes-table", DataTable)
             if rt.cursor_row is None or not (0 <= rt.cursor_row < len(self.remotes_list)):
                 self.set_status("Select a remote row first.")
-                return
+                return True
             rname = self.remotes_list[rt.cursor_row]["name"]
             if bid == "btn-remote-mount":
                 def handle_new_mount(res: dict | None) -> None:
@@ -1536,12 +1549,12 @@
                 svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
                 if mount.get("scope") == "system":
                     if not self._prime_sudo():
-                        return
+                        return True
                     self._sudo_systemctl("reset-failed", svc)
                     ok, out = self._sudo_systemctl("restart", svc)
                     self.refresh_all()
                     self.set_status(f"Restarted {svc} (system service)" if ok else f"Error: {out}")
-                    return
+                    return True
                 run_systemctl_user("reset-failed", svc)
                 ok, out = run_systemctl_user("restart", svc)
                 self.refresh_all()
@@ -1554,7 +1567,7 @@
                 svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
                 if mount.get("scope") == "system":
                     if not self._prime_sudo():
-                        return
+                        return True
                     ok, out = self._sudo_systemctl("stop", svc)
                 else:
                     ok, out = run_systemctl_user("stop", svc)
@@ -1567,7 +1580,7 @@
             ajt = self.query_one("#active-jobs-table", DataTable)
             if not self.active_jobs:
                 self.set_status("No active sync jobs are currently running.")
-                return
+                return True
             if ajt.cursor_row is not None and 0 <= ajt.cursor_row < len(self.active_jobs):
                 target_job = self.active_jobs[ajt.cursor_row]
                 self.stop_jobs_worker([target_job])
@@ -1577,14 +1590,19 @@
         elif bid == "btn-stop-all-jobs":
             if not self.active_jobs:
                 self.set_status("No active sync jobs are currently running.")
-                return
+                return True
             self.stop_jobs_worker(list(self.active_jobs))
 
         elif bid == "btn-refresh-jobs":
             self.refresh_active_jobs_table()
             self.set_status("Refreshing active sync jobs…")
+        else:
+            return False
+        return True
 
-        elif bid == "btn-add-sync":
+    def _handle_sync_button(self, bid: str) -> bool:
+        """Buttons of the sync jobs page; False when the button isn't one of them."""
+        if bid == "btn-add-sync":
             self._open_sync_editor()
 
         elif bid == "btn-edit-sync":
@@ -1622,7 +1640,7 @@
             job = self._selected_sync_job()
             if job:
                 if job.get("trigger") == "cron-root" and not self._prime_sudo():
-                    return
+                    return True
                 self.trigger_manual_sync(job, force_resync=False)
 
         elif bid == "btn-bisync-resync":
@@ -1630,7 +1648,7 @@
             if job:
                 if job.get("mode") != "bisync":
                     self.set_status("⚠️ 'Rebuild Two-Way Baseline' only applies to two-way (bisync) jobs.")
-                    return
+                    return True
                 def go() -> None:
                     if job.get("trigger") == "cron-root" and not self._prime_sudo():
                         return
@@ -1650,7 +1668,7 @@
             if job:
                 if job.get("trigger") != "realtime":
                     self.set_status("Only real-time jobs have a service to restart. Use ▶ Sync Selected Now.")
-                    return
+                    return True
                 self._apply_sync_jobs_worker([(job, dict(job))], "Restarted")
 
         elif bid == "btn-sync-markers":
@@ -1687,7 +1705,13 @@
                                                 title="📂 Folder for Generated Sync Scripts"), chosen)
 
         # --- RESTIC BACKUPS ---
-        elif bid == "btn-add-restic":
+        else:
+            return False
+        return True
+
+    def _handle_restic_button(self, bid: str) -> bool:
+        """Buttons of the backup jobs page; False when the button isn't one of them."""
+        if bid == "btn-add-restic":
             def handle_add_restic(res: dict | None) -> None:
                 if res:
                     self._save_restic_entry(res)
@@ -1797,20 +1821,26 @@
                 self.set_status("Select a Restic backup job row first.")
 
         # --- ZFS MANAGER ---
-        elif bid in ("btn-zfs-newpool", "btn-btrfs-newfs"):      # (the same guided steps as on Disks & Partitions)
+        else:
+            return False
+        return True
+
+    def _handle_zfs_btrfs_button(self, bid: str) -> bool:
+        """Buttons of ZFS and Btrfs snapshot pages; False when the button isn't one of them."""
+        if bid in ("btn-zfs-newpool", "btn-btrfs-newfs"):      # (the same guided steps as on Disks & Partitions)
             self._storage_new("zfs" if bid == "btn-zfs-newpool" else "btrfs")
 
         elif bid in ("btn-zfs-pstatus", "btn-zfs-pexport", "btn-zfs-pimport"):
             if not shutil.which("zpool"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)
-                return
+                return True
             if bid == "btn-zfs-pimport":
                 self._zpool_import()
-                return
+                return True
             pool = self._table_row("zfs-pools-table", getattr(self, "zfs_pools", []))
             if not pool:
                 self.set_status("Select a pool in the ZFS Pools table first.")
-                return
+                return True
             if bid == "btn-zfs-pstatus":
                 self._show_text(f"🩺 zpool status {pool['name']}", zpool_status_text(pool["name"]))
             else:
@@ -1827,7 +1857,7 @@
         elif bid == "btn-zfs-create":
             if not shutil.which("zfs"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)
-                return
+                return True
             pool_names = [p["name"] for p in self.zfs_pools]
 
             def handle_zfs_create(res: dict | None) -> None:
@@ -1858,7 +1888,7 @@
         elif bid == "btn-zfs-edit":
             if not shutil.which("zfs"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)
-                return
+                return True
             zdt = self.query_one("#zfs-datasets-table", DataTable)
             if zdt.cursor_row is not None and 0 <= zdt.cursor_row < len(self.zfs_datasets):
                 ds = self.zfs_datasets[zdt.cursor_row]
@@ -1884,16 +1914,16 @@
         elif bid == "btn-zfs-tune-sql":
             if not shutil.which("zfs"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)
-                return
+                return True
             zdt = self.query_one("#zfs-datasets-table", DataTable)
             if zdt.cursor_row is not None and 0 <= zdt.cursor_row < len(self.zfs_datasets):
                 ds = self.zfs_datasets[zdt.cursor_row]
                 if ds["type"] == "volume":
                     self.set_status("⚠️ The SQL preset sets recordsize/atime, which don't exist on zvols.")
-                    return
+                    return True
                 if not self._prime_sudo():
                     self.set_status("❌ sudo authentication failed; nothing was changed.")
-                    return
+                    return True
                 ok, msg = apply_zfs_properties(ds["name"], ZFS_TUNING_PRESETS["sql_oltp"]["props"])
                 self.refresh_zfs_tables()
                 self.set_status(f"✅ SQL OLTP tuning applied to '{ds['name']}': {msg}" if ok else f"❌ {msg}")
@@ -1910,7 +1940,7 @@
         elif bid == "btn-btrfs-create":
             if not shutil.which("btrfs"):
                 self.check_utility_dependencies("view-btrfs", silent_if_ok=False)
-                return
+                return True
             roots = [m["mountpoint"] for m in self.btrfs_mounts if m.get("mountpoint")]
 
             def handle_btrfs_create(res: dict | None) -> None:
@@ -1935,13 +1965,13 @@
         elif bid == "btn-btrfs-edit":
             if not shutil.which("btrfs"):
                 self.check_utility_dependencies("view-btrfs", silent_if_ok=False)
-                return
+                return True
             bst = self.query_one("#btrfs-subvols-table", DataTable)
             if bst.cursor_row is not None and 0 <= bst.cursor_row < len(self.btrfs_subvolumes):
                 sv = self.btrfs_subvolumes[bst.cursor_row]
                 if sv.get("error"):
                     self.set_status(f"⚠️ {sv['path']}")
-                    return
+                    return True
                 target = self._btrfs_subvol_path(sv)
 
                 def handle_btrfs_edit(cfg: dict | None) -> None:
@@ -1979,17 +2009,17 @@
         elif bid == "btn-btrfs-tune-sql":
             if not shutil.which("btrfs"):
                 self.check_utility_dependencies("view-btrfs", silent_if_ok=False)
-                return
+                return True
             bst = self.query_one("#btrfs-subvols-table", DataTable)
             if bst.cursor_row is not None and 0 <= bst.cursor_row < len(self.btrfs_subvolumes):
                 sv = self.btrfs_subvolumes[bst.cursor_row]
                 if sv.get("error"):
                     self.set_status(f"⚠️ {sv['path']}")
-                    return
+                    return True
                 target = self._btrfs_subvol_path(sv)
                 if not self._prime_sudo():
                     self.set_status("❌ sudo authentication failed; nothing was changed.")
-                    return
+                    return True
                 ok, msg = apply_btrfs_properties(target, BTRFS_TUNING_PRESETS["sql_oltp"]["props"])
                 self.refresh_btrfs_tables()
                 self.set_status(f"✅ SQL OLTP tuning applied to '{target}': {msg}" if ok else f"❌ {msg}")
@@ -1997,7 +2027,13 @@
                 self.set_status("Select a Btrfs subvolume row first.")
 
         # --- SETTINGS ---
-        elif bid == "btn-save-settings":
+        else:
+            return False
+        return True
+
+    def _handle_settings_button(self, bid: str) -> bool:
+        """Buttons of the settings page; False when the button isn't one of them."""
+        if bid == "btn-save-settings":
             try:
                 self.state["settle_seconds"] = int(self.query_one("#cfg-settle", Input).value)
                 self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
@@ -2008,17 +2044,17 @@
                 self.state["max_delete"] = max(0, int(md)) if md else SYNC_MAX_DELETE_DEFAULT
             except ValueError:
                 self.set_status("Error: Timers, poll interval, and job counts must be integers.")
-                return
+                return True
             self.state["auto_fix_stale_mounts"] = self.query_one("#cfg-autofix-mounts", Checkbox).value
             new_dir = os.path.expanduser(self.query_one("#cfg-scripts-dir", Input).value.strip()) or str(SCRIPTS_DIR)
             if not os.path.isabs(new_dir):
                 self.set_status("Error: the sync scripts folder must be a full path (starting with /).")
-                return
+                return True
             try:
                 Path(new_dir).mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 self.set_status(f"Error: can't use {new_dir}: {e.strerror or e}")
-                return
+                return True
             self.state["sync_scripts_dir"] = new_dir if Path(new_dir) != SCRIPTS_DIR else ""
             save_state(self.state)
 
@@ -2028,5 +2064,8 @@
             if any(j.get("trigger") == "cron-root" for j in jobs) and not self._prime_sudo():
                 jobs = [j for j in jobs if j.get("trigger") != "cron-root"]
             self._apply_sync_jobs_worker([(j, dict(j)) for j in jobs], "Settings saved; regenerated")
+        else:
+            return False
+        return True
 
 

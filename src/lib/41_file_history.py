@@ -352,7 +352,7 @@ def fh_known_files(state: dict) -> list[dict]:
     try:
         add(str(rclone_config_path()), "rclone remotes (rclone.conf)")
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("fh_known_files: rclone.conf")
     add("/etc/fstab", "mounts at start-up (fstab)", root=True)
     if shutil.which("crontab"):
         add("crontab:user", "your crontab")

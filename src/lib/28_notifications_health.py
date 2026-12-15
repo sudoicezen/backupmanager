@@ -132,7 +132,7 @@ def write_prom_metrics(state: dict) -> None:
         tmp.chmod(0o644)
         tmp.replace(p)
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("write_prom_metrics")
 
 
 # --- 📡 Check-ins (dead-man's switch): an outside service notices when backups — or the whole computer — go quiet ---

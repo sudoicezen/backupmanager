@@ -579,7 +579,7 @@ BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
 
 
-def _int_or(v, default: int) -> int:
+def _int_or(v, default: int = 0) -> int:
     """A saved number, or the default when it's missing or not a number ("", "abc", null — settings edited by hand):
     a job's script is always written, never a crash for every job after it."""
     try:
@@ -5046,7 +5046,7 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
     try:
         sec.append(("How long a full restore takes (estimates)", [restore_times_text(state)]))
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("recovery_sheet: restore times")
     if (state.get("runbook_note") or "").strip():
         sec.append(("Notes", [state["runbook_note"].strip()]))
     sec.append(("If this computer is gone — in order", [
@@ -5894,7 +5894,7 @@ def save_state(state: dict) -> None:
         try:
             _log_state_changes(old_text, state)   # 🕘 Activity Log: what changed, with the copy from before
         except Exception:  # noqa: BLE001 — the log must never break saving
-            pass
+            debug_swallowed("save_state: activity log")
 
 
 def get_rclone_remotes_detailed() -> list[dict]:
@@ -6300,7 +6300,7 @@ def zfs_dataset_users(state: dict, ds: dict, mounts: list[str] | None = None) ->
                    for d in vm.get("disks", [])):
                 out.append(f"virtual machine '{vm['name']}' (its disk)")
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("zfs_dataset_users: VM disks")
     return out
 
 
@@ -11581,7 +11581,7 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("apply_sync_job: location crumbs")
     trigger = job.get("trigger", "manual")
     script = sync_script_path(state, job)
     # everything that can say no is checked BEFORE the old setup is taken down: a refused save leaves the job
@@ -17091,7 +17091,7 @@ def places_using_host(state: dict, host: str) -> list[str]:
             if cfg.get("type") == "sftp" and cfg.get("host") == host:
                 out.append(f"rclone remote '{name}:'")
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("places_using_host: rclone")
     return out
 
 
@@ -20661,9 +20661,10 @@ def read_cfgbak_status(job: dict) -> dict:
 
 
 def _post_discord(webhook: str, title: str, text: str, ok: bool, source: str = "Config backup",
-                  detail: str = "") -> None:
+                  detail: str = "") -> str:
+    """Sends one Discord message; "" when it went, otherwise why not (never the webhook address — it's a secret)."""
     if not webhook:
-        return
+        return "no webhook set"
     import urllib.request
     body = json.dumps(tag_payload({"embeds": [{"title": title, "description": text[:1800],
                                                "color": 3066993 if ok else 15158332}]}, source,
@@ -20672,8 +20673,11 @@ def _post_discord(webhook: str, title: str, text: str, ok: bool, source: str = "
         req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json",
                                                                   "User-Agent": "backupmanager"})
         urllib.request.urlopen(req, timeout=20).read()
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 — an alert that can't go must never stop the job that sent it
+        debug_swallowed("Discord message")
+        why = getattr(e, "reason", None) or e
+        return (f"{type(e).__name__}: {why}").replace(webhook, "<webhook>")[:200]
+    return ""
 
 
 def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list[str]]:
@@ -21089,7 +21093,7 @@ def _update_ref() -> str:
             _UPDATE_REF.update(sha=sha, at=time.time())
             return sha
     except Exception:
-        pass
+        debug_swallowed("_update_ref")
     return UPDATE_BRANCH
 
 
@@ -21322,7 +21326,7 @@ def fetch_module_bytes(file: str, want_sha: str) -> tuple[bytes | None, str]:
             if _sha256_bytes(old) == want_sha:
                 return old, ""
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("fetch_module_bytes")
     return None, (f"no copy of {file} on GitHub matches the fingerprint this version expects "
                   f"({want_sha[:16]}…). Nothing was installed.")
 
@@ -24654,8 +24658,13 @@ def _find_compose_dirs(roots: list[str], depth: int = 3, max_dirs: int = 4000) -
 
 
 def _inside(path: str, folder: str) -> bool:
-    path, folder = path.rstrip("/"), folder.rstrip("/")
-    return bool(path) and bool(folder) and (path == folder or path.startswith(folder + "/"))
+    """Is path the folder itself or inside it? Written-as paths (no links followed); a trailing / doesn't matter,
+    "/" holds everything, an empty path or folder holds nothing. The one copy every page uses (the namespace is
+    shared: a second def of the same name silently replaced this one everywhere until 2026-12-15)."""
+    if not path or not folder:
+        return False
+    path, folder = path.rstrip("/") or "/", folder.rstrip("/") or "/"
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
 def job_excluded_dirs(kind: str, job: dict) -> list[str]:
@@ -25456,7 +25465,7 @@ def write_prom_metrics(state: dict) -> None:
         tmp.chmod(0o644)
         tmp.replace(p)
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("write_prom_metrics")
 
 
 # --- 📡 Check-ins (dead-man's switch): an outside service notices when backups — or the whole computer — go quiet ---
@@ -26846,10 +26855,6 @@ def _sync_last_ok(job: dict) -> float | None:
 
 def _norm(p: str) -> str:
     return os.path.realpath(os.path.expanduser(p)).rstrip("/") or "/"
-
-
-def _inside(child: str, parent: str) -> bool:
-    return child == parent or child.startswith(parent.rstrip("/") + "/")
 
 
 def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
@@ -31455,7 +31460,7 @@ class ActionMenuModal(ModalScreen[str | None]):
         """items: (label, value); anchor: (x, y) on screen to open at (centred when None)."""
         super().__init__()
         self.items = items
-        self.anchor = anchor
+        self.open_at = anchor   # (not "anchor": that's a Textual widget method)
         self.title_text = title
         self.set_class(anchor is None, "-centred")
 
@@ -31463,8 +31468,8 @@ class ActionMenuModal(ModalScreen[str | None]):
         longest = max([len(l) for l, _v in self.items] + [len(x) for x in self.title_text.splitlines()] + [24])
         with VerticalScroll(id="act-menu-box") as box:
             box.styles.width = min(longest + 12, 120)
-            if self.anchor:
-                box.styles.margin = (self.anchor[1], 0, 0, self.anchor[0])
+            if self.open_at:
+                box.styles.margin = (self.open_at[1], 0, 0, self.open_at[0])
             if self.title_text:
                 yield Label(self.title_text, classes="act-heading")
             for lbl, val in self.items:
@@ -32387,7 +32392,7 @@ def repo_activity(state: dict, repos: set[str], skip_task: str = "") -> list[dic
                 out.append({"title": u["label"], "since": u.get("since") or 0, "how": "started by its timer",
                             "task": None, "unit": u, "pid": None})
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("repo_activity")
     for p in repo_processes(repos):
         if p["pid"] in task_pids or _proc_ancestors(p["pid"]) & task_pids:
             continue
@@ -35872,7 +35877,7 @@ def _guard(kind_of, fn):
                 log_activity("Hand edit", f"{'Kept' if pinned else 'Saved a copy of'} your edited "
                              f"{os.path.basename(p)} ({job_title(kind, job)})", copy, [{"type": "file", "path": copy}])
         except Exception:  # noqa: BLE001
-            pass
+            debug_swallowed("hand-edit copy")
         return res
     wrapper.__wrapped__ = fn  # type: ignore[attr-defined]
     return wrapper
@@ -36372,7 +36377,7 @@ def fh_known_files(state: dict) -> list[dict]:
     try:
         add(str(rclone_config_path()), "rclone remotes (rclone.conf)")
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("fh_known_files: rclone.conf")
     add("/etc/fstab", "mounts at start-up (fstab)", root=True)
     if shutil.which("crontab"):
         add("crontab:user", "your crontab")
@@ -36736,6 +36741,17 @@ def debug_note(cmd, rc: int, out: str = "") -> None:
         line = f"rc={rc} {c}" + (f"  → {tail}" if tail else "") + rep
         with open(DEBUG_LOG, "a") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def debug_swallowed(where: str) -> None:
+    """For a failure kept quiet on purpose (it mustn't stop what called it): in debug mode, the error goes into
+    the debug log, so a missing check, alert or copy can be traced. Call it inside the except block. Never raises."""
+    try:
+        if DEBUG_FLAG.exists():
+            e = sys.exc_info()[1]
+            debug_note(f"(error kept quiet in {where})", 1, f"{type(e).__name__}: {e}" if e else "")
     except Exception:  # noqa: BLE001
         pass
 
@@ -37241,7 +37257,7 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
         for b in merge_blockers(state):
             add("  merge: " + b)
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("debug_report: merge blockers")
     sec("activity (last 40)")
     try:
         for ln in ACTIVITY_LOG.read_text(errors="replace").splitlines()[-40:]:
@@ -37956,7 +37972,7 @@ def doctor_checks(state: dict) -> list[dict]:
         for sev, kind, job, problem, fix in marker_doctor_rows(state):
             add(sev, kind, job, problem, fix, "markers")
     except Exception:  # noqa: BLE001 — a slow or odd location must not stop the other checks
-        pass
+        debug_swallowed("doctor_checks: markers")
     for c in crumb_problems(state):
         add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
             "Find where it went (🧭 scan)", "crumbfind")
@@ -38124,7 +38140,7 @@ def doctor_checks(state: dict) -> list[dict]:
                                        "data can't be opened even with the right password",
                             "fix": "Disks page → Enter on it → 💾 Back up its encryption header"})
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("doctor_checks: encryption headers")
     if user_timed and shutil.which("loginctl") and not linger_enabled():
         # (a schedule that runs as you lives in your login: logged out of every session, it doesn't run — and a run
         # that's going is stopped)
@@ -47845,9 +47861,11 @@ class BackupManagerApp(App):
         url = channel_url(name)
 
         def work_() -> None:
-            _post_discord(url, f"🧪 Test from backupmanager on {socket.gethostname()}",
-                          f"If you can read this, alerts sent to webhook '{name}' arrive here.", True, source="Test")
-            self.call_from_thread(self.set_status, f"🧪 Test sent to webhook '{name}' — check its channel in Discord.")
+            err = _post_discord(url, f"🧪 Test from backupmanager on {socket.gethostname()}",
+                                f"If you can read this, alerts sent to webhook '{name}' arrive here.", True,
+                                source="Test")
+            self.call_from_thread(self.set_status, f"⚠️ The test to webhook '{name}' didn't go: {err}" if err else
+                                  f"🧪 Test sent to webhook '{name}' — check its channel in Discord.")
         self.run_worker(work_, thread=True, group="notify")
 
     def _alerts_who_where(self) -> None:
@@ -62962,7 +62980,7 @@ class BackupManagerApp(App):
             return
         if bid == "btn-doctor-rewrite":
             self._doctor_rewrite_all()
-            return True
+            return
         if bid == "btn-doctor-mergeall":
             self._merge_all()
             return
@@ -63062,6 +63080,13 @@ class BackupManagerApp(App):
         if self._handle_extra_button(bid or ""):
             return
 
+        for handle in (self._handle_log_button, self._handle_remote_mount_button, self._handle_sync_button,
+                       self._handle_restic_button, self._handle_zfs_btrfs_button, self._handle_settings_button):
+            if handle(bid or ""):
+                return
+
+    def _handle_log_button(self, bid: str) -> bool:
+        """Buttons of the system check, copying the log, live view, clearing logs; False when the button isn't one of them."""
         if bid == "btn-check-current-deps":
             # Straight to the full summary: what's missing, which package provides it, what it's for.
             self.nav_cat = "cat-system"
@@ -63114,10 +63139,16 @@ class BackupManagerApp(App):
             self.query_one("#log-selectable", TextArea).load_text("")
 
         # --- REMOTES & DISCOVERY ---
-        elif bid == "btn-rclone-config":
+        else:
+            return False
+        return True
+
+    def _handle_remote_mount_button(self, bid: str) -> bool:
+        """Buttons of rclone remotes, mounts and stopping running jobs; False when the button isn't one of them."""
+        if bid == "btn-rclone-config":
             if not shutil.which("rclone"):
                 self.check_utility_dependencies("view-remotes", silent_if_ok=False)
-                return
+                return True
             self._rclone_menu()
 
 
@@ -63125,7 +63156,7 @@ class BackupManagerApp(App):
             rt = self.query_one("#remotes-table", DataTable)
             if rt.cursor_row is None or not (0 <= rt.cursor_row < len(self.remotes_list)):
                 self.set_status("Select a remote row first.")
-                return
+                return True
             rname = self.remotes_list[rt.cursor_row]["name"]
             if bid == "btn-remote-mount":
                 def handle_new_mount(res: dict | None) -> None:
@@ -63232,12 +63263,12 @@ class BackupManagerApp(App):
                 svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
                 if mount.get("scope") == "system":
                     if not self._prime_sudo():
-                        return
+                        return True
                     self._sudo_systemctl("reset-failed", svc)
                     ok, out = self._sudo_systemctl("restart", svc)
                     self.refresh_all()
                     self.set_status(f"Restarted {svc} (system service)" if ok else f"Error: {out}")
-                    return
+                    return True
                 run_systemctl_user("reset-failed", svc)
                 ok, out = run_systemctl_user("restart", svc)
                 self.refresh_all()
@@ -63250,7 +63281,7 @@ class BackupManagerApp(App):
                 svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
                 if mount.get("scope") == "system":
                     if not self._prime_sudo():
-                        return
+                        return True
                     ok, out = self._sudo_systemctl("stop", svc)
                 else:
                     ok, out = run_systemctl_user("stop", svc)
@@ -63263,7 +63294,7 @@ class BackupManagerApp(App):
             ajt = self.query_one("#active-jobs-table", DataTable)
             if not self.active_jobs:
                 self.set_status("No active sync jobs are currently running.")
-                return
+                return True
             if ajt.cursor_row is not None and 0 <= ajt.cursor_row < len(self.active_jobs):
                 target_job = self.active_jobs[ajt.cursor_row]
                 self.stop_jobs_worker([target_job])
@@ -63273,14 +63304,19 @@ class BackupManagerApp(App):
         elif bid == "btn-stop-all-jobs":
             if not self.active_jobs:
                 self.set_status("No active sync jobs are currently running.")
-                return
+                return True
             self.stop_jobs_worker(list(self.active_jobs))
 
         elif bid == "btn-refresh-jobs":
             self.refresh_active_jobs_table()
             self.set_status("Refreshing active sync jobs…")
+        else:
+            return False
+        return True
 
-        elif bid == "btn-add-sync":
+    def _handle_sync_button(self, bid: str) -> bool:
+        """Buttons of the sync jobs page; False when the button isn't one of them."""
+        if bid == "btn-add-sync":
             self._open_sync_editor()
 
         elif bid == "btn-edit-sync":
@@ -63318,7 +63354,7 @@ class BackupManagerApp(App):
             job = self._selected_sync_job()
             if job:
                 if job.get("trigger") == "cron-root" and not self._prime_sudo():
-                    return
+                    return True
                 self.trigger_manual_sync(job, force_resync=False)
 
         elif bid == "btn-bisync-resync":
@@ -63326,7 +63362,7 @@ class BackupManagerApp(App):
             if job:
                 if job.get("mode") != "bisync":
                     self.set_status("⚠️ 'Rebuild Two-Way Baseline' only applies to two-way (bisync) jobs.")
-                    return
+                    return True
                 def go() -> None:
                     if job.get("trigger") == "cron-root" and not self._prime_sudo():
                         return
@@ -63346,7 +63382,7 @@ class BackupManagerApp(App):
             if job:
                 if job.get("trigger") != "realtime":
                     self.set_status("Only real-time jobs have a service to restart. Use ▶ Sync Selected Now.")
-                    return
+                    return True
                 self._apply_sync_jobs_worker([(job, dict(job))], "Restarted")
 
         elif bid == "btn-sync-markers":
@@ -63383,7 +63419,13 @@ class BackupManagerApp(App):
                                                 title="📂 Folder for Generated Sync Scripts"), chosen)
 
         # --- RESTIC BACKUPS ---
-        elif bid == "btn-add-restic":
+        else:
+            return False
+        return True
+
+    def _handle_restic_button(self, bid: str) -> bool:
+        """Buttons of the backup jobs page; False when the button isn't one of them."""
+        if bid == "btn-add-restic":
             def handle_add_restic(res: dict | None) -> None:
                 if res:
                     self._save_restic_entry(res)
@@ -63493,20 +63535,26 @@ class BackupManagerApp(App):
                 self.set_status("Select a Restic backup job row first.")
 
         # --- ZFS MANAGER ---
-        elif bid in ("btn-zfs-newpool", "btn-btrfs-newfs"):      # (the same guided steps as on Disks & Partitions)
+        else:
+            return False
+        return True
+
+    def _handle_zfs_btrfs_button(self, bid: str) -> bool:
+        """Buttons of ZFS and Btrfs snapshot pages; False when the button isn't one of them."""
+        if bid in ("btn-zfs-newpool", "btn-btrfs-newfs"):      # (the same guided steps as on Disks & Partitions)
             self._storage_new("zfs" if bid == "btn-zfs-newpool" else "btrfs")
 
         elif bid in ("btn-zfs-pstatus", "btn-zfs-pexport", "btn-zfs-pimport"):
             if not shutil.which("zpool"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)
-                return
+                return True
             if bid == "btn-zfs-pimport":
                 self._zpool_import()
-                return
+                return True
             pool = self._table_row("zfs-pools-table", getattr(self, "zfs_pools", []))
             if not pool:
                 self.set_status("Select a pool in the ZFS Pools table first.")
-                return
+                return True
             if bid == "btn-zfs-pstatus":
                 self._show_text(f"🩺 zpool status {pool['name']}", zpool_status_text(pool["name"]))
             else:
@@ -63523,7 +63571,7 @@ class BackupManagerApp(App):
         elif bid == "btn-zfs-create":
             if not shutil.which("zfs"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)
-                return
+                return True
             pool_names = [p["name"] for p in self.zfs_pools]
 
             def handle_zfs_create(res: dict | None) -> None:
@@ -63554,7 +63602,7 @@ class BackupManagerApp(App):
         elif bid == "btn-zfs-edit":
             if not shutil.which("zfs"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)
-                return
+                return True
             zdt = self.query_one("#zfs-datasets-table", DataTable)
             if zdt.cursor_row is not None and 0 <= zdt.cursor_row < len(self.zfs_datasets):
                 ds = self.zfs_datasets[zdt.cursor_row]
@@ -63580,16 +63628,16 @@ class BackupManagerApp(App):
         elif bid == "btn-zfs-tune-sql":
             if not shutil.which("zfs"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)
-                return
+                return True
             zdt = self.query_one("#zfs-datasets-table", DataTable)
             if zdt.cursor_row is not None and 0 <= zdt.cursor_row < len(self.zfs_datasets):
                 ds = self.zfs_datasets[zdt.cursor_row]
                 if ds["type"] == "volume":
                     self.set_status("⚠️ The SQL preset sets recordsize/atime, which don't exist on zvols.")
-                    return
+                    return True
                 if not self._prime_sudo():
                     self.set_status("❌ sudo authentication failed; nothing was changed.")
-                    return
+                    return True
                 ok, msg = apply_zfs_properties(ds["name"], ZFS_TUNING_PRESETS["sql_oltp"]["props"])
                 self.refresh_zfs_tables()
                 self.set_status(f"✅ SQL OLTP tuning applied to '{ds['name']}': {msg}" if ok else f"❌ {msg}")
@@ -63606,7 +63654,7 @@ class BackupManagerApp(App):
         elif bid == "btn-btrfs-create":
             if not shutil.which("btrfs"):
                 self.check_utility_dependencies("view-btrfs", silent_if_ok=False)
-                return
+                return True
             roots = [m["mountpoint"] for m in self.btrfs_mounts if m.get("mountpoint")]
 
             def handle_btrfs_create(res: dict | None) -> None:
@@ -63631,13 +63679,13 @@ class BackupManagerApp(App):
         elif bid == "btn-btrfs-edit":
             if not shutil.which("btrfs"):
                 self.check_utility_dependencies("view-btrfs", silent_if_ok=False)
-                return
+                return True
             bst = self.query_one("#btrfs-subvols-table", DataTable)
             if bst.cursor_row is not None and 0 <= bst.cursor_row < len(self.btrfs_subvolumes):
                 sv = self.btrfs_subvolumes[bst.cursor_row]
                 if sv.get("error"):
                     self.set_status(f"⚠️ {sv['path']}")
-                    return
+                    return True
                 target = self._btrfs_subvol_path(sv)
 
                 def handle_btrfs_edit(cfg: dict | None) -> None:
@@ -63675,17 +63723,17 @@ class BackupManagerApp(App):
         elif bid == "btn-btrfs-tune-sql":
             if not shutil.which("btrfs"):
                 self.check_utility_dependencies("view-btrfs", silent_if_ok=False)
-                return
+                return True
             bst = self.query_one("#btrfs-subvols-table", DataTable)
             if bst.cursor_row is not None and 0 <= bst.cursor_row < len(self.btrfs_subvolumes):
                 sv = self.btrfs_subvolumes[bst.cursor_row]
                 if sv.get("error"):
                     self.set_status(f"⚠️ {sv['path']}")
-                    return
+                    return True
                 target = self._btrfs_subvol_path(sv)
                 if not self._prime_sudo():
                     self.set_status("❌ sudo authentication failed; nothing was changed.")
-                    return
+                    return True
                 ok, msg = apply_btrfs_properties(target, BTRFS_TUNING_PRESETS["sql_oltp"]["props"])
                 self.refresh_btrfs_tables()
                 self.set_status(f"✅ SQL OLTP tuning applied to '{target}': {msg}" if ok else f"❌ {msg}")
@@ -63693,7 +63741,13 @@ class BackupManagerApp(App):
                 self.set_status("Select a Btrfs subvolume row first.")
 
         # --- SETTINGS ---
-        elif bid == "btn-save-settings":
+        else:
+            return False
+        return True
+
+    def _handle_settings_button(self, bid: str) -> bool:
+        """Buttons of the settings page; False when the button isn't one of them."""
+        if bid == "btn-save-settings":
             try:
                 self.state["settle_seconds"] = int(self.query_one("#cfg-settle", Input).value)
                 self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
@@ -63704,17 +63758,17 @@ class BackupManagerApp(App):
                 self.state["max_delete"] = max(0, int(md)) if md else SYNC_MAX_DELETE_DEFAULT
             except ValueError:
                 self.set_status("Error: Timers, poll interval, and job counts must be integers.")
-                return
+                return True
             self.state["auto_fix_stale_mounts"] = self.query_one("#cfg-autofix-mounts", Checkbox).value
             new_dir = os.path.expanduser(self.query_one("#cfg-scripts-dir", Input).value.strip()) or str(SCRIPTS_DIR)
             if not os.path.isabs(new_dir):
                 self.set_status("Error: the sync scripts folder must be a full path (starting with /).")
-                return
+                return True
             try:
                 Path(new_dir).mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 self.set_status(f"Error: can't use {new_dir}: {e.strerror or e}")
-                return
+                return True
             self.state["sync_scripts_dir"] = new_dir if Path(new_dir) != SCRIPTS_DIR else ""
             save_state(self.state)
 
@@ -63724,6 +63778,9 @@ class BackupManagerApp(App):
             if any(j.get("trigger") == "cron-root" for j in jobs) and not self._prime_sudo():
                 jobs = [j for j in jobs if j.get("trigger") != "cron-root"]
             self._apply_sync_jobs_worker([(j, dict(j)) for j in jobs], "Settings saved; regenerated")
+        else:
+            return False
+        return True
 
 
     # ----- 🖥 virtual machines -----

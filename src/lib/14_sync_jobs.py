@@ -3167,7 +3167,7 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("apply_sync_job: location crumbs")
     trigger = job.get("trigger", "manual")
     script = sync_script_path(state, job)
     # everything that can say no is checked BEFORE the old setup is taken down: a refused save leaves the job

@@ -251,7 +251,7 @@ def save_state(state: dict) -> None:
         try:
             _log_state_changes(old_text, state)   # 🕘 Activity Log: what changed, with the copy from before
         except Exception:  # noqa: BLE001 — the log must never break saving
-            pass
+            debug_swallowed("save_state: activity log")
 
 
 def get_rclone_remotes_detailed() -> list[dict]:

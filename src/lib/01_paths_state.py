@@ -22,7 +22,7 @@ BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
 
 
-def _int_or(v, default: int) -> int:
+def _int_or(v, default: int = 0) -> int:
     """A saved number, or the default when it's missing or not a number ("", "abc", null — settings edited by hand):
     a job's script is always written, never a crash for every job after it."""
     try:

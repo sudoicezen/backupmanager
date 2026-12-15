@@ -78,13 +78,6 @@ def schedule_hours(cal: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _int_or(v, default: int = 0) -> int:
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        return default
-
-
 def backrest_schedule(plan: dict) -> tuple[str, str]:
     """(OnCalendar or '' for manual, note). A schedule systemd wouldn't take becomes daily, with a note — never a
     broken timer (running more often: the plan view raises 'keep the last N' to cover the same time)."""

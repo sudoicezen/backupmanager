@@ -44,3 +44,45 @@ def test_code_has_none_of_the_bug_patterns():
     assert r.returncode == 0, "\n".join(
         ln + ("  — " + RULES.get(next((k for k in RULES if f" {k}" in ln), ""), "") if ln else "")
         for ln in r.stdout.splitlines()[:60])
+
+
+def _defs(tree) -> tuple[dict, dict]:
+    """Top-level names a file defines (functions, classes) and the app methods it brings."""
+    import ast
+    top, meths = {}, {}
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            top.setdefault(n.name, []).append(n.lineno)
+        if isinstance(n, ast.ClassDef) and n.name in ("BackupManagerApp", "_ModuleAppMethods"):
+            for x in n.body:
+                if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    meths.setdefault(x.name, []).append(x.lineno)
+    return top, meths
+
+
+def test_no_name_is_defined_twice():
+    """The app and its built add-ons share ONE namespace: a second def of a name silently replaces the first for
+    every caller (two different _inside() did, until 2026-12-15 — one read "/a/b/" as outside "/a/b"). Each name once."""
+    import ast
+    import re
+    core_top, core_meths = _defs(ast.parse((ROOT / "backupmanager.py").read_text()))
+    bad = [f"backupmanager.py: {k} at lines {v}" for k, v in {**core_top, **core_meths}.items() if len(v) > 1]
+    for mod in re.findall(r"^@module (\S+)", (ROOT / "src" / "PARTS").read_text(), re.M):
+        top, meths = _defs(ast.parse((ROOT / "modules" / f"{mod}.py").read_text()))
+        bad += [f"modules/{mod}.py: {k} (line {v[0]}) is already the core's" for k, v in top.items()
+                if k in core_top and k != "_ModuleAppMethods"]
+        bad += [f"modules/{mod}.py: app method {k} is already the core's" for k in meths if k in core_meths]
+        bad += [f"modules/{mod}.py: {k} at lines {v}" for k, v in {**top, **meths}.items() if len(v) > 1]
+    assert not bad, "\n".join(bad)
+
+
+def test_app_methods_stay_readable():
+    """A page's button handler had grown to 886 lines (split by page 2026-12-15). App methods stay under 300 lines;
+    compose() is the page layout (a list of widgets, not logic) and is left out."""
+    import ast
+    tree = ast.parse((ROOT / "backupmanager.py").read_text())
+    app = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BackupManagerApp")
+    long_ = [f"{x.name}: {x.end_lineno - x.lineno + 1} lines" for x in app.body
+             if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)) and x.name != "compose"
+             and x.end_lineno - x.lineno + 1 > 300]
+    assert not long_, "\n".join(long_)

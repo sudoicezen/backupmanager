@@ -309,7 +309,7 @@ def _guard(kind_of, fn):
                 log_activity("Hand edit", f"{'Kept' if pinned else 'Saved a copy of'} your edited "
                              f"{os.path.basename(p)} ({job_title(kind, job)})", copy, [{"type": "file", "path": copy}])
         except Exception:  # noqa: BLE001
-            pass
+            debug_swallowed("hand-edit copy")
         return res
     wrapper.__wrapped__ = fn  # type: ignore[attr-defined]
     return wrapper

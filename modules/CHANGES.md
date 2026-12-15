@@ -42,6 +42,8 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **6** (2026-12-15, not released yet) — uses the app's own number reader instead of a copy with the same name
+  (while the add-on was on, the copy replaced the app's everywhere; they read numbers the same way).
 - **5** (2026-12-15, not released yet) — picks the right Backrest container (a running one, the mount closest to
   config.json); a repository with no env, or a plan with one path written as text, no longer crashes.
 - **4** (2026-12-15, not released yet) — a plan's rclone config that root keeps (/root/…) is read through sudo for the

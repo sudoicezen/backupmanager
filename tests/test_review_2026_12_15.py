@@ -721,3 +721,37 @@ def test_mirror_with_an_unreadable_folder_still_runs(tmp_path):
         assert (dst / "ok.txt").exists(), r.stdout[-1500:] + r.stderr[-800:]
     finally:
         (src / "locked").chmod(0o755)
+
+
+def test_cleanups_quiet_errors_discord_and_inside(monkeypatch):
+    """The clean-ups of 2026-12-15: a failure kept quiet on purpose reaches the debug log in debug mode; the Discord
+    test says when the message didn't go (never with the webhook in the text); one _inside() for every page."""
+    BM.DEBUG_FLAG.parent.mkdir(parents=True, exist_ok=True)
+    BM.DEBUG_FLAG.write_text("on")
+    try:
+        try:
+            raise OSError("disk gone")
+        except OSError:
+            BM.debug_swallowed("a test")
+        assert "error kept quiet in a test" in BM.DEBUG_LOG.read_text()
+        assert "disk gone" in BM.DEBUG_LOG.read_text()
+    finally:
+        BM.DEBUG_FLAG.unlink()
+        BM.DEBUG_LOG.unlink(missing_ok=True)
+    BM.debug_swallowed("nothing")   # debug mode off, and outside an except: nothing happens, nothing raises
+    assert not BM.DEBUG_LOG.exists()
+
+    hook = "https://discord.example/api/webhooks/1/SECRETTOKEN"
+
+    def fail(*_a, **_k):
+        raise OSError(f"can't reach {hook}")
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    err = BM._post_discord(hook, "t", "x", True)
+    assert err and "SECRETTOKEN" not in err
+    assert BM._post_discord("", "t", "x", True)
+
+    i = BM._inside
+    assert i("/a/b", "/a/b/") and i("/a/b/", "/a/b") and i("/a/b/c", "/a") and i("/home", "/") and i("/", "/")
+    assert not i("/a/bc", "/a/b") and not i("/a", "") and not i("", "/a") and not i("", "")
+    assert BM._int_or("x") == 0 and BM._int_or("", 7) == 7 and BM._int_or("3", 7) == 3

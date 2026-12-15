@@ -721,7 +721,7 @@ def places_using_host(state: dict, host: str) -> list[str]:
             if cfg.get("type") == "sftp" and cfg.get("host") == host:
                 out.append(f"rclone remote '{name}:'")
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("places_using_host: rclone")
     return out
 
 

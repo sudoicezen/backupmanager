@@ -67,6 +67,10 @@ to run or restore their backups.
   everything that ships; ShellCheck also fails on its bug-level warnings (`risky` list). Generated bash: no `set -e`
   (decided 2026-12-15, docs/DECISIONS.md) — check each exit code by hand; `pipefail` where a pipe's failure matters;
   `mktemp` + `trap … EXIT` for temp files; quote every expansion unless it's a flag list meant to split.
+  The core and the built add-ons share ONE namespace: every name is defined once (`test_no_name_is_defined_twice`);
+  app methods stay under 300 lines (`test_app_methods_stay_readable`; buttons go in a page's `_handle_x_button`). An
+  error kept quiet on purpose that could hide a missing check, alert or copy calls `debug_swallowed("where")` in its
+  except block (written to the debug log in 🐞 debug mode).
 - `tests/test_shellcheck.py` runs ShellCheck (errors only; pinned as `shellcheck-py` in `tests/requirements.txt`) on
   every script the jobs write (as `tools/job-fingerprint.py` renders them, plus rest-server's setup and syncs to another
   computer) and on `tools/*.sh`. Bash built inside Python strings is where quoting bugs hide — keep one list of

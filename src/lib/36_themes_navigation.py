@@ -328,7 +328,7 @@ class ActionMenuModal(ModalScreen[str | None]):
         """items: (label, value); anchor: (x, y) on screen to open at (centred when None)."""
         super().__init__()
         self.items = items
-        self.anchor = anchor
+        self.open_at = anchor   # (not "anchor": that's a Textual widget method)
         self.title_text = title
         self.set_class(anchor is None, "-centred")
 
@@ -336,8 +336,8 @@ class ActionMenuModal(ModalScreen[str | None]):
         longest = max([len(l) for l, _v in self.items] + [len(x) for x in self.title_text.splitlines()] + [24])
         with VerticalScroll(id="act-menu-box") as box:
             box.styles.width = min(longest + 12, 120)
-            if self.anchor:
-                box.styles.margin = (self.anchor[1], 0, 0, self.anchor[0])
+            if self.open_at:
+                box.styles.margin = (self.open_at[1], 0, 0, self.open_at[0])
             if self.title_text:
                 yield Label(self.title_text, classes="act-heading")
             for lbl, val in self.items:

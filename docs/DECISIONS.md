@@ -102,10 +102,27 @@ then weighed:
   versions. A backup script must decide on every exit code (rsync 23/24, restic 3, a held run) — the scripts check each
   one by hand and use `pipefail` where a pipe's failure matters. Adding `set -e` now would make some failures exit
   silently half-way (no alert, no log line).
-- **For the owner to decide (not changed):** splitting the five functions over 300 lines (the button dispatcher is
-  886) into smaller ones; logging the 79 places that swallow an error silently (most are "best effort" screen
-  refreshes); gradual type checking (mypy) — each is a large change with a regression risk, weighed against the
-  feature budget's "safety first".
+- **The three larger clean-ups (the owner: "go with your recommendation", 2026-12-15):**
+  - *Long functions:* only the button dispatcher was split (886 → 228 lines; its tail became six page handlers,
+    `_handle_log_button` … `_handle_settings_button`, tried in the old order; every `return` that ended a button now
+    says True so the next handler isn't tried). The other long ones stay: `compose` is the page layout, and
+    `br_script`, `generate_restic_backup_files`, `_tar_script_body`, `doctor_checks`, `dr_files` are mostly the text
+    of a script or a list of checks — splitting them moves text around for no safety gain, and the job fingerprint
+    would flag every slip. `test_app_methods_stay_readable` keeps app methods under 300 lines from now on.
+  - *Errors kept quiet:* not all 98 changed — a screen refresh that fails is redrawn a second later, and logging those
+    would bury the useful lines. The 15 that hide a missing check, alert, copy or update (the activity log of a save,
+    location crumbs, a hand-edit copy, the Doctor's marker and encryption-header checks, "what uses this dataset /
+    host", update fetches, metrics) now call `debug_swallowed(where)`: in 🐞 debug mode the error goes into the
+    (redacted) debug log; otherwise nothing changes. The Discord sender now says why a message didn't go (never with
+    the webhook in it): the "Test" button said "sent" even when it failed.
+  - *Type checking:* mypy was run once over the whole app (1,134 messages). Nearly all come from settings kept as
+    plain dicts; among the rest was ONE real bug — `_inside()` was defined twice in the shared namespace, and the
+    second (scorecard) copy silently replaced the first for every page: it read "/a/b" as outside "/a/b/" and an
+    empty folder as holding everything. Now one copy with both rules right; the Backrest importer's own `_int_or`
+    (same name as the core's, so it replaced it while the add-on was on) is gone, and a Textual method name
+    (`anchor`) is no longer overwritten by the menu. Not adopted as a test: 1,100 messages of noise to annotate for
+    no other finding. What it found is now a cheap test instead: `test_no_name_is_defined_twice` (the core and every
+    built add-on — they share one namespace). mypy can be run by hand again before a big refactor.
 
 ## Logs rotate, kept copies have fixed rules, root's files are judged by root (decided 2026-12-15)
 

@@ -1444,7 +1444,7 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
     try:
         sec.append(("How long a full restore takes (estimates)", [restore_times_text(state)]))
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("recovery_sheet: restore times")
     if (state.get("runbook_note") or "").strip():
         sec.append(("Notes", [state["runbook_note"].strip()]))
     sec.append(("If this computer is gone — in order", [

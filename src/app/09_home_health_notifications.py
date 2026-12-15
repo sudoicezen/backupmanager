@@ -509,9 +509,11 @@
         url = channel_url(name)
 
         def work_() -> None:
-            _post_discord(url, f"🧪 Test from backupmanager on {socket.gethostname()}",
-                          f"If you can read this, alerts sent to webhook '{name}' arrive here.", True, source="Test")
-            self.call_from_thread(self.set_status, f"🧪 Test sent to webhook '{name}' — check its channel in Discord.")
+            err = _post_discord(url, f"🧪 Test from backupmanager on {socket.gethostname()}",
+                                f"If you can read this, alerts sent to webhook '{name}' arrive here.", True,
+                                source="Test")
+            self.call_from_thread(self.set_status, f"⚠️ The test to webhook '{name}' didn't go: {err}" if err else
+                                  f"🧪 Test sent to webhook '{name}' — check its channel in Discord.")
         self.run_worker(work_, thread=True, group="notify")
 
     def _alerts_who_where(self) -> None:

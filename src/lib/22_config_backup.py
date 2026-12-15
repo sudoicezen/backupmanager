@@ -1598,9 +1598,10 @@ def read_cfgbak_status(job: dict) -> dict:
 
 
 def _post_discord(webhook: str, title: str, text: str, ok: bool, source: str = "Config backup",
-                  detail: str = "") -> None:
+                  detail: str = "") -> str:
+    """Sends one Discord message; "" when it went, otherwise why not (never the webhook address — it's a secret)."""
     if not webhook:
-        return
+        return "no webhook set"
     import urllib.request
     body = json.dumps(tag_payload({"embeds": [{"title": title, "description": text[:1800],
                                                "color": 3066993 if ok else 15158332}]}, source,
@@ -1609,8 +1610,11 @@ def _post_discord(webhook: str, title: str, text: str, ok: bool, source: str = "
         req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json",
                                                                   "User-Agent": "backupmanager"})
         urllib.request.urlopen(req, timeout=20).read()
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 — an alert that can't go must never stop the job that sent it
+        debug_swallowed("Discord message")
+        why = getattr(e, "reason", None) or e
+        return (f"{type(e).__name__}: {why}").replace(webhook, "<webhook>")[:200]
+    return ""
 
 
 def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list[str]]:

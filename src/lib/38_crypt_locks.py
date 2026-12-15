@@ -300,7 +300,7 @@ def repo_activity(state: dict, repos: set[str], skip_task: str = "") -> list[dic
                 out.append({"title": u["label"], "since": u.get("since") or 0, "how": "started by its timer",
                             "task": None, "unit": u, "pid": None})
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("repo_activity")
     for p in repo_processes(repos):
         if p["pid"] in task_pids or _proc_ancestors(p["pid"]) & task_pids:
             continue

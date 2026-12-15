@@ -157,8 +157,13 @@ def _find_compose_dirs(roots: list[str], depth: int = 3, max_dirs: int = 4000) -
 
 
 def _inside(path: str, folder: str) -> bool:
-    path, folder = path.rstrip("/"), folder.rstrip("/")
-    return bool(path) and bool(folder) and (path == folder or path.startswith(folder + "/"))
+    """Is path the folder itself or inside it? Written-as paths (no links followed); a trailing / doesn't matter,
+    "/" holds everything, an empty path or folder holds nothing. The one copy every page uses (the namespace is
+    shared: a second def of the same name silently replaced this one everywhere until 2026-12-15)."""
+    if not path or not folder:
+        return False
+    path, folder = path.rstrip("/") or "/", folder.rstrip("/") or "/"
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
 def job_excluded_dirs(kind: str, job: dict) -> list[str]:

@@ -105,10 +105,6 @@ def _norm(p: str) -> str:
     return os.path.realpath(os.path.expanduser(p)).rstrip("/") or "/"
 
 
-def _inside(child: str, parent: str) -> bool:
-    return child == parent or child.startswith(parent.rstrip("/") + "/")
-
-
 def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
     """One row per protected folder: every copy of it, how many / where / how fresh / verified.
     Also returns the local folders that hold backups (so they aren't suggested as 'unprotected')."""

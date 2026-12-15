@@ -33,7 +33,7 @@ def _update_ref() -> str:
             _UPDATE_REF.update(sha=sha, at=time.time())
             return sha
     except Exception:
-        pass
+        debug_swallowed("_update_ref")
     return UPDATE_BRANCH
 
 
@@ -266,7 +266,7 @@ def fetch_module_bytes(file: str, want_sha: str) -> tuple[bytes | None, str]:
             if _sha256_bytes(old) == want_sha:
                 return old, ""
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("fetch_module_bytes")
     return None, (f"no copy of {file} on GitHub matches the fingerprint this version expects "
                   f"({want_sha[:16]}…). Nothing was installed.")
 

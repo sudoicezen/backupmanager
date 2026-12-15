@@ -54,6 +54,17 @@ def debug_note(cmd, rc: int, out: str = "") -> None:
         pass
 
 
+def debug_swallowed(where: str) -> None:
+    """For a failure kept quiet on purpose (it mustn't stop what called it): in debug mode, the error goes into
+    the debug log, so a missing check, alert or copy can be traced. Call it inside the except block. Never raises."""
+    try:
+        if DEBUG_FLAG.exists():
+            e = sys.exc_info()[1]
+            debug_note(f"(error kept quiet in {where})", 1, f"{type(e).__name__}: {e}" if e else "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class Redactor:
     """Takes everything personal out of text, replacing it with consistent placeholders (the same bucket is
     'bucket-1' everywhere), so the report still shows what's the same and what's different."""
@@ -555,7 +566,7 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
         for b in merge_blockers(state):
             add("  merge: " + b)
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("debug_report: merge blockers")
     sec("activity (last 40)")
     try:
         for ln in ACTIVITY_LOG.read_text(errors="replace").splitlines()[-40:]:
@@ -1270,7 +1281,7 @@ def doctor_checks(state: dict) -> list[dict]:
         for sev, kind, job, problem, fix in marker_doctor_rows(state):
             add(sev, kind, job, problem, fix, "markers")
     except Exception:  # noqa: BLE001 — a slow or odd location must not stop the other checks
-        pass
+        debug_swallowed("doctor_checks: markers")
     for c in crumb_problems(state):
         add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
             "Find where it went (🧭 scan)", "crumbfind")
@@ -1438,7 +1449,7 @@ def doctor_checks(state: dict) -> list[dict]:
                                        "data can't be opened even with the right password",
                             "fix": "Disks page → Enter on it → 💾 Back up its encryption header"})
     except Exception:  # noqa: BLE001
-        pass
+        debug_swallowed("doctor_checks: encryption headers")
     if user_timed and shutil.which("loginctl") and not linger_enabled():
         # (a schedule that runs as you lives in your login: logged out of every session, it doesn't run — and a run
         # that's going is stopped)

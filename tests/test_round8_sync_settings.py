@@ -140,6 +140,9 @@ server_command = sudo sftp-server
 type = crypt
 remote = nas:/data/Photos, 2024
 password = abcDEF-_123
+[day]
+type = crypt
+remote = nas:Photos 2024,05:12
 [a]
 type = alias
 remote = /mnt/My, old:disk
@@ -158,6 +161,11 @@ token = {"access_token":"a,b:c","expiry":"2026-01-01T00:00:00Z"}
 """
     assert BM.root_conf_problem(ok.encode()) is None
     assert BM.root_conf_problem(ok.replace("\n", "\r\n").encode()) is None
+
+
+def test_a_refused_address_never_shows_its_password():
+    why = BM.root_conf_problem(b"[a]\ntype = alias\nremote = :sftp,host=h,pass=HIDDENPW:/p\n")
+    assert why and "HIDDENPW" not in why, why
 
 
 def test_root_gets_a_copy_of_a_key_named_with_a_dotted_setting(tmp_path):
@@ -288,6 +296,21 @@ def test_roots_files_go_through_sudo(monkeypatch, tmp_path):
     assert ok and str(dirs["status"] / "r.last") in rm
 
 
+def test_a_refused_first_save_is_still_a_first_save(monkeypatch, tmp_path):
+    """Root's old baseline couldn't be reset, so the new job was refused; saved once more (now with `old`) it went through
+    with that baseline, and its first run would have carried old deletions over."""
+    dirs = {k: tmp_path / k for k in ("log", "lock", "status", "bisync")}
+    for d in dirs.values():
+        d.mkdir()
+    monkeypatch.setattr(BM, "sync_run_dirs", lambda j: dirs)
+    monkeypatch.setattr(BM, "rm_sync_files", lambda j, files: not files)
+    monkeypatch.setattr(BM, "teardown_sync_job", lambda *a, **k: ["❌ stop here"])
+    job = {"id": "r2", "source": "/srv/a", "dest": "/srv/b", "mode": "bisync", "trigger": "cron-root", "paused": True}
+    for old in (None, dict(job)):
+        ok, msg = BM.apply_sync_job(_state(job), job, old)
+        assert not ok and "couldn't reset" in msg, (old, msg)
+
+
 def _no_unlink(folder):
     real = Path.unlink
 
@@ -385,7 +408,7 @@ def test_unit_finds_a_script_with_a_dollar_in_its_path(tmp_path):
 
 
 # ---------- 11: numbers edited by hand ----------
-@pytest.mark.parametrize("bad", ["four", None, "", [1]])
+@pytest.mark.parametrize("bad", ["four", None, "", [1], float("inf")])
 def test_script_is_written_whatever_the_numbers_say(bad):
     job = {"id": "n", "source": "/a", "dest": "/b", "mode": "bisync", "trigger": "manual"}
     good = BM.render_sync_script(_state(job), job)

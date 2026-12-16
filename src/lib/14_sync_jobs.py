@@ -2219,17 +2219,18 @@ def rclone_conf_key(key: str) -> str:
     return re.sub(r"^((global|override)\.)+", "", key.lower()).replace("-", "_")
 
 
-def rclone_wrapped_settings(val: str) -> bool:
+def rclone_wrapped_settings(val: str, several: bool = False) -> bool:
     """Does the address a remote wraps (alias, crypt, union, combine…) carry settings of its own — "nas,ssh=…:x",
-    ":sftp,ssh=…:x"? rclone obeys those, so they can make it run a program too."""
+    ":sftp,ssh=…:x"? rclone obeys those, so they can make it run a program too. several: union's and combine's lists."""
     import csv
     bare = val.strip().strip("\"'`")
     items = [bare]
-    for v in (val, bare):      # (union and combine: several, with spaces between, each maybe in quotes)
+    for v in (val, bare) if several else ():      # (never for one address: "nas:Photos 2024,05:12" is a folder. Union and combine: several, with spaces between, each maybe in quotes)
         with contextlib.suppress(csv.Error):
             items += next(csv.reader([v], delimiter=" "), [])
         items += [x.strip("\"'`") for x in v.split()]
-    items += [x.split("=", 1)[1] for x in items if "=" in x]       # (combine: folder=address)
+    if several:
+        items += [x.split("=", 1)[1] for x in items if "=" in x]       # (combine: folder=address)
     for x in items:
         x = x.strip().strip("\"'`")
         head = x[1:] if x.startswith(":") else x
@@ -2279,8 +2280,9 @@ def root_conf_problem(data: bytes) -> str | None:
         if re.search(r"%\([^)]*\)s", val):     # (rclone puts another line's value there: what it says can't be checked)
             return (f"its `{shown}` uses `%(…)s`, which stands for another line of the config. Write the value itself "
                     "there, or run this job as you")
-        if key in ("remote", "remotes", "upstreams") and rclone_wrapped_settings(val):
-            return (f"its `{shown} = {val[:40]}…` has rclone settings inside the address, and those can make rclone "
+        if key in ("remote", "remotes", "upstreams") and rclone_wrapped_settings(val, key != "remote"):
+            # (the address itself is never shown: its settings can hold a password)
+            return (f"its `{shown} = …` has rclone settings inside the address, and those can make rclone "
                     "run a program. Put them in the remote it names instead (rclone config: a line of their own there, "
                     "like `shared_with_me = true`), or run this job as you")
         if ROOT_CONF_COMMAND_KEYS.match(key):
@@ -3553,7 +3555,7 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     # (what a two-way sync knew is from before it was something else: files deleted meanwhile in Copy mode, which
     # promises to delete nothing — or while no job existed for these two folders — were deleted on the other side by its
     # first two-way run. It starts afresh, which never deletes; files that differ are shown to you first)
-    if job.get("mode") == "bisync" and (moved or (old is None and not job.get("script_path"))):      # (none: never installed)
+    if job.get("mode") == "bisync" and (moved or not job.get("script_path")):      # (none: never installed — also one whose first save was refused right here)
         if not rm_sync_files(job, sync_baselines(state, job)) and job.get("trigger") == "cron-root":
             return False, ("couldn't reset what root's two-way sync knew from before (needs sudo). Not saved: its first run could "
                            "delete files on the other side.")

@@ -1218,6 +1218,8 @@
             install_limits(kind, keep)   # 'always unlock' came with the job folded in: flag file + restic() wrapper
         pool.remove(other)
         if kind == "restic":
+            with contextlib.suppress(OSError):
+                held_hand_over(other, keep)
             remove_restic_job_files(other["name"], other)
         else:
             remove_backup_job_files(kind, other["name"], other)

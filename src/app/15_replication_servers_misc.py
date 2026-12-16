@@ -729,6 +729,9 @@
         self._menu_fns(f"✂️ Split '{job['name']}' — which destination becomes its own job again?", opts)
 
     def _split_restic(self, job: dict, idxs: list[int]) -> None:
+        note = split_notes(job, [r for i, r in enumerate(restic_repos(job), 1) if i in idxs])
+        note = "\n\n" + note if note else ""
+
         def go() -> None:
             made = []
             for i in sorted(idxs, reverse=True):      # from the back, so the numbers stay right
@@ -742,10 +745,10 @@
             self.refresh_all()
             self._result("✂️ Split", True, "\n".join(made) + f"\n\n'{job['name']}' keeps {restic_repos(job)[0]['repo']}"
                          + ("" if ok or "timer" in msg else f"\n⚠️ {msg}") + "\n\nEach job has the same folders, "
-                         "schedule and excludes; every repository keeps its history.")
+                         "schedule and excludes; every repository keeps its history." + note)
         self._confirm("✂️ Split it?", f"{len(idxs)} destination(s) of '{job['name']}' become separate jobs again "
                       "(same folders, schedule and excludes, their own retention and password). No backup is "
-                      "touched.", "✂️ Split", go, variant="primary")
+                      "touched." + note, "✂️ Split", go, variant="primary")
 
     def _split_br(self, members: list[dict]) -> None:
         def go() -> None:

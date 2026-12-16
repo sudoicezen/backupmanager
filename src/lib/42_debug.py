@@ -667,8 +667,27 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     new.pop("disabled", None)
     if job.get("extra_repos") is not None and all(r.get("disabled") for r in restic_repos(job)):
         job["disabled"] = False   # the job it came out of must keep a destination that's on
+    if r.get("disabled"):      # (it was switched off: it doesn't start by itself because it became a job)
+        new["timer_enabled"] = False
     state.setdefault("restic_jobs", []).append(new)
+    with contextlib.suppress(OSError):
+        held_hand_over(job, new, [r["repo"]])
     return new
+
+
+def split_notes(job: dict, repos: list[dict]) -> str:
+    """What doesn't come along when these destinations are split off a restic job ("" when there's nothing to say)."""
+    out = []
+    if job.get("pre_steps"):
+        out.append(f"The pre-backup steps stay on '{job['name']}' — if a split-off job needs them too (a database dump, pausing an "
+                   "app), add them to it.")
+    extra = [w for k, w in (("check", "repository check"), ("drill", "restore drill")) if (job.get(k) or {}).get("enabled")]
+    if extra:
+        out.append(f"The scheduled {' and '.join(extra)} stay on '{job['name']}' only: set them up again for the others.")
+    off = [r["repo"] for r in repos if r.get("disabled")]
+    if off:
+        out.append(f"Switched off now, and it stays off (its timer isn't turned on): {', '.join(off)}.")
+    return "\n\n".join(out)
 
 
 def _keeps_text(kind: str, j: dict) -> str:
@@ -711,6 +730,10 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
                                                               else f"  ('{a['name']}'s rules)"),
               "Pre-backup steps: both jobs' steps, each database dumped once per run.",
               "Notifications and limits: '" + a["name"] + "'s settings."]
+    if kind == "restic" and adv_value(a, "hold_days") != adv_value(b, "hold_days"):
+        keep = careful_hold(a, b)
+        lines.append("When many files are suddenly gone: " + next(l.split(" — ")[0] for l, v in ADV_CHOICES["hold_days"][2] if v == keep)
+                     + " (the more careful choice of the two, for every destination).")
     if (a.get("limits") or {}).get("auto_unlock") or (b.get("limits") or {}).get("auto_unlock"):
         lines.append("Always unlock: on — stale locks are removed on every destination before it's backed up"
                      + ("" if (a.get("limits") or {}).get("auto_unlock") else f" ('{b['name']}' had it on)") + ".")
@@ -722,8 +745,15 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
     return "\n".join(lines)
 
 
+def careful_hold(a: dict, b: dict) -> int:
+    """The more careful of two restic jobs' choices for a backup set aside: until released, 30 days, only that run."""
+    return min((adv_value(a, "hold_days"), adv_value(b, "hold_days")), key=[0, 30, -1].index)
+
+
 def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> None:
     """Fold job b into a (settings only — the caller rewrites a's files and removes b's)."""
+    if kind == "restic" and adv_value(a, "hold_days") != adv_value(b, "hold_days"):
+        a["hold_days"] = careful_hold(a, b)
     for r in restic_repos(b):
         e = {"repo": r["repo"], "import_existing": True, "tag": r.get("tag") or b["name"], "merged_from": b["name"],
              "password_file": r.get("password_file") or (str(RESTIC_SECRETS_DIR / f"{b['name']}.pass")
@@ -1360,8 +1390,14 @@ def doctor_checks(state: dict) -> list[dict]:
             if mp and not os.path.isdir(mp):
                 add("⚠️", kind, job, f"its mount point {mp} doesn't exist", "Create the folder", f"mkdir:{mp}")
         if kind == "sync" and sync_on_cron(job) and not a["cron"] and not job.get("paused"):
-            add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
-                "Rewrite the job's files", "regen")
+            if not a["cron_unread"]:
+                add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
+                    "Rewrite the job's files", "regen")
+            elif job.get("trigger") == "cron-root":      # (looking needs sudo: not knowing isn't "missing")
+                unchecked.append((kind, job))
+            else:
+                add("⚠️", kind, job, "it runs from your crontab, and that couldn't be read: whether its line is there isn't known",
+                    "See what this says in a terminal: crontab -l", "")
         if kind == "sync" and sync_on_cron(job) and not job.get("paused") and sync_timer_calendar(job):
             # (saved before 2026.12.10.229: moved only when you choose it — docs/DECISIONS.md)
             add("ℹ️", kind, job, "runs from cron: a run due while the computer is off is skipped, and a run can start "

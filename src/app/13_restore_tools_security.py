@@ -768,7 +768,12 @@
 
     @work(thread=True, exclusive=True, group="seccheck")
     def _sec_worker(self) -> None:
-        rows = sec_checks(self.state)
+        try:
+            rows = sec_checks(self.state)
+        except Exception as e:  # noqa: BLE001 — (one odd job must not end the whole app)
+            rows = [{"sev": "❌", "kind": "", "ref": None, "job": "Security check", "what": f"the check itself failed: {e}",
+                     "why": "The rest wasn't looked at, so this says nothing about your backups.",
+                     "fix": "Make a debug report: Setup Doctor › 🐞 Debug Report", "action": ""}]
         self.call_from_thread(self._sec_show, rows)
 
     def _sec_show(self, rows: list[dict]) -> None:

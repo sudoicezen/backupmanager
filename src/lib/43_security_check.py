@@ -17,6 +17,17 @@ def _dev_of(path: str) -> int | None:
     return None
 
 
+def _src_dev(path: str) -> int | None:
+    """The disk a folder that's backed up is on. None when it isn't there (a drive not mounted, a container's own path): the
+    nearest folder above it would be this computer's main disk, which says nothing about it."""
+    try:
+        return os.stat(os.path.expanduser(path)).st_dev
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:            # (there, but only root may look)
+        return _dev_of(path)
+
+
 def _is_local_dest(d: str) -> bool:
     return (d or "").startswith(("/", "~"))
 
@@ -50,7 +61,8 @@ def cfgbak_lockins(state: dict) -> list[tuple[dict, tuple[str, str, str]]]:
                 if k in ("restic", "borg", "kopia", "tar"):
                     srcs, places = job_sources(j), [r["repo"] for r in restic_repos(j) if not r.get("disabled")]
                 elif k == "backrest":
-                    srcs, places = j.get("paths") or [], [d.get("uri", "") for d in br_dests(j)]
+                    srcs = [p for d in br_dests(j) for p in br_live_paths(d)]
+                    places = [d.get("uri", "") for d in br_dests(j) if not d.get("disabled")]
                 elif k == "sync":
                     srcs, places = [j.get("source", "")], sync_dests(j)
                 else:
@@ -91,13 +103,15 @@ def sec_checks(state: dict) -> list[dict]:
         if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
             continue
         if kind == "backrest":
-            dests = [job.get("uri") or job.get("repo", "")]
+            # (with the plans merged into it, and the real folders, not the names they had inside Backrest's container)
+            every = [(d.get("uri") or d.get("repo", ""), d.get("disabled")) for d in br_dests(job)]
             pfs = []
         else:
             reps = restic_repos(job)
-            dests = [r["repo"] for r in reps]
+            every = [(r["repo"], r.get("disabled")) for r in reps]
             pfs = [os.path.expanduser(r.get("password_file") or "") for r in reps if r.get("password_file")]
-        srcs = [os.path.expanduser(s) for s in (job_sources(job) if kind != "backrest" else job.get("paths", []))]
+        dests = [d for d, off in every if not off]       # (a switched-off one gets no new backups: it protects nothing)
+        srcs = list(job_sources(job)) if kind != "backrest" else [p for d in br_dests(job) for p in br_live_paths(d)]
         local = [d for d in dests if _is_local_dest(d)]
         remote = [d for d in dests if not _is_local_dest(d)]
         # 3-2-1: an off-site copy, and more than one copy
@@ -113,13 +127,13 @@ def sec_checks(state: dict) -> list[dict]:
         local = [d for d in local if os.path.exists(os.path.expanduser(d))]   # a drive that isn't plugged in: can't tell
         for d in local:
             dd = _dev_of(d)
-            if dd is not None and any(_dev_of(s) == dd for s in srcs):
+            if dd is not None and any(_src_dev(s) == dd for s in srcs):
                 add("❌", kind, job, f"{d} is on the same disk as the folders it backs up",
                     "When that disk dies, the files and their backup die together.",
                     "Point it at another disk or a USB drive (Edit, or 🗂️ Destinations)", "dests")
-        # password stored next to the backup
+        # password stored next to the backup (a switched-off destination's drive still holds both)
         for pf in pfs:
-            for d in local:
+            for d in [d for d, _off in every if _is_local_dest(d) and os.path.exists(os.path.expanduser(d))]:
                 ld = os.path.realpath(os.path.expanduser(d))
                 if os.path.realpath(pf).startswith(ld.rstrip("/") + "/"):
                     add("❌", kind, job, f"its password file is inside the backup ({pf})",
@@ -163,7 +177,7 @@ def sec_checks(state: dict) -> list[dict]:
             sp = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh" if kind == "restic" else \
                 backup_script_path(kind, job["name"])
             try:
-                if sp.exists() and "crumb_guard" not in sp.read_text():
+                if sp.exists() and "crumb_guard" not in sp.read_text(errors="replace"):
                     add("⚠️", kind, job, "Older script without the drive / mass-deletion guards",
                         "It could back up an empty mount point or a folder after ransomware emptied it.",
                         "Rewrite the job's files with this version", "regen")

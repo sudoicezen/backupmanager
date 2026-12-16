@@ -1436,6 +1436,47 @@ def activity_undo_entry(state: dict, link: dict) -> tuple[bool, str]:
     return True, f"'{ident}' is back to how it was before that change."
 
 
+def undo_take_down(state: dict, key: str, job: dict) -> tuple[bool, str]:
+    """↩ Undo of "added": stop what that job runs and take its files away, as its own page does (root's need sudo to be ready).
+    (False, why) when it still runs: then its settings must stay too, or it would go on running on no page."""
+    root_base = ""
+    if key == "restic_jobs":
+        remove_restic_job_files(job["name"], job)
+    elif key == "backup_jobs":
+        remove_backup_job_files(job["engine"], job["name"], job)
+    elif key == "syncs":
+        ok, left = take_down_sync_job(state, job)
+        if not ok:
+            return False, "; ".join(left)
+    elif key == "pbs_jobs":
+        remove_pbs_job(job)
+    elif key == "cfgbak_jobs":
+        remove_cfgbak_job_units(job)
+        left = [x.get("label") or x["id"] for x in cfgbak_linked_syncs(state, job)]
+        if left:
+            return True, f"Its timer and stored passphrase are removed. The sync made for its archives stays: {', '.join(left)}."
+        return True, "Its timer and stored passphrase are removed too. The archives it made stay."
+    elif key == "snapshot_jobs":
+        root_base = snapshot_unit_base(job)
+        ok, msg = remove_snapshot_job(job)
+        if not ok:
+            return False, msg
+    elif key == "backrest_jobs":
+        root_base = br_unit_base(job)
+        remove_br_job(job)
+    elif key == "replications":
+        root_base = rep_unit_base(job)
+        remove_replication(job)
+    else:
+        return True, "Only the settings entry is gone: what it set up on this computer, if anything, is still there."
+    if root_base and os.path.lexists(SYSTEM_UNIT_DIR / f"{root_base}.timer"):
+        return False, f"{root_base}.timer is still there. To stop it: sudo systemctl disable --now {root_base}.timer"
+    return True, "Its script and timer are removed too. The backups, snapshots or copies it made stay."
+
+
+UNDO_ROOT_KEYS = ("snapshot_jobs", "backrest_jobs", "replications")     # (run by root: taking them away needs sudo)
+
+
 def recovery_sheet(state: dict) -> list[tuple[str, list]]:
     """A disaster-recovery sheet: everything needed to get the data back on a new computer — never any secret."""
     host = socket.gethostname()

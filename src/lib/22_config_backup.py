@@ -1746,7 +1746,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())
-        rclone_versions = {str(fh_dir() / "v" / v["stored"]) for v in fh_load()["versions"]
+        rclone_versions = {str(_fh_stored_path(v)) for v in fh_load()["versions"]
                            if v.get("stored") and v.get("path") in (rc_path, str(rclone_config_path()))}
     except Exception:  # noqa: BLE001
         rclone_versions = set()

@@ -135,6 +135,24 @@ def test_nested_folders_on_the_real_paths_run(tmp_path):
     assert r.stdout == "twothree", r
 
 
+def test_a_folder_named_inside_another_is_never_read_through_a_swapped_link(tmp_path):
+    """2: a plan with /u and /u/l/x on the real folders: only /u is pinned to its place, so /u/l/x isn't handed to restic by
+    itself — with /u/l swapped for a link, root read what that led to. Gone, it still holds the old snapshots."""
+    ct, a, secret = tmp_path / "ct", folder(tmp_path / "a"), folder(tmp_path / "secret" / "x", "not yours")
+    folder(a / "l/x", "mine")
+    run = Run(tmp_path, plan_of(uri=str(tmp_path / "repo"), paths=[str(ct / "u"), str(ct / "u/l/x")], real_paths=True,
+                                maps=[{"host": str(a), "snap": str(ct / "u")}]), root=False)
+    rc, out = run()
+    assert rc == 0 and run.snaps() == [[str(a)]] and str(a / "l/x/f") in run.restic("ls", "latest").splitlines(), out[-1500:]
+    (a / "l").rename(tmp_path / "was")
+    (a / "l").symlink_to(secret.parent)
+    rc, out = run()
+    assert str(a / "l/x/f") not in run.restic("ls", "latest").splitlines(), out[-1500:]
+    (a / "l").unlink()
+    rc, out = run()
+    assert f"not there, so skipped: {a / 'l/x'}" in out and [str(a)] in run.snaps() and len(run.snaps()) > 1, out[-1500:]
+
+
 @pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 2, 0)])
 def test_nested_mounts_never_cover_each_other(tmp_path, order):
     """3: the inner folder mounted first was covered by the outer one — backed up empty, with ✅."""

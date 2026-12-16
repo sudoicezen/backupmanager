@@ -339,7 +339,6 @@ def br_script(job: dict) -> str:
             # 'immich/core/database' (matches anywhere) named a container folder: on the real folders it's the
             # real one — left as it was, it would match nothing and the folder would be backed up after all
             return br_real_path(br_rel_abs(e), d_maps) or e
-        d_paths = " ".join(q(x) for x in (br_live_paths(d) if d_real else d.get("paths") or []))
         # (the folders the "emptied" check looks at, on this computer: a plan still on container paths too (round 7 —
         # imported plans had no check), but only when EVERY one of its folders maps to a real one — one known only
         # inside the container: no check (never a guess that holds thinning))
@@ -349,9 +348,14 @@ def br_script(job: dict) -> str:
         #   empty now with files at an earlier run — whatever the plan's other folders are
         chk = known if all(part and all(x.startswith("/") for x in part) for part in parts) else []
         # (what root attaches for the real folders: the ones it reads — one inside another comes along with it)
-        places_d = {x: r for x, r in br_places(d, single=True).items() if x in known} if d_real else {}
+        live = br_live_paths(d) if d_real else []
+        places_d = {x: r for x, r in br_places(d, single=True).items() if x in live} if d_real else {}
         saved = {x: r for x, r in places_d.items() if not any(
             x != o and br_under(x, o) and r == o_r.rstrip("/") + x[len(o.rstrip("/")):] for o, o_r in places_d.items())}
+        # (one that comes along isn't given to restic by itself either: nothing pins it, so a folder on the way to it swapped
+        # for a link would lead root elsewhere. It is still missed when it's gone)
+        inside = [x for x in places_d if x not in saved]
+        d_paths = " ".join(q(x) for x in ([x for x in live if x not in inside] if d_real else d.get("paths") or []))
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
         cases.append(f"""    {i}) export RESTIC_REPOSITORY={br_repo_bash(d)}
@@ -375,6 +379,7 @@ def br_script(job: dict) -> str:
        EMPTYCHK=({' '.join(q(x) for x in dict.fromkeys(chk))})
        KNOWN=({' '.join(q(x) for x in dict.fromkeys(known))})
        SAVED=({' '.join(q(x + '::' + r) for x, r in saved.items())})
+       INSIDE=({' '.join(q(x) for x in inside)})
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   # (the real folders: each still where it was when the plan was saved — not a link to /root or /etc)
@@ -563,6 +568,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     # the left of a pipe is lost — the skip was then said as "✅", and the old snapshots holding that folder were removed)
     if [ "$REAL" = 1 ]; then
         GOP=(); GOS=(); for P in "${{PATHS[@]}}"; do if [ -d "$P" ] || [ -f "$P" ]; then GOP+=("$P"); else GONE+=("$P"); fi; done
+        for P in "${{INSIDE[@]}}"; do [ -e "$P" ] || GONE+=("$P"); done
         for P in "${{SAVED[@]}}"; do [ -e "${{P%%::*}}" ] && GOS+=("$P"); done
         [ ${{#GOP[@]}} -gt 0 ] && {{ PATHS=("${{GOP[@]}}"); SAVED=("${{GOS[@]}}"); }}
     fi
@@ -871,8 +877,8 @@ BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPT
 # The plan script's own variables (its restic options, where it appends its report…): a plan's saved settings never
 # set them — left out of root's copy of those settings, with a note. Never a refusal: a plan imported by an old
 # release with such a name must keep being written (review of 2026-12-15).
-BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|KEEP|KNOWN|LOG|"
-                            r"MAXUNUSED|NDEST|NETX|OFF|ON|PATHS|PLAN|PRC|PRUNE_WEEKLY|RC|REAL|RES|RESD|RES_RC|RUN_LOG|"
+BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|INSIDE|KEEP|KNOWN|"
+                            r"LOG|MAXUNUSED|NDEST|NETX|OFF|ON|PATHS|PLAN|PRC|PRUNE_WEEKLY|RC|REAL|RES|RESD|RES_RC|RUN_LOG|"
                             r"SAVED|SNAP|TAGS|UNREAD|VIEWRUN|WARNED|WHERE)$")
 
 

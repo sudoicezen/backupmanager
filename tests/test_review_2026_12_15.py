@@ -1823,11 +1823,11 @@ def test_kit_picks_by_the_date_in_the_name(tmp_path):
     os.utime(tmp_path / f"backupmanager-config-{host}-20261201-020000.tar.gz", (1, 1))
     r = subprocess.run(["bash", "-c", f'HERE="{tmp_path}"; HOME=/nowhere; cd /\n{part}\necho "$ARCHIVE"'], capture_output=True, text=True)
     assert r.stdout.strip().endswith(f"{host}-20261201-020000.tar.gz"), r
-    line = next(ln for ln in kit.splitlines() if ln.startswith("OLDHOME_RE="))
-    sed = next(ln.strip() for ln in kit.splitlines() if "sed -i -E" in ln and '"$src"' in ln).replace("sed -i -E", "sed -E").replace('"$src"', "")
-    r = subprocess.run(["bash", "-c", f"OLDHOME='/home/a#b.c'; HOME='/home/x&y#z'\n{line}\necho 'X=/home/a#b.c/d /home/a#bxc/d' | {sed}"],
-                       capture_output=True, text=True)
-    assert r.stdout == "X=/home/x&y#z/d /home/a#bxc/d\n", r
+    (tmp_path / "h.py").write_text(kit.split("cat > \"$WORK/h.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0] + "\n")
+    (tmp_path / "manifest.json").write_text(json.dumps({"home": "/home/a#b.c", "files": []}))
+    (tmp_path / "f").write_text("X=/home/a#b.c/d /home/a#bxc/d\n")
+    subprocess.run(["python3", str(tmp_path / "h.py"), str(tmp_path), "remap", str(tmp_path / "f")], env={**os.environ, "HOME": "/home/x&y#z"}, check=True)
+    assert (tmp_path / "f").read_text() == "X=/home/x&y#z/d /home/a#bxc/d\n"
 
 
 def test_restore_keeps_newer_jobs():

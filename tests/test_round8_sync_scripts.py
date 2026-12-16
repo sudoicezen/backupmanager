@@ -227,3 +227,46 @@ def test_the_success_message_names_each_file_once(tmp_path):
     out = r.stdout.decode("utf-8", "surrogateescape").splitlines()
     assert out == ["6 file(s) changed:", "• [Deleted] gone.txt", "• [Copied] new: v2.txt", "• [Copied] big.iso",
                    "• [Deleted] s3.txt", "• [Deleted] plain.txt", "• [Copied] caf\udce9.txt"], r
+
+
+def test_a_deletion_you_applied_doesnt_hold_the_files_you_add_later(tmp_path, made):
+    """1, the other way round: everything deleted, applied on the other side too (both empty) - new files then just go
+    across. The day's list still named the old ones: "30 of 30 changed or deleted", held."""
+    _rclone(1, 66)
+    a, b = tmp_path / "a", tmp_path / "b"
+    job = made("r8applied", a, b, mode="bisync")
+    for i in range(30):
+        (a / f"f{i}.txt").write_text(f"good {i}")
+    assert _run(job).returncode == 0, _log(job)[-2000:]
+    for p in a.glob("f*.txt"):
+        p.unlink()
+    assert _run(job).returncode != 0
+    aside = b / ".backupmanager-kept" / f"deleted-{date.today()}_010101"      # (what the app does when you say "delete them")
+    aside.mkdir(parents=True)
+    for p in b.glob("f*.txt"):
+        p.rename(aside / p.name)
+    assert _run(job).returncode == 0, _log(job)[-2000:]
+    (a / "new.txt").write_text("new")
+    r = _run(job)
+    assert r.returncode == 0 and (b / "new.txt").exists(), (r.stderr, _log(job)[-2000:])
+
+
+def test_rclones_own_stop_isnt_taken_for_a_hold(tmp_path, made):
+    """2: rclone's own exit 7 (a critical stop) read as "held for you to decide": a real-time sync never tried it again.
+    In a mirror, and while files are being brought back (a stand-in rclone that stops like that)."""
+    _rclone(1, 66)
+    real = shutil.which("rclone")
+    fake = tmp_path / "bin" / "rclone"
+    fake.parent.mkdir()
+    fake.write_text(f'#!/bin/bash\n[[ "$1" == sync && " $* " != *" --dry-run "* ]] && exit 7\nexec {real} "$@"\n')
+    fake.chmod(0o755)
+    for mode, args in (("oneway", ()), ("bisync", ("--bring-back", "1", "2026-01-01_000000", str(tmp_path / "b-bisync")))):
+        a, b = tmp_path / f"a-{mode}", tmp_path / f"b-{mode}"
+        job = made(f"r8seven{mode}", a, b, mode=mode)
+        (a / "x.txt").write_text("x")
+        assert _run(job).returncode == 0, _log(job)[-2000:]
+        text = Path(job["script_path"]).read_text()
+        Path(job["script_path"]).write_text(re.sub(r"^(ALLOW_DELETES=0 )", f"rclone() {{ '{fake}' \"$@\"; }}\n\\1", text, count=1, flags=re.M))
+        (a / "y.txt").write_text("y")
+        assert _run(job, *args).returncode == 107, (mode, _log(job)[-2000:])
+        assert BM.sync_hold(job) is None

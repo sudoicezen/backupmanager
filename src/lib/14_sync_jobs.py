@@ -1465,6 +1465,7 @@ sync_worker() {
                 log_msg "Bringing the files back: $BO -> $BH (what's replaced there goes to .backupmanager-kept/replaced-$BT)"
                 rclone sync "$BO" "$BH" "${OPTS[@]}" --backup-dir "$(if [[ "$BH" == *: ]]; then printf '%s' "$BH"; else printf '%s/' "${BH%/}"; fi).backupmanager-kept/replaced-$BT" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
+                [[ "$EXIT_CODE" == 7 ]] && EXIT_CODE=107     # (rclone's own, not "held": tried again)
                 if (( EXIT_CODE != 0 )); then
                     log_msg "ERROR: bringing the files back to $BH didn't finish (code $EXIT_CODE): $(bm_why "$RUN_LOG"). Nothing was synced; the next run goes on with it first."
                     append_log_file "$RUN_LOG"
@@ -1558,6 +1559,8 @@ sync_worker() {
                             # empty, so the next file on either side is simply copied across)
                             bm_rebuild
                             EXIT_CODE=$?     # (a start-over that failed isn't a success: its listings could be wrong)
+                            # (the day's lists name the old files too: the first new one was held, "30 of 30 changed or deleted")
+                            [ $EXIT_CODE -eq 0 ] && rm -f -- "$BISYNC_MARKER.files.1" "$BISYNC_MARKER.files.2"
                         else
                             local GONE=""
                             if [[ -z "$F1" ]] && bm_lastrun | grep -qi "empty current path1 listing"; then GONE=1

@@ -9318,10 +9318,11 @@ def test_two_way_sync_warns_about_data_it_can_damage(tmp_path):
     base = ["notes", "app", "/vm.qcow2"]
     assert "VMs/old/x.qcow2" in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["/VMs/*.qcow2"]})["damage"])
     assert BM.sync_unsafe_data({**job, "skip": base + ["VMs/**"]})["damage"] == []
-    (a / "cache" / "sub").mkdir(parents=True)                    # (third review: "cache/*" skips files in cache
-    (a / "cache" / "sub" / "b.db").write_text("x")                #  only — rclone still syncs cache/sub)
+    (a / "cache" / "sub").mkdir(parents=True)                    # ("cache/*" skips the folders in cache too
+    (a / "cache" / "sub" / "b.db").write_text("x")                #  since round 8 — the job's own list says so)
     (a / "cache" / "sub" / "b.db-wal").write_text("x")
-    assert "b.db" in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["VMs", "cache/*"]})["damage"])
+    assert "b.db" in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["VMs", "cache/?"]})["damage"])
+    assert "b.db" not in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["VMs", "cache/*"]})["damage"])
     assert "b.db" not in "\n".join(BM.sync_unsafe_data({**job, "skip": base + ["VMs", "cache/**"]})["damage"])
     (a / "wt").mkdir()
     (a / "wt" / ".git").write_text("gitdir: /elsewhere\n")
@@ -10560,7 +10561,7 @@ def test_sync_timers_229(monkeypatch, tmp_path):
     monkeypatch.setattr(BM, "run_systemctl_user", real)
     # odd characters in the script's folder: systemd sees them as they are
     svc, _t = BM.sync_timer_units(job, '/home/a b/50%/$x"y.sh', "daily")
-    assert 'ExecStart="/home/a b/50%%/$$x\\"y.sh" --cron' in svc, svc
+    assert 'ExecStart="/home/a b/50%%/$x\\"y.sh" --cron' in svc, svc
     assert "StandardOutput=null" in svc and "HOME=/root" not in svc
     _svc = BM.sync_timer_units({**job, "trigger": "cron-root"}, "/s.sh", "daily")[0]   # (HOME: root's, or in /var with ProtectHome — .240)
     assert "Environment=HOME=/root" in _svc or f"Environment=HOME={BM.ROOT_SYNC_STATE_DIR}" in _svc

@@ -2263,8 +2263,36 @@ def root_read_foreign_folders(job: dict) -> list[str]:
 
 
 # (programs rclone runs on THIS computer — never the server-side ones sftp's own setup saves: md5sum_command,
-# sha1sum_command and server_command run on the server)
-ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|(?!(md5sum|sha1sum|server)_command$).*_command)$", re.I)
+# sha1sum_command… and server_command run on the server)
+ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|metadata_mapper|(?!((md5|sha1|sha256|crc32|blake3|xxh3|xxh128)sum|server)"
+                                    r"_command$).*_command)$", re.I)
+# (a line of it: opening, key, closing — rclone reads "key: value", quoted keys and dotted ones (global.x, override.x) too)
+RCLONE_CONF_LINE = re.compile(r"^(\s*[\"'`]*)([A-Za-z0-9_.\-]+)([\"'`]*\s*[=:]\s*)(.+?)\s*$")
+
+
+def rclone_conf_key(key: str) -> str:
+    """The setting a config line is about: "global." and "override." only say where it counts."""
+    return re.sub(r"^((global|override)\.)+", "", key.lower()).replace("-", "_")
+
+
+def rclone_wrapped_settings(val: str, several: bool = False) -> bool:
+    """Does the address a remote wraps (alias, crypt, union, combine…) carry settings of its own — "nas,ssh=…:x",
+    ":sftp,ssh=…:x"? rclone obeys those, so they can make it run a program too. several: union's and combine's lists."""
+    import csv
+    bare = val.strip().strip("\"'`")
+    items = [bare]
+    for v in (val, bare) if several else ():      # (never for one address: "nas:Photos 2024,05:12" is a folder. Union and combine: several, with spaces between, each maybe in quotes)
+        with contextlib.suppress(csv.Error):
+            items += next(csv.reader([v], delimiter=" "), [])
+        items += [x.strip("\"'`") for x in v.split()]
+    if several:
+        items += [x.split("=", 1)[1] for x in items if "=" in x]       # (combine: folder=address)
+    for x in items:
+        x = x.strip().strip("\"'`")
+        head = x[1:] if x.startswith(":") else x
+        if not x.startswith("/") and "," in head.split(":", 1)[0] and (x.startswith(":") or ":" in head):
+            return True
+    return False
 
 
 def _rclone_conf_plain(data: bytes) -> str | None:
@@ -2300,22 +2328,33 @@ def root_conf_problem(data: bytes) -> str | None:
         if text is None:
             return None
     encrypted = rclone_conf_encrypted(data.decode("utf-8", "replace"))
-    for ln in text.splitlines():
-        kv = re.match(r"^\s*[\"'`]*([A-Za-z0-9_]+)[\"'`]*\s*[=:]\s*(.+?)\s*$", ln)     # (rclone reads "key: value" and quoted keys too)
-        if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
-            return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
+    for ln in text.split("\n"):     # (only there, as rclone does: other "line ends" are just spaces to it)
+        kv = RCLONE_CONF_LINE.match(ln)
+        if not kv:
+            continue
+        shown, key, val = kv.group(2), rclone_conf_key(kv.group(2)), kv.group(4)
+        if re.search(r"%\([^)]*\)s", val):     # (rclone puts another line's value there: what it says can't be checked)
+            return (f"its `{shown}` uses `%(…)s`, which stands for another line of the config. Write the value itself "
+                    "there, or run this job as you")
+        if key in ("remote", "remotes", "upstreams") and rclone_wrapped_settings(val, key != "remote"):
+            # (the address itself is never shown: its settings can hold a password)
+            return (f"its `{shown} = …` has rclone settings inside the address, and those can make rclone "
+                    "run a program. Put them in the remote it names instead (rclone config: a line of their own there, "
+                    "like `shared_with_me = true`), or run this job as you")
+        if ROOT_CONF_COMMAND_KEYS.match(key):
+            return (f"its setting `{shown} = …` makes rclone run a program — root would run it at every run. "
                     "Use rclone's own SSH (key_file) for that remote, or run this job as you")
-        if kv and kv.group(1).lower() in ("shared_credentials_file", "config_file"):
-            f = os.path.expanduser(kv.group(2))
+        if key in ("shared_credentials_file", "config_file"):
+            f = os.path.expanduser(val)
             if b"credential_process" in (read_bytes_maybe_root(f) or b"" if os.path.lexists(f) else b""):
-                return (f"its `{kv.group(1)}` ({f}) has a credential_process line — a program root would run. Put the "
+                return (f"its `{shown}` ({f}) has a credential_process line — a program root would run. Put the "
                         "keys in the remote itself, or run this job as you")
         # (an encrypted config can't be given root's own copies of the files it names — root_rclone_conf_copy
         # rewrites plain text only: a key file root may not use as it is would be read from your folders)
-        if encrypted and kv and kv.group(1).lower().endswith("_file"):
-            val = os.path.expanduser(kv.group(2))
+        if encrypted and key.endswith("_file"):
+            val = os.path.expanduser(val)
             if val.startswith("/") and not os.path.isdir(val) and not root_may_read(val):
-                return (f"it's encrypted and its `{kv.group(1)}` is {val} — a file root would read from your folders "
+                return (f"it's encrypted and its `{shown}` is {val} — a file root would read from your folders "
                         "at every run. Move that file somewhere only root can change, or use a config that isn't "
                         "encrypted, or run this job as you")
     return None
@@ -2330,11 +2369,11 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
     if rclone_conf_encrypted(text):
         return data, []   # (encrypted: can't be read here — copied as it is)
     out, extra, section = [], [], ""
-    for ln in text.splitlines():
+    for ln in text.removesuffix("\n").split("\n"):
         m = re.match(r"^\s*\[(.+)\]\s*$", ln)
         if m:   # (a short hash too: [a b] and [a_b] must never share a file)
             section = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1)) + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:6]
-        kv = re.match(r"^(\s*[\"'`]*)([A-Za-z0-9_]+)([\"'`]*\s*[=:]\s*)(.+?)\s*$", ln)
+        kv = RCLONE_CONF_LINE.match(ln)
         if kv and section:
             val = os.path.expanduser(kv.group(4))
             # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
@@ -2579,7 +2618,7 @@ def _brace_expand(pat: str) -> list[str]:
 def skip_patterns(job: dict, tool: str | None = None) -> list[str]:
     """The job's "Skip these" lines as filter patterns for its tool. A line is a name or a path in the synced folder
     ("node_modules", "/Videos/raw", "Photos [old]"), or a pattern ("*.iso", "*.{iso,img}"); "  # why" after it is a
-    note. A plain name or path means that file or folder and everything in it; a leading / means from the top.
+    note. Each means the files and the folders it matches, with everything in them; a leading / means from the top.
     Only * and ? make a line a pattern — a name like "Photos [old]" or "{draft}" is that name (it used to be read as
     a pattern that matched nothing, so a mirror deleted it on the other side). rclone: the name's [ ] { } escaped;
     rsync: [ ] escaped (its backslashes count only in a line with a wildcard), {a,b} written out (rsync has none)."""
@@ -2590,7 +2629,9 @@ def skip_patterns(job: dict, tool: str | None = None) -> list[str]:
         if not pat:
             continue
         if any(c in pat for c in "*?"):
-            out += _brace_expand(pat) if tool in ("rsync", "fnmatch") else [pat]
+            for p in _brace_expand(pat) if tool in ("rsync", "fnmatch") else [pat]:
+                # (rclone's "secret-*" means files only: the folders it matches were copied, and emptied by a mirror)
+                out += [p] if tool == "rsync" or p.endswith("**") else [p, p.rstrip("/") + "/**"]
             continue
         pat = pat.rstrip("/") or "/"
         if tool == "fnmatch":
@@ -2648,9 +2689,9 @@ def suggest_skips(state: dict, job: dict) -> list[str]:
     sides = [s for s in [job.get("source", ""), *sync_dests(job)] if s and not is_remote_location(s)
              and not is_ssh_location(s)]
     for side in sides:
-        root = os.path.realpath(os.path.expanduser(side)).rstrip("/")
+        root = os.path.realpath(os.path.expanduser(side))
         rel = lambda p: "/" + os.path.relpath(os.path.realpath(os.path.expanduser(p)), root) + "/"
-        inside = lambda p: os.path.realpath(os.path.expanduser(p)).startswith(root + "/")
+        inside = lambda p: os.path.realpath(os.path.expanduser(p)).startswith(root.rstrip("/") + "/")
         for mnt, typ in net_mounts_inside(root):
             out.append(f"{rel(mnt)}   # a {typ} drive mounted here (left out at every run anyway)")
         for mj in state.get("mounts", []):
@@ -2703,10 +2744,10 @@ def _sync_skipped(job: dict):
         kind = "deep" if body.endswith("**") else "glob" if re.search(r"(?<!\[)[*?](?!\])", body) else "lit"
         rxs.append((re.compile(("^" if top else r"(^|/)") + out + "$"), kind))
 
-    def hit(rel: str, is_dir: bool = False) -> bool:   # (rclone sees a folder as "rel/": "cache/*" isn't its subfolders)
+    def hit(rel: str, is_dir: bool = False) -> bool:   # (rclone sees a folder as "rel/")
         if not is_dir:
             return any(r.search(rel) for r, _k in rxs)
-        # (a folder: by its name, or by a pattern that ends in ** — "cache/*" skips files in cache, not cache/sub)
+        # (a folder: by its name, or by a pattern that ends in ** — every line has one, see skip_patterns)
         return any((k == "lit" and r.search(rel)) or (k == "deep" and r.search(rel + "/")) for r, k in rxs)
     return hit
 
@@ -2808,14 +2849,17 @@ def watch_exclude_regex(job: dict) -> str:
     if job.get("trigger") == "cron-root":   # (root's own folders only: root's scripts never name yours)
         own.append(ROOT_MARKER_PIN_DIR)
     else:
-        own += [MARKER_PIN_DIR, HOME / ".cache" / "rclone", CONFIG_DIR, SCRIPTS_DIR / "logs"]
+        own += [MARKER_PIN_DIR, HOME / ".cache" / "rclone" / "bisync"]
     ere = lambda s: re.sub(r"([.\[\]()*+?{}|^$\\])", r"\\\1", s)  # noqa: E731
     roots = [x.rstrip("/") for x in [job.get("source", "")] + sync_dests(job) if x.startswith("/")]
     # what the sync itself never copies: its skip list, drives mounted inside, half-written / temporary files —
     # a change there would only start a run that has nothing to do (a cloud drive mounted inside: on every change
     # in the cloud)
     for r in roots:
-        own += [mp for mp, _t in net_mounts_inside(r)]
+        own += [mp for mp, _t in net_mounts_inside(r or "/")]
+    if job.get("trigger") != "cron-root":   # (the rest of these folders — unless it's what you sync: then it's watched)
+        own += [d for d in (HOME / ".cache" / "rclone", CONFIG_DIR, SCRIPTS_DIR / "logs")
+                if not any((r + "/").startswith(f"{d}/") for r in roots)]
     dirs = "|".join(dict.fromkeys(ere(str(x).rstrip("/")) for x in own))
     skips = []
     for pat in skip_patterns(job):
@@ -2823,10 +2867,9 @@ def watch_exclude_regex(job: dict) -> str:
         if not body or any(c in body for c in "[{\\"):
             continue
         rx = re.sub(r"\\\*\\\*", ".*", ere(body)).replace("\\*", "[^/]*").replace("\\?", "[^/]")
-        if body.startswith("/"):
-            skips += [f"^{ere(r)}{rx}(/|$)" for r in roots]
-        else:
-            skips.append(f"/{rx}(/|$)")
+        # (always from the synced folder down: a name that's also a folder ABOVE it — "backup" for /mnt/backup/photos —
+        # made the watcher ignore every change, and nothing was synced any more)
+        skips += [f"^{ere(r)}{'' if body.startswith('/') else '/(.*/)?'}{rx}(/|$)" for r in roots]
     # (and editors' lock / swap files and half-downloads: they're written and removed with every save)
     tmp = (r"\.(tmp|part|partial|crdownload)$|~$|/\.rsync-partial(/|$)|/\.backupmanager-kept(/|$)|"
            r"/~\$[^/]*$|/\.~lock\.[^/]*#$|/\.[^/]*\.sw[po]$|/\.#[^/]*$|/\.goutputstream-[^/]*$")
@@ -2883,7 +2926,7 @@ def sync_bwlimit_vals(job: dict) -> dict:
         mb = float(job.get("bwlimit") or 0)
     except (TypeError, ValueError):
         mb = 0
-    if mb <= 0:
+    if not 0 < mb < float("inf"):
         return {"BWLIMIT_RCLONE": "", "BWLIMIT_RSYNC": ""}
     return {"BWLIMIT_RCLONE": f"\n            --bwlimit={round(mb * 1024)}K",
             "BWLIMIT_RSYNC": f" --bwlimit={round(mb * 1024)}"}
@@ -3008,7 +3051,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "SETTLE": str(sync_timing(state, job, "settle_seconds")),
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
-        "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
+        "JOBS": str(max(1, _int_or(state.get("max_concurrent_jobs"), 4))),
         "MAXDEL": str(_max_delete(job, state)),
         "MAXPCT": str(adv_value(job, "max_delete_pct", state)),
         "CHG_MODE": adv_value(job, "change_mode", state),
@@ -3016,8 +3059,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "KEEP_LOW": adv_value(job, "keep_low", state),
         "SLOW": str(adv_value(job, "slow_minutes", state)),
         "RSYNC_EXTRA": " -H -A -X" if job.get("keep_extra") and job.get("tool") == "rsync" else "",
-        "WRITE_WAIT": str(max(1, int(state.get("sync_write_wait_min", 60)))),
-        "MC_PCT": str(max(0, min(100, int(job.get("change_hold_pct", state.get("sync_change_hold_pct", 30)) or 0)))),
+        "WRITE_WAIT": str(max(1, _int_or(state.get("sync_write_wait_min"), 60))),
+        "MC_PCT": str(max(0, min(100, _int_or(job.get("change_hold_pct", state.get("sync_change_hold_pct", 30)) or 0,
+                                              _int_or(state.get("sync_change_hold_pct"), 30))))),
         **sync_bwlimit_vals(job),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
@@ -3221,8 +3265,9 @@ SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
 
 
 def systemd_quote(v) -> str:
-    """A value inside "…" in a unit file: % and $ would be expanded by systemd, " and \\ would end or escape it."""
-    return str(v).replace("%", "%%").replace("$", "$$").replace("\\", "\\\\").replace('"', '\\"')
+    """A program's path inside "…" as the first word of ExecStart: % would be expanded by systemd, " and \\ would end or
+    escape it. A $ stays one $: systemd turns "$$" back into "$" only in the words after the first."""
+    return str(v).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
 
 
 def sync_scheduler(job: dict) -> str:
@@ -3447,6 +3492,44 @@ def drop_root_sync_copies(state: dict) -> None:
                     f"rclone-{os.getuid()}-*", "-delete"], capture_output=True)
 
 
+def sync_baselines(state: dict, job: dict) -> list[Path]:
+    """The files that say a two-way job's places were in step (without one its next run starts afresh, which never
+    deletes) — but not for a pair another two-way job of the list still uses."""
+    def of(j: dict) -> list[Path]:
+        end = ".root.init" if j.get("trigger") == "cron-root" else ".init"      # (root keeps its own)
+        return [sync_run_dirs(j)["bisync"] / ("bisync_" + hashlib.md5(f"{j.get('source')}|{d}".encode(
+            errors="surrogateescape")).hexdigest() + end) for d in sync_dests(j)]
+    used = {f for o in state.get("syncs") or [] if isinstance(o, dict) and o is not job and o.get("id") != job.get("id")
+            and o.get("mode") == "bisync" for f in of(o)}
+    return [f for f in of(job) if f not in used]
+
+
+def sync_status_files(job: dict, *kinds: str) -> list[Path]:
+    """What a job's script wrote down about itself, by kind ("last", "held.*"…; "@" = one pair's: 12 hex digits).
+    Never another job's, whose id only starts the same."""
+    start = f"{job.get('id')}."
+    try:
+        names = [f for f in sync_run_dirs(job)["status"].iterdir() if f.name.startswith(start)]
+    except OSError:
+        return []
+    return [f for f in names if any(fnmatch.fnmatchcase(f.name[len(start):], k.replace("@", "[0-9a-f]" * 12)) for k in kinds)]
+
+
+def rm_sync_files(job: dict, files: list[Path]) -> bool:
+    """Remove files a job's runs wrote — root's are root's (needs cached sudo)."""
+    if not files:
+        return True
+    if job.get("trigger") == "cron-root":
+        return subprocess.run(["sudo", "-n", "rm", "-f", "--", *map(str, files)], capture_output=True).returncode == 0
+    ok = True
+    for f in files:
+        try:
+            f.unlink(missing_ok=True)
+        except OSError:
+            ok = False
+    return ok
+
+
 def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
     """The one way a sync job is taken away (remove, merge, a remote removed…): its trigger, cron lines and script go,
     a copy is kept under ♻ Deleted, it leaves the list, and root's copies of your logins go when no sync of yours is
@@ -3458,6 +3541,12 @@ def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
     state["syncs"] = [j for j in state.get("syncs", []) if j is not job]
     if job.get("trigger") == "cron-root":
         drop_root_sync_copies(state)
+    # what its runs wrote down goes too: a later job gets the same name (and id), and showed this one's last run and
+    # its question, for ever; one for the same two folders took the files deleted meanwhile for deletions to carry
+    # over. (a side being brought back, ".bringing", stays: the next run on these folders has to finish that)
+    if not rm_sync_files(job, sync_status_files(job, "last", "last.next", "ok", "emptied", "held.*", "asked.*", "mostly.*",
+                                                "@.tempnames", "@.symlinks") + sync_baselines(state, job)):
+        notes.append("⚠️ what its runs wrote down (last run, questions) couldn't all be removed")
     return True, notes
 
 
@@ -3512,29 +3601,20 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                        "confirm. If you didn't, something may have swapped them for links: look before saving.")
     SYNC_PLACES_OK.discard(job.get("id"))
     SYNC_TORN_DOWN.discard(job.get("id", ""))
+    moved = False
     if old and (old.get("source"), old.get("dest"), old.get("mode")) != (job.get("source"), job.get("dest"),
                                                                        job.get("mode")):
-        try:              # (a hold — "everything deleted on one side" — was about the old two places)
-            (sync_run_dirs(old)["status"] / f"{old.get('id')}.emptied").unlink(missing_ok=True)
-            for f in sync_run_dirs(old)["status"].glob(f"{old.get('id')}.held.*"):
-                f.unlink(missing_ok=True)
-        except (OSError, KeyError):
-            pass
-        # (what a two-way sync knew is from before it was something else: files deleted meanwhile in Copy mode, which
-        # promises to delete nothing, were deleted on the other side by its first two-way run. It starts afresh, which
-        # never deletes; files that differ are shown to you first)
-        if job.get("mode") == "bisync":
-            for d in sync_dests(job):
-                h = hashlib.md5(f"{job['source']}|{d}".encode()).hexdigest()
-                if job.get("trigger") == "cron-root":      # (root keeps its own)
-                    r = subprocess.run(["sudo", "-n", "rm", "-f", "--", str(sync_run_dirs(job)["bisync"] / f"bisync_{h}.root.init")],
-                                       capture_output=True, text=True)
-                    if r.returncode:
-                        return False, ("couldn't reset what root's two-way sync knew from before (needs sudo). Not saved: its first run could "
-                                       "delete files on the other side.")
-                    continue
-                with contextlib.suppress(OSError, KeyError):
-                    (sync_run_dirs(job)["bisync"] / f"bisync_{h}.init").unlink(missing_ok=True)
+        # (a hold — "everything deleted on one side" — was about the old two places)
+        if not rm_sync_files(old, sync_status_files(old, "emptied", "held.*")):
+            debug_swallowed("apply_sync_job: the old places' holds")
+        moved = True
+    # (what a two-way sync knew is from before it was something else: files deleted meanwhile in Copy mode, which
+    # promises to delete nothing — or while no job existed for these two folders — were deleted on the other side by its
+    # first two-way run. It starts afresh, which never deletes; files that differ are shown to you first)
+    if job.get("mode") == "bisync" and (moved or not job.get("script_path")):      # (none: never installed — also one whose first save was refused right here)
+        if not rm_sync_files(job, sync_baselines(state, job)) and job.get("trigger") == "cron-root":
+            return False, ("couldn't reset what root's two-way sync knew from before (needs sudo). Not saved: its first run could "
+                           "delete files on the other side.")
     if job.get("paused"):
         # ⏸ paused: what starts it (watcher / cron line) is taken away FIRST — nothing can refuse that and leave it
         # running; then its script is written with the job's current settings, so ▶ Sync now never runs an old
@@ -3574,6 +3654,7 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     # everything that can say no is checked BEFORE the old setup is taken down: a refused save leaves the job
     # running as it was (not unscheduled while the page still shows it scheduled)
     content = render_sync_script(state, job)
+    had_script = job.get("script_path") and os.path.exists(job["script_path"])
     notes: list[str] = []
     if trigger == "realtime":
         problem = realtime_watch_problem(job, sync_timing(state, job, "bisync_poll_seconds"))
@@ -3630,6 +3711,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         except OSError as e:
             return False, f"Couldn't write {script}: {e.strerror or e}"
     live = trigger
+    # (saved again without `old`: its script is there and no timer of it — then it's on cron now)
+    had_cron = sync_on_cron(old) if old else bool(had_script) and not sync_timer_paths(job)[1].exists()
     prev = old or dict(job)    # (what's installed now — the fallback below mustn't change what teardown looks at)
     if sync_scheduler(job) == "timer" and not sync_timer_calendar(job):
         job["scheduler"] = "cron"    # (systemd can't write this schedule: cron keeps it, as before .229)
@@ -3679,13 +3762,16 @@ WantedBy=default.target
         # the timer is in place: only now does a cron line of this job go (never both, never neither)
         gone = []
         if shutil.which("crontab"):
-            # (a crontab that can't be read (None) counts as a failure: its line may still be there — both would run)
+            # (it was on cron, and that crontab can't be read (None): a failure — its line may still be there, both would
+            # run. One that was never on cron has no line to lose, and you may simply not be allowed to use crontab)
             for root in (False, True):
                 if root and "cron-root" not in (prev.get("trigger"), job.get("trigger")):
                     continue
                 present = cron_entry_present(job["id"], root=root)
                 who = "root's" if root else "your"
-                if present is None:
+                if present is None and not (had_cron and root == (prev.get("trigger") == "cron-root")):
+                    gone.append(f"⚠️ {who} crontab can't be read, so it wasn't checked for an old line of this sync")
+                elif present is None:
                     gone.append(f"❌ couldn't read {who} crontab to take its line away")
                 elif present:
                     ok_c, msg = crontab_set_entry(job["id"], None, root=root)
@@ -3846,6 +3932,8 @@ def sync_hold(job: dict) -> dict | None:
             continue
         what = (lines[0] if lines else "").split()
         dest = lines[1] if len(lines) > 1 else (sync_dests(job) or [""])[0]
+        if len(lines) > 1 and dest not in sync_dests(job):      # (about a place this job doesn't write to any more: no
+            continue                                            # run of it could ever clear that question)
         if what[:1] == ["deletes"] and len(what) > 1 and what[1].isdecimal():
             more = [int(x) for x in what[2:4] if x.isdecimal()]      # (and most of the others replaced, at the same time)
             return {"kind": "deletes", "n": int(what[1]), "dest": dest, **({"changed": more[0], "total": more[1]} if len(more) == 2 else {})}

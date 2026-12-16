@@ -27,7 +27,7 @@ def _int_or(v, default: int = 0) -> int:
     a job's script is always written, never a crash for every job after it."""
     try:
         return int(v) if v not in (None, "") else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):      # (1e999 in a JSON file is "infinite")
         return default
 
 def excl_list(value) -> list[str]:

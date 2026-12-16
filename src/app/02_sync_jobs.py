@@ -258,7 +258,6 @@
                  or set(sync_dests(existing)) != set(sync_dests(res))):
             self._sync_preview(res, existing)
             return
-        res.pop("_previewed", None)
         create_marker = res.pop("create_marker", False)
         trigger = res["trigger"]
         # (cron only for a sync already on cron: a new schedule runs on a systemd timer — no cron daemon needed)
@@ -276,7 +275,7 @@
             res["trigger"] = "manual"
             note = (f" Saved as manual for now — install what's missing (see the prompt), then Edit the job and "
                     f"choose {SYNC_TRIGGER_SHORT[trigger]} again.")
-        if res["trigger"] == "cron-root" and not res.get("root_reads_user") and not res.pop("_root_read_ok", False):
+        if res["trigger"] == "cron-root" and not res.get("root_reads_user") and not res.get("_root_read_ok"):
             reads = root_read_foreign_folders(res)
             if reads:   # root READING a user's folder: they could swap a folder there for a link to /etc or /root
                 self._confirm(
@@ -290,9 +289,9 @@
                                                  "create_marker": create_marker}, existing),
                     "error")
                 return
-        if not res.pop("_root_read_ok", False) and (res["trigger"] != "cron-root" or not root_read_foreign_folders(res)):
+        if not res.get("_root_read_ok") and (res["trigger"] != "cron-root" or not root_read_foreign_folders(res)):
             res["root_reads_user"] = False     # (an agreement is for the folders it was given about — not kept after)
-        if res["trigger"] == "cron-root" and not res.pop("_root_ok", False):
+        if res["trigger"] == "cron-root" and not res.get("_root_ok"):
             foreign = root_written_foreign_folders(res)
             if foreign:   # root writing and deleting in a user's folder: said plainly, then it's your choice
                 self._confirm(
@@ -317,12 +316,9 @@
                                                           existing), "error")
                 return
             places_ok_now = True
-        res.pop("_unsafe_ok", None)
-        res.pop("_gap_ok", None)
-        res.pop("_shared_ok", None)
-        res.pop("_cmp_ok", None)
-        res.pop("_root_ok", None)
-        res.pop("_crypt_asked", None)
+        # (what was answered on the way here — kept until now, so no question or dry run comes twice; never saved)
+        for k in ("_previewed", "_unsafe_ok", "_gap_ok", "_shared_ok", "_cmp_ok", "_root_read_ok", "_root_ok", "_crypt_asked"):
+            res.pop(k, None)
         if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":
             if not self._prime_sudo():
                 self.set_status("Root-scheduled jobs need sudo; nothing was changed.")

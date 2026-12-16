@@ -322,15 +322,24 @@
                    "created": time.time()}
             # (its monthly run goes on with the new plan, and the page says so — the last result doesn't: this plan isn't
             # proven yet. The timer is looked at too: a version before this one forgot it here while it kept running)
-            said = ""
-            if any(x.get("monthly") for x in olds) or \
-                    (SYSTEMD_USER_DIR / f"{dr_timer_unit(dr_slug(plan['name']))}.timer").exists():
+            said, unit = "", SYSTEMD_USER_DIR / dr_timer_unit(dr_slug(plan["name"]))
+            with contextlib.suppress(OSError):      # (a rehearsal of the same name in another folder has a timer too: not this one's)
+                if unit.with_name(unit.name + ".timer").exists() and \
+                        f" --dr-auto {shlex.quote(str(d))}\n" in unit.with_name(unit.name + ".service").read_text():
+                    rec["monthly"] = True
+            if rec.get("monthly") or any(x.get("monthly") for x in olds):
+                # (planned again under another name: the old name's timer would run on, and nothing here could stop it)
+                moved = [x for x in olds if x.get("monthly") and dr_slug(x["name"]) != dr_slug(plan["name"])]
+                for x in moved:
+                    install_dr_timer(x, False)
                 if plan["mode"] == "scratch":
-                    install_dr_timer(rec, False)
+                    if rec.pop("monthly", False) or len(moved) < sum(bool(x.get("monthly")) for x in olds):
+                        install_dr_timer(rec, False)
                     said = " Its monthly run is turned off: a from-scratch rehearsal needs you."
                 else:
-                    rec["monthly"] = True
-                    said = " It still runs every month."
+                    good, why = install_dr_timer(rec, True) if moved else (True, "")
+                    rec["monthly"] = good
+                    said = " It still runs every month." if good else f" ⚠️ Its monthly run couldn't be turned on again: {why}"
             rs.append(rec)
             self.state["rehearsals"] = rs
             save_state(self.state)

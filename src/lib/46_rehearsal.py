@@ -1145,9 +1145,10 @@ def dr_plan_items(entries: list[tuple[str, str, int]], roots: list[str], skip: s
         for k in sub:
             visit(k, depth + 1)
 
-    for r in roots:
-        r = "/" + r.strip("/")
-        if r in sizes:
+    tops = list(dict.fromkeys("/" + r.strip("/") for r in roots))
+    for r in tops:
+        # (a job with a folder and one inside it: planned twice, its second copy "didn't come back" — the first was moved)
+        if r in sizes and not any(o != r and o in sizes and _inside(r, o) for o in tops):
             visit(r, 0)
     return out
 

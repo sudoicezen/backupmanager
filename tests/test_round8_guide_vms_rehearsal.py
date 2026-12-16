@@ -570,3 +570,52 @@ async def test_remove_a_rehearsal_whose_folder_is_gone(bm, tmp_path, monkeypatch
         app._run_terminal_steps = lambda *a, **k: False
         remove({"name": "My PC", "dir": str(left), "monthly": True})
         assert len(app.state["rehearsals"]) == 1 and not app.state["rehearsals"][0].get("monthly") and timers == [False, False]
+
+
+# ---------- found when these fixes were checked
+def test_a_folder_inside_another_is_planned_once(stage):
+    src, run, _f = stage
+    entries = [(str(src), "dir", 0), (str(src / "plain"), "dir", 0), (str(src / "plain" / "f"), "file", 5)]
+    items = BM.dr_plan_items(entries, [str(src), str(src / "plain") + "/", str(src)], set(), 1 << 30)
+    assert [i["path"] for i in items] == [str(src)]
+    _rc, notes, tree = run(items)
+    assert notes == [] and (tree / "plain" / "f").exists()
+
+
+async def test_monthly_follows_its_folder_not_only_its_name(bm, tmp_path, monkeypatch):
+    units = tmp_path / "units"
+    units.mkdir()
+    monkeypatch.setattr(bm, "SYSTEMD_USER_DIR", units)
+    monkeypatch.setattr(bm, "run_systemctl_user", lambda *a: (True, ""))
+    monkeypatch.setattr(bm, "install_job_script_copy", lambda: (True, ""))
+    monkeypatch.setattr(bm, "dr_space", lambda p: (0, None, 0, None))
+    app = bm.BackupManagerApp()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        got = {}
+        app.push_screen = lambda scr, cb=None: got.update(cb=cb)
+        app._menu_fns = lambda title, *a, **k: got.update(title=title)
+        app._confirm = lambda t, b, l, fn, *a, **k: fn()
+
+        def plan(name, d, mode="light"):
+            app._dr_review({"dir": str(d)}, {"name": name, "mode": mode, "stage": "/var/tmp/bmdr-x", "items": [], "stacks": [], "syncs": [],
+                                             "host_files": [], "ram": 2048, "store": str(tmp_path), "store_kind": "dir", "immich_ml": False,
+                                             "sources": [{"label": "j", "kind": "restic"}]}, [])
+            got["cb"]({"x": 1})
+            return next(r for r in app.state["rehearsals"] if r["dir"] == str(d))
+
+        def timers():
+            return sorted(p.name for p in units.glob("*rehearsal*.timer"))
+        one = {"name": "one", "dir": str(tmp_path / "a"), "monthly": True}
+        bm.install_dr_timer(one, True)
+        app.state["rehearsals"] = [one]
+        # the same name in another folder: that timer is the first one's, and stays
+        assert not plan("one", tmp_path / "b", "scratch").get("monthly") and len(timers()) == 1
+        assert not plan("one", tmp_path / "b").get("monthly")
+        # another name in the same folder: the timer goes along, the old one doesn't stay behind
+        assert plan("two", tmp_path / "a").get("monthly") is True
+        assert timers() == [bm.dr_timer_unit("two") + ".timer"]
+        # a timer an earlier version forgot is this folder's own
+        next(r for r in app.state["rehearsals"] if r["name"] == "two").pop("monthly")
+        assert plan("two", tmp_path / "a").get("monthly") is True
+        assert not plan("three", tmp_path / "a", "scratch").get("monthly") and timers() == []

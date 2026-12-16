@@ -5,6 +5,7 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **9** (not released yet) — deleting a stack's folder never goes into a disk or share mounted inside it.
 - **8** (2026-12-15) — the Podman page works with podman-compose (it has no --project-directory:
   run from the stack's folder; its relative compose file names are read as full paths); a move whose steps failed is
   put back at once.
@@ -68,6 +69,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Disk tools (`disktools`)
 
+- **4** (not released yet) — Delete Partition takes the partition's number from the kernel, not from its name.
 - **3** (2026-12-15) — the same-drive check is part of every drive-writing step (no tool can miss
   it); Add a Partition formats only the single partition it made.
 - **2** (2026-12-15) — New Partition Table, Guided Partitioning and Delete Partition check right

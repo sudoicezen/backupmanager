@@ -1492,7 +1492,8 @@ def plan_config_prune(archives: list[dict], keep: int, max_days: int, tag: str |
         if not info or (tag is not None and info["tag"] != tag):
             continue
         matching.append({**a, **info})
-    matching.sort(key=lambda a: a["time"], reverse=True)
+    # (dated in the future: made while the clock was wrong — never "newer" than today's, which went instead)
+    matching.sort(key=lambda a: (a["time"] <= now + 86400, a["time"]), reverse=True)
     delete, kept = [], []
     for i, a in enumerate(matching):
         too_many = keep > 0 and i >= keep

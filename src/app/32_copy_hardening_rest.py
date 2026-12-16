@@ -1973,6 +1973,9 @@
                     self.set_status(f"⚠️ {sv['path']}")
                     return True
                 target = self._btrfs_subvol_path(sv)
+                if not target:
+                    self.set_status(f"⚠️ {sv['path']} isn't mounted here — mount it first.")
+                    return True
 
                 def handle_btrfs_edit(cfg: dict | None) -> None:
                     if not cfg:
@@ -2017,6 +2020,9 @@
                     self.set_status(f"⚠️ {sv['path']}")
                     return True
                 target = self._btrfs_subvol_path(sv)
+                if not target:
+                    self.set_status(f"⚠️ {sv['path']} isn't mounted here — mount it first.")
+                    return True
                 if not self._prime_sudo():
                     self.set_status("❌ sudo authentication failed; nothing was changed.")
                     return True

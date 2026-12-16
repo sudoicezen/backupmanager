@@ -104,6 +104,7 @@ it costs.
 | A job that has almost stopped moving | told after 30 minutes, never stopped | — (no setting asked for) |
 | Waiting for a slow server | 30 minutes | the user's own choice |
 | Temporary files in a sync | skipped, and said on the form | — |
+| A new or changed command that root will run | shown, and asked about, before it's installed | — |
 
 All together in the next weekly release. Holds and kept copies made before it stay as they are.
 

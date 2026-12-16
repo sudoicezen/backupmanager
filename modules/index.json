@@ -11,17 +11,17 @@
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 8,
-   "sha256": "e6e38b43599d6d5d50abb6d05150b29cdce0f560f416b7c0471d23935b750399",
+   "version": 9,
+   "sha256": "309ff9f38e2d93757fc1742f249204ac9e11b98a60e3a76378a7d32e03ab8435",
    "core_min": "2026.12.15.2",
-   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too. A stack that isn't running isn't moved to Podman (start it under Docker first). The Podman page uses podman-compose when it's there. A volume restore reads the whole tarball before emptying anything. Save images: a quote in the folder name is safe. The Podman page works with podman-compose (it has no --project-directory: run from the stack's folder); a stack's compose files are kept as full paths; a move whose steps failed is put back at once."
+   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too. A stack that isn't running isn't moved to Podman (start it under Docker first). The Podman page uses podman-compose when it's there. A volume restore reads the whole tarball before emptying anything. Save images: a quote in the folder name is safe. The Podman page works with podman-compose (it has no --project-directory: run from the stack's folder); a stack's compose files are kept as full paths; a move whose steps failed is put back at once. Deleting a stack's folder never goes into a disk or share mounted inside it."
   },
   "disktools.py": {
    "id": "disktools",
-   "version": 3,
-   "sha256": "5ba40df0ddaf58a2bd3a1e4fb50f60752166914ee8a2513f2c789de33f9ffc14",
+   "version": 4,
+   "sha256": "3e251a58698f11a8f265281bf1662938199c06c4d6d6de6901e76dc35009a7f0",
    "core_min": "2026.12.15.2",
-   "notes": "Every step that writes to a drive checks first that it's still the same drive (now built into the step itself, so no tool can miss it); Add a Partition formats only the one partition it made."
+   "notes": "Every step that writes to a drive checks first that it's still the same drive (now built into the step itself, so no tool can miss it); Add a Partition formats only the one partition it made. Delete Partition takes the partition's number from the kernel, not from its name (multipath and fake-RAID disks)."
   },
   "docker.py": {
    "id": "docker",

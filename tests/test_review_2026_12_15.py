@@ -1118,3 +1118,26 @@ def test_pass6_root_takes_nothing_from_settings_unchecked(tmp_path, monkeypatch)
     r = subprocess.run(["sh", "-c", BM.ROOT_INSTALL_SH, "install", "0700", str(out)], input=b"line\x00\xff\n", capture_output=True,
                        env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"})
     assert r.returncode == 0 and out.read_bytes() == b"line\x00\xff\n" and out.stat().st_mode & 0o777 == 0o700, r.stderr
+
+
+def test_pass8_erasing_only_what_was_meant(tmp_path, monkeypatch):
+    """Pass 8 of the ten: deleting a stack's folder went into a share mounted inside it; a partition's number was read
+    off its name (dm-2 → 2, when it was partition 1); Btrfs paths for the usual @ + @home; a virtual machine's disk
+    looked free; a config backup dated in the future pushed out today's."""
+    cc = _cc()
+    assert "/proc" in cc.mounts_inside("/proc") and cc.mounts_inside("/proc/") and not cc.mounts_inside(str(tmp_path / "x"))
+    assert cc.mounts_inside("/") and "/" not in cc.mounts_inside("/proc")
+    for dev, n in (("/dev/sdzz3", 3), ("/dev/nvme9n9p12", 12), ("/dev/mmcblk99p2", 2), ("/dev/dm-9999", None), ("/dev/sdzz", None)):
+        assert BM.partition_number(dev) == n, dev
+    app = types.SimpleNamespace(btrfs_mounts=[{"device": "/dev/a", "mountpoint": "/", "subvol": "/@"},
+                                              {"device": "/dev/a", "mountpoint": "/home", "subvol": "/@home"},
+                                              {"device": "/dev/b", "mountpoint": "/mnt/b", "subvol": "/"}])
+    at = lambda p, root="/": BM.BackupManagerApp._btrfs_subvol_path(app, {"path": p, "mountpoint": "-", "root_mount": root})  # noqa: E731
+    assert at("@home/.snapshots/1") == "/home/.snapshots/1" and at("@/.snapshots/1") == "/.snapshots/1"
+    assert at("snapshots/daily") == "" and at("data/x", "/mnt/b") == "/mnt/b/data/x"
+    monkeypatch.setattr(BM, "vm_inventory", lambda *a: [{"name": "win", "disks": [{"path": "/dev/zd7777"}]}])
+    assert "virtual machine 'win'" in BM.protected_devices().get("/dev/zd7777", "")
+    now = BM.time.time()
+    monkeypatch.setattr(BM, "cfgbak_archive_info", lambda n, h: {"tag": "", "time": float(n)})
+    gone, kept = BM.plan_config_prune([{"name": str(now + 5 * 365 * 86400)}, {"name": str(now)}, {"name": str(now - 86400)}], 2, 0)
+    assert str(now) in [a["name"] for a in kept] and str(now) not in [a["name"] for a in gone]

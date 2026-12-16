@@ -325,6 +325,17 @@ def _env_line(e: str) -> str:
     return k + '="' + v.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
 
 
+def mounts_inside(folder: str) -> list[str]:
+    """Where something else is mounted at or below this folder (a disk, a NAS share, a bind mount)."""
+    try:
+        lines = open("/proc/self/mounts", encoding="utf-8", errors="surrogateescape").read().splitlines()
+    except OSError:
+        return []
+    f = folder.rstrip("/")
+    out = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), ln.split(" ")[1]) for ln in lines if ln.count(" ") > 1]
+    return sorted({m for m in out if m == f or m.startswith(f + "/")})
+
+
 def _inside(path: str, folder: str) -> bool:
     """Is path (as it really is) inside folder (as it really is)?"""
     rp, rf = os.path.realpath(path), os.path.realpath(folder).rstrip("/")
@@ -3659,6 +3670,10 @@ rm -f "$out"
         if not d or not os.path.isabs(d):
             return "its folder isn't known"
         rp = os.path.realpath(d)
+        inside = mounts_inside(rp)
+        if inside:      # (rm -rf goes into them: a NAS share or disk mounted in a stack's folder was emptied too)
+            return (f"another disk or share is mounted inside it ({', '.join(inside[:3])}) and would be emptied too — "
+                    "unmount it first")
         home = os.path.realpath(str(bm.HOME))
         if len(os.path.normpath(rp).split(os.sep)) < 3 or rp in ("/home", "/root", "/srv", "/opt", "/mnt", "/media"):
             return f"{rp} is too close to the top of the disk"
@@ -3734,6 +3749,10 @@ rm -f "$out"
                 lines.append(f"{base} volume rm {' '.join(shlex.quote(x) for x in vols)} 2>/dev/null; true")
             if whole:
                 q = shlex.quote(os.path.realpath(s["dir"]))
+                # (looked at again now, after "down": never into something mounted inside it meanwhile)
+                lines.append(f"D={q}; while read -r _ m _; do m=$(printf '%b' \"$m\"); case \"$m/\" in \"$D\"/*) "
+                             "echo \"!!! $m is mounted inside it - nothing deleted. Unmount it, then delete the stack again.\"; "
+                             "exit 1 ;; esac; done < /proc/self/mounts")
                 lines.append(f"echo {shlex.quote('>>> Deleting ' + s['dir'])}; rm -rf -- {q} 2>/dev/null || "
                              f"sudo -n rm -rf -- {q}")
             else:

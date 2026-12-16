@@ -1051,7 +1051,9 @@ prune_current() {{
     ML=$(made_list)
     # (only archives this computer made: two computers with a job of the same name in one place used to delete each
     # other's; archives from before this list existed are left alone too — said once)
-    mapfile -t ALL < <(list_archives | grep -Fxf "$ML" 2>/dev/null)
+    # (in the order they were MADE — the list's — not by the date in their names: after a day with a wrong clock every
+    # new archive sorted as the oldest, and was deleted in the run that made it)
+    mapfile -t ALL < <(grep -Fxf <(list_archives) "$ML" 2>/dev/null)
     NOTMINE=$(list_archives | grep -cvFxf "$ML" 2>/dev/null)
     [[ -s "$ML" ]] || NOTMINE=$(list_archives | grep -c .)
     STAMP="$ML.said"

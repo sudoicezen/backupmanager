@@ -193,12 +193,19 @@
         """
         if sv["mountpoint"] != "-":
             return sv["mountpoint"]
+        # (of every place this filesystem is mounted, the one nearest to it: with the usual @ on / and @home on /home,
+        # "@home/.snapshots/1" became /@home/.snapshots/1 — and Delete ran on a path like that)
         root = next((m for m in self.btrfs_mounts if m["mountpoint"] == sv["root_mount"]), None)
-        root_sub = (root or {}).get("subvol", "/").strip("/")
-        rel = sv["path"].strip("/")
-        if root_sub and (rel == root_sub or rel.startswith(root_sub + "/")):
-            rel = rel[len(root_sub):].lstrip("/")
-        return str(Path(sv["root_mount"]) / rel)
+        rel, best = sv["path"].strip("/"), None
+        for m in self.btrfs_mounts:
+            if m is not root and (root is None or (m.get("uuid") or m.get("device")) != (root.get("uuid") or root.get("device"))):
+                continue
+            sub = str(m.get("subvol") or "/").strip("/")
+            if (not sub or rel == sub or rel.startswith(sub + "/")) and (best is None or len(sub) > len(best[0])):
+                best = (sub, m["mountpoint"])
+        if best is None:
+            return "" if root else str(Path(sv["root_mount"]) / rel)     # ("": not reachable here — nothing to act on)
+        return str(Path(best[1]) / rel[len(best[0]):].lstrip("/"))
 
     def _execute_stale_mount_fix(self, report: dict, quiet_startup: bool = False) -> None:
         sys_units = report.get("conflicting_system_units", [])

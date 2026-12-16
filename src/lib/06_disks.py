@@ -189,6 +189,13 @@ def protected_devices() -> dict[str, str]:
                 real = d
             for a in _ancestors(real):
                 out.setdefault(a, why)
+    # (a virtual machine's disk — a zvol or a whole drive given to it: nothing on this computer shows it's in use)
+    with contextlib.suppress(Exception):
+        for vm in vm_inventory():
+            for vd in vm.get("disks", []):
+                if str(vd.get("path", "")).startswith("/dev/"):
+                    for a in _ancestors(os.path.realpath(vd["path"])):
+                        out.setdefault(a, f"a disk of the virtual machine '{vm['name']}'")
     return out
 
 
@@ -244,6 +251,24 @@ def disk_target(d: dict) -> str:
     if st.startswith("/dev/disk/by-id/") and not st[len("/dev/disk/by-id/"):].startswith(content):
         return st
     return d["path"]
+
+
+def partition_number(path: str) -> int | None:
+    """Which number a partition has on its disk, as the kernel says it — not the digits its name ends with: on a
+    multipath or fake-RAID disk /dev/dm-2 can be partition 1, and partition 2 was deleted instead. None: not known."""
+    name = os.path.basename(os.path.realpath(path))
+    base = Path("/sys/class/block") / name
+    try:
+        return int((base / "partition").read_text())
+    except (OSError, ValueError):
+        pass
+    try:
+        m = re.match(r"part(\d+)-", (base / "dm" / "uuid").read_text())
+        return int(m.group(1)) if m else None
+    except OSError:
+        pass
+    m = re.fullmatch(r"(?:[shv]d[a-z]+|xvd[a-z]+|(?:nvme\d+n|mmcblk|loop|zd|md)\d+p)(\d+)", name)
+    return int(m.group(1)) if m else None
 
 
 def same_disk_guard(d: dict) -> list[list[str]]:

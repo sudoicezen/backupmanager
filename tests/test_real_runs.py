@@ -1874,6 +1874,32 @@ def test_pass4_restores_bring_back_the_right_thing(home, tmp_path, monkeypatch):
         assert (r.returncode == 0) is want, (want, r.stderr[-300:])
 
 
+def test_tar_retention_survives_a_wrong_clock(home, tmp_path):
+    """Pass 8 of the ten: after runs with the clock years ahead, every new archive sorted as the oldest — and was
+    deleted in the very run that made it, with ✓. Real script, a date that lies."""
+    tmp, src, pw = home
+    d = tmp / "tars"
+    d.mkdir()
+    BM.ensure_sync_marker(str(d))
+    job = {**_job(tmp, src, pw, repo=str(d), engine="tar", tar_encrypt=False), "name": "clock", "keep_last": 2}
+    assert BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})[0]
+    s = BM.SCRIPTS_DIR / "tar-backup-clock.sh"
+    fake = tmp / "bin"
+    fake.mkdir()
+    (fake / "date").write_text('#!/bin/bash\nif [[ -n "$AHEAD" && "$1" == +* ]]; then exec /usr/bin/date -d "$AHEAD years" "$@"; fi\n'
+                               'exec /usr/bin/date "$@"\n')
+    (fake / "date").chmod(0o755)
+    names = []
+    for ahead in ("5", "6", "", ""):
+        r = subprocess.run(["bash", str(s)], env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "AHEAD": ahead},
+                           capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stdout[-1500:]
+        time.sleep(1.1)
+        names.append(sorted(p.name for p in d.glob("*.tar*")))
+    year = time.strftime("-%Y-")
+    assert len(names[-1]) == 2 and all(year in n for n in names[-1]), names
+
+
 def test_baseline_hold_without_a_shared_checksum(tmp_path):
     """Review of .208: a side with no checksum both share (an encrypted remote, SFTP without md5sum) — rclone check
     compared sizes only, a same-size edit looked identical, and the old copy won the baseline. By size AND time then.

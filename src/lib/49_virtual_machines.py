@@ -174,7 +174,7 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
     L = ["#!/usr/bin/env bash", f"# backupmanager: put the virtual machine '{vm}' back from a backup.",
          "# Read it first. It asks before each step that changes something; nothing is deleted — the disks it",
          "# replaces are kept next to them as <disk>.before-restore.", "set -euo pipefail",
-         f'V="virsh -c {uri}"', f"VM={q(vm)}", f"R={q(restored.rstrip('/'))}   # where the backup's files were restored to",
+         f'V="env LC_ALL=C virsh -c {uri}"', f"VM={q(vm)}", f"R={q(restored.rstrip('/'))}   # where the backup's files were restored to",
          'ask() { read -r -p "$1 [y/N] " a; [[ "$a" == [yY]* ]]; }', ""]
     if fetch:
         L += ["# 1. Get the files out of the backup", *fetch, ""]
@@ -189,8 +189,10 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
                  "it isn't here and isn't in the backup.\"; exit 1; }")
     L.append(f'[[ -f "$R"{q(xml)} ]] || {{ echo "Missing: $R{xml} (the VM definition) — restore it first."; exit 1; }}')
     L += ["", "# 3. The VM must be off",
-          'if [[ "$($V domstate "$VM" 2>/dev/null || true)" == running ]]; then',
-          '    ask "$VM is running. Shut it down now?" || exit 1',
+          # (anything but "shut off" — running, paused, shutting down: its disks may still be written)
+          'ST=$($V domstate "$VM" 2>/dev/null || true)',
+          'if [[ -n "$ST" && "$ST" != "shut off" ]]; then',
+          '    ask "$VM is $ST. Shut it down now?" || exit 1',
           '    $V shutdown "$VM"; for i in $(seq 1 60); do [[ "$($V domstate "$VM")" == "shut off" ]] && break; sleep 3; done',
           '    [[ "$($V domstate "$VM")" == "shut off" ]] || { echo "It did not shut down — stop it yourself, then run this again."; exit 1; }',
           "fi", "", "# 4. Put the disks back (the current ones are kept as .before-restore)"]

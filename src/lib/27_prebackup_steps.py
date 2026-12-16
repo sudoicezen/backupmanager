@@ -500,7 +500,7 @@ def vm_step_bash(st: dict) -> list[str]:
     script undoes it when it ends — however it ends."""
     q = shlex.quote
     vm, uri, mode = st["vm"], st.get("uri") or "qemu:///system", st.get("mode", "snapshot")
-    V = f"virsh -c {q(uri)}"
+    V = f"env LC_ALL=C virsh -c {q(uri)}"   # (in English: "laufend" was taken for "not running", its disks copied live)
     out = st.get("folder") or ""
     L = [f'echo "$(date): VM {_bash_dq(vm)}: making a consistent copy ({mode})"']
     if out:   # (not while it runs on a backup snapshot: that definition points at the overlay, not its disks)

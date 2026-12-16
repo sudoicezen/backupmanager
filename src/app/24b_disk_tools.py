@@ -121,8 +121,12 @@
                            validate_extra=check)
 
     def _disk_delete_partition(self, d: dict) -> None:
-        m = re.search(r"(\d+)$", d["path"])
-        if d["type"] != "part" or not d["parent"] or not m:
+        num = partition_number(d["path"])
+        if d["type"] == "part" and d["parent"] and num is None:
+            self._result("🗑 Delete Partition", False, f"It's not clear which partition number {d['path']} has on "
+                         f"{d['parent']} — nothing was changed. Use ✏️ the partition editor for this disk.")
+            return
+        if d["type"] != "part" or not d["parent"]:
             self._show_text("Pick a partition", "Select a partition (an indented row) to delete.")
             return
         if not self.require_dep_ids(["parted", "sudo"], "Delete a partition"):
@@ -131,9 +135,9 @@
         def go(v: dict) -> None:
             if not self._prime_sudo():
                 return
-            ok = self._run_terminal_steps([*same_disk_guard(d), ["sudo", "parted", "-s", d["parent"], "rm", m.group(1)],
+            ok = self._run_terminal_steps([*same_disk_guard(d), ["sudo", "parted", "-s", d["parent"], "rm", str(num)],
                                            ["sudo", "sh", "-c", "partprobe 2>/dev/null; udevadm settle 2>/dev/null; true"]],
-                                          f"Deleting partition {m.group(1)} of {d['parent']}.")
+                                          f"Deleting partition {num} of {d['parent']}.")
             self.set_status(f"✅ Deleted {d['path']}." if ok else "⚠️ Deleting failed — see the terminal output.")
             self.refresh_disks_page()
 

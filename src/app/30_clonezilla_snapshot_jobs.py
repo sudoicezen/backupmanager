@@ -206,6 +206,9 @@
         self.btrfs_snapshots = scan_btrfs_snapshots(self.btrfs_mounts)
         for s in self.btrfs_snapshots:
             disk_path = s["path"] if s.get("error") else self._btrfs_subvol_path(s)
+            if not disk_path:
+                s["error"] = True
+                s["path"] = disk_path = f"{s['path']} — the subvolume it's in isn't mounted here, so nothing can be done with it"
             s["disk_path"] = disk_path
             t.add_row(s["id"], s["otime"], disk_path, s["device"])
         if not self.btrfs_snapshots:
@@ -218,7 +221,7 @@
             if not sv.get("error"):
                 paths.append(self._btrfs_subvol_path(sv))
         snap_paths = {s.get("disk_path") for s in self.btrfs_snapshots}
-        return [p for p in dict.fromkeys(paths) if "/.snapshots/" not in p and p not in snap_paths]
+        return [p for p in dict.fromkeys(paths) if p and "/.snapshots/" not in p and p not in snap_paths]
 
     def _bsnap_selected(self) -> dict | None:
         s = self._table_row("bsnap-table", self.btrfs_snapshots)

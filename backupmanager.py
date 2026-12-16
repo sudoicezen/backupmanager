@@ -2919,6 +2919,13 @@ def protected_devices() -> dict[str, str]:
                 real = d
             for a in _ancestors(real):
                 out.setdefault(a, why)
+    # (a virtual machine's disk — a zvol or a whole drive given to it: nothing on this computer shows it's in use)
+    with contextlib.suppress(Exception):
+        for vm in vm_inventory():
+            for vd in vm.get("disks", []):
+                if str(vd.get("path", "")).startswith("/dev/"):
+                    for a in _ancestors(os.path.realpath(vd["path"])):
+                        out.setdefault(a, f"a disk of the virtual machine '{vm['name']}'")
     return out
 
 
@@ -2974,6 +2981,24 @@ def disk_target(d: dict) -> str:
     if st.startswith("/dev/disk/by-id/") and not st[len("/dev/disk/by-id/"):].startswith(content):
         return st
     return d["path"]
+
+
+def partition_number(path: str) -> int | None:
+    """Which number a partition has on its disk, as the kernel says it — not the digits its name ends with: on a
+    multipath or fake-RAID disk /dev/dm-2 can be partition 1, and partition 2 was deleted instead. None: not known."""
+    name = os.path.basename(os.path.realpath(path))
+    base = Path("/sys/class/block") / name
+    try:
+        return int((base / "partition").read_text())
+    except (OSError, ValueError):
+        pass
+    try:
+        m = re.match(r"part(\d+)-", (base / "dm" / "uuid").read_text())
+        return int(m.group(1)) if m else None
+    except OSError:
+        pass
+    m = re.fullmatch(r"(?:[shv]d[a-z]+|xvd[a-z]+|(?:nvme\d+n|mmcblk|loop|zd|md)\d+p)(\d+)", name)
+    return int(m.group(1)) if m else None
 
 
 def same_disk_guard(d: dict) -> list[list[str]]:
@@ -15531,7 +15556,9 @@ prune_current() {{
     ML=$(made_list)
     # (only archives this computer made: two computers with a job of the same name in one place used to delete each
     # other's; archives from before this list existed are left alone too — said once)
-    mapfile -t ALL < <(list_archives | grep -Fxf "$ML" 2>/dev/null)
+    # (in the order they were MADE — the list's — not by the date in their names: after a day with a wrong clock every
+    # new archive sorted as the oldest, and was deleted in the run that made it)
+    mapfile -t ALL < <(grep -Fxf <(list_archives) "$ML" 2>/dev/null)
     NOTMINE=$(list_archives | grep -cvFxf "$ML" 2>/dev/null)
     [[ -s "$ML" ]] || NOTMINE=$(list_archives | grep -c .)
     STAMP="$ML.said"
@@ -20811,7 +20838,8 @@ def plan_config_prune(archives: list[dict], keep: int, max_days: int, tag: str |
         if not info or (tag is not None and info["tag"] != tag):
             continue
         matching.append({**a, **info})
-    matching.sort(key=lambda a: a["time"], reverse=True)
+    # (dated in the future: made while the clock was wrong — never "newer" than today's, which went instead)
+    matching.sort(key=lambda a: (a["time"] <= now + 86400, a["time"]), reverse=True)
     delete, kept = [], []
     for i, a in enumerate(matching):
         too_many = keep > 0 and i >= keep
@@ -25345,7 +25373,7 @@ def vm_step_bash(st: dict) -> list[str]:
     script undoes it when it ends — however it ends."""
     q = shlex.quote
     vm, uri, mode = st["vm"], st.get("uri") or "qemu:///system", st.get("mode", "snapshot")
-    V = f"virsh -c {q(uri)}"
+    V = f"env LC_ALL=C virsh -c {q(uri)}"   # (in English: "laufend" was taken for "not running", its disks copied live)
     out = st.get("folder") or ""
     L = [f'echo "$(date): VM {_bash_dq(vm)}: making a consistent copy ({mode})"']
     if out:   # (not while it runs on a backup snapshot: that definition points at the overlay, not its disks)
@@ -39693,7 +39721,7 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
     L = ["#!/usr/bin/env bash", f"# backupmanager: put the virtual machine '{vm}' back from a backup.",
          "# Read it first. It asks before each step that changes something; nothing is deleted — the disks it",
          "# replaces are kept next to them as <disk>.before-restore.", "set -euo pipefail",
-         f'V="virsh -c {uri}"', f"VM={q(vm)}", f"R={q(restored.rstrip('/'))}   # where the backup's files were restored to",
+         f'V="env LC_ALL=C virsh -c {uri}"', f"VM={q(vm)}", f"R={q(restored.rstrip('/'))}   # where the backup's files were restored to",
          'ask() { read -r -p "$1 [y/N] " a; [[ "$a" == [yY]* ]]; }', ""]
     if fetch:
         L += ["# 1. Get the files out of the backup", *fetch, ""]
@@ -39708,8 +39736,10 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
                  "it isn't here and isn't in the backup.\"; exit 1; }")
     L.append(f'[[ -f "$R"{q(xml)} ]] || {{ echo "Missing: $R{xml} (the VM definition) — restore it first."; exit 1; }}')
     L += ["", "# 3. The VM must be off",
-          'if [[ "$($V domstate "$VM" 2>/dev/null || true)" == running ]]; then',
-          '    ask "$VM is running. Shut it down now?" || exit 1',
+          # (anything but "shut off" — running, paused, shutting down: its disks may still be written)
+          'ST=$($V domstate "$VM" 2>/dev/null || true)',
+          'if [[ -n "$ST" && "$ST" != "shut off" ]]; then',
+          '    ask "$VM is $ST. Shut it down now?" || exit 1',
           '    $V shutdown "$VM"; for i in $(seq 1 60); do [[ "$($V domstate "$VM")" == "shut off" ]] && break; sleep 3; done',
           '    [[ "$($V domstate "$VM")" == "shut off" ]] || { echo "It did not shut down — stop it yourself, then run this again."; exit 1; }',
           "fi", "", "# 4. Put the disks back (the current ones are kept as .before-restore)"]
@@ -42621,12 +42651,19 @@ class BackupManagerApp(App):
         """
         if sv["mountpoint"] != "-":
             return sv["mountpoint"]
+        # (of every place this filesystem is mounted, the one nearest to it: with the usual @ on / and @home on /home,
+        # "@home/.snapshots/1" became /@home/.snapshots/1 — and Delete ran on a path like that)
         root = next((m for m in self.btrfs_mounts if m["mountpoint"] == sv["root_mount"]), None)
-        root_sub = (root or {}).get("subvol", "/").strip("/")
-        rel = sv["path"].strip("/")
-        if root_sub and (rel == root_sub or rel.startswith(root_sub + "/")):
-            rel = rel[len(root_sub):].lstrip("/")
-        return str(Path(sv["root_mount"]) / rel)
+        rel, best = sv["path"].strip("/"), None
+        for m in self.btrfs_mounts:
+            if m is not root and (root is None or (m.get("uuid") or m.get("device")) != (root.get("uuid") or root.get("device"))):
+                continue
+            sub = str(m.get("subvol") or "/").strip("/")
+            if (not sub or rel == sub or rel.startswith(sub + "/")) and (best is None or len(sub) > len(best[0])):
+                best = (sub, m["mountpoint"])
+        if best is None:
+            return "" if root else str(Path(sv["root_mount"]) / rel)     # ("": not reachable here — nothing to act on)
+        return str(Path(best[1]) / rel[len(best[0]):].lstrip("/"))
 
     def _execute_stale_mount_fix(self, report: dict, quiet_startup: bool = False) -> None:
         sys_units = report.get("conflicting_system_units", [])
@@ -60426,6 +60463,9 @@ class BackupManagerApp(App):
         self.btrfs_snapshots = scan_btrfs_snapshots(self.btrfs_mounts)
         for s in self.btrfs_snapshots:
             disk_path = s["path"] if s.get("error") else self._btrfs_subvol_path(s)
+            if not disk_path:
+                s["error"] = True
+                s["path"] = disk_path = f"{s['path']} — the subvolume it's in isn't mounted here, so nothing can be done with it"
             s["disk_path"] = disk_path
             t.add_row(s["id"], s["otime"], disk_path, s["device"])
         if not self.btrfs_snapshots:
@@ -60438,7 +60478,7 @@ class BackupManagerApp(App):
             if not sv.get("error"):
                 paths.append(self._btrfs_subvol_path(sv))
         snap_paths = {s.get("disk_path") for s in self.btrfs_snapshots}
-        return [p for p in dict.fromkeys(paths) if "/.snapshots/" not in p and p not in snap_paths]
+        return [p for p in dict.fromkeys(paths) if p and "/.snapshots/" not in p and p not in snap_paths]
 
     def _bsnap_selected(self) -> dict | None:
         s = self._table_row("bsnap-table", self.btrfs_snapshots)
@@ -64288,6 +64328,9 @@ class BackupManagerApp(App):
                     self.set_status(f"⚠️ {sv['path']}")
                     return True
                 target = self._btrfs_subvol_path(sv)
+                if not target:
+                    self.set_status(f"⚠️ {sv['path']} isn't mounted here — mount it first.")
+                    return True
 
                 def handle_btrfs_edit(cfg: dict | None) -> None:
                     if not cfg:
@@ -64332,6 +64375,9 @@ class BackupManagerApp(App):
                     self.set_status(f"⚠️ {sv['path']}")
                     return True
                 target = self._btrfs_subvol_path(sv)
+                if not target:
+                    self.set_status(f"⚠️ {sv['path']} isn't mounted here — mount it first.")
+                    return True
                 if not self._prime_sudo():
                     self.set_status("❌ sudo authentication failed; nothing was changed.")
                     return True

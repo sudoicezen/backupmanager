@@ -93,9 +93,22 @@
         return True
 
     def _fh_view_now(self, r: dict) -> None:
-        data = fh_read(r["path"])
-        self._show_text(f"👁 {fh_label(r['path'])}", "(the file doesn't exist right now)" if data is None
-                        else data.decode(errors="replace"))
+        known, data = self._fh_read_now(r["path"])
+        self._show_text(f"👁 {fh_label(r['path'])}", "(it couldn't be read: only root may, and that needs sudo)" if not known else
+                        "(the file doesn't exist right now)" if data is None else data.decode(errors="replace"))
+
+    def _fh_read_now(self, path: str) -> tuple[bool, bytes | None]:
+        """(do we know?, the file as it is now — None: there's none). Asks for sudo only when it can't be read without."""
+        data = fh_read(path)
+        if data is not None or not _fh_unreadable(path):
+            return True, data
+        if not self._prime_sudo():
+            return False, None
+        data = fh_read(path)
+        if data is not None or not _fh_unreadable(path):
+            return True, data
+        # (in a folder only root may open: root is asked whether it's there at all)
+        return path not in FH_PSEUDO and subprocess.run(["sudo", "-n", "test", "-e", path], capture_output=True).returncode == 1, None
 
     def _fh_choices(self, r: dict) -> list[tuple[str, dict]]:
         """(label, {"data", "when", "v"}) for the original and every kept version, newest first."""
@@ -109,7 +122,7 @@
                         {"data": None, "when": rec.get("first"), "v": None, "original": True}))
         elif data is not None:
             out.append((f"🟢 Original, from before backupmanager ({where})",
-                        {"data": data, "when": rec.get("first"), "v": None, "original": True}))
+                        {"data": data, "when": rec.get("first"), "v": None, "original": True, "mode": fh_original_mode(p, idx)}))
         for v in sorted((v for v in idx["versions"] if v["path"] == p and v["kind"] != "original"),
                         key=lambda v: -v["when"]):
             out.append((fh_version_line(v), {"data": None, "when": v["when"], "v": v, "original": False}))
@@ -147,10 +160,13 @@
                        [(lbl, (lambda c=c: self._fh_compare(r, c))) for lbl, c in ch])
 
     def _fh_compare(self, r: dict, c: dict) -> None:
-        cur = fh_read(r["path"])
         new = self._fh_data(c)
         if c["v"] is not None and new is None:
             self._result("🔍 Compare", False, "That copy is missing from the copies folder.")
+            return
+        known, cur = self._fh_read_now(r["path"])
+        if not known:
+            self._result("🔍 Compare", False, f"{fh_label(r['path'])} couldn't be read as it is now: only root may, and that needs sudo.")
             return
         info = fh_impact(self.state, r["path"], cur, new, c.get("when") if not c["original"] else None)
         self._show_text(f"🔍 {fh_label(r['path'])}: now → that version",
@@ -171,10 +187,14 @@
         if c["v"] is not None and new is None:
             self._result("♻ Put back", False, "That copy is missing from the copies folder.")
             return
+        known, cur = self._fh_read_now(path)
+        if not known:
+            self._result("♻ Put back", False, f"{fh_label(path)} couldn't be read as it is now (only root may, and that needs sudo), so "
+                         "there's nothing to compare with. Nothing was changed.")
+            return
         self.set_status(f"🔍 Checking what putting back {fh_label(path)} would change…")
 
         def work() -> None:
-            cur = fh_read(path)
             info = fh_impact(self.state, path, cur, new, c.get("when") if not c["original"] else None)
             self.call_from_thread(self._fh_restore_ask, r, c, lbl, cur, new, info)
         self.run_worker(work, thread=True, group="fh-impact", exclusive=True)
@@ -209,10 +229,10 @@
         def go(v: dict | None) -> None:
             if v is None:
                 return
-            jobs = [(path, new, r["root"], (c["v"] or {}).get("mode") or _fh_mode(path))]
+            jobs = [(path, new, r["root"], (c["v"] or c).get("mode") or _fh_mode(path))]
             if v.get("together"):
                 for tv in info["together"]:
-                    jobs.append((tv["path"], fh_version_data(tv), _fh_is_root_path(tv["path"]), tv.get("mode", 0o644)))
+                    jobs.append((tv["path"], fh_version_data(tv), _fh_is_root_path(tv["path"]), tv.get("mode") or _fh_mode(tv["path"])))
             self._fh_do_restore(jobs, lbl, bool(v.get("pin")))
         self.push_screen(FormModal("♻ Put an earlier version back?", fields, "Put It Back", "error"), go)
 
@@ -358,25 +378,27 @@
         ], "Save", "primary", validate), save)
 
     def _fh_settings_apply(self, new: dict) -> None:
-        old_dir = fh_dir(self.state)
+        old_dir, old_set = fh_dir(self.state), (self.state.get("file_history") or {}).get("dir") or ""
+        want = Path(os.path.abspath(os.path.expanduser(new.get("dir") or str(FH_DIR_DEFAULT))))
+        moved = ""
+        if want != old_dir:
+            try:
+                new_dir = fh_dir_for(want)
+                if new_dir != want:
+                    moved = f"\n{want} already holds other files, so the copies have their own folder in it: {new_dir}"
+                    new = {**new, "dir": str(new_dir)}
+                if new_dir != old_dir:
+                    moved += "\n" + fh_move_copies(old_dir, new_dir)
+            except OSError as e:      # (the old folder stays the one in use: no original is ever lost sight of)
+                moved = f"\n⚠ Couldn't move the copies to {want}: {e.strerror or e}. They stay in {old_dir}, and that folder is still used."
+                new = {**new, "dir": old_set}
         self.state["file_history"] = new
         save_state(self.state)
         self._fh_settings_sync()
-        new_dir = fh_dir(self.state)
-        moved = ""
-        if new_dir != old_dir and old_dir.is_dir() and not (new_dir.exists() and any(new_dir.iterdir())):
-            try:
-                new_dir.parent.mkdir(parents=True, exist_ok=True)
-                if new_dir.is_dir():      # (empty, see above: moved INTO it, every kept version was gone from this page)
-                    new_dir.rmdir()
-                shutil.move(str(old_dir), str(new_dir))
-                moved = f"\nMoved the copies to {new_dir}."
-            except OSError as e:
-                moved = f"\n⚠ Couldn't move the copies to {new_dir}: {e.strerror or e} (they stay in {old_dir})."
         gone = fh_purge(self.state)
         ok, msg = fh_install_timer(self.state)
         log_activity("Changed files", "Changed what's kept: " + fh_settings_text(self.state).replace("[bold red]", "")
                      .replace("[/bold red]", ""))
         self._fh_refresh()
-        self._result("⚙ Changed files", ok, fh_settings_text(self.state) + moved
+        self._result("⚙ Changed files", ok, fh_settings_text(self.state) + moved.rstrip()
                      + (f"\nCleared {gone} item(s) now past the limit." if gone else "") + "\n" + msg)

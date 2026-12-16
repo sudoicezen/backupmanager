@@ -258,7 +258,8 @@ The idea: backupmanager should never leave you unable to go back. So **before it
   before you used this program. (Files that backupmanager itself created have no original: putting the
   "original" back removes them.)
 * **A copy of each version** in a separate folder (`~/.config/backupmanager/file-history` unless you choose
-  another one). Kept **30 days** by default. The copies are part of the 💾 Config Backup.
+  another one). Kept **30 days** by default. The copies are part of the 💾 Config Backup. (A crontab isn't a file
+  you can keep something beside: its original is in that folder too, and is kept as long as the originals.)
 
 **Enter on a file** to look at it, see its versions, compare one with the file as it is now, put one back,
 save a copy now, or delete copies.

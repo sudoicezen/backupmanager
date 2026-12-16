@@ -158,6 +158,10 @@ bm_remote_moves() {   # bm_remote_moves REMOTE — can it move / copy on its own
     fi
     [[ "$FT" != '"Copy":false "Move":false' ]]
 }
+bm_remote_copies_only() {   # bm_remote_copies_only REMOTE — can it copy but not move (S3 and the like)? (unknown = no)
+    bm_remote_moves "$1" || return 1     # (asks, and remembers the answer)
+    grep -q '"Move":false' "$BISYNC_STATE_DIR/features-$(printf '%s' "$1" | md5sum | cut -c1-12)" 2>/dev/null
+}
 bm_kept_root() {   # bm_kept_root DEST [rsync] → Path 2's .backupmanager-kept, or nothing (then nothing is kept)
     local D="$1" K O
     if [[ "${2:-}" == rsync && "$D" != /* ]]; then   # (user@host:path — rsync reads it from the destination)
@@ -295,6 +299,76 @@ bm_keep_after() {   # bm_keep_after copy|sync [extra flags]: kept folders past t
         @@VR@@rclone "$MODE" "$SOURCE" "$DEST" "${OPTS[@]}" "$@" --log-file="$RUN_LOG"
         EXIT_CODE=$?
     fi
+    return 0
+}
+bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this run's folders, "" = no place; KP1, KP2: the
+    # folders they're in), the days that count (KDAYS; KLOW=1: a side is getting full and all earlier ones go) — and
+    # what's past its days goes. False: this rclone can't keep any. (The caller makes those names local.)
+    local KTAG KN JT CUT KR KB
+    rclone bisync --help 2>/dev/null | grep -q -- "--backup-dir1" || return 1
+    # (this job's own dated folders — "<date>-<job>": two two-way jobs sharing a side never clear each
+    # other's (KI3); older ones without the job part are cleared by any job, as before)
+    JT=$(bm_jt)
+    KTAG="$(date +%Y-%m-%d_%H%M%S)-$JT"
+    KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
+    KP1="${KD1%/*}"; KP2="${KD2%/*}"
+    # (the job's days — 0: off for normal runs; a baseline rebuild still keeps the copy it settles, cleared
+    # at the next run. A side's disk with less than 10% free: nothing kept at all, earlier copies cleared)
+    KDAYS="${KEEP_DAYS:-30}" KLOW=0
+    if [[ "$KEEP_LOW" == clear ]]; then
+        for KN in "$KD1" "$KD2"; do [[ "$KN" == /* ]] && bm_kept_low_space "$KN" && KLOW=1 KDAYS=0; done
+    fi
+    CUT=$(date -d "$KDAYS days ago" +%Y-%m-%d 2>/dev/null)
+    # (and where .160 kept a local side's copies — with the job's state — until they're all gone)
+    for KR in "$KP1" "$KP2" "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path1" \
+              "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path2"; do
+        [[ -n "$CUT" && -n "$KR" && "$KR" == *kept* ]] || continue
+        if [[ "$KR" == /* ]]; then
+            [[ -d "$KR" && ! -L "$KR" ]] || continue
+            for KN in "$KR"/????-??-??_??????*; do
+                KB=$(basename -- "$KN")
+                [[ "$KB" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-$JT)?$ ]] || continue
+                [[ -d "$KN" && ! -L "$KN" && "${KB:0:10}" < "$CUT" ]] && rm -rf -- "$KN"
+            done
+        else
+            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+                KN="${KN%/}"
+                [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-$JT)?$ && "${KN:0:10}" < "$CUT" ]] && \
+                    rclone purge "$KR/$KN" >/dev/null 2>&1
+            done
+        fi
+    done
+    # (a side's disk is getting full: on that side the oldest go first, until there's room; the last 7 days stay)
+    if [[ "$KEEP_LOW" == room ]] && (( KDAYS > 7 )); then
+        for KN in "$KP1" "$KP2"; do [[ "$KN" == /* ]] && bm_kept_make_room "$KN"; done
+    fi
+    # (and the folders "apply the deletion" / "bring them back" made inside each side — deleted-<date>,
+    # replaced-<date>: the same days, and cleared at once on a disk with less than 10% free; the owner,
+    # 2026-12-15)
+    local KS KC KD
+    for KS in "$SOURCE" "$DEST"; do
+        KS="${KS%/}"
+        [[ "$KS" == *: ]] && KR="${KS}.backupmanager-kept" || KR="$KS/.backupmanager-kept"
+        KC="$CUT"
+        [[ "$KR" == /* && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
+        [[ -n "$KC" ]] || continue
+        if [[ "$KR" == /* ]]; then
+            # (root deletes only inside a root-only folder: a side that's yours is left as it is)
+            if [[ $EUID -eq 0 ]]; then KD=$(bm_kept_root_ok "$KS" deleted-x) || continue; KR="$KD/.backupmanager-kept"; fi
+            [[ -d "$KR" && ! -L "$KR" ]] || continue
+            for KN in "$KR"/deleted-* "$KR"/replaced-*; do
+                KB=$(basename -- "$KN")
+                [[ "$KB" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ ]] || continue
+                [[ -d "$KN" && ! -L "$KN" && "${BASH_REMATCH[2]}" < "$KC" ]] && rm -rf -- "$KN"
+            done
+        else
+            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+                KN="${KN%/}"
+                [[ "$KN" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ && "${BASH_REMATCH[2]}" < "$KC" ]] && \
+                    rclone purge "$KR/$KN" >/dev/null 2>&1
+            done
+        fi
+    done
     return 0
 }
 # a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
@@ -677,6 +751,18 @@ EOF
     post_to_discord "$PAYLOAD"
 }
 
+# the files an rclone run changed, each once: "• [Copied] name". One that's put in the kept folder first has several
+# lines (moved aside, then copied; on storage that can't move: copied, deleted, copied) — the last one says what became
+# of it, and "Moved into backup dir" as the last one is a file that was deleted.
+bm_changed_files() {   # bm_changed_files RUN_LOG
+    # (a two-way run's plan - "- Path2   Queue delete   - …" - isn't something done yet)
+    LC_ALL=C grep -a -vE "backupmanager-kept|INFO +: - Path[12] " "$1" 2>/dev/null |
+        LC_ALL=C sed -nE 's/^.*INFO[[:space:]]+: (.*): Moved into backup dir.*$/Deleted \1/p; t
+            s/^.*INFO[[:space:]]+: (.*): (Multi-thread )?(Copied|Deleted|Moved|Updated).*$/\3 \1/p' |
+        LC_ALL=C awk '{ n = substr($0, index($0, " ") + 1); if (!(n in what)) name[++c] = n; what[n] = $1 }
+            END { for (i = 1; i <= c; i++) print "• [" what[name[i]] "] " name[i] }'
+}
+
 send_discord_success() {
     local SRC="$1" DST="$2" MODE="$3" RUN_LOG="$4"
     local ITEMS TOTAL LIST SAFE HOST PAYLOAD
@@ -684,7 +770,7 @@ send_discord_success() {
     bm_gate "Sync" 3066993
     [[ "$BM_FORCE" == 1 ]] && send_extras "✅ Recovered: sync $JOB_ID on $(uname -n)" 3066993 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"It works again."
-    ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\2] \1/')
+    ITEMS=$(bm_changed_files "$RUN_LOG")
     if [[ -z "$ITEMS" && "$SYNC_TOOL" == rsync ]]; then   # rsync's --itemize-changes lines: >f… copied, *deleting
         ITEMS=$(grep -E '^([<>c]f[^ ]* |\*deleting +)' "$RUN_LOG" | sed -E 's/^\*deleting +(.*)$/• [Deleted] \1/; s/^[<>c]f[^ ]* +(.*)$/• [Copied] \1/')
     fi
@@ -757,8 +843,17 @@ bm_write_locks() {
 # A folder on this computer it writes into, on a disk that's almost full (less than 2 GB, or 0.5% of it): not started —
 # a sync that fills a disk leaves half-written files behind, and a full system disk stops the whole computer.
 SPACE_MIN_BYTES=2147483648
+bm_kept_tidy_early() {   # the clean-up of kept copies a run does anyway, before it's given up for lack of room (the disk
+    # would stay full for ever: a run that isn't started never cleared them)
+    local KD1 KD2 KP1 KP2 KDAYS KLOW
+    if [[ "$SYNC_MODE" != bisync || "$SYNC_TOOL" == rsync ]]; then bm_kept_tidy "$(bm_kept_root "$DEST")"
+    # (files are being brought back on this pair: nothing is cleared till that's done)
+    elif [[ -z "${BRING_SIDE:-}" && ! -e "${STATUS_FILE%.last}.bringing.${PAIR_HASH:0:12}" ]]; then bm_pair_tidy; fi
+    return 0
+}
 bm_space_ok() {
-    local P A S
+    local P A S TIDIED=0
+    bm_disk_full() { (( ($1 < SPACE_MIN_BYTES && $1 * 10 < $2) || $1 * 200 < $2 )); }   # FREE SIZE (a small stick: 2 GB is all of it)
     local -a W=("${DEST%/}")
     [[ "$SYNC_MODE" == bisync ]] && W+=("${SOURCE%/}")
     for P in "${W[@]}"; do
@@ -766,7 +861,15 @@ bm_space_ok() {
         while [[ ! -d "$P" && "$P" == /?* ]]; do P=$(dirname -- "$P"); done   # (not made yet: the disk it'll be on)
         read -r A S < <(df -B1 --output=avail,size -- "$P" 2>/dev/null | tail -n 1)
         [[ "$A" =~ ^[0-9]+$ && "$S" =~ ^[0-9]+$ ]] || continue
-        if (( (A < SPACE_MIN_BYTES && A * 10 < S) || A * 200 < S )); then      # (a small stick: 2 GB is all of it)
+        # (this sync's own old kept copies may be what fills it: they go first — the clean-up every run does)
+        if bm_disk_full "$A" "$S" && (( ! TIDIED )) && declare -F bm_kept_tidy_early >/dev/null; then
+            TIDIED=1; bm_kept_tidy_early
+            timeout 60 sync -f -- "$P" 2>/dev/null     # (btrfs shows the room only once it's written)
+            read -r A S < <(df -B1 --output=avail,size -- "$P" 2>/dev/null | tail -n 1)
+            [[ "$A" =~ ^[0-9]+$ && "$S" =~ ^[0-9]+$ ]] || continue
+            bm_disk_full "$A" "$S" || log_msg "Note: the disk of $P was almost full - clearing this sync's old kept copies made room"
+        fi
+        if bm_disk_full "$A" "$S"; then
             local FREE
             FREE=$(numfmt --to=iec "$A" 2>/dev/null || echo "$A bytes")
             log_msg "SKIPPED $SOURCE -> $DEST: the disk of $P is almost full ($FREE free) - free some space there"
@@ -1038,9 +1141,11 @@ sync_worker() {
                     rm -f "$NOW"; continue
                 fi
                 read -r MC_N MC_T < <(bm_side_share "$NOW" "$L" 2>"$NOW.names")
+                local NONE=1; [[ -s "$NOW" ]] && NONE=0
                 MC_NAMES=$(cat "$NOW.names" 2>/dev/null); rm -f "$NOW" "$NOW.names"
-                # (every file gone: that's "everything deleted on one side" — its own hold, with bring-back, follows)
-                (( MC_N > 0 && MC_N == MC_T )) && continue
+                # (no file left at all: that's "everything deleted on one side" — its own hold, with bring-back, follows.
+                # Every file CHANGED is held here: rclone's own stop only sees those changed since the last run)
+                (( NONE )) && continue
                 if (( MC_T >= MC_MIN && MC_N * 100 > MC_T * MC_PCT )); then
                     MC_SIDE="$S"; MC_I=$I; MC_SINCE=$(date -r "$L" '+%Y-%m-%d %H:%M' 2>/dev/null); return 0
                 fi
@@ -1310,23 +1415,13 @@ sync_worker() {
             }
             # a baseline settles files that differ on the two sides by keeping the newer one — the other one is kept
             # in a dated folder beside its side, never just overwritten (rclone 1.66+; older ones can't)
-            if rclone bisync --help 2>/dev/null | grep -q -- "--backup-dir1"; then
-                local KTAG KD1 KD2 KN JT KP1 KP2
-                # (this job's own dated folders — "<date>-<job>": two two-way jobs sharing a side never clear each
-                # other's (KI3); older ones without the job part are cleared by any job, as before)
-                JT=$(bm_jt)
-                KTAG="$(date +%Y-%m-%d_%H%M%S)-$JT"
-                KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
-                KP1="${KD1%/*}"; KP2="${KD2%/*}"
+            local KD1 KD2 KN KP1 KP2 KDAYS KLOW
+            if bm_pair_tidy; then
                 [[ -z "$KD1" && "$SOURCE" == /* ]] && log_msg "Note: what this run deletes or replaces in $SOURCE isn't kept - there's no place beside it on the same disk"
                 [[ -z "$KD2" && "$DEST" == /* ]] && log_msg "Note: what this run deletes or replaces in $DEST isn't kept - there's no place beside it on the same disk"
-                # (the job's days — 0: off for normal runs; a baseline rebuild still keeps the copy it settles, cleared
-                # at the next run. A side's disk with less than 10% free: nothing kept at all, earlier copies cleared)
-                local KDAYS="${KEEP_DAYS:-30}" KLOW=0
-                for KN in "$KD1" "$KD2"; do [[ "$KN" == /* ]] && bm_kept_low_space "$KN" && KLOW=1; done
-                if (( KLOW )) && [[ "$KEEP_LOW" == clear ]]; then
+                if (( KLOW )); then
                     log_msg "Note: a side's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
-                    KDAYS=0; KD1=""; KD2=""
+                    KD1=""; KD2=""
                 fi
                 for KN in "$KD1" "$KD2"; do   # (beside a local folder: private too)
                     [[ "$KN" == /*/.backupmanager-kept/*/* ]] && mkdir -p -m 700 "${KN%/*/*}" 2>/dev/null
@@ -1337,58 +1432,6 @@ sync_worker() {
                     [[ -n "$KD1" ]] && KEEPRUN+=(--backup-dir1 "$KD1")
                     [[ -n "$KD2" ]] && KEEPRUN+=(--backup-dir2 "$KD2")
                 fi
-                local CUT KR KB
-                CUT=$(date -d "$KDAYS days ago" +%Y-%m-%d 2>/dev/null)
-                # (and where .160 kept a local side's copies — with the job's state — until they're all gone)
-                for KR in "$KP1" "$KP2" "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path1" \
-                          "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path2"; do
-                    [[ -n "$CUT" && -n "$KR" && "$KR" == *kept* ]] || continue
-                    if [[ "$KR" == /* ]]; then
-                        [[ -d "$KR" && ! -L "$KR" ]] || continue
-                        for KN in "$KR"/????-??-??_??????*; do
-                            KB=$(basename -- "$KN")
-                            [[ "$KB" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-$JT)?$ ]] || continue
-                            [[ -d "$KN" && ! -L "$KN" && "${KB:0:10}" < "$CUT" ]] && rm -rf -- "$KN"
-                        done
-                    else
-                        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
-                            KN="${KN%/}"
-                            [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-$JT)?$ && "${KN:0:10}" < "$CUT" ]] && \
-                                rclone purge "$KR/$KN" >/dev/null 2>&1
-                        done
-                    fi
-                done
-                # (a side's disk is getting full: on that side the oldest go first, until there's room; the last 7 days stay)
-                if [[ "$KEEP_LOW" == room ]] && (( KDAYS > 7 )); then
-                    for KN in "$KP1" "$KP2"; do [[ "$KN" == /* ]] && bm_kept_make_room "$KN"; done
-                fi
-                # (and the folders "apply the deletion" / "bring them back" made inside each side — deleted-<date>,
-                # replaced-<date>: the same days, and cleared at once on a disk with less than 10% free; the owner,
-                # 2026-12-15)
-                local KS KC KD
-                for KS in "$SOURCE" "$DEST"; do
-                    KS="${KS%/}"
-                    [[ "$KS" == *: ]] && KR="${KS}.backupmanager-kept" || KR="$KS/.backupmanager-kept"
-                    KC="$CUT"
-                    [[ "$KR" == /* && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
-                    [[ -n "$KC" ]] || continue
-                    if [[ "$KR" == /* ]]; then
-                        # (root deletes only inside a root-only folder: a side that's yours is left as it is)
-                        if [[ $EUID -eq 0 ]]; then KD=$(bm_kept_root_ok "$KS" deleted-x) || continue; KR="$KD/.backupmanager-kept"; fi
-                        [[ -d "$KR" && ! -L "$KR" ]] || continue
-                        for KN in "$KR"/deleted-* "$KR"/replaced-*; do
-                            KB=$(basename -- "$KN")
-                            [[ "$KB" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ ]] || continue
-                            [[ -d "$KN" && ! -L "$KN" && "${BASH_REMATCH[2]}" < "$KC" ]] && rm -rf -- "$KN"
-                        done
-                    else
-                        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
-                            KN="${KN%/}"
-                            [[ "$KN" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ && "${BASH_REMATCH[2]}" < "$KC" ]] && \
-                                rclone purge "$KR/$KN" >/dev/null 2>&1
-                        done
-                    fi
-                done
             fi
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
@@ -1601,7 +1644,7 @@ sync_worker() {
             bm_keep_after copy
         else
             bm_kept_tidy "$(bm_kept_root "$DEST")"   # (before any hold: a held run clears old copies too)
-            local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0 NDF=0
+            local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0 NDF=0 NCP=0
             # (also when you approved something: what changed since you looked is counted again)
             {
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
@@ -1611,11 +1654,12 @@ sync_worker() {
                 @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
                 DRC=$?
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
+                NCP=$(grep -c "Skipped copy as --dry-run" "$DRY")
                 # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
                 grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
                 (( DRC != 0 )) && tail -n 20 -- "$DRY" > "$RUN_LOG.count"   # (rclone's own reason, for the log)
                 # (from 20 files on: how many are there now, and how many of those this run would replace. Not listed: only the number counts)
-                if (( DRC == 0 && (NDEL >= 20 || $(grep -c "Skipped copy as --dry-run" "$DRY") >= 20) )) && { (( MAX_PCT > 0 )) || [[ "$CHG_MODE" != off ]]; }; then
+                if (( DRC == 0 && (NDEL >= 20 || NCP >= 20) )) && { (( MAX_PCT > 0 )) || [[ "$CHG_MODE" != off ]]; }; then
                     local DL; DL=$(mktemp)
                     if rclone lsf -R --files-only "$DEST" --timeout=@@SLOW@@m "${SYNC_EXCL[@]}" > "$DL" 2>/dev/null; then
                         DT=$(grep -c '' "$DL")
@@ -1658,18 +1702,27 @@ sync_worker() {
                 bm_mostly_changed "$DCH" "$DT"
                 bm_keep_setup
                 log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
+                # (storage that can copy but not move — S3 and the like: putting a file in the kept folder is a copy + a
+                # delete there, and rclone counts that delete too: one for each replaced file, two for each deleted one.
+                # With the limit as it is, a run that only replaces files was stopped part-way. The count above decides)
+                local MDK=("${MD[@]}")
+                if (( ${#MD[@]} && ${#KEEPM[@]} )) && [[ "$DEST" != /* ]] && bm_remote_copies_only "${DEST%%:*}"; then
+                    MDK=(--max-delete $(( 2 * MD[1] + NCP )))
+                fi
+                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MDK[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
                 bm_keep_after sync "${MD[@]}"
             fi
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
+        # (rclone's own 7, a critical stop, isn't this script's "held for you to decide": a real-time sync tries it again)
+        [[ "$EXIT_CODE" == 7 && ! -e "$HOLD" ]] && EXIT_CODE=107
         if [[ -n "$COUNT_FILE" ]]; then
             # "files changed" plus, for two-way syncs, how many changes rclone found on each side
             local C1 C2
             C1=$(grep -oE "Path1: +[0-9]+ changes" "$RUN_LOG" | grep -oE "[0-9]+" | tail -n 1)
             C2=$(grep -oE "Path2: +[0-9]+ changes" "$RUN_LOG" | grep -oE "[0-9]+" | tail -n 1)
-            echo "$(grep -E "INFO +: .*: (Multi-thread )?(Copied|Deleted|Moved|Updated)" "$RUN_LOG" | grep -vc "backupmanager-kept") ${C1:-0} ${C2:-0}" >> "$COUNT_FILE"
+            echo "$(bm_changed_files "$RUN_LOG" | grep -c '') ${C1:-0} ${C2:-0}" >> "$COUNT_FILE"
         fi
         append_log_file "$RUN_LOG"
         # rclone's own words only (a failed file called max-delete-notes.txt mustn't look like the limit)

@@ -503,8 +503,8 @@ def test_hand_made_kept_folders_follow_the_rules(tmp_path):
     import re
     import time as _t
     sh = BM.SYNC_SCRIPT_TEMPLATE
-    start = sh.index("                local KS KC")
-    loop = sh[start:sh.index("\n                done\n            fi", start) + len("\n                done")]
+    start = sh.index("    local KS KC")
+    loop = sh[start:sh.index("\n    done\n    return 0\n}", start) + len("\n    done")]
     low = re.search(r"^bm_kept_low_space\(\) \{.*?^\}", sh, re.S | re.M).group(0)
     a, b = tmp_path / "a", tmp_path / "b"
     today = _t.strftime("%Y-%m-%d")

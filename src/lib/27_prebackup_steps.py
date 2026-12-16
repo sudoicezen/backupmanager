@@ -888,6 +888,19 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
     return True, "Scheduled checks are off.", script
 
 
+def newest_real_check(logs: list[Path]) -> int:
+    """Where the newest of these logs (oldest first) is that tells something: one that found the repository in use and
+    checked nothing doesn't undo what the check before it found. -1 = none."""
+    for i in range(len(logs) - 1, -1, -1):
+        try:
+            t = logs[i].read_text(errors="replace")
+        except OSError:
+            return i
+        if "RESULT: no problems found; in use, so not checked" not in t:
+            return i
+    return -1
+
+
 def last_check_result(kind: str, job: dict) -> str:
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
     try:
@@ -898,6 +911,10 @@ def last_check_result(kind: str, job: dict) -> str:
         return ""
     if not logs:
         return "never checked"
+    i = newest_real_check(logs)
+    if i < 0:
+        return "not checked yet (in use each time)"
+    logs = logs[:i + 1]
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(logs[-1].stat().st_mtime))
     try:
         t = logs[-1].read_text(errors="replace")

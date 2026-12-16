@@ -505,7 +505,7 @@ def month_runs(kind: str, job: dict, days: int = 31) -> tuple[int, int]:
         if "SKIPPED:" in tail and "Completed" not in tail:
             continue
         n += 1
-        if "finished with errors" in tail or "backup failed" in tail or "!!!" in tail:
+        if backup_log_verdict(tail) is False:      # (the script's own words — not a file's name that holds them)
             bad += 1
     return n, bad
 
@@ -1037,8 +1037,8 @@ def limit_alerts(state: dict) -> None:
                                limit_text([r]) + "\n\nThis is the limit you set in backupmanager (🛟 Recovery "
                                "Scorecard › 💾 When Do the Destinations Fill Up?). Backups keep running: raise the "
                                "limit, keep fewer old versions, or move a backup elsewhere.",
-                               ok=False, source="Storage limit")
-            if [e for e in errs or [] if not str(e).startswith("desktop:")]:
+                               ok=False, source="Storage limit", report=(rep := {}))
+            if not rep.get("sent") and [e for e in errs or [] if not str(e).startswith("desktop:")]:
                 continue        # (not sent — the network down after a boot: tried again tomorrow)
             told[r["place"]] = lv
         elif lv == 0 and r["pct"] < 85:

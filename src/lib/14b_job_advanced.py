@@ -188,10 +188,11 @@ def root_commands_text(cmds: list[str], markup: bool = False) -> str:
 ROOT_CMDS_REFUSED = "root would run a command you haven't agreed to yet"
 
 
-def sync_reminders(state: dict) -> list[str]:
+def sync_reminders(state: dict, tell=None) -> list[str]:
     """A real-time sync that waits for your answer runs again only when something changes: its reminder comes from the daily check.
-    (Scheduled ones say it themselves.) The syncs to name now; each counted as said."""
-    out = []
+    (Scheduled ones say it themselves.) The syncs to name now; counted as said once tell(them) got it to somebody (a
+    reminder that was due while the network was away came a whole period later)."""
+    out, asked = [], []
     for j in state.get("syncs") or []:
         if not isinstance(j, dict) or j.get("trigger") != "realtime" or j.get("paused") or not adv_value(j, "remind_days"):
             continue
@@ -199,6 +200,10 @@ def sync_reminders(state: dict) -> list[str]:
         for f in sorted(Path(sync_run_dirs(j)["status"]).glob(f"{j['id']}.asked.*")) if wait else []:
             with contextlib.suppress(OSError):
                 if time.time() - f.stat().st_mtime > adv_value(j, "remind_days") * 86400 - 3600:
-                    os.utime(f)
+                    asked.append(f)
                     out += [w for w in wait if w not in out]
+    if out and (tell is None or tell(out)):
+        for f in asked:
+            with contextlib.suppress(OSError):
+                os.utime(f)
     return out

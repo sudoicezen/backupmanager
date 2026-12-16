@@ -69,6 +69,7 @@ def _log_time(kind: str, job: dict, prefix: str) -> float | None:
         stem = f"{prefix}-{job_stem(kind, job)}"
         logs = sorted((q for q in Path(log_dir).glob(f"{stem}-*.log") if job_log_name_ok(stem, q.name)),
                       key=lambda q: q.stat().st_mtime)
+        logs = logs[:1 + newest_real_check(logs)]
         if not logs:
             return None
         t = logs[-1].read_text(errors="replace")
@@ -381,7 +382,8 @@ def ransom_report(state: dict) -> list[dict]:
                       ("backrest", state.get("backrest_jobs", []))):
         for j in lst:
             eng = j.get("engine", "borg") if kind == "engine" else "restic"
-            repos = [r["repo"] for r in restic_repos(j)] if kind != "backrest" else [j.get("uri") or j.get("repo", "")]
+            repos = [r["repo"] for r in restic_repos(j)] if kind != "backrest" else \
+                [d.get("uri") or d.get("repo", "") for d in br_dests(j) if not d.get("disabled")]     # (a merged plan has several)
             for r in repos:
                 g, why = ransom_assess(r, eng)
                 rows.append({"grade": g, "job": j.get("plan_id") or j["name"], "engine": eng, "kind": kind,

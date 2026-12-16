@@ -42,7 +42,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "309ff9f38e2d93757fc1742f249204ac9e11b98a60e3a76378a7d32e03ab8435", "requires": [], "view": "",
+                         "sha256": "4c4ac616c5662152539df65eceecda88ec9a3ac985087acf181fd0e4fe6f04e8", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -52,35 +52,35 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Recovery rehearsal", "file": "vmlab.py",
-              "sha256": "aa852f101a1ebf624a37cdf025fbae886e899239c5c89c128cbab6d16caa2486", "requires": [], "view": "",
+              "sha256": "07eec4d534667cec0c6d02f3b86a3c46b9dbdc529a016d73bd89debd72591284", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["rehearsal"],
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "914ee5fbfab6bf5b2a7cbc556ec9d00129c927b3da0cc9afd1a440878601db21", "requires": [],
+                  "sha256": "25e10706e00733e3bb47e13c2534a5d9ec6e6164c05a77144292f3c9be302a3c", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
                            "keep running without it — they're plain wg-quick configs."},
     "firewall": {"title": "Firewall", "file": "firewall.py",
-                 "sha256": "2f85eb7e8f0c8ffd01ed7ef05fe5e2f386909699c09e07cf5c1dcfea550cdbf5", "requires": [],
+                 "sha256": "563e94f144e65adb3cfbdb7ce01f347eb2186c29350f68339b97df092beaeb77", "requires": [],
                  "view": "", "kind": "namespace", "plugins": ["firewall"],
                  "about": "See which firewall is active and its rules, turn ufw on or off, allow or close ports — "
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "3fe1702df2657ea288e51602c4eaf4c0e370b619ef34b5b1959669c5bbb8d7ab", "requires": [],
+                "sha256": "d11b23500a4bb8fb7bb6197ae81224d6348a77f803807c4d912fad31f281cacb", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
     "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
-                       "sha256": "396f7849e0a3bc4048347b4c6e6665aeffbb3da199ed317e357bd02989add621", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "sha256": "212e49ecb15bdb88b6e41b3d86a8d17b0f86f25a2c46decbf9872f16843926fa", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
     "disktools": {"title": "Disk tools", "file": "disktools.py",
-                  "sha256": "3e251a58698f11a8f265281bf1662938199c06c4d6d6de6901e76dc35009a7f0", "requires": [],
+                  "sha256": "bdbf702f779cc9c778c207d14cef0d8ac785b50c738507d644399926da4cbaf3", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["disktools"],
                   "about": "Partitioning (guided layouts, partition tables, adding and deleting partitions), Wipe and "
                            "NUKE (zero a whole drive). Format, the terminal partition editor and the bootable USB stay "
@@ -91,7 +91,7 @@ MODULE_INDEX: dict[str, dict] = {
                      "about": "Live CPU, memory, disk, network and GPU use of your other computers over SSH, while its "
                               "page is open. Nothing is installed on them; nothing runs in the background."},
     "uptime": {"title": "Uptime monitor", "file": "uptime.py",
-               "sha256": "3ae05dd0fd0e6c09b324176e63238d1057bf49a25c5d2a6e44e1a51037e00b4e", "requires": [], "view": "",
+               "sha256": "cf0c59cb91853c279b8be96a8f6ffa08e75c40457438daaff60d33c6f56f897c", "requires": [], "view": "",
                "kind": "namespace", "plugins": ["uptime"],
                "about": "Checks containers, VMs, services, hosts and web pages every minute and alerts you when one "
                         "stays down; an optional status web page. Its timer runs this file from your computer — "
@@ -103,7 +103,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 9, "docker": 1, "podman": 1, "vmlab": 3, "wireguard": 6, "firewall": 1, "sharing": 3, "backrestimport": 7, "disktools": 4, "remotehealth": 1, "uptime": 1}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 10, "docker": 1, "podman": 1, "vmlab": 4, "wireguard": 7, "firewall": 2, "sharing": 4, "backrestimport": 8, "disktools": 5, "remotehealth": 1, "uptime": 2}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 

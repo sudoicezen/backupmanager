@@ -1,6 +1,6 @@
 # How backupmanager is tested
 
-Last updated for version 2026.12.15.3.
+Last updated for version 2026.12.16.1.
 
 A backup tool is only worth something if restores work, so most of the testing runs the real tools on real data.
 This page says what's tested, how often, what a dedicated test campaign found, and which release fixed each
@@ -27,8 +27,8 @@ Together that's about **15 minutes of test jobs per push**. GitHub's records for
 
 | Part | Count | Examples |
 | --- | --- | --- |
-| Screen and logic tests (`tests/test_screens.py`) | 281 test functions (several run once per page: 370+ cases) | every page and button; forms refuse bad input; alerts, repeat rules, outbox; the security guards below |
-| Real runs (`tests/test_real_runs.py`) | 31 | a restic backup restored and compared byte for byte; a sync with names like `[draft].txt`; a ZFS resume token from the other side refused; Immich-style Postgres restores; a tar archive with `Müller.jpg` found and restored |
+| Screen and logic tests (`tests/test_screens.py`) | 320 test functions (several run once per page: 370+ cases) | every page and button; forms refuse bad input; alerts, repeat rules, outbox; the security guards below |
+| Real runs (`tests/test_real_runs.py`) | 158 | a restic backup restored and compared byte for byte; a sync with names like `[draft].txt`; a ZFS resume token from the other side refused; Immich-style Postgres restores; a tar archive with `Müller.jpg` found and restored |
 | Root checks (`tools/root-checks.sh`) | 39 checks | replication on real ZFS (incremental, resume, bookmarks, protected history); Btrfs snapshots; root jobs never reading your home folder |
 | Immich check (`tools/immich-check.sh`) | 10 checks | the add-on's dump step and the app's own restore, against Immich's real Postgres image |
 | Job fingerprint (`tests/test_job_fingerprint.py`) | 1 | any change to the job files the app writes must come with a settings-format bump or a reason in the changelog |
@@ -40,6 +40,9 @@ throw-away home folder and can't touch the real system (sudo, systemctl, disks a
 
 `tools/distro-checks.sh` runs the app in throw-away virtual machines of the supported distributions (Ubuntu LTS,
 Debian, Fedora, Arch and others). It's run by hand before bigger releases, not on every push.
+
+The restore drill (2026-12-16): the standalone restore script was run whole on blank Fedora 44 and Ubuntu 24.04 machines, with 22 jobs of every shape (root's too),
+and every file was compared afterwards: see docs/REVIEW-2026-12-15.md. Run by hand when that script changes.
 
 ## The test campaign (December 2026)
 

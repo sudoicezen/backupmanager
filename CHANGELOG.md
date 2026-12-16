@@ -5,6 +5,52 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.16.1
+
+**Please update. This release fixes mistakes that could lose files or lock you out.** Every part of the program was read line by line
+and run, and then the fixes were read again. Three things to look at yourself:
+
+**1. Syncs and mounts on an SSH server (SFTP).** Opening one and saving it dropped the first `/` of its path: `nas:/srv/photos` became
+`nas:srv/photos`, a folder in your home there. If you edited one with a full path, look where it points. Other cloud services aren't affected.
+
+**2. Two-way syncs to an encrypted remote.** When the sync was first set up, a file that differed on the two sides could be missed, and the old copy
+replaced the newer one. The replaced copies are in `.backupmanager-kept` for the job's days.
+
+**3. Shares with a space in their name** (like `//nas/My Share`). Their disk was read as full, so files a sync deleted or replaced weren't kept.
+
+**Made easier**
+
+- ♻️ The restore script (`backupmanager-restore.sh`, for rebuilding a computer without this app) now looks at every job's folders before it turns the job on,
+  syncs too. Nothing missing: on. Files missing: it brings them back, a sync the other way round, or leaves the job paused. Tested whole on blank Fedora and
+  Ubuntu machines. **After updating, make a new config backup:** syncs that root runs on a timer weren't in the older ones.
+- 📁 A job with several folders skips one that's away (a drive that's unplugged) and backs up the others. You're told which, and again when
+  it's back. Until then no old backups are removed.
+- 🎛️ Notifications › Advanced: how often a warning that keeps coming back is said, whether "alerts off" still tells you that a job has stopped
+  running, and when a filling disk is worth a message.
+- 🪟 Two open windows no longer overwrite each other's changes. Esc closes every window. The pages work in a small terminal.
+
+**Could lose files**
+
+- SSH hardening's undo didn't work after a power cut.
+- The firewall's and SSH's automatic undo, for when a change locks you out: the firewall's loaded nothing and said it was done.
+- A two-way sync with one side emptied: three presses of Enter removed the good side too. It now asks for "I agree".
+- Merging two syncs dropped the other one's "keep deleted files" days.
+- "Bring the files back": another run of the same sync could delete good files meanwhile.
+- A wrong clock could delete each new restic backup as it was made. Kopia and Borg made a new, empty repository where the disk wasn't connected.
+- Clonezilla to a cloud: disconnected before the image was uploaded.
+- 🗄 Restore a database never worked since 2026.12.09.92.
+- SSH hardening tried a second time within two minutes was undone by the first try, while the app said "hardened"; on a full disk the server's SSH settings
+  were emptied.
+- Borg's "Prune now" could remove the good archives when one was dated ahead. "Merge all" could stop scheduled jobs.
+- Syncs that root runs on a timer were missing from config backups.
+
+**Said ✅ when it wasn't**
+
+- The first-backup guide with a folder left out; tar on a computer that isn't in English; the recovery rehearsal after a failed restore;
+  Kopia's check, which read its own cache; a check whose alert never arrived; "Test" for notifications with nothing set up.
+
+Existing jobs: their files are written again once, after you say yes (settings format 43). Everything found, and what's still open: docs/REVIEW-2026-12-15.md.
+
 ### 2026.12.15.3
 
 **Please update: two serious bugs with restic jobs.**

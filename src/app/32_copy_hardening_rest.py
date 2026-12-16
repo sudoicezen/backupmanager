@@ -678,6 +678,13 @@
         return next((r for r in reversed(getattr(self, "_running_jobs", [])) if r.get("title") == title and
                      r.get("job_key") == job_key), {})
 
+    def _queue_close(self, run: dict) -> None:
+        """Close a finished run's window — only when it's the one in front: dismiss() closes whatever is on top, which can be
+        another queue's window, its question, or a form somebody is typing in."""
+        m = run.get("modal")
+        if m is not None and m is self.screen:
+            m.dismiss(None)
+
     # (not exclusive: a second "back up now" cancelled the first queue, and its other jobs never ran, unsaid. Two on one
     # repository: the second one asks — _run_backup_with_progress)
     @work(group="restic-queue")
@@ -700,7 +707,7 @@
                     title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", script], dict(os.environ), BR_LOG_DIR,
                     br_unit_base(job), True, job_key=key)
             run = self._queue_run(title, key)
-            cancelled = bool(run.get("cancelled")) or rc == 130
+            cancelled = rc == 130      # (never from the list of runs: an older, cancelled one of the same name may be in it)
             name = job.get("plan_id") or job["name"]
             results.append(("⏹ " if cancelled else "✅ " if rc in (0, 3) else "❌ ") + name +
                            ("" if rc in (0, 3) or cancelled else f" (exit {rc})"))
@@ -709,9 +716,7 @@
                 break
             # close a finished window before the next job's opens (failed ones stay so you can read them)
             if n < len(queue) and rc in (0, 3):
-                m = run.get("modal")
-                if m is not None and m.is_attached:
-                    m.dismiss(None)
+                self._queue_close(run)
         self.refresh_all()
         if len(queue) > 1:
             self.set_status(f"💾 Done: {sum(1 for r in results if r.startswith('✅'))} of {len(queue)} job(s) backed up.")

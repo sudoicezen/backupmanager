@@ -250,7 +250,8 @@ def ufw_put_back(done: list[tuple[list[str], str]]) -> list[list[str]]:
     """The commands that add again what "ufw delete <action> …" took away, from [(command, its output)]."""
     back = []
     for cmd, out in done:
-        if cmd[:3] == ["ufw", "--force", "delete"] and len(cmd) > 4 and cmd[3] in UFW_ACTIONS and "Rule deleted" in out:
+        if cmd[:3] == ["ufw", "--force", "delete"] and len(cmd) > 4 and cmd[3] in UFW_ACTIONS and \
+                re.search(r"^Rules? (deleted|updated)", out, re.M):      # (ufw that's off says "Rules updated")
             back.append(["ufw"] + (["prepend"] if cmd[3] != "allow" else []) + cmd[3:])
     return back
 

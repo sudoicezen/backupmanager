@@ -126,6 +126,11 @@ def test_a_skipped_rule_is_a_failure_and_the_old_one_comes_back(monkeypatch):
                                                   ("prepend deny", (1, "ERROR: problem running"))])
     assert rc == 1 and ran[-1] == ["ufw", "prepend", "limit", "proto", "tcp", "from", "any", "to", "any", "port", "8080"]
     assert len(ran) == len(cmds) + 1
+    # (ufw that's off says "Rules updated" instead)
+    ran, (rc, _out) = _run_fw(monkeypatch, cmds, [("delete allow", (0, "Rules updated\nRules updated (v6)")),
+                                                  ("delete", (0, "Could not delete non-existent rule")),
+                                                  ("prepend deny", (1, "ERROR: problem running"))])
+    assert rc == 1 and ran[-1] == ["ufw", "allow", "proto", "tcp", "from", "any", "to", "any", "port", "8080"]
 
 
 def test_add_rule_form_runs_those_commands(monkeypatch):
@@ -336,6 +341,41 @@ async def test_a_cancelled_queue_stops_also_when_another_task_started(bm, monkey
         gates["a"].set()
     ran, texts = await _queues(bm, monkeypatch, body)
     assert ran == ["a"] and "⏹ a" in texts[0] and "⏭ c" in texts[0]
+
+
+async def test_a_queue_closes_only_its_own_window(bm):
+    """dismiss() closes what's on top: the first queue, going on to its next job, closed the second one's question."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.3)
+        mine, other = bm.BackupProgressModal("a", lambda: None), bm.BackupProgressModal("b", lambda: None)
+        app.push_screen(mine)
+        app.push_screen(other)
+        await pilot.pause(0.3)
+        app._queue_close({"modal": mine})
+        await pilot.pause(0.3)
+        assert app.screen is other and mine in app.screen_stack
+        app._queue_close({"modal": other})
+        await pilot.pause(0.3)
+        assert app.screen is mine
+        app._queue_close({})
+
+
+async def test_a_cancelled_run_always_ends_as_cancelled(bm, monkeypatch, tmp_path):
+    """Stopped, a program ends with 143, -15 or 1: a queue that couldn't find the run any more took that for a failure and went on."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.3)
+        job = asyncio.create_task(app._run_backup_with_progress(
+            "x", ["sh", "-c", "trap 'exit 7' TERM; while :; do sleep 0.1; done"], dict(os.environ), tmp_path, "x", False, detach=False))
+        for _ in range(50):
+            await pilot.pause(0.1)
+            if app.__dict__.get("_running_jobs") and app._running_jobs[-1]["proc"]:
+                break
+        await pilot.pause(0.5)
+        app._running_jobs[-1]["cancel"]()
+        rc, _out = await asyncio.wait_for(job, 60)
+        assert rc == 130
 
 
 # ------------------------------------------------------------------------------------------------ WireGuard

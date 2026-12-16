@@ -926,8 +926,8 @@
                         if old:
                             self._wg_peer_last(t, old)
                         print("    ✅ Installed, not started. " + (
-                              "The tunnel there goes on with its old key. To switch it to the new one: deploy again with "
-                              "'Start it there' ticked." if old else
+                              "The tunnel there goes on with its old key, until it or that computer is restarted: then it has "
+                              "the new key and can't connect. Before that, deploy again with 'Start it there' ticked." if old else
                               f"It counts once the tunnel is restarted there: sudo systemctl restart wg-quick@{iface}"))
                     elif rc == 0:
                         peer["deployed"] = who

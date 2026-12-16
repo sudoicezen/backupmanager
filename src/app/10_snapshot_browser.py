@@ -292,16 +292,14 @@
                                                           backup_logs_dir(engine), job["name"], restic=False,
                                                           job_key=f"{engine}:{job['name']}")
             run = self._queue_run(title, f"{engine}:{job['name']}")
-            cancelled = bool(run.get("cancelled")) or rc == 130
+            cancelled = rc == 130      # (never from the list of runs: an older, cancelled one of the same name may be in it)
             results.append(("⏹ " if cancelled else "✅ " if rc == 0 else "❌ ") + job["name"] +
                            ("" if rc == 0 or cancelled else f" (exit {rc})"))
             if cancelled:
                 results += [f"⏭ {j['name']} — skipped" for j in queue[n:]]
                 break
             if n < len(queue) and rc == 0:
-                m = run.get("modal")
-                if m is not None and m.is_attached:
-                    m.dismiss(None)
+                self._queue_close(run)
         self.refresh_engine_tables()
         if len(queue) > 1:
             self._show_text("💾 Backup results", "\n".join(results))

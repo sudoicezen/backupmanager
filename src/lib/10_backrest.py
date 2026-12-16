@@ -1800,6 +1800,7 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
         notes.append(f"✅ put back {dst}")
     state.setdefault(lst_key, []).append(entry)
     if kind == "sync":
+        entry.pop("script_path", None)      # (like a new one: a two-way sync starts afresh, never from what was true back then)
         ok, msg = apply_sync_job(state, entry)
         notes.append(("✅ " if ok else "⚠️ ") + (msg or "re-installed"))
     if any(f.get("root") for f in m.get("files", [])):

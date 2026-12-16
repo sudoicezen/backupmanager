@@ -111,7 +111,7 @@
         with self.suspend():
             print(f"\n>>> Clonezilla with image location {loc}\n")
             res = subprocess.run(["bash", "-c", "\n".join(lines)])
-            input("\nPress Enter to return to Backup Manager...")
+            press_enter()
         self.set_status("✅ Clonezilla session ended." if res.returncode == 0 else
                         "⚠️ The image is NOT fully uploaded yet — it's still in /home/partimag; don't shut down before it's done."
                         if res.returncode == 75 else f"⚠️ Clonezilla exited with {res.returncode}.")
@@ -344,7 +344,7 @@
                 print(f"\n>>> {cmd}\n")
                 res = subprocess.run(["bash", "-o", "pipefail", "-c", cmd])
                 print("\n✅ Sent." if res.returncode == 0 else f"\n❌ Failed (exit {res.returncode}).")
-                input("\nPress Enter to return to Backup Manager...")
+                press_enter()
             self.set_status(f"✅ Sent {snap_id} to {dest}" if res.returncode == 0 else "❌ Snapshot send failed.")
 
         self.push_screen(FormModal(f"📤 Send {snap_id}", [

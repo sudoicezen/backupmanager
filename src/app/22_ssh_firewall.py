@@ -138,12 +138,26 @@
             ssh_base_args(h, batch=True) + [self._scp_target(h)]
         return _run_quiet(base + ["--", cmd], timeout=timeout)
 
+    def _scp_lost(self) -> list[dict]:
+        return [e for e in self.state.get("scp_history", []) if e.get("result") == "⏳" and
+                e.get("id") not in getattr(self, "scp_active", {}) and
+                not (proc_still(e.get("proc")) or proc_still(e.get("app_proc")))]
+
     def refresh_scp_page(self) -> None:
         try:
             t = self.query_one("#scp-table", DataTable)
         except Exception:
             return
         t.clear()
+        # (a copy from a window that was closed: nobody is left to write down how it ended. Read again first: another window
+        # may have written it meanwhile)
+        if self._scp_lost():
+            take_in_settings(self.state)
+            lost = self._scp_lost()
+            for e in lost:
+                e["result"] = "❔ the app was closed"
+            if lost:
+                save_state(self.state)
         self.scp_rows = list(reversed(self.state.get("scp_history", [])))
         for e in self.scp_rows:
             t.add_row(time.strftime("%m-%d %H:%M", time.localtime(e.get("when", 0))),
@@ -477,7 +491,21 @@
         if e.get("id") in getattr(self, "scp_active", {}):
             return [("📈 Show its progress", lambda: self._scp_show(e["id"])),
                     ("⏹ Cancel this transfer…", lambda: self._scp_cancel(e["id"]))]
+        if e.get("result") == "⏳" and proc_still(e.get("proc")):      # (started by a window that was closed, or another one)
+            return [("⏹ Stop this transfer…", lambda: self._scp_stop_other(e))]
         return [("🔁 Run it again", lambda: self._handle_scp_button("btn-scp-again"))]
+
+    def _scp_stop_other(self, e: dict) -> None:
+        def stop() -> None:
+            if proc_still(e.get("proc")):      # (still that very scp: its number could be another program's by now)
+                with contextlib.suppress(OSError):
+                    os.kill(int(e["proc"][0]), signal.SIGTERM)
+            e["result"] = "⏹"
+            save_state(self.state)
+            self.refresh_scp_page()
+        self._confirm("⏹ Stop the transfer?", f"{e['src']} → {e['dst']} ({e['host_label']}) was started by another "
+                      "backupmanager window, or by one that was closed. It stops now; whatever was already copied stays.",
+                      "Stop Transfer", stop, "warning")
 
     def _scp_cleanup_partial(self, h: dict, direction: str, target: str, name: str) -> None:
         where = target if direction == "down" else f"{self._scp_target(h)}:{target}"
@@ -521,7 +549,8 @@
         target = os.path.join(dst, name) if direction == "down" else f"{dst.rstrip('/')}/{name}"
         hist = self.state.setdefault("scp_history", [])
         entry = {"when": time.time(), "dir": direction, "target": t, "host_label": h.get("alias") or h["host"],
-                 "src": src, "dst": dst, "opts": o, "result": "⏳", "id": f"{time.time():.6f}"}
+                 "src": src, "dst": dst, "opts": o, "result": "⏳", "id": f"{time.time():.6f}",
+                 "app_proc": proc_stamp(os.getpid())}
         hist.append(entry)
         del hist[:-30]
         save_state(self.state)
@@ -558,14 +587,28 @@
             if run["cancelled"]:            # cancelled while measuring
                 self.scp_active.pop(entry["id"], None)
                 entry["result"] = "⏹"
+                save_state(self.state)
                 self.call_from_thread(self.refresh_scp_page)
                 self.call_from_thread(modal.finish, False, "⏹ Cancelled before anything was copied.")
                 return
+            # (its messages go to a file: a pipe nobody reads until the end is full after some 600 "Permission denied" lines,
+            # and scp then waited for ever)
+            said = tempfile.TemporaryFile()
             try:
-                run["proc"] = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            except FileNotFoundError:
-                self.call_from_thread(modal.finish, False, "scp isn't installed.")
+                run["proc"] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=said)
+            except OSError as e:
+                said.close()
+                self.scp_active.pop(entry["id"], None)
+                entry["result"] = "❌"
+                save_state(self.state)
+                self.call_from_thread(self.refresh_scp_page)
+                self.call_from_thread(modal.finish, False, "scp isn't installed." if isinstance(e, FileNotFoundError)
+                                      else f"scp couldn't be started: {e.strerror or e}")
                 return
+            entry["proc"] = proc_stamp(run["proc"].pid)
+            save_state(self.state)
+            if run["cancelled"]:      # (pressed in the moment it started)
+                run["proc"].terminate()
             last = 0
             while run["proc"].poll() is None:
                 time.sleep(1.5 if direction == "down" else 3)
@@ -585,7 +628,9 @@
                 if done != last or total:
                     self.call_from_thread(show, pct, status)
                 last = done
-            err = (run["proc"].stderr.read() or "").strip()
+            with said:
+                said.seek(max(0, said.seek(0, os.SEEK_END) - 4000))
+                err = said.read().decode("utf-8", "replace").strip()
             rc = run["proc"].returncode
             el = time.time() - started
             ok = rc == 0 and not run["cancelled"]

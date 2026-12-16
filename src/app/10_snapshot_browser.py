@@ -275,7 +275,7 @@
         self.push_screen(JobChecklistModal(f"💾 Back up now — which {BACKUP_ENGINES[engine]['label']} jobs?",
                                            items, pre), chosen)
 
-    @work(group="engine-queue", exclusive=True)
+    @work(group="engine-queue")      # (not exclusive, like _run_restic_queue)
     async def _run_engine_queue(self, engine: str, queue: list[dict]) -> None:
         results = []
         for n, job in enumerate(queue, 1):
@@ -291,15 +291,15 @@
             rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
                                                           backup_logs_dir(engine), job["name"], restic=False,
                                                           job_key=f"{engine}:{job['name']}")
-            runs = getattr(self, "_running_jobs", [])
-            cancelled = bool(runs and runs[-1].get("title") == title and runs[-1].get("cancelled"))
+            run = self._queue_run(title, f"{engine}:{job['name']}")
+            cancelled = bool(run.get("cancelled")) or rc == 130
             results.append(("⏹ " if cancelled else "✅ " if rc == 0 else "❌ ") + job["name"] +
                            ("" if rc == 0 or cancelled else f" (exit {rc})"))
             if cancelled:
                 results += [f"⏭ {j['name']} — skipped" for j in queue[n:]]
                 break
-            if n < len(queue) and runs and runs[-1].get("title") == title and rc == 0:
-                m = runs[-1].get("modal")
+            if n < len(queue) and rc == 0:
+                m = run.get("modal")
                 if m is not None and m.is_attached:
                     m.dismiss(None)
         self.refresh_engine_tables()

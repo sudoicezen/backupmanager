@@ -500,7 +500,7 @@
             res = subprocess.run([str(script), "--restore", rid, target],
                                  env={**os.environ, "REPO_INDEX": str(repo_index)})
             print("\n✅ Restore finished." if res.returncode == 0 else f"\n❌ Restore exited with code {res.returncode}.")
-            input("\nPress Enter to return to Backup Manager...")
+            press_enter()
         self.set_status(f"✅ Restored into {target}" if res.returncode == 0 else f"❌ Restore failed ({res.returncode}).")
 
     # --- Discovery of existing backups ---

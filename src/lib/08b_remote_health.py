@@ -95,6 +95,8 @@ def fetch_health(h: dict | None) -> dict:
         return {"error": str(e)}
     if h is not None and res.returncode == 255:
         err = res.stderr.lower()
+        if ssh_key_changed(err):      # (its warning has the word "password" in it)
+            return {"error": "⚠️ its host key changed — reinstalled? If not, look at it before you log in"}
         return {"error": "needs a key login (password hosts can't be polled)"
                 if ("permission denied" in err or "password" in err or "publickey" in err) else "unreachable"}
     data = parse_health(res.stdout)

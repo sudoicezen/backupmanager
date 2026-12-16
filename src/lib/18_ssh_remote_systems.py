@@ -564,6 +564,28 @@ def remote_status_text(info: dict | None) -> str:
     return f"{v} ✅{login}"
 
 
+def press_enter(text: str = "\nPress Enter to return to Backup Manager...") -> None:
+    """Wait for Enter in the terminal. Ctrl+D counts as Enter (it ended the whole app, before the result was saved)."""
+    try:
+        input(text)
+    except EOFError:
+        print()
+
+
+def proc_stamp(pid: int) -> list:
+    """[pid, when it started]: a pid alone is given to another program later. [] = it's gone."""
+    try:
+        f = Path(f"/proc/{int(pid)}/stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+        return [] if f[0] in ("Z", "X") else [int(pid), int(f[19])]
+    except (OSError, ValueError, IndexError):
+        return []
+
+
+def proc_still(stamp: list | None) -> bool:
+    """Is the program from proc_stamp still running?"""
+    return bool(stamp) and proc_stamp(stamp[0]) == list(stamp)
+
+
 def ssh_key_changed(err: str) -> bool:
     return "identification has changed" in (err or "").lower()
 
@@ -887,6 +909,31 @@ def build_sshd_dropin(opts: dict, me_user: str, me_ip: str) -> tuple[str, list[s
             "Match all",
         ]
     return "\n".join(lines) + "\n", notes
+
+
+def sshd_dropin_lost(old: list[str], new: str) -> list[str]:
+    """What the hardening file on the host says now that the new one leaves out or says otherwise (it's replaced as a
+    whole), in plain words."""
+    def read(lines: list[str]) -> dict:
+        out, where = {}, ""
+        for ln in lines:
+            w = ln.split("#", 1)[0].split(None, 1)
+            if not w:
+                continue
+            if w[0].lower() == "match":
+                where = "" if w[-1].strip().lower() == "all" else w[-1].strip()
+            else:
+                out.setdefault((where, w[0].lower()), (w[0], w[1].strip() if len(w) > 1 else ""))      # (sshd: the first one counts)
+        return out
+    was, will = read(old), read(new.splitlines())
+    said = []
+    for (where, key), (name, val) in was.items():
+        new_val = will.get((where, key), ("", None))[1]
+        if new_val == val:
+            continue
+        said.append(f"{name} {val}"[:300] + (f" (for {where})" if where else "") +
+                    (" — goes: the host's own setting counts again" if new_val is None else f"  →  {new_val[:300]}"))
+    return said
 
 
 def password_exception_checks(opts: dict, user: str) -> list[str]:

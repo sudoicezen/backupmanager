@@ -420,7 +420,8 @@ def test_find_patterns_with_a_folder_or_brackets(tmp_path):
     put(tmp_path / "src" / "song [live].mp3")
     put(tmp_path / "src" / "a\\b")
     r("backup", tmp_path / "src")
-    for pat, name in (("Documents/taxes*", "taxes-2024.pdf"), ("Song [live].mp3", "song [live].mp3"), ("a\\b", "a\\b")):
+    for pat, name in (("Documents/taxes*", "taxes-2024.pdf"), ("Song [live].mp3", "song [live].mp3"), ("a\\b", "a\\b"),
+                      (str(tmp_path / "src" / "Documents" / "taxes-2024.pdf"), "taxes-2024.pdf")):       # (a full path, too)
         found, err = BM.search_backup(r.ctx, pat)
         assert [os.path.basename(m["path"]) for m in found] == [name], (pat, err)
 
@@ -439,6 +440,14 @@ async def test_find_in_the_browser_takes_brackets_as_typed(bm, monkeypatch, tmp_
         m.find_dialog()
         got["forms"].pop()[1]({"pat": "song [live].mp3", "icase": True})
         await settle(pilot, lambda: got["forms"])          # (the list of matches)
+        # a search that stopped half-way says so beside what it found
+        said = []
+        monkeypatch.setattr(m, "status", said.append)
+        hit = [{"snapshot": m.snap["id"], "matches": [{"path": "/a"}]}]
+        m._find_done(hit, "Fatal: connection [lost]")
+        assert "Found 1" in said[-1] and "Not everything" in said[-1]
+        m._find_done(hit, "")
+        assert said[-1] == "Found 1 match(es)."
 
 
 # --- 10: a password file an encrypted tar job uses too ---

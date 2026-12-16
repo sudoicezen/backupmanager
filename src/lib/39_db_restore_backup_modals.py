@@ -615,7 +615,8 @@ class SnapshotBrowserModal(ModalScreen[None]):
         if not items:
             self.status("Nothing found." if not err else "❌ " + (err.strip().splitlines() or ["search failed"])[-1][:160])
             return
-        self.status(f"Found {len(items)} match(es).")
+        why = escape_markup((err.strip().splitlines() or [""])[-1][:160])
+        self.status(f"Found {len(items)} match(es)." + (f"  ⚠️ Not everything could be searched: [dim]{why}[/dim]" if err else ""))
 
         def chosen(v: str | None) -> None:
             if not v:

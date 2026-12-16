@@ -347,7 +347,8 @@ def find_pattern(text: str, restic: bool = False, part: bool = True) -> str:
     text = text.strip()
     if not any(ch in text for ch in "*?"):
         name = restic_literal(text) if restic else text.replace("[", "[[]")
-        return f"*{name}*" if part else name
+        # (a full path, as copied from a file manager: restic's * never stands for the first /, so one in front found nothing)
+        return (f"{name}*" if restic and name.startswith("/") else f"*{name}*") if part else name
     return text if restic or "/" not in text or text.startswith(("/", "*")) else "*/" + text
 
 

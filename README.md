@@ -338,6 +338,36 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.15.3
+
+**Please update: two serious bugs with restic jobs.**
+
+**1. A restic job saved from its form was named "Yearly"**, whatever you typed (since 2026.12.10.138). A second job
+replaced the first one, and editing a job made a second one next to it. **If you have a job called "Yearly" (or "the Last
+N"):** open 🛟 Backups › Restic and check which folders it backs up. Jobs it replaced no longer run: add them again, with
+their old repository and password (the password is kept as `Yearly.pass.old-<date>` in
+`~/.config/backupmanager/restic-secrets`, and the backups themselves aren't touched). Jobs made with the first-backup
+guide, and Borg, Kopia, tar and Backrest jobs, were never affected.
+
+**2. A restic job with every "keep" number at 0 could lose all its backups.** With 0 for daily, weekly,
+monthly and yearly there is no rule for what to keep. restic then keeps everything, and so did this app — until
+2026.12.10.195. Since then one run removed **every** backup of that job and reported success. Now nothing is removed, the
+log says why, and the form asks for at least one number (or -1 to keep them all). Jobs with any number above 0 were
+never affected. At its first start this version asks to write your job files again: say yes, that brings the fix to them.
+
+**Also fixed**
+- **Updating while a backup was running** could break that run without an alert: scripts are now swapped in whole.
+- **Real-time syncs** no longer miss a file saved during a long first run, or while ▶ Sync now was running.
+- **Two-way syncs:** a folder that couldn't be listed for a moment was taken for an empty one, so an older copy could
+  win over a newer file. Now nothing is changed, and the next run tries again.
+- **tar backups to a slow server** get 30 minutes for its answer too, instead of being sent again and again.
+- Restore drills wait for a repository that's in use instead of reporting a failed restore. A first backup that takes
+  days is no longer "overdue" while it runs.
+- Merging a converted Backrest plan into another job keeps its own rules for what to keep.
+- One job file that can't be written no longer stops the others from being rewritten; Proxmox Backup Server jobs are
+  rewritten too.
+- Add-on **WireGuard**: setting a host up again through its own tunnel no longer cuts it off.
+
 ### 2026.12.15.2
 
 **A safety release: please update.** The whole app was reviewed several times over; this fixes what was found. Some of
@@ -442,21 +472,6 @@ up?" starts with "What kind of thing?":
   that only answers to sudo is said up front; and a backup that couldn't read everything ends with ⚠️, not ✅.
 - Kopia or tar picked in step 1 and a backup that must leave folders out by full path: you're asked to use restic
   for it, never switched silently.
-
-### 2026.12.10.252
-
-**Syncs show their progress like backups.**
-- A running sync is listed under 🏠 Home › **⚡ Running now** (and in the top bar's ⏳ count) — started by its timer,
-  by ▶ Sync now, or from another window — with its percent, and **📈 Show Progress** opens its live window: how much is
-  copied, the speed, the time left, and the files it's on as it goes. ⏹ Stop works there too (rclone is stopped the
-  safe way first).
-- The numbers come from rclone itself while it runs (a sync's log is written when it ends). Two kinds can't report
-  them, and say so instead of a bar: **rsync** syncs (rsync tells nothing while it runs; its log lists every file at
-  the end) and syncs you chose to run **as root** (root's live numbers stay root's).
-- From the review, before release: ⏹ Stop on a sync started here now stops **everything** it started — each
-  destination runs on its own inside the script, and stopping only the script left them going (tested for real with
-  two destinations); a sync's numbers are matched by its exact source and destination (two syncs from one folder never
-  swap numbers — or a Stop); pressing ▶ twice keeps the first run listed; a root sync is stopped through sudo.
 <!-- recent-changes:end -->
 
 ## License

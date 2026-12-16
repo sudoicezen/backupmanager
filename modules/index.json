@@ -1,6 +1,6 @@
 {
  "format": 1,
- "core": "2026.12.15.2",
+ "core": "2026.12.15.3",
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
@@ -76,7 +76,7 @@
    "id": "wireguard",
    "version": 6,
    "sha256": "914ee5fbfab6bf5b2a7cbc556ec9d00129c927b3da0cc9afd1a440878601db21",
-   "core_min": "2026.12.15.2",
+   "core_min": "2026.12.15.3",
    "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused — the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed); every older key of that host goes once the new one works. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed; when the connection is lost, the host is asked which key it uses, never guessed); every older key of that host goes once the new one works. Setting a host up again through its own tunnel no longer cuts it off: what was installed is still there to be asked for after the connection is lost."
   }
  }

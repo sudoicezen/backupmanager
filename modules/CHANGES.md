@@ -75,7 +75,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
-- **6** (not released yet) — setting a host up again through its own tunnel no longer cuts it off: what was installed is
+- **6** (2026-12-15) — setting a host up again through its own tunnel no longer cuts it off: what was installed is
   still there to be asked for after the connection is lost.
 - **5** (2026-12-15) — when a deploy's connection is lost, the host is asked which key it installed;
   without an answer its address stays with the key that worked.

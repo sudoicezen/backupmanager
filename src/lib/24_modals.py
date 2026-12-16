@@ -653,7 +653,8 @@ class ResticJobModal(ModalScreen[dict | None]):
         # (a typo must never quietly reset the others to defaults — the next run would delete what they kept)
         vals = {}
         extra = [("r-hourly", "Hourly", "0"), ("r-last", "the Last N", "0")] if self.query("#r-hourly") else []
-        for fid, name, dflt in (("r-daily", "Daily", "7"), ("r-weekly", "Weekly", "4"), ("r-monthly", "Monthly", "6"),
+        # ("what", never "name": that's the job's, saved below — every job came out called "Yearly")
+        for fid, what, dflt in (("r-daily", "Daily", "7"), ("r-weekly", "Weekly", "4"), ("r-monthly", "Monthly", "6"),
                                 ("r-yearly", "Yearly", "0"), *extra):
             raw = self.query_one(f"#{fid}", Input).value.strip() or dflt
             try:
@@ -661,7 +662,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             except ValueError:
                 vals[fid] = None
             if vals[fid] is None or vals[fid] < -1:
-                self.app.notify(f"Keep {name}: a whole number (0 = none, -1 = keep all) — nothing was saved.",
+                self.app.notify(f"Keep {what}: a whole number (0 = none, -1 = keep all) — nothing was saved.",
                                 severity="error", timeout=10)
                 return
         keep_daily, keep_weekly, keep_monthly, keep_yearly = (vals["r-daily"], vals["r-weekly"], vals["r-monthly"],

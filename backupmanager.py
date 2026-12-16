@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.15.2"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.15.3"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -21353,7 +21353,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "d9e8525771d4f25d3f95e18e0aa50ab97dbe6db7efaa4ea0a6ab674312553b6d", "requires": [],
+                  "sha256": "914ee5fbfab6bf5b2a7cbc556ec9d00129c927b3da0cc9afd1a440878601db21", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -21399,7 +21399,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 8, "docker": 1, "podman": 1, "vmlab": 3, "wireguard": 5, "firewall": 1, "sharing": 3, "backrestimport": 6, "disktools": 3, "remotehealth": 1, "uptime": 1}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 8, "docker": 1, "podman": 1, "vmlab": 3, "wireguard": 6, "firewall": 1, "sharing": 3, "backrestimport": 6, "disktools": 3, "remotehealth": 1, "uptime": 1}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 
@@ -22840,7 +22840,8 @@ class ResticJobModal(ModalScreen[dict | None]):
         # (a typo must never quietly reset the others to defaults — the next run would delete what they kept)
         vals = {}
         extra = [("r-hourly", "Hourly", "0"), ("r-last", "the Last N", "0")] if self.query("#r-hourly") else []
-        for fid, name, dflt in (("r-daily", "Daily", "7"), ("r-weekly", "Weekly", "4"), ("r-monthly", "Monthly", "6"),
+        # ("what", never "name": that's the job's, saved below — every job came out called "Yearly")
+        for fid, what, dflt in (("r-daily", "Daily", "7"), ("r-weekly", "Weekly", "4"), ("r-monthly", "Monthly", "6"),
                                 ("r-yearly", "Yearly", "0"), *extra):
             raw = self.query_one(f"#{fid}", Input).value.strip() or dflt
             try:
@@ -22848,7 +22849,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             except ValueError:
                 vals[fid] = None
             if vals[fid] is None or vals[fid] < -1:
-                self.app.notify(f"Keep {name}: a whole number (0 = none, -1 = keep all) — nothing was saved.",
+                self.app.notify(f"Keep {what}: a whole number (0 = none, -1 = keep all) — nothing was saved.",
                                 severity="error", timeout=10)
                 return
         keep_daily, keep_weekly, keep_monthly, keep_yearly = (vals["r-daily"], vals["r-weekly"], vals["r-monthly"],
@@ -26049,7 +26050,8 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         # (a first copy that takes days isn't overdue while it runs — only if its script is really alive)
         running = script_running_since(str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh") if kind == "backrest" else
                                        str(backup_script_path(kind, j["name"]))) if stale else None
-        stale = stale and running is None
+        # (a week at most: past that it may be stuck, and this is the only thing that would say so)
+        stale = stale and (running is None or now - running > 7 * 86400)
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,

@@ -475,7 +475,8 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         # (a first copy that takes days isn't overdue while it runs — only if its script is really alive)
         running = script_running_since(str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh") if kind == "backrest" else
                                        str(backup_script_path(kind, j["name"]))) if stale else None
-        stale = stale and running is None
+        # (a week at most: past that it may be stuck, and this is the only thing that would say so)
+        stale = stale and (running is None or now - running > 7 * 86400)
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,

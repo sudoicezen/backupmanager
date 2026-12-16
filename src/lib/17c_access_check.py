@@ -62,12 +62,13 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
     res = {"uid": os.getuid(), "gids": list(os.getgroups()), "items": [], "path": [], "missing": [], "timeout": [],
            "how": how, "error": ""}
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        # (errors=: a name that isn't UTF-8 — an old disk's caf\xe9.txt — ended the whole app)
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                            timeout=ACCESS_SCAN_SECS * max(1, len(args)) + 60)
         out = p.stdout
         if p.returncode != 0 and not out.startswith("@ID") and cmd[0] == "systemd-run":
             # (no user session bus — over ssh without linger): as this app, said so
-            p = subprocess.run(cmd[cmd.index("bash"):], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            p = subprocess.run(cmd[cmd.index("bash"):], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                                timeout=ACCESS_SCAN_SECS * max(1, len(args)) + 60)
             out, res["how"] = p.stdout, "as this app runs (your background services couldn't be reached)"
     except (OSError, subprocess.TimeoutExpired) as e:

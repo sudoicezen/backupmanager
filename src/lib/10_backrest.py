@@ -358,6 +358,8 @@ def br_script(job: dict) -> str:
         d_paths = " ".join(q(x) for x in ([x for x in live if x not in inside] if d_real else d.get("paths") or []))
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
+        if any(int(v) for v in (d.get("retention") or {}).values()):
+            keep += " --keep-tag bm-held"      # (never as the only rule: restic then removes every snapshot without it)
         cases.append(f"""    {i}) export RESTIC_REPOSITORY={br_repo_bash(d)}
        unset RCLONE_CONFIG
        [ -n "${{BM_ENV_SET:-}}" ] && unset $BM_ENV_SET   # the last destination's login settings don't carry over
@@ -426,6 +428,7 @@ def br_script(job: dict) -> str:
                       'fi')
         view_end = ('\nif [[ -n "${BM_VIEW_TAG:-}" ]]; then bm_view_end\n'
                     '    if [[ -n "${_BM_VIEW_PREV:-}" ]]; then trap -- "$_BM_VIEW_PREV" EXIT; else trap - EXIT; fi\nfi')
+    jobhash = hashlib.sha256(str(job['name']).encode()).hexdigest()[:12]
     view_inner = ""   # (from a snapshot: --inner starts inside the run's one view — its mounts come along)
     return f"""#!/usr/bin/env bash
 # backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
@@ -608,18 +611,54 @@ for D in $(seq 0 $((NDEST - 1))); do
     # (skipped, or not there at the place its container path stands for: the snapshot is made without it, and the old ones hold
     # its last good copy)
     if [ "$REAL" != 1 ]; then for S in "${{KNOWN[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
+    AWAY=("${{GONE[@]}}"); MEANT=()
     # (empty now, with files at an earlier run, while others still have theirs: a drive that isn't mounted looks just like that)
     HADNOTE=""
     if [ "$SRC_EMPTY" != 1 ]; then for S in "${{KNOWN[@]}}"; do
         [ -d "$S" ] || continue
-        HN="{BR_CACHE_DIR}/.had-files-{hashlib.sha256(str(job['name']).encode()).hexdigest()[:12]}-$(printf '%s' "$S" | md5sum | cut -c1-12)"
-        if [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then : > "$HN" 2>/dev/null
-        elif [ -e "$HN" ]; then GONE+=("$S (empty now, it had files before)"); HADNOTE="$HADNOTE $HN"; fi
+        HN="{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$S" | md5sum | cut -c1-12)"
+        if [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then {{ : > "$HN" && touch -d "@$BM_T0" "$HN"; }} 2>/dev/null
+        elif [ -e "$HN" ]; then GONE+=("$S (empty now, it had files before)"); AWAY+=("$S"); HADNOTE="$HADNOTE $HN"
+        else MEANT+=("$S"); fi      # (its note was taken away: meant to be empty)
     done; fi
+    # (away or empty: since when is noted, for this destination. Back: is a file missing that the snapshot from before holds? Then
+    # that one is marked to be kept for 30 days — the newest ones are all without it, and this very clean-up would remove it)
+    BACK_HOLD=0; BM_RF=("${{FLAGS[@]}}"); BM_HOSTF=(--host "$HOST")
+    SINCE_F="{BR_CACHE_DIR}/.hold-since-{jobhash}-$(repo_show | md5sum | cut -c1-12)"; HELD_F="${{SINCE_F/hold-since/held}}"
+    [ "$SRC_EMPTY" = 1 ] && AWAY+=("${{EMPTYCHK[@]}}")
+    if [ ${{#KEEP[@]}} -eq 0 ] || [ -z "$FIRST_TAG" ]; then rm -f -- "$SINCE_F"      # (nothing is ever thinned)
+    elif [ ${{#AWAY[@]}} -gt 0 ]; then
+        for S in "${{AWAY[@]}}"; do
+            bm_since_add "$SINCE_F" "$(stat -c %Y -- "{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$S" | md5sum | cut -c1-12)" 2>/dev/null)" "$S"
+        done
+    elif [ -f "$SINCE_F" ]; then
+        BACKF=(); for S in "${{KNOWN[@]}}" "${{PATHS[@]}}"; do [[ " ${{MEANT[*]}} " == *" $S "* ]] || BACKF+=("$S"); done
+        BLINES=$(bm_since_lines "$SINCE_F" "${{BACKF[@]}}")
+        if [ -n "$BLINES" ]; then
+            BM_BACK_ALL=""; [ "$REAL" = 1 ] || BM_BACK_ALL=1
+            bm_back_hold "$FIRST_TAG" 30 <<<"$BLINES"; BACK_HOLD=$?
+        fi
+        if [ $BACK_HOLD = 2 ]; then
+            echo "      ⚠️ a folder that was away or empty is back, and the snapshot from before couldn't be looked at or marked to keep: old snapshots were NOT thinned, the next run tries again" | tee -a "$RES"; RES_RC=3
+        else
+            rm -f -- "$SINCE_F"
+        fi
+        if [ $BACK_HOLD = 1 ]; then
+            : > "$HELD_F"
+            echo "      ⚠️ a folder that was away or empty is back, but $([ "$BACK_N" -gt 0 ] && echo "$BACK_N file(s) from before are missing" || echo "it couldn't be compared with the snapshot from before"). That snapshot ($BACK_IDS) is kept for 30 days; get files back from it while it's there" | tee -a "$RES"; RES_RC=3
+        fi
+    fi
+    if [ -f "$HELD_F" ]; then      # (kept long enough: cleaned up like the others again)
+        read -r HN HL <<<"$(bm_release_held "$FIRST_TAG" due)"
+        [ "${{HL:-1}}" = 0 ] && rm -f -- "$HELD_F"
+        [ "${{HN:-0}}" -gt 0 ] && echo "    $HN snapshot(s) kept since files went missing are cleaned up like the others again"
+    fi
     if [ ${{#GONE[@]}} -gt 0 ]; then
         echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. Old snapshots were NOT thinned: they hold its last good copy${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
     elif [ "$SRC_EMPTY" = 1 ]; then
         echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
+    elif [ "$BACK_HOLD" != 0 ]; then
+        echo "Retention: not this run (see above)."
     elif [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
         echo "--- retention: ${{KEEP[*]}} ---"
         ODD=$(restic "${{FLAGS[@]}}" --no-lock snapshots --json --host "$HOST" --tag "$FIRST_TAG" 2>/dev/null | bm_clock_odd)

@@ -341,13 +341,19 @@ def install_addon_update(state: dict, u: dict, signers: list[str]) -> tuple[bool
 
 def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
     """After a self-update: bring every plugin file that's installed (in MODULES_DIR, or a modules/ folder next to
-    the script) up to the fingerprints the NEW version expects. Returns notes for the update report."""
+    the script) up to the fingerprints the NEW version expects. Returns notes for the update report. Beside the
+    script only files known to be add-ons of this version: a docker.py in a modules/ folder of yours stays."""
     want = dict(re.findall(r'"file": "([A-Za-z0-9_.-]+\.py)",\s*"sha256": "([0-9a-f]{64})"', new_script))
+    ours = {i["sha256"] for i in (*MODULE_INDEX.values(), *OFFICIAL_PLUGINS.values())}
     notes = []
     for folder in (MODULES_DIR, script_dir / "modules"):
         for file, sha in want.items():
             f = folder / file
-            if not f.is_file() or _sha256_bytes(f.read_bytes()) == sha:
+            if not f.is_file():
+                continue
+            now = _sha256_bytes(f.read_bytes())
+            if now == sha or (folder != MODULES_DIR and now not in ours and not any(
+                    i["file"] == file and module_accepts(m, now, folder) for m, i in MODULE_INDEX.items())):
                 continue
             data, err = fetch_module_bytes(file, sha)
             if data is None:
@@ -889,7 +895,16 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
     if signers and sig_state != "signed":
         return False, ("🔏 Not installed — this computer only accepts updates signed by a key it trusts.\n"
                        f"{sig_msg}\nNothing was changed. (Updates page › 🔏 Signed Updates… to change this.)"), ""
-    backup = target.with_name(f"{target.name}.bak-{APP_VERSION}")
+    have = _script_version(target)
+    try:
+        there = target.read_bytes() == data
+    except OSError:
+        there = False
+    if there or (have and vt(have) > vt(got)):
+        # (installed already, and this window still runs the older one: a second go would write the new program over
+        # the copy of the old one)
+        return True, f"{target.name} is already {have or got} — this window still runs {APP_VERSION}.", ""
+    backup = target.with_name(f"{target.name}.bak-{have or APP_VERSION}")
     try:
         if not os.access(target.parent, os.W_OK) or not os.access(target, os.W_OK):
             fallback = HOME / "Downloads" / f"backupmanager-{got}.py"

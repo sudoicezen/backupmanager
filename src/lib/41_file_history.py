@@ -497,7 +497,7 @@ def fh_impact(state: dict, path: str, cur: bytes | None, new: bytes | None, when
                 if ref in text:
                     uses.setdefault(n, []).append(lbl)
         blob = json.dumps({k: state.get(k) for k in ("mounts", "syncs", "restic_jobs", "backup_jobs", "ssh_hosts")},
-                          default=str)
+                          default=str, ensure_ascii=False)
         for n, ref in gone.items():
             if ref in blob:
                 uses.setdefault(n, []).append("backupmanager's own job settings")

@@ -2310,6 +2310,23 @@ def rclone_pass_bash(root: bool = False) -> str:
             f'without you)')
 
 
+# (what timers and services start: nobody is there to answer a password question)
+SCREENLESS_FLAGS = ("--watch", "--status-web", "--deliver-outbox", "--health-alerts", "--restore-drill", "--notify",
+                    "--run-config-backup")
+
+
+def rclone_pass_env(args: list[str]) -> None:
+    """At start: an encrypted rclone config with its password stored is opened by every rclone (and restic) this
+    program starts — the scheduled config backups and restore drills too, not only the app."""
+    if not os.environ.get("RCLONE_CONFIG_PASS"):
+        with contextlib.suppress(OSError, ValueError):
+            pw = RCLONE_PASS_FILE.read_text().strip()
+            if pw:
+                os.environ["RCLONE_CONFIG_PASS"] = pw
+    if set(SCREENLESS_FLAGS) & set(args):
+        os.environ["RCLONE_ASK_PASSWORD"] = "false"
+
+
 def rclone_config_encrypted() -> bool:
     try:
         with open(rclone_config_path(), errors="replace") as fh:

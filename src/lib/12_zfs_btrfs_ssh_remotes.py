@@ -1023,12 +1023,12 @@ def path_users(state: dict, old: str) -> list[str]:
              "snapshot_jobs": "snapshot schedule", "smb_shares": "SMB share", "nfs_exports": "NFS export"}
     for key, word in names.items():
         for j in state.get(key, []):
-            if rx.search(json.dumps(j)):
+            if rx.search(json.dumps(j, ensure_ascii=False)):
                 out.append(f"{word or (j.get('engine', 'borg').capitalize() + ' job')} "
                            f"{j.get('label') or j.get('name') or j.get('id') or j.get('path')}")
     for eng, stacks in (state.get("compose_stacks") or {}).items():
         for n, st in stacks.items():
-            if rx.search(json.dumps(st)):
+            if rx.search(json.dumps(st, ensure_ascii=False)):
                 out.append(f"{eng} compose stack {n}")
     return out
 
@@ -1139,7 +1139,7 @@ def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list
                     pass
     for key, word in (("smb_shares", "SMB share"), ("nfs_exports", "NFS export")):
         for j in state.get(key, []):
-            if rx.search(json.dumps(j)):
+            if rx.search(json.dumps(j, ensure_ascii=False)):
                 report.append(f"⚠️ {word} {j.get('name') or j.get('path')}: shares a folder there — remove it and "
                               "share the new path (Samba / NFS keep their own config)")
     save_state(state)

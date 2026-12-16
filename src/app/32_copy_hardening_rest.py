@@ -383,7 +383,7 @@
                 print("Nothing was changed on the host:")
                 for e in st["errors"] or [result.strip()[-300:] or "no output"]:
                     print("   " + e)
-            input("\nPress Enter to return to Backup Manager...")
+            wait_for_enter()
 
         st = parse_harden_status(result)
         if not confirmed and relogin_failed:

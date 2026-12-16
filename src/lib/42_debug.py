@@ -1171,10 +1171,11 @@ def doctor_rclone_rows(state: dict) -> list[dict]:
             loc = loc[7:]
         return loc.split(":", 1)[0] if ":" in loc and not loc.startswith("/") else ""
     repos = [r["repo"] for k in ("restic_jobs", "backup_jobs") for j in state.get(k, []) for r in restic_repos(j)]
-    # (what runs without you there: syncs on a schedule or real-time, and backups to an rclone remote)
+    # (what runs without you there: syncs on a schedule or real-time, backups to an rclone remote, config backups)
     unattended = [j for j in state.get("syncs", []) if j.get("trigger", "manual") != "manual" and
                   any(rname(x) for x in [j.get("source", "")] + sync_dests(j))] + \
-                 [r for r in repos if str(r).startswith("rclone:")]
+                 [r for r in repos if str(r).startswith("rclone:")] + \
+                 [j for j in state.get("cfgbak_jobs", []) if any(rname(d.get("source", "")) for d in j.get("dests", []))]
     if text.lstrip().startswith("# Encrypted rclone configuration"):
         stored = ""
         with contextlib.suppress(OSError):

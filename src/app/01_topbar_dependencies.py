@@ -74,10 +74,7 @@
                 return
             with self.suspend():
                 ok = run_admin_steps(steps)
-                try:
-                    input("\nPress Enter to return to Backup Manager...")
-                except EOFError:
-                    pass
+                wait_for_enter()
             post_scan = scan_dependencies(dep_ids=dep_ids)
             still_missing = [m["id"] for m in post_scan if not m["installed"]]
             self.refresh_all()
@@ -215,7 +212,7 @@
             with self.suspend():
                 print(f"\n>>> Disabling conflicting system-level units: {', '.join(sys_units)}\n")
                 subprocess.run(["sudo", "systemctl", "disable", "--now", *sys_units])
-                input("\nPress Enter to continue cleaning stale mounts in Backup Manager...")
+                wait_for_enter("\nPress Enter to continue cleaning stale mounts in Backup Manager...")
 
         unmount_targets = list(dict.fromkeys(iss["mount_point"] for iss in issues))
         services_to_restart = list(
@@ -396,7 +393,7 @@
                 )
                 if gen_res.returncode != 0 or not pub_path.exists():
                     print("\n❌ SSH key generation did not complete.")
-                    input("Press Enter to return to Backup Manager...")
+                    wait_for_enter("Press Enter to return to Backup Manager...")
                     self.refresh_all()
                     return
             else:
@@ -430,7 +427,7 @@
                 for t, res in results:
                     mark = "✅" if res == "ok" else "❌"
                     print(f"  {mark} {format_ssh_target(t):40} {res if res != 'ok' else 'ready'}")
-            input("\nPress Enter to return to Backup Manager...")
+            wait_for_enter()
 
         verified = [t for t, res in results if res == "ok"]
         for t in verified:

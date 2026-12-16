@@ -102,7 +102,7 @@
             print(">>> Type 'exit' or press Ctrl+D to return to backupmanager.\n")
             try:
                 res = subprocess.run(args)
-                rc = res.returncode
+                rc = 130 if res.returncode == -signal.SIGINT else res.returncode     # (Ctrl+C: you ended it)
             except FileNotFoundError:
                 rc = 127
                 print("ssh is not installed.")
@@ -266,6 +266,7 @@
                 try:
                     rc = subprocess.run(remote_ssh(h, "BACKUPMANAGER_RUNNING=1 python3 ~/.local/bin/backupmanager.py",
                                                    tty=True)).returncode
+                    rc = 130 if rc == -signal.SIGINT else rc
                 except (OSError, KeyboardInterrupt):
                     rc = 130
                 if rc not in (0, 130):
@@ -800,7 +801,7 @@
                 print("A passphrase means a stolen copy of the key is useless. Leave it empty only for a key that\n"
                       "rclone or scheduled backups must use on their own (then keep it for backups only).\n")
                 res = subprocess.run(cmd)
-                input("\nPress Enter to return to Backup Manager...")
+                wait_for_enter()
             self.refresh_ssh_page()
             self.set_status(f"✅ Created {priv}" if res.returncode == 0 else "❌ ssh-keygen did not complete.")
 

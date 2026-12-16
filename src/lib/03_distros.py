@@ -29,6 +29,10 @@ def distro_family(info: dict | None = None) -> str:
     ids = {info.get("ID", "").lower()} | set(info.get("ID_LIKE", "").lower().split())
     if ids & {"arch", "archlinux", "manjaro", "endeavouros", "garuda", "cachyos", "artix"}:
         return "arch"
+    # (a Fedora relative may name rhel first — but its version is Fedora's, 20 and up; RHEL's relatives are at 7 to 10)
+    if "fedora" in ids and info.get("VERSION_ID", "").split(".")[0].isdecimal() and \
+            int(info["VERSION_ID"].split(".")[0]) >= 20:
+        return "fedora"
     if ids & {"rhel", "centos", "rocky", "almalinux", "ol", "scientific", "eurolinux", "circle"}:
         return "rhel"
     if "fedora" in ids:
@@ -368,6 +372,12 @@ def _run_shown(cmd: list[str]) -> tuple[int, list[str]]:
         if re.match(r"^(E:|Err:|W: .*(NO_PUBKEY|EXPKEYSIG|not signed|Failed to fetch))", line.strip()):
             bad.append(line.strip())
     return p.wait(), bad
+
+
+def wait_for_enter(prompt: str = "\nPress Enter to return to Backup Manager...") -> None:
+    """Ctrl+D is an answer too: uncaught, it ended the whole app before the work was written down."""
+    with contextlib.suppress(EOFError):
+        input(prompt)
 
 
 def run_admin_steps(steps: list[list[str]], label: str = ">>> Running:") -> bool:

@@ -204,3 +204,40 @@ async def test_the_erase_window_shows_the_crypttab_line(tmp_path, monkeypatch):
         app._disk_format(rows[1])
         await pilot.pause(0.2)
         assert any("secure UUID=LU-KS" in str(f.get("value")) for f in app.screen.fields)
+
+
+# ----- what the fixes must leave as it was -----
+@pytest.mark.parametrize("how", ["/", "{t}/real/", "{t}/x/../real", "//{t}/real"])
+async def test_a_path_that_is_no_link_isnt_called_one(tmp_path, monkeypatch, how):
+    tmp = os.path.realpath(tmp_path)
+    for n in ("real", "x"):
+        os.mkdir(os.path.join(tmp, n))
+    async with BM.BackupManagerApp().run_test() as pilot:
+        app = pilot.app
+        await clear(app, pilot)
+        shown = []
+        monkeypatch.setattr(app, "_perm_path", lambda: how.format(t=tmp))
+        monkeypatch.setattr(app, "push_screen", lambda s, cb=None, **k: shown.append(s))
+        app._perm_form("")
+        assert "(folder)" in shown[0].fields[0]["value"] and "is a link" not in shown[0].fields[0]["value"]
+
+
+async def test_an_entry_with_an_odd_byte_can_be_edited(tmp_path, monkeypatch):
+    fstab = tmp_path / "fstab"
+    fstab.write_bytes(b"# gro\xdfe\nUUID=CD /mnt/gr\xfcn ext4 nofail 0 2\n")
+    monkeypatch.setattr(BM, "FSTAB_PATH", fstab)
+    saved = []
+    async with BM.BackupManagerApp().run_test() as pilot:
+        app = pilot.app
+        await clear(app, pilot)
+        app.refresh_fstab_page()
+        monkeypatch.setattr(app, "_fs_save", lambda text, *a, **k: saved.append(text))
+        monkeypatch.setattr(app, "_mount_guard", lambda *a: a[-1]())
+        app._fs_raw_editor(app.fstab_entries[0])
+        await until(pilot, lambda: app.screen.query(BM.Input), "no form")
+        vals = [i.value for i in app.screen.query(BM.Input)]
+        assert "/mnt/gr\udcfcn" in vals
+        e = app.fstab_entries[0]
+        app.screen.dismiss({**{k: e[k] for k in ("spec", "file", "type", "dump", "pass", "label")}, "options": "nofail,noatime"})
+        await until(pilot, lambda: saved, "not saved")
+    assert saved and saved[0].encode(errors="surrogateescape") == b"# gro\xdfe\nUUID=CD\t/mnt/gr\xfcn\text4\tnofail,noatime\t0\t2\n"

@@ -557,7 +557,7 @@
         if not os.path.lexists(path):
             self.set_status(f"{link} is a link to {path}, which doesn't exist.")
             return
-        link = "" if link.rstrip("/") == path else link
+        link = "" if os.path.abspath(link).replace("//", "/") == path else link      # ("/", "a/../b" and "a/" are no links)
         import grp
         import pwd
         me = pwd.getpwuid(os.getuid()).pw_name

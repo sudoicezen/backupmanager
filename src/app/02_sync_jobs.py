@@ -899,21 +899,27 @@
             msg += ". ⚠️ " + "; ".join(errs)
         self.set_status(msg + ".")
 
-    def _apply_sync_jobs_worker(self, pairs: list[tuple[dict, dict]], verb: str) -> None:
+    def _apply_sync_jobs_worker(self, pairs: list[tuple[dict, dict]], verb: str, errs: list[str] | None = None) -> None:
+        """errs: what went wrong before this (other jobs), told with the result."""
         self.set_status(f"⏳ {verb} {len(pairs)} sync job(s)…")
-        self._apply_sync_jobs_thread(pairs, verb)
+        self._apply_sync_jobs_thread(pairs, verb, list(errs or []))
 
     @work(thread=True, group="sync-save")
-    def _apply_sync_jobs_thread(self, pairs: list[tuple[dict, dict]], verb: str) -> None:
-        errs = []
+    def _apply_sync_jobs_thread(self, pairs: list[tuple[dict, dict]], verb: str, errs: list[str]) -> None:
         for job, old in pairs:
-            ok, msg = apply_sync_job(self.state, job, old)
+            try:
+                ok, msg = apply_sync_job(self.state, job, old)
+            except OSError as e:      # (a full disk: the app ended, and the jobs after it weren't done)
+                ok, msg = False, f"its files couldn't be written: {e.strerror or e}"
             if not ok:
                 errs.append(f"{job['id']}: {msg}")
         self.call_from_thread(self._sync_jobs_applied, len(pairs), errs, verb)
 
     def _sync_jobs_applied(self, n: int, errs: list[str], verb: str) -> None:
-        save_state(self.state)
+        try:
+            save_state(self.state)
+        except OSError as e:
+            errs = [*errs, f"the settings file can't be written: {e.strerror or e}"]
         self.refresh_all()
         if self.log_streaming:
             self.restart_log_stream()
@@ -958,6 +964,8 @@
     def _render_active_jobs(self, jobs: list[dict]) -> None:
         ajt = self.query_one("#active-jobs-table", DataTable)
         prev_row = ajt.cursor_row
+        old = self.active_jobs or []
+        pid = old[prev_row]["pid"] if prev_row is not None and 0 <= prev_row < len(old) else None
         self.active_jobs = jobs
         ajt.clear()
 
@@ -977,8 +985,10 @@
                 job["activity"],
             )
 
-        if prev_row is not None and 0 <= prev_row < len(self.active_jobs):
-            ajt.move_cursor(row=prev_row)
+        # (on the same sync, not the same line: one above it ended, and "stop" then stopped another)
+        row = next((i for i, j in enumerate(jobs) if j["pid"] == pid), prev_row)
+        if row is not None and 0 <= row < len(self.active_jobs):
+            ajt.move_cursor(row=row)
 
     @work
     async def stop_jobs_worker(self, jobs_to_stop: list[dict]) -> None:

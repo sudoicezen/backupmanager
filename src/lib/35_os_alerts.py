@@ -153,6 +153,18 @@ def write_os_alerts_script(state: dict) -> Path:
     return OS_ALERTS_SCRIPT
 
 
+def os_alerts_go_to(state: dict, cfg: dict) -> list[str]:
+    """Where OS error alerts arrive with these settings ([] = nowhere)."""
+    ch = job_channel(state, cfg)
+    out = [f"Discord webhook '{ch}'"] if ch else []
+    if job_extras(state, cfg):
+        nc, sec = notify_cfg(state), notify_secrets()
+        out += [n for n, on in (("desktop", nc.get("desktop")), ("ntfy", nc.get("ntfy_url")),
+                                ("Gotify", nc.get("gotify_url")), ("email", nc.get("email_to")),
+                                ("the JSON webhook", sec.get("webhook_url")), ("Apprise", sec.get("apprise_urls"))) if on]
+    return out
+
+
 def apply_os_alerts(state: dict) -> tuple[bool, str]:
     cfg = os_alerts_settings(state)
     timer = SYSTEMD_USER_DIR / f"{OS_ALERTS_UNIT}.timer"
@@ -163,10 +175,7 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
             f.unlink(missing_ok=True)
         run_systemctl_user("daemon-reload")
         return True, "OS error alerts are off."
-    nc = notify_cfg(state)
-    if not (job_channel(state, cfg) or (job_extras(state, cfg) and (
-            nc.get("desktop") or nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or
-            notify_secrets().get("webhook_url")))):
+    if not os_alerts_go_to(state, cfg):
         return False, ("Set up somewhere to send them first: a Discord webhook or ntfy / Gotify / email under "
                        "🔔 Notifications — and pick it here.")
     write_os_alerts_script(state)

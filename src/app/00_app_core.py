@@ -892,11 +892,21 @@ class BackupManagerApp(App):
 
     @contextmanager
     def suspend(self):
-        """Mark intentional pauses (sudo, ssh-copy-id…) so the freeze recorder ignores them."""
+        """Mark intentional pauses (sudo, ssh-copy-id…) so the freeze recorder ignores them. Ctrl+C there is for the program
+        in the terminal: asyncio took it as "end the app" too. (A handler that does nothing, not SIG_IGN: programs started
+        here would inherit that one, and couldn't be stopped.)"""
         self._in_suspend = True
+        main = threading.current_thread() is threading.main_thread()
+        old = signal.getsignal(signal.SIGINT)
         try:
             with super().suspend():
-                yield
+                if main:
+                    signal.signal(signal.SIGINT, lambda *_a: None)
+                try:
+                    yield
+                finally:
+                    if main:
+                        signal.signal(signal.SIGINT, old if old is not None else signal.SIG_DFL)
         finally:
             self._in_suspend = False
             self._heartbeat = time.monotonic()

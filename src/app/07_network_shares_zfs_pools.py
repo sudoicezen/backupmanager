@@ -51,11 +51,20 @@
             ok = run_admin_steps(steps, ">>>")
             log_activity("Admin command", (intro.strip().splitlines() or [shlex.join(steps[0]) if steps else "commands"])[0][:100]
                          + ("" if ok else " (failed)"), "\n".join(shlex.join(c) for c in steps))
-            try:
-                input("\nPress Enter to return to backupmanager… ")
-            except EOFError:
-                pass
+            self._wait_enter()
         return ok
+
+    def _wait_enter(self) -> None:
+        """"Press Enter to return", in the terminal: Ctrl+C and Ctrl+D count as Enter."""
+        main = threading.current_thread() is threading.main_thread()
+        old = signal.signal(signal.SIGINT, signal.default_int_handler) if main else None
+        try:
+            input("\nPress Enter to return to backupmanager… ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+        finally:
+            if main:
+                signal.signal(signal.SIGINT, old if old is not None else signal.SIG_DFL)
 
     def _show_text(self, title: str, text: str) -> None:
         self.push_screen(ResticSnapshotsModal(title, text))

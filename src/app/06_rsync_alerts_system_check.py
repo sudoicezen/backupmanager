@@ -151,13 +151,12 @@
                        d.rstrip("/") + "/"]
                 print(f">>> {shlex.join(cmd)}\n", flush=True)
                 try:
-                    subprocess.run(cmd)
+                    if subprocess.run(cmd).returncode in (20, 130, -signal.SIGINT):     # (Ctrl+C: not the next destination either)
+                        print("\n⏹ Stopped.")
+                        break
                 except OSError as e:
                     print(f"!!! {e}")
-            try:
-                input("\nPress Enter to return to backupmanager… ")
-            except EOFError:
-                pass
+            self._wait_enter()
 
     def _handle_rsync_button(self, bid: str) -> bool:
         if not bid.startswith("btn-rs-"):
@@ -224,10 +223,7 @@
         cfg = os_alerts_settings(self.state)
         active = run_systemctl_user("is-active", f"{OS_ALERTS_UNIT}.timer")[1].strip() == "active"
         parts = [f"Timer: {'[green]running[/green]' if active else '[yellow]off[/yellow]'}"]
-        nc = notify_cfg(self.state)
-        others = [n for n, k in (("desktop", "desktop"), ("ntfy", "ntfy_url"), ("Gotify", "gotify_url"),
-                                 ("email", "email_to")) if nc.get(k)
-                  and job_extras(self.state, cfg)]
+        others = [x for x in os_alerts_go_to(self.state, cfg) if not x.startswith("Discord")]
         sel = self.query_one("#osa-alert", Select)
         af = alert_fields(self.state, cfg)[0]
         self._when_mounted(sel, lambda: (sel.set_options(af["options"]), setattr(sel, "value", af["value"])))
@@ -268,9 +264,13 @@
             self.set_status(("✅ " if ok else "⚠️ ") + msg)
             self.refresh_osalerts_page()
         elif bid in ("btn-osa-preview", "btn-osa-test"):
-            if bid == "btn-osa-test" and not job_channel(self.state, cfg):
-                self.set_status("Pick a Discord webhook first (add one under 🔔 Notifications › 💬 Discord Webhooks).")
+            to = os_alerts_go_to(self.state, cfg)
+            if bid == "btn-osa-test" and not to:
+                self.set_status("Nowhere to send it yet: set up a Discord webhook, ntfy, Gotify or email under 🔔 Notifications first.")
                 return True
+            # (on / off and how often only count with 💾 Save, which sets the timer: "on" was saved here and nothing ever ran)
+            kept = os_alerts_settings(self.state)
+            cfg.update(enabled=kept["enabled"], interval=kept["interval"])
             self.state["os_alerts"] = cfg
             save_state(self.state)
             write_os_alerts_script(self.state)
@@ -279,7 +279,7 @@
             if bid == "btn-osa-preview":
                 self._show_text("What would be reported right now", out.strip() or "Nothing to report.")
             else:
-                self.set_status("📨 Test message sent — check Discord." if rc == 0 else
+                self.set_status(f"📨 Test message sent — check {', '.join(to)}." if rc == 0 else
                                 f"⚠️ Sending failed (exit {rc}): {out.strip()[-200:]}")
         return True
 

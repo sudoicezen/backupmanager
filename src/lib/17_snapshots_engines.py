@@ -265,6 +265,18 @@ def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], 
     return out, (excl_text(parts) if moved else excludes), notes
 
 
+def dest_path_problem(repo: str) -> str | None:
+    """A destination on this computer must be a full path: "backups" means another folder for the timer than for the app —
+    two repositories, each with half of the backups."""
+    r = (repo or "").strip()
+    r = r[6:] if r.startswith("local:") else r
+    if not r or (":" in r and not r.startswith((".", "/", "~", "$"))):
+        return None      # (a remote: sftp:…, rclone:…, user@host:…, b2:…)
+    if os.path.isabs(os.path.expanduser(r)):
+        return None
+    return f"'{repo}' isn't a full path — use one starting with / (or ~), or a remote like name:folder."
+
+
 def sources_problem(paths: list[str]) -> str | None:
     if not paths:
         return "Add at least one folder to back up."
@@ -837,7 +849,7 @@ repo_ready() {{
 backup_current() {{
     local S M R OLD NOW
     local -a NETS=()
-    mapfile -t NETS < <(net_mount_note)
+    mapfile -t NETS < <(net_mount_note; bm_dests_inside "${{SOURCE_DIRS[@]}}")   # (and its own repositories)
     # (Kopia thins old snapshots by itself right after making one: with the folders EMPTY (deleted by mistake?) the
     # empty snapshot would push the good ones out — so this run keeps every one; the next normal run sets it back)
     local KL=1
@@ -1116,11 +1128,15 @@ backup_current() {{
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
     # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
-    if is_remote; then
-        rclone delete "$DEST" --max-depth 1 --include "/$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.partial" >/dev/null 2>&1
-    else
-        rm -f -- "$DEST/$PREFIX"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9].*.partial
+    # (only the one THIS computer left: another computer with a job of this name may be writing its own right now —
+    # it was deleted under it, and that backup failed. Its name is noted before it's written)
+    local HALF HL
+    HL="$(made_list).partial"
+    HALF=$(head -n 1 -- "$HL" 2>/dev/null)
+    if [[ "$HALF" == "$PREFIX"-[0-9][0-9][0-9][0-9]-*.partial && "$HALF" != */* ]]; then
+        if is_remote; then rclone deletefile "$(dest_path "$HALF")" >/dev/null 2>&1; else rm -f -- "$(dest_path "$HALF")"; fi
     fi
+    echo "$NAME.partial" > "$HL" 2>/dev/null
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then

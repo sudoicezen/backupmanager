@@ -507,7 +507,13 @@ def run_cli(args: list[str]) -> int:
         elif hit:
             cmd_ = ["systemctl", "--user", "start", *wait, f"{backup_unit_base(hit[0], hit[1]['name'])}.service"]
         elif sj:
-            cmd_ = ["systemctl", "--user", "start", *wait, f"{sync_unit_name(sj)}.service"]
+            # (a scheduled sync's service has another name than a real-time one's; one without either: its script)
+            root_ = sj.get("trigger") == "cron-root"
+            if str(sj.get("trigger", "")).startswith("cron") and not sync_on_cron(sj):
+                cmd_ = (["sudo", "systemctl"] if root_ else ["systemctl", "--user"]) + \
+                    ["start", *wait, f"{sync_timer_base(sj)}.service"]
+            else:
+                cmd_ = (["sudo"] if root_ else []) + [str(sync_run_script(state, sj))]
         else:
             print(f"No job called {names[0]!r} — see: backupmanager.py list")
             return 2

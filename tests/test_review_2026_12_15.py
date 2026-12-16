@@ -324,9 +324,9 @@ def test_round5_secrets_settings_and_restore_rules(tmp_path):
     (BM.SSH_DIR).mkdir(parents=True, exist_ok=True)
     assert BM.fh_secret_path(str(BM.SSH_DIR / "id_ed25519"))
     assert BM.fh_secret_path(str(BM.CONFIG_DIR / "notify-secrets.json.old-1"))
-    data = {"syncs": None, "restic_jobs": [None, {"name": "ok"}], "notify": "x"}
+    data = {"syncs": None, "restic_jobs": [None, {"name": "ok", "source": "/a", "repo": "/r"}], "notify": "x"}
     fixed = BM.state_repair_types(data)
-    assert data["syncs"] == [] and data["restic_jobs"] == [{"name": "ok"}] and isinstance(data["notify"], dict)
+    assert data["syncs"] == [] and data["restic_jobs"] == [{"name": "ok", "source": "/a", "repo": "/r"}] and isinstance(data["notify"], dict)
     assert {"syncs", "restic_jobs", "notify"} <= set(fixed)
     new = BM.cfgbak_keep_local_trust({"update_signer": "", "addon_updates": {"x": 1}},
                                      {"update_signer": "ssh-ed25519 AAA"})
@@ -1173,3 +1173,101 @@ async def test_a_restic_job_keeps_the_name_typed_in_its_form(tmp_path):
                 "password_file": str(tmp_path / "p"), "converted_from": "x", "keep_daily": 7, "keep_last": -1}
         again = await through(conv)
         assert again["name"] == "photos" and again["keep_last"] == -1 and again["keep_daily"] == 7
+
+
+def test_pass9_two_windows_keep_both_sides_changes():
+    """Pass 9 of the ten: two windows open (or a timer saving): the last save won, and a job added in the other was gone.
+    The job objects a page holds stay the ones in the settings; a second read never makes the first look up to date."""
+    old = BM.STATE_FILE.read_text() if BM.STATE_FILE.exists() else None
+    job = lambda n, **k: {"name": n, "source": "/s", "repo": f"/r/{n}", "schedule": "daily", **k}  # noqa: E731
+    try:
+        first = json.loads(json.dumps(BM.DEFAULT_STATE))
+        first.update(settings_format=BM.SETTINGS_FORMAT, restic_jobs=[job("a"), job("b")])
+        BM.STATE_FILE.unlink(missing_ok=True)
+        BM.save_state(first)
+        one, two = BM.load_state(), BM.load_state()
+        held = one["restic_jobs"][0]
+        two["restic_jobs"].append(job("c"))
+        two["restic_jobs"] = [j for j in two["restic_jobs"] if j["name"] != "b"]
+        BM.save_state(two)
+        BM.load_state()                     # (a timer's code reading along)
+        held["keep_daily"] = 30
+        one["theme"] = "nord"
+        BM.save_state(one)
+        held["keep_weekly"] = 9             # (the page goes on with the job it holds)
+        BM.save_state(one)
+        now = BM.load_state()
+        assert [j["name"] for j in now["restic_jobs"]] == ["a", "c"], "added there is kept, removed there stays removed"
+        assert now["restic_jobs"][0]["keep_daily"] == 30 and now["restic_jobs"][0]["keep_weekly"] == 9 and now["theme"] == "nord"
+        assert one["restic_jobs"][0] is held
+        assert not list(BM.CONFIG_DIR.glob(".state-*.tmp"))
+    finally:
+        BM.STATE_FILE.unlink(missing_ok=True)
+        if old is not None:
+            BM.STATE_FILE.write_text(old)
+        BM._STATE_BASES.clear()
+
+
+def test_pass9_cut_off_half_way_is_said(tmp_path):
+    """Pass 9: a password change or a plan's conversion that was cut off half-way left nothing behind that said so."""
+    BM.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    f = BM.RESTIC_SECRETS_DIR / "new-password-docs-x1.pass"
+    f.write_text("made-up\n")
+    os.utime(f, (1, 1))
+    try:
+        rows = BM.doctor_checks({**json.loads(json.dumps(BM.DEFAULT_STATE)), "backrest_jobs": [
+            {"name": "p", "plan_id": "p", "uri": "/r", "timer_enabled": False, "converting": "p-new"}]})
+        said = " ".join(r["problem"] for r in rows)
+        assert str(f) in said and "made-up" not in said and "cut off half-way" in said
+    finally:
+        f.unlink()
+
+
+def test_pass7_odd_data(monkeypatch):
+    """Pass 7 of the ten: one damaged field in one job stopped every start; numbers and schedules that aren't."""
+    st = {"restic_jobs": [{"name": "ok", "source": "/a", "repo": "/r", "schedule": None, "extra_repos": None, "keep_daily": "x",
+                           "keep_weekly": 4, "pre_steps": "x"}, {"name": "norepo", "source": "/a"}],
+          "backup_jobs": [{"engine": "tar", "name": "t", "source": "/a", "repo": "/r", "keep_last": None}],
+          "syncs": [{"id": "s", "source": "/a"}, {"id": "t", "source": "/a", "dest": "/b", "schedule": "0 1 * * *"}],
+          "mounts": [{"name": "m"}], "backrest_jobs": [{"name": "p", "plan_id": "p", "uri": "/r", "env": None}]}
+    BM.state_repair_types(st)
+    j = st["restic_jobs"][0]
+    assert len(st["restic_jobs"]) == 1 and j["schedule"] == "daily" and j["extra_repos"] == [] and j["pre_steps"] == []
+    assert j["keep_daily"] == -1 and j["keep_weekly"] == 4 and st["backup_jobs"][0]["keep_last"] == 100000, "never a guess that deletes"
+    assert [s["id"] for s in st["syncs"]] == ["t"] and st["mounts"] == [] and st["backrest_jobs"][0]["env"] == {}
+    assert sorted((x["list"], x["why"]) for x in st["set_aside"]) == [
+        ("mounts", "no usable 'mount_point'"), ("restic_jobs", "no usable 'repo'"), ("syncs", "no usable 'dest'")]
+    assert BM.state_repair_types(st) == [], "a second load finds nothing more to put right"
+    for c in ("1- * * * *", "-1 * * * *", "0 1 * * 1-", "0 1 * * ,"):
+        assert BM.cron_to_oncalendar(c) is None, c
+    assert BM.cron_to_oncalendar("5,10-12 3 * * 1-5") == "Mon..Fri *-*-* 03:05,10..12:00"
+    assert BM.parse_duration("²") is None and BM.parse_duration("90") == 90
+    for bad in ("backups", "./r", "$HOME/x", "local:r"):
+        assert BM.dest_path_problem(bad), bad
+    for good in ("/r", "~/r", "local:/r", "sftp:u@h:r", "rclone:x:y", "ssh://u@h/~/r", "u@h:r", "b2:x"):
+        assert BM.dest_path_problem(good) is None, good
+
+
+def test_pass7_two_mirrors_into_one_place():
+    """Pass 7: two mirrors with the same Path 2 were accepted; each run deleted what the other had brought."""
+    a = {"id": "a", "source": "/a", "dest": "/b/x", "mode": "oneway"}
+    meet = lambda mode, d, old=a: BM.shared_mirror_dest({"source": "/c", "dest": d, "mode": mode}, [old], [])  # noqa: E731
+    assert meet("oneway", "/b/x") and meet("copy", "/b/x/in") and meet("oneway", "/b")
+    assert not meet("oneway", "/b/y") and not meet("copy", "/b") and not meet("bisync", "/b/x")
+    assert not meet("copy", "/b/x", {**a, "mode": "copy"}) and not BM.shared_mirror_dest(a, [a], [], a)
+
+
+async def test_pass7_the_agree_box_fits_a_small_screen():
+    """Pass 7: at 80x24 the box to type "I agree" in, and the buttons, were below the edge."""
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(80, 24)) as pilot:
+        box = BM.AgreeModal("Erase everything on this disk: " + "a long disk name " * 6, "What will happen. " * 60)
+        app.push_screen(box)
+        await pilot.pause(1)
+        while app.screen is not box:            # (what opens at a first start came on top)
+            app.pop_screen()
+            await pilot.pause(0.3)
+        for wid in ("#agree-input", "#agree-ok", "#agree-cancel"):
+            r = box.query_one(wid).region
+            assert r.height and r.bottom <= 23, (wid, r)
+        assert box.query_one("#agree-head").region.height >= 2 and box.query_one("#agree-body").region.height >= 3

@@ -513,7 +513,7 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         age = (now - r["last_success"]) / 86400 if r["last_success"] else None
         limit = None if interval is None else max(interval, 1) + max(0, int(cfg.get("stale_days", 2)) - 1)
         # (its timer switched off on purpose: not "overdue" every day)
-        off = bool(j.get("health_off")) or j.get("timer_enabled") is False      # ✅ What's Checked: left out of overdue alerts and reports
+        off = bool(j.get("health_off")) or (j.get("timer_enabled") is False and not j.get("converting"))      # ✅ What's Checked: left out of overdue alerts and reports
         # a job that hasn't had its first scheduled run yet is new, not overdue
         new = age is None and r["last_time"] is None and bool(j.get("created")) and limit is not None and \
             now - j["created"] < limit * 86400

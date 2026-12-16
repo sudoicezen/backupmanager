@@ -1177,7 +1177,17 @@ def doctor_checks(state: dict) -> list[dict]:
                     "ref": job, "action": action})
     unchecked = []
     user_timed: list[tuple[str, dict]] = []
+    for x in state.get("set_aside", []):
+        add("❌", x.get("list", "job"), x.get("job") or {}, f"its settings are damaged ({x.get('why')}), so it was set aside: "
+            "it isn't shown on its page. Its script and timer, if they're there, still run", "Make the job again (an "
+            "existing repository keeps its backups), or restore your settings: 🛡 Config Backup", "")
     for kind, job in all_jobs(state):
+        if kind in ("restic", "borg", "kopia", "tar"):
+            for r_ in restic_repos(job):
+                if dest_path_problem(r_["repo"]):
+                    add("❌", kind, job, f"its destination '{r_['repo']}' isn't a full path: the timer and the app may use "
+                        "different folders, each with part of the backups", "Find both (look in your home folder first), "
+                        "then set the full path with ✏️ Edit", "")
         a = job_artifacts(state, kind, job)
         if any(x.get("scope") == "user" and str(x.get("unit", "")).endswith(".timer") for x in a["files"]):
             user_timed.append((kind, job))
@@ -1282,6 +1292,17 @@ def doctor_checks(state: dict) -> list[dict]:
             add("⚠️", k, j, note, "Give one of the two jobs another time (Borg page › Enter on the job › ✏️ Edit)", "")
         else:
             add("ℹ️", k, j, note, "Just so you know", "")
+    for f in sorted(RESTIC_SECRETS_DIR.glob("new-password-*.pass")) if RESTIC_SECRETS_DIR.is_dir() else []:
+        # (a password change cut off half-way: the repository may already take only this one)
+        with contextlib.suppress(OSError):
+            if time.time() - f.stat().st_mtime > 1800:
+                add("❌", "password", {"name": f.name}, f"a password change didn't finish ({time.strftime('%Y-%m-%d %H:%M', time.localtime(f.stat().st_mtime))}): "
+                    f"the NEW password is only in {f}", "If that job's backups say \"wrong password\", put this password in its password "
+                    "file (⚙️ Edit). If they work, delete this file", "")
+    for j in state.get("backrest_jobs", []):
+        if j.get("converting") and not j.get("converted_to"):
+            add("❌", "backrest", j, "its conversion to a normal job was cut off half-way: the plan is switched off, so nothing backs "
+                "these folders up", "Backrest page › Enter on it › ⏯ switch its timer back on, then convert it again", "")
     try:
         for sev, kind, job, problem, fix in marker_doctor_rows(state):
             add(sev, kind, job, problem, fix, "markers")

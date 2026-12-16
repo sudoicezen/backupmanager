@@ -667,12 +667,16 @@ marker_word() { case "$1" in 1) echo "no .sync marker" ;; 2) echo ".sync marker 
 # WRITE_WAIT minutes, then this run is skipped and the status says why. Reading the same folder at once is fine.
 WRITE_WAIT=@@WRITE_WAIT@@
 bm_write_locks() {
-    local P H fd
+    local P H fd SEEN=""
     local -a W=("${DEST%/}")
     [[ "$SYNC_MODE" == bisync ]] && W+=("${SOURCE%/}")
     while IFS= read -r P; do
         [[ -n "$P" ]] || continue
+        # (the place itself: one folder reached through a link and by its own name is one place)
+        [[ "$P" == /* ]] && P=$(realpath -m -- "$P" 2>/dev/null || printf '%s' "$P")
         H=$(printf '%s' "$P" | sha256sum | cut -c1-16)
+        [[ " $SEEN " == *" $H "* ]] && continue
+        SEEN+=" $H"
         lock_file "$LOCK_DIR/write_$H.lock"
         exec {fd}>>"$LOCK_DIR/write_$H.lock"
         if ! flock -n "$fd"; then
@@ -851,22 +855,41 @@ sync_worker() {
         bm_space_ok || exit 14
         acquire_slot
         if [[ "$SYNC_MODE" == bisync && "$SYNC_TOOL" != rsync ]]; then
-            if [[ $EUID -eq 0 && "$DEST" == /* && "$(stat -c %u "$DEST" 2>/dev/null)" != 0 ]] && \
-               ! findmnt -no FSTYPE --target "$DEST" 2>/dev/null | grep -qE '^(nfs|nfs4|cifs|smb3|fuse\.)'; then
-                # (root never writes into a person's folder: no shared-folder lock for this run)
-                log_msg "(running as root on a folder of yours: the lock that makes computers take turns isn't used here)"
-            elif ! hub_lock "$DEST"; then
-                log_msg "SKIPPED $SOURCE <-> $DEST: another computer (or another sync) is syncing with $DEST right now - tried again next time"
-                echo "Skipped: another computer is syncing with $DEST right now - tried again next time" >&2
-                exit 12
-            fi
-            if [[ -n "$HUB_LOCK_ME" ]]; then
-                local RUNPID=$BASHPID   # (this run's own: $BASHPID inside the "&" would be the helper itself)
-                hub_lock_refresh "$DEST" "$RUNPID" & HUB_REFRESH=$!
-                # (stopped by systemd / a reboot: rclone is let finish first — the lock goes only after it)
-                trap 'exit 143' TERM INT
-                trap 'kill "$HUB_REFRESH" 2>/dev/null; wait "$HUB_REFRESH" 2>/dev/null; hub_unlock "$DEST"' EXIT
-            fi
+            # (BOTH sides: which one is the shared folder isn't known here — a computer that has it as Path 1 locked only
+            # its own folder, synced at the same time as the others, and each overwrote the other's edits unsaid)
+            local RUNPID=$BASHPID HS   # (this run's own: $BASHPID inside the "&" would be the helper itself)
+            local -a HUB_SIDES=() HUB_TOKENS=() HUB_HELP=()
+            hub_release() {
+                local n
+                for n in "${!HUB_SIDES[@]}"; do
+                    kill "${HUB_HELP[$n]}" 2>/dev/null; wait "${HUB_HELP[$n]}" 2>/dev/null
+                    HUB_LOCK_ME="${HUB_TOKENS[$n]}"; hub_unlock "${HUB_SIDES[$n]}"
+                done
+                HUB_SIDES=()
+            }
+            # (stopped by systemd / a reboot: rclone is let finish first — the locks go only after it)
+            trap 'exit 143' TERM INT
+            trap hub_release EXIT
+            # (always in the same order: two computers that name the same two places the other way round would each hold one
+            # and wait for the other's)
+            local -a HUB_ORDER=("$DEST" "$SOURCE")
+            [[ "$SOURCE" < "$DEST" ]] && HUB_ORDER=("$SOURCE" "$DEST")
+            for HS in "${HUB_ORDER[@]}"; do
+                if [[ $EUID -eq 0 && "$HS" == /* && "$(stat -c %u "$HS" 2>/dev/null)" != 0 ]] && \
+                   ! findmnt -no FSTYPE --target "$HS" 2>/dev/null | grep -qE '^(nfs|nfs4|cifs|smb3|fuse\.)'; then
+                    # (root never writes into a person's folder: no shared-folder lock for this run)
+                    log_msg "(running as root on a folder of yours, $HS: the lock that makes computers take turns isn't used there)"
+                    continue
+                fi
+                if ! hub_lock "$HS"; then
+                    log_msg "SKIPPED $SOURCE <-> $DEST: another computer (or another sync) is syncing with $HS right now - tried again next time"
+                    echo "Skipped: another computer is syncing with $HS right now - tried again next time" >&2
+                    exit 12
+                fi
+                [[ -n "$HUB_LOCK_ME" ]] || continue
+                HUB_SIDES+=("$HS"); HUB_TOKENS+=("$HUB_LOCK_ME")
+                hub_lock_refresh "$HS" "$RUNPID" & HUB_HELP+=($!)
+            done
         fi
         # network / cloud drives mounted inside a local side are left out (a mirror would delete what's on them, a
         # two-way sync would copy a whole cloud drive) — found at every run, so a drive mounted later counts too
@@ -2213,7 +2236,7 @@ def parse_duration(text: str) -> int | None:
     t = (text or "").strip().lower().replace(" ", "")
     if not t:
         return None
-    if t.isdigit():
+    if t.isdecimal():       # ("²" is a digit, but no number)
         return int(t)
     m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", t)
     if not m or not any(m.groups()):

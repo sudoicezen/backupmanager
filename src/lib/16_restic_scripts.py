@@ -144,6 +144,20 @@ def restic_repos(job: dict) -> list[dict]:
 # SMB mount under ~/ would otherwise make every backup download (and store) that whole remote drive. Local disks
 # mounted there are kept. A folder that IS such a mount (you chose to back it up) is backed up as asked.
 NET_MOUNTS_BASH = r"""
+bm_dests_inside() {   # bm_dests_inside FOLDER… → this job's own repositories inside them, one per line
+    # (saved into itself, a repository grows by the whole of itself at every run)
+    local S R RS RR
+    for S; do
+        RS=$(realpath -m -- "$S" 2>/dev/null) || continue
+        for R in "${REPOS[@]}"; do
+            R="${R#local:}"
+            [[ "$R" == /* ]] || continue
+            RR=$(realpath -m -- "$R" 2>/dev/null) || continue
+            [[ "$RR" == "${RS%/}"/* ]] && printf '%s\n' "${S%/}/${RR#"${RS%/}"/}"
+        done
+    done
+    return 0
+}
 bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside them, one per line
     local S M T
     command -v findmnt >/dev/null 2>&1 || return 0
@@ -815,6 +829,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             log_line "Left out (a network / cloud mount, not this computer's files): $M"
             NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
+        while IFS= read -r M; do
+            [[ -n "$M" ]] || continue
+            log_line "Left out (this job's own repository): $M"
+            NETX+=(--exclude "$(bm_literal "$M")")
+        done < <(bm_dests_inside "${{SOURCE_DIRS[@]}}")
         restic "${{RL[@]}}" backup "${{SOURCE_DIRS[@]}}" \\
             --exclude ".sync" --exclude "{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} --exclude-caches "${{NETX[@]}}" \\
 {exclude_flags}            --tag "backupmanager" \\

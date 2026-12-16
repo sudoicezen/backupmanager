@@ -183,13 +183,13 @@ def test_measuring_never_rewrites_the_settings(tmp_path, monkeypatch):
     """Review of .249: the daily check writes what it measured into a file of its own — saving the whole settings
     file from its copy (loaded up to an hour earlier) would undo a job added in the app meanwhile."""
     st = BM.load_state()
-    st["restic_jobs"] = [{"name": "added-meanwhile"}]
+    st["restic_jobs"] = [{"name": "added-meanwhile", "source": "/a", "repo": "/r"}]
     BM.save_state(st)
     timer = {"repo_sizes": {"restic:x": {"bytes": 5, "time": time.time(), "history": []}},
              "src_sizes": {}, "limit_alerted": {"b2:b": 2}}
     BM.save_measured(timer)
     back = BM.load_state()
-    assert back["restic_jobs"] == [{"name": "added-meanwhile"}]
+    assert back["restic_jobs"] == [{"name": "added-meanwhile", "source": "/a", "repo": "/r"}]
     assert back["repo_sizes"]["restic:x"]["bytes"] == 5 and back["limit_alerted"] == {"b2:b": 2}
     back["repo_sizes"]["restic:x"] = {"bytes": 1, "time": 1.0, "history": []}    # an older copy, saved by the app
     BM.save_state(back)

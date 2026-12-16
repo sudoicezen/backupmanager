@@ -18,8 +18,8 @@
             {"kind": "textarea", "id": "added", "label": "➕ Added folders — real folders on this computer, one per line, "
              "backed up to every destination (the plan's own folders above stay as they are; the next run reads only "
              "the new ones):", "value": "\n".join(job.get("added_paths") or [])},
-            {"kind": "input", "id": "excludes", "label": "Excludes (comma separated):",
-             "value": ", ".join(job.get("excludes", []))},
+            {"kind": "textarea", "id": "excludes", "label": "Leave out — one name or pattern per line (a comma is part of it):",
+             "value": "\n".join(job.get("excludes") or [])},
             *alert_fields(self.state, job, "this plan"),
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
             {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
@@ -87,7 +87,7 @@
                                                        "keep-monthly", "keep-yearly") if int(v.get(k) or 0)}
             maps, _ = parse_mappings(v["maps"])
             job["maps"] = [{"host": m["host"], "snap": m["container"]} for m in maps]
-            job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
+            job["excludes"] = [e.strip() for e in v["excludes"].splitlines() if e.strip()]
             br_set_added(job, [x.strip() for x in v.get("added", "").splitlines() if x.strip()])
             apply_alert_values(job, v)
             job["prune_weekly"] = bool(v["prune"])

@@ -327,6 +327,7 @@ import copy
 import difflib
 import contextlib
 import errno
+import fcntl
 import fnmatch
 import faulthandler
 import functools
@@ -522,11 +523,11 @@ def _bm_keep_cursor():
         back = None
         if getattr(self, "row_count", 0) and self.cursor_row > 0 and self.id not in skip:
             try:   # (the same ITEM, by its first column — not the same row number: the rows may be others now)
-                back = first(self.get_row_at(self.cursor_row)[0])
+                back = [first(c) for c in self.get_row_at(self.cursor_row)]
             except Exception:  # noqa: BLE001
                 back = None
         res = orig_clear(self, columns)
-        self._bm_back_to = back
+        self._bm_back_to, self._bm_best = back, 0
         if back is not None:   # (only for the refill that follows now — never a later, unrelated row)
             self.call_after_refresh(lambda: setattr(self, "_bm_back_to", None))
         return res
@@ -534,8 +535,10 @@ def _bm_keep_cursor():
     def add_row(self, *cells, **kw):
         key = orig_add(self, *cells, **kw)
         back = getattr(self, "_bm_back_to", None)
-        if back is not None and cells and first(cells[0]) == back:
-            self._bm_back_to = None
+        # (the row most like it: two users on one host have the same first column)
+        like = sum(1 for a, b in zip(back or [], cells) if a == first(b)) if back and cells and first(cells[0]) == back[0] else 0
+        if like > getattr(self, "_bm_best", 0):
+            self._bm_best = like
             try:
                 self.move_cursor(row=self.row_count - 1, animate=False)
             except Exception:  # noqa: BLE001

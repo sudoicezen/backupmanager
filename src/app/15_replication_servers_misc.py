@@ -343,7 +343,7 @@
             {"kind": "input", "id": "pw", "label": "Password or API token secret:", "password": True, "value": ""},
             {"kind": "input", "id": "fp", "label": "Server fingerprint (Dashboard › Show Fingerprint):", "value": ""},
             {"kind": "input", "id": "ns", "label": "Namespace (optional):", "value": ""},
-            {"kind": "input", "id": "src", "label": "Folders (comma-separated):", "value": str(Path.home())},
+            {"kind": "textarea", "id": "src", "label": "Folders, one per line:", "value": str(Path.home())},
             {"kind": "select", "id": "schedule", "label": "When:", "value": "*-*-* 02:30:00",
              "options": [("Every night 02:30", "*-*-* 02:30:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
                          ("Only when I start it", "manual")]},
@@ -353,6 +353,10 @@
         def validate(v: dict) -> str | None:
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["name"].strip()):
                 return "Name: letters, digits, - _ . only."
+            if any(pbs_unit_base(j) == pbs_unit_base({"name": v["name"].strip()}) for j in self.state.get("pbs_jobs", [])):
+                return "There's already a Proxmox job with that name — it would take the other one's script and password."
+            if sources_problem(parse_source_lines(v["src"])):
+                return sources_problem(parse_source_lines(v["src"]))
             if "@" not in v["repo"] or ":" not in v["repo"]:
                 return "Repository looks like user@pbs@server:datastore."
             if not v["pw"]:
@@ -373,7 +377,7 @@
             kd = [int(x) for x in v["keep"].split("/")] if v["keep"].strip() else []
             job = {"name": v["name"].strip(), "repository": v["repo"].strip(), "password_file": str(pf),
                    "fingerprint": v["fp"].strip(), "namespace": v["ns"].strip(),
-                   "sources": [os.path.expanduser(x.strip()) for x in v["src"].split(",") if x.strip()],
+                   "sources": parse_source_lines(v["src"]),
                    "schedule": v["schedule"],
                    "keep": dict(zip(("daily", "weekly", "monthly"), kd)) if kd else {}}
             ok, msg = install_pbs_job(job)

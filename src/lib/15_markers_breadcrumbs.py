@@ -985,6 +985,26 @@ def sync_loop_problem(source: str, dests: list[str], mounts: list[dict]) -> str 
 
 
 
+def shared_mirror_dest(res: dict, syncs: list[dict], mounts: list[dict], editing: dict | None = None) -> list[str]:
+    """Other one-way syncs whose Path 2 meets this one's where a mirror deletes: a mirror removes everything in its
+    Path 2 that isn't in its own Path 1 — so also what another sync brought there (the same folder, or one inside it)."""
+    out = []
+    def wipes(a: dict, da: str, b: str) -> bool:     # a's mirror into da reaches b
+        x, y = resolve_sync_endpoint(da, mounts), resolve_sync_endpoint(b, mounts)
+        return a.get("mode", "oneway") == "oneway" and x[0] == y[0] and \
+            (x[1] == y[1] or not x[1] or (y[1].rstrip("/") + "/").startswith(x[1].rstrip("/") + "/"))
+    for j in syncs:
+        if j is editing or j.get("mode") == "bisync" or res.get("mode") == "bisync":
+            continue
+        for d in sync_dests(res):
+            for jd in sync_dests(j):
+                if wipes(res, d, jd):
+                    out.append(f"this sync's mirror into {d} would delete what '{j.get('label') or j.get('id')}' puts in {jd}")
+                if wipes(j, jd, d):
+                    out.append(f"'{j.get('label') or j.get('id')}' mirrors into {jd} and would delete what this sync puts in {d}")
+    return out
+
+
 def opposing_sync_problem(res: dict, syncs: list[dict], mounts: list[dict], editing: dict | None = None) -> str | None:
     """Two syncs pointing in opposite directions over the same folders (A→B and B→A, or a mirror next to a two-way
     sync of the same pair): each run deletes or overwrites what the other just brought over."""

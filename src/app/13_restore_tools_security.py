@@ -606,10 +606,17 @@
             rc, out = _run_quiet(restic_ctx_cmd(ctx, "key", "remove", old_id, "--password-file", tmp), timeout=300)
             log.append("✅ old password removed" if rc == 0 else f"⚠️ the old password couldn't be removed "
                        f"(both work for now): {out.strip()[-200:]}")
-        fd, tmp = tempfile.mkstemp(prefix="bm-newpw-")
+        # (on the disk, among your other passwords, BEFORE the repository changes: with the terminal closed or the power
+        # gone half-way, a password the app made up was nowhere but in memory — nobody could open the backups again)
+        RESTIC_SECRETS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f"new-password-{sanitize_slug(str(job.get('name') or 'job'))}-", suffix=".pass",
+                                   dir=RESTIC_SECRETS_DIR)
+        kept = []      # (filled once the job's own file has it)
         try:
             with os.fdopen(fd, "w") as fh:
                 fh.write(new + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             os.chmod(tmp, 0o600)
             if kind in ("restic", "backrest"):
                 ctx = self._restic_ctx_for_br(job) if kind == "backrest" else self._restic_ctx_for_job(job, idx)
@@ -675,6 +682,8 @@
                     log.append(f"✅ password file updated: {f2}" if ok2 else f"❌ {f2}: {err2}")
                     if not ok2:   # (a plan's file still has the old one: never take the old key away from it)
                         drop_old.clear()
+                if not any(x.startswith("❌") for x in log):
+                    kept.append(True)
                 for c2, old2 in drop_old:
                     remove_old(c2, old2)
                 log_activity("Security", f"Password changed for {_no_login(r['repo'])} ({job_title(kind, job)})")
@@ -708,6 +717,9 @@
                 fd2 = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd2, "w") as fh:
                 fh.write(new + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            kept.append(True)
             log.append(f"✅ password file updated: {target}" + (f" (its own now — {', '.join(shared)} keep(s) {pf})"
                                                                 if shared else ""))
             # (every other job on this repository gets the new password BEFORE the old key goes — B7's order for
@@ -736,10 +748,9 @@
                                            f"    {new}\n\nThen put it in the job's password file ({pf})."
                                            if changed else ""))
         finally:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            if kept or not changed:      # (else the only place the new password is written down: the Doctor names it)
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
 
     # ----- 🚀 first-run guide -----
     def _firstrun_maybe_offer(self) -> None:

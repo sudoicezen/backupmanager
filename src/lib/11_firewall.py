@@ -70,6 +70,10 @@ def private_config_dir() -> None:
         if not CONFIG_DIR.is_symlink() and CONFIG_DIR.stat().st_uid == os.getuid() and \
                 CONFIG_DIR.stat().st_mode & 0o077:
             os.chmod(CONFIG_DIR, 0o700)
+        for f in CONFIG_DIR.glob(".state-*.tmp"):       # (left by a save that was killed: the whole settings, unseen)
+            with contextlib.suppress(OSError):
+                if time.time() - f.stat().st_mtime > 3600:
+                    f.unlink()
         for f in (CONFIG_DIR / "run" / "backupmanager-env").glob("*.env"):   # (.104/.105 left these on disk)
             if time.time() - f.stat().st_mtime > 86400:
                 f.unlink()
@@ -88,6 +92,51 @@ def job_scripts_on_disk() -> bool:
 
 STATE_JOB_LISTS = ("syncs", "restic_jobs", "backup_jobs", "backrest_jobs", "replications", "snapshot_jobs",
                    "mounts", "cfgbak_jobs", "monitors", "ssh_hosts", "rehearsals", "pbs_jobs", "discovered_sync_units")
+
+
+def _job_repair(k: str, j: dict) -> tuple[str, list[str]]:
+    """One job's fields: (why it can't be used at all or "", the fields put right). A damaged "keep" number becomes
+    "keep everything" — a guess there would delete backups."""
+    need = {"restic_jobs": ("name", "repo"), "backup_jobs": ("name", "repo", "engine"), "backrest_jobs": ("name", "uri"),
+            "syncs": ("source", "dest"), "mounts": ("name", "mount_point")}.get(k, ())
+    for f in need:
+        if not isinstance(j.get(f), str) or not j[f].strip():
+            return f"no usable '{f}'", []
+    if k == "backup_jobs" and j["engine"] not in ("borg", "kopia", "tar"):
+        return f"unknown kind '{j['engine']}'", []
+    fixed: list[str] = []
+    if not need:
+        return "", fixed
+    if k in ("restic_jobs", "backup_jobs"):
+        src = j.get("sources")
+        if src is not None and not (isinstance(src, list) and all(isinstance(x, str) for x in src)):
+            j["sources"] = [x for x in src if isinstance(x, str)] if isinstance(src, list) else []
+            fixed.append("sources")
+        if not j.get("sources"):
+            j.pop("sources", None)
+            if not isinstance(j.get("source"), str) or not j["source"]:
+                return "no usable folders", []
+    if "schedule" in j and not isinstance(j["schedule"], str):
+        j["schedule"] = "0 * * * *" if k == "syncs" else "daily"
+        fixed.append("schedule")
+    for f, kind in (("extra_repos", dict), ("extra_dests", dict), ("pre_steps", dict), ("added_paths", str), ("maps", dict)):
+        if f in j and not (isinstance(j[f], list) and all(isinstance(x, kind) for x in j[f])):
+            j[f] = [x for x in j[f] if isinstance(x, kind)] if isinstance(j[f], list) else []
+            fixed.append(f)
+    for f in ("limits", "retention", "env"):
+        if f in j and not isinstance(j[f], dict):
+            j[f] = {}
+            fixed.append(f)
+    if "excludes" in j and not isinstance(j["excludes"], (str, list)):
+        j["excludes"] = [] if k == "backrest_jobs" else ""
+        fixed.append("excludes")
+    for f in [f for f in j if f.startswith("keep_")]:
+        try:
+            int(j[f] if j[f] != "" else 0)
+        except (TypeError, ValueError, OverflowError):
+            j[f] = -1 if k == "restic_jobs" else 100000
+            fixed.append(f)
+    return "", fixed
 
 
 def state_repair_types(data: dict) -> list[str]:
@@ -120,6 +169,15 @@ def state_repair_types(data: dict) -> list[str]:
         elif isinstance(v, list) and not all(isinstance(x, dict) for x in v):
             data[k] = [x for x in v if isinstance(x, dict)]
             fixed.append(k)
+        for j in list(data.get(k) or []):      # (one damaged field in one job stopped every start of the app)
+            why, put = _job_repair(k, j)
+            if why:      # (kept, and said by the Doctor — never dropped unseen)
+                data[k].remove(j)
+                if not isinstance(data.get("set_aside"), list):
+                    data["set_aside"] = []
+                data["set_aside"].append({"list": k, "job": j, "why": why})
+            if why or put:
+                fixed.append(f"{k}: {j.get('label') or j.get('name') or j.get('id') or '?'} ({why or ', '.join(put)})")
     if fixed:
         with contextlib.suppress(Exception):
             log_activity("Settings", "Damaged parts of the settings file were set back to empty", ", ".join(fixed))
@@ -158,6 +216,7 @@ def load_state() -> dict:
             except (TypeError, ValueError):
                 LOADED_SETTINGS_FORMAT = 0
             data = {**copy.deepcopy(DEFAULT_STATE), **raw}
+            _state_base_set(data, blob.decode("utf-8"))
             state_repair_types(data)
             for s in data.get("syncs", []):
                 if "mode" not in s:
@@ -229,12 +288,125 @@ def save_measured(state: dict, alerted_only: bool = False) -> None:
             os.unlink(tmp)
 
 
+# The settings as this program last read or wrote them: (the file's text, what it meant in memory then). A file that
+# says something else at the next save was changed by someone else meanwhile — another window, a timer.
+# One for each settings object in use (a timer's code may read a second one while the app holds its own: reading must
+# never make the app's older one look up to date), the newest last.
+_STATE_BASES: list[tuple[dict, str, dict]] = []
+_STATE_LOCK = threading.RLock()
+
+
+def _state_base_set(state: dict, text: str) -> None:
+    with _STATE_LOCK:
+        _STATE_BASES[:] = [b for b in _STATE_BASES if b[0] is not state][-30:] + [(state, text, json.loads(text))]
+
+
+def _state_base(state: dict) -> tuple[str, dict] | None:
+    """What these settings were at their last read or save (one made from a read object, like a restored config
+    backup's: the newest read)."""
+    for obj, text, mem in reversed(_STATE_BASES):
+        if obj is state:
+            return text, mem
+    return _STATE_BASES[-1][1:] if _STATE_BASES else None
+
+
+def _item_key(x) -> str | None:
+    """What a job or host is known by in its list (two engines may have a job of the same name)."""
+    if isinstance(x, dict):
+        for k in ("id", "plan_id", "name", "host"):
+            if isinstance(x.get(k), (str, int)) and x.get(k) != "":
+                return f"{k}={x[k]}|{x.get('engine', '')}"
+    return None
+
+
+def merge_settings(base, mine, theirs, path: str = ""):
+    """Both sides' changes since `base`: what only one of them changed is taken from that one — item by item in lists of
+    jobs, so a job added in one window isn't lost (nor a removed one brought back) by a save in the other. Where both
+    changed the same thing, this window's counts."""
+    if mine == base:
+        return theirs
+    if theirs == base or mine == theirs:
+        return mine
+    if isinstance(mine, dict) and isinstance(theirs, dict):
+        b = base if isinstance(base, dict) else {}
+        out = {}
+        for k in [*mine, *(k for k in theirs if k not in mine)]:
+            if k in mine and k in theirs:
+                out[k] = merge_settings(b.get(k), mine[k], theirs[k], f"{path}.{k}")
+            elif k in mine:
+                if k not in b or mine[k] != b[k]:     # (theirs dropped it: gone, unless changed here)
+                    out[k] = mine[k]
+            elif k not in b or theirs[k] != b[k]:
+                out[k] = theirs[k]
+        return out
+    if isinstance(mine, list) and isinstance(theirs, list):
+        b = base if isinstance(base, list) else []
+        keys = [[_item_key(x) for x in lst] for lst in (b, mine, theirs)]
+        if all(None not in ks and len(set(ks)) == len(ks) for ks in keys) and (mine or theirs):
+            bd, md, td = ({k: x for k, x in zip(ks, lst)} for ks, lst in zip(keys, (b, mine, theirs)))
+            out = []
+            for k in [*md, *(k for k in td if k not in md)]:
+                if k in md and k in td:
+                    out.append(merge_settings(bd.get(k), md[k], td[k], path))
+                elif k in md:
+                    if k not in bd or md[k] != bd[k]:
+                        out.append(md[k])
+                elif k not in bd or td[k] != bd[k]:
+                    out.append(td[k])
+            return out
+    return mine
+
+
+def _take_in_place(old, new):
+    """Put merged settings into the objects the pages hold: a job a page is working on must stay the one in the settings
+    (a copy in its place, and what the page changes next would be saved nowhere)."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        for k in [k for k in old if k not in new]:
+            del old[k]
+        for k, v in new.items():
+            old[k] = _take_in_place(old[k], v) if k in old else v
+        return old
+    if isinstance(old, list) and isinstance(new, list):
+        mine = {k: x for x in old if (k := _item_key(x)) is not None}
+        old[:] = [_take_in_place(mine.pop(_item_key(x)), x) if _item_key(x) in mine else x for x in new]
+        return old
+    return new
+
+
 def save_state(state: dict) -> None:
+    """Save the settings. If the file changed since this program last read it (another window is open, a timer saved),
+    both sides' changes are kept — the last save used to win, and a job added in the other window was gone."""
     private_config_dir()
+    with _STATE_LOCK:
+        lk = None
+        try:
+            lk = open(CONFIG_DIR / ".state.lock", "a")
+            for _ in range(100):            # (10 seconds at most: a stuck one never blocks saving)
+                try:
+                    fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+        except OSError:
+            pass
+        try:
+            _save_state_locked(state)
+        finally:
+            if lk:
+                lk.close()
+
+
+def _save_state_locked(state: dict) -> None:
     try:
         old_text = STATE_FILE.read_text() if STATE_FILE.exists() else ""
     except OSError:
         old_text = ""
+    base = _state_base(state)
+    if old_text and base and old_text != base[0]:
+        with contextlib.suppress(ValueError):
+            theirs = json.loads(old_text)
+            if isinstance(theirs, dict):
+                _take_in_place(state, merge_settings(base[1], json.loads(json.dumps(state)), theirs))
     text = json.dumps(state, indent=2)
     # (a temporary file of its own — two saves at once never mix — created yours-only (0600) from the start)
     fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".state-", suffix=".tmp")
@@ -256,6 +428,7 @@ def save_state(state: dict) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+    _state_base_set(state, text)
     if old_text and old_text != text:
         try:
             _log_state_changes(old_text, state)   # 🕘 Activity Log: what changed, with the copy from before

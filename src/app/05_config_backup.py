@@ -1370,6 +1370,8 @@
                 return f"Enter (or pick) a {what} location."
             if repo in taken:
                 return "That's already one of this job's destinations."
+            if dest_path_problem(repo):
+                return dest_path_problem(repo)
             if kind == "borg" and (is_rclone_remote(repo) or repo.startswith("rclone:")):
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")

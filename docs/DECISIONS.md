@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)](#ten-review-passes-7-and-9-odd-data-and-two-things-at-once-decided-2026-12-15)
 - [Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15 — planned)](#past-decisions-looked-at-again-safe-defaults-with-the-choice-shown-decided-2026-12-15--planned)
 - [When fixes go round in circles: choose, or let the user choose (decided 2026-12-15)](#when-fixes-go-round-in-circles-choose-or-let-the-user-choose-decided-2026-12-15)
 - [A sync waits up to 30 minutes for a server's answer (decided 2026-12-15)](#a-sync-waits-up-to-30-minutes-for-a-servers-answer-decided-2026-12-15)
@@ -85,6 +86,22 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)
+
+- **Two windows save the settings: both sides' changes are kept.** Compared with what each window last read, item by item
+  in the lists of jobs; where both changed the same thing, the one saving last counts. Given up: refusing a second window
+  (the timers save settings too).
+- **A damaged "keep" number means keep everything**, never the usual default: a guess would delete backups. A job that
+  can't be used (no name, no address) is set aside in the settings and named by the Doctor, not dropped.
+- **Two mirrors into one place: a typed warning, not a refusal.** Someone may empty one on purpose. Existing pairs are
+  asked only when their places or mode change.
+- **A two-way sync locks both sides**, in an order that depends only on their names, so two computers can't each hold one
+  and wait for the other. Given up: a little time on a slow remote that is Path 1.
+- **A job's own repository inside the folder it backs up is left out**, without asking: saving it has no use and doubles
+  it every run. Existing jobs get this when their files are written again (settings format 43).
+- **A destination that isn't a full path is refused only when it's new.** An existing one is named by the Doctor: changing
+  it without asking could start an empty repository next to the real one.
 
 ## Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15 — planned)
 

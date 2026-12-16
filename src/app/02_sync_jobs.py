@@ -155,6 +155,16 @@
             if plain:
                 self._crypt_ask_new_sync(res, plain)
                 return
+        if not res.get("_shared_ok") and (existing is None or existing.get("mode") != res.get("mode")
+                                          or set(sync_dests(existing)) != set(sync_dests(res))):
+            meet = shared_mirror_dest(res, self.state.get("syncs", []), self.state.get("mounts", []), existing)
+            if meet:
+                self._confirm("⚠️ Two syncs into the same place", "A mirror makes Path 2 the same as Path 1: whatever isn't "
+                              "in Path 1 is deleted there. Here:\n  • " + "\n  • ".join(meet) + "\n\nEach run would undo "
+                              "the other one. Safer: give each sync its own folder in Path 2, or use Copy mode for both "
+                              "(it never deletes).", "Save it anyway",
+                              lambda: self._save_sync_job({**res, "_shared_ok": True}, existing), "error")
+                return
         # (another scheduled job on the same folder starts within minutes: a gentle note with a free time — safe
         # either way: each has its own snapshot, and writers wait for each other — it only doubles the disk's load)
         if not res.get("_gap_ok"):
@@ -309,6 +319,7 @@
             places_ok_now = True
         res.pop("_unsafe_ok", None)
         res.pop("_gap_ok", None)
+        res.pop("_shared_ok", None)
         res.pop("_cmp_ok", None)
         res.pop("_root_ok", None)
         res.pop("_crypt_asked", None)

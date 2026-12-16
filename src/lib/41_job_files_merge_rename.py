@@ -411,13 +411,17 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     run_systemctl_user("daemon-reload")
     # password files named after the job (only the ones backupmanager made)
     targets = [job] + list(job.get("extra_repos") or [])
+    gone: list[Path] = []
     for t in targets:
         pf = t.get("password_file") or ""
         p = Path(os.path.expanduser(pf)) if pf else None
         if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(old):
             np = p.with_name(new + p.name[len(old):])
             if not np.exists():
-                p.rename(np)
+                # (copied, not moved: cut off before the settings were saved, they named a file that was gone — and
+                # saving the job again then made up a NEW password)
+                shutil.copy2(p, np)
+                gone.append(p)
                 for t2 in targets:            # a file shared by several destinations moves once
                     if t2.get("password_file") == pf:
                         t2["password_file"] = str(np)
@@ -451,6 +455,11 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
         sizes[f"{kind}:{new}"] = sizes.pop(f"{kind}:{old}")
     for srv in state.get("rest_servers", []):
         srv["jobs"] = [new if x == old else x for x in srv.get("jobs", [])]
+    if gone:
+        save_state(state)
+        for p in gone:
+            with contextlib.suppress(OSError):
+                p.unlink()
     return notes
 
 

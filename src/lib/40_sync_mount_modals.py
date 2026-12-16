@@ -86,7 +86,8 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield from self._side("dst", "Path 2 — to (destination)", dests[0] if dests else "")
             yield Label("Also send Path 1 to (optional, one-way/copy only — full locations, comma-separated):")
             # (separated by commas — or by ; when one of them has a comma in its name)
-            yield Input(value=("; " if any("," in d for d in dests[1:]) else ", ").join(dests[1:]), id="s-extra",
+            yield Input(value="; ".join(dests[1:]) + ";" if any("," in d for d in dests[1:]) else ", ".join(dests[1:]),
+                        id="s-extra",
                         placeholder="e.g. /mnt/usb/photos, me@nas:/backup/photos" if self.tool == "rsync"
                         else "e.g. gdrive:Backups/Photos, /mnt/usb/photos")
             yield Label("[bold]Skip these[/bold] — one per line: a name (node_modules), a path from the top of Path 1 "
@@ -1344,7 +1345,7 @@ class AgreeModal(ModalScreen[bool]):
     AgreeModal { align: center middle; }
     #agree-box { width: 84; max-width: 96%; height: auto; max-height: 90%; border: heavy $error;
                  background: $surface; padding: 1 2; }
-    #agree-head { color: $error; text-style: bold; margin-bottom: 1; }
+    #agree-head { color: $error; text-style: bold; margin-bottom: 1; width: 100%; height: auto; }
     #agree-body { height: auto; max-height: 20; margin-bottom: 1; }
     #agree-body Label { width: 100%; }   /* (wrapped to the box: a long warning was cut off at its right edge) */
     #agree-buttons { height: auto; margin-top: 1; }
@@ -1372,6 +1373,19 @@ class AgreeModal(ModalScreen[bool]):
             self.query_one("#agree-input", Input).focus()
         except Exception:   # closed again before it finished opening
             pass
+
+        self._fit()
+
+    def on_resize(self) -> None:
+        self._fit()
+
+    def _fit(self) -> None:
+        """On a small screen the text scrolls: the box to type in and the buttons always show."""
+        def fit() -> None:
+            with contextlib.suppress(Exception):     # (closed again meanwhile)
+                head = self.query_one("#agree-head").outer_size.height
+                self.query_one("#agree-body").styles.max_height = min(20, max(3, int(self.size.height * 0.9) - head - 15))
+        self.call_after_refresh(fit)
 
     @staticmethod
     def _ok(text: str) -> bool:

@@ -34,16 +34,20 @@ ZFS_TUNING_PRESETS: dict[str, dict[str, str]] = {
 }
 
 
+def _scan_run(cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    """A listing for a page; a disk that stopped answering counts as a failed one — never a wait for ever."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "no answer")
+
+
 def scan_zfs_pools_and_datasets() -> dict:
     pools: list[dict] = []
     datasets: list[dict] = []
 
     if shutil.which("zpool"):
-        res = subprocess.run(
-            ["zpool", "list", "-H", "-o", "name,size,alloc,free,health"],
-            capture_output=True,
-            text=True,
-        )
+        res = _scan_run(["zpool", "list", "-H", "-o", "name,size,alloc,free,health"])
         if res.returncode == 0:
             for line in res.stdout.splitlines():
                 parts = line.split("\t")
@@ -57,14 +61,7 @@ def scan_zfs_pools_and_datasets() -> dict:
                     })
 
     if shutil.which("zfs"):
-        res = subprocess.run(
-            [
-                "zfs", "list", "-H", "-t", "filesystem,volume",
-                "-o", "name,type,used,avail,mountpoint,compression,recordsize,volblocksize",
-            ],
-            capture_output=True,
-            text=True,
-        )
+        res = _scan_run(["zfs", "list", "-H", "-t", "filesystem,volume", "-o", "name,type,used,avail,mountpoint,compression,recordsize,volblocksize"])
         if res.returncode == 0:
             for line in res.stdout.splitlines():
                 parts = line.split("\t")
@@ -383,7 +380,7 @@ def scan_btrfs_filesystems_and_subvolumes() -> dict:
     if not shutil.which("btrfs"):
         return {"filesystems": filesystems, "subvolumes": subvolumes}
 
-    res_fs = subprocess.run(["btrfs", "filesystem", "show"], capture_output=True, text=True)
+    res_fs = _scan_run(["btrfs", "filesystem", "show"])
     if res_fs.returncode == 0:
         cur_uuid = ""
         cur_total = "-"

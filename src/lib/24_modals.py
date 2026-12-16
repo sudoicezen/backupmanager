@@ -633,7 +633,14 @@ class ResticJobModal(ModalScreen[dict | None]):
         if ":" not in repo:
             repo = os.path.expanduser(repo)
         schedule = self.query_one("#r-sched-custom", Input).value.strip() or "manual"
-        why = oncalendar_problem(schedule)
+        if not name or not repo:
+            self.app.notify("The job needs a name (letters or digits)." if not name else "Where should the backups go? "
+                            "Fill in the repository.", severity="error", timeout=10)
+            return
+        more = [] if self.existing else [x.strip() for x in self.query_one("#r-extra", TextArea).text.splitlines()]
+        # (an existing job's own address isn't refused: changing its schedule must stay possible — the Doctor says it)
+        news = [x for x in [repo, *more] if x and x != (self.existing or {}).get("repo")]
+        why = next((w for w in map(dest_path_problem, news) if w), None) or oncalendar_problem(schedule)
         if why:
             self.app.notify(why, severity="error", timeout=12)
             return

@@ -4,10 +4,10 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 6,
-   "sha256": "f65c2baf574799728d4cb51569687a809f5c99c3a3eacc48a9bb58d1e45684a5",
+   "version": 7,
+   "sha256": "396f7849e0a3bc4048347b4c6e6665aeffbb3da199ed317e357bd02989add621",
    "core_min": "2026.12.15.2",
-   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/…) is read for the check through sudo — never an empty one. Picks the right Backrest container (a running one, the closest mount). A repository with no env, or a plan with one path as text, no longer crashes. Uses the app's own number reader instead of a copy of it (a copy with the same name replaced the app's for everything while the add-on was on)."
+   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/…) is read for the check through sudo — never an empty one. Picks the right Backrest container (a running one, the closest mount). A repository with no env, or a plan with one path as text, no longer crashes. Uses the app's own number reader instead of a copy of it (a copy with the same name replaced the app's for everything while the add-on was on). A conversion to a normal job that's cut off half-way is said by the Setup Doctor: the plan's timer was off and nothing backed its folders up."
   },
   "container_common.py": {
    "id": "container_common",

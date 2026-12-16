@@ -3281,3 +3281,76 @@ def test_restic_keeps_old_snapshots_while_the_source_is_empty(home):
     assert len(snaps) == 2, len(snaps)                                # (keep-daily 1 would have left only the empty one)
     log = "".join(p.read_text(errors="replace") for p in (BM.SCRIPTS_DIR / "logs").rglob("*v6*.log"))
     assert "folders being backed up are EMPTY" in log
+
+
+def test_a_repository_inside_its_own_folder_isnt_saved_into_itself(home, tmp_path):
+    """Pass 7 of the ten: a repository inside the folder it backs up saved itself too: each run grew it by its own size.
+    The folder is also reached through a link. Real restic, and Kopia where it's installed."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import json
+    _t, src, pw = home
+    link = tmp_path / "link[1]"
+    link.symlink_to(src)
+    repo = src / "my backups" / "repo"
+    repo.parent.mkdir()
+    job = _job(tmp_path, src, pw, repo=str(link / "my backups" / "repo"))
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    for _ in range(2):
+        _run(BM.SCRIPTS_DIR / "restic-backup-home.sh")
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    ls = subprocess.run(["restic", "ls", "latest", "--json"], env=env, capture_output=True, text=True, timeout=120).stdout
+    paths = [json.loads(x).get("path", "") for x in ls.splitlines()]
+    assert any(p.endswith("a.txt") for p in paths) and not any("my backups/repo" in p for p in paths), paths[-5:]
+
+
+def test_tar_leaves_another_computers_half_written_archive(home):
+    """Pass 9 of the ten: a tar job deleted every .partial of its name — also one another computer was writing just then."""
+    tmp_path, src, pw = home
+    dest = tmp_path / "tars"
+    dest.mkdir()
+    job = _job(tmp_path, src, pw, repo=str(dest), engine="tar", keep_last=3)
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    script = BM.SCRIPTS_DIR / "tar-backup-home.sh"
+    _run(script)
+    made = next(p.name for p in dest.iterdir() if ".tar" in p.name and "partial" not in p.name)
+    prefix = made[:BM.re.search(r"-\d{4}-\d\d-\d\d_", made).start()]
+    theirs, ours = dest / f"{prefix}-2026-01-01_01-01-01.tar.gz.partial", dest / f"{prefix}-2026-01-02_01-01-01.tar.gz.partial"
+    theirs.write_text("another computer is writing this")
+    ours.write_text("left by this computer")
+    notes = [p for p in (BM.SCRIPTS_DIR / "logs").rglob(".*.made.*.partial")]
+    assert len(notes) == 1, notes
+    notes[0].write_text(ours.name + "\n")
+    _run(script)
+    assert theirs.exists() and not ours.exists()
+
+
+def test_two_way_sync_locks_both_sides(home, tmp_path):
+    """Pass 9: the lock that makes computers take turns was only put in Path 2. With the shared folder as Path 1 it was
+    never seen: both synced at once. Another computer's lock in EITHER side now makes this run wait its turn."""
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    import time
+    a, b = tmp_path / "hub", tmp_path / "mine"
+    for d in (a, b):
+        d.mkdir()
+        (d / "same.txt").write_text("x\n")
+        assert BM.ensure_sync_marker(str(d))[0]
+    job = {"id": "turns", "label": "turns", "source": str(a), "dest": str(b), "mode": "bisync", "trigger": "manual"}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    ok, msg = BM.apply_sync_job(st, job)
+    assert ok, msg
+    script = job["script_path"]
+    _run(Path(script))
+    for side in (a, b):
+        assert not (side / ".backupmanager-kept" / "sync.lock").exists(), "its own lock is taken away again"
+    lock = a / ".backupmanager-kept" / "sync.lock"
+    lock.parent.mkdir(exist_ok=True)
+    lock.write_text(f"another-machine tok-1 1 {int(time.time())}\n")
+    (a / "new.txt").write_text("y\n")
+    subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120,
+                   env={**os.environ, "HUB_LOCK_TRIES": "2", "HUB_LOCK_WAIT": "0"})
+    assert not (b / "new.txt").exists() and "tok-1" in lock.read_text()
+    lock.unlink()
+    _run(Path(script))
+    assert (b / "new.txt").exists()

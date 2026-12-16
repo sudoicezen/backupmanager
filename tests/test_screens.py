@@ -7066,7 +7066,7 @@ def test_research_fixes_161(tmp_path, monkeypatch):
     assert "dumpxml --inactive" in vm and "already running on a backup snapshot" in vm and "domfsthaw" in vm
     sd = "\n".join(BM.vm_step_bash({"vm": "web", "mode": "shutdown"}))
     assert sd.index(" start web") < sd.index("shut down\"")   # (started again afterwards, whatever happens)
-    assert '"shut off" ] && break; sleep 5; done; virsh' in sd.replace('\\"', '"')
+    assert '"shut off" ] && break; sleep 5; done; env LC_ALL=C virsh' in sd.replace('\\"', '"')
     # restic: "keep all" on restic < 0.16 is a big number, never -1; only this computer's snapshots are thinned
     fake = tmp_path / "bin"
     fake.mkdir()

@@ -531,19 +531,21 @@
                 self.set_status(f"❌ {msg}")
                 return
             script = _snapshot_lib_dir(snapshot_unit_base(j)) / f"{snapshot_unit_base(j)}.sh"
-            res = subprocess.run(["sudo", "-n", str(script), "--prune-only"], capture_output=True, text=True,
-                                 timeout=600)
-            out = (res.stdout + res.stderr).strip()
+            self._in_background(lambda: _run_quiet(["sudo", "-n", str(script), "--prune-only"], timeout=3600), done,
+                                f"⏳ Removing old snapshots of '{j['name']}'…")
+
+        def done(res: tuple[int, str]) -> None:
+            rc, out = res[0], res[1].strip()
             (self.refresh_zfs_snapshots if fs == "zfs" else self.refresh_btrfs_snapshots)()
             n = sum(1 for l in out.splitlines() if l.startswith(("Destroyed", "Delete subvolume")))
-            self.set_status(f"✅ Pruned '{j['name']}': {n} snapshot(s) removed." if res.returncode == 0
+            self.set_status(f"✅ Pruned '{j['name']}': {n} snapshot(s) removed." if rc == 0
                             else f"❌ Prune failed: {out[-200:]}")
             if out:
                 self._show_text(f"Prune '{j['name']}'", out)
 
         self._confirm(f"Prune automatic snapshots of '{j['name']}' now?",
-                      f"Applies the rotation without taking a new snapshot: {rule}. "
-                      "Snapshots you took by hand aren't touched.", "Prune", go, "warning")
+                      f"Applies the rotation without taking a new snapshot: {rule}. Automatic snapshots that don't fit it "
+                      "are deleted for good. Snapshots you took by hand aren't touched.", "Prune", go, "error")
 
     def _sched_remove(self, fs: str) -> None:
         j = self._sched_selected(fs)

@@ -7,7 +7,39 @@
 # of the config backup. Plain files only: `cp file.old-… file` puts an original back without this program.
 FH_DIR_DEFAULT = CONFIG_DIR / "file-history"
 FH_SETTINGS: dict = {}            # the app's state["file_history"] (set at start-up); defaults below
-FH_LOCK = threading.RLock()
+class _FhLock:
+    """One change of the index at a time: between this window's threads, and between two windows (each read the index,
+    added its own copies and wrote it back: the other's were no longer listed)."""
+
+    def __init__(self) -> None:
+        self._lock, self._depth, self._fh = threading.RLock(), 0, None
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._depth += 1
+        if self._depth == 1:
+            try:
+                CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._fh = open(CONFIG_DIR / ".file-history.lock", "a")
+                for _ in range(50):     # (5 seconds at most: history never blocks a save)
+                    try:
+                        fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+            except OSError:
+                self._fh = None
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._depth -= 1
+        if self._depth == 0 and self._fh:
+            self._fh.close()
+            self._fh = None
+        self._lock.release()
+
+
+FH_LOCK = _FhLock()
 FH_ORIG_MODES = {"forever": "Keep forever (recommended)", "days": "Keep for a number of days",
                  "none": "Don't keep it next to the file"}
 FH_COPY_MODES = {"days": "Keep for a number of days (default 30)", "forever": "Keep forever",
@@ -128,8 +160,7 @@ def fh_save(idx: dict) -> None:
     try:
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
-        tmp = d / "index.json.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".index-", suffix=".tmp")    # (two windows: each its own)
         with os.fdopen(fd, "w") as fh:
             json.dump(idx, fh, indent=1)
         os.replace(tmp, d / "index.json")

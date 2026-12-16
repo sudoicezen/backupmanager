@@ -46,6 +46,8 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **7** (not released yet) — a conversion to a normal job that's cut off half-way is said by the Setup Doctor (the plan's
+  timer was already off, so nothing backed its folders up).
 - **6** (2026-12-15) — uses the app's own number reader instead of a copy with the same name
   (while the add-on was on, the copy replaced the app's everywhere; they read numbers the same way).
 - **5** (2026-12-15) — picks the right Backrest container (a running one, the mount closest to

@@ -97,7 +97,8 @@
             name = sanitize_slug(v.get("name") or base.get("name", ""))
             if not name or not v.get("repo"):
                 return "Slug and repository/destination are required."
-            problem = sources_problem(v.get("source") or [])
+            problem = sources_problem(v.get("source") or []) or \
+                (dest_path_problem(v["repo"]) if v["repo"].strip() != (existing or {}).get("repo") else None)
             if problem:
                 return problem
             if not editing and any(j["name"] == name for j in self._engine_jobs(engine)):

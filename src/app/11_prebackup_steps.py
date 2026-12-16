@@ -632,7 +632,7 @@
         def validate(v: dict) -> str | None:
             for k in ("up", "down"):
                 try:
-                    if float(v[k] or 0) < 0:
+                    if not 0 <= float(v[k] or 0) < 1e6:      # ("inf" and "nan" are numbers too)
                         raise ValueError
                 except ValueError:
                     return "Limits must be numbers (MB/s)."

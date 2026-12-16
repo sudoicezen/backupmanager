@@ -77,7 +77,7 @@ def cron_to_oncalendar(cron: str) -> str | None:
             return "*"
         if re.fullmatch(r"\*/\d+", x):
             return f"0/{x[2:]}" if width else x
-        if re.fullmatch(r"[\d,\-]+", x):
+        if re.fullmatch(r"\d+(-\d+)?(,\d+(-\d+)?)*", x):
             parts = []
             for p in x.split(","):
                 if "-" in p:
@@ -91,7 +91,7 @@ def cron_to_oncalendar(cron: str) -> str | None:
     days = {"0": "Sun", "1": "Mon", "2": "Tue", "3": "Wed", "4": "Thu", "5": "Fri", "6": "Sat", "7": "Sun"}
     if dow == "*":
         dpart = ""
-    elif re.fullmatch(r"[0-7,\-]+", dow):
+    elif re.fullmatch(r"[0-7](-[0-7])?(,[0-7](-[0-7])?)*", dow):
         names = []
         for p in dow.split(","):
             if "-" in p:

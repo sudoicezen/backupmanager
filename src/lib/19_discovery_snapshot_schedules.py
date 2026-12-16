@@ -377,10 +377,7 @@ def _priv(cmd: list[str], ok_msg: str) -> tuple[bool, str]:
 def scan_zfs_snapshots() -> list[dict]:
     if not shutil.which("zfs"):
         return []
-    res = subprocess.run(
-        ["zfs", "list", "-H", "-t", "snapshot", "-o", "name,used,refer,creation", "-s", "creation"],
-        capture_output=True, text=True,
-    )
+    res = _scan_run(["zfs", "list", "-H", "-t", "snapshot", "-o", "name,used,refer,creation", "-s", "creation"])
     snaps = []
     if res.returncode == 0:
         for line in res.stdout.splitlines():

@@ -500,6 +500,7 @@
             for f in written:
                 with contextlib.suppress(OSError):
                     f.unlink()
+            job.pop("converting", None)
             if was_on and not job.get("timer_enabled", True):
                 job["timer_enabled"] = True
                 install_br_job(job, None)
@@ -508,6 +509,9 @@
                                   f"{why}\n\nNothing was changed: the plan runs as before." +
                                   ("\n" + "\n".join(notes) if notes else ""))
         # 1. the plan off first — and not mid-run: restic tag needs the repository to itself
+        # (written down first: cut off half-way, the plan was off, the new job not there, and nobody told)
+        job["converting"] = draft["name"]
+        save_state(self.state)
         if was_on:
             job["timer_enabled"] = False
             okp, msgp = install_br_job(job, None)
@@ -558,6 +562,7 @@
             self.state["restic_jobs"] = [j for j in self.state["restic_jobs"] if j is not draft]
             return undo(f"The job couldn't be written ({msg}). (The old snapshots keep the extra tag: harmless.)")
         job["converted_to"] = draft["name"]
+        job.pop("converting", None)
         save_state(self.state)
         log_activity("backrest", f"Plan '{name}' converted to the normal job '{draft['name']}'",
                      "the plan's timer is off; turning it back on (and the job's off) undoes it")

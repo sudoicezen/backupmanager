@@ -91,11 +91,22 @@ def fstab_with(text: str, entry: dict | None, replace_line: int | None = None, r
     return "\n".join(lines) + "\n"
 
 
+def fstab_raw() -> str:
+    """/etc/fstab as text, read as you (OSError when you may not). A byte that isn't UTF-8 — an old comment — is kept as it is, so
+    the same bytes are written back. The one way to read it; read_fstab() also tries sudo."""
+    return FSTAB_PATH.read_text(errors="surrogateescape")
+
+
+def shown_text(s: str) -> str:
+    """Text for the screen: a byte that isn't UTF-8 becomes "�"."""
+    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 def mounted_targets() -> dict[str, str]:
     """mount point → filesystem type, from /proc/self/mounts."""
     out = {}
     try:
-        for line in Path("/proc/self/mounts").read_text().splitlines():
+        for line in Path("/proc/self/mounts").read_text(errors="surrogateescape").splitlines():
             f = line.split()
             if len(f) >= 3:
                 out[fstab_unescape(f[1])] = f[2]
@@ -176,7 +187,7 @@ def fstab_backups() -> list[Path]:
 def read_fstab() -> str | None:
     """/etc/fstab's text (with sudo when it's not readable by you — some hardened systems); None = couldn't read."""
     try:
-        return FSTAB_PATH.read_text(errors="surrogateescape")      # (an odd letter in an old comment)
+        return fstab_raw()
     except OSError:
         r = subprocess.run(["sudo", "-n", "cat", str(FSTAB_PATH)], capture_output=True, text=True, errors="surrogateescape")
         return r.stdout if r.returncode == 0 else None

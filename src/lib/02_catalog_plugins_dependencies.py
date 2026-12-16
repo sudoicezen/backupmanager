@@ -275,7 +275,7 @@ def plugin_detect(state: dict) -> dict[str, str]:
         if t:
             found[pid] = f"{t} is installed here"
     try:
-        mounts = Path("/proc/mounts").read_text()
+        mounts = Path("/proc/mounts").read_text(errors="surrogateescape")
     except OSError:
         mounts = ""
     if "btrfs" not in found and any(len(f) > 2 and f[2] == "btrfs" for f in (l.split() for l in mounts.splitlines())):
@@ -293,7 +293,7 @@ def plugin_detect(state: dict) -> dict[str, str]:
 
 def fstab_backupmanager_entries() -> list[str]:
     try:
-        return [e["file"] for e in parse_fstab(FSTAB_PATH.read_text()) if "backupmanager" in (e.get("label") or "")]
+        return [e["file"] for e in parse_fstab(fstab_raw()) if "backupmanager" in (e.get("label") or "")]
     except (OSError, NameError):
         return []
 

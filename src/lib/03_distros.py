@@ -213,7 +213,7 @@ def platform_issue() -> tuple[str, str] | None:
 
 def _ro_root() -> bool:
     try:
-        for ln in Path("/proc/self/mounts").read_text().splitlines():
+        for ln in Path("/proc/self/mounts").read_text(errors="surrogateescape").splitlines():
             f = ln.split()
             if len(f) >= 4 and f[1] == "/":
                 return "ro" in f[3].split(",")

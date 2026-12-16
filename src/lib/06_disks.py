@@ -77,25 +77,80 @@ def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None,
     return kpath, "kernel"
 
 
+CRYPTTAB_PATH = Path("/etc/crypttab")
+
+
+def device_family(d: dict, rows: list[dict]) -> list[dict]:
+    """The device and everything on it, all the way down (partition → LUKS or LVM → volume)."""
+    paths, out = {d["path"]}, [x for x in rows if x["path"] == d["path"]][:1] or [d]
+    grew = True
+    while grew:
+        more = {x["path"]: x for x in rows if x.get("parent") in paths and x["path"] not in paths}
+        paths |= set(more)
+        out += more.values()
+        grew = bool(more)
+    return out
+
+
+def spec_is_device(spec: str, x: dict) -> bool:
+    """Does this name from fstab or crypttab (UUID=…, LABEL=…, a path) mean the device x?"""
+    key, _, val = spec.partition("=")
+    val = val.strip('"')
+    return bool(key == "UUID" and val and val.lower() == (x.get("uuid") or "").lower() or
+                key == "LABEL" and val and val == x.get("label") or
+                key in ("PARTUUID", "PARTLABEL") and os.path.realpath(f"/dev/disk/by-{key.lower()}/{val}") == x["path"] or
+                spec.startswith("/dev/") and os.path.realpath(spec) in (x["path"], os.path.realpath(x.get("stable") or "/-")))
+
+
+def crypttab_lines_of(d: dict, rows: list[dict]) -> tuple[list[dict], bool]:
+    """(the /etc/crypttab lines that unlock this device or something on it: {name, line, dev, dev_uuid}; False when the file is
+    there but you may not read it)."""
+    try:
+        text = CRYPTTAB_PATH.read_text(errors="surrogateescape")
+    except FileNotFoundError:
+        return [], True
+    except OSError:
+        return [], False
+    out = []
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 2 or f[0].startswith("#"):
+            continue
+        x = next((x for x in device_family(d, rows) if spec_is_device(fstab_unescape(f[1]), x)), None)
+        if x:
+            out.append({"name": fstab_unescape(f[0]), "line": " ".join(f), "dev": x["path"], "dev_uuid": x.get("uuid") or ""})
+    return out, True
+
+
+def crypttab_note(d: dict, rows: list[dict]) -> str:
+    """What to say about /etc/crypttab before this device is erased ("" = nothing)."""
+    lines, readable = crypttab_lines_of(d, rows)
+    if lines:
+        return ("/etc/crypttab unlocks this at every start:\n" + "\n".join("  " + shown_text(x["line"]) for x in lines) +
+                "\nOnce it's erased, the next start waits for a disk that isn't there any more. Take that line out by hand "
+                "afterwards: sudo nano /etc/crypttab")
+    if not readable and any(x.get("fstype") == "crypto_LUKS" for x in device_family(d, rows)):
+        return ("This holds an encrypted volume, and /etc/crypttab can't be read without sudo. Look there afterwards (sudo cat "
+                "/etc/crypttab): a line for it makes the next start wait for it.")
+    return ""
+
+
 def fstab_lines_of(d: dict, rows: list[dict]) -> list[dict]:
-    """The fstab lines (switched on) that mount this device or a partition on it, however they name it. Each also says which
-    device that is, and its UUID now."""
-    devs = [x for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"]] or [d]
+    """The fstab lines (switched on) that mount this device or anything on it, however they name it — also a locked volume that
+    /etc/crypttab opens at start. Each also says which device that is, and its UUID now."""
+    devs = device_family(d, rows)
+    locked = {os.path.join("/dev/mapper", c["name"]): c for c in crypttab_lines_of(d, rows)[0]}
     try:
         entries = [e for e in parse_fstab(read_fstab() or "") if not e["disabled"]]
     except OSError:
         return []
     out = []
     for e in entries:
-        key, _, val = e["spec"].partition("=")
-        val = val.strip('"')
-        for x in devs:
-            if key == "UUID" and val and val.lower() == (x.get("uuid") or "").lower() or \
-                    key == "LABEL" and val and val == x.get("label") or \
-                    key in ("PARTUUID", "PARTLABEL") and os.path.realpath(f"/dev/disk/by-{key.lower()}/{val}") == x["path"] or \
-                    e["spec"].startswith("/dev/") and os.path.realpath(e["spec"]) in (x["path"], os.path.realpath(x.get("stable") or "/-")):
-                out.append({**e, "dev": x["path"], "dev_uuid": x.get("uuid") or ""})
-                break
+        x = next((x for x in devs if spec_is_device(e["spec"], x)), None)
+        if x:
+            out.append({**e, "dev": x["path"], "dev_uuid": x.get("uuid") or ""})
+        elif e["spec"] in locked:
+            out.append({**e, "dev": locked[e["spec"]]["dev"], "dev_uuid": locked[e["spec"]]["dev_uuid"]})
     return out
 
 
@@ -115,7 +170,7 @@ def list_block_devices() -> tuple[list[dict], str]:
     links = _device_links()
     mounts: dict[str, list[str]] = {}
     try:
-        for line in Path("/proc/self/mounts").read_text().splitlines():
+        for line in Path("/proc/self/mounts").read_text(errors="surrogateescape").splitlines():
             f = line.split()
             if len(f) >= 2 and f[0].startswith("/dev/"):
                 try:

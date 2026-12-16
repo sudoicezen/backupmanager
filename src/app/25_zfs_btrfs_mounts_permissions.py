@@ -390,9 +390,10 @@
         pre = pre or cands[0]
         in_fstab = {}
         try:
-            for e in parse_fstab(FSTAB_PATH.read_text()):
-                in_fstab[e["file"]] = e
-                in_fstab[e["spec"]] = e
+            for e in parse_fstab(fstab_raw()):
+                if not e["disabled"]:      # (one that's switched off mounts nothing: Format had just done so, then it was refused)
+                    in_fstab[e["file"]] = e
+                    in_fstab[e["spec"]] = e
         except OSError:
             pass
 
@@ -483,6 +484,14 @@
             if path_guard(mp):
                 notes.append(f"🛡 Override in use: {path_guard(mp)}.")
 
+            def old_lines(text: str) -> list[dict]:
+                """Switched-off lines for this same folder: the new line takes their place (both could be switched on later)."""
+                return [e for e in parse_fstab(text) if e["disabled"] and e["file"].rstrip("/") == mp]
+            try:
+                notes += [f"ℹ️ Takes the place of a switched-off line: {shown_text(fstab_line(e))}" for e in old_lines(fstab_raw())]
+            except OSError:
+                pass
+
             def save(ok: dict | None) -> None:
                 if ok is None:
                     return
@@ -490,7 +499,10 @@
                 if base is None:   # (unreadable: never written from an empty copy)
                     self._result("fstab", False, f"Couldn't read {FSTAB_PATH} — nothing was changed.")
                     return
-                text = fstab_with(base, entry)
+                text = base
+                for e in reversed(old_lines(base)):
+                    text = fstab_with(text, None, e["line"], remove=True)
+                text = fstab_with(text, entry)
                 self._mount_guard("fstab", entry["spec"], mp, None, lambda: self._fs_save(
                     text, f"Added {d['stable']} at {mp}.", mount_after=entry if v["now"] else None, based_on=base))
 
@@ -506,7 +518,10 @@
 
     def _perm_show(self) -> None:
         try:
-            self.query_one("#perm-info", TextArea).text = describe_permissions(self._perm_path())
+            path = self._perm_path()
+            real = os.path.realpath(path)
+            lead = f"{path} is a link to {real}:\n\n" if os.path.islink(path) and os.path.exists(real) else ""
+            self.query_one("#perm-info", TextArea).text = lead + describe_permissions(real if lead else path)
         except Exception:
             pass
 
@@ -536,6 +551,13 @@
         if not os.path.lexists(path):
             self.set_status(f"{path} doesn't exist.")
             return
+        # a link: what it leads to is changed, and said (chmod follows a link: the folder got a file's mode and nobody could
+        # open it any more)
+        link, path = path, os.path.realpath(path)
+        if not os.path.lexists(path):
+            self.set_status(f"{link} is a link to {path}, which doesn't exist.")
+            return
+        link = "" if link.rstrip("/") == path else link
         import grp
         import pwd
         me = pwd.getpwuid(os.getuid()).pw_name
@@ -546,10 +568,11 @@
         is_dir = os.path.isdir(path) and not os.path.islink(path)
         presets = {p[0]: p for p in PERM_PRESETS}
         if quick == "mine":
-            self._perm_preview(path, me, my_group, "", "", is_dir, False, "Make it mine")
+            self._perm_preview(path, me, my_group, "", "", is_dir, False, "Make it mine", link)
             return
         fields = [
-            {"kind": "note", "value": f"[bold]{path}[/bold] ({'folder' if is_dir else 'file'})"},
+            {"kind": "note", "value": f"[bold]{path}[/bold] ({'folder' if is_dir else 'file'})"
+                                      + (f"\n{link} is a link that leads there: the real one is changed." if link else "")},
             {"kind": "select", "id": "preset", "label": "Preset:", "value": "personal",
              "options": [(p[1], p[0]) for p in PERM_PRESETS]},
             {"kind": "note", "value": "[dim]The fields below are filled from the preset when left blank. Owner/group "
@@ -589,23 +612,23 @@
                 return
             user, group, dm, fm = resolve(v)
             rec = bool(v["recursive"]) and is_dir and v["preset"] != "dropbox"
-            self._perm_preview(path, user, group, dm, fm, rec, v["preset"] == "ssh", presets[v["preset"]][1])
+            self._perm_preview(path, user, group, dm, fm, rec, v["preset"] == "ssh", presets[v["preset"]][1], link)
 
         self.push_screen(FormModal("🔐 Ownership & Permissions", fields, "Preview ›", "primary", validate), go)
 
     def _perm_preview(self, path: str, user: str, group: str, dm: str, fm: str, rec: bool, ssh_fix: bool,
-                      what: str) -> None:
+                      what: str, link: str = "") -> None:
         self.set_status("🔍 Counting files…")
 
         def survey() -> None:
             info = perm_survey(path) if (rec or ssh_fix) else {"files": 0, "dirs": 0, "others": 0, "mounts": [],
                                                                 "truncated": False}
-            self.call_from_thread(self._perm_confirm, path, user, group, dm, fm, rec, ssh_fix, what, info)
+            self.call_from_thread(self._perm_confirm, path, user, group, dm, fm, rec, ssh_fix, what, info, link)
 
         self.run_worker(survey, thread=True, group="perms")
 
     def _perm_confirm(self, path: str, user: str, group: str, dm: str, fm: str, rec: bool, ssh_fix: bool,
-                      what: str, info: dict) -> None:
+                      what: str, info: dict, link: str = "") -> None:
         import pwd
         cmds = perm_commands(path, user, group, dm, fm, rec, ssh_fix)
         if not cmds:
@@ -620,6 +643,8 @@
             bool(group)
         guard = None if (ssh_fix and path.rstrip("/").endswith("/.ssh")) else path_guard(path)
         lines = [f"[bold]{what}[/bold] on {path}", ""]
+        if link:
+            lines[1:1] = [f"({link} is a link that leads there: the real one is changed.)"]
         if rec or ssh_fix:
             lines.append(f"Touches {info['dirs'] + 1} folder(s) and {info['files']} file(s)"
                          + (" (stopped counting — it's huge)" if info["truncated"] else "")

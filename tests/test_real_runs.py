@@ -2467,7 +2467,8 @@ def test_scheduled_config_backup_says_when_it_left_files_out(tmp_path, monkeypat
     posted = []
     monkeypatch.setattr(BM, "_post_discord", lambda hook, title, text, ok: posted.append((title, text)))
     monkeypatch.setattr(BM, "CFGBAK_STATUS_DIR", tmp_path / "status")
-    ok, lines = BM.run_config_backup_job({"name": "kit", "dests": []}, {"notify": {}}, log=lambda m: None)
+    ok, lines = BM.run_config_backup_job({"name": "kit", "dests": [{"source": BM.LOCAL_SOURCE, "folder": str(tmp_path)}]},
+                                         {"notify": {}}, log=lambda m: None)
     import json
     st = json.loads((tmp_path / "status" / "kit.json").read_text())
     assert ok is True and st["ok"] is True and st["warned"] is True

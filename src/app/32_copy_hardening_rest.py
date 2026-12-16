@@ -1484,6 +1484,7 @@
 
         elif bid == "btn-clear-logs":
             self.raw_log_buffer.clear()
+            self._log_pending.clear()
             self.query_one("#log-viewer", RichLog).clear()
             self.query_one("#log-selectable", TextArea).load_text("")
 

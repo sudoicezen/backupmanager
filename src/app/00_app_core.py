@@ -1870,6 +1870,8 @@ class BackupManagerApp(App):
             self.notify(msg.replace("🖥️ Show in Terminal", "Select & Copy Mode"), severity=severity, timeout=12)
 
     LOG_FLUSH_MAX_LINES = 300
+    LOG_FIRST_MAX_LINES = 1000     # drawn at once when the log page is opened
+    _log_waited = False
 
     def _append_log_entry(self, plain_line: str, formatted_markup: str) -> None:
         # Lines are queued and drawn in batches by _flush_log_entries. Writing each line straight
@@ -1880,16 +1882,23 @@ class BackupManagerApp(App):
     def _flush_log_entries(self) -> None:
         if not self._log_pending:
             return
+        try:
+            viewer = self.query_one("#log-viewer", RichLog)
+            shown = viewer.is_attached and viewer.size.width > 0
+        except (NoMatches, IndexError):   # a dialog in front: the log isn't on the active screen
+            shown = False
+        if not shown:   # (a RichLog that was never shown keeps every line, and draws them all when it's opened)
+            self._log_waited = True
+            del self._log_pending[:-(self.LOG_FIRST_MAX_LINES + 1)]     # (one more than is drawn: "some were skipped")
+            return
+        limit = self.LOG_FIRST_MAX_LINES if self._log_waited else self.LOG_FLUSH_MAX_LINES
+        self._log_waited = False
         pending, self._log_pending = self._log_pending, []
-        skipped = len(pending) - self.LOG_FLUSH_MAX_LINES
-        if skipped > 0:
-            pending = pending[-self.LOG_FLUSH_MAX_LINES:]
-            pending.insert(0, f"[dim]… {skipped} earlier line(s) skipped in this burst "
+        if len(pending) > limit:
+            pending = pending[-limit:]
+            pending.insert(0, "[dim]… earlier lines skipped here "
                               "(the last 2,500 lines are kept for Copy / Select mode) …[/dim]")
-        try:   # a dialog in front: the log isn't on the active screen — keep the lines for the next flush
-            self.query_one("#log-viewer", RichLog).write("\n".join(pending))
-        except (NoMatches, IndexError):
-            self._log_pending[:0] = pending
+        viewer.write("\n".join(pending))
 
     def _sync_selectable_log_view(self) -> None:
         ta = self.query_one("#log-selectable", TextArea)

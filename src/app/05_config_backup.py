@@ -330,7 +330,7 @@
     def _cfgbak_restore_clicked(self) -> None:
         arch = self._table_row("cfgbak-archives-table", getattr(self, "cfgbak_archives", []))
         if not arch:
-            self.set_status("Pick the folder holding your backup, press 🔍 List Backups in Folder, then select one.")
+            self.set_status("Pick the folder holding your backup, press 🔍 Refresh the Backups List, then select one.")
             return
         remote = is_rclone_remote(arch["location"])
         if remote and not self.require_dep_ids(["rclone"], "Download config backup"):

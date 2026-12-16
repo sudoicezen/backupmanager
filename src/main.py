@@ -132,6 +132,7 @@ if __name__ == "__main__":
         sys.exit(run_health_alerts())
     if "--restore-drill" in sys.argv[1:]:
         _i = sys.argv.index("--restore-drill")
+        sys.stdout.reconfigure(errors="backslashreplace")     # (a file name that isn't UTF-8 ended the drill, unsaid)
         _a = sys.argv[_i + 1:] + ["", ""]
         sys.exit(run_restore_drill(_a[0], _a[1]))
     if "--notify" in sys.argv[1:]:

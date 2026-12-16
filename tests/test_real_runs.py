@@ -3089,12 +3089,20 @@ def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
     r = subprocess.run(["kopia", "snapshot", "restore", after[0]["id"], str(out)], env=env, capture_output=True,
                        text=True, timeout=300)
     assert r.returncode == 0 and all((out / n).exists() for n in good), r.stderr
-    # files back: the folder's own policy again (keep the latest one, plus the daily / weekly … ones)
+    # one file back, the others still missing (round 8: thinned in that very run, the good copy was gone): still kept…
     (src / "back.txt").write_text("back\n")
     _run(script)
-    pol = subprocess.run(["kopia", "policy", "show", str(src), "--json"], env=env, capture_output=True, text=True,
-                         timeout=120)
-    assert json.loads(pol.stdout)["retention"]["keepLatest"] == 1, pol.stdout[:400]
+
+    def latest() -> int:
+        pol = subprocess.run(["kopia", "policy", "show", str(src), "--json"], env=env, capture_output=True, text=True,
+                             timeout=120)
+        return json.loads(pol.stdout)["retention"]["keepLatest"]
+    assert latest() == 999999 and after[0]["id"] in [s["id"] for s in snaps()] and BM.kept_notes("kopia", job)
+    # …until released: the folder's own policy again (keep the latest one, plus the daily / weekly … ones)
+    for f in BM.kept_notes("kopia", job):
+        f.unlink()
+    _run(script)
+    assert latest() == 1
 
 
 def test_kopia_exclude_of_one_folder_leaves_the_others_whole(home):

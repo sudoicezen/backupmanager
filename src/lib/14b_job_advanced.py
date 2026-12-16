@@ -108,9 +108,17 @@ def syncs_waiting(state: dict) -> list[str]:
     return out
 
 
-def held_backups(job: dict) -> bool:
-    """Is a backup of this restic job set aside, because many files were suddenly gone?"""
+def held_backups(job: dict, kind: str = "restic") -> bool:
+    """Is a backup of this job set aside, because many files were suddenly gone (or missing from a folder that came back)?"""
+    if kind != "restic":
+        return bool(kept_notes(kind, job))
     return (RESTIC_LOGS_DIR / f".{job.get('name')}.held").exists()
+
+
+def kept_notes(kind: str, job: dict) -> list[Path]:
+    """Borg, Kopia, tar: one note per destination that keeps the backup from before files went missing (SOURCES_BASH)."""
+    d = backup_logs_dir(kind)
+    return sorted(d.glob(f".{glob_escape(str(job.get('name')))}.back-held.*")) if d.is_dir() else []
 
 
 LINUX_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs"}

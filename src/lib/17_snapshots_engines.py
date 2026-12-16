@@ -538,6 +538,14 @@ case "$1" in
             [[ -n "${{BORG_REPO:-}}" ]] && {{
 {borg_unlock_bash('"' + _bash_dq(str(HOOKS_DIR)) + '/borg-backup-$JOB_SLUG.unlock"', "borg", "            ", raw=True)}
             }}
+            if [[ "{label}" != Kopia ]]; then      # (Kopia's own rule keeps every one until a run compared)
+                bm_since_refused "$TARGET_NAME" && {{ RC_ALL=1; continue; }}
+                if [[ "{label}" != Tar && -n "$(bm_kept_ids "$TARGET_NAME")" ]]; then
+                    log_line "NOT thinned: files went missing while a folder was away or empty, and the backups in $TARGET_NAME from before are kept for 30 days. All as it should be? Enter on the job › 🔓 Release, then again."
+                    RC_ALL=1
+                    continue
+                fi
+            fi
             OTHERS=$(others_here)
             if [[ -n "$OTHERS" ]]; then
                 log_line "NOT pruned: another computer ($OTHERS) also keeps archives named $PREFIX-… on $TARGET_NAME - $(others_fix)"
@@ -558,9 +566,10 @@ case "$1" in
         ;;
 esac
 
+{pre_hook_bash(str(HOOKS_DIR) + '/$(basename "$0" .sh).pre.sh')}
+# (after the steps: one may wake or mount what holds a folder, or fill it with a dump)
 bm_sources {label} "$JOB_SLUG"
 
-{pre_hook_bash(str(HOOKS_DIR) + '/$(basename "$0" .sh).pre.sh')}
 OK_REPOS=()
 FAILED_REPOS=()
 NOTES=""
@@ -596,11 +605,14 @@ for (( i = 0; i < N_REPOS; i++ )); do
     (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
+    # (since when a folder is away, or all are empty: once it's back, the backup from before is compared — see bm_back_engine)
+    bm_since_skips "$TARGET_NAME"{" all-only" if label == "Kopia" else ""}
     if (( ${{#SRC_SKIPPED[@]}} )) && [[ "{label}" != Kopia ]]; then    # (Kopia keeps a history of its own for each folder)
         log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old {kind_word} hold their last good copies."
     elif [[ "$SRC_EMPTY" == 1 ]]; then
         log_line "WARNING: the source has no files left (only its .sync marker) - old {kind_word} on $TARGET_NAME were kept, not thinned"
         NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old {kind_word} were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
+    elif bm_back_engine "$TARGET_NAME" {label.lower()}; then :      # (said there)
     elif ODD=$(clock_odd) && [[ -n "$ODD" ]]; then
         log_line "WARNING: ${{ODD%% *}} on $TARGET_NAME is dated ${{ODD#* }}, later than now - old {kind_word} were kept, not thinned"
         NOTES+=$'\n'"🕰 $TARGET_NAME: a backup there (${{ODD%% *}}) is dated ${{ODD#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that one was made: delete just that one, or leave it - cleaning up starts again once that date has passed."
@@ -789,6 +801,14 @@ prune_current() {{
 
 BORG_GLOB_SUFFIX='-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'   # (exactly what retention prunes)
 clock_odd() {{ borg list --lock-wait 600 --json --last 1 --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" "$BORG_REPO" 2>/dev/null | bm_clock_odd; }}
+back_times() {{ borg list --lock-wait 600 --format '{{time:%s}}{{TAB}}{{archive}}{{NL}}' --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" "$BORG_REPO" 2>/dev/null; }}
+back_same() {{   # ID NEWEST FOLDER → true when the newest holds every file of that folder the older one has (not told: false)
+    local OUT RC; OUT=$(mktemp) || return 1
+    borg diff --lock-wait 600 "$BORG_REPO::$1" "$2" >"$OUT" 2>/dev/null; RC=$?
+    F=" ${{3#/}}" LC_ALL=C awk 'BEGIN {{ p = ENVIRON["F"]; sub(/[/]+$/, "", p) }} /^removed / && index($0, p "/") {{ f = 1 }} END {{ exit f }}' "$OUT" || RC=2
+    rm -f -- "$OUT"
+    (( RC < 2 ))
+}}
 others_here() {{   # the other computers whose archives carry this job's names (borg records each archive's host)
     local H ME OUT OWN; ME=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null); ME=${{ME%%.*}}
     # (names this computer had before — renamed, reinstalled: marked as its own, see others_fix)
@@ -937,6 +957,8 @@ backup_current() {{
     # empty snapshot would push the good ones out — so this run keeps every one; the next normal run sets it back)
     local KL={1 if any(int(job.get(k, d) or 0) for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0))) else 999999}   # (every keep number 0: no rule, so all are kept)
     [[ "$SRC_EMPTY" == 1 ]] && KL=999999
+    # (the first run with files again, and 30 days from then when some are missing: looked at after it — see bm_back_engine)
+    [[ -s "$(bm_since_file "$TARGET_NAME")" || -n "$(bm_kept_ids "$TARGET_NAME")" ]] && KL=999999
     # (one dated later than now — the clock was, or is, wrong: every one is kept until that's past)
     for S in "${{SOURCE_DIRS[@]}}"; do
         M=$(kopia snapshot list --json "$S" 2>/dev/null | bm_clock_odd); [[ -n "$M" ]] || continue
@@ -988,6 +1010,17 @@ backup_current() {{
 }}
 
 clock_odd() {{ :; }}     # (kopia thins as it makes a snapshot: looked at before, in backup_current)
+back_times() {{   # FOLDER
+    kopia snapshot list --json "$1" 2>/dev/null | python3 -I -c 'import json, re, sys
+from datetime import datetime
+for x in json.load(sys.stdin) or []:
+    t = re.sub(r"[.][0-9]+", "", x.get("startTime", "")).replace("Z", "+00:00")
+    print(int(datetime.fromisoformat(t).timestamp()), x["id"], sep="\\t")' 2>/dev/null
+}}
+back_same() {{   # ID NEWEST → true when the newest holds every file the older one has (not told: false)
+    local OUT; OUT=$(kopia diff "$1" "$2" 2>/dev/null) || return 1
+    ! grep -q '^removed ' <<<"$OUT"
+}}
 others_here() {{ :; }}   # (kopia keeps each computer's snapshots apart by itself: user@host)
 others_fix() {{ :; }}
 prune_current() {{
@@ -1166,7 +1199,8 @@ prune_current() {{
     # other's; archives from before this list existed are left alone too — said once)
     # (in the order they were MADE — the list's — not by the date in their names: after a day with a wrong clock every
     # new archive sorted as the oldest, and was deleted in the run that made it)
-    mapfile -t ALL < <(grep -Fxf <(list_archives) "$ML" 2>/dev/null)
+    # (…and one from before files went missing doesn't count, and stays: see bm_back_engine)
+    mapfile -t ALL < <(grep -Fxf <(list_archives) "$ML" 2>/dev/null | grep -vxFf <(bm_kept_ids "$TARGET_NAME"))
     NOTMINE=$(list_archives | grep -cvFxf "$ML" 2>/dev/null)
     [[ -s "$ML" ]] || NOTMINE=$(list_archives | grep -c .)
     STAMP="$ML.said"
@@ -1192,6 +1226,14 @@ prune_current() {{
     return $BAD
 }}
 clock_odd() {{ :; }}     # (tar: by the order they were made, never by date)
+back_times() {{   # this computer's archives, by the date in their names
+    local A D
+    while IFS= read -r A; do
+        D="${{A#"$PREFIX-"}}"
+        printf '%s\\t%s\\n' "$(date -d "${{D:0:10}} ${{D:11:2}}:${{D:14:2}}:${{D:17:2}}" +%s 2>/dev/null)" "$A"
+    done < <(grep -Fxf <(list_archives) "$(made_list)" 2>/dev/null)
+}}
+back_same() {{ false; }}  # (telling would mean reading both archives whole, from a cloud too: the one from before is always kept)
 others_here() {{ :; }}   # (tar: retention only ever removes what THIS computer made — see made_list)
 others_fix() {{ :; }}
 made_list() {{   # this computer's own list of the archives it made in this destination (tar names don't say who)

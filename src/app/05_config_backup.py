@@ -1321,11 +1321,23 @@
             return generate_restic_backup_files(job, self.state)
         return generate_engine_backup_files(job, self.state)
 
-    def _release_held(self, job: dict) -> None:
+    def _release_held(self, job: dict, kind: str = "restic") -> None:
         """🔓 A backup set aside when many files were suddenly gone: cleaned up like the others again."""
         script = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh"
 
         def go() -> None:
+            if kind != "restic":      # (a note of this job's own, nothing in the repository)
+                left = []
+                for f in kept_notes(kind, job):
+                    try:
+                        f.unlink()
+                    except OSError as e:
+                        left.append(f"{f}: {e.strerror or e}")
+                self._result("🔓 Release the backup", not left, "Not everywhere. " + "\n".join(left) if left else
+                             "It's treated like every other backup again: the next clean-up may remove it, by your keep numbers.")
+                self.refresh_all()
+                return
+
             def done(res: tuple[int, str]) -> None:
                 rc, out = res
                 self._result("🔓 Release the backup", rc == 0, "It's treated like every other backup again: the next clean-up may remove it, by your "
@@ -1333,13 +1345,15 @@
                 self.refresh_all()
             self._in_background(lambda: _run_quiet([str(script), "--release-held"], timeout=3600), done, "⏳ Releasing the backup that was set aside…")
         self._confirm("🔓 Release the backup set aside?",
-                      f"Many files of '{job['name']}' were suddenly gone, so the backup from before was set aside: cleaning up never removes it. "
+                      f"Many files of '{job['name']}' were suddenly gone, so the backup from before was set aside: cleaning up "
+                      f"{'never removes it' if kind in ('restic', 'tar') else 'waits for 30 days'}. "
                       "Release it only when you know the files went on purpose, or you have them back. Nothing is deleted now.",
                       "Release It", go, variant="warning")
 
     def _skipped_folders_menu(self, kind: str, job: dict) -> None:
         """📂 A folder of the job that its runs skip for now: what to do about it, one by one."""
-        gone = skipped_folders(kind, job)
+        empty_all = emptied_folders(kind, job)       # (every folder was empty: backed up, but nothing old is thinned)
+        gone = list(dict.fromkeys([*skipped_folders(kind, job), *empty_all]))
         if not gone:
             self.set_status("No folder of this job is skipped now.")
             return
@@ -1367,14 +1381,16 @@
                              "what you need from them first (♻️ Get a File Back).")
 
             def meant() -> None:
-                skipped_folder_done(kind, job, path)
+                skipped_folder_done(kind, job, path, meant_empty=True)
                 self._result("📂 Meant to be empty", True, f"{path} is backed up as it is from the next run on: empty. As soon "
                              "as it has files again, they're backed up too. Old backups are cleaned up again.")
             empty = os.path.isdir(path) and not os.path.islink(path)
-            self._menu_fns(f"📂 {path}\n" + ("It's there, but empty, or its .sync marker is missing." if empty else "It isn't "
-                           "there: is its drive or share away?") + " Its runs skip it, the job's other folders are backed up, "
-                           "and no old backup is removed, so its last good copies stay. It's picked up again by itself as "
-                           "soon as it's back.", [
+            self._menu_fns(f"📂 {path}\n" + ("It held no files at the last run, like all of this job's folders. Until it has files "
+                           "again, no old backup is removed, so the last good copies stay (Prune Now waits too)." if path in empty_all else
+                           "It's there, but empty, or its .sync marker is missing." if empty else "It isn't "
+                           "there: is its drive or share away?") + ("" if path in empty_all else " Its runs skip it, the job's other "
+                           "folders are backed up, and no old backup is removed, so its last good copies stay. It's picked up again "
+                           "by itself as soon as it's back."), [
                                ("⏳ Leave it like this (nothing to do)", lambda: None),
                                *([("✅ It's meant to be empty", lambda: self._confirm(
                                    "Meant to be empty?", f"From the next run on {path} is backed up empty, and old backups are "

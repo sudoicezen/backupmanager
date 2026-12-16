@@ -462,19 +462,36 @@ def skipped_folders(kind: str, job: dict) -> list[str]:
         return []
 
 
-def skipped_folder_done(kind: str, job: dict, path: str) -> None:
-    """You decided about a skipped folder: it's no longer "had files at an earlier run", nor on the list."""
+def emptied_folders(kind: str, job: dict) -> list[str]:
+    """The job's folders that all held no files at its last run: old backups aren't thinned then (see SOURCES_BASH)."""
+    try:
+        f = _skipped_file(kind, job).with_name(f".{job['name']}.emptied")
+        return [x for x in f.read_text(errors="surrogateescape").splitlines() if x]
+    except OSError:
+        return []
+
+
+def skipped_folder_done(kind: str, job: dict, path: str, meant_empty: bool = False) -> None:
+    """You decided about a skipped or emptied folder: it's no longer "had files at an earlier run", nor on a list, and nothing
+    is compared with the backup from before."""
     f = _skipped_file(kind, job)
     for p in {path, path.rstrip("/"), path.rstrip("/") + "/"}:
         h = hashlib.md5(p.encode("utf-8", "surrogateescape")).hexdigest()[:12]
         with contextlib.suppress(OSError):
             f.with_name(f".{job['name']}.had-files.{h}").unlink(missing_ok=True)
-    left = [x for x in skipped_folders(kind, job) if x != path]
-    with contextlib.suppress(OSError):
-        if left:
-            f.write_text("\n".join(left) + "\n", errors="surrogateescape")
-        else:
-            f.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            if meant_empty:      # (until it has files again: an empty folder alone no longer stops the cleaning up)
+                f.with_name(f".{job['name']}.meant-empty.{h}").touch()
+    lists = [(f, lambda x: x), (f.with_name(f".{job['name']}.emptied"), lambda x: x)]
+    lists += [(g, lambda x: x.split("\t", 2)[-1]) for g in f.parent.glob(f".{glob_escape(job['name'])}.hold-since.*")]
+    for g, name in lists:
+        with contextlib.suppress(OSError):
+            was = [x for x in g.read_text(errors="surrogateescape").splitlines() if x]
+            left = [x for x in was if name(x) != path]
+            if left and left != was:
+                g.write_text("\n".join(left) + "\n", errors="surrogateescape")
+            elif not left:
+                g.unlink(missing_ok=True)
 
 
 def last_backup_results(kind: str, job: dict) -> dict:

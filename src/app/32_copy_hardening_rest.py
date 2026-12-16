@@ -1018,10 +1018,11 @@
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
             if made[0] in ("borg", "kopia"):     # restic / Backrest: 🔑 Password & Keys… (above) does it
                 items.append(("", "🔑 Password & keys…", "__pw"))
-            if made[0] in ("restic", "borg", "kopia", "tar") and skipped_folders(*made):     # (only while there is one)
-                items.append(("run", f"📂 Skipped folders ({len(skipped_folders(*made))})…", "__skipped"))
-            if made[0] == "restic" and held_backups(made[1]):
-                items.append(("run", "🔓 Release the backup set aside (many files were gone)…", "__release"))
+            if made[0] in ("restic", "borg", "kopia", "tar"):     # (only while there is one)
+                if n := len({*skipped_folders(*made), *emptied_folders(*made)}):
+                    items.append(("run", f"📂 Skipped folders ({n})…" if skipped_folders(*made) else f"📂 Skipped folders: empty ({n})…", "__skipped"))
+                if held_backups(made[1], made[0]):
+                    items.append(("run", "🔓 Release the backup set aside (many files were gone)…", "__release"))
         # 🧩 what add-ons add to this menu (the page's ≡ Actions, or this row's menu)
         addon_items = self._addon_entries(self._addon_where(pid, from_row, table_id)) if LOCAL_PLUGINS else []
         if row_only:
@@ -1114,7 +1115,7 @@
                 return
             if bid == "__release":
                 if made:
-                    self._release_held(made[1])
+                    self._release_held(made[1], made[0])
                 return
             if bid == "__skipped":
                 if made:

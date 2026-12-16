@@ -615,6 +615,8 @@
             if not keep:
                 self._show_text("🗓 Retention", "This plan keeps every snapshot (no retention rules).")
                 return
+            if any(int(v) for v in (job.get("retention") or {}).values()):
+                keep += ["--keep-tag", "bm-held"]      # (as the plan's own clean-up: one set aside stays)
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--host", job["host"],
                                  *(["--tag", br_forget_tag(job)] if job.get("tags") else []), "--group-by", "", *keep)
         else:

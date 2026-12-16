@@ -1141,3 +1141,35 @@ def test_pass8_erasing_only_what_was_meant(tmp_path, monkeypatch):
     monkeypatch.setattr(BM, "cfgbak_archive_info", lambda n, h: {"tag": "", "time": float(n)})
     gone, kept = BM.plan_config_prune([{"name": str(now + 5 * 365 * 86400)}, {"name": str(now)}, {"name": str(now - 86400)}], 2, 0)
     assert str(now) in [a["name"] for a in kept] and str(now) not in [a["name"] for a in gone]
+
+
+async def test_a_restic_job_keeps_the_name_typed_in_its_form(tmp_path):
+    """Pass 7 of the ten: a loop in the form re-used the variable with the job's name — every restic job saved there was
+    called "Yearly" (since 2026.12.10.138): a second one replaced the first, an edit made a second job. The REAL form:
+    typed in, saved; opened again, saved unchanged."""
+    from textual.widgets import Button, Input, TextArea
+    src = tmp_path / "src"
+    src.mkdir()
+    got = []
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(140, 60)) as pilot:
+        async def through(existing, fill=None):
+            form = BM.ResticJobModal(existing) if existing else BM.ResticJobModal()
+            app.push_screen(form, got.append)
+            await pilot.pause(0.4)
+            for wid, v in (fill or {}).items():
+                w = form.query_one(wid)
+                if isinstance(w, TextArea):
+                    w.text = v
+                else:
+                    w.value = v
+            form.query_one("#save", Button).press()
+            await pilot.pause(0.6)
+            assert got and got[-1], "the form didn't save"
+            return got[-1]
+        new = await through(None, {"#r-name": "docs", "#r-src": str(src), "#r-repo": str(tmp_path / "repo")})
+        assert new["name"] == "docs" and new["sources"] == [str(src)]
+        conv = {"name": "photos", "source": str(src), "sources": [str(src)], "repo": str(tmp_path / "r2"), "schedule": "daily",
+                "password_file": str(tmp_path / "p"), "converted_from": "x", "keep_daily": 7, "keep_last": -1}
+        again = await through(conv)
+        assert again["name"] == "photos" and again["keep_last"] == -1 and again["keep_daily"] == 7

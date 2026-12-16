@@ -19,7 +19,7 @@
             pass
 
         def w() -> None:
-            by = {id(h["job"]): h for h in backup_health(self.state)}
+            by = {(h["kind_raw"], h["job"]["name"]): h for h in backup_health(self.state)}
             self.call_from_thread(self._hub_health, by)
         self.run_worker(w, thread=True, group="hub", exclusive=True)
 
@@ -31,11 +31,13 @@
         rows = getattr(self, "hub_items", [])
         if t.row_count != len(rows):
             return
-        bad = 0
+        bad = other = new = 0
         for i, r in enumerate(rows):
-            h = by.get(id(r["job"]))
+            h = by.get((r["kind"], r["job"].get("name")))
             flag, last = ("—", "—") if not h else (health_flag(h), fmt_age(h["age"]))
             bad += flag in ("❌", "⚠️")
+            other += not h          # (replications, snapshots, Proxmox Backup: nothing here looked at how they're doing)
+            new += flag == "○"
             try:
                 t.update_cell_at((i, 0), flag, update_width=True)   # (the ✅ / ⚠️ is wider than the "…" it replaces)
                 t.update_cell_at((i, 6), last, update_width=True)
@@ -43,7 +45,10 @@
                 pass
         try:
             self.query_one("#hub-summary", Label).update(
-                f"{len(rows)} backup job(s)" + (f" — {bad} need attention (Enter on one)" if bad else " — all healthy"))
+                f"{len(rows)} backup job(s)" + (f" — {bad} need attention (Enter on one)" if bad else
+                                                " — all healthy" if rows and not (other or new) else "")
+                + (f" · {new} not run yet" if new else "")
+                + (f" · {other} not checked here (they tell you themselves when they fail)" if other else ""))
         except Exception:
             pass
 
@@ -59,7 +64,11 @@
 
     def _hub_goto(self, r: dict, bid: str = "") -> None:
         """Open the job on its own page with its row selected, and optionally press one of that page's buttons."""
-        kind, job = r["kind"], r["job"]
+        # (a save that ended since this page was drawn put a new object in the list, or the job is gone: the app ended)
+        kind, job = r["kind"], current_job(self.state, r["kind"], r["job"])
+        if job is None:
+            self._result("📋 All My Backups", False, "That job isn't there any more, so nothing was done.")
+            return
         view, table, idx = "", "", None
         if kind in ("restic", "backrest"):
             view, table = "view-restic", "restic-table"
@@ -94,6 +103,15 @@
         if not r:
             return []
         kind, job = r["kind"], r["job"]
+
+        def on_job(fn):     # (the job as it is when the entry is chosen: a save can end while this menu is open)
+            def run() -> None:
+                now = current_job(self.state, kind, job)
+                if now is None:
+                    self._result("📋 All My Backups", False, "That job isn't there any more, so nothing was done.")
+                    return
+                fn(kind, now)
+            return run
         items = []
         if kind in ("restic", "backrest", "borg", "kopia", "tar"):
             run, edit, snaps, rest, dests = (("btn-run-restic", "btn-edit-restic", "btn-snap-restic",
@@ -101,21 +119,21 @@
                                              else tuple(f"btn-{kind}-{x}" for x in ("run", "edit", "list", "restore",
                                                                                    "dests")))
             items += [("▶ Back up now", lambda: self._hub_goto(r, run)),
-                      ("✏️ Rename…", lambda: self._rename_job(kind, job)),
+                      ("✏️ Rename…", on_job(self._rename_job)),
                       ("✏️ Edit (folders, schedule, destinations on / off)", lambda: self._hub_goto(r, edit)),
                       ("📸 Snapshots / archives", lambda: self._hub_goto(r, snaps)),
                       ("♻️ Restore…", lambda: self._hub_goto(r, rest))]
             if kind != "backrest":
                 items.append(("🗂️ Destinations…", lambda: self._hub_goto(r, dests)))
-                items.append(("🧷 .sync markers — check, make or re-establish…", lambda: self._job_markers(kind, job)))
-                items.append(("🔍 What can it read? (permissions check)", lambda: self._access_check(kind, job)))
+                items.append(("🧷 .sync markers — check, make or re-establish…", on_job(self._job_markers)))
+                items.append(("🔍 What can it read? (permissions check)", on_job(self._access_check)))
             if (kind == "restic" and len(restic_repos(job)) > 1) or (kind == "backrest" and job.get("merged_plans")):
-                items.append(("✂️ Split a destination off into its own job…", lambda: self._split_job(kind, job)))
+                items.append(("✂️ Split a destination off into its own job…", on_job(self._split_job)))
             if kind in ("restic", "borg", "kopia", "backrest"):
-                items.append(("🔍 What changed between two backups…", lambda: self._diff_backups(kind, job)))
+                items.append(("🔍 What changed between two backups…", on_job(self._diff_backups)))
             if kind in JOB_EXPORT_KINDS:
-                items.append(("📤 Copy this job to another computer…", lambda: self._job_export(kind, job)))
-            items.append(("📄 What this made — its files & how to run it by hand", lambda: self._show_made(kind, job)))
+                items.append(("📤 Copy this job to another computer…", on_job(self._job_export)))
+            items.append(("📄 What this made — its files & how to run it by hand", on_job(self._show_made)))
         elif kind == "replication":
             items.append(("🔁 Run / script / remove…", lambda: self._rep_actions(job)))
             items.append(("✏️ Rename…", lambda: self._rename_job(kind, job)))
@@ -189,9 +207,15 @@
             return None
 
         def go(v: dict | None) -> None:
+            nonlocal job
             if not v or v["new"].strip() == old:
                 return
             new = v["new"].strip()
+            now = current_job(self.state, kind, job)
+            if now is None:
+                self._result("✏️ Rename", False, "That job isn't there any more, so nothing was done.")
+                return
+            job = now
             if kind == "backrest":
                 job["plan_id"] = new
                 save_state(self.state)
@@ -220,8 +244,18 @@
                     self._result("✏️ Rename", False, f"It's running right now:\n{busy_text(busy)}\n\nRename it when "
                                  "it's finished (its files are in use).")
                     return
-                notes = rename_backup_job(self.state, kind, job, new)
-                ok, msg = self._regenerate_job(kind, job)
+                try:
+                    notes = rename_backup_job(self.state, kind, job, new)
+                except OSError as e:
+                    if job["name"] == old:
+                        self._result("✏️ Rename", False, f"Not renamed: {e.strerror or e}. It stays '{old}' and runs as before.")
+                        return
+                    notes = [f"⚠️ not everything could be moved to the new name: {e}"]
+                try:
+                    ok, msg = self._regenerate_job(kind, job)
+                except OSError as e:
+                    ok, msg = False, (f"⚠️ Its script and schedule couldn't be written ({e.strerror or e}), so it doesn't run now: make room, "
+                                      "then open the job with ✏️ Edit and save it.")
                 if job.get("pre_steps"):
                     install_pre_hook(kind, job)
                 if (job.get("check") or {}).get("enabled"):

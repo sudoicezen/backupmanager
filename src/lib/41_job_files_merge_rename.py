@@ -406,6 +406,39 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     writes the new ones), moves its password files, hooks, logs and Kopia configs. Returns notes."""
     old = job["name"]
     notes: list[str] = []
+    base = f"restic-backup-{old}" if kind == "restic" else backup_unit_base(kind, old)
+    script = SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, old)
+    targets = [job] + list(job.get("extra_repos") or [])
+    # What a full disk can refuse comes first, while the job is still whole (OSError = nothing was changed): its password
+    # files (only the ones backupmanager made) under the new name, and room for the new script and the settings.
+    copies: dict[str, tuple[Path, Path]] = {}      # password_file as saved → (old file, new file)
+    try:
+        with tempfile.TemporaryFile(dir=script.parent if script.parent.is_dir() else CONFIG_DIR) as fh:
+            fh.write(b"0" * (2 * len(json.dumps(state)) + (script.stat().st_size if script.is_file() else 0) + 65536))
+            fh.flush()
+        for pf in dict.fromkeys(t.get("password_file") or "" for t in targets):
+            p = Path(os.path.expanduser(pf)) if pf else None
+            pre = f"{kind}-" if p and p.name.startswith(f"{kind}-{old}") else ""      # (Borg, Kopia, tar: "kopia-NAME.pass")
+            if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(pre + old):
+                rest = p.name[len(pre + old):]
+                np = p.with_name(pre + new + rest)
+                # (only its own: "web" took web3's file too, and one that another job was pointed at)
+                others = [r2 for k2, j2 in all_jobs(state) if j2 is not job and k2 in ("restic", "borg", "kopia", "tar")
+                          for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == str(p)]
+                if others or not re.match(r"(\.pass|--|-\d|-[a-z]+-)", rest):
+                    notes.append(f"password file kept as it is: {p}" + (" (another job uses it too)" if others else ""))
+                    continue
+                if not np.exists():
+                    # (copied, not moved: cut off before the settings were saved, they named a file that was gone — and
+                    # saving the job again then made up a NEW password)
+                    copies[pf] = (p, np)
+                    shutil.copy2(p, np)
+                    notes.append(f"password file → {np}")
+    except OSError:
+        for _p, np in copies.values():
+            with contextlib.suppress(OSError):
+                np.unlink()
+        raise
     # (a password not saved elsewhere yet: the reminder follows the job to its new name)
     state["pw_unsaved"] = [new if x == old else x for x in state.get("pw_unsaved") or []]
     if kind in ("restic", "borg", "tar") and not job.get("tag"):
@@ -414,42 +447,20 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
         for r in job.get("extra_repos") or []:
             r.setdefault("tag", old)   # its extra destinations too (theirs fell back to the job's name)
     # old units and script
-    base = f"restic-backup-{old}" if kind == "restic" else backup_unit_base(kind, old)
     for u in (f"{base}.timer", f"{base}.service"):
         run_systemctl_user("disable", "--now", u)
         (SYSTEMD_USER_DIR / u).unlink(missing_ok=True)
-    (SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, old)).unlink(missing_ok=True)
+    script.unlink(missing_ok=True)
     for b in (check_unit_base(kind, job), drill_unit_base(kind, job)):
         run_systemctl_user("disable", "--now", f"{b}.timer")
         for ext in ("timer", "service"):
             (SYSTEMD_USER_DIR / f"{b}.{ext}").unlink(missing_ok=True)
     old_stem = job_stem(kind, job)
     run_systemctl_user("daemon-reload")
-    # password files named after the job (only the ones backupmanager made)
-    targets = [job] + list(job.get("extra_repos") or [])
-    gone: list[Path] = []
-    for t in targets:
-        pf = t.get("password_file") or ""
-        p = Path(os.path.expanduser(pf)) if pf else None
-        pre = f"{kind}-" if p and p.name.startswith(f"{kind}-{old}") else ""      # (Borg, Kopia, tar: "kopia-NAME.pass")
-        if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(pre + old):
-            rest = p.name[len(pre + old):]
-            np = p.with_name(pre + new + rest)
-            # (only its own: "web" took web3's file too, and one that another job was pointed at)
-            others = [r2 for k2, j2 in all_jobs(state) if j2 is not job and k2 in ("restic", "borg", "kopia", "tar")
-                      for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == str(p)]
-            if others or not re.match(r"(\.pass|--|-\d|-[a-z]+-)", rest):
-                notes.append(f"password file kept as it is: {p}" + (" (another job uses it too)" if others else ""))
-                continue
-            if not np.exists():
-                # (copied, not moved: cut off before the settings were saved, they named a file that was gone — and
-                # saving the job again then made up a NEW password)
-                shutil.copy2(p, np)
-                gone.append(p)
-                for t2 in targets:            # a file shared by several destinations moves once
-                    if t2.get("password_file") == pf:
-                        t2["password_file"] = str(np)
-                notes.append(f"password file → {np}")
+    for t in targets:            # (a file shared by several destinations: the new one for each)
+        if t.get("password_file") in copies:
+            t["password_file"] = str(copies[t["password_file"]][1])
+    gone = [p for p, _np in copies.values()]
     job["name"] = new
     new_stem = job_stem(kind, job)
     # hooks (pre-backup steps, limits, unlock flags…), logs, Kopia's per-repository configs

@@ -1679,7 +1679,7 @@ def test_audit3_rewrite_covers_snapshots_and_safe_preview(monkeypatch):
     assert made == ["tank-hourly"]
     notes = BM.regenerate_alert_scripts({"snapshot_jobs": [{"name": "x", "fs": "zfs", "target": "t"}]}, False)
     assert any("weren't changed" in n for n in notes)                  # (no sudo: counted as not done → not stamped)
-    assert 'PREVIEW=$(mktemp -d)' in BM.OS_ALERTS_TEMPLATE
+    # (the preview: run for real in test_round8_alerts.py::test_a_preview_uses_nothing_up)
     sh = BM.rep_script({"name": "r", "fs": "zfs", "source": "tank/a", "host": "nas", "user": "alex",
                         "target": "backup/a", "keep": 7, "schedule": "hourly"})
     assert "has replication snapshots newer than this side's" in sh and "zfs rollback -r" in sh

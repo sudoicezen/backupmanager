@@ -109,6 +109,18 @@ def test_a_resilver_is_said_once(channels, monkeypatch):
     assert len(t.go()) == 1, "more errors on a device: said"
 
 
+def test_a_preview_uses_nothing_up(channels, monkeypatch):
+    """What a preview shows is still reported by the timer's next check."""
+    t = OsAlerts(channels, monkeypatch)
+    (channels / "zpool").write_text(pool())
+    (channels / "failed").write_text("nginx.service loaded failed\n")
+    before = {f.name: f.read_text() for f in t.st.iterdir()}
+    assert t.go("--dry-run") == [] and "tank" in t.r.stdout and "nginx" in t.r.stdout
+    assert {f.name: f.read_text() for f in t.st.iterdir()} == before
+    msg, = t.go()
+    assert "tank" in msg and "nginx" in msg
+
+
 def test_a_full_home_disk_is_still_reported(channels, monkeypatch):
     """alerts-11: no folder could be made there, so the check ended before it looked at anything."""
     if os.geteuid() == 0:

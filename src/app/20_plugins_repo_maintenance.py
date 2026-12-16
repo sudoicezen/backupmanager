@@ -741,18 +741,30 @@
         self.push_screen(FormModal("🛠 Repair Repository", fields, label, variant,
                                    agree=(step == 3) if step else (lambda v: v.get("step") == "3")), go)
 
+    def _switched_on_ctxs(self, kind: str, job: dict) -> tuple[list[dict], list[str]]:
+        """What to repair or unlock: a job's destinations that are switched on, and the names of the others (a drive that's gone
+        made every repair end with "problems remain", and the next, harsher step offered for a healthy repository)."""
+        dests = br_dests(job) if kind == "backrest" else restic_repos(job)
+        off = [_no_login(d["uri"] if kind == "backrest" else d["repo"]) for d in dests if d.get("disabled")]
+        on = [(i, d) for i, d in enumerate(dests, 1) if not d.get("disabled")]
+        return [self._restic_ctx_for_br(d) if kind == "backrest" else self._engine_ctx("borg", job, i) if kind == "borg"
+                else self._restic_ctx_for_job(job, i) for i, d in on], off
+
     @work(group="repo-repair")
     async def _repair_run(self, kind: str, job: dict, step: int, do_check: bool) -> None:
         # (a merged plan: each of its repositories — only the first was repaired, and "the check passed" said for all)
-        ctxs = [self._restic_ctx_for_br(d) for d in br_dests(job)] if kind == "backrest" else \
-            [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
+        name = job.get("plan_id") or job["name"]
+        ctxs, off = self._switched_on_ctxs(kind, job)
+        if not ctxs:
+            self._result("🛠 Repair Repository", False, f"Every destination of {name} is switched off: nothing to repair.")
+            return
         if step == 3:
             args = ["repair", "snapshots", "--forget"]
         else:
             args = (["repair", "index"] if restic_version() >= (0, 16, 0) else ["rebuild-index"]) + \
                 (["--read-all-packs"] if step == 2 else [])
         q = shlex.join
-        parts = ["RC=0"]
+        parts = ["RC=0"] + [f"echo {shlex.quote('=== ' + x + ': switched off - not repaired ===')}" for x in off]
         as_root = all(c.get("sudo") for c in ctxs)
         if as_root:   # one root script instead of sudo inside it: it can then run on its own (survives closing)
             ctxs = [{**c, "sudo": False} for c in ctxs]
@@ -765,7 +777,6 @@
                 parts += ["echo '>>> restic check'", f"{q(restic_ctx_cmd(ctx, 'check'))} || RC=1"]
         parts += ['[ $RC = 0 ] && echo "=== Repair finished — the repository is OK. ===" || '
                   'echo "=== Problems remain — see above. ==="', "exit $RC"]
-        name = job.get("plan_id") or job["name"]
         rc, out = await self._run_backup_with_progress(
             f"🛠 Repairing {name} — step {step}",
             (["sudo", "-n", "bash", "-c"] if as_root else ["bash", "-c"]) + ["\n".join(parts)], dict(os.environ),
@@ -895,18 +906,19 @@
                     if lim["auto_unlock"] else "Automatic unlocking is off.") + ("" if ok else f" {msg}"))
                 return
             q = shlex.join
-            parts = ["RC=0"]
+            ctxs, off = self._switched_on_ctxs(kind, job)
+            if not ctxs:
+                self.set_status("Every destination of this job is switched off: nothing to unlock.")
+                return
+            parts = ["RC=0"] + [f"echo {shlex.quote('=== ' + x + ': switched off - not unlocked ===')}" for x in off]
             if borg:
-                for i in range(1, len(restic_repos(job)) + 1):
-                    ctx = self._engine_ctx("borg", job, i)
+                for ctx in ctxs:
                     env = ["env"] + [f"{k}={val}" for k, val in ctx["envd"].items()]
                     parts += [f"echo {shlex.quote('=== ' + _no_login(ctx['repo']) + ' ===')}",
                               f"{q(env + ['borg', 'break-lock'])} && echo 'Lock broken (or there was none).' || RC=1",
                               f"{q(env + ['borg', 'info'])} >/dev/null 2>&1 && echo 'The repository opens fine now.' "
                               "|| echo 'borg info still fails — see the error above.'"]
             else:
-                ctxs = [self._restic_ctx_for_br(d) for d in br_dests(job)] if kind == "backrest" else \
-                    [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
                 extra = ["--remove-all"] if v["action"] == "all" else []
                 for ctx in ctxs:
                     lst = q(restic_ctx_cmd(ctx, "list", "locks", "--no-lock"))
@@ -989,7 +1001,7 @@
 
         self.push_screen(FormModal(
             "🧪 Restore Drill", fields, "Go", "primary",
-            lambda v: oncalendar_problem(v["sched-custom"]) if v["action"] == "schedule" else None), go)
+            lambda v: timer_schedule_problem(v["sched-custom"]) if v["action"] == "schedule" else None), go)
 
     # ----- repository checks -----
     def _check_dialog(self, kind: str, job: dict) -> None:
@@ -1025,9 +1037,7 @@
         def validate(v: dict) -> str | None:
             if "percent" in v and (not v["percent"].strip().isdecimal() or int(v["percent"]) > 100):
                 return "Use a percentage from 0 to 100."
-            if v["action"] == "schedule" and (not v["sched-custom"].strip() or v["sched-custom"].lower() == "manual"):
-                return "Enter a schedule."
-            return oncalendar_problem(v["sched-custom"]) if v["action"] == "schedule" else None
+            return timer_schedule_problem(v["sched-custom"]) if v["action"] == "schedule" else None
 
         def go(v: dict | None) -> None:
             if not v:
@@ -1066,9 +1076,9 @@
     @work(group="repo-check")
     async def _check_run(self, title: str, cmd: list[str], log_dir: Path, slug: str,
                          ok_text: str = "all repositories OK", repair_key: str = "") -> None:
-        rc, _o = await self._run_backup_with_progress(title, cmd, dict(os.environ), log_dir, slug, False,
-                                                      repair_key=repair_key)
-        self.set_status(f"✅ {title}: {ok_text}." if rc == 0 else f"❌ {title}: problems found — see the window.")
+        rc, out = await self._run_backup_with_progress(title, cmd, dict(os.environ), log_dir, slug, False,
+                                                       repair_key=repair_key)
+        self.set_status(f"{title}: {check_outcome(out)}." if rc == 0 and check_outcome(out or "") else f"✅ {title}: {ok_text}." if rc == 0 else f"❌ {title}: problems found — see the window.")
         self._home_health_refresh()
 
     # ----- restic repository password / key -----
@@ -1134,21 +1144,30 @@
             new_pw = ""
             if action != "list":
                 new_pw = secrets.token_urlsafe(24) if v["how"] == "generate" else v["pw1"]
+            if self.__dict__.get("_key_change"):      # (two at once on one repository: each takes the other's key away)
+                self._result("🔑 Repository password / key", False, "A password change is still running. Wait until it's done.")
+                return
             self.set_status("🔑 Working on the repository keys…")
+            sharers = self._restic_key_sharers(pl["repo"])
+            self._key_change, self._quit_anyway = action != "list", False
 
             def work_() -> None:
-                if pl.get("br_job"):
-                    br_ensure_root_files(pl["br_job"])   # root's own rclone copy (a plan from an older version)
-                ok, log, keys = restic_key_op(pl["repo"], pl["pass_file"], action, new_pw, pl["sudo"], pl["env"])
-                self.call_from_thread(self._restic_key_done, what, pl, action, new_pw, ok, log, keys)
+                try:
+                    if pl.get("br_job"):
+                        br_ensure_root_files(pl["br_job"])   # root's own rclone copy (a plan from an older version)
+                    # (stored by this thread itself, not by the window below: closing the app meanwhile lost the new password)
+                    res = restic_key_change(pl, action, new_pw, sharers, what)
+                finally:
+                    self._key_change = False
+                self.call_from_thread(self._restic_key_done, what, pl, action, new_pw, res)
 
             self.run_worker(work_, thread=True, group="restic-key")
 
         self.push_screen(FormModal(f"🔑 Repository password / key — {what}", fields, "Continue", "warning", validate),
                          go)
 
-    def _restic_key_done(self, what: str, pl: dict, action: str, new_pw: str, ok: bool, log: list[str],
-                         keys: list[dict]) -> None:
+    def _restic_key_done(self, what: str, pl: dict, action: str, new_pw: str, res: dict) -> None:
+        ok, log, keys = res["ok"], res["log"], res["keys"]
         if action == "list" or not ok:
             lines = log[:]
             if keys:
@@ -1156,20 +1175,26 @@
                     f"  {'→' if k.get('current') else ' '} {k.get('id', '')[:8]}  {k.get('userName', '')}@"
                     f"{k.get('hostName', '')}  created {str(k.get('created', ''))[:16].replace('T', ' ')}"
                     for k in keys] + ["  (→ = the key backupmanager's stored password opens)"]
-            self._show_text("🔑 Repository keys" if ok else "❌ Nothing was changed", "\n".join(lines))
+            if res["kept"]:
+                lines += ["", "The new password (save it too):", "", f"    {new_pw}"]
+            self._show_text("🔑 Repository keys" if ok else "❌ It isn't known whether the password changed" if res["kept"]
+                            else "❌ Nothing was changed", "\n".join(lines))
             self.set_status("" if ok else "❌ The password / key change failed.")
             return
-        # the repository now uses the new password: update every stored copy
-        updated, failed = [], []
-        for desc, path, root in self._restic_key_sharers(pl["repo"]):
-            if root and not self._prime_sudo():
-                failed.append(desc)
-                continue
-            good, err = write_secret_file(path, new_pw, root)
-            (updated if good else failed).append(desc if good else f"{desc}: {err}")
+        # the repository uses the new password, and every stored copy has it; root's may need your sudo password again
+        updated, failed = [x[0] for x in res["updated"]], []
+        for desc, path, root, err in res["failed"]:
+            good = False
+            if root and self._prime_sudo():
+                good, err = write_secret_file(path, new_pw, root)
+            (updated if good else failed).append(desc if good else f"{desc} ({path}): {err}")
+        if res["kept"] and not failed:
+            with contextlib.suppress(OSError):
+                os.unlink(res["kept"])
         lines = log + ["", "Updated the stored password of: " + (", ".join(updated) or "—")]
         if failed:
-            lines.append("⚠️ Couldn't update: " + "; ".join(failed) + " — put the new password there yourself.")
+            lines.append("⚠️ Couldn't update: " + "; ".join(failed) + " — put the new password there yourself. It's also kept in " + res["kept"] +
+                         ": delete that file afterwards.")
         lines += ["", "New password (save it now — it isn't shown again):", "", f"    {new_pw}", "",
                   "If another computer or Backrest still uses this repository, give it the new password."]
         self.set_status("✅ Repository password changed." if action == "passwd" else "✅ Repository key replaced.")

@@ -380,16 +380,25 @@ def wait_for_enter(prompt: str = "\nPress Enter to return to Backup Manager...")
         input(prompt)
 
 
+STEPS_STOPPED = "\n!!! Stopped with Ctrl+C; nothing after this was run."
+
+
 def run_admin_steps(steps: list[list[str]], label: str = ">>> Running:") -> bool:
     """Run root commands in the terminal, in order, stopping at the first one that fails — except a package-list
     refresh: if that fails, say which source is broken and carry on. If an apt install fails and the lists weren't
-    refreshed in this run, refresh them and try it once more. True = everything worked."""
+    refreshed in this run, refresh them and try it once more. Ctrl+C ends the whole run: nothing is tried again and
+    no later step starts. True = everything worked."""
     refreshed = False
+    ctrl_c = (-signal.SIGINT, 130)      # (how a command ended by Ctrl+C comes back; sudo passes it on)
 
-    def refresh(cmd: list[str]) -> None:
+    def refresh(cmd: list[str]) -> bool:
+        """False: stopped with Ctrl+C."""
         nonlocal refreshed
         refreshed = True
         rc, bad = _run_shown(cmd)
+        if rc in ctrl_c:
+            print(STEPS_STOPPED)
+            return False
         with contextlib.suppress(OSError):
             PKG_REFRESH_STAMP.parent.mkdir(parents=True, exist_ok=True)
             PKG_REFRESH_STAMP.touch()        # don't refresh again for a day, worked or not
@@ -399,11 +408,13 @@ def run_admin_steps(steps: list[list[str]], label: str = ">>> Running:") -> bool
                 print("The broken source(s):\n  " + "\n  ".join(dict.fromkeys(bad)))
             print("To fix it later: correct or remove that source (in /etc/apt/sources.list.d/ on Debian / "
                   "Ubuntu), then refresh again.\n", flush=True)
+        return True
 
     for cmd in steps:
         print(f"\n{label} {shlex.join(cmd)}\n", flush=True)
         if is_refresh_step(cmd):
-            refresh(cmd)
+            if not refresh(cmd):
+                return False
             continue
         try:
             rc = subprocess.run(cmd).returncode
@@ -412,18 +423,22 @@ def run_admin_steps(steps: list[list[str]], label: str = ">>> Running:") -> bool
             rc = 127
         prog = [os.path.basename(x) for x in cmd[:2]]
         apt_install = "apt-get" in prog and "install" in cmd
-        if rc != 0 and apt_install and not refreshed:
+        if rc not in (0, *ctrl_c) and apt_install and not refreshed:
             print("\nThat didn't work — the package lists may be out of date. Refreshing them and trying once "
                   "more…\n", flush=True)
             apt = next(x for x in cmd[:2] if os.path.basename(x) == "apt-get")
             up = (["sudo"] if cmd[:1] == ["sudo"] else []) + [apt, "update"]
             print(f"{label} {shlex.join(up)}\n", flush=True)
-            refresh(up)
+            if not refresh(up):
+                return False
             print(f"\n{label} {shlex.join(cmd)}\n", flush=True)
             try:
                 rc = subprocess.run(cmd).returncode
             except OSError:
                 rc = 127
+        if rc in ctrl_c:
+            print(STEPS_STOPPED)
+            return False
         if rc != 0:
             print(f"\n!!! That command failed (exit {rc}); stopping here.")
             return False

@@ -65,6 +65,11 @@ def test_rclone_password_env(tmp_path, monkeypatch):
     BM.rclone_pass_env(["--restore-drill", "restic", "a"])
     assert os.environ["RCLONE_CONFIG_PASS"] == "already there" and os.environ["RCLONE_ASK_PASSWORD"] == "false"
 
+    f.write_text("ends in a space \n")       # (the form stores it as typed, and it opened the config when it was checked)
+    os.environ["RCLONE_CONFIG_PASS"] = ""
+    BM.rclone_pass_env([])
+    assert os.environ["RCLONE_CONFIG_PASS"] == "ends in a space "
+
 
 def test_doctor_asks_for_the_password_for_a_config_backup(tmp_path, monkeypatch):
     conf = tmp_path / "rclone.conf"
@@ -126,6 +131,30 @@ def test_ctrl_c_in_the_terminal_keeps_the_app(tmp_path):
         os.close(fd)
     assert sent, seen[-2000:]
     assert out.read_text().splitlines() == [f"rc=-{int(signal.SIGINT)}", "alive"]
+
+
+@pytest.mark.parametrize("how", ["kill -INT $$", "exit 130"])
+@pytest.mark.parametrize("step,runs", [("install", ["install"]), ("update", ["update"])])
+def test_ctrl_c_ends_the_whole_run_of_steps(tmp_path, monkeypatch, capsys, how, step, runs):
+    """Stopped means stopped: the install isn't begun again after a refresh, and no later step starts."""
+    log, apt, later = tmp_path / "log", tmp_path / "apt-get", tmp_path / "later"
+    apt.write_text(f'#!/bin/bash\necho "$1" >> "{log}"\n{how}\n')
+    later.write_text(f'#!/bin/bash\necho later >> "{log}"\n')
+    apt.chmod(0o755)
+    later.chmod(0o755)
+    monkeypatch.setattr(BM, "PKG_REFRESH_STAMP", tmp_path / "stamp")
+    assert BM.run_admin_steps([[str(apt), step, "x"] if step == "install" else [str(apt), step], [str(later)]]) is False
+    assert log.read_text().split() == runs and "Ctrl+C" in capsys.readouterr().out
+    assert not (tmp_path / "stamp").exists()       # (a refresh that was stopped doesn't count as done today)
+
+
+def test_an_install_that_fails_is_still_tried_again(tmp_path, monkeypatch):
+    log, apt = tmp_path / "log", tmp_path / "apt-get"
+    apt.write_text(f'#!/bin/bash\necho "$1" >> "{log}"\n[ "$1" = update ] || [ "$(grep -c install "{log}")" -gt 1 ]\n')
+    apt.chmod(0o755)
+    monkeypatch.setattr(BM, "PKG_REFRESH_STAMP", tmp_path / "stamp")
+    assert BM.run_admin_steps([[str(apt), "install", "x"]]) is True
+    assert log.read_text().split() == ["install", "update", "install"] and (tmp_path / "stamp").exists()
 
 
 # --- 3: a last check in the future ---------------------------------------------------------------------------------

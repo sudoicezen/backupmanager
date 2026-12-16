@@ -2212,6 +2212,32 @@ def test_root_steps_at_merge_save_and_decline(monkeypatch):
     _in_app(check)
 
 
+def test_a_yes_for_root_is_for_one_job(monkeypatch):
+    """Third review, 1: a second new root sync with the same command wasn't asked about, and was saved without its steps."""
+    files, saved = {}, []
+    monkeypatch.setattr(BM, "_sudo_install_file", lambda text, dest, mode: (files.__setitem__(str(dest), text), (True, ""))[1])
+    monkeypatch.setattr(BM, "read_bytes_maybe_root", lambda p: files[p].encode() if p in files else None)
+    monkeypatch.setattr(BM, "apply_sync_job", lambda st, job, old=None: (saved.append(job["id"]), (True, "ok"))[1])
+
+    async def check(app, pilot):
+        app._prime_sudo = lambda: True
+        BM.ROOT_CMDS_OK.clear()
+        app.state["syncs"] = []
+        for k in (1, 2):
+            res = {"label": f"job {k}", "source": f"/srv/a{k}", "dest": f"/mnt/b{k}", "dests": [f"/mnt/b{k}"], "mode": "copy", "tool": "rsync", "trigger": "cron-root",
+                   "schedule": "0 3 * * *", "create_marker": False, "pre_steps": [{"type": "command", "command": "docker stop x", "label": "x"}],
+                   "_gap_ok": True, "_shared_ok": True, "_root_ok": True, "_cmp_ok": True, "_previewed": True, "_unsafe_ok": True}
+            app._save_sync_job(res, None)
+            (await asked(app, pilot)).dismiss(True)
+            for _ in range(40):
+                await pilot.pause(0.1)
+                if len(saved) == k and len(files) == k:
+                    break
+            assert len(saved) == k and len(files) == k and all("docker stop x" in t for t in files.values()), (saved, list(files))
+        app.state["syncs"] = []
+    _in_app(check)
+
+
 def test_live_sync_is_reminded_by_the_daily_check():
     """Review of the upgrades, 12: a real-time sync that waits runs only when something changes, so its weekly reminder never came."""
     j = {"id": "live1", "label": "Live", "source": "/a", "dest": "/b", "dests": ["/b"], "mode": "oneway", "trigger": "realtime"}

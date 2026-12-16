@@ -1329,7 +1329,7 @@
             def done(res: tuple[int, str]) -> None:
                 rc, out = res
                 self._result("🔓 Release the backup", rc == 0, "It's treated like every other backup again: the next clean-up may remove it, by your "
-                             "keep numbers." if rc == 0 else "It's still set aside. " + "\n".join(out.strip().splitlines()[-4:]))
+                             "keep numbers." if rc == 0 else "Not everywhere. " + "\n".join(out.strip().splitlines()[-4:]))
                 self.refresh_all()
             self._in_background(lambda: _run_quiet([str(script), "--release-held"], timeout=3600), done, "⏳ Releasing the backup that was set aside…")
         self._confirm("🔓 Release the backup set aside?",

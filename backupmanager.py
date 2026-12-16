@@ -10032,7 +10032,7 @@ sync_worker() {
                     fi
                 fi
             fi
-            [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )) && ROPTS+=(--max-delete="$ALLOW_MAX")
+            [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) )) && ROPTS+=(--max-delete="$ALLOW_MAX")
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
@@ -10041,8 +10041,8 @@ sync_worker() {
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL$(chg_too)" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
-            elif (( ALLOWED == 1 && ALLOW_MAX > 0 && NDEL > ALLOW_MAX )); then
-                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager."
+            elif (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) && NDEL > ALLOW_MAX )); then
+                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager. (Files keep vanishing there? Find what removes them, or give this sync a higher limit: Edit › Advanced.)"
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
@@ -10505,7 +10505,7 @@ sync_worker() {
                     else EMPTIED_SRC=1; rm -f -- "$RUN_LOG.count"; fi
                 fi
             }
-            (( ALLOWED == 1 && ALLOW_MAX > 0 )) && MD=(--max-delete "$ALLOW_MAX")
+            (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) )) && MD=(--max-delete "$ALLOW_MAX")
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
@@ -10514,8 +10514,8 @@ sync_worker() {
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL$(chg_too)" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
-            elif (( ALLOWED == 1 && ALLOW_MAX > 0 && NDEL > ALLOW_MAX )); then
-                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager."
+            elif (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) && NDEL > ALLOW_MAX )); then
+                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager. (Files keep vanishing there? Find what removes them, or give this sync a higher limit: Edit › Advanced.)"
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
@@ -10644,7 +10644,7 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
-ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_CHG=0 ALLOW_DEST="" BRING_SIDE="" BRING_STAMP=""
+ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_NONE=0 ALLOW_CHG=0 ALLOW_DEST="" BRING_SIDE="" BRING_STAMP=""
 if [[ "${1:-}" == --bring-back ]]; then      # --bring-back 1|2 STAMP DEST: make that side the same as the other, then sync
     [[ "${2:-}" =~ ^[12]$ && "${3:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ ]] || { echo "usage: $0 --bring-back 1|2 DATE DEST" >&2; exit 2; }
     BRING_SIDE="$2" BRING_STAMP="$3" ALLOW_DEST="${4:-}"
@@ -10653,6 +10653,7 @@ fi
 if [[ "${1:-}" == --allow-deletes ]]; then   # approved in backupmanager: more deletions than the limit, this run only -
     ALLOW_DELETES=1                           # and no more than the number you approved
     [[ "${2:-}" =~ ^[0-9]+$ ]] && ALLOW_MAX="$2"
+    [[ "${2:-}" == none ]] && ALLOW_NONE=1 ALLOW_MAX=0
     ALLOW_DEST="${3:-}"
     [[ "${4:-}" =~ ^[0-9]+$ ]] && ALLOW_CHG="$4"      # (…and that many replaced files, when the dialog showed them)
     set -- "approved deletions"
@@ -12668,7 +12669,7 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "allchanged", "dest": dest}
         if what[:1] == ["mirrorchanged"]:   # (most files of a mirror changed at once, and the job is set to stop for that)
             nums = [int(x) for x in what[1:4] if x.isdecimal()] + [0, 0, 0]
-            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": max(1, nums[2]), "gone": nums[2]}
+            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": nums[2], "gone": nums[2]}
         if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
             nums = [int(x) for x in what[1:4] if x.isdecimal()]
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,
@@ -15145,8 +15146,17 @@ held_note() {{   # held_note REPO LEFT — 0: none there any more. The file goes
 if [[ "$1" == "--release-held" ]]; then   # the backups set aside when many files disappeared: thinned like the others again
     RC_ALL=0
     RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
+    if [[ -s "$HELD_F" ]]; then      # (a destination the job no longer has: nothing here can look at it any more)
+        for R in "${{REPOS[@]}}"; do printf '%s' "$R" | md5sum | cut -c1-12; done > "$HELD_F.have"
+        grep -xF -f "$HELD_F.have" -- "$HELD_F" > "$HELD_F.new"; rm -f -- "$HELD_F.have"
+        if [[ -s "$HELD_F.new" ]]; then mv -f -- "$HELD_F.new" "$HELD_F"; else rm -f -- "$HELD_F.new" "$HELD_F"; fi
+    fi
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
-        [[ "${{ENABLED[$i]:-1}}" == 1 && "${{APPEND_ONLY[$i]:-0}}" != 1 ]] || continue
+        if [[ "${{ENABLED[$i]:-1}}" != 1 || "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
+            grep -qxF -- "$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)" "$HELD_F" 2>/dev/null && {{ RC_ALL=1
+                log_line "Still set aside in ${{REPOS[$i]}}: that destination is $( [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]] && echo "append-only, nothing can be changed there" || echo "switched off")"; }}
+            continue
+        fi
         use_repo "$i"
         if HN=$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" all); then log_line "Released in ${{REPOS[$i]}}: ${{HN%% *}} snapshot(s) that had been set aside"; held_note "${{REPOS[$i]}}" 0
         else log_line "ERROR: couldn't release the snapshots set aside in ${{REPOS[$i]}} ($(tail -n 1 "$RUN_LOG" | cut -c1-200))"; RC_ALL=1; fi
@@ -46332,7 +46342,9 @@ class BackupManagerApp(App):
                 self.set_status("Root-scheduled jobs need sudo; nothing was changed.")
                 return
         # (a command of yours root doesn't run yet: shown last, when sudo is ready and everything else was answered)
-        probe = {**(existing or {}), **res, "id": (existing or {}).get("id") or "new"}
+        probe = {**(existing or {}), **res, "id": (existing or {}).get("id")}
+        if not existing:
+            probe["id"] = make_sync_id(probe, {j["id"] for j in self.state["syncs"]})      # (the one it will have: a yes is for that job alone)
         cmds = root_commands_new("sync", probe) if res.get("trigger") == "cron-root" else []
 
         def commit() -> None:
@@ -46342,7 +46354,7 @@ class BackupManagerApp(App):
                 job = existing
             else:
                 job = {**res}
-                job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
+                job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]}) if not cmds else probe["id"]
                 self.state["syncs"].append(job)
                 self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
             if str(job.get("trigger", "")).startswith("cron-") and not str((old or {}).get("trigger", "")).startswith("cron-"):
@@ -46375,10 +46387,11 @@ class BackupManagerApp(App):
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)
-        if ok and root:      # (root's steps only once the job itself went through: refused, root goes on with the old ones)
+        if root and (ok or job["id"] in SYNC_TORN_DOWN):      # (root's steps only once the job itself went through: refused, root goes on with the old ones)
             ok_h, msg_h = install_pre_hook("sync", job)
         if not ok_h:
             note += f" ⚠️ its steps weren't written: {msg_h}"
+            self.call_from_thread(self._result, "🗄️ Pre-sync steps", False, f"The steps before {sync_name(job)} weren't written, so it runs without them:\n\n{msg_h}")
         if ok and old:
             # (a destination dropped or changed, or a mode change: those places' kept copies have no run to clear them)
             gone = set(sync_kept_locations(old)) - set(sync_kept_locations(job))
@@ -46744,7 +46757,7 @@ class BackupManagerApp(App):
                 return
             log_activity("Sync", f"Approved the held deletions of {job.get('label') or job['id']}", h["kind"])
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
-            self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""), allow_changed=int(h.get("changed") or 0))
+            self.trigger_manual_sync(job, allow_deletes=h["n"] if "n" in h else -1, allow_dest=h.get("dest", ""), allow_changed=int(h.get("changed") or 0))
         self._confirm("🔀 Approve the two-way baseline?" if h["kind"] == "join" else
                       "✏️ Approve copying every changed file?" if h["kind"] in ("allchanged", "manychanged", "mirrorchanged") else
                       "🗑 Approve the deletions?", what,
@@ -47121,7 +47134,9 @@ class BackupManagerApp(App):
             script = sync_run_script(self.state, job)
         cmd = [str(script)] + (["--bring-back", str(bring[0]), bring[1], allow_dest] if bring else
                                ["--resync"] if force_resync else
-                               ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest, str(allow_changed)] if allow_deletes else [])
+                               # (0 for the script is "no cap": none at all is said as such)
+                               ["--allow-deletes", "none" if allow_deletes == 0 else str(max(0, int(allow_deletes))), allow_dest, str(allow_changed)]
+                               if allow_deletes or allow_changed else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd
         arrow = "<->" if job.get("mode") == "bisync" else "->"
@@ -49747,7 +49762,7 @@ class BackupManagerApp(App):
             def done(res: tuple[int, str]) -> None:
                 rc, out = res
                 self._result("🔓 Release the backup", rc == 0, "It's treated like every other backup again: the next clean-up may remove it, by your "
-                             "keep numbers." if rc == 0 else "It's still set aside. " + "\n".join(out.strip().splitlines()[-4:]))
+                             "keep numbers." if rc == 0 else "Not everywhere. " + "\n".join(out.strip().splitlines()[-4:]))
                 self.refresh_all()
             self._in_background(lambda: _run_quiet([str(script), "--release-held"], timeout=3600), done, "⏳ Releasing the backup that was set aside…")
         self._confirm("🔓 Release the backup set aside?",
@@ -52840,7 +52855,7 @@ class BackupManagerApp(App):
         """A small menu: test, detect databases, add / remove steps, what happens when a step fails.
         With draft_cb (opened from an add / edit form) nothing is written until that form is saved."""
         steps = job.setdefault("pre_steps", [])
-        opened = [dict(x) for x in steps]
+        opened, strict = [dict(x) for x in steps], job.get("pre_strict")
         name = job.get("plan_id") or job["name"]
         listing = "\n".join(f"  {i}. {st.get('label', st['type'])}" for i, st in enumerate(steps, 1)) or "  (none yet)"
         title = (f"🗄️ Pre-sync Steps — {name}\nRun before every manual or scheduled sync.\n\n"
@@ -52876,6 +52891,7 @@ class BackupManagerApp(App):
                 if new:
                     def without() -> None:      # (declined: the steps are as they were when this menu opened)
                         steps[:] = opened
+                        job["pre_strict"] = bool(strict)
                         save_state(self.state)
                         self.set_status("Nothing was changed: root doesn't run " + ("it." if len(new) == 1 else "them."))
                     self._root_commands_ask([(kind, job, new)], lambda: saved(msg, reopen), without)

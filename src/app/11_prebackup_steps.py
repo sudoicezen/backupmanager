@@ -248,7 +248,7 @@
         """A small menu: test, detect databases, add / remove steps, what happens when a step fails.
         With draft_cb (opened from an add / edit form) nothing is written until that form is saved."""
         steps = job.setdefault("pre_steps", [])
-        opened = [dict(x) for x in steps]
+        opened, strict = [dict(x) for x in steps], job.get("pre_strict")
         name = job.get("plan_id") or job["name"]
         listing = "\n".join(f"  {i}. {st.get('label', st['type'])}" for i, st in enumerate(steps, 1)) or "  (none yet)"
         title = (f"🗄️ Pre-sync Steps — {name}\nRun before every manual or scheduled sync.\n\n"
@@ -284,6 +284,7 @@
                 if new:
                     def without() -> None:      # (declined: the steps are as they were when this menu opened)
                         steps[:] = opened
+                        job["pre_strict"] = bool(strict)
                         save_state(self.state)
                         self.set_status("Nothing was changed: root doesn't run " + ("it." if len(new) == 1 else "them."))
                     self._root_commands_ask([(kind, job, new)], lambda: saved(msg, reopen), without)

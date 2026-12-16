@@ -328,7 +328,9 @@
                 self.set_status("Root-scheduled jobs need sudo; nothing was changed.")
                 return
         # (a command of yours root doesn't run yet: shown last, when sudo is ready and everything else was answered)
-        probe = {**(existing or {}), **res, "id": (existing or {}).get("id") or "new"}
+        probe = {**(existing or {}), **res, "id": (existing or {}).get("id")}
+        if not existing:
+            probe["id"] = make_sync_id(probe, {j["id"] for j in self.state["syncs"]})      # (the one it will have: a yes is for that job alone)
         cmds = root_commands_new("sync", probe) if res.get("trigger") == "cron-root" else []
 
         def commit() -> None:
@@ -338,7 +340,7 @@
                 job = existing
             else:
                 job = {**res}
-                job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
+                job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]}) if not cmds else probe["id"]
                 self.state["syncs"].append(job)
                 self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
             if str(job.get("trigger", "")).startswith("cron-") and not str((old or {}).get("trigger", "")).startswith("cron-"):
@@ -371,10 +373,11 @@
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)
-        if ok and root:      # (root's steps only once the job itself went through: refused, root goes on with the old ones)
+        if root and (ok or job["id"] in SYNC_TORN_DOWN):      # (root's steps only once the job itself went through: refused, root goes on with the old ones)
             ok_h, msg_h = install_pre_hook("sync", job)
         if not ok_h:
             note += f" ⚠️ its steps weren't written: {msg_h}"
+            self.call_from_thread(self._result, "🗄️ Pre-sync steps", False, f"The steps before {sync_name(job)} weren't written, so it runs without them:\n\n{msg_h}")
         if ok and old:
             # (a destination dropped or changed, or a mode change: those places' kept copies have no run to clear them)
             gone = set(sync_kept_locations(old)) - set(sync_kept_locations(job))
@@ -740,7 +743,7 @@
                 return
             log_activity("Sync", f"Approved the held deletions of {job.get('label') or job['id']}", h["kind"])
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
-            self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""), allow_changed=int(h.get("changed") or 0))
+            self.trigger_manual_sync(job, allow_deletes=h["n"] if "n" in h else -1, allow_dest=h.get("dest", ""), allow_changed=int(h.get("changed") or 0))
         self._confirm("🔀 Approve the two-way baseline?" if h["kind"] == "join" else
                       "✏️ Approve copying every changed file?" if h["kind"] in ("allchanged", "manychanged", "mirrorchanged") else
                       "🗑 Approve the deletions?", what,
@@ -1117,7 +1120,9 @@
             script = sync_run_script(self.state, job)
         cmd = [str(script)] + (["--bring-back", str(bring[0]), bring[1], allow_dest] if bring else
                                ["--resync"] if force_resync else
-                               ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest, str(allow_changed)] if allow_deletes else [])
+                               # (0 for the script is "no cap": none at all is said as such)
+                               ["--allow-deletes", "none" if allow_deletes == 0 else str(max(0, int(allow_deletes))), allow_dest, str(allow_changed)]
+                               if allow_deletes or allow_changed else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd
         arrow = "<->" if job.get("mode") == "bisync" else "->"

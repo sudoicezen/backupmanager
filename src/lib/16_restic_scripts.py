@@ -846,8 +846,17 @@ held_note() {{   # held_note REPO LEFT — 0: none there any more. The file goes
 if [[ "$1" == "--release-held" ]]; then   # the backups set aside when many files disappeared: thinned like the others again
     RC_ALL=0
     RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
+    if [[ -s "$HELD_F" ]]; then      # (a destination the job no longer has: nothing here can look at it any more)
+        for R in "${{REPOS[@]}}"; do printf '%s' "$R" | md5sum | cut -c1-12; done > "$HELD_F.have"
+        grep -xF -f "$HELD_F.have" -- "$HELD_F" > "$HELD_F.new"; rm -f -- "$HELD_F.have"
+        if [[ -s "$HELD_F.new" ]]; then mv -f -- "$HELD_F.new" "$HELD_F"; else rm -f -- "$HELD_F.new" "$HELD_F"; fi
+    fi
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
-        [[ "${{ENABLED[$i]:-1}}" == 1 && "${{APPEND_ONLY[$i]:-0}}" != 1 ]] || continue
+        if [[ "${{ENABLED[$i]:-1}}" != 1 || "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
+            grep -qxF -- "$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)" "$HELD_F" 2>/dev/null && {{ RC_ALL=1
+                log_line "Still set aside in ${{REPOS[$i]}}: that destination is $( [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]] && echo "append-only, nothing can be changed there" || echo "switched off")"; }}
+            continue
+        fi
         use_repo "$i"
         if HN=$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" all); then log_line "Released in ${{REPOS[$i]}}: ${{HN%% *}} snapshot(s) that had been set aside"; held_note "${{REPOS[$i]}}" 0
         else log_line "ERROR: couldn't release the snapshots set aside in ${{REPOS[$i]}} ($(tail -n 1 "$RUN_LOG" | cut -c1-200))"; RC_ALL=1; fi

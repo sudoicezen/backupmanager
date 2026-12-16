@@ -5654,6 +5654,10 @@ def test_a_yes_is_for_one_destination(tmp_path):
     assert h["kind"] == "mirrorchanged" and h["gone"] == 3 and h["changed"] == 57, h
     (src / "f 030.txt").write_text("one more edit meanwhile")
     run("--allow-deletes", "3", str(dst), "50")                  # (57 now, 50 shown: a busy folder)
+    # nothing was to be deleted when you looked: not one file goes on that yes
+    r, _said = run("--allow-deletes", "none", str(dst2), "80")
+    assert r.returncode != 0 and len(list(dst2.glob("f*"))) == 60 and "deletes 3" in "".join(
+        p.read_text() for p in Path(BM.sync_run_dirs(job)["status"]).glob(f"{job['id']}.held.*"))
     new = lambda d: sum("file" not in p.read_text() for p in d.glob("f*"))  # noqa: E731
     assert new(dst) == 57 and new(dst2) == 0, (new(dst), new(dst2))
     assert BM.sync_hold(job)["dest"] == str(dst2)
@@ -5669,6 +5673,33 @@ def test_held_note_per_destination(tmp_path):
     run("held_note a 1; held_note b 1; held_note a 1; held_note a 0")
     assert len((tmp_path / "h").read_text().split()) == 1
     run("held_note b 0; held_note c 0")
+    # released by hand: a destination the job no longer has goes from the list, a switched-off one is named
+    if shutil.which("restic"):
+        src = tmp_path / "s"
+        src.mkdir()
+        (src / "a").write_text("a")
+        BM.ensure_sync_marker(str(src))
+        pf = tmp_path / "pw"
+        pf.write_text("pw\n")
+        two = {**job, "repo": str(tmp_path / "ra"), "source": str(src), "sources": [str(src)], "password_file": str(pf), "alert": "off",
+               "extra_repos": [{"repo": str(tmp_path / "rb"), "password_file": str(pf)}]}
+        gen = lambda: BM.generate_restic_backup_files(two, {"restic_jobs": [two], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}})  # noqa: E731
+        gen()
+        sc = ["bash", str(BM.backup_script_path("restic", "hn"))]
+        subprocess.run(sc, check=True, capture_output=True)
+        note, idn = BM.RESTIC_LOGS_DIR / ".hn.held", lambda r: hashlib.md5(str(r).encode()).hexdigest()[:12]
+        note.write_text(f"{idn('/gone')}\n{idn(tmp_path / 'rb')}\n")
+        two["extra_repos"][0]["disabled"] = True
+        gen()
+        r = subprocess.run([*sc, "--release-held"], capture_output=True, text=True)
+        assert r.returncode == 1 and "switched off" in r.stdout and note.read_text().split() == [idn(tmp_path / "rb")], r
+        two["extra_repos"][0]["disabled"] = False
+        gen()
+        r = subprocess.run([*sc, "--release-held"], capture_output=True, text=True)
+        assert r.returncode == 0 and not note.exists(), r
+        for x in (src, tmp_path / "ra", tmp_path / "rb"):
+            shutil.rmtree(x)
+        pf.unlink()
     assert not (tmp_path / "h").exists() and not list(tmp_path.iterdir())
     body = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "x", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "manual"})
     awk = next(x for x in body.splitlines() if "exit !r" in x).split("tail -n 1 | ")[1].split(" || break")[0]

@@ -1164,7 +1164,7 @@ sync_worker() {
                     fi
                 fi
             fi
-            [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )) && ROPTS+=(--max-delete="$ALLOW_MAX")
+            [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) )) && ROPTS+=(--max-delete="$ALLOW_MAX")
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
@@ -1173,8 +1173,8 @@ sync_worker() {
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL$(chg_too)" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
-            elif (( ALLOWED == 1 && ALLOW_MAX > 0 && NDEL > ALLOW_MAX )); then
-                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager."
+            elif (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) && NDEL > ALLOW_MAX )); then
+                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager. (Files keep vanishing there? Find what removes them, or give this sync a higher limit: Edit › Advanced.)"
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
@@ -1637,7 +1637,7 @@ sync_worker() {
                     else EMPTIED_SRC=1; rm -f -- "$RUN_LOG.count"; fi
                 fi
             }
-            (( ALLOWED == 1 && ALLOW_MAX > 0 )) && MD=(--max-delete "$ALLOW_MAX")
+            (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) )) && MD=(--max-delete "$ALLOW_MAX")
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
@@ -1646,8 +1646,8 @@ sync_worker() {
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL$(chg_too)" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
-            elif (( ALLOWED == 1 && ALLOW_MAX > 0 && NDEL > ALLOW_MAX )); then
-                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager."
+            elif (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) && NDEL > ALLOW_MAX )); then
+                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager. (Files keep vanishing there? Find what removes them, or give this sync a higher limit: Edit › Advanced.)"
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
@@ -1776,7 +1776,7 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
-ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_CHG=0 ALLOW_DEST="" BRING_SIDE="" BRING_STAMP=""
+ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_NONE=0 ALLOW_CHG=0 ALLOW_DEST="" BRING_SIDE="" BRING_STAMP=""
 if [[ "${1:-}" == --bring-back ]]; then      # --bring-back 1|2 STAMP DEST: make that side the same as the other, then sync
     [[ "${2:-}" =~ ^[12]$ && "${3:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ ]] || { echo "usage: $0 --bring-back 1|2 DATE DEST" >&2; exit 2; }
     BRING_SIDE="$2" BRING_STAMP="$3" ALLOW_DEST="${4:-}"
@@ -1785,6 +1785,7 @@ fi
 if [[ "${1:-}" == --allow-deletes ]]; then   # approved in backupmanager: more deletions than the limit, this run only -
     ALLOW_DELETES=1                           # and no more than the number you approved
     [[ "${2:-}" =~ ^[0-9]+$ ]] && ALLOW_MAX="$2"
+    [[ "${2:-}" == none ]] && ALLOW_NONE=1 ALLOW_MAX=0
     ALLOW_DEST="${3:-}"
     [[ "${4:-}" =~ ^[0-9]+$ ]] && ALLOW_CHG="$4"      # (…and that many replaced files, when the dialog showed them)
     set -- "approved deletions"
@@ -3800,7 +3801,7 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "allchanged", "dest": dest}
         if what[:1] == ["mirrorchanged"]:   # (most files of a mirror changed at once, and the job is set to stop for that)
             nums = [int(x) for x in what[1:4] if x.isdecimal()] + [0, 0, 0]
-            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": max(1, nums[2]), "gone": nums[2]}
+            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": nums[2], "gone": nums[2]}
         if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
             nums = [int(x) for x in what[1:4] if x.isdecimal()]
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,

@@ -443,7 +443,7 @@
         if proc.returncode != 0:
             self.set_status(f"❌ Couldn't list restore points: {out.splitlines()[-1] if out else proc.returncode}")
             return
-        listing, default_id = format_restore_listing(kind, out)
+        listing, default_id = format_restore_listing(kind, out, job, repo_index)
         live = [Path(x).resolve() for x in job_sources(job)]
 
         def validate(v: dict) -> str | None:

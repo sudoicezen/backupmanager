@@ -4419,9 +4419,13 @@ def br_flags_problem(plans: list[dict]) -> str | None:
                 path = fl.split("=", 1)[1] if m.group(2) == "=" else (fls[i + 1] if i + 1 < len(fls) else "")
                 if not path.startswith("/") or home_re.match(path):
                     return f"the option {fl[:60]!r} would make root read a file in a home folder"
-        for k in d.get("env") or {}:
+        for k, v in (d.get("env") or {}).items():
             if BR_ENV_DENY_RE.match(str(k)):
                 return f"the environment setting {k!r} would change what root runs or reads"
+            # (a file of settings can name a program to run — AWS's credential_process: only one root alone can change)
+            if re.fullmatch(r"(AWS|RCLONE|B2|AZURE|GOOGLE|OS)_[A-Z0-9_]*(FILE|CREDENTIALS)", str(k)) and \
+                    str(v).startswith(("/", "~")) and not root_may_read(os.path.expanduser(str(v))):
+                return f"the environment setting {k!r} points to {v}, a file that isn't root's alone"
     return None
 
 
@@ -4477,24 +4481,29 @@ def br_plan_tag(d: dict) -> str:
     return next((t for t in tags if t.startswith("plan:")), tags[0] if tags else "")
 
 
-def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
+def br_plan_problem(job: dict) -> str | None:
+    """Why root's files for this plan may not be written (None: they may). ONE check for everything root gets from a
+    plan — its script, its check, its restore drill and its steps: a plan refused for an option that runs a program
+    still got its check and drill with that same option."""
     # (root's files are named after it, and its script is written from it: a name with ../ or a line break would
     # write elsewhere or add lines — your settings file is yours, anything running as you could change it)
     plans = [job] + list(job.get("merged_plans") or [])
     for d in plans:
         if not SAFE_ID_RE.fullmatch(str(d.get("name") or d.get("plan_id") or "")) or \
                 not SAFE_ID_RE.fullmatch(str(d.get("plan_id", ""))):
-            return False, (f"Backrest plan {d.get('name')!r} not written: its name / plan id can only have letters, "
-                           "digits and . _ -")
+            return (f"Backrest plan {d.get('name')!r} not written: its name / plan id can only have letters, "
+                    "digits and . _ -")
     bad = root_job_problem(job) or br_flags_problem(plans) or next((f"the environment name {k!r} isn't a plain variable name"
                                          for d in plans for k in (d.get("env") or {})
-                                         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))), None)
-    if bad:
-        return False, f"Backrest plan {job.get('name')!r} not written: {bad}."
-    bad = root_text_problem(**{f"folder {i + 1}": p for d in plans for i, p in enumerate(d.get("paths") or [])})
-    if bad:
-        return False, f"Backrest plan {job.get('name')!r} not written: {bad}."
-    return __install_br_job(job, password)
+                                         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))), None) \
+        or next((x for x in (root_address_problem(d.get("uri", "")) for d in plans) if x), None) \
+        or root_text_problem(**{f"folder {i + 1}": p for d in plans for i, p in enumerate(d.get("paths") or [])})
+    return f"Backrest plan {job.get('name')!r} not written: {bad}." if bad else None
+
+
+def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
+    bad = br_plan_problem(job)
+    return (False, bad) if bad else __install_br_job(job, password)
 
 
 def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
@@ -4980,28 +4989,38 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
     pw_note = ("The PASSWORD itself is never printed here. Without it the repository can't be opened — keep a copy "
                "in a password manager or on paper, away from this computer.")
     rows = []
+    # (an address with a login in it: shown without — this sheet holds no passwords)
+    login = lambda u: " (add your login to the address: user:password@ after the //)" if _no_login(u) != u else ""  # noqa: E731
     for j in state.get("restic_jobs", []):
-        for r in restic_repos(j):
-            rows.append(("restic", j["name"], r["repo"], ", ".join(job_sources(j)),
+        reps = restic_repos(j)
+        for i, r in enumerate(reps):
+            src = reps[0] if i and r.get("mode") == "copy" else r      # (a copy holds repository 1's snapshots)
+            rows.append(("restic", j["name"], _no_login(r["repo"]), ", ".join(job_sources(j)),
                          r.get("password_file") or str(RESTIC_SECRETS_DIR / f"{j['name']}.pass"),
-                         f"restic -r {shlex.quote(r['repo'])} --password-file <file> restore latest --target /restore"))
-    for j in state.get("backup_jobs", []):
+                         f"restic -r {shlex.quote(_no_login(r['repo']))} --password-file <file> restore latest --tag "
+                         f"{shlex.quote(src.get('tag') or j['name'])} --host {shlex.quote(src.get('host') or host)} "
+                         "--target /restore" + login(r["repo"])))
+    pairs = [(x, y) for x in state.get("backup_jobs", []) for y in (restic_repos(x) if x.get("repo") else [{}])]
+    for j, r in pairs:
         eng = j.get("engine", "borg")
-        repo = j.get("repo") or j.get("dest") or ""
-        pf = next((v for k, v in j.items() if "pass" in k and isinstance(v, str) and v.startswith(("/", "~"))), "") \
+        full = r.get("repo") or j.get("repo") or j.get("dest") or ""
+        repo = _no_login(full)
+        pf = r.get("password_file") or next((v for k, v in j.items() if "pass" in k and isinstance(v, str) and v.startswith(("/", "~"))), "") \
             or str(RESTIC_SECRETS_DIR / f"{j['name']}.pass")
         cmd = {"borg": f"BORG_PASSCOMMAND='cat <file>' borg extract {shlex.quote(repo)}::<archive>  (borg list first)",
                "kopia": f"kopia repository connect … then: kopia snapshot restore <id> /restore",
                "tar": f"tar -xpf <newest file in {repo}> -C /restore  (decrypt first if it ends in .gpg / .age)"}.get(
                    eng, "")
-        rows.append((eng, j["name"], repo, ", ".join(job_sources(j)), pf, cmd))
+        rows.append((eng, j["name"], repo, ", ".join(job_sources(j)), pf, cmd + login(full)))
     for j in state.get("backrest_jobs", []):
         for d in br_dests(j):      # a merged plan: every destination
             rows.append(("restic (Backrest, runs as root)", d.get("plan_id") or j.get("plan_id") or j.get("name", "?"),
-                         d.get("uri") or j.get("uri", ""), ", ".join(br_live_paths(j)),
+                         _no_login(d.get("uri") or j.get("uri", "")), ", ".join(br_live_paths(j)),
                          f"{BR_SECRET_DIR / d['name']}.pass",
-                         f"sudo restic -r {shlex.quote(d.get('uri') or '')} --password-file <file> restore latest "
-                         "--target /restore"))
+                         f"sudo restic -r {shlex.quote(_no_login(d.get('uri') or ''))} --password-file <file> restore latest"
+                         + (f" --tag {shlex.quote(br_forget_tag(d))}" if d.get("tags") else "")
+                         + (f" --host {shlex.quote(d['host'])}" if d.get("host") else "") + " --target /restore"
+                         + login(d.get("uri") or "")))
     sec.append(("3. Backups — where every copy lives", [pw_note, ("table", ("Tool", "Job", "Repository", "Backs up",
                                                                             "Password file (path only)",
                                                                             "Restore example"), rows)]
@@ -8942,18 +8961,26 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
 }
 
 post_to_discord() {
-    [[ -z "$DISCORD_WEBHOOK" ]] && return
-    if [[ -n "${BM_ATTACH:-}" ]]; then bm_discord_post "$1"; return; fi   # (with the 📄 report attached)
+    [[ -z "$DISCORD_WEBHOOK" ]] && { bm_gate_sent none; return; }
+    if [[ -n "${BM_ATTACH:-}" ]]; then bm_discord_post "$1"; bm_gate_sent $(( $? != 0 )); return; fi   # (with the 📄 report attached)
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
     # (download-ok: the webhook's own reply, read for its status — nothing is run or installed)
-    HTTP_STATUS=$(curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
+    HTTP_STATUS=$(curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
     if [[ "$HTTP_STATUS" == 000 ]]; then
         log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
     elif [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
         log_msg "Discord webhook failed (HTTP $HTTP_STATUS): $(head -c 300 "$RESP_FILE" | tr -d '\000-\010\016-\037')"
     fi
     rm -f "$RESP_FILE"
+    [[ "$HTTP_STATUS" == 20[04] ]]; bm_gate_sent $(( $? != 0 ))
+}
+# a warning of its own (not a failed run: the repeat rule isn't touched)
+bm_warn() {   # bm_warn TITLE TEXT
+    local BM_GATE_PREV="" T
+    send_extras "$1 on $(hostname)" 15105570 "$2"
+    T=$(json_escape "$2")
+    post_to_discord "{\"username\": \"Sync Bot\", \"embeds\": [{\"title\": \"$(json_escape "$1") on $(hostname)\", \"color\": 15105570, \"description\": \"$T\"}]}"
 }
 
 @@GATE@@
@@ -10069,6 +10096,7 @@ case "$1" in
                     exit 1
                 fi
                 log_msg "WARNING: a pre-sync step failed - syncing anyway"
+                bm_warn "⚠️ A step before the sync failed" "Sync $JOB_ID went ahead, but a step before it failed - a database dump it copies may be old or missing. Last lines: $(tail -n 4 <<<"$PRE_OUT" | cut -c1-600)"
             fi
         fi
 @@RUN_ONCE@@
@@ -10091,6 +10119,9 @@ for W in "${WATCH_LOCAL[@]}"; do
     if [[ ! -d "$W" ]]; then
         # Exiting at once would make systemd restart us every 10s and re-send alerts each time.
         log_msg "WARNING: $W does not exist (drive unmounted?) - re-checking in 5 minutes."
+        # (said, once an hour at most — the status still read "ok" for ever, and nobody was told)
+        set_status skipped 0 "its folder isn't there: $W"
+        send_discord_missing_marker "$W" "a folder it watches" "the folder isn't there (drive unplugged, or moved?)"
         sleep 300
         exit 1
     fi
@@ -10226,6 +10257,27 @@ def set_sync_dests(job: dict, dests: list[str]) -> dict:
 
 def sync_scripts_dir(state: dict) -> Path:
     return Path(os.path.expanduser(state.get("sync_scripts_dir") or str(SCRIPTS_DIR)))
+
+
+def sync_run_script(state: dict, job: dict) -> Path:
+    """The script ▶ Sync now runs. One that runs as root is always the one the app installs for it — never the path the
+    settings file names: anything running as you could write its own there, and the next ▶ ran it with sudo."""
+    if job.get("trigger") == "cron-root":
+        return sync_script_path(state, job)
+    return Path(job.get("script_path") or sync_script_path(state, job))
+
+
+def root_address_problem(addr: str) -> str | None:
+    """A place root's job uses, with rclone settings inside the address (":sftp,ssh=…:x", "nas,option=…:x") or an ssh
+    option as its host ("sftp:-oProxyCommand=…"): those can make root run a program. None when it's a plain one."""
+    a = str(addr or "")
+    r = a[7:] if a.startswith("rclone:") else a
+    if not r.startswith("/") and not re.match(r"^[a-z0-9+]+://", r):
+        if r.startswith(":") or "," in r.split(":", 1)[0]:
+            return f"the address {a[:60]!r} carries rclone settings of its own — put them in the remote instead (rclone config)"
+    if re.match(r"^sftp:(//)?([^/@]*@)?-", a) or re.match(r"^([^/@:]*@)?-", r):
+        return f"the address {a[:60]!r} starts with an option, not a server"
+    return None
 
 
 def sync_script_path(state: dict, job: dict) -> Path:
@@ -10447,6 +10499,11 @@ def root_conf_problem(data: bytes) -> str | None:
         if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
             return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
                     "Use rclone's own SSH (key_file) for that remote, or run this job as you")
+        if kv and kv.group(1).lower() in ("shared_credentials_file", "config_file"):
+            f = os.path.expanduser(kv.group(2))
+            if b"credential_process" in (read_bytes_maybe_root(f) or b"" if os.path.lexists(f) else b""):
+                return (f"its `{kv.group(1)}` ({f}) has a credential_process line — a program root would run. Put the "
+                        "keys in the remote itself, or run this job as you")
         # (an encrypted config can't be given root's own copies of the files it names — root_rclone_conf_copy
         # rewrites plain text only: a key file root may not use as it is would be read from your folders)
         if encrypted and kv and kv.group(1).lower().endswith("_file"):
@@ -11627,6 +11684,12 @@ def _bash_unq(s: str) -> str:
 
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    if job.get("trigger") == "cron-root":
+        bad = root_job_problem(job) or (None if SAFE_ID_RE.fullmatch(str(job.get("id") or "")) else
+                                        "its id can only have letters, digits and . _ -") or next(
+            (p for p in map(root_address_problem, [job.get("source", ""), *sync_dests(job)]) if p), None)
+        if bad:
+            return False, f"Not written: root runs this sync, and {bad}."
     changed = sync_place_changes(state, job)
     if changed and job.get("id") not in SYNC_PLACES_OK:
         # (root would read whatever is there now: never recorded without you looking first)
@@ -13841,7 +13904,7 @@ notify_discord() {{
     TITLE="$BM_GATE_TITLE"
     DETAIL=$(printf '%s' "$DETAIL" | bm_hide_pw)
     {notify_hook_line(job_extras(state, job))}
-    [[ -z "$DISCORD_WEBHOOK" ]] && return
+    [[ -z "$DISCORD_WEBHOOK" ]] && {{ bm_gate_sent none; return; }}
     {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
@@ -13866,6 +13929,7 @@ notify_discord() {{
 EOF
 )
     bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
+    bm_gate_sent $(( $? != 0 ))
 }}
 
 BM_ENV_SET=""
@@ -13909,6 +13973,14 @@ ensure_repo() {{
     CHECK=$(restic --no-lock cat config 2>&1 >/dev/null)   # (only looking: a leftover lock never says "can't open")
     RC=$?
     (( RC == 0 )) && return 0
+    # (restic adds "Is there a repository at the following location" to every failure: a server that's off, a password
+    # file that's gone — never "Initializing new repository" then, as if the backups had vanished)
+    if grep -qiE "dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|Resolving password|wrong password|subprocess ssh|unable to start the sftp" <<< "$CHECK"; then
+        log_line "ERROR: can't open $(bm_hide_pw <<< "$RESTIC_REPOSITORY"): $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
+        [[ -n "$MODE" ]] && return 1
+        notify_discord "❌ Restic: the repository can't be reached" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | tail -n 2 | cut -c1-400). The backups in it aren't touched."
+        return 1
+    fi
     if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
         if [[ -n "$MODE" || "$ALLOW_INIT" != "1" ]]; then
             log_line "Repository $RESTIC_REPOSITORY has not been initialised yet (run a backup first)."
@@ -13981,7 +14053,14 @@ if [[ "$1" == "--restore" ]]; then
     use_repo "$IDX"
     ensure_repo restore || exit 1
     mkdir -p "$3" || exit 1
-    restic restore "$2" --target "$3"
+    # "latest" is this job's latest: several jobs can share a repository, and its newest was then another job's
+    # (none of this job's in it — an imported one: the newest of all)
+    MINE=()
+    if [[ "$2" == latest ]]; then
+        MINE=(--tag "${{REPO_TAGS[$IDX]}}" --host "${{HOSTS[$IDX]:-$(hostname)}}")
+        restic snapshots --json "${{MINE[@]}}" 2>/dev/null | grep -q '"id"' || MINE=()
+    fi
+    restic restore "$2" "${{MINE[@]}}" --target "$3"
     exit $?
 fi
 
@@ -14742,7 +14821,7 @@ notify_discord() {{
     bm_gate "$TITLE" "$COLOR" || return 0     # (repeats: the job's "when it keeps failing" setting)
     TITLE="$BM_GATE_TITLE"
     {notify_hook_line(extras)}
-    [[ -z "$DISCORD_WEBHOOK" ]] && return
+    [[ -z "$DISCORD_WEBHOOK" ]] && {{ bm_gate_sent none; return; }}
     {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
@@ -14767,6 +14846,7 @@ notify_discord() {{
 EOF
 )
     bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
+    bm_gate_sent $(( $? != 0 ))
 }}
 
 if ! exec 200>"$LOCK_FILE"; then
@@ -15651,14 +15731,26 @@ def format_kopia_listing(raw: str) -> tuple[str, str]:
     return "\n".join(lines) or "No snapshots in this repository yet.", newest
 
 
-def format_restore_listing(kind: str, raw: str) -> tuple[str, str]:
+def format_restore_listing(kind: str, raw: str, job: dict | None = None, repo_index: int = 1) -> tuple[str, str]:
+    """(everything in the repository, the restore point offered: the newest of THIS job — several jobs can share one
+    repository, and its newest was then another job's). None of this job's there (imported): the newest of all."""
     if kind == "restic":
-        return raw or "No snapshots found.", "latest"
+        return raw or "No snapshots found.", "latest"      # (the script's "latest": this job's)
     if kind == "kopia":
-        return format_kopia_listing(raw)
+        listing, newest = format_kopia_listing(raw)
+        srcs = {s.rstrip("/") for s in job_sources(job)} if job else set()
+        with contextlib.suppress(ValueError, AttributeError, TypeError):
+            mine = [x for x in json.loads(raw[raw.index("["):]) if (x.get("source") or {}).get("path", "").rstrip("/") in srcs]
+            if mine:
+                newest = (max(mine, key=lambda x: x.get("startTime", "")).get("rootEntry") or {}).get("obj") or newest
+        return listing, newest
     lines = [ln for ln in raw.splitlines() if ln.strip()]
     if not lines:
         return "Nothing found.", ""
+    if kind == "borg" and job:
+        repos = restic_repos(job)
+        pre = (repos[repo_index - 1].get("tag") if 0 < repo_index <= len(repos) else "") or job["name"]
+        lines = [ln for ln in lines if re.match(re.escape(pre) + r"-\d{4}-\d\d-\d\dT", ln)] or lines
     default = lines[-1].split()[0] if kind == "borg" else lines[-1].strip()
     return raw, default
 
@@ -18332,21 +18424,23 @@ def selinux_relabel(path: Path | str, sudo: bool = True) -> None:
     subprocess.run((["sudo", "-n"] if sudo and os.geteuid() != 0 else []) + cmd, capture_output=True)
 
 
+# Root's side of every install: what's sent to it goes into a temporary file of ROOT's, then into place. (It went
+# through a temporary file of yours: anything running as you could change it between the write and the install.)
+ROOT_INSTALL_SH = ('umask 077; T=$(mktemp) || exit 1; cat > "$T" && install -D -m "$1" -o root -g root -- "$T" "$2"; '
+                   'R=$?; rm -f -- "$T"; exit $R')
+
+
+def root_install(data: bytes, dest: Path | str, mode: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["sudo", "-n", "sh", "-c", ROOT_INSTALL_SH, "install", mode, str(dest)], input=data,
+                          capture_output=True)
+
+
 def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
     fh_keep(dest, "", content)
-    with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
-    try:
-        res = subprocess.run(
-            ["sudo", "-n", "install", "-D", "-m", mode, "-o", "root", "-g", "root", tmp_path, str(dest)],
-            capture_output=True, text=True,
-        )
-    finally:
-        os.unlink(tmp_path)
+    res = root_install(content.encode("utf-8", "surrogateescape"), dest, mode)
     if res.returncode == 0:
         selinux_relabel(dest)
-    return res.returncode == 0, (res.stderr or res.stdout).strip()
+    return res.returncode == 0, (res.stderr or res.stdout or b"").decode("utf-8", "replace").strip()
 
 
 # Tiered rotation (like restic's / Borg's): the newest snapshot of each of the last H hours, D days, W weeks and M
@@ -18431,6 +18525,7 @@ for (( i=0; i<N-1; i++ )); do
         if zfs destroy {rflag} "$S"; then echo "Destroyed $S"; else PF=1; fi
     fi
 done
+[[ -n "${{PF:-}}" ]] && {{ bm_outbox "⚠️ Old snapshots couldn't be removed" 15105570 "The new snapshot was made, but one or more old ones couldn't be deleted (in use, held, or cloned?). They keep using space until that's fixed: see the schedule's log." || true; }}
 # the check-in only when everything worked; an old snapshot that couldn't go still makes the run fail
 {{ [[ -z "${{PF:-}}" && "$1" != "--prune-only" ]] && bm_outbox "" "" "" ok; }} || true
 exit "${{PF:-0}}"
@@ -18473,6 +18568,7 @@ for (( i=0; i<N-1; i++ )); do
         [[ -L "./$S" ]] || btrfs subvolume delete "./$S" || PF=1
     fi
 done
+[[ -n "${{PF:-}}" ]] && {{ bm_outbox "⚠️ Old snapshots couldn't be removed" 15105570 "The new snapshot was made, but one or more old ones couldn't be deleted (in use, held, or cloned?). They keep using space until that's fixed: see the schedule's log." || true; }}
 # the check-in only when everything worked; an old snapshot that couldn't go still makes the run fail
 {{ [[ -z "${{PF:-}}" && "$1" != "--prune-only" ]] && bm_outbox "" "" "" ok; }} || true
 exit "${{PF:-0}}"
@@ -19612,8 +19708,11 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
                     moved = f" — found by its breadcrumb (was {rp})"
             label, ok, local = where(r["repo"])
             label += moved
+            off = r.get("disabled") or (r.get("d") or {}).get("disabled") or (i == 1 and "d" not in r and j.get("disabled"))
+            if off:
+                label += " — switched off: may be old"
             print("\t".join([f"{kind}:{j['name']}", kind, j.get("plan_id") or j["name"], what, str(i), r["repo"],
-                             label, "1" if ok else "0", "1" if i == pref else "0", "1" if local else "0",
+                             label, ("2" if off else "1") if ok else "0", "1" if i == pref else "0", "1" if local else "0",
                              cmdf(i, r)]))
     for j in st.get("restic_jobs", []):
         jt = j.get("tag") or j["name"]   # a renamed job keeps its old tag
@@ -19624,7 +19723,9 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             tag = jt if r.get("mode") == "copy" else (r.get("tag") or j["name"])
             pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
             login = f"set -a; . {q(real(r['env_file']))}; set +a; " if r.get("env_file") else ""   # rest-server login
-            host = f" --host {q(man['hostname'])}" if man.get("hostname") else ""   # (this computer's: not another's)
+            # (this computer's, not another's — or the host a converted plan's snapshots carry, as the job's own script)
+            hn = (j.get("host") if i == 1 or r.get("mode") == "copy" else r.get("host")) or man.get("hostname")
+            host = f" --host {q(hn)}" if hn else ""
             return f"{login}RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)}{host} --target /"
         emit("restic", j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backup_jobs", []):
@@ -19651,13 +19752,18 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
                 else:
                     cfg = os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
                 # every folder counts: one that fails makes the whole restore report a problem
+                newest = lambda s: (f"$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json 2>/dev/null | "
+                                    "python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")' 2>/dev/null)")
+                # (made under another user name: its backups are listed under the old home folder)
+                OLD = man.get("home") or HOME
+                was = lambda s: OLD + s[len(HOME):] if s.startswith(HOME + "/") else s
                 return f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; RC=0; " + "".join(
-                    f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
+                    f"ID={newest(s)}; [ -n \"$ID\" ] || ID={newest(was(s))}; "
                     f"{{ [ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}; }} || RC=1; " for s in srcs) + "exit $RC"
             pre = r.get("tag") or j["name"]
             # nothing is restored automatically for tar: say how, and don't report it as restored
             return (f"echo 'tar job: nothing was restored — extract the newest {pre}-*.tar* from {r['repo']} by hand "
-                    f"(tar -xpf FILE -C /; .zst: zstd -d, .gpg: gpg -d first)'; exit 3")
+                    f"(tar -xpf FILE -C {q(os.path.dirname(srcs[0].rstrip('/')) or '/') if len(srcs) == 1 else '/'}; .zst: zstd -d, .gpg: gpg -d first)'; exit 3")
         emit(eng, j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backrest_jobs", []):
         dests = [j] + list(j.get("merged_plans") or [])   # a merged plan: every destination can be the source
@@ -19920,6 +20026,9 @@ else
             fi
             if [ -z "$DEF" ]; then
                 for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok _p _x _c <<<"$line"; [ "$ok" = 1 ] && { DEF=$n; break; }; done
+            fi
+            if [ -z "$DEF" ]; then   # (only a switched-off one is connected: better than nothing, and it says so)
+                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r lab ok _p _x _c <<<"$line"; [ "$ok" = 2 ] && { DEF=$n; warn "$name: only a switched-off destination is connected — its copy may be old ($_r)."; break; }; done
             fi
             DEF=${DEF:-1}
             CH=$DEF
@@ -20976,7 +21085,7 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
     ok_all = ok_all is not False
     if ok_all:
         for sj in cfgbak_linked_syncs(state, job):
-            script = Path(sj.get("script_path") or sync_script_path(state, sj))
+            script = sync_run_script(state, sj)
             if not script.exists():
                 say(f"⚠️ sync '{sj.get('label') or sj['id']}': its script is missing — open the job and Save it once")
                 continue
@@ -20987,6 +21096,9 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                     + (sync_last_run(sj).split("· ", 1)[-1] if r.returncode == 0 else
                        ((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1][-200:]))
                 ok_all = ok_all and r.returncode == 0
+            except OSError as e:     # (its script can't be started: said — it ended the whole run without a word)
+                say(f"❌ sync '{sj.get('label') or sj['id']}': can't be started ({e.strerror or e}) — open the job and Save it once")
+                ok_all = False
             except subprocess.TimeoutExpired:
                 say(f"❌ sync '{sj.get('label') or sj['id']}': still running after an hour — stopped waiting")
                 ok_all = False
@@ -21193,23 +21305,14 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
 
 def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") -> tuple[bool, str]:
     fh_keep(dest, "", data)       # 🗂 keep the original / this version first
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        tmp.write(data)
-        tmp_path = tmp.name
-    try:
-        if keep_bak and path_exists(dest, True):
-            subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
-        if str(dest).startswith(str(BR_SECRET_DIR) + "/"):   # Backrest's secrets: the folder stays root-only too
-            subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
-        res = subprocess.run(
-            ["sudo", "-n", "install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", tmp_path, str(dest)],
-            capture_output=True, text=True,
-        )
-    finally:
-        os.unlink(tmp_path)
+    if keep_bak and path_exists(dest, True):
+        subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
+    if str(dest).startswith(str(BR_SECRET_DIR) + "/"):   # Backrest's secrets: the folder stays root-only too
+        subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
+    res = root_install(data, dest, f"{mode:o}")
     if res.returncode == 0:
         selinux_relabel(dest)
-    return res.returncode == 0, (res.stderr or res.stdout).strip()
+    return res.returncode == 0, (res.stderr or res.stdout or b"").decode("utf-8", "replace").strip()
 
 
 def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reenable: bool,
@@ -25344,6 +25447,8 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
         if not steps:
             subprocess.run(["sudo", "-n", "rm", "-f", str(path), str(strict)], capture_output=True)
             return True, "No pre-backup steps."
+        if kind == "backrest" and (bad := br_plan_problem(job)):
+            return False, bad
         ok, err = _sudo_install_file(pre_hook_script(steps, "docker" if shutil.which("docker") else "podman"),
                                      path, "0700")
         if ok:
@@ -25489,7 +25594,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                  f"BUSY+=({q(show)}); else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; FAILED+=({q(show)}); fi"]
     tail = ["echo",
             "if [ ${#FAILED[@]} -gt 0 ]; then",
-            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}\"",
+            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}: the check stopped or found problems. If its server or drive was off, that is why - the last lines: $(tail -n 4 \"$LOG\" 2>/dev/null | cut -c1-500)\"",
             "  echo \"=== RESULT: problems in ${FAILED[*]} ===\"; exit 1",
             "fi",
             "if [ ${#BUSY[@]} -gt 0 ]; then",
@@ -25508,6 +25613,8 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
     """Write the check script and (when scheduled) its timer. Returns (ok, message, script path)."""
     base = check_unit_base(kind, job)
     c = job.get("check") or {}
+    if kind == "backrest" and (bad := br_plan_problem(job)):
+        return False, bad, ROOT_LIB_DIR / f"{base}.sh"
     text = check_script(kind, job, state)
     if kind == "backrest":
         script = ROOT_LIB_DIR / f"{base}.sh"
@@ -25628,6 +25735,7 @@ for e in p.get("embeds") or []:
     _fit(e)
 print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev/null || printf '%s' "$1"
 }
+# (waking from sleep, the first alert goes out before the network is back: tried for about two minutes)
 bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM_ATTACH set (a report): the file attached
     local P A T="" N
     P=$(bm_tag "$1")
@@ -25638,12 +25746,13 @@ bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM
             T=$(mktemp) || T=""
             [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(hostname)" "$A"; } > "$T" && A="$T"
         fi
-        curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
+        curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
             -F "files[0]=@$A;type=text/plain;filename=$N" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") <<<"$P" >/dev/null 2>&1
+        local DR=$?
         [[ -n "$T" ]] && rm -f -- "$T"
-        return 0
+        return $DR
     fi
-    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
 }"""
 
 
@@ -25817,6 +25926,7 @@ bm_gate() {{   # bm_gate TITLE COLOR
     (( L > $(date +%s) )) && L=0   # (written while the clock was ahead: never "too soon" for hours)
     mkdir -p "$D" 2>/dev/null
     BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
+    BM_GATE_FILE="$F"; BM_GATE_PREV="$S $L $N"
     # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
     # next failure, or turn the next success into "Recovered")
     if [[ -n "${{BM_GATE_DONE:-}}" ]]; then   # (a run that completed — with warnings: it worked, for this rule)
@@ -25839,6 +25949,13 @@ bm_gate() {{   # bm_gate TITLE COLOR
         echo "fail $NOW $N" > "$F" 2>/dev/null; return 0
     fi
     echo "fail $NOW 1" > "$F" 2>/dev/null; return 0
+}}
+bm_gate_sent() {{   # bm_gate_sent DISCORD — 0: Discord got it · 1: it didn't · none: no webhook. An alert that reached NOBODY
+    # isn't counted: the next failure alerts as the first one, and "Recovered" is still said when it works again
+    [[ "${{BM_AR:-}}" == 0 || "$1" == 0 || -z "${{BM_GATE_PREV:-}}" ]] && return 0
+    [[ "$1" == none && "${{BM_AR:-}}" != 4 ]] && return 0     # (nothing set up to send to)
+    echo "$BM_GATE_PREV" > "$BM_GATE_FILE" 2>/dev/null
+    return 0
 }}"""
 
 
@@ -26024,6 +26141,41 @@ def script_running_since(path: str) -> float | None:
     return None
 
 
+def sync_overdue(state: dict) -> list[str]:
+    """Syncs that should have run and didn't succeed in time — one line each. Scheduled ones by their schedule, real-time
+    ones by whether they're running at all. (Only backups had this: a sync whose timer or script was gone stopped
+    without anyone being told.) Paused and manual ones never."""
+    out, now = [], time.time()
+    slack = max(0, int(notify_cfg(state).get("stale_days", 2)) - 1)
+    for j in state.get("syncs", []):
+        trig, name = j.get("trigger"), j.get("label") or j.get("id")
+        if j.get("paused") or trig not in ("cron-user", "cron-root", "realtime"):
+            continue
+        script = sync_run_script(state, j)
+        if script_running_since(str(script)) is not None and trig != "realtime":
+            continue
+        try:
+            ts, st = (sync_run_dirs(j)["status"] / f"{j['id']}.last").read_text().strip().split("|")[:2]
+            last, word = float(ts), st
+        except (OSError, ValueError, KeyError):
+            last, word = None, ""
+        if trig == "realtime":
+            if not _sync_watcher_active(j):
+                out.append(f"{name} (real-time sync): not running — changes aren't copied")
+            continue
+        gap = cron_max_gap_days(j.get("schedule") or "")
+        if gap is None:
+            continue
+        try:    # (never ran: counted from when its script was written)
+            since = last if last else script.stat().st_mtime
+        except OSError:
+            since = 0
+        if now - since > (max(gap, 1) + slack) * 86400:
+            out.append(f"{name} (sync): " + (f"last run {fmt_age((now - last) / 86400)}" + (
+                f", it ended with '{word}'" if word and word != "ok" else "") if last else "hasn't run yet"))
+    return out
+
+
 def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """One row per backup job: when it last succeeded, whether that's too long ago, last check, size."""
     cfg = notify_cfg(state)
@@ -26041,7 +26193,8 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         interval = expected_interval_days(sched)
         age = (now - r["last_success"]) / 86400 if r["last_success"] else None
         limit = None if interval is None else max(interval, 1) + max(0, int(cfg.get("stale_days", 2)) - 1)
-        off = bool(j.get("health_off"))      # ✅ What's Checked: left out of overdue alerts and reports
+        # (its timer switched off on purpose: not "overdue" every day)
+        off = bool(j.get("health_off")) or j.get("timer_enabled") is False      # ✅ What's Checked: left out of overdue alerts and reports
         # a job that hasn't had its first scheduled run yet is new, not overdue
         new = age is None and r["last_time"] is None and bool(j.get("created")) and limit is not None and \
             now - j["created"] < limit * 86400
@@ -26049,7 +26202,8 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         # (a first copy that takes days isn't overdue while it runs — only if its script is really alive)
         running = script_running_since(str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh") if kind == "backrest" else
                                        str(backup_script_path(kind, j["name"]))) if stale else None
-        stale = stale and running is None
+        # (a week at most: past that it may be stuck, and this is the only thing that would say so)
+        stale = stale and (running is None or now - running > 7 * 86400)
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
@@ -26692,6 +26846,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
             note = {**note, "title": title, "color": COLOR_OK, "detail": "It ran fine again after failing."}
         else:
             _alert_gate(gkey, policy, True)
+    if title and re.search(r"(finished|completed) with warnings", title, re.I):
+        _alert_gate(gkey, policy, True)   # (it worked: the failure before it is over — the next one alerts again)
     if not title or (job or {}).get("alert") == "off":
         return True
     try:
@@ -26754,6 +26910,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
         if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
             raw = {"done": raw, "ck": dict(raw)}
         done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
+        first = dict(raw.get("first") or {})   # note → when it was first tried (two days count from there: one waiting
+        # while this computer was off, or nobody logged in, was dropped after a single try)
         part = dict(raw.get("part") or {})   # note → the services it hasn't reached yet (others got it)
         started = time.monotonic()
 
@@ -26761,7 +26919,7 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
             try:
                 fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
                 with os.fdopen(fd, "w") as fh:
-                    json.dump({"done": done, "ck": ck, "part": part}, fh)
+                    json.dump({"done": done, "ck": ck, "part": part, "first": first}, fh)
                 os.replace(tmp, OUTBOX_SEEN)
             except OSError:
                 pass
@@ -26811,11 +26969,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                     n += 1
                     save()
                     continue
+                old = now - float(first.setdefault(f.name, now)) > OUTBOX_GIVE_UP
                 save()
-                try:
-                    old = now - f.stat().st_mtime > OUTBOX_GIVE_UP
-                except OSError:
-                    old = True
                 if old:
                     done[f.name] = now
                     log_activity("Alerts", "Couldn't send an alert for two days — dropped: "
@@ -26829,6 +26984,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
             ck.pop(k)
         for k in [k for k in part if k not in names or k in done]:
             part.pop(k)
+        for k in [k for k in first if k not in names or k in done]:
+            first.pop(k)
         save()
         return n
     finally:
@@ -26894,13 +27051,27 @@ def alert_main(argv: list) -> int:
                 lv = notify_cfg(st).get("discord_levels")
                 hook = default_webhook(st) if _color_level(c) in (
                     ["error", "warning", "success"] if lv is None else lv) else ""
-            send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
-                               is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
-                               detail=where, report=rep, webhook=hook, attach=os.environ.get("BM_ATTACH", ""))
-        rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
+            # (the network isn't back yet after a sleep, a server restarting: tried again for about two minutes —
+            # only what it didn't reach)
+            only = None
+            for wait in (15, 30, 60, None):
+                errs = send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
+                                          is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
+                                          detail=where, report=rep, webhook=hook, attach=os.environ.get("BM_ATTACH", ""),
+                                          only=only)
+                only = {e.split(":", 1)[0] for e in errs} - {"desktop"}
+                if not only or wait is None:
+                    break
+                time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
+            rep["left"] = len(only)
+        if os.environ.get("BM_NOTIFY_STRICT") == "2":
+            rc = 0 if rep["sent"] else 4 if rep.get("left") else 5
+        else:
+            rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
         if os.environ.get("BM_CHECKIN") != "0":
             with contextlib.suppress(Exception):
-                checkin_send("ok" if ok else "fail" if color == "15158332" else "", source,
+                # (a run that completed with warnings worked: without its check-in the outside monitor called it missing)
+                checkin_send("ok" if ok or os.environ.get("BM_GATE_DONE") else "fail" if color == "15158332" else "", source,
                              re.sub(r" on \\S+$", "", where))
         return rc
     if argv[:1] == ["deliver-outbox"]:
@@ -26991,7 +27162,9 @@ def alert_call_bash(args: str, env: str = "") -> str:
     install_alert_helper()
     py = str(VENV_PYTHON) if VENV_PYTHON.exists() else system_python()
     a, b = shlex.quote(str(ALERT_BIN)), shlex.quote(str(CFGBAK_JOB_BIN))
-    return (f'{{ if [ -f {a} ] && {env}{shlex.quote(system_python())} {a} send {args} >/dev/null 2>&1; then '
+    # (BM_AR: 0 someone got it · 4 set up, but nothing got through · 5 nothing set up besides Discord)
+    return (f'{{ BM_AR=1; [ -f {a} ] && {{ {env}BM_NOTIFY_STRICT=2 {shlex.quote(system_python())} {a} send {args} >/dev/null 2>&1; BM_AR=$?; }}; '
+            f'if [ "$BM_AR" = 0 ] || [ "$BM_AR" = 4 ] || [ "$BM_AR" = 5 ]; then '
             f'[ -f {b} ] && {env}BM_ALERTS_SENT=1 {shlex.quote(py)} {b} --notify {args} >/dev/null 2>&1; '
             f'elif [ -f {b} ]; then {env}{shlex.quote(py)} {b} --notify {args} >/dev/null 2>&1; fi; }}')
 
@@ -29071,12 +29244,12 @@ def restore_times_text(state: dict) -> str:
     lines = [f"(at a download speed of {mbps:g} Mbit/s; sizes as last measured)"]
     for r in rows:
         if not r["size"]:
-            lines.append(f"• {r['job']} → {r['repo']}: size not measured yet (≡ Actions › Measure Repository Size)")
+            lines.append(f"• {r['job']} → {_no_login(r['repo'])}: size not measured yet (≡ Actions › Measure Repository Size)")
             continue
         t = r["hours"]
         when = "local — as fast as the disk" if r["local"] else \
             (f"about {t:.1f} h" if t < 48 else f"about {t / 24:.1f} days")
-        lines.append(f"• {r['job']} → {r['repo']}: {human_size(r['size'])} — a full restore: {when}")
+        lines.append(f"• {r['job']} → {_no_login(r['repo'])}: {human_size(r['size'])} — a full restore: {when}")
     if any(not r["local"] for r in rows):
         lines.append("Cloud storage may also charge for downloading — your provider's price page says how much.")
     return "\n".join(lines)
@@ -29098,15 +29271,26 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
         repos = [d.get("uri", "") for d in br_dests(j)] if kind == "backrest" else [r["repo"] for r in restic_repos(j)]
         tool = "restic" if kind in ("restic", "backrest") else kind
         rows = []
-        for repo in repos:
+        for full in repos:
+            repo = _no_login(full)     # (a login in the address is a password too: only on a page that holds them)
+            shown = full if include_pw else repo
             reach = ("an rclone cloud account '" + repo[7:].split(":")[0] + "' (" +
                      rtypes.get(repo[7:].split(":")[0], "cloud") + ") — you need its login" if repo.startswith("rclone:")
                      else "a disk: plug it in" if repo.startswith(("/", "~")) else "a server / cloud — you need its login")
-            pw = pws.get(repo) if include_pw else None
-            cmd = (f"{tool} -r {repo} snapshots\n{tool} -r {repo} restore latest --target ~/Recovered"
-                   if tool == "restic" else f"borg list {repo}\nborg extract {repo}::NAME-FROM-THE-LIST"
-                   if tool == "borg" else f"kopia repository connect … {repo}\nkopia snapshot restore …")
-            rows.append(f"<li><b>{esc(repo)}</b> — {esc(reach)}<br>Password: " +
+            pw = (pws.get(full) or pws.get(repo)) if include_pw else None
+            at = shlex.quote(shown)    # (a folder like "/mnt/My Passport" must survive being pasted)
+            cmd = (f"{tool} -r {at} snapshots\n{tool} -r {at} restore latest --path {shlex.quote(what.split(', ')[0])} "
+                   "--target ~/Recovered" if tool == "restic" and kind == "restic" else
+                   f"{tool} -r {at} snapshots\n{tool} -r {at} restore ID-FROM-THE-LIST --target ~/Recovered"
+                   if tool == "restic" else f"borg list {at}\nmkdir -p ~/Recovered && cd ~/Recovered\n"
+                   f"borg extract {at}::NAME-FROM-THE-LIST" if tool == "borg" else
+                   f"ls {at}\nmkdir -p ~/Recovered\ntar -xpf {at}/NEWEST-FILE -C ~/Recovered\n"
+                   "(a name ending in .gpg: first  gpg -d FILE.gpg > FILE  — it asks for the password)" if tool == "tar" else
+                   (f"kopia repository connect filesystem --path {at}" if shown.startswith("/") else
+                    f"kopia repository connect …   (its address: {shown})") +
+                   "\nkopia snapshot list --all\nkopia snapshot restore ID-FROM-THE-LIST ~/Recovered")
+            rows.append(f"<li><b>{esc(shown)}</b> — {esc(reach)}" + (" (its address needs your login: user:password@ "
+                        "after the //)" if shown != full else "") + "<br>Password: " +
                         (f"<code class=pw>{esc(pw)}</code>" if pw else esc(where_pw or "ask — it isn't on this page")) +
                         f"<pre>{esc(cmd)}</pre></li>")
         parts.append(f"<h2>{esc(name)}</h2><p>What's in it: {esc(what)}</p><p>Copies (any one is enough):</p>"
@@ -29729,6 +29913,18 @@ def svg_give_size(path: Path) -> None:
     path.write_text(t[:at] + f' width="{w}" height="{h}"' + t[at:])
 
 
+def send_overdue(state: dict, title: str, text: str) -> None:
+    """The daily "this didn't run" alert: the last thing that would tell you, so it waits for the network (this check
+    also runs right after waking from sleep) instead of being tried once."""
+    only = None
+    for wait in (30, 60, 120, None):
+        errs = send_notifications(state, title, text, source="Overdue check", only=only)
+        only = {e.split(":", 1)[0] for e in errs} - {"desktop"}
+        if not only or wait is None:
+            return
+        time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
+
+
 def run_health_alerts() -> int:
     state = load_state()
     write_prom_metrics(state)
@@ -29736,11 +29932,15 @@ def run_health_alerts() -> int:
     rows = backup_health(state)
     host = socket.gethostname()
     if cfg.get("stale_alerts"):
-        bad = [r for r in rows if r["stale"]]
-        if bad:
-            send_notifications(state, f"⚠️ Overdue backups on {host}",
-                               "\n".join(f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule "
-                                         f"{r['schedule']}" for r in bad), source="Overdue-backup check")
+        lines = [f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule {r['schedule']}" + (
+            f" — still running, started {fmt_age((time.time() - r['running']) / 86400)}" if r.get("running") else "")
+            for r in rows if r["stale"]]
+        try:
+            lines += sync_overdue(state)
+        except Exception as e:  # noqa: BLE001
+            print(f"sync check: {e}", file=sys.stderr)
+        if lines:
+            send_overdue(state, f"⚠️ Overdue on {host}", "\n".join(lines))
     if cfg.get("stale_alerts"):
         # (cloud destinations too, where the provider reports its free space) — each check on its own: a surprise
         # in one never stops the others, the digest or the monthly report
@@ -29764,6 +29964,10 @@ def run_health_alerts() -> int:
     anomaly_alerts(state)
     if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
         text, nbad = everything_report(state)
+        with contextlib.suppress(Exception):
+            late = sync_overdue(state)
+            if late:
+                text, nbad = text + "\n\nSyncs that didn't run in time:\n" + "\n".join(f"⚠️ {x}" for x in late), nbad + len(late)
         send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
                            text, ok=not nbad, source="Weekly summary")
     if cfg.get("monthly") and time.strftime("%d") == "01":
@@ -30551,13 +30755,20 @@ sys.exit(main())
 '''
 
 
+def _root_restic_cmd(ctx: dict) -> list[str]:
+    """restic for root's own script: the command the app would run with sudo (root's loader of the login file, which
+    never lets it change the repository, the password or the cache), without the sudo."""
+    cmd = restic_ctx_cmd({**ctx, "sudo": True})
+    return cmd[2:] if cmd[:2] == ["sudo", "-n"] else cmd
+
+
 def br_drill_script(plan: dict) -> str:
     """The drill a Backrest plan's timer runs as root: a root-owned script with everything it needs written into it
     (its restic commands use root's own password, login and rclone files). It never touches anything of yours: a
     failure goes into the 📮 outbox, and your backupmanager sends the alert on as you."""
     _job, ctxs = _drill_ctxs({"backrest_jobs": [plan]}, "backrest", plan["name"])
     cfg = {"title": plan.get("plan_id") or plan["name"], "name": plan["name"], "n_files": 20, "max_mb": 200,
-           "dests": [{"show": c["repo"], "cmd": restic_ctx_cmd({**c, "sudo": False}), "filter": c.get("filter", []),
+           "dests": [{"show": c["repo"], "cmd": _root_restic_cmd(c), "filter": c.get("filter", []),
                       "maps": c.get("maps") or []} for c in ctxs],
            "outbox": {"dir": str(outbox_dir()), "gid": os.getgid()}}
     return BR_DRILL_PY.replace("@@TITLE@@", re.sub(r"[\r\n]", " ", cfg["title"])).replace(
@@ -30579,6 +30790,9 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
     out = f"> {log_dir}/drill-{job_stem(kind, job)}-$$(date +%%Y-%%m-%%d_%%H-%%M-%%S).log 2>&1'"
     if kind == "backrest":
         # root's own drill script, run by the system's python3 (-I: nothing from the folder or your settings)
+        bad = br_plan_problem(job)
+        if bad:
+            return False, bad
         drill_py = ROOT_LIB_DIR / f"{base}.py"
         br_ensure_root_files(job)
         install_outbox()
@@ -30918,7 +31132,7 @@ fi
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
     PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-    curl -fsS --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
+    curl -fsS --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
 @@EXTRAS@@@@ALERT@@
@@ -31886,7 +32100,10 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
         if items is None:
             return None, res.stderr or out
         snaps = []
-        for it in items:
+        # (a repository shared by several jobs: this job's folders only — unless none of them is in it: an imported one)
+        mine = [it for it in items if (it.get("source") or {}).get("path", "").rstrip("/") in
+                {s.rstrip("/") for s in ctx.get("sources") or []}]
+        for it in mine or items:
             src = it.get("source") or {}
             root = (it.get("rootEntry") or {})
             snaps.append({"id": it.get("id", ""), "short_id": it.get("id", "")[:10], "time": it.get("startTime", ""),
@@ -31926,6 +32143,19 @@ def _tar_pipeline(ctx: dict, name: str) -> str:
     return f"{fetch}{dec} | {dz}"
 
 
+def kopia_rel(snap: dict, path: str) -> str | None:
+    """A path inside a Kopia snapshot, as Kopia wants it (its source's own folder: ""), or None when the path isn't in
+    it: a folder ABOVE the source was taken for the source itself — its contents showed one level too high, and a
+    restore from there put them over other files."""
+    src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
+    path = path.rstrip("/") or "/"
+    if path == src:
+        return ""
+    if src == "/":
+        return path
+    return path[len(src):] if path.startswith(src + "/") else None
+
+
 _SNAP_TREE_CACHE: dict[str, dict] = {}
 _TAR_BASES: dict[str, str] = {}   # same keys: where each listed tar archive's paths start
 
@@ -31945,8 +32175,14 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
         nodes = [n for n in restic_json_lines(out) if n.get("struct_type", "node") == "node" and "path" in n]
         return nodes, "" if rc == 0 else out
     if kind == "kopia":
-        src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
-        rel = path[len(src):] if path.startswith(src) else ""
+        rel = kopia_rel(snap, path)
+        if rel is None:     # (above the source: only the next folder on the way to it)
+            src = (snap.get("paths") or ["/"])[0].rstrip("/")
+            above = path.rstrip("/") + "/"
+            if not src.startswith(above):
+                return [], "not in this backup"
+            name = src[len(above):].split("/")[0]
+            return [{"name": name, "type": "dir", "path": above + name, "size": 0, "mtime": ""}], ""
         res = subprocess.run(["kopia", "ls", "-l", snap["root"] + rel], capture_output=True, text=True,
                              env=_ctx_env(ctx), timeout=600)
         nodes = []
@@ -32873,21 +33109,37 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
     if kind == "kopia":
         src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
         p = path or src
-        rel = p[len(src):] if p.startswith(src) else ""
+        rel = kopia_rel(snap, p)
+        if rel is None:
+            raise ValueError(f"{p} isn't in this backup — it holds {src}. Open that folder and restore from there.")
         dest = p if original else os.path.join(target, p.lstrip("/"))
         flags = ["--no-overwrite-files"] if overwrite == "never" else []
-        return ["kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
+        # (Kopia makes no folders for a single file: without them it failed, and every restore drill with it)
+        return ["sh", "-c", 'mkdir -p -- "$1" && shift && exec "$@"', "sh", os.path.dirname(dest) or "/",
+                "kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
     if kind == "tar":
         # the base this archive was made with (worked out when it was listed), else the job's current one
         base = tar_snap_base(ctx, snap["id"])
         member = os.path.relpath(path, base) if path else ""
         dest = base if original else os.path.join(target, base.lstrip("/"))
         keep = " --skip-old-files" if overwrite == "never" else ""   # (--keep-old-files would count each one as an error)
-        return ["sh", "-c", f"mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
+        # (pipefail: a damaged archive — gzip's checksum, gpg's "manipulated" — is a failure, never "done")
+        return ["bash", "-c", f"set -o pipefail; mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
                 # (--no-unquote: the name is the real one, as listed and decoded — tar would decode a \\n in it again;
                 # -- : a name starting with - is never read as an option)
                 f" | tar -x{keep} --no-unquote -C {q(dest)} -f -" + (f" -- {q(member)}" if member else "")], env
     raise ValueError(kind)
+
+
+def restic_file_meta(ctx: dict, sid: str, path: str) -> tuple[str, str] | None:
+    """(permissions as chmod wants them, date) of one file in a snapshot — a dump carries only its contents, and a
+    private key came back readable by others. Never a set-uid bit. None when it can't be told."""
+    rc, out = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", sid, path), timeout=600)
+    n = next((x for x in restic_json_lines(out) if x.get("path") == path), None) if rc == 0 else None
+    try:
+        return f"{int(n['mode']) & 0o777:04o}", str(n["mtime"])
+    except (TypeError, KeyError, ValueError):
+        return None
 
 
 def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str, ovw: str = "always") -> list[str]:
@@ -32905,6 +33157,7 @@ def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str
         parent = os.path.dirname(path.rstrip("/")) or "/"
         from_parent = (shlex.join(restic_ctx_cmd(ctx, "dump", "--archive", "tar", sid, parent)) +
                        f" | tar -x{keep} -C {q(t)} -f - -- {q(member)}")
+        meta = restic_file_meta(ctx, sid, path) if ovw != "if-newer" else None
         script = ["set -o pipefail", f"D={q(dst)}", 'mkdir -p -- "$(dirname -- "$D")" || exit 1']
         if ovw == "never":
             script.append('{ [ -e "$D" ] || [ -L "$D" ]; } && exit 0')
@@ -32913,6 +33166,7 @@ def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str
         else:
             script += ['E=$(mktemp) || exit 1',
                        f'if {shlex.join(restic_ctx_cmd(ctx, "dump", sid, path))} > "$D.part" 2>"$E"; then',
+                       *([f'    chmod {meta[0]} "$D.part" && touch -d {q(meta[1])} "$D.part"'] if meta else []),
                        '    mv -f -- "$D.part" "$D"; R=$?',
                        'elif grep -qi "symlink" "$E"; then   # a link: from its folder',
                        f'    rm -f -- "$D.part"; {from_parent}; R=$?',
@@ -43674,14 +43928,14 @@ class BackupManagerApp(App):
     @work(group="sync-now")
     async def trigger_manual_sync(self, job: dict, force_resync: bool = False, allow_deletes: int = 0,
                                   allow_dest: str = "") -> None:
-        script = Path(job.get("script_path") or sync_script_path(self.state, job))
+        script = sync_run_script(self.state, job)
         if job.get("trigger") != "cron-root" and not script.exists():
             ok, msg = await asyncio.to_thread(apply_sync_job, self.state, job, dict(job))
             save_state(self.state)
             if not ok:
                 self.set_status(f"❌ Couldn't create the job's script: {msg}")
                 return
-            script = Path(job.get("script_path") or sync_script_path(self.state, job))
+            script = sync_run_script(self.state, job)
         cmd = [str(script)] + (["--resync"] if force_resync else
                                ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest] if allow_deletes else [])
         if job.get("trigger") == "cron-root":
@@ -48140,6 +48394,8 @@ class BackupManagerApp(App):
                 _remember_state(self.state)
             save_state(self.state)
             log_activity("Notifications", f"Discord webhook '{nm}' {'changed' if name else 'added'}")
+            if notify_cfg(self.state).get("stale_alerts"):   # (the page says "daily": its timer, now)
+                threading.Thread(target=install_health_timer, args=(self.state,), daemon=True).start()
             self._notify_show()
             self._menu_fns(f"💬 Webhook '{nm}' saved", [("🧪 Send a test message to it", lambda: self._discord_channel_test(nm)),
                                                ("📋 Choose which jobs send to it…", self._alerts_who_where),
@@ -59602,7 +59858,7 @@ class BackupManagerApp(App):
         if proc.returncode != 0:
             self.set_status(f"❌ Couldn't list restore points: {out.splitlines()[-1] if out else proc.returncode}")
             return
-        listing, default_id = format_restore_listing(kind, out)
+        listing, default_id = format_restore_listing(kind, out, job, repo_index)
         live = [Path(x).resolve() for x in job_sources(job)]
 
         def validate(v: dict) -> str | None:

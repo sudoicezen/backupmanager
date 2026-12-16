@@ -508,18 +508,26 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
 }
 
 post_to_discord() {
-    [[ -z "$DISCORD_WEBHOOK" ]] && return
-    if [[ -n "${BM_ATTACH:-}" ]]; then bm_discord_post "$1"; return; fi   # (with the 📄 report attached)
+    [[ -z "$DISCORD_WEBHOOK" ]] && { bm_gate_sent none; return; }
+    if [[ -n "${BM_ATTACH:-}" ]]; then bm_discord_post "$1"; bm_gate_sent $(( $? != 0 )); return; fi   # (with the 📄 report attached)
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
     # (download-ok: the webhook's own reply, read for its status — nothing is run or installed)
-    HTTP_STATUS=$(curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
+    HTTP_STATUS=$(curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
     if [[ "$HTTP_STATUS" == 000 ]]; then
         log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
     elif [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
         log_msg "Discord webhook failed (HTTP $HTTP_STATUS): $(head -c 300 "$RESP_FILE" | tr -d '\000-\010\016-\037')"
     fi
     rm -f "$RESP_FILE"
+    [[ "$HTTP_STATUS" == 20[04] ]]; bm_gate_sent $(( $? != 0 ))
+}
+# a warning of its own (not a failed run: the repeat rule isn't touched)
+bm_warn() {   # bm_warn TITLE TEXT
+    local BM_GATE_PREV="" T
+    send_extras "$1 on $(hostname)" 15105570 "$2"
+    T=$(json_escape "$2")
+    post_to_discord "{\"username\": \"Sync Bot\", \"embeds\": [{\"title\": \"$(json_escape "$1") on $(hostname)\", \"color\": 15105570, \"description\": \"$T\"}]}"
 }
 
 @@GATE@@
@@ -1635,6 +1643,7 @@ case "$1" in
                     exit 1
                 fi
                 log_msg "WARNING: a pre-sync step failed - syncing anyway"
+                bm_warn "⚠️ A step before the sync failed" "Sync $JOB_ID went ahead, but a step before it failed - a database dump it copies may be old or missing. Last lines: $(tail -n 4 <<<"$PRE_OUT" | cut -c1-600)"
             fi
         fi
 @@RUN_ONCE@@
@@ -1657,6 +1666,9 @@ for W in "${WATCH_LOCAL[@]}"; do
     if [[ ! -d "$W" ]]; then
         # Exiting at once would make systemd restart us every 10s and re-send alerts each time.
         log_msg "WARNING: $W does not exist (drive unmounted?) - re-checking in 5 minutes."
+        # (said, once an hour at most — the status still read "ok" for ever, and nobody was told)
+        set_status skipped 0 "its folder isn't there: $W"
+        send_discord_missing_marker "$W" "a folder it watches" "the folder isn't there (drive unplugged, or moved?)"
         sleep 300
         exit 1
     fi
@@ -1792,6 +1804,27 @@ def set_sync_dests(job: dict, dests: list[str]) -> dict:
 
 def sync_scripts_dir(state: dict) -> Path:
     return Path(os.path.expanduser(state.get("sync_scripts_dir") or str(SCRIPTS_DIR)))
+
+
+def sync_run_script(state: dict, job: dict) -> Path:
+    """The script ▶ Sync now runs. One that runs as root is always the one the app installs for it — never the path the
+    settings file names: anything running as you could write its own there, and the next ▶ ran it with sudo."""
+    if job.get("trigger") == "cron-root":
+        return sync_script_path(state, job)
+    return Path(job.get("script_path") or sync_script_path(state, job))
+
+
+def root_address_problem(addr: str) -> str | None:
+    """A place root's job uses, with rclone settings inside the address (":sftp,ssh=…:x", "nas,option=…:x") or an ssh
+    option as its host ("sftp:-oProxyCommand=…"): those can make root run a program. None when it's a plain one."""
+    a = str(addr or "")
+    r = a[7:] if a.startswith("rclone:") else a
+    if not r.startswith("/") and not re.match(r"^[a-z0-9+]+://", r):
+        if r.startswith(":") or "," in r.split(":", 1)[0]:
+            return f"the address {a[:60]!r} carries rclone settings of its own — put them in the remote instead (rclone config)"
+    if re.match(r"^sftp:(//)?([^/@]*@)?-", a) or re.match(r"^([^/@:]*@)?-", r):
+        return f"the address {a[:60]!r} starts with an option, not a server"
+    return None
 
 
 def sync_script_path(state: dict, job: dict) -> Path:
@@ -2013,6 +2046,11 @@ def root_conf_problem(data: bytes) -> str | None:
         if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
             return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
                     "Use rclone's own SSH (key_file) for that remote, or run this job as you")
+        if kv and kv.group(1).lower() in ("shared_credentials_file", "config_file"):
+            f = os.path.expanduser(kv.group(2))
+            if b"credential_process" in (read_bytes_maybe_root(f) or b"" if os.path.lexists(f) else b""):
+                return (f"its `{kv.group(1)}` ({f}) has a credential_process line — a program root would run. Put the "
+                        "keys in the remote itself, or run this job as you")
         # (an encrypted config can't be given root's own copies of the files it names — root_rclone_conf_copy
         # rewrites plain text only: a key file root may not use as it is would be read from your folders)
         if encrypted and kv and kv.group(1).lower().endswith("_file"):
@@ -3193,6 +3231,12 @@ def _bash_unq(s: str) -> str:
 
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    if job.get("trigger") == "cron-root":
+        bad = root_job_problem(job) or (None if SAFE_ID_RE.fullmatch(str(job.get("id") or "")) else
+                                        "its id can only have letters, digits and . _ -") or next(
+            (p for p in map(root_address_problem, [job.get("source", ""), *sync_dests(job)]) if p), None)
+        if bad:
+            return False, f"Not written: root runs this sync, and {bad}."
     changed = sync_place_changes(state, job)
     if changed and job.get("id") not in SYNC_PLACES_OK:
         # (root would read whatever is there now: never recorded without you looking first)

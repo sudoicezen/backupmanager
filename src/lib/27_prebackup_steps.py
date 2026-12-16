@@ -602,6 +602,8 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
         if not steps:
             subprocess.run(["sudo", "-n", "rm", "-f", str(path), str(strict)], capture_output=True)
             return True, "No pre-backup steps."
+        if kind == "backrest" and (bad := br_plan_problem(job)):
+            return False, bad
         ok, err = _sudo_install_file(pre_hook_script(steps, "docker" if shutil.which("docker") else "podman"),
                                      path, "0700")
         if ok:
@@ -747,7 +749,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                  f"BUSY+=({q(show)}); else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; FAILED+=({q(show)}); fi"]
     tail = ["echo",
             "if [ ${#FAILED[@]} -gt 0 ]; then",
-            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}\"",
+            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}: the check stopped or found problems. If its server or drive was off, that is why - the last lines: $(tail -n 4 \"$LOG\" 2>/dev/null | cut -c1-500)\"",
             "  echo \"=== RESULT: problems in ${FAILED[*]} ===\"; exit 1",
             "fi",
             "if [ ${#BUSY[@]} -gt 0 ]; then",
@@ -766,6 +768,8 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
     """Write the check script and (when scheduled) its timer. Returns (ok, message, script path)."""
     base = check_unit_base(kind, job)
     c = job.get("check") or {}
+    if kind == "backrest" and (bad := br_plan_problem(job)):
+        return False, bad, ROOT_LIB_DIR / f"{base}.sh"
     text = check_script(kind, job, state)
     if kind == "backrest":
         script = ROOT_LIB_DIR / f"{base}.sh"

@@ -80,7 +80,10 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
         if items is None:
             return None, res.stderr or out
         snaps = []
-        for it in items:
+        # (a repository shared by several jobs: this job's folders only — unless none of them is in it: an imported one)
+        mine = [it for it in items if (it.get("source") or {}).get("path", "").rstrip("/") in
+                {s.rstrip("/") for s in ctx.get("sources") or []}]
+        for it in mine or items:
             src = it.get("source") or {}
             root = (it.get("rootEntry") or {})
             snaps.append({"id": it.get("id", ""), "short_id": it.get("id", "")[:10], "time": it.get("startTime", ""),
@@ -120,6 +123,19 @@ def _tar_pipeline(ctx: dict, name: str) -> str:
     return f"{fetch}{dec} | {dz}"
 
 
+def kopia_rel(snap: dict, path: str) -> str | None:
+    """A path inside a Kopia snapshot, as Kopia wants it (its source's own folder: ""), or None when the path isn't in
+    it: a folder ABOVE the source was taken for the source itself — its contents showed one level too high, and a
+    restore from there put them over other files."""
+    src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
+    path = path.rstrip("/") or "/"
+    if path == src:
+        return ""
+    if src == "/":
+        return path
+    return path[len(src):] if path.startswith(src + "/") else None
+
+
 _SNAP_TREE_CACHE: dict[str, dict] = {}
 _TAR_BASES: dict[str, str] = {}   # same keys: where each listed tar archive's paths start
 
@@ -139,8 +155,14 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
         nodes = [n for n in restic_json_lines(out) if n.get("struct_type", "node") == "node" and "path" in n]
         return nodes, "" if rc == 0 else out
     if kind == "kopia":
-        src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
-        rel = path[len(src):] if path.startswith(src) else ""
+        rel = kopia_rel(snap, path)
+        if rel is None:     # (above the source: only the next folder on the way to it)
+            src = (snap.get("paths") or ["/"])[0].rstrip("/")
+            above = path.rstrip("/") + "/"
+            if not src.startswith(above):
+                return [], "not in this backup"
+            name = src[len(above):].split("/")[0]
+            return [{"name": name, "type": "dir", "path": above + name, "size": 0, "mtime": ""}], ""
         res = subprocess.run(["kopia", "ls", "-l", snap["root"] + rel], capture_output=True, text=True,
                              env=_ctx_env(ctx), timeout=600)
         nodes = []

@@ -1056,14 +1056,14 @@
     @work(group="sync-now")
     async def trigger_manual_sync(self, job: dict, force_resync: bool = False, allow_deletes: int = 0,
                                   allow_dest: str = "") -> None:
-        script = Path(job.get("script_path") or sync_script_path(self.state, job))
+        script = sync_run_script(self.state, job)
         if job.get("trigger") != "cron-root" and not script.exists():
             ok, msg = await asyncio.to_thread(apply_sync_job, self.state, job, dict(job))
             save_state(self.state)
             if not ok:
                 self.set_status(f"❌ Couldn't create the job's script: {msg}")
                 return
-            script = Path(job.get("script_path") or sync_script_path(self.state, job))
+            script = sync_run_script(self.state, job)
         cmd = [str(script)] + (["--resync"] if force_resync else
                                ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest] if allow_deletes else [])
         if job.get("trigger") == "cron-root":

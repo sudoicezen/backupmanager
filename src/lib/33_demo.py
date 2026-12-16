@@ -480,6 +480,18 @@ def svg_give_size(path: Path) -> None:
     path.write_text(t[:at] + f' width="{w}" height="{h}"' + t[at:])
 
 
+def send_overdue(state: dict, title: str, text: str) -> None:
+    """The daily "this didn't run" alert: the last thing that would tell you, so it waits for the network (this check
+    also runs right after waking from sleep) instead of being tried once."""
+    only = None
+    for wait in (30, 60, 120, None):
+        errs = send_notifications(state, title, text, source="Overdue check", only=only)
+        only = {e.split(":", 1)[0] for e in errs} - {"desktop"}
+        if not only or wait is None:
+            return
+        time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
+
+
 def run_health_alerts() -> int:
     state = load_state()
     write_prom_metrics(state)
@@ -487,11 +499,15 @@ def run_health_alerts() -> int:
     rows = backup_health(state)
     host = socket.gethostname()
     if cfg.get("stale_alerts"):
-        bad = [r for r in rows if r["stale"]]
-        if bad:
-            send_notifications(state, f"⚠️ Overdue backups on {host}",
-                               "\n".join(f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule "
-                                         f"{r['schedule']}" for r in bad), source="Overdue-backup check")
+        lines = [f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule {r['schedule']}" + (
+            f" — still running, started {fmt_age((time.time() - r['running']) / 86400)}" if r.get("running") else "")
+            for r in rows if r["stale"]]
+        try:
+            lines += sync_overdue(state)
+        except Exception as e:  # noqa: BLE001
+            print(f"sync check: {e}", file=sys.stderr)
+        if lines:
+            send_overdue(state, f"⚠️ Overdue on {host}", "\n".join(lines))
     if cfg.get("stale_alerts"):
         # (cloud destinations too, where the provider reports its free space) — each check on its own: a surprise
         # in one never stops the others, the digest or the monthly report
@@ -515,6 +531,10 @@ def run_health_alerts() -> int:
     anomaly_alerts(state)
     if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
         text, nbad = everything_report(state)
+        with contextlib.suppress(Exception):
+            late = sync_overdue(state)
+            if late:
+                text, nbad = text + "\n\nSyncs that didn't run in time:\n" + "\n".join(f"⚠️ {x}" for x in late), nbad + len(late)
         send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
                            text, ok=not nbad, source="Weekly summary")
     if cfg.get("monthly") and time.strftime("%d") == "01":

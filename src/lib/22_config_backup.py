@@ -389,8 +389,11 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
                     moved = f" — found by its breadcrumb (was {rp})"
             label, ok, local = where(r["repo"])
             label += moved
+            off = r.get("disabled") or (r.get("d") or {}).get("disabled") or (i == 1 and "d" not in r and j.get("disabled"))
+            if off:
+                label += " — switched off: may be old"
             print("\t".join([f"{kind}:{j['name']}", kind, j.get("plan_id") or j["name"], what, str(i), r["repo"],
-                             label, "1" if ok else "0", "1" if i == pref else "0", "1" if local else "0",
+                             label, ("2" if off else "1") if ok else "0", "1" if i == pref else "0", "1" if local else "0",
                              cmdf(i, r)]))
     for j in st.get("restic_jobs", []):
         jt = j.get("tag") or j["name"]   # a renamed job keeps its old tag
@@ -401,7 +404,9 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             tag = jt if r.get("mode") == "copy" else (r.get("tag") or j["name"])
             pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
             login = f"set -a; . {q(real(r['env_file']))}; set +a; " if r.get("env_file") else ""   # rest-server login
-            host = f" --host {q(man['hostname'])}" if man.get("hostname") else ""   # (this computer's: not another's)
+            # (this computer's, not another's — or the host a converted plan's snapshots carry, as the job's own script)
+            hn = (j.get("host") if i == 1 or r.get("mode") == "copy" else r.get("host")) or man.get("hostname")
+            host = f" --host {q(hn)}" if hn else ""
             return f"{login}RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)}{host} --target /"
         emit("restic", j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backup_jobs", []):
@@ -428,13 +433,18 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
                 else:
                     cfg = os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
                 # every folder counts: one that fails makes the whole restore report a problem
+                newest = lambda s: (f"$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json 2>/dev/null | "
+                                    "python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")' 2>/dev/null)")
+                # (made under another user name: its backups are listed under the old home folder)
+                OLD = man.get("home") or HOME
+                was = lambda s: OLD + s[len(HOME):] if s.startswith(HOME + "/") else s
                 return f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; RC=0; " + "".join(
-                    f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
+                    f"ID={newest(s)}; [ -n \"$ID\" ] || ID={newest(was(s))}; "
                     f"{{ [ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}; }} || RC=1; " for s in srcs) + "exit $RC"
             pre = r.get("tag") or j["name"]
             # nothing is restored automatically for tar: say how, and don't report it as restored
             return (f"echo 'tar job: nothing was restored — extract the newest {pre}-*.tar* from {r['repo']} by hand "
-                    f"(tar -xpf FILE -C /; .zst: zstd -d, .gpg: gpg -d first)'; exit 3")
+                    f"(tar -xpf FILE -C {q(os.path.dirname(srcs[0].rstrip('/')) or '/') if len(srcs) == 1 else '/'}; .zst: zstd -d, .gpg: gpg -d first)'; exit 3")
         emit(eng, j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backrest_jobs", []):
         dests = [j] + list(j.get("merged_plans") or [])   # a merged plan: every destination can be the source
@@ -697,6 +707,9 @@ else
             fi
             if [ -z "$DEF" ]; then
                 for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok _p _x _c <<<"$line"; [ "$ok" = 1 ] && { DEF=$n; break; }; done
+            fi
+            if [ -z "$DEF" ]; then   # (only a switched-off one is connected: better than nothing, and it says so)
+                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r lab ok _p _x _c <<<"$line"; [ "$ok" = 2 ] && { DEF=$n; warn "$name: only a switched-off destination is connected — its copy may be old ($_r)."; break; }; done
             fi
             DEF=${DEF:-1}
             CH=$DEF
@@ -1753,7 +1766,7 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
     ok_all = ok_all is not False
     if ok_all:
         for sj in cfgbak_linked_syncs(state, job):
-            script = Path(sj.get("script_path") or sync_script_path(state, sj))
+            script = sync_run_script(state, sj)
             if not script.exists():
                 say(f"⚠️ sync '{sj.get('label') or sj['id']}': its script is missing — open the job and Save it once")
                 continue
@@ -1764,6 +1777,9 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                     + (sync_last_run(sj).split("· ", 1)[-1] if r.returncode == 0 else
                        ((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1][-200:]))
                 ok_all = ok_all and r.returncode == 0
+            except OSError as e:     # (its script can't be started: said — it ended the whole run without a word)
+                say(f"❌ sync '{sj.get('label') or sj['id']}': can't be started ({e.strerror or e}) — open the job and Save it once")
+                ok_all = False
             except subprocess.TimeoutExpired:
                 say(f"❌ sync '{sj.get('label') or sj['id']}': still running after an hour — stopped waiting")
                 ok_all = False
@@ -1970,23 +1986,14 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
 
 def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") -> tuple[bool, str]:
     fh_keep(dest, "", data)       # 🗂 keep the original / this version first
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        tmp.write(data)
-        tmp_path = tmp.name
-    try:
-        if keep_bak and path_exists(dest, True):
-            subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
-        if str(dest).startswith(str(BR_SECRET_DIR) + "/"):   # Backrest's secrets: the folder stays root-only too
-            subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
-        res = subprocess.run(
-            ["sudo", "-n", "install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", tmp_path, str(dest)],
-            capture_output=True, text=True,
-        )
-    finally:
-        os.unlink(tmp_path)
+    if keep_bak and path_exists(dest, True):
+        subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
+    if str(dest).startswith(str(BR_SECRET_DIR) + "/"):   # Backrest's secrets: the folder stays root-only too
+        subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
+    res = root_install(data, dest, f"{mode:o}")
     if res.returncode == 0:
         selinux_relabel(dest)
-    return res.returncode == 0, (res.stderr or res.stdout).strip()
+    return res.returncode == 0, (res.stderr or res.stdout or b"").decode("utf-8", "replace").strip()
 
 
 def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reenable: bool,

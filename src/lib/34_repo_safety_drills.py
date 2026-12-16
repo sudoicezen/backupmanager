@@ -764,13 +764,20 @@ sys.exit(main())
 '''
 
 
+def _root_restic_cmd(ctx: dict) -> list[str]:
+    """restic for root's own script: the command the app would run with sudo (root's loader of the login file, which
+    never lets it change the repository, the password or the cache), without the sudo."""
+    cmd = restic_ctx_cmd({**ctx, "sudo": True})
+    return cmd[2:] if cmd[:2] == ["sudo", "-n"] else cmd
+
+
 def br_drill_script(plan: dict) -> str:
     """The drill a Backrest plan's timer runs as root: a root-owned script with everything it needs written into it
     (its restic commands use root's own password, login and rclone files). It never touches anything of yours: a
     failure goes into the 📮 outbox, and your backupmanager sends the alert on as you."""
     _job, ctxs = _drill_ctxs({"backrest_jobs": [plan]}, "backrest", plan["name"])
     cfg = {"title": plan.get("plan_id") or plan["name"], "name": plan["name"], "n_files": 20, "max_mb": 200,
-           "dests": [{"show": c["repo"], "cmd": restic_ctx_cmd({**c, "sudo": False}), "filter": c.get("filter", []),
+           "dests": [{"show": c["repo"], "cmd": _root_restic_cmd(c), "filter": c.get("filter", []),
                       "maps": c.get("maps") or []} for c in ctxs],
            "outbox": {"dir": str(outbox_dir()), "gid": os.getgid()}}
     return BR_DRILL_PY.replace("@@TITLE@@", re.sub(r"[\r\n]", " ", cfg["title"])).replace(
@@ -792,6 +799,9 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
     out = f"> {log_dir}/drill-{job_stem(kind, job)}-$$(date +%%Y-%%m-%%d_%%H-%%M-%%S).log 2>&1'"
     if kind == "backrest":
         # root's own drill script, run by the system's python3 (-I: nothing from the folder or your settings)
+        bad = br_plan_problem(job)
+        if bad:
+            return False, bad
         drill_py = ROOT_LIB_DIR / f"{base}.py"
         br_ensure_root_files(job)
         install_outbox()

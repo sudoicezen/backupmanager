@@ -520,21 +520,23 @@ def selinux_relabel(path: Path | str, sudo: bool = True) -> None:
     subprocess.run((["sudo", "-n"] if sudo and os.geteuid() != 0 else []) + cmd, capture_output=True)
 
 
+# Root's side of every install: what's sent to it goes into a temporary file of ROOT's, then into place. (It went
+# through a temporary file of yours: anything running as you could change it between the write and the install.)
+ROOT_INSTALL_SH = ('umask 077; T=$(mktemp) || exit 1; cat > "$T" && install -D -m "$1" -o root -g root -- "$T" "$2"; '
+                   'R=$?; rm -f -- "$T"; exit $R')
+
+
+def root_install(data: bytes, dest: Path | str, mode: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["sudo", "-n", "sh", "-c", ROOT_INSTALL_SH, "install", mode, str(dest)], input=data,
+                          capture_output=True)
+
+
 def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
     fh_keep(dest, "", content)
-    with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
-    try:
-        res = subprocess.run(
-            ["sudo", "-n", "install", "-D", "-m", mode, "-o", "root", "-g", "root", tmp_path, str(dest)],
-            capture_output=True, text=True,
-        )
-    finally:
-        os.unlink(tmp_path)
+    res = root_install(content.encode("utf-8", "surrogateescape"), dest, mode)
     if res.returncode == 0:
         selinux_relabel(dest)
-    return res.returncode == 0, (res.stderr or res.stdout).strip()
+    return res.returncode == 0, (res.stderr or res.stdout or b"").decode("utf-8", "replace").strip()
 
 
 # Tiered rotation (like restic's / Borg's): the newest snapshot of each of the last H hours, D days, W weeks and M
@@ -619,6 +621,7 @@ for (( i=0; i<N-1; i++ )); do
         if zfs destroy {rflag} "$S"; then echo "Destroyed $S"; else PF=1; fi
     fi
 done
+[[ -n "${{PF:-}}" ]] && {{ bm_outbox "⚠️ Old snapshots couldn't be removed" 15105570 "The new snapshot was made, but one or more old ones couldn't be deleted (in use, held, or cloned?). They keep using space until that's fixed: see the schedule's log." || true; }}
 # the check-in only when everything worked; an old snapshot that couldn't go still makes the run fail
 {{ [[ -z "${{PF:-}}" && "$1" != "--prune-only" ]] && bm_outbox "" "" "" ok; }} || true
 exit "${{PF:-0}}"
@@ -661,6 +664,7 @@ for (( i=0; i<N-1; i++ )); do
         [[ -L "./$S" ]] || btrfs subvolume delete "./$S" || PF=1
     fi
 done
+[[ -n "${{PF:-}}" ]] && {{ bm_outbox "⚠️ Old snapshots couldn't be removed" 15105570 "The new snapshot was made, but one or more old ones couldn't be deleted (in use, held, or cloned?). They keep using space until that's fixed: see the schedule's log." || true; }}
 # the check-in only when everything worked; an old snapshot that couldn't go still makes the run fail
 {{ [[ -z "${{PF:-}}" && "$1" != "--prune-only" ]] && bm_outbox "" "" "" ok; }} || true
 exit "${{PF:-0}}"

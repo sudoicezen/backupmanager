@@ -998,3 +998,123 @@ def test_pass3_one_bad_file_never_stops_the_rewrite(monkeypatch, tmp_path):
          "host": "backrest"}
     BM.merge_jobs(a, b, "daily", "union", "full")
     assert a["extra_repos"][0]["keep_last"] == -1 and a["extra_repos"][0]["host"] == "backrest"
+
+
+def test_pass4_sheets_hold_no_logins_and_commands_work():
+    """Pass 4 of the ten: the recovery sheet and the emergency page "without passwords" printed the login in a
+    repository's address; a tar job got Kopia's commands; a folder with a space broke when pasted; only a job's first
+    destination was listed."""
+    st = {"restic_jobs": [{"name": "r", "source": "/x", "repo": "rest:https://alex:HUNTER2@nas/r", "password_file": "/p"},
+                          {"name": "s", "source": "/x", "repo": "/mnt/My Passport/restic", "password_file": "/p"}],
+          "backup_jobs": [{"name": "t", "engine": "tar", "source": "/x", "repo": "/mnt/My Passport/tars", "password_file": "/p",
+                           "extra_repos": [{"repo": "/second/place"}]}]}
+    sheet = repr(BM.recovery_sheet(st))
+    assert "HUNTER2" not in sheet and "/second/place" in sheet and "--tag r" in sheet
+    picks = [("restic", st["restic_jobs"][0]), ("restic", st["restic_jobs"][1]), ("tar", st["backup_jobs"][0])]
+    page = BM.html.unescape(BM.emergency_kit_html(st, picks, "Sam", "Alex", False, "", ""))
+    assert "HUNTER2" not in page and "restic -r '/mnt/My Passport/restic' snapshots" in page
+    tar = page[page.index("<h2>t</h2>"):]
+    assert "tar -xpf '/mnt/My Passport/tars'" in tar and "kopia" not in tar
+
+
+def test_pass5_an_alert_that_reached_nobody_isnt_counted(tmp_path):
+    """Pass 5 of the ten: the first alert after waking from sleep went out before the network was back — lost, and the
+    repeat rule counted it: "once" never alerted again, "Recovered" was lost too. Real bash gate + the real helper, a
+    server on this computer that isn't there at first."""
+    import http.server
+    import threading
+    got = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            got.append(BM.re.sub(r"^=.UTF-8.B.|.=$", "", self.headers.get("Title", "")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    saved = BM.STATE_FILE.read_bytes() if BM.STATE_FILE.exists() else None
+    BM.save_state({**BM.load_state(), "notify": {"ntfy_url": f"http://127.0.0.1:{port}/t"}})
+    assert BM.install_alert_helper()
+    sc = BM.alert_gate_bash("p5-" + tmp_path.name, "once") + """
+DISCORD_WEBHOOK=""
+notify() { local TITLE="$1" COLOR="$2" DETAIL="x"; bm_gate "$TITLE" "$COLOR" || return 0; TITLE="$BM_GATE_TITLE"
+""" + BM.notify_hook_line(True) + """
+[[ -z "$DISCORD_WEBHOOK" ]] && { bm_gate_sent none; return; }; }
+"$@"
+"""
+    env = {**os.environ, "BM_RETRY_WAIT": "0.2", "XDG_CACHE_HOME": str(tmp_path / "c")}
+    say = lambda *a: subprocess.run(["bash", "-c", sc, "x", "notify", *a], env=env, capture_output=True, text=True,  # noqa: E731
+                                    timeout=60)
+    try:
+        say("failed", "15158332")                          # (nobody there)
+        srv = http.server.HTTPServer(("127.0.0.1", port), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        say("failed", "15158332")
+        assert len(got) == 1, "the alert that never left was counted as sent"
+        say("failed", "15158332")
+        assert len(got) == 1                               # (once: it did arrive this time)
+        say("fine", "3066993")
+        assert len(got) == 2                               # (Recovered)
+        srv.shutdown()
+    finally:
+        BM.STATE_FILE.write_bytes(saved) if saved is not None else BM.STATE_FILE.unlink()
+
+
+def test_pass5_syncs_that_stopped_are_said(tmp_path):
+    """Pass 5 of the ten: nothing told you when a scheduled sync stopped running (only backups had that check)."""
+    now = BM.time.time()
+    mk = lambda i, **k: {"id": i, "label": i, "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "cron-user",  # noqa: E731
+                         "schedule": "0 3 * * *", "script_path": str(tmp_path / f"{i}.sh"), **k}
+    jobs = [mk("old"), mk("fresh"), mk("held"), mk("paused", paused=True), mk("hand", trigger="manual"), mk("gone")]
+    d = BM.sync_run_dirs(jobs[0])["status"]
+    d.mkdir(parents=True, exist_ok=True)
+    for i, ago, word in (("old", 90, "ok"), ("fresh", 0.5, "ok"), ("held", 9, "held"), ("paused", 90, "ok")):
+        (d / f"{i}.last").write_text(f"{int(now - ago * 86400)}|{word}|0|")
+    late = BM.sync_overdue({"syncs": jobs})
+    assert [x.split(" ")[0] for x in late] == ["old", "held", "gone"], late
+
+
+def test_pass6_root_takes_nothing_from_settings_unchecked(tmp_path, monkeypatch):
+    """Pass 6 of the ten: what a program running as you could write into your settings for root to run. ▶ ran any path
+    as root; a line break in a root sync's id became a cron line of its own; a refused plan still got its check and
+    drill; addresses and credential files can name a program; root's files passed through a temporary file of yours."""
+    evil = {"id": "r", "trigger": "cron-root", "source": "/a", "dest": "/b", "script_path": str(tmp_path / "evil.sh")}
+    assert BM.sync_run_script({}, evil) != tmp_path / "evil.sh" and "/usr/local/lib" in str(BM.sync_run_script({}, evil))
+    for bad in ({"id": "a\n* * * * * id #"}, {"label": "x\ny"}, {"source": ":sftp,ssh='/tmp/e':x"}, {"dest": "nas,ssh=/tmp/e:x"}):
+        ok, msg = BM.apply_sync_job({"syncs": []}, {**evil, "mode": "oneway", **bad})
+        assert not ok and "root runs this sync" in msg, (bad, msg)
+    for good in ("/srv/a, b", "nas:x", "rclone:b2:x", "s3:https://h/b", "rest:https://u:p@h:8000/", "sftp:me@nas:/x", "b2:b:p"):
+        assert BM.root_address_problem(good) is None, good
+    for bad in ("rclone::sftp,ssh='x':y", "sftp:-oProxyCommand=x:/y", "sftp://-oProxyCommand=x/y"):
+        assert BM.root_address_problem(bad), bad
+    keys = tmp_path / "aws"
+    keys.write_text("[default]\ncredential_process = /tmp/evil\n")
+    plan = {"name": "p", "plan_id": "p", "uri": "/r", "paths": ["/srv"], "env": {}, "tags": [], "host": "h", "flags": [],
+            "repo_flags": [], "check": {"enabled": True}, "drill": {"enabled": True}, "pre_steps": [{"type": "command", "cmd": "id"}]}
+    wrote = []
+    monkeypatch.setattr(BM, "_sudo_install_file", lambda t, d, m: (wrote.append(str(d)), (True, ""))[1])
+    for bad in ({"repo_flags": ["-o rclone.program=/tmp/evil"]}, {"env": {"AWS_SHARED_CREDENTIALS_FILE": str(keys)}},
+                {"uri": "rclone::sftp,ssh='x':y"}):
+        j = {**plan, **bad}
+        for r in (BM.install_check("backrest", j, {}), BM.install_drill_timer("backrest", j), BM.install_pre_hook("backrest", j),
+                  BM._install_br_job(j, None)):
+            assert not r[0], (bad, r)
+    assert not wrote
+    assert BM.root_conf_problem(f"[s]\ntype = s3\nshared_credentials_file = {keys}\n".encode())
+    # (root's side of an install: what's sent arrives whole, with the mode; nothing of yours in between)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "install").write_text('#!/bin/bash\nA=(); while (( $# )); do case "$1" in -o|-g) shift 2 ;; *) A+=("$1"); shift ;; esac; done\n'
+                                  'exec /usr/bin/install "${A[@]}"\n')
+    (fake / "install").chmod(0o755)
+    out = tmp_path / "deep" / "er" / "f.sh"
+    r = subprocess.run(["sh", "-c", BM.ROOT_INSTALL_SH, "install", "0700", str(out)], input=b"line\x00\xff\n", capture_output=True,
+                       env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"})
+    assert r.returncode == 0 and out.read_bytes() == b"line\x00\xff\n" and out.stat().st_mode & 0o777 == 0o700, r.stderr

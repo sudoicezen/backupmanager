@@ -392,12 +392,12 @@ def restore_times_text(state: dict) -> str:
     lines = [f"(at a download speed of {mbps:g} Mbit/s; sizes as last measured)"]
     for r in rows:
         if not r["size"]:
-            lines.append(f"• {r['job']} → {r['repo']}: size not measured yet (≡ Actions › Measure Repository Size)")
+            lines.append(f"• {r['job']} → {_no_login(r['repo'])}: size not measured yet (≡ Actions › Measure Repository Size)")
             continue
         t = r["hours"]
         when = "local — as fast as the disk" if r["local"] else \
             (f"about {t:.1f} h" if t < 48 else f"about {t / 24:.1f} days")
-        lines.append(f"• {r['job']} → {r['repo']}: {human_size(r['size'])} — a full restore: {when}")
+        lines.append(f"• {r['job']} → {_no_login(r['repo'])}: {human_size(r['size'])} — a full restore: {when}")
     if any(not r["local"] for r in rows):
         lines.append("Cloud storage may also charge for downloading — your provider's price page says how much.")
     return "\n".join(lines)
@@ -419,15 +419,26 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
         repos = [d.get("uri", "") for d in br_dests(j)] if kind == "backrest" else [r["repo"] for r in restic_repos(j)]
         tool = "restic" if kind in ("restic", "backrest") else kind
         rows = []
-        for repo in repos:
+        for full in repos:
+            repo = _no_login(full)     # (a login in the address is a password too: only on a page that holds them)
+            shown = full if include_pw else repo
             reach = ("an rclone cloud account '" + repo[7:].split(":")[0] + "' (" +
                      rtypes.get(repo[7:].split(":")[0], "cloud") + ") — you need its login" if repo.startswith("rclone:")
                      else "a disk: plug it in" if repo.startswith(("/", "~")) else "a server / cloud — you need its login")
-            pw = pws.get(repo) if include_pw else None
-            cmd = (f"{tool} -r {repo} snapshots\n{tool} -r {repo} restore latest --target ~/Recovered"
-                   if tool == "restic" else f"borg list {repo}\nborg extract {repo}::NAME-FROM-THE-LIST"
-                   if tool == "borg" else f"kopia repository connect … {repo}\nkopia snapshot restore …")
-            rows.append(f"<li><b>{esc(repo)}</b> — {esc(reach)}<br>Password: " +
+            pw = (pws.get(full) or pws.get(repo)) if include_pw else None
+            at = shlex.quote(shown)    # (a folder like "/mnt/My Passport" must survive being pasted)
+            cmd = (f"{tool} -r {at} snapshots\n{tool} -r {at} restore latest --path {shlex.quote(what.split(', ')[0])} "
+                   "--target ~/Recovered" if tool == "restic" and kind == "restic" else
+                   f"{tool} -r {at} snapshots\n{tool} -r {at} restore ID-FROM-THE-LIST --target ~/Recovered"
+                   if tool == "restic" else f"borg list {at}\nmkdir -p ~/Recovered && cd ~/Recovered\n"
+                   f"borg extract {at}::NAME-FROM-THE-LIST" if tool == "borg" else
+                   f"ls {at}\nmkdir -p ~/Recovered\ntar -xpf {at}/NEWEST-FILE -C ~/Recovered\n"
+                   "(a name ending in .gpg: first  gpg -d FILE.gpg > FILE  — it asks for the password)" if tool == "tar" else
+                   (f"kopia repository connect filesystem --path {at}" if shown.startswith("/") else
+                    f"kopia repository connect …   (its address: {shown})") +
+                   "\nkopia snapshot list --all\nkopia snapshot restore ID-FROM-THE-LIST ~/Recovered")
+            rows.append(f"<li><b>{esc(shown)}</b> — {esc(reach)}" + (" (its address needs your login: user:password@ "
+                        "after the //)" if shown != full else "") + "<br>Password: " +
                         (f"<code class=pw>{esc(pw)}</code>" if pw else esc(where_pw or "ask — it isn't on this page")) +
                         f"<pre>{esc(cmd)}</pre></li>")
         parts.append(f"<h2>{esc(name)}</h2><p>What's in it: {esc(what)}</p><p>Copies (any one is enough):</p>"

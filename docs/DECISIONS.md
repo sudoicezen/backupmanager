@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15 — planned)](#past-decisions-looked-at-again-safe-defaults-with-the-choice-shown-decided-2026-12-15--planned)
 - [When fixes go round in circles: choose, or let the user choose (decided 2026-12-15)](#when-fixes-go-round-in-circles-choose-or-let-the-user-choose-decided-2026-12-15)
 - [A sync waits up to 30 minutes for a server's answer (decided 2026-12-15)](#a-sync-waits-up-to-30-minutes-for-a-servers-answer-decided-2026-12-15)
 - [Round 7 of the review: what was decided while fixing it (decided 2026-12-15)](#round-7-of-the-review-what-was-decided-while-fixing-it-decided-2026-12-15)
@@ -84,6 +85,27 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15 — planned)
+
+An independent review went through the past decisions; the owner answered on the decisions page. The rule he set for
+all of them: **the recommended choice is the default, and the user can pick another** — on the page where that backup or
+sync is configured, behind an "Advanced" button at the bottom that the form makes people aware of, each choice with what
+it costs.
+
+| Question | Default | Other choices offered |
+|---|---|---|
+| Kept copies when a disk is nearly full (changes KI4) | low = under 10% AND under 50 GB free; room is made oldest first, the last 7 days stay, and it's said | as before (all cleared at once); never cleared early |
+| When a mirror stops and asks | over 1,000 files, or more than half of them (from 20 files) | another number; only the number |
+| restic, many files gone | that backup is held 30 days, can be released in the app; after 3 holds in a row it thins again and says so | held for good, with the button; as before |
+| A waiting sync reminds you | every week, and in the weekly summary | every day; once |
+| Kept copies on a server / cloud | 14 days; servers checked over SSH; the form says what it can cost | 7 days; off; no warning |
+| Most files of a mirror changed at once | copied, with a warning | stop and ask; nothing |
+| A job that has almost stopped moving | told after 30 minutes, never stopped | — (no setting asked for) |
+| Waiting for a slow server | 30 minutes | the user's own choice |
+| Temporary files in a sync | skipped, and said on the form | — |
+
+All together in the next weekly release. Holds and kept copies made before it stay as they are.
 
 ## When fixes go round in circles: choose, or let the user choose (decided 2026-12-15)
 

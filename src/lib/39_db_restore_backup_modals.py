@@ -128,21 +128,37 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
     if kind == "kopia":
         src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
         p = path or src
-        rel = p[len(src):] if p.startswith(src) else ""
+        rel = kopia_rel(snap, p)
+        if rel is None:
+            raise ValueError(f"{p} isn't in this backup — it holds {src}. Open that folder and restore from there.")
         dest = p if original else os.path.join(target, p.lstrip("/"))
         flags = ["--no-overwrite-files"] if overwrite == "never" else []
-        return ["kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
+        # (Kopia makes no folders for a single file: without them it failed, and every restore drill with it)
+        return ["sh", "-c", 'mkdir -p -- "$1" && shift && exec "$@"', "sh", os.path.dirname(dest) or "/",
+                "kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
     if kind == "tar":
         # the base this archive was made with (worked out when it was listed), else the job's current one
         base = tar_snap_base(ctx, snap["id"])
         member = os.path.relpath(path, base) if path else ""
         dest = base if original else os.path.join(target, base.lstrip("/"))
         keep = " --skip-old-files" if overwrite == "never" else ""   # (--keep-old-files would count each one as an error)
-        return ["sh", "-c", f"mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
+        # (pipefail: a damaged archive — gzip's checksum, gpg's "manipulated" — is a failure, never "done")
+        return ["bash", "-c", f"set -o pipefail; mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
                 # (--no-unquote: the name is the real one, as listed and decoded — tar would decode a \\n in it again;
                 # -- : a name starting with - is never read as an option)
                 f" | tar -x{keep} --no-unquote -C {q(dest)} -f -" + (f" -- {q(member)}" if member else "")], env
     raise ValueError(kind)
+
+
+def restic_file_meta(ctx: dict, sid: str, path: str) -> tuple[str, str] | None:
+    """(permissions as chmod wants them, date) of one file in a snapshot — a dump carries only its contents, and a
+    private key came back readable by others. Never a set-uid bit. None when it can't be told."""
+    rc, out = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", sid, path), timeout=600)
+    n = next((x for x in restic_json_lines(out) if x.get("path") == path), None) if rc == 0 else None
+    try:
+        return f"{int(n['mode']) & 0o777:04o}", str(n["mtime"])
+    except (TypeError, KeyError, ValueError):
+        return None
 
 
 def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str, ovw: str = "always") -> list[str]:
@@ -160,6 +176,7 @@ def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str
         parent = os.path.dirname(path.rstrip("/")) or "/"
         from_parent = (shlex.join(restic_ctx_cmd(ctx, "dump", "--archive", "tar", sid, parent)) +
                        f" | tar -x{keep} -C {q(t)} -f - -- {q(member)}")
+        meta = restic_file_meta(ctx, sid, path) if ovw != "if-newer" else None
         script = ["set -o pipefail", f"D={q(dst)}", 'mkdir -p -- "$(dirname -- "$D")" || exit 1']
         if ovw == "never":
             script.append('{ [ -e "$D" ] || [ -L "$D" ]; } && exit 0')
@@ -168,6 +185,7 @@ def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str
         else:
             script += ['E=$(mktemp) || exit 1',
                        f'if {shlex.join(restic_ctx_cmd(ctx, "dump", sid, path))} > "$D.part" 2>"$E"; then',
+                       *([f'    chmod {meta[0]} "$D.part" && touch -d {q(meta[1])} "$D.part"'] if meta else []),
                        '    mv -f -- "$D.part" "$D"; R=$?',
                        'elif grep -qi "symlink" "$E"; then   # a link: from its folder',
                        f'    rm -f -- "$D.part"; {from_parent}; R=$?',

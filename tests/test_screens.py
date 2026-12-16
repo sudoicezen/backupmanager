@@ -1552,7 +1552,7 @@ def test_audit1_engine_fixes(tmp_path):
                      ("t1-2026-12-10_01-02-03.tar.zst.partial", False)):
         r = subprocess.run(["grep", "-qE", pat], input=name, text=True)
         assert (r.returncode == 0) == ok, name
-    assert "--host {q(man['hostname'])}" in src
+    assert "--host {q(hn)}" in src and "man.get(\"hostname\")" in src     # (a converted plan's own host: pass 4)
     # bm_why: a read-only destination
     log = tmp_path / "l"
     log.write_text("Fatal: unable to create lock in backend: open /mnt/r/locks/x: permission denied\n")
@@ -7036,7 +7036,7 @@ def test_alert_helper_review_fixes(tmp_path):
     ast.parse(t, feature_version=(3, 9))
     assert "from __future__ import annotations" in t
     call = BM.alert_call_bash('"$T" 15158332 "$D" "src" "w"')
-    assert call.startswith("{ if [ -f ") and "send" in call and "]; then" not in call.split("send")[0][-12:]
+    assert call.startswith("{ BM_AR=1; [ -f ") and "send" in call and "]; then" not in call.split("send")[0][-12:]
     # a helper that crashes → the app copy does the whole send (no BM_ALERTS_SENT=1)
     fake = tmp_path / "bin"
     fake.mkdir()

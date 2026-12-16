@@ -487,6 +487,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
             note = {**note, "title": title, "color": COLOR_OK, "detail": "It ran fine again after failing."}
         else:
             _alert_gate(gkey, policy, True)
+    if title and re.search(r"(finished|completed) with warnings", title, re.I):
+        _alert_gate(gkey, policy, True)   # (it worked: the failure before it is over — the next one alerts again)
     if not title or (job or {}).get("alert") == "off":
         return True
     try:
@@ -549,6 +551,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
         if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
             raw = {"done": raw, "ck": dict(raw)}
         done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
+        first = dict(raw.get("first") or {})   # note → when it was first tried (two days count from there: one waiting
+        # while this computer was off, or nobody logged in, was dropped after a single try)
         part = dict(raw.get("part") or {})   # note → the services it hasn't reached yet (others got it)
         started = time.monotonic()
 
@@ -556,7 +560,7 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
             try:
                 fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
                 with os.fdopen(fd, "w") as fh:
-                    json.dump({"done": done, "ck": ck, "part": part}, fh)
+                    json.dump({"done": done, "ck": ck, "part": part, "first": first}, fh)
                 os.replace(tmp, OUTBOX_SEEN)
             except OSError:
                 pass
@@ -606,11 +610,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                     n += 1
                     save()
                     continue
+                old = now - float(first.setdefault(f.name, now)) > OUTBOX_GIVE_UP
                 save()
-                try:
-                    old = now - f.stat().st_mtime > OUTBOX_GIVE_UP
-                except OSError:
-                    old = True
                 if old:
                     done[f.name] = now
                     log_activity("Alerts", "Couldn't send an alert for two days — dropped: "
@@ -624,6 +625,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
             ck.pop(k)
         for k in [k for k in part if k not in names or k in done]:
             part.pop(k)
+        for k in [k for k in first if k not in names or k in done]:
+            first.pop(k)
         save()
         return n
     finally:
@@ -689,13 +692,27 @@ def alert_main(argv: list) -> int:
                 lv = notify_cfg(st).get("discord_levels")
                 hook = default_webhook(st) if _color_level(c) in (
                     ["error", "warning", "success"] if lv is None else lv) else ""
-            send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
-                               is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
-                               detail=where, report=rep, webhook=hook, attach=os.environ.get("BM_ATTACH", ""))
-        rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
+            # (the network isn't back yet after a sleep, a server restarting: tried again for about two minutes —
+            # only what it didn't reach)
+            only = None
+            for wait in (15, 30, 60, None):
+                errs = send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
+                                          is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
+                                          detail=where, report=rep, webhook=hook, attach=os.environ.get("BM_ATTACH", ""),
+                                          only=only)
+                only = {e.split(":", 1)[0] for e in errs} - {"desktop"}
+                if not only or wait is None:
+                    break
+                time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
+            rep["left"] = len(only)
+        if os.environ.get("BM_NOTIFY_STRICT") == "2":
+            rc = 0 if rep["sent"] else 4 if rep.get("left") else 5
+        else:
+            rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
         if os.environ.get("BM_CHECKIN") != "0":
             with contextlib.suppress(Exception):
-                checkin_send("ok" if ok else "fail" if color == "15158332" else "", source,
+                # (a run that completed with warnings worked: without its check-in the outside monitor called it missing)
+                checkin_send("ok" if ok or os.environ.get("BM_GATE_DONE") else "fail" if color == "15158332" else "", source,
                              re.sub(r" on \\S+$", "", where))
         return rc
     if argv[:1] == ["deliver-outbox"]:
@@ -786,7 +803,9 @@ def alert_call_bash(args: str, env: str = "") -> str:
     install_alert_helper()
     py = str(VENV_PYTHON) if VENV_PYTHON.exists() else system_python()
     a, b = shlex.quote(str(ALERT_BIN)), shlex.quote(str(CFGBAK_JOB_BIN))
-    return (f'{{ if [ -f {a} ] && {env}{shlex.quote(system_python())} {a} send {args} >/dev/null 2>&1; then '
+    # (BM_AR: 0 someone got it · 4 set up, but nothing got through · 5 nothing set up besides Discord)
+    return (f'{{ BM_AR=1; [ -f {a} ] && {{ {env}BM_NOTIFY_STRICT=2 {shlex.quote(system_python())} {a} send {args} >/dev/null 2>&1; BM_AR=$?; }}; '
+            f'if [ "$BM_AR" = 0 ] || [ "$BM_AR" = 4 ] || [ "$BM_AR" = 5 ]; then '
             f'[ -f {b} ] && {env}BM_ALERTS_SENT=1 {shlex.quote(py)} {b} --notify {args} >/dev/null 2>&1; '
             f'elif [ -f {b} ]; then {env}{shlex.quote(py)} {b} --notify {args} >/dev/null 2>&1; fi; }}')
 

@@ -341,7 +341,7 @@ notify_discord() {{
     bm_gate "$TITLE" "$COLOR" || return 0     # (repeats: the job's "when it keeps failing" setting)
     TITLE="$BM_GATE_TITLE"
     {notify_hook_line(extras)}
-    [[ -z "$DISCORD_WEBHOOK" ]] && return
+    [[ -z "$DISCORD_WEBHOOK" ]] && {{ bm_gate_sent none; return; }}
     {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
@@ -366,6 +366,7 @@ notify_discord() {{
 EOF
 )
     bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
+    bm_gate_sent $(( $? != 0 ))
 }}
 
 if ! exec 200>"$LOCK_FILE"; then
@@ -1250,14 +1251,26 @@ def format_kopia_listing(raw: str) -> tuple[str, str]:
     return "\n".join(lines) or "No snapshots in this repository yet.", newest
 
 
-def format_restore_listing(kind: str, raw: str) -> tuple[str, str]:
+def format_restore_listing(kind: str, raw: str, job: dict | None = None, repo_index: int = 1) -> tuple[str, str]:
+    """(everything in the repository, the restore point offered: the newest of THIS job — several jobs can share one
+    repository, and its newest was then another job's). None of this job's there (imported): the newest of all."""
     if kind == "restic":
-        return raw or "No snapshots found.", "latest"
+        return raw or "No snapshots found.", "latest"      # (the script's "latest": this job's)
     if kind == "kopia":
-        return format_kopia_listing(raw)
+        listing, newest = format_kopia_listing(raw)
+        srcs = {s.rstrip("/") for s in job_sources(job)} if job else set()
+        with contextlib.suppress(ValueError, AttributeError, TypeError):
+            mine = [x for x in json.loads(raw[raw.index("["):]) if (x.get("source") or {}).get("path", "").rstrip("/") in srcs]
+            if mine:
+                newest = (max(mine, key=lambda x: x.get("startTime", "")).get("rootEntry") or {}).get("obj") or newest
+        return listing, newest
     lines = [ln for ln in raw.splitlines() if ln.strip()]
     if not lines:
         return "Nothing found.", ""
+    if kind == "borg" and job:
+        repos = restic_repos(job)
+        pre = (repos[repo_index - 1].get("tag") if 0 < repo_index <= len(repos) else "") or job["name"]
+        lines = [ln for ln in lines if re.match(re.escape(pre) + r"-\d{4}-\d\d-\d\dT", ln)] or lines
     default = lines[-1].split()[0] if kind == "borg" else lines[-1].strip()
     return raw, default
 

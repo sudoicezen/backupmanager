@@ -816,9 +816,13 @@ def br_flags_problem(plans: list[dict]) -> str | None:
                 path = fl.split("=", 1)[1] if m.group(2) == "=" else (fls[i + 1] if i + 1 < len(fls) else "")
                 if not path.startswith("/") or home_re.match(path):
                     return f"the option {fl[:60]!r} would make root read a file in a home folder"
-        for k in d.get("env") or {}:
+        for k, v in (d.get("env") or {}).items():
             if BR_ENV_DENY_RE.match(str(k)):
                 return f"the environment setting {k!r} would change what root runs or reads"
+            # (a file of settings can name a program to run — AWS's credential_process: only one root alone can change)
+            if re.fullmatch(r"(AWS|RCLONE|B2|AZURE|GOOGLE|OS)_[A-Z0-9_]*(FILE|CREDENTIALS)", str(k)) and \
+                    str(v).startswith(("/", "~")) and not root_may_read(os.path.expanduser(str(v))):
+                return f"the environment setting {k!r} points to {v}, a file that isn't root's alone"
     return None
 
 
@@ -874,24 +878,29 @@ def br_plan_tag(d: dict) -> str:
     return next((t for t in tags if t.startswith("plan:")), tags[0] if tags else "")
 
 
-def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
+def br_plan_problem(job: dict) -> str | None:
+    """Why root's files for this plan may not be written (None: they may). ONE check for everything root gets from a
+    plan — its script, its check, its restore drill and its steps: a plan refused for an option that runs a program
+    still got its check and drill with that same option."""
     # (root's files are named after it, and its script is written from it: a name with ../ or a line break would
     # write elsewhere or add lines — your settings file is yours, anything running as you could change it)
     plans = [job] + list(job.get("merged_plans") or [])
     for d in plans:
         if not SAFE_ID_RE.fullmatch(str(d.get("name") or d.get("plan_id") or "")) or \
                 not SAFE_ID_RE.fullmatch(str(d.get("plan_id", ""))):
-            return False, (f"Backrest plan {d.get('name')!r} not written: its name / plan id can only have letters, "
-                           "digits and . _ -")
+            return (f"Backrest plan {d.get('name')!r} not written: its name / plan id can only have letters, "
+                    "digits and . _ -")
     bad = root_job_problem(job) or br_flags_problem(plans) or next((f"the environment name {k!r} isn't a plain variable name"
                                          for d in plans for k in (d.get("env") or {})
-                                         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))), None)
-    if bad:
-        return False, f"Backrest plan {job.get('name')!r} not written: {bad}."
-    bad = root_text_problem(**{f"folder {i + 1}": p for d in plans for i, p in enumerate(d.get("paths") or [])})
-    if bad:
-        return False, f"Backrest plan {job.get('name')!r} not written: {bad}."
-    return __install_br_job(job, password)
+                                         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))), None) \
+        or next((x for x in (root_address_problem(d.get("uri", "")) for d in plans) if x), None) \
+        or root_text_problem(**{f"folder {i + 1}": p for d in plans for i, p in enumerate(d.get("paths") or [])})
+    return f"Backrest plan {job.get('name')!r} not written: {bad}." if bad else None
+
+
+def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
+    bad = br_plan_problem(job)
+    return (False, bad) if bad else __install_br_job(job, password)
 
 
 def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
@@ -1377,28 +1386,38 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
     pw_note = ("The PASSWORD itself is never printed here. Without it the repository can't be opened — keep a copy "
                "in a password manager or on paper, away from this computer.")
     rows = []
+    # (an address with a login in it: shown without — this sheet holds no passwords)
+    login = lambda u: " (add your login to the address: user:password@ after the //)" if _no_login(u) != u else ""  # noqa: E731
     for j in state.get("restic_jobs", []):
-        for r in restic_repos(j):
-            rows.append(("restic", j["name"], r["repo"], ", ".join(job_sources(j)),
+        reps = restic_repos(j)
+        for i, r in enumerate(reps):
+            src = reps[0] if i and r.get("mode") == "copy" else r      # (a copy holds repository 1's snapshots)
+            rows.append(("restic", j["name"], _no_login(r["repo"]), ", ".join(job_sources(j)),
                          r.get("password_file") or str(RESTIC_SECRETS_DIR / f"{j['name']}.pass"),
-                         f"restic -r {shlex.quote(r['repo'])} --password-file <file> restore latest --target /restore"))
-    for j in state.get("backup_jobs", []):
+                         f"restic -r {shlex.quote(_no_login(r['repo']))} --password-file <file> restore latest --tag "
+                         f"{shlex.quote(src.get('tag') or j['name'])} --host {shlex.quote(src.get('host') or host)} "
+                         "--target /restore" + login(r["repo"])))
+    pairs = [(x, y) for x in state.get("backup_jobs", []) for y in (restic_repos(x) if x.get("repo") else [{}])]
+    for j, r in pairs:
         eng = j.get("engine", "borg")
-        repo = j.get("repo") or j.get("dest") or ""
-        pf = next((v for k, v in j.items() if "pass" in k and isinstance(v, str) and v.startswith(("/", "~"))), "") \
+        full = r.get("repo") or j.get("repo") or j.get("dest") or ""
+        repo = _no_login(full)
+        pf = r.get("password_file") or next((v for k, v in j.items() if "pass" in k and isinstance(v, str) and v.startswith(("/", "~"))), "") \
             or str(RESTIC_SECRETS_DIR / f"{j['name']}.pass")
         cmd = {"borg": f"BORG_PASSCOMMAND='cat <file>' borg extract {shlex.quote(repo)}::<archive>  (borg list first)",
                "kopia": f"kopia repository connect … then: kopia snapshot restore <id> /restore",
                "tar": f"tar -xpf <newest file in {repo}> -C /restore  (decrypt first if it ends in .gpg / .age)"}.get(
                    eng, "")
-        rows.append((eng, j["name"], repo, ", ".join(job_sources(j)), pf, cmd))
+        rows.append((eng, j["name"], repo, ", ".join(job_sources(j)), pf, cmd + login(full)))
     for j in state.get("backrest_jobs", []):
         for d in br_dests(j):      # a merged plan: every destination
             rows.append(("restic (Backrest, runs as root)", d.get("plan_id") or j.get("plan_id") or j.get("name", "?"),
-                         d.get("uri") or j.get("uri", ""), ", ".join(br_live_paths(j)),
+                         _no_login(d.get("uri") or j.get("uri", "")), ", ".join(br_live_paths(j)),
                          f"{BR_SECRET_DIR / d['name']}.pass",
-                         f"sudo restic -r {shlex.quote(d.get('uri') or '')} --password-file <file> restore latest "
-                         "--target /restore"))
+                         f"sudo restic -r {shlex.quote(_no_login(d.get('uri') or ''))} --password-file <file> restore latest"
+                         + (f" --tag {shlex.quote(br_forget_tag(d))}" if d.get("tags") else "")
+                         + (f" --host {shlex.quote(d['host'])}" if d.get("host") else "") + " --target /restore"
+                         + login(d.get("uri") or "")))
     sec.append(("3. Backups — where every copy lives", [pw_note, ("table", ("Tool", "Job", "Repository", "Backs up",
                                                                             "Password file (path only)",
                                                                             "Restore example"), rows)]

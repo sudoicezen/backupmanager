@@ -467,6 +467,8 @@
                 _remember_state(self.state)
             save_state(self.state)
             log_activity("Notifications", f"Discord webhook '{nm}' {'changed' if name else 'added'}")
+            if notify_cfg(self.state).get("stale_alerts"):   # (the page says "daily": its timer, now)
+                threading.Thread(target=install_health_timer, args=(self.state,), daemon=True).start()
             self._notify_show()
             self._menu_fns(f"💬 Webhook '{nm}' saved", [("🧪 Send a test message to it", lambda: self._discord_channel_test(nm)),
                                                ("📋 Choose which jobs send to it…", self._alerts_who_where),

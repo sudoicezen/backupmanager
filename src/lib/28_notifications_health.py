@@ -54,6 +54,7 @@ for e in p.get("embeds") or []:
     _fit(e)
 print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev/null || printf '%s' "$1"
 }
+# (waking from sleep, the first alert goes out before the network is back: tried for about two minutes)
 bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM_ATTACH set (a report): the file attached
     local P A T="" N
     P=$(bm_tag "$1")
@@ -64,12 +65,13 @@ bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM
             T=$(mktemp) || T=""
             [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(hostname)" "$A"; } > "$T" && A="$T"
         fi
-        curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
+        curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
             -F "files[0]=@$A;type=text/plain;filename=$N" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") <<<"$P" >/dev/null 2>&1
+        local DR=$?
         [[ -n "$T" ]] && rm -f -- "$T"
-        return 0
+        return $DR
     fi
-    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
 }"""
 
 
@@ -243,6 +245,7 @@ bm_gate() {{   # bm_gate TITLE COLOR
     (( L > $(date +%s) )) && L=0   # (written while the clock was ahead: never "too soon" for hours)
     mkdir -p "$D" 2>/dev/null
     BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
+    BM_GATE_FILE="$F"; BM_GATE_PREV="$S $L $N"
     # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
     # next failure, or turn the next success into "Recovered")
     if [[ -n "${{BM_GATE_DONE:-}}" ]]; then   # (a run that completed — with warnings: it worked, for this rule)
@@ -265,6 +268,13 @@ bm_gate() {{   # bm_gate TITLE COLOR
         echo "fail $NOW $N" > "$F" 2>/dev/null; return 0
     fi
     echo "fail $NOW 1" > "$F" 2>/dev/null; return 0
+}}
+bm_gate_sent() {{   # bm_gate_sent DISCORD — 0: Discord got it · 1: it didn't · none: no webhook. An alert that reached NOBODY
+    # isn't counted: the next failure alerts as the first one, and "Recovered" is still said when it works again
+    [[ "${{BM_AR:-}}" == 0 || "$1" == 0 || -z "${{BM_GATE_PREV:-}}" ]] && return 0
+    [[ "$1" == none && "${{BM_AR:-}}" != 4 ]] && return 0     # (nothing set up to send to)
+    echo "$BM_GATE_PREV" > "$BM_GATE_FILE" 2>/dev/null
+    return 0
 }}"""
 
 
@@ -450,6 +460,41 @@ def script_running_since(path: str) -> float | None:
     return None
 
 
+def sync_overdue(state: dict) -> list[str]:
+    """Syncs that should have run and didn't succeed in time — one line each. Scheduled ones by their schedule, real-time
+    ones by whether they're running at all. (Only backups had this: a sync whose timer or script was gone stopped
+    without anyone being told.) Paused and manual ones never."""
+    out, now = [], time.time()
+    slack = max(0, int(notify_cfg(state).get("stale_days", 2)) - 1)
+    for j in state.get("syncs", []):
+        trig, name = j.get("trigger"), j.get("label") or j.get("id")
+        if j.get("paused") or trig not in ("cron-user", "cron-root", "realtime"):
+            continue
+        script = sync_run_script(state, j)
+        if script_running_since(str(script)) is not None and trig != "realtime":
+            continue
+        try:
+            ts, st = (sync_run_dirs(j)["status"] / f"{j['id']}.last").read_text().strip().split("|")[:2]
+            last, word = float(ts), st
+        except (OSError, ValueError, KeyError):
+            last, word = None, ""
+        if trig == "realtime":
+            if not _sync_watcher_active(j):
+                out.append(f"{name} (real-time sync): not running — changes aren't copied")
+            continue
+        gap = cron_max_gap_days(j.get("schedule") or "")
+        if gap is None:
+            continue
+        try:    # (never ran: counted from when its script was written)
+            since = last if last else script.stat().st_mtime
+        except OSError:
+            since = 0
+        if now - since > (max(gap, 1) + slack) * 86400:
+            out.append(f"{name} (sync): " + (f"last run {fmt_age((now - last) / 86400)}" + (
+                f", it ended with '{word}'" if word and word != "ok" else "") if last else "hasn't run yet"))
+    return out
+
+
 def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """One row per backup job: when it last succeeded, whether that's too long ago, last check, size."""
     cfg = notify_cfg(state)
@@ -467,7 +512,8 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         interval = expected_interval_days(sched)
         age = (now - r["last_success"]) / 86400 if r["last_success"] else None
         limit = None if interval is None else max(interval, 1) + max(0, int(cfg.get("stale_days", 2)) - 1)
-        off = bool(j.get("health_off"))      # ✅ What's Checked: left out of overdue alerts and reports
+        # (its timer switched off on purpose: not "overdue" every day)
+        off = bool(j.get("health_off")) or j.get("timer_enabled") is False      # ✅ What's Checked: left out of overdue alerts and reports
         # a job that hasn't had its first scheduled run yet is new, not overdue
         new = age is None and r["last_time"] is None and bool(j.get("created")) and limit is not None and \
             now - j["created"] < limit * 86400
@@ -475,7 +521,8 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         # (a first copy that takes days isn't overdue while it runs — only if its script is really alive)
         running = script_running_since(str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh") if kind == "backrest" else
                                        str(backup_script_path(kind, j["name"]))) if stale else None
-        stale = stale and running is None
+        # (a week at most: past that it may be stuck, and this is the only thing that would say so)
+        stale = stale and (running is None or now - running > 7 * 86400)
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,

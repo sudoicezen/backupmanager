@@ -1795,6 +1795,85 @@ def test_rewriting_a_job_while_it_runs_leaves_the_run_whole(home):
     assert script.stat().st_ino != ino and os.access(script, os.X_OK)
 
 
+def test_pass4_restores_bring_back_the_right_thing(home, tmp_path, monkeypatch):
+    """Pass 4 of the ten: ♻️ Restore offered the newest backup of the whole repository — another job's, when two share
+    it; a Kopia file couldn't be restored alone (and every Kopia drill failed), and a folder ABOVE the backed-up one
+    showed and restored its contents one level too high; a damaged .gz archive was "done". Real tools."""
+    import json
+    tmp, src, pw = home
+    other = tmp / "photos"
+    other.mkdir()
+    (other / "photo.txt").write_text("photo")
+    assert BM.ensure_sync_marker(str(other))[0]
+    (src / "sub dir" / "deep").mkdir()
+    (src / "sub dir" / "deep" / "one file.txt").write_text("deep")
+    ran = []
+    kopia = next((k for k in (shutil.which("kopia"), os.environ.get("BM_TEST_KOPIA")) if k), None)
+    for eng in ("restic", "borg", "kopia"):
+        if not (shutil.which(eng) or (eng == "kopia" and kopia)):
+            continue
+        if eng == "kopia" and not shutil.which("kopia"):
+            monkeypatch.setenv("PATH", os.path.dirname(kopia) + ":" + os.environ["PATH"])
+        ran.append(eng)
+        repo = tmp / f"shared-{eng}"
+        if eng == "kopia":
+            repo.mkdir()
+        jobs = [{**_job(tmp, s, pw, repo=str(repo)), "name": n, **({"engine": eng} if eng != "restic" else {})}
+                for n, s in (("docs", src), ("photos", other))]
+        st = {"restic_jobs": jobs if eng == "restic" else [], "backup_jobs": [] if eng == "restic" else jobs,
+              "backrest_jobs": [], "syncs": []}
+        for j in jobs:      # (docs first: the repository's newest is photos')
+            if eng == "restic":
+                BM.generate_restic_backup_files(j, st)
+            else:
+                assert BM.generate_engine_backup_files(j, st)[0]
+            script = BM.SCRIPTS_DIR / f"{eng}-backup-{j['name']}.sh"
+            r = _run(script)
+            time.sleep(1.1)
+        script = BM.SCRIPTS_DIR / f"{eng}-backup-docs.sh"
+        raw = subprocess.run(["bash", str(script), "--snapshots" if eng == "restic" else "--list"], env=os.environ,
+                             capture_output=True, text=True, timeout=120).stdout.strip()
+        _l, rid = BM.format_restore_listing(eng, raw, jobs[0], 1)
+        out = tmp / f"back-{eng}"
+        r = subprocess.run(["bash", str(script), "--restore", rid, str(out)], env=os.environ, capture_output=True,
+                           text=True, timeout=200)
+        names = {p.name for p in out.rglob("*") if p.is_file()}
+        assert r.returncode == 0 and "one file.txt" in names and "photo.txt" not in names, (eng, rid, names, r.stdout[-800:])
+        if eng != "kopia":
+            continue
+        _j, ctxs = BM._drill_ctxs(st, "kopia", "docs")
+        snap = BM.snap_list(ctxs[0])[0][0]
+        assert snap["paths"] == [str(src)]
+        one = str(src / "sub dir" / "deep" / "one file.txt")
+        cmd, env = BM.snap_restore_cmd(ctxs[0], snap, one, str(tmp / "single"), False)
+        assert subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120).returncode == 0
+        assert (tmp / "single" / one.lstrip("/")).read_text() == "deep"
+        up, _e = BM.snap_ls(ctxs[0], snap, str(src.parent))
+        assert [n["path"] for n in up] == [str(src)]           # (only the way to it, never its contents)
+        with pytest.raises(ValueError):
+            BM.snap_restore_cmd(ctxs[0], snap, str(src.parent), "/", True)
+        assert BM._drill_one(ctxs[0], 2, 50, lambda s: None)[2] == 0
+    assert ran
+    # a damaged archive
+    import gzip
+    import tarfile
+    d = tmp / "tars"
+    d.mkdir()
+    (src / "big.txt").write_bytes(os.urandom(300_000))
+    name = "t-2026-12-15_10-10-10.tar.gz"
+    with tarfile.open(d / name, "w:gz") as tf:
+        tf.add(src, arcname=src.name)
+    b = bytearray((d / name).read_bytes())
+    b[-6] ^= 0xFF                                     # (the checksum at the end: every byte before it is fine)
+    ctx = {"kind": "tar", "repo": str(d), "pass_file": str(pw), "tar_base": str(src.parent), "sources": [str(src)]}
+    for data, want in ((None, True), (bytes(b), False)):
+        if data:
+            (d / name).write_bytes(data)
+        cmd, env = BM.snap_restore_cmd(ctx, {"id": name}, None, str(tmp / f"t-{want}"), False)
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        assert (r.returncode == 0) is want, (want, r.stderr[-300:])
+
+
 def test_baseline_hold_without_a_shared_checksum(tmp_path):
     """Review of .208: a side with no checksum both share (an encrypted remote, SFTP without md5sum) — rclone check
     compared sizes only, a same-size edit looked identical, and the old copy won the baseline. By size AND time then.

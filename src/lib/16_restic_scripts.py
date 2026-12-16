@@ -484,7 +484,7 @@ notify_discord() {{
     TITLE="$BM_GATE_TITLE"
     DETAIL=$(printf '%s' "$DETAIL" | bm_hide_pw)
     {notify_hook_line(job_extras(state, job))}
-    [[ -z "$DISCORD_WEBHOOK" ]] && return
+    [[ -z "$DISCORD_WEBHOOK" ]] && {{ bm_gate_sent none; return; }}
     {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
@@ -509,6 +509,7 @@ notify_discord() {{
 EOF
 )
     bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
+    bm_gate_sent $(( $? != 0 ))
 }}
 
 BM_ENV_SET=""
@@ -552,6 +553,14 @@ ensure_repo() {{
     CHECK=$(restic --no-lock cat config 2>&1 >/dev/null)   # (only looking: a leftover lock never says "can't open")
     RC=$?
     (( RC == 0 )) && return 0
+    # (restic adds "Is there a repository at the following location" to every failure: a server that's off, a password
+    # file that's gone — never "Initializing new repository" then, as if the backups had vanished)
+    if grep -qiE "dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|Resolving password|wrong password|subprocess ssh|unable to start the sftp" <<< "$CHECK"; then
+        log_line "ERROR: can't open $(bm_hide_pw <<< "$RESTIC_REPOSITORY"): $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
+        [[ -n "$MODE" ]] && return 1
+        notify_discord "❌ Restic: the repository can't be reached" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | tail -n 2 | cut -c1-400). The backups in it aren't touched."
+        return 1
+    fi
     if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
         if [[ -n "$MODE" || "$ALLOW_INIT" != "1" ]]; then
             log_line "Repository $RESTIC_REPOSITORY has not been initialised yet (run a backup first)."
@@ -624,7 +633,14 @@ if [[ "$1" == "--restore" ]]; then
     use_repo "$IDX"
     ensure_repo restore || exit 1
     mkdir -p "$3" || exit 1
-    restic restore "$2" --target "$3"
+    # "latest" is this job's latest: several jobs can share a repository, and its newest was then another job's
+    # (none of this job's in it — an imported one: the newest of all)
+    MINE=()
+    if [[ "$2" == latest ]]; then
+        MINE=(--tag "${{REPO_TAGS[$IDX]}}" --host "${{HOSTS[$IDX]:-$(hostname)}}")
+        restic snapshots --json "${{MINE[@]}}" 2>/dev/null | grep -q '"id"' || MINE=()
+    fi
+    restic restore "$2" "${{MINE[@]}}" --target "$3"
     exit $?
 fi
 

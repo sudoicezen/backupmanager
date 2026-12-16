@@ -31,13 +31,14 @@
         rows = getattr(self, "hub_items", [])
         if t.row_count != len(rows):
             return
-        bad = other = new = 0
+        bad = other = new = off = 0
         for i, r in enumerate(rows):
             h = by.get((r["kind"], r["job"].get("name")))
             flag, last = ("—", "—") if not h else (health_flag(h), fmt_age(h["age"]))
             bad += flag in ("❌", "⚠️")
             other += not h          # (replications, snapshots, Proxmox Backup: nothing here looked at how they're doing)
             new += flag == "○"
+            off += flag == "⏸"       # (its timer or its check is switched off: nothing would say it's overdue)
             try:
                 t.update_cell_at((i, 0), flag, update_width=True)   # (the ✅ / ⚠️ is wider than the "…" it replaces)
                 t.update_cell_at((i, 6), last, update_width=True)
@@ -46,9 +47,10 @@
         try:
             self.query_one("#hub-summary", Label).update(
                 f"{len(rows)} backup job(s)" + (f" — {bad} need attention (Enter on one)" if bad else
-                                                " — all healthy" if rows and not (other or new) else "")
+                                                " — all healthy" if rows and not (other or new or off) else "")
                 + (f" · {new} not run yet" if new else "")
-                + (f" · {other} not checked here (they tell you themselves when they fail)" if other else ""))
+                + (f" · {off} switched off" if off else "")
+                + (f" · {other} not checked here (Enter on one to see how it's doing)" if other else ""))
         except Exception:
             pass
 
@@ -215,7 +217,7 @@
             if now is None:
                 self._result("✏️ Rename", False, "That job isn't there any more, so nothing was done.")
                 return
-            job = now
+            job, unsaved = now, False
             if kind == "backrest":
                 job["plan_id"] = new
                 save_state(self.state)
@@ -244,9 +246,14 @@
                     self._result("✏️ Rename", False, f"It's running right now:\n{busy_text(busy)}\n\nRename it when "
                                  "it's finished (its files are in use).")
                     return
+                files = [p for p in (backup_script_path(kind, old), SYSTEMD_USER_DIR / f"{job_stem(kind, job)}.timer") if p.exists()]
                 try:
                     notes = rename_backup_job(self.state, kind, job, new)
                 except OSError as e:
+                    if job["name"] == old and not all(p.exists() for p in files):
+                        self._result("✏️ Rename", False, f"Not renamed: {e.strerror or e}. ⚠️ Some of its files are gone already, so "
+                                     f"'{old}' doesn't run now: open it with ✏️ Edit and save it.")
+                        return
                     if job["name"] == old:
                         self._result("✏️ Rename", False, f"Not renamed: {e.strerror or e}. It stays '{old}' and runs as before.")
                         return
@@ -256,17 +263,25 @@
                 except OSError as e:
                     ok, msg = False, (f"⚠️ Its script and schedule couldn't be written ({e.strerror or e}), so it doesn't run now: make room, "
                                       "then open the job with ✏️ Edit and save it.")
-                if job.get("pre_steps"):
-                    install_pre_hook(kind, job)
-                if (job.get("check") or {}).get("enabled"):
-                    install_check(kind, job, self.state)
-                if (job.get("drill") or {}).get("enabled"):
-                    install_drill_timer(kind, job)
+                try:
+                    if job.get("pre_steps"):
+                        install_pre_hook(kind, job)
+                    if (job.get("check") or {}).get("enabled"):
+                        install_check(kind, job, self.state)
+                    if (job.get("drill") or {}).get("enabled"):
+                        install_drill_timer(kind, job)
+                except OSError as e:      # (the new name is still saved below: the app ended here, with the old one in the settings)
+                    unsaved = True
+                    notes.append(f"⚠️ its steps before a backup, check or restore drill couldn't be written ({e.strerror or e}): make "
+                                 "room, then open the job with ✏️ Edit and save it.")
                 msg = (msg + ("\n" + "\n".join(notes) if notes else ""))
-            save_state(self.state)
+            try:
+                save_state(self.state)
+            except OSError as e:
+                unsaved, msg = True, f"{msg}\n⚠️ The settings file can't be written: {e.strerror or e}. Make room before you close backupmanager."
             log_activity("Rename", f"{job_title(kind, job) if kind in ('restic', 'borg', 'kopia', 'tar') else kind} "
                          f"{old} → {new}", msg)
             self.refresh_all()
-            self._result("✏️ Renamed", ok or "timer" in msg, f"{old} → {new}\n\n{msg}")
+            self._result("✏️ Renamed", (ok or "timer" in msg) and not unsaved, f"{old} → {new}\n\n{msg}")
         self.push_screen(FormModal(f"✏️ Rename '{old}'", fields, "Rename", "primary", validate), go)
 

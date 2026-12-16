@@ -520,6 +520,89 @@ async def test_hub_says_healthy_only_about_what_was_checked(bm, tmp_path, monkey
         assert "all healthy" in text([job], [])
         assert "healthy" not in text([job], [], last_time=None, last_ok=None, age=None)
         assert "1 need attention" in text([job], [rep], stale=True)
+        assert "healthy" not in text([job], [], off=True) and "1 switched off" in text([job], [], off=True)
+
+
+async def test_row_picker_where_the_first_cell_says_little(bm, monkeypatch):
+    """A tunnel's devices all start with the tunnel's name, firewall rules with their number: after one above went, the row
+    in the old place isn't the one that was picked."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(140, 45)) as pilot:
+        await _ready(app, pilot)
+        app._switch_to_view("view-restic")
+        await pilot.pause(0.4)
+        t = app.query_one("#view-restic").query_one(bm.DataTable)
+        said, pressed = [], []
+        monkeypatch.setattr(app, "_result", lambda title, ok, x: said.append(x))
+        b = bm.Button("Remove")
+        monkeypatch.setattr(b, "post_message", lambda m: pressed.append(t.cursor_row))
+
+        async def pick(rows, at, later):
+            pressed.clear()
+            said.clear()
+            for now in (rows, later):
+                t.clear()
+                for r in now:
+                    t.add_row(*(r + [""] * len(t.columns))[:len(t.columns)])
+                if now is rows:
+                    app._pick_row_then_press("view-restic", b)
+                    await pilot.pause(0.3)
+            app.screen.dismiss(str(at))
+            await pilot.pause(0.3)
+            return list(pressed)
+        peers = [["wg0", "phone"], ["wg0", "laptop"], ["wg0", "tablet"]]
+        assert await pick(peers, 1, peers) == [1]
+        assert await pick(peers, 1, peers[1:]) == [0]
+        assert await pick(peers, 0, peers[1:]) == [] and said
+        rules = [["1", "you", "allow 22"], ["2", "you", "allow 80"], ["3", "you", "allow 443"]]
+        assert await pick(rules, 1, [["1", "you", "allow 22"], ["2", "you", "allow 443"]]) == [] and said
+        assert await pick([["✅", "one"], ["✅", "two"]], 1, [["✅", "one"], ["❌", "two"]]) == [1]
+
+
+def test_rename_one_password_file_written_two_ways(bm, tmp_path):
+    """~/… and /home/… for the same file: the second destination kept the old path, and the file was removed."""
+    bm.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    pw = bm.RESTIC_SECRETS_DIR / "r8way.pass"
+    pw.write_text("pw\n")
+    (bm.RESTIC_SECRETS_DIR / "r8way2.pass").unlink(missing_ok=True)
+    short = "~/" + os.path.relpath(pw, os.path.expanduser("~"))
+    job = _rj("r8way", tmp_path, password_file=str(pw), extra_repos=[{"repo": "/two", "password_file": short}])
+    bm.rename_backup_job({"restic_jobs": [job]}, "restic", job, "r8way2")
+    assert all(Path(os.path.expanduser(r["password_file"])).read_text() == "pw\n" for r in bm.restic_repos(job))
+
+
+async def test_rename_disk_full_after_the_move_still_ends_well(bm, tmp_path, monkeypatch):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(140, 45)) as pilot:
+        await _ready(app, pilot)
+        said = []
+        monkeypatch.setattr(app, "_result", lambda title, ok, x: said.append((ok, x)))
+        monkeypatch.setattr(app, "refresh_all", lambda: None)
+
+        def full(*_a, **_k):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        async def rename(job, new):
+            app.state["restic_jobs"] = [job]
+            app._regenerate_job("restic", job)
+            app._rename_job("restic", job)
+            await pilot.pause(0.3)
+            app.screen.dismiss({"new": new})
+            await pilot.pause(0.4)
+        with monkeypatch.context() as m:
+            m.setattr(bm, "install_check", full)
+            job = _rj("r8late", tmp_path, check={"enabled": True})
+            await rename(job, "r8late2")
+        assert job["name"] == "r8late2" and said[-1][0] is False and "No space left" in said[-1][1]
+        assert any(j["name"] == "r8late2" for j in bm.load_state()["restic_jobs"])
+
+        def half(state, kind, job, new):
+            bm.backup_script_path(kind, job["name"]).unlink()
+            full()
+        with monkeypatch.context() as m:
+            m.setattr(bm, "rename_backup_job", half)
+            await rename(_rj("r8half", tmp_path), "r8half2")
+        assert said[-1][0] is False and "runs as before" not in said[-1][1] and "doesn't run now" in said[-1][1]
 
 
 # ----- 13: the week the clocks change -----

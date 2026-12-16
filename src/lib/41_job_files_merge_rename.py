@@ -428,7 +428,9 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
                 if others or not re.match(r"(\.pass|--|-\d|-[a-z]+-)", rest):
                     notes.append(f"password file kept as it is: {p}" + (" (another job uses it too)" if others else ""))
                     continue
-                if not np.exists():
+                if any(c == (p, np) for c in copies.values()):
+                    copies[pf] = (p, np)       # (the same file, written another way: ~/… and /home/…)
+                elif not np.exists():
                     # (copied, not moved: cut off before the settings were saved, they named a file that was gone — and
                     # saving the job again then made up a NEW password)
                     copies[pf] = (p, np)
@@ -460,7 +462,7 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     for t in targets:            # (a file shared by several destinations: the new one for each)
         if t.get("password_file") in copies:
             t["password_file"] = str(copies[t["password_file"]][1])
-    gone = [p for p, _np in copies.values()]
+    gone = list(dict.fromkeys(p for p, _np in copies.values()))
     job["name"] = new
     new_stem = job_stem(kind, job)
     # hooks (pre-backup steps, limits, unlock flags…), logs, Kopia's per-repository configs

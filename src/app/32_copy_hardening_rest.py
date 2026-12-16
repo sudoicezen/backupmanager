@@ -933,9 +933,12 @@
     def _pick_row_then_press(self, pid: str, b: Button) -> None:
         t = self.screen_stack[0].query_one(f"#{pid}").query_one(DataTable)
 
-        def names() -> list[str]:      # (each row by its first cell with a word in it: before that only a ✅ / ⚠️, which can change)
+        def names() -> list[str]:
+            """Each row by its first cell with a letter in it (before that: a ✅ / ⚠️, which can change, or its number in the list),
+            and by the whole row where several have the same one (a tunnel's devices)."""
             rows = [[str(c) for c in t.get_row_at(i)] for i in range(t.row_count)]
-            return [next((c for c in r if re.search(r"\w", c)), "") for r in rows]
+            short = [next((c for c in r if re.search(r"[^\W\d_]", c)), "") for r in rows]
+            return [n if n and short.count(n) == 1 else " · ".join(r) for n, r in zip(short, rows)]
         before = names()
         items = []
         for i in range(t.row_count):

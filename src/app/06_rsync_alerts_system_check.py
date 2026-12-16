@@ -151,13 +151,12 @@
                        d.rstrip("/") + "/"]
                 print(f">>> {shlex.join(cmd)}\n", flush=True)
                 try:
-                    subprocess.run(cmd)
+                    if subprocess.run(cmd).returncode in (20, 130, -signal.SIGINT):     # (Ctrl+C: not the next destination either)
+                        print("\n⏹ Stopped.")
+                        break
                 except OSError as e:
                     print(f"!!! {e}")
-            try:
-                input("\nPress Enter to return to backupmanager… ")
-            except EOFError:
-                pass
+            self._wait_enter()
 
     def _handle_rsync_button(self, bid: str) -> bool:
         if not bid.startswith("btn-rs-"):
@@ -269,6 +268,9 @@
             if bid == "btn-osa-test" and not to:
                 self.set_status("Nowhere to send it yet: set up a Discord webhook, ntfy, Gotify or email under 🔔 Notifications first.")
                 return True
+            # (on / off and how often only count with 💾 Save, which sets the timer: "on" was saved here and nothing ever ran)
+            kept = os_alerts_settings(self.state)
+            cfg.update(enabled=kept["enabled"], interval=kept["interval"])
             self.state["os_alerts"] = cfg
             save_state(self.state)
             write_os_alerts_script(self.state)

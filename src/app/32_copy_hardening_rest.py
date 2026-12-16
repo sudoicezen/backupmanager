@@ -932,6 +932,14 @@
 
     def _pick_row_then_press(self, pid: str, b: Button) -> None:
         t = self.screen_stack[0].query_one(f"#{pid}").query_one(DataTable)
+
+        def names() -> list[str]:
+            """Each row by its first cell with a letter in it (before that: a ✅ / ⚠️, which can change, or its number in the list),
+            and by the whole row where several have the same one (a tunnel's devices)."""
+            rows = [[str(c) for c in t.get_row_at(i)] for i in range(t.row_count)]
+            short = [next((c for c in r if re.search(r"[^\W\d_]", c)), "") for r in rows]
+            return [n if n and short.count(n) == 1 else " · ".join(r) for n, r in zip(short, rows)]
+        before = names()
         items = []
         for i in range(t.row_count):
             try:
@@ -945,10 +953,13 @@
         def picked(v: str | None) -> None:
             if v is None:
                 return
-            try:
-                t.move_cursor(row=int(v))
-            except Exception:
+            # (the list can change under the open menu: the row that was picked is looked up by its name)
+            want, now = before[int(v)], names()
+            at = int(v) if now[int(v):int(v) + 1] == [want] else now.index(want) if now.count(want) == 1 else None
+            if at is None:
+                self._result("≡ Menu", False, f"The list changed while this menu was open, so nothing was done. Pick {want} again.")
                 return
+            t.move_cursor(row=at)
             b.post_message(Button.Pressed(b))
 
         self.push_screen(ActionMenuModal(items, None, f"{label} — which one?"), picked)
@@ -1081,7 +1092,7 @@
             if bid.startswith("__grp:"):
                 g = bid[6:]
                 self.push_screen(ActionMenuModal(subs.get(g, []), None,
-                                                 f"{title} › {self.ROW_SUBMENUS.get(g, '').rstrip(' ›')}"), chosen)
+                                                 f"{title} › {self.ROW_SUBMENUS.get(g, '').rstrip(' ›')}"), same_row)
                 return
             if bid == "__copyrow__":
                 self._copy_text_with_feedback(row_text, "selected table row")
@@ -1177,7 +1188,8 @@
 
     def _cursor_job(self, table_id: str) -> str | None:
         """The name in the cursor's row, for the tables of jobs (others: None)."""
-        if table_id not in ("restic-table", "borg-table", "kopia-table", "tar-table", "syncs-table", "br-table"):
+        if table_id not in ("restic-table", "borg-table", "kopia-table", "tar-table", "syncs-table", "br-table",
+                            "active-jobs-table"):      # (the last one: by its PID)
             return None
         with contextlib.suppress(Exception):
             t = self.query_one(f"#{table_id}", DataTable)
@@ -2126,17 +2138,34 @@
             except OSError as e:
                 self.set_status(f"Error: can't use {new_dir}: {e.strerror or e}")
                 return True
+            new.update(auto_fix_stale_mounts=self.query_one("#cfg-autofix-mounts", Checkbox).value,
+                       sync_scripts_dir=new_dir if Path(new_dir) != SCRIPTS_DIR else "")
+            was = {k: self.state[k] for k in new if k in self.state}
             self.state.update(new)
-            self.state["auto_fix_stale_mounts"] = self.query_one("#cfg-autofix-mounts", Checkbox).value
-            self.state["sync_scripts_dir"] = new_dir if Path(new_dir) != SCRIPTS_DIR else ""
-            save_state(self.state)
+            try:
+                save_state(self.state)
+            except OSError as e:      # (a full disk)
+                for k in new:
+                    self.state.pop(k, None)
+                self.state.update(was)
+                self.set_status(f"❌ Nothing was saved: the settings file can't be written ({e.strerror or e}).")
+                return True
 
+            errs: list[str] = []
             for rj in self.state.get("restic_jobs", []):
-                generate_restic_backup_files(rj, self.state)
+                try:
+                    ok, msg = generate_restic_backup_files(rj, self.state)
+                except OSError as e:
+                    ok, msg = False, f"its files couldn't be written: {e.strerror or e}"
+                if not ok:
+                    errs.append(f"{rj['name']}: {msg}")
             jobs = list(self.state.get("syncs", []))
-            if any(j.get("trigger") == "cron-root" for j in jobs) and not self._prime_sudo():
+            root = [j for j in jobs if j.get("trigger") == "cron-root"]
+            if root and not self._prime_sudo():
                 jobs = [j for j in jobs if j.get("trigger") != "cron-root"]
-            self._apply_sync_jobs_worker([(j, dict(j)) for j in jobs], "Settings saved; regenerated")
+                errs += [f"{j.get('label') or j['id']}: not written (root runs it, and sudo wasn't allowed) — it runs with the "
+                         "old settings until you save again with sudo" for j in root]
+            self._apply_sync_jobs_worker([(j, dict(j)) for j in jobs], "Settings saved; regenerated", errs)
         else:
             return False
         return True

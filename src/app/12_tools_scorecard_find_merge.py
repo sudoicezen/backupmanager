@@ -29,9 +29,10 @@
         if not items:
             t.add_row("", "", "Nothing runs by itself yet", "", "", "", "")
         lines = []
-        for day in range(7):
-            d0 = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)) + day * 86400
-            todays = sorted(((r, i) for i in items for r in i["runs"] if d0 <= r < d0 + 86400), key=lambda x: x[0])
+        y, mon, today = time.localtime()[:3]
+        starts = [time.mktime((y, mon, today + n, 0, 0, 0, 0, 0, -1)) for n in range(8)]   # (a day can be 23 or 25 hours long)
+        for d0, d1 in zip(starts, starts[1:]):
+            todays = sorted(((r, i) for i in items for r in i["runs"] if d0 <= r < d1), key=lambda x: x[0])
             lines.append(time.strftime("%A %d %B", time.localtime(d0)) + ("" if todays else " — nothing scheduled"))
             for r, i in todays:
                 end = r + i["minutes"] * 60
@@ -277,10 +278,24 @@
                           "from here. Pruning no longer frees space (prune from a trusted machine instead).",
                           "Make Append-only", go, "warning")
 
+    @staticmethod
+    def _borg_serve_path(repo: str) -> str:
+        """The folder of a repository over SSH as `borg serve` on the server has to be given it, ready for a shell.
+        Borg's /./x and /~/x mean "x in the home folder", where the server's command starts; serve doesn't know them."""
+        m = re.match(r"^ssh://[^/]+(/.*)$" if repo.startswith("ssh://") else r"^(?:[^@/]+@)?(?:\[[^\]]+\]|[^:/]+):(.+)$", repo, re.S)
+        path = m.group(1) if m else "/path/to/repo"
+        home = re.match(r"^/?~([A-Za-z0-9._-]+)(?=/|$)", path)
+        if home:                                  # (another user's home: the server's shell fills in an unquoted ~name)
+            rest = path[home.end():]
+            return f"~{home.group(1)}" + ("/" + shlex.quote(rest.strip("/")) if rest.strip("/") else "")
+        rel = re.match(r"^(?:/?~|/\.)(?:/+|$)", path)
+        if rel:
+            path = path[rel.end():] or "."
+        return shlex.quote("./" + path if path.startswith("-") else path)
+
     def _borg_ssh_line(self, r: dict) -> None:
-        repo = r["repo"]
-        m = re.match(r"^(?:ssh://)?([^@/]+@)?([^:/]+)(?::\d+)?[:/](.*)$", repo)
-        path = ("/" + m.group(3).lstrip("/")) if m and repo.startswith("ssh://") else (m.group(3) if m else "/path/to/repo")
+        # (in authorized_keys a " inside the command is written \")
+        path = self._borg_serve_path(r["repo"]).replace('"', '\\"')
         line = (f'command="borg serve --append-only --restrict-to-path {path}",restrict '
                 "ssh-ed25519 AAAA…your-backup-key… backup-key")
         self._show_text("📋 Force append-only on the server", "Put this line (with this computer's public key) in "
@@ -303,24 +318,33 @@
         self.call_after_refresh(press)
 
     # ----- 🔎 Find a File in Any Backup -----
-    def _ff_jobs(self, which: str) -> list[dict]:
-        """Search contexts for every backup job (restic, Backrest, Borg, Kopia, tar)."""
+    def _ff_jobs(self, which: str, left: list[str]) -> list[dict]:
+        """Search contexts for every backup job (restic, Backrest, Borg, Kopia, tar), each of its destinations. left: gets a
+        line for each one that can't be searched, and why — "nothing found" mustn't be said about those."""
         out = []
+
+        def add(what: str, make) -> None:
+            try:
+                out.append(make())
+            except Exception as e:  # noqa: BLE001 — one job's trouble never stops the search in the others
+                left.append(f"{what}: {e}")
         if which in ("all", "restic"):
             for j in self.state.get("restic_jobs", []):
-                for i in range(1, len(restic_repos(j)) + 1):
-                    out.append({**self._restic_ctx_for_job(j, i), "kind": "restic"})
+                for i, r in enumerate(restic_repos(j), 1):
+                    add(f"{j['name']} → {_no_login(r['repo'])}", lambda j=j, i=i: {**self._restic_ctx_for_job(j, i), "kind": "restic"})
             for j in self.state.get("backrest_jobs", []):
                 for d in br_dests(j):      # a merged plan: every destination
-                    out.append({**self._restic_ctx_for_br({**j, **d, "maps": d.get("maps") or j.get("maps") or []}),
-                                "kind": "restic"})
+                    add(f"{j.get('plan_id') or j['name']} → {_no_login(d['uri'])}", lambda j=j, d=d: {
+                        **self._restic_ctx_for_br({**j, **d, "maps": d.get("maps") or j.get("maps") or []}), "kind": "restic"})
         for j in self.state.get("backup_jobs", []):
             eng = j.get("engine", "borg")
-            if which in ("all", eng) and shutil.which(eng if eng != "tar" else "tar"):
-                try:
-                    out.append(self._engine_ctx(eng, j))
-                except Exception:  # noqa: BLE001
-                    continue
+            if which not in ("all", eng):
+                continue
+            if not shutil.which(eng):
+                left.append(f"{j['name']} ({eng}): {eng} isn't installed here, so its backups can't be read")
+                continue
+            for i, r in enumerate(restic_repos(j), 1):
+                add(f"{j['name']} ({eng}) → {_no_login(r['repo'])}", lambda eng=eng, j=j, i=i: self._engine_ctx(eng, j, i))
         return out
 
     def _ff_search_ask(self) -> None:
@@ -350,25 +374,30 @@
             if not v:
                 return
             self._ff_last = {"pat": v["pat"].strip(), "icase": bool(v["icase"]), "which": v["which"], "n": int(v["n"])}
-            ctxs = [] if v["which"] == "fs" else self._ff_jobs(v["which"])
+            left: list[str] = []
+            ctxs = [] if v["which"] == "fs" else self._ff_jobs(v["which"], left)
             if any(c.get("sudo") for c in ctxs) and not self._prime_sudo():
+                left += [f"{c.get('label', c.get('name'))}: only root can read it, and sudo wasn't allowed" for c in ctxs if c.get("sudo")]
                 ctxs = [c for c in ctxs if not c.get("sudo")]
+            if getattr(self, "_ff_cancel", None) is not None:
+                self._ff_cancel.set()     # (a search still going on stops: its results took the place of the new one's)
             self._ff_cancel = threading.Event()
             self._ff_rows, self._ff_filter = [], ""
             self._ff_show()
-            self._ff_worker(ctxs, dict(self._ff_last), v["which"] in ("all", "fs"))
+            self._ff_worker(ctxs, dict(self._ff_last), v["which"] in ("all", "fs"), self._ff_cancel, left)
         self.push_screen(FormModal("🔎 Find a file in any backup", fields, "Search", "primary", validate), go)
 
     @work(thread=True, exclusive=True, group="findfile")
-    def _ff_worker(self, ctxs: list[dict], q: dict, fs: bool) -> None:
-        rows, errs = [], []
-        cancel = self._ff_cancel
+    def _ff_worker(self, ctxs: list[dict], q: dict, fs: bool, cancel: threading.Event, left: list[str]) -> None:
+        rows, errs = [], list(left)
+
+        def show(fn, *a) -> None:       # (only while this is still the search on the page)
+            self.call_from_thread(lambda: fn(*a) if self._ff_cancel is cancel else None)
         total = len(ctxs) + (1 if fs else 0)
         for i, ctx in enumerate(ctxs, 1):
             if cancel.is_set():
                 break
-            self.call_from_thread(self._ff_status, f"🔎 {i}/{total}: {ctx.get('label', ctx.get('name'))}… "
-                                                   f"({len(rows)} found so far)")
+            show(self._ff_status, f"🔎 {i}/{total}: {ctx.get('label', ctx.get('name'))}… ({len(rows)} found so far)")
             try:
                 found, err = search_backup(ctx, q["pat"], q["icase"], q["n"], cancel)
             except Exception as e:  # noqa: BLE001
@@ -376,15 +405,15 @@
             rows += [(ctx, m) for m in found]
             if err:
                 errs.append(f"{ctx.get('label', ctx.get('name'))}: {err}")
-            self.call_from_thread(self._ff_set_rows, list(rows))
+            show(self._ff_set_rows, list(rows))
         if fs and not cancel.is_set():
-            self.call_from_thread(self._ff_status, f"🔎 {total}/{total}: ZFS / Btrfs snapshots…")
+            show(self._ff_status, f"🔎 {total}/{total}: ZFS / Btrfs snapshots…")
             try:
                 rows += [({"kind": "fs", "label": m["snap"]["short_id"], "name": "snapshot"}, m)
                          for m in search_fs_snapshots(q["pat"], q["icase"], cancel, deadline=time.time() + 300)]
             except Exception as e:  # noqa: BLE001
                 errs.append(f"snapshots: {e}")
-        self.call_from_thread(self._ff_done, rows, errs, cancel.is_set())
+        show(self._ff_done, rows, errs, cancel.is_set())
 
     def _ff_status(self, text: str) -> None:
         try:
@@ -402,9 +431,12 @@
         files = len({m["path"] for _c, m in rows})
         self._ff_status((f"⏹ Stopped. " if stopped else "") +
                         (f"Found {files} file(s) / folder(s) in {len(rows)} version(s). Enter on one to restore it "
-                         "or see its other versions." if rows else "Nothing found — try fewer letters (part of the "
+                         "or see its other versions." if rows else
+                         f"⚠️ {len(errs)} place(s) couldn't be searched, or not to the end — the file may be in one of them. "
+                         "Nothing found in the rest." if errs else "Nothing found — try fewer letters (part of the "
                          "name is enough), or browse a backup by date: Enter on the job › 📸 Snapshots.") +
-                        (f"  ⚠️ {len(errs)} job(s) couldn't be searched (Enter on a result › 🔍 Problems)." if errs else ""))
+                        (f"  ⚠️ {len(errs)} place(s) couldn't be searched, or not to the end (Enter on a result › 🔍 Problems)."
+                         if errs and rows else ""))
         self._ff_errs = errs
         if errs and not rows:
             self._show_text("🔎 Couldn't search everywhere", "\n".join(errs))
@@ -466,22 +498,37 @@
             {"kind": "input", "browse": "folder", "id": "target", "label": "Folder:", "value": str(HOME / f"restore-snapshot-{stamp}")},
         ]
 
+        def validate(v: dict) -> str | None:
+            if v["where"] == "folder" and not os.path.isabs(os.path.expanduser(v["target"].strip())):
+                return "Type the folder as a full path (starting with / or ~)."
+            return None
+
         def go(v: dict | None) -> None:
             if not v:
                 return
             dest = m["path"] if v["where"] == "original" else \
                 os.path.join(os.path.expanduser(v["target"].strip()), os.path.basename(m["path"].rstrip("/")))
 
-            def copy() -> None:
-                os.makedirs(os.path.dirname(dest), exist_ok=True) if v["where"] != "original" else None
-                cmd = ["cp", "-a", "--", m["src"], dest] if m["type"] != "dir" else \
-                    ["cp", "-a", "-T", "--", m["src"], dest]
-                rc, out = _run_quiet(cmd, timeout=3600)
-                if rc != 0 and ("denied" in out.lower() or "not permitted" in out.lower()) and self._prime_sudo():
-                    rc, out = _run_quiet(["sudo", "-n"] + cmd, timeout=3600)
-                log_activity("Restore", f"Restored {m['path']} from {m['snap']['short_id']}" + ("" if rc == 0 else
-                                                                                               " (failed)"), dest)
-                self._result("↩ Restore", rc == 0, f"Copied to {dest}." if rc == 0 else out.strip()[-400:])
+            def work(root: bool) -> tuple[int, str]:
+                sudo = ["sudo", "-n"] if root else []
+                if v["where"] != "original":      # (with mkdir, as root when needed: a folder you can't write in ended the app)
+                    rc, out = _run_quiet(sudo + ["mkdir", "-p", "--", os.path.dirname(dest)], timeout=60)
+                    if rc != 0:
+                        return rc, out
+                return _run_quiet(sudo + (["cp", "-a", "--", m["src"], dest] if m["type"] != "dir" else
+                                          ["cp", "-a", "-T", "--", m["src"], dest]), timeout=3600)
+
+            def copy(root: bool = False) -> None:
+                def done(res: tuple[int, str]) -> None:
+                    rc, out = res
+                    if rc != 0 and not root and ("denied" in out.lower() or "not permitted" in out.lower()) and self._prime_sudo():
+                        copy(True)
+                        return
+                    log_activity("Restore", f"Restored {m['path']} from {m['snap']['short_id']}" + ("" if rc == 0 else
+                                                                                                   " (failed)"), dest)
+                    self.set_status("✅ Restored." if rc == 0 else "❌ The restore didn't go through.")
+                    self._result("↩ Restore", rc == 0, f"Copied to {dest}." if rc == 0 else out.strip()[-400:])
+                self._in_background(lambda: work(root), done, f"⏳ Copying {m['path']} back…")
             if os.path.lexists(dest):
                 self._confirm("Replace what's there now?",
                               f"{dest} already exists. The copy from the snapshot replaces it"
@@ -489,7 +536,7 @@
                               "Replace", copy, footer="Snapshots aren't changed, so you can restore again later.")
             else:
                 copy()
-        self.push_screen(FormModal("↩ Restore from a snapshot", fields, "Restore", "success"), go)
+        self.push_screen(FormModal("↩ Restore from a snapshot", fields, "Restore", "success", validate), go)
 
     # ----- 🧹 Exclude Advisor -----
     def _ex_jobs(self) -> list[tuple[str, dict]]:
@@ -508,6 +555,9 @@
         for i, (kind, job) in enumerate(jobs, 1):
             if self._ex_cancel.is_set():
                 break
+            job = current_job(self.state, kind, job)     # (as it is now: it may have been saved anew, or removed)
+            if job is None:
+                continue
             self.call_from_thread(self._ex_status, f"🔍 {i}/{len(jobs)}: looking through {kind} job "
                                                    f"'{job['name']}' (up to a minute)…")
             try:
@@ -577,11 +627,16 @@
         def go(chosen: list[str] | None) -> None:
             if not chosen:
                 return
+            # (a save that ended meanwhile put a new object in the list: the excludes went into the old one, and its script back)
+            now = current_job(self.state, kind, job)
+            if now is None:
+                self._result("🧹 Exclude", False, f"The job '{job['name']}' isn't there any more, so nothing was done.")
+                return
             pats = [res["items"][int(c)]["pattern"] for c in chosen]
-            cur = excl_list(job.get("excludes") or "")
-            job["excludes"] = excl_text(cur + [p for p in pats if p not in cur])
+            cur = excl_list(now.get("excludes") or "")
+            now["excludes"] = excl_text(cur + [p for p in pats if p not in cur])
             save_state(self.state)
-            ok, msg = self._regenerate_job(kind, job)
+            ok, msg = self._regenerate_job(kind, now)
             saved = sum(res["items"][int(c)]["size"] for c in chosen)
             res["items"] = [x for i, x in enumerate(res["items"]) if str(i) not in chosen]
             self._ex_show()
@@ -862,6 +917,12 @@
         remote = plain_cloud_remote(dests[0])
 
         def switch(crypt: str) -> None:
+            nonlocal job
+            now = current_job(self.state, "sync", job)      # (saved anew or removed while this window was open)
+            if now is None:
+                self._result("🔐 Encrypted", False, "That job isn't there any more, so nothing was done.")
+                return
+            job = now
             old = json.loads(json.dumps(job))
             set_sync_dests(job, [crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
                                  for d in sync_dests(job)])
@@ -898,8 +959,16 @@
         remote = plain_cloud_remote(repo)
         if not remote or (kind == "tar" and job.get("encrypt")) or kind not in ("restic", "tar"):
             return
+        if kind == "restic" and job.get("import_existing"):
+            return      # (its backups are there already: an empty encrypted folder isn't that repository — every run failed)
 
         def switch(crypt: str) -> None:
+            nonlocal job
+            now = current_job(self.state, kind, job)      # (saved anew or removed while this window was open)
+            if now is None or now.get("repo") != repo:
+                self._result("🔐 Encrypted", False, "That job was changed or removed meanwhile, so nothing was done.")
+                return
+            job = now
             job["repo"] = crypt_switch_spec(repo, crypt)
             save_state(self.state)
             ok, msg = self._regenerate_job(kind, job)
@@ -1137,7 +1206,7 @@
         if timer_only:
             ok, msg = True, ("⚠️ its timer couldn't be switched on (" + msg.split("failed:", 1)[-1].strip()[:120] +
                              ") — turn it on from the job's row (Toggle Timer) or with "
-                             f"systemctl --user enable --now {'restic-backup-' + keep['name'] if kind == 'restic' else 'its'}.timer")
+                             f"systemctl --user enable --now {job_stem(kind, keep)}.timer")
         if not ok:
             keep.clear()
             keep.update(before)

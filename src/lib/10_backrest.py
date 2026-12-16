@@ -169,25 +169,54 @@ def br_real_path(path: str, maps: list[dict]) -> str | None:
     return map_to_host(path, [{"container": m["snap"], "host": m["host"]} for m in maps or []])
 
 
-def br_expand(path: str, maps: list[dict]) -> list[str]:
+def br_under(p: str, top: str) -> bool:
+    """Is p this folder, or inside it?"""
+    return p == top or p.startswith(top.rstrip("/") + "/")
+
+
+def br_map_order(maps: list[dict]) -> list[dict]:
+    """A destination's mappings in the order they're mounted: a folder before the ones mounted inside it (the other
+    way round the outer one covers the inner, which was then backed up as an empty folder) — else as saved."""
+    out: list[dict] = []
+    for m in maps or []:
+        snap = m["snap"].rstrip("/") or "/"
+        outer = [x for x in maps if br_under(snap, x["snap"].rstrip("/") or "/")]
+        for x in sorted(outer, key=lambda x: len(x["snap"].rstrip("/"))):
+            if x not in out:
+                out.append(x)
+    return out
+
+
+def br_expand(path: str, maps: list[dict], excludes: list[str] | None = None) -> list[str]:
     """A plan folder → the folders on this computer it really is. A folder that is itself only a parent of mapped
     folders (plan backs up /immich, the container has /immich/core and /immich/upload mounted from two different
-    places) becomes those mapped folders."""
-    r = br_real_path(path, maps)
-    if r:
-        return [r]
+    places) becomes those mapped folders; one with another folder mounted inside it (/userdata from one disk,
+    /userdata/photos from another) is both. No mappings at all: Backrest ran on this computer, the path is the real
+    one. [] = known only inside the container. excludes: a folder mounted inside that the plan leaves out isn't added."""
+    if not maps:
+        return [path]
     p = path.rstrip("/") or "/"
-    kids = sorted({m["snap"].rstrip("/") for m in maps or []
-                   if p == "/" or m["snap"].rstrip("/").startswith(p + "/")})
-    tops = [k for k in kids if not any(k != o and k.startswith(o + "/") for o in kids)]   # nested maps: the outer
-    return [br_real_path(k, maps) or k for k in tops]
+    r = br_real_path(path, maps)
+    inner = [(m["snap"].rstrip("/") or "/", m["host"].rstrip("/") or "/") for m in maps
+             if (m["snap"].rstrip("/") or "/") != p and br_under(m["snap"].rstrip("/"), p)]
+    inner.sort(key=lambda x: (x[0].count("/"), x[0]))
+    out = [r] if r else []
+    for snap, host in inner:
+        top = not r and not any(o != snap and br_under(snap, o) for o, _h in inner)
+        names = snap[len(p.rstrip("/")):].strip("/").split("/")
+        left_out = any(br_under(snap, (e if e.startswith("/") else br_rel_abs(e)).rstrip("/") or "/") if "/" in e else
+                       any(fnmatch.fnmatchcase(n, e) for n in names) for e in excludes or [] if e)
+        if any(br_under(host, o) for o in out) or (left_out and not top):
+            continue      # (read along with a folder already listed — root never reads one folder inside another)
+        out = [o for o in out if not br_under(o, host)] + [host]
+    return out
 
 
 def br_live_paths(job: dict) -> list[str]:
     """The folders a migrated plan really backs up, as paths on this computer."""
     out: list[str] = []
     for p in job.get("paths") or []:
-        for r in br_expand(p, job.get("maps", [])) or [p]:
+        for r in br_expand(p, job.get("maps", []), job.get("excludes")) or [p]:
             if r not in out:
                 out.append(r)
     return out
@@ -279,16 +308,20 @@ def br_script(job: dict) -> str:
             # opened — a folder of yours swapped for a link to /root or /etc shows up here — and mounts THAT, so nothing
             # can be swapped between the check and the mount)
             places = br_places({"maps": d.get("maps") or []}, single=True)
-            inner_cases.append(f"      {i})\n" + "\n".join(
+            # (every folder is opened before the first one is mounted: a mount can cover the place another one is read from
+            # — /srv/pool shown at /data, and this computer's own /data/photos at /data/photos)
+            order = [(7 + n if n < 3 else 17 + n, m) for n, m in enumerate(br_map_order(d.get("maps") or []))]
+            inner_cases.append(f"      {i})\n" + "\n".join([
                 # (REAL/. — a directory and nothing else: a planted pipe or device can't hang or poke the root job)
-                f"        exec 7<{q(places[m['host']] + '/.')} || {{ echo \"REFUSED: {_bash_dq(m['host'])} isn't a folder there now - not backed up\"; exit 22; }}\n"
-                f"        [ \"$(readlink /proc/self/fd/7)\" = {q(places[m['host']])} ] || {{ echo \"REFUSED: "
-                f"{_bash_dq(m['host'])} now leads to $(readlink /proc/self/fd/7), not where it did when the plan was saved "
-                f"({_bash_dq(places[m['host']])}) - a folder swapped for a link? Not backed up.\"; exit 22; }}\n"
+                f"        exec {fd}<{q(places[m['host']] + '/.')} || {{ echo \"REFUSED: {_bash_dq(m['host'])} isn't a folder there now - not backed up\"; exit 22; }}\n"
+                f"        [ \"$(readlink /proc/self/fd/{fd})\" = {q(places[m['host']])} ] || {{ echo \"REFUSED: "
+                f"{_bash_dq(m['host'])} now leads to $(readlink /proc/self/fd/{fd}), not where it did when the plan was saved "
+                f"({_bash_dq(places[m['host']])}) - a folder swapped for a link? Not backed up.\"; exit 22; }}"
+                for fd, m in order] + [
                 # (-c: the opened folder itself is mounted — without it, mount turns it back into a path, looked up again)
-                f"        mount -c --rbind /proc/self/fd/7 {q(m['snap'])} || exit 21\n"
-                f"        exec 7<&-\n"
-                f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true" for m in d.get("maps") or []) +
+                f"        mount -c --rbind /proc/self/fd/{fd} {q(m['snap'])} || exit 21\n"
+                f"        exec {fd}<&-\n"
+                f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true" for fd, m in order]) +
                 " ;;")
             snapdirs += [m["snap"] for m in d.get("maps") or [] if m["snap"] not in snapdirs]
     mounts = ("    case \"${3:-0}\" in\n" + "\n".join(inner_cases) + "\n    esac") if inner_cases else ""
@@ -310,11 +343,15 @@ def br_script(job: dict) -> str:
         # (the folders the "emptied" check looks at, on this computer: a plan still on container paths too (round 7 —
         # imported plans had no check), but only when EVERY one of its folders maps to a real one — one known only
         # inside the container: no check (never a guess that holds thinning))
-        chk = br_live_paths(d) if d_real else (
-            [x for p in d.get("paths") or [] for x in (br_expand(p, d.get("maps") or []) or [p])]
-            if all(br_real_path(p, d.get("maps") or []) or br_expand(p, d.get("maps") or [])
-                   for p in d.get("paths") or []) else [])
-        chk = [x for x in chk if x.startswith("/")] if all(x.startswith("/") for x in chk) else []
+        # (a plan without mappings — Backrest ran on this computer — names the real folders themselves)
+        parts = [br_live_paths(d)] if d_real else [br_expand(p, d_maps, d.get("excludes")) for p in d.get("paths") or []]
+        known = [x for part in parts for x in part if x.startswith("/")]   # each is looked at by itself: away, or
+        #   empty now with files at an earlier run — whatever the plan's other folders are
+        chk = known if all(part and all(x.startswith("/") for x in part) for part in parts) else []
+        # (what root attaches for the real folders: the ones it reads — one inside another comes along with it)
+        places_d = {x: r for x, r in br_places(d, single=True).items() if x in known} if d_real else {}
+        saved = {x: r for x, r in places_d.items() if not any(
+            x != o and br_under(x, o) and r == o_r.rstrip("/") + x[len(o.rstrip("/")):] for o, o_r in places_d.items())}
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
         cases.append(f"""    {i}) export RESTIC_REPOSITORY={br_repo_bash(d)}
@@ -336,7 +373,8 @@ def br_script(job: dict) -> str:
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        EMPTYCHK=({' '.join(q(x) for x in dict.fromkeys(chk))})
-       SAVED=({' '.join(q(x + '::' + r) for x, r in (br_places(d, single=True).items() if d_real else []))})
+       KNOWN=({' '.join(q(x) for x in dict.fromkeys(known))})
+       SAVED=({' '.join(q(x + '::' + r) for x, r in saved.items())})
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   # (the real folders: each still where it was when the plan was saved — not a link to /root or /etc)
@@ -563,10 +601,10 @@ for D in $(seq 0 $((NDEST - 1))); do
     fi
     # (skipped, or not there at the place its container path stands for: the snapshot is made without it, and the old ones hold
     # its last good copy)
-    if [ "$REAL" != 1 ]; then for S in "${{EMPTYCHK[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
+    if [ "$REAL" != 1 ]; then for S in "${{KNOWN[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
     # (empty now, with files at an earlier run, while others still have theirs: a drive that isn't mounted looks just like that)
     HADNOTE=""
-    if [ "$SRC_EMPTY" != 1 ]; then for S in "${{EMPTYCHK[@]}}"; do
+    if [ "$SRC_EMPTY" != 1 ]; then for S in "${{KNOWN[@]}}"; do
         [ -d "$S" ] || continue
         HN="{BR_CACHE_DIR}/.had-files-{hashlib.sha256(str(job['name']).encode()).hexdigest()[:12]}-$(printf '%s' "$S" | md5sum | cut -c1-12)"
         if [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then : > "$HN" 2>/dev/null
@@ -622,7 +660,10 @@ if [ -z "$DRY" ] && [ $FAILED -lt $NDEST ]; then   # 📄 what wasn't backed up,
     fi
 fi
 rm -rf -- "$RESD"
-[ -n "$DRY" ] && exit 0
+if [ -n "$DRY" ]; then   # (a dry run sends no alert, but never ends well when a repository couldn't be opened)
+    [ $FAILED -gt 0 ] && {{ echo "!!! $FAILED of $NDEST destination(s) failed the dry run"; exit 1; }}
+    exit 0
+fi
 if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
     if [ "$NDEST" -gt 1 ]; then T="❌ Backup failed for $FAILED of $NDEST destinations"; else T="❌ Backup failed"; fi
@@ -819,7 +860,7 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
 
 # what a Backrest plan's flags / environment may not carry into a root job: options that run a program or read a file
 # of yours (your settings file is yours — anything running as you could put them there, and root would follow)
-BR_FLAG_DENY_RE = re.compile(r"(\.(program|command|args)\b|--password-command)", re.I)
+BR_FLAG_DENY_RE = re.compile(r"(\.(program|command|args)\b|--password-command|--stdin-from-command)", re.I)
 # options that read a file: fine from a place of root's (/etc, /srv…), not from a home folder
 BR_FILE_FLAG_RE = re.compile(r"^--?(files-from[a-z-]*|exclude-file|iexclude-file|password-file|repository-file|"
                              r"tls-client-cert|cacert)(=|$)|^-(p)(=|$)", re.I)
@@ -830,7 +871,7 @@ BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPT
 # The plan script's own variables (its restic options, where it appends its report…): a plan's saved settings never
 # set them — left out of root's copy of those settings, with a note. Never a refusal: a plan imported by an old
 # release with such a name must keep being written (review of 2026-12-15).
-BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|KEEP|LOG|"
+BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|KEEP|KNOWN|LOG|"
                             r"MAXUNUSED|NDEST|NETX|OFF|ON|PATHS|PLAN|PRC|PRUNE_WEEKLY|RC|REAL|RES|RESD|RES_RC|RUN_LOG|"
                             r"SAVED|SNAP|TAGS|UNREAD|VIEWRUN|WARNED|WHERE)$")
 
@@ -986,6 +1027,9 @@ WantedBy=timers.target
         ok, err = _sudo_install_file(content, dest, mode)
         if not ok:
             return False, f"Could not install {dest}: {err}"
+    if not timer:   # (stopped before its file goes: systemd keeps a running timer in memory, on its old schedule)
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
     if timer and job.get("timer_enabled", True):
         res = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True,
@@ -995,8 +1039,6 @@ WantedBy=timers.target
         return True, f"Installed {base} (schedule {timer})."
     if timer:   # timer switched off on purpose: make sure it really is
         subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
-    if not timer:
-        subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
     return True, f"Installed {base}" + (" (manual runs only)." if not timer else " (timer off).")
 
 
@@ -1756,10 +1798,15 @@ def _trash_restore_stack(m: dict, state: dict) -> tuple[bool, list[str]]:
     return True, notes
 
 
-def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
+def trash_restore(m: dict, state: dict, places_ok: bool = False) -> tuple[bool, list[str]]:
     """Put a deleted job back: its files (with sudo for root-owned ones), its settings, and its timers / services
-    as they were (enabled ones are enabled again). Sync jobs are re-installed from their settings."""
+    as they were (enabled ones are enabled again). Sync jobs are re-installed from their settings. places_ok: you were
+    shown where a plan's folders lead and said yes (never taken from the deleted copy itself)."""
     kind, entry = m["kind"], m["entry"]
+    if kind == "br":
+        entry.pop("_places_ok", None)
+        if places_ok:
+            entry["_places_ok"] = True
     lst_key = TRASH_KINDS[kind][0]
     key = _trash_key(kind, entry)
     if kind == "stack":
@@ -1779,6 +1826,12 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
                 other = j2.get("plan_id") or j2["name"]
                 return False, [f"'{other}' already backs up to {sorted(both)[0]} (it was probably merged into it). "
                                f"To make it a job of its own again, use ✂️ Split on '{other}' instead."]
+    if kind == "br":   # (root's files go by name, also those of a plan merged into another one)
+        both = {d.get("name") for d in br_dests(entry)} & {d.get("name") for j in state.get(lst_key, []) for d in br_dests(j)}
+        if both:
+            return False, [f"The name '{sorted(map(str, both))[0]}' is used by a plan that's merged into another one now, and "
+                           "both would use the same password file. ✂️ Split that one off and remove it first, or "
+                           "import this plan again (🔁 Migrate from Backrest)."]
     notes = []
     # root's files are never copied back: the deleted job's folder is yours (anything running as you could change a
     # stored script, its mode or where it goes — a Backrest plan's .env is even read by root's script), so they're

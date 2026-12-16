@@ -181,7 +181,9 @@
 
     def _br_last_log(self, job: dict) -> Path | None:
         try:
-            logs = sorted(BR_LOG_DIR.glob(f"{br_unit_base(job)}-*.log"))
+            # (only its own: "media" showed the newest run of "media-photos")
+            base = br_unit_base(job)
+            logs = sorted(p for p in BR_LOG_DIR.glob(f"{base}-*.log") if job_log_name_ok(base, p.name))
         except OSError:
             return None
         return logs[-1] if logs else None

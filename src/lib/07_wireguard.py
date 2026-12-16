@@ -253,14 +253,19 @@ def wg_nat_rules(t: dict) -> tuple[list[str], list[str]]:
     return up, down
 
 
-def wg_device_ips(allowed: str) -> str:
+def wg_device_ips(t: dict, allowed: str) -> str:
     """One device's addresses as written to a config. An IPv6 device got "/32" (its whole network: the last device added took
-    everyone's traffic) from earlier versions — a real /32 network never has a host part, so that one is put right."""
-    out = []
+    everyone's traffic) from earlier versions: put right where it's an address of the tunnel itself. A /32 network behind a
+    device stays, also when it was typed with a host part (2001:db8::1/32)."""
+    out, own = [], []
+    for a in str(t.get("address", "")).split(","):
+        with contextlib.suppress(ValueError):
+            own.append(ipaddress.ip_interface(a.strip()).network)
     for a in (x.strip() for x in allowed.split(",")):
         with contextlib.suppress(ValueError):
             i = ipaddress.ip_interface(a)
-            if i.version == 6 and i.network.prefixlen == 32 and i.ip != i.network.network_address:
+            if i.version == 6 and i.network.prefixlen == 32 and i.ip != i.network.network_address and \
+                    any(i.ip in n for n in own):
                 a = f"{i.ip}/128"
         out.append(a)
     return ", ".join(out)
@@ -297,7 +302,7 @@ def wg_render_conf(t: dict) -> str:
     for pr in t.get("peers", []):
         lines += ["", f"# {pr.get('name', 'peer')}", "[Peer]", f"PublicKey = {pr['public_key']}"]
         if pr.get("allowed_ips"):
-            lines.append(f"AllowedIPs = {wg_device_ips(pr['allowed_ips']) if t.get('role') == 'server' else pr['allowed_ips']}")
+            lines.append(f"AllowedIPs = {wg_device_ips(t, pr['allowed_ips']) if t.get('role') == 'server' else pr['allowed_ips']}")
         if pr.get("endpoint"):
             lines.append(f"Endpoint = {pr['endpoint']}")
         if pr.get("keepalive"):
@@ -407,6 +412,12 @@ def wg_join(have: str, more: str) -> str:
     return ", ".join(x.strip() for x in f"{have},{more}".split(",") if x.strip())
 
 
+def wg_left_out(line: str) -> str:
+    """A line that isn't taken over, as shown on the screen: never a key that stands in the wrong place."""
+    k = line.split("=", 1)[0].strip()
+    return f"{k} = (a key, not shown)" if k.lower().endswith("key") else line[:90]
+
+
 def parse_wg_conf(text: str) -> tuple[dict, str]:
     """A wg-quick config (e.g. from a VPN provider) → interface dict + peers, plus the private key.
     iface["left_out"]: the lines that aren't taken over — to be said (a provider's kill switch is in PostUp)."""
@@ -436,7 +447,7 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
             elif k == "mtu":
                 iface[k] = v
             elif not (k == "saveconfig" and v.lower() != "true") and not (k == "table" and v.lower() == "auto"):
-                iface["left_out"].append(line[:90])
+                iface["left_out"].append(wg_left_out(line))
         else:
             if k == "publickey":
                 cur["public_key"] = v
@@ -450,7 +461,7 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
                 return {}, "This config uses a PresharedKey, which the guided setup doesn't support yet — " \
                            "copy it to /etc/wireguard yourself."
             else:
-                iface["left_out"].append(line[:90])
+                iface["left_out"].append(wg_left_out(line))
     if not priv or not iface.get("address") or not iface["peers"]:
         return {}, "That doesn't look like a WireGuard client config (needs [Interface] with PrivateKey and " \
                    "Address, and at least one [Peer])."

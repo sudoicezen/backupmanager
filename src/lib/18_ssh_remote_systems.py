@@ -674,7 +674,8 @@ def rclone_sftp_key_problem(name: str, conf: dict[str, str]) -> str | None:
     # (a password beside the key is left out of this one try: it has to be the key that lets us in)
     where = f"{name},pass=:" if conf.get("pass") else f"{name}:"
     rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", "--retries", "1", "--contimeout", "10s", where], timeout=60, input="")
-    if rc == 0:
+    # (it logged in, but the folder the login starts in can't be listed or isn't there: the key is fine)
+    if rc == 0 or "error in ListJSON" in out:
         return None
     last = (out.strip().splitlines() or ["no answer"])[-1][-200:]
     return (f"🔒 The rclone remote {name}: couldn't log in to {conf.get('host', 'its SSH server')} with its key ({last}). "

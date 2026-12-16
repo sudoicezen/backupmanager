@@ -98,6 +98,10 @@ def test_the_key_check_against_a_real_sftp_only_server(tmp_path, monkeypatch):
         assert BM.ssh_policy_problem(["enc:backups"]) is None and BM.ssh_policy_problem(["rclone:enc:backups"]) is None
         (tmp_path / "rclone.conf").write_text(remote + hidden("pw x") + f"\npass = {hidden('other')}\n")
         assert BM.ssh_policy_problem(["enc:backups"]) is None
+        # (the login works, but its first folder can't be listed: that's not the key's fault)
+        _tool(b, "rclone", f'[ "$1" = lsf ] || exec {shutil.which("rclone")} "$@"\nfor a; do l=$a; done\n'
+                           f'exec {shutil.which("rclone")} lsf --retries 1 "$l{tmp_path}/not-there"\n')
+        assert BM.ssh_policy_problem(["enc:backups"]) is None
         (tmp_path / "rclone.conf").write_text(remote + hidden("wrong") + "\n")
         why = BM.ssh_policy_problem(["enc:backups"])
         assert why and "passphrase" in why
@@ -195,10 +199,28 @@ def test_disks_are_seen_where_df_is_busybox(tmp_path, monkeypatch):
         assert BM.parse_fleet(r.stdout)["disks"] == full, r.stdout + r.stderr
         r = subprocess.run([shell, "-c", BM.HEALTH_PROBE], capture_output=True, text=True, timeout=60)
         assert [(d["mount"], d["used"], d["total"]) for d in BM.parse_health(r.stdout)["disks"]] == [("/", 950 * 1024, 1000 * 1024)]
+        # an old busybox: its timeout takes the seconds only after -t
+        _tool(b, "timeout", '[ "$1" = -t ] || exit 127\nshift 2\nexec "$@"\n')
+        r = subprocess.run([shell, "-c", BM.HEALTH_PROBE], capture_output=True, text=True, timeout=60)
+        assert [d["mount"] for d in BM.parse_health(r.stdout)["disks"]] == ["/"]
+        assert BM.parse_fleet(subprocess.run([shell, "-c", BM.FLEET_PROBE], capture_output=True, text=True, timeout=60).stdout)["disks"] == full
+        (b / "timeout").unlink()
     # GNU's df: its own answer, once
     _tool(b, "df", head + 'echo "tank/data 1000 100 900 10% /tank"\n')
     r = subprocess.run(["sh", "-c", BM.FLEET_PROBE], capture_output=True, text=True, timeout=60)
     assert BM.parse_fleet(r.stdout)["disks"] == [("/tank", 10)]
+
+
+def test_the_fleet_look_does_not_wait_for_a_dead_share(tmp_path, monkeypatch):
+    if not shutil.which("timeout"):
+        pytest.skip("needs timeout")
+    b = tmp_path / "bin"
+    monkeypatch.setenv("PATH", f"{b}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _tool(b, "systemctl", "exit 1\n")
+    _tool(b, "df", 'for a in "$@"; do [ "$a" = -l ] && exit 1; done\nexec sleep 45\n')
+    r = subprocess.run(["bash", "-c", BM.FLEET_PROBE], capture_output=True, text=True, timeout=30)
+    assert BM.parse_fleet(r.stdout)["now"]
 
 
 # --- remote-lib-3: importing a provider's file ---
@@ -213,6 +235,8 @@ def test_repeated_lines_of_a_wireguard_file_are_joined():
     assert priv == KEY and conf["address"] == "10.7.0.2/32, fd00::2/128" and conf["dns"] == "10.7.0.1, 10.7.0.3"
     assert conf["peers"][0]["allowed_ips"] == "0.0.0.0/0, ::/0" and conf["mtu"] == "1380"
     assert conf["left_out"] == [HOOK, "Table = off"]
+    conf, _ = BM.parse_wg_conf(PROVIDER.format(k=KEY, hooks="") + f"PrivateKey = {KEY}\n")      # (a key in the wrong place isn't shown)
+    assert len(conf["left_out"]) == 1 and KEY[:10] not in conf["left_out"][0]
     seen = BM.wg_parse_any(PROVIDER.format(k=KEY, hooks=""))
     assert seen["peers"][0]["allowed_ips"] == "0.0.0.0/0, ::/0" and seen["address"].startswith("10.7.0.2/32, ")
 
@@ -323,3 +347,6 @@ def test_ipv6_devices_get_one_address_each():
     # (devices added by an earlier version: right again at the next save; a real /32 network behind a device stays)
     t["peers"] = [{"name": "old", "public_key": "o", "allowed_ips": "fd00:8::2/32, 2001:db8::/32, 192.168.20.0/24"}]
     assert "AllowedIPs = fd00:8::2/128, 2001:db8::/32, 192.168.20.0/24\n" in BM.wg_render_conf(t)
+    # (the same network typed with a host part: it's behind the device, not the device)
+    t["peers"][0]["allowed_ips"] = "fd00:8::2/128, 2001:db8::1/32"
+    assert "AllowedIPs = fd00:8::2/128, 2001:db8::1/32\n" in BM.wg_render_conf(t)

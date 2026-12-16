@@ -27,8 +27,10 @@ for scope in user system; do
   echo "FAILED_$scope=$($S --failed --plain --no-legend 2>/dev/null | grep -c .)"
 done
 # (busybox's df knows no -l and -x, and says nothing then: the plain one, real disks only. A squashfs system image is always 100% full)
-D=$(df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null)
-[ -n "$D" ] || D=$(df -P -k 2>/dev/null | awk 'm{if ($3 == "squashfs") sq[$2] = 1; next} FNR == 1 || $1 ~ /^\// && !($6 in sq)' m=1 /proc/mounts m=0 -)
+# (a share that doesn't answer makes the plain df wait for ever; an old busybox's timeout wants -t: then without)
+T=""; timeout 8 true >/dev/null 2>&1 && T="timeout 8"
+D=$($T df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null)
+[ -n "$D" ] || D=$($T df -P -k 2>/dev/null | awk 'm{if ($3 == "squashfs") sq[$2] = 1; next} FNR == 1 || $1 ~ /^\// && !($6 in sq)' m=1 /proc/mounts m=0 -)
 echo "$D" | awk 'NR>1 && $2>0{print "DISK=" $6 "|" int(100*$3/$2)}'
 """
 FLEET_STALE_DAYS = 3

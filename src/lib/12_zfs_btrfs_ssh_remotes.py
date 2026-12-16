@@ -653,6 +653,15 @@ def _remote_prefix(remote_name: str) -> str:
     return remote_name if remote_name.endswith(":") else f"{remote_name}:"
 
 
+def zfs_is_encrypted(dataset: str) -> bool | None:
+    """An encrypted dataset (its snapshots are sent as they are, with -w: without it the file would be readable).
+    None = ZFS didn't answer."""
+    rc, out = _run_quiet(["zfs", "get", "-H", "-o", "value", "encryption", dataset], timeout=15)
+    if rc != 0:
+        return False if "property" in out else None      # (older ZFS doesn't know the word: no encryption there)
+    return out.strip() not in ("", "off", "-")
+
+
 def _spec_uses_remote(spec: str, prefix: str) -> bool:
     for part in spec.split(","):
         cleaned = part.strip()
@@ -688,15 +697,23 @@ def find_remote_dependents(state: dict, remote_name: str) -> dict:
         "syncs": affected_syncs,
         "restic": affected_restic,
         "backups": affected_backups,
+        # (named only: removing the remote with its jobs leaves these two alone)
+        "backrest": [bj for bj in state.get("backrest_jobs", [])
+                     if any(_uses_own_rclone_conf(d) and _spec_uses_remote(d.get("uri") or "", prefix) for d in br_dests(bj))],
+        "cfgbak": [cj for cj in state.get("cfgbak_jobs", [])
+                   if any(str(d.get("source") or "").rstrip(":") == prefix.rstrip(":") for d in cj.get("dests") or [])],
     }
 
 
 
 # --- renaming an rclone remote: carry every job, mount and script over to the new name ---
-def _remote_ref_re(old: str) -> re.Pattern:
+def _remote_ref_re(old: str, others=()) -> re.Pattern:
+    """others: the other remotes' names — 'my drive:' isn't 'drive:' (a name may have spaces)."""
     # 'old:' at the start of a location, after a comma / space / quote, or after 'rclone:' (restic repositories)
     # (never restic's own "sftp:HOST:": that's a computer's name, which a remote may share)
-    return re.compile(r"(?<![\w.@-])(?<!sftp:)" + re.escape(old) + r":")
+    longer = {o.rstrip(":")[:-len(old)] for o in others if o.rstrip(":").endswith(old) and o.rstrip(":") != old}
+    return re.compile(r"(?<![\w.@-])(?<!sftp:)" + "".join(f"(?<!{re.escape(p)})" for p in sorted(longer)) +
+                      re.escape(old) + r":")
 
 
 def _rename_in(obj, rx: re.Pattern, new: str):
@@ -752,9 +769,8 @@ def rclone_conf_encrypted(text: str) -> bool:
 def br_confs_with_remote(state: dict, name: str) -> dict[str, list[str]]:
     """Backrest plans that use their own rclone.conf which has this remote: {conf path: [plan names]}."""
     out: dict[str, list[str]] = {}
-    rx = _remote_ref_re(name)
     for j in state.get("backrest_jobs", []):
-        if _uses_own_rclone_conf(j) or not rx.search(j.get("uri", "")):
+        if _uses_own_rclone_conf(j) or not _spec_uses_remote(j.get("uri") or "", name + ":"):
             continue
         t = read_maybe_root(j["rclone_conf"])
         if t and name in rclone_conf_sections(t):
@@ -848,7 +864,7 @@ def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, st
         mine_path.chmod(0o600)
         mine = mine_path.read_text()
     if name != remote:
-        upd = _rename_in(job, _remote_ref_re(remote), name)
+        upd = _rename_in(job, _remote_ref_re(remote, rclone_conf_sections(theirs)), name)
         job.clear()
         job.update(upd)
     job["rclone_conf"] = str(mine_path)
@@ -903,7 +919,7 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
     """After `rclone config rename old new`: update mounts, sync jobs, backup jobs (and their scripts,
     timers, kopia connections, check scripts) and config-backup destinations. Returns a report."""
     old, new = old.rstrip(":"), new.rstrip(":")
-    rx = _remote_ref_re(old)
+    rx = _remote_ref_re(old, rclone_conf_sections(read_maybe_root(str(rclone_config_path())) or ""))
     report: list[str] = []
 
     def changed(item: dict) -> tuple[dict, bool]:
@@ -1017,18 +1033,21 @@ def _path_in(obj, rx: re.Pattern, new: str):
 def path_users(state: dict, old: str) -> list[str]:
     """What refers to the folder 'old' (or below it): mounts, sync / backup jobs, schedules, stacks, shares."""
     rx = _path_ref_re(old)
+    dump = lambda j: json.dumps(j, ensure_ascii=False)  # noqa: E731 — (a folder named Größe stays readable)
     out = []
     names = {"mounts": "rclone mount", "syncs": "sync job", "restic_jobs": "Restic job", "backup_jobs": None,
              "backrest_jobs": "Backrest plan", "cfgbak_jobs": "config backup schedule",
-             "snapshot_jobs": "snapshot schedule", "smb_shares": "SMB share", "nfs_exports": "NFS export"}
+             "pbs_jobs": "Proxmox Backup job", "snapshot_jobs": "snapshot schedule", "smb_shares": "SMB share", "nfs_exports": "NFS export"}
     for key, word in names.items():
         for j in state.get(key, []):
-            if rx.search(json.dumps(j)):
+            if rx.search(dump(j)):
                 out.append(f"{word or (j.get('engine', 'borg').capitalize() + ' job')} "
                            f"{j.get('label') or j.get('name') or j.get('id') or j.get('path')}")
+    out += [f"replication {j.get('name')}" for j in state.get("replications", []) if rx.search(str(j.get("source") or ""))]
+    # (its source only: the target is a folder on the other computer)
     for eng, stacks in (state.get("compose_stacks") or {}).items():
         for n, st in stacks.items():
-            if rx.search(json.dumps(st)):
+            if rx.search(dump(st)):
                 out.append(f"{eng} compose stack {n}")
     return out
 
@@ -1118,8 +1137,26 @@ def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list
         state["cfgbak_places"] = _path_in(state["cfgbak_places"], rx, new)
     for i, j in enumerate(state.get("snapshot_jobs", [])):
         upd, ch = changed(j)
-        if ch:
-            report.append(f"⚠️ snapshot schedule {j.get('name')}: uses a path there — Edit it and Save once")
+        if not ch:
+            continue
+        ok, msg = generate_snapshot_job(upd) if root_ok else (False, "needs sudo")
+        if ok:
+            state["snapshot_jobs"][i] = upd
+            report.append(f"✅ snapshot schedule {j.get('name')}: now of {upd.get('target')}")
+        else:
+            report.append(f"⚠️ snapshot schedule {j.get('name')}: still uses {old} ({msg}) — remove it and make it again "
+                          "for the new folder (its old snapshots stay)")
+    for i, j in enumerate(state.get("pbs_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        state["pbs_jobs"][i] = upd
+        ok, msg = install_pbs_job(upd)
+        report.append(("✅ " if ok else "❌ ") + f"Proxmox Backup job {upd.get('name')}: {msg}")
+    for j in state.get("replications", []):
+        if rx.search(str(j.get("source") or "")):
+            report.append(f"⚠️ replication {j.get('name')}: it copies {j.get('source')} — remove it and make it again for the "
+                          "new folder (🏠 Own Servers & Replication); what was sent stays there")
     for eng, stacks in (state.get("compose_stacks") or {}).items():
         for n, st in list(stacks.items()):
             upd, ch = changed(st)
@@ -1139,7 +1176,7 @@ def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list
                     pass
     for key, word in (("smb_shares", "SMB share"), ("nfs_exports", "NFS export")):
         for j in state.get(key, []):
-            if rx.search(json.dumps(j)):
+            if rx.search(json.dumps(j, ensure_ascii=False)):
                 report.append(f"⚠️ {word} {j.get('name') or j.get('path')}: shares a folder there — remove it and "
                               "share the new path (Samba / NFS keep their own config)")
     save_state(state)

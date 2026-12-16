@@ -105,6 +105,39 @@ safer or easier; the aim is a tool that stays small enough to be safe.
 New here? See [Quick start](#quick-start) — one command to download, and a 🚀 Guided Setup that asks what your
 computer is for.
 
+## Coming next
+
+What's being worked on for the next weekly release. It's a plan, not a promise: details can still change.
+
+**Made easier**
+
+- 📁 **One missing folder no longer stops the whole backup.** If a job covers several folders and one is offline (a drive
+  that's unplugged, a share that's away), that one is skipped and the others are still backed up. You're told which one,
+  and again when it's back. Until then no old backups are removed, so the last good copies of that folder stay.
+- 🎛️ **More say in how careful it is.** The safe choice stays the default, and a new "Advanced" button on a job's page offers
+  the others, each with what it costs: when a mirror stops and asks, how long deleted files are kept, and more.
+- ⏰ **A sync that waits for your answer reminds you** every week, instead of telling you once.
+- 🔔 **You hear about it when things go quiet:** a snapshot schedule or a copy to another machine that stopped running, or a
+  job that has almost stopped moving.
+- 🔐 **You see what will run as root.** A new or changed command is shown, and asked about, before it's installed.
+- 🪟 **Two windows open at once** no longer overwrite each other's changes.
+- 📋 **ZFS and Btrfs copies to another machine say what they leave out:** only the dataset or subvolume you pick goes across,
+  not the ones inside it.
+
+**Being fixed**
+
+- **Kopia and Borg:** when the disk with your backups isn't mounted, a run could start a new, empty repository in its place
+  and report success. It will stop and tell you.
+- **ZFS copies to another machine:** after one run with the clock set ahead, later runs removed the newest snapshot on the
+  copy. Your own data wasn't touched.
+- **tar:** archives kept inside the folder being backed up also contained all the earlier ones, so they grew fast. A folder
+  left out by its full path was still included.
+- **restic and Kopia:** a repository kept inside the folder being backed up was saved into itself at every run.
+- **Two-way syncs, "Bring the files back":** another run of the same sync starting meanwhile could delete good files.
+  **Until this is fixed, pause the sync first** (Enter on it › ⏸ Pause) and resume it when the files are back.
+
+Already out: see the [changelog](#changelog).
+
 ## Quick start
 
 ```bash

@@ -52,15 +52,18 @@ def read_pin(location: str) -> dict | None:
     return None
 
 
-def _root_pin_put(location: str, body: str | None) -> None:
+def _root_pin_put(location: str, body: str | None) -> str:
     """Keep root's record the same as yours (only where a root run keeps one). Needs cached sudo; without it root's
-    old record stays — the job then stops on a 'replaced' marker (safe) until you save it again."""
+    old record stays — the job then stops on a 'replaced' marker (safe) until you save it again: the text returned says so
+    ('' = fine)."""
     if not root_pin_path(location).exists():
-        return
+        return ""
     if body is None:
-        subprocess.run(["sudo", "-n", "rm", "-f", "--", str(root_pin_path(location))], capture_output=True)
+        ok = subprocess.run(["sudo", "-n", "rm", "-f", "--", str(root_pin_path(location))], capture_output=True).returncode == 0
     else:
-        _sudo_install_bytes(body.encode(), root_pin_path(location), 0o644)
+        ok = _sudo_install_bytes(body.encode(), root_pin_path(location), 0o644)[0]
+    return "" if ok else ("root keeps its own record of this marker, and it couldn't be changed (that needs sudo): the sync root runs "
+                          "there stays stopped until you open its ✏️ Edit and save it")
 
 
 def copy_pins_for_root(locations: list[str]) -> None:
@@ -73,13 +76,14 @@ def copy_pins_for_root(locations: list[str]) -> None:
         _sudo_install_bytes(body.encode(), root_pin_path(loc), 0o644)
 
 
-def write_pin(location: str, info: dict) -> None:
+def write_pin(location: str, info: dict) -> str:
+    """Record the marker. Returns what went wrong with root's own record ('' = nothing)."""
     MARKER_PIN_DIR.mkdir(parents=True, exist_ok=True)
     keys = ("id", "created", "generation", "host", "mount", "filesystem", "replaces")
     body = "".join(f"{k}={info[k]}\n" for k in keys if info.get(k))
     body += f"location={_marker_loc(location) or '/'}\npinned={datetime.now().astimezone().isoformat(timespec='seconds')}\n"
     marker_pin_path(location).write_text(body)
-    _root_pin_put(location, body)
+    return _root_pin_put(location, body)
 
 
 def forget_pin(location: str) -> None:
@@ -143,7 +147,7 @@ def local_mount_info(location: str) -> tuple[str, str]:
     try:
         for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
             parts = line.split()
-            if len(parts) > 6 and parts[4].replace("\\040", " ") == str(mp) and "-" in parts:
+            if len(parts) > 6 and _decode_proc_mount_path(parts[4]) == str(mp) and "-" in parts:
                 i = parts.index("-")
                 src = f"{parts[i + 2]} ({parts[i + 1]})"
     except (OSError, IndexError):
@@ -157,7 +161,7 @@ def fstab_mount_points() -> list[str]:
         for line in fstab_raw().splitlines():
             f = line.split()
             if len(f) >= 3 and not f[0].startswith("#") and f[1].startswith("/") and f[2] != "swap":
-                out.append(f[1].replace("\\040", " ").rstrip("/") or "/")
+                out.append(_decode_proc_mount_path(f[1]).rstrip("/") or "/")
     except OSError:
         pass
     return out
@@ -339,6 +343,18 @@ def sync_source_problem(source: str, mode: str) -> str | None:
     return None
 
 
+def _remote_folder_problem(location: str, make: bool = False) -> str:
+    """Why an rclone folder can't get a marker now ('' = it's there). make: it's made first."""
+    cmd = ["rclone", "mkdir", location] if make else ["rclone", "lsf", "--max-depth", "1", location]
+    try:
+        rc = subprocess.run(cmd, capture_output=True, timeout=120).returncode
+    except subprocess.TimeoutExpired:
+        return "the remote didn't answer"
+    except OSError as e:
+        return f"rclone couldn't be started ({e.strerror or e})"
+    return "" if make or rc == 0 else "the folder doesn't exist on the remote (or it's unreachable)"
+
+
 def ensure_sync_marker(location: str, mounts: list[dict] | None = None,
                        create_folder: bool = True) -> tuple[bool, str]:
     """Put a new .sync marker in a folder that has never had one. Refuses when a recorded marker
@@ -359,11 +375,9 @@ def ensure_sync_marker(location: str, mounts: list[dict] | None = None,
         if ssh_loc_run(location, cmd)[0] != 0:
             return False, "the folder doesn't exist on that host (or it can't be reached with your SSH key)"
     elif is_rclone_remote(location):
-        if create_folder:
-            subprocess.run(["rclone", "mkdir", location], capture_output=True, text=True, timeout=120)
-        elif subprocess.run(["rclone", "lsf", "--max-depth", "1", location], capture_output=True,
-                            timeout=120).returncode != 0:
-            return False, "the folder doesn't exist on the remote"
+        problem = _remote_folder_problem(location, make=create_folder)
+        if problem:
+            return False, problem
     else:
         p = Path(os.path.expanduser(location))
         if not p.is_dir():
@@ -382,7 +396,8 @@ def ensure_sync_marker(location: str, mounts: list[dict] | None = None,
 
 def reestablish_marker(location: str, mounts: list[dict] | None = None,
                        allow_moved: bool = False) -> tuple[bool, str]:
-    """Replace a LOST/REPLACED marker with a new one (next generation). Never creates the folder."""
+    """Replace a LOST/REPLACED marker with a new one (next generation). Never creates the folder. (True, text): made, but
+    root's record of it wasn't changed."""
     pin = read_pin(location) or {}
     if not allow_moved:
         problem = unmounted_drive_problem(location, mounts, pin)
@@ -392,9 +407,9 @@ def reestablish_marker(location: str, mounts: list[dict] | None = None,
         if ssh_loc_run(location, f"test -d {shlex.quote(ssh_location_parts(location)[1])}")[0] != 0:
             return False, "the folder doesn't exist on that host (or it's unreachable)"
     elif is_rclone_remote(location):
-        if subprocess.run(["rclone", "lsf", "--max-depth", "1", location], capture_output=True,
-                          timeout=120).returncode != 0:
-            return False, "the folder doesn't exist on the remote (or it's unreachable)"
+        problem = _remote_folder_problem(location)
+        if problem:
+            return False, problem
     elif not Path(os.path.expanduser(location)).is_dir():
         return False, "the folder doesn't exist"
     try:
@@ -406,7 +421,7 @@ def reestablish_marker(location: str, mounts: list[dict] | None = None,
         info["replaces"] = pin["id"]
     ok, err = write_marker(location, info)
     if ok:
-        write_pin(location, info)
+        err = write_pin(location, info)
     return ok, err
 
 
@@ -714,10 +729,15 @@ def _is_local(loc: str) -> bool:
 
 def crumb_read(folder: str) -> dict | None:
     try:
-        d = json.loads((Path(os.path.expanduser(folder)) / CRUMB_NAME).read_text())
-        return d if isinstance(d, dict) and d.get("id") else None
-    except (OSError, ValueError):
+        text = (Path(os.path.expanduser(folder)) / CRUMB_NAME).read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
+    try:
+        d = json.loads(text)
+        return d if isinstance(d, dict) and d.get("id") else None
+    except ValueError:      # (scripts of before 2026-12-16 wrote a " or \\ in the path as it is: its id is still good)
+        m = re.search(r'^\s*"id": "([^"]+)"', text, re.M)
+        return {"id": m.group(1)} if m else None
 
 
 def fs_identity(path: str) -> dict:
@@ -725,7 +745,7 @@ def fs_identity(path: str) -> dict:
     out: dict = {}
     rc, line = _run_quiet(["findmnt", "-rn", "-o", "SOURCE,TARGET,FSTYPE,UUID,LABEL", "-T", path], timeout=10)
     line = (line.strip().splitlines() or [""])[-1]      # (the top one; -r: a space in a name is written \\x20)
-    f = [re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m.group(1), 16)), x) for x in line.split(" ")] if rc == 0 else []
+    f = [shown_path(decode_findmnt(x)) for x in line.split(" ")] if rc == 0 else []
     if len(f) >= 3:
         out.update({"device": f[0], "mount_point": f[1], "fstype": f[2]})
         if len(f) >= 4 and f[3] not in ("", "-"):
@@ -766,10 +786,15 @@ def crumb_write(folder: str, cid: str, role: str, jobs: list[str]) -> bool:
             "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "about": "backupmanager breadcrumb: identifies this folder for its backup jobs, so a missing or "
                      "moved one is noticed and found again. Safe to keep; delete it and the next save rewrites it."}
+    tmp = p / (CRUMB_NAME + ".tmp")
     try:
-        tmp = p / (CRUMB_NAME + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, p / CRUMB_NAME)
+        try:
+            tmp.write_text(json.dumps(data, indent=2) + "\n")
+            os.replace(tmp, p / CRUMB_NAME)
+        except OSError:     # (a full disk: no half note left in your folder)
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
         CRUMB_STATE_DIR.mkdir(parents=True, exist_ok=True)
         (CRUMB_STATE_DIR / f"{cid}.seen").touch()
         return True
@@ -799,7 +824,10 @@ def ensure_job_crumbs(kind: str, job: dict) -> dict:
         on_disk = crumb_read(path)
         # the crumb on the disk, else the id this job already has (an unplugged drive keeps it), else — a
         # destination not made yet — one from its path, the same in every job that shares it
-        cid = (on_disk or {}).get("id") or known.get(path) or \
+        # — and the id this job's note HAS been written with stays: another drive plugged in there at the moment its files are
+        # written again isn't taken for the right one (🧭 in the Setup Doctor takes a new drive on purpose: crumb_accept)
+        had = known.get(path) if known.get(path) and (CRUMB_STATE_DIR / f"{known[path]}.seen").exists() else ""
+        cid = had or (on_disk or {}).get("id") or known.get(path) or \
             (uuid.uuid5(uuid.NAMESPACE_URL, "bm-crumb:" + os.path.realpath(path)).hex if role == "destination"
              else uuid.uuid4().hex)
         try:
@@ -810,6 +838,21 @@ def ensure_job_crumbs(kind: str, job: dict) -> dict:
         out[path] = cid
         keep.append({"role": role, "path": path, "id": cid})
     job["crumbs"] = keep
+    return out
+
+
+def crumb_accept(state: dict, path: str) -> list[tuple[str, dict, list]]:
+    """A new drive or folder at `path`, on purpose: every job that uses it takes the id that's there now. Returns the jobs
+    changed, each with its notes as they were (its files must be written again; when that fails, they're put back)."""
+    cid = (crumb_read(path) or {}).get("id")
+    out = []
+    for kind, job in all_jobs(state) if cid else []:
+        mine = [c for c in job.get("crumbs") or [] if c.get("path") == path and c.get("id") != cid] \
+            if kind in ("restic", "borg", "kopia", "tar", "sync") else []
+        if mine:
+            out.append((kind, job, copy.deepcopy(job["crumbs"])))
+        for c in mine:
+            c["id"] = cid
     return out
 
 
@@ -829,18 +872,24 @@ CRUMB_BASH = r"""# --- breadcrumbs (generated by backupmanager): is this the rig
 CRUMB_NAME=".backupmanager-crumb.json"
 CRUMB_STATE="@@STATE@@"
 CRUMB_INFO=""
-crumb_write() {   # crumb_write ROLE PATH ID
-    printf '{\n  "backupmanager_crumb": 1,\n  "id": "%s",\n  "role": "%s",\n  "path": "%s",\n  "host": "%s",\n  "jobs": ["%s"],\n  "created": "%s"\n}\n' \
-        "$3" "$1" "$2" "$(uname -n)" "@@JOB@@" "$(date +%Y-%m-%dT%H:%M:%S)" > "$2/$CRUMB_NAME" 2>/dev/null \
-        && mkdir -p "$CRUMB_STATE" && : > "$CRUMB_STATE/$3.seen"
+crumb_write() {   # crumb_write ROLE PATH ID  (under another name first: on a full disk no empty note stays behind; *.tmp: syncs leave it out)
+    local P="$2" J="@@JOB@@" T="$2/$CRUMB_NAME.$$.tmp"
+    P=${P//\\/\\\\}; P=${P//\"/\\\"}; P=${P//$'\n'/\\n}; P=${P//$'\t'/\\t}
+    J=${J//\\/\\\\}; J=${J//\"/\\\"}
+    if ! { printf '{\n  "backupmanager_crumb": 1,\n  "id": "%s",\n  "role": "%s",\n  "path": "%s",\n  "host": "%s",\n  "jobs": ["%s"],\n  "created": "%s"\n}\n' \
+        "$3" "$1" "$P" "$(uname -n)" "$J" "$(date +%Y-%m-%dT%H:%M:%S)" > "$T" && [[ -s "$T" ]] && mv -f -- "$T" "$2/$CRUMB_NAME"; } 2>/dev/null; then
+        rm -f -- "$T" 2>/dev/null
+        return 1
+    fi
+    mkdir -p "$CRUMB_STATE" && : > "$CRUMB_STATE/$3.seen"
 }
 crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (CRUMB_INFO says why)
     local ROLE="$1" P="${2%/}" ID="$3"
     CRUMB_INFO=""
     [[ -n "$ID" && -n "$P" ]] || return 0
-    if [[ -f "$P/$CRUMB_NAME" ]]; then
+    if [[ -s "$P/$CRUMB_NAME" ]]; then   # (an empty one says nothing: a full disk left it)
         grep -q "\"id\": *\"$ID\"" "$P/$CRUMB_NAME" && return 0
-        CRUMB_INFO="a different folder or drive is at $P (its breadcrumb belongs to something else) - wrong drive plugged in?"
+        CRUMB_INFO="a different folder or drive is at $P (its breadcrumb belongs to something else) - wrong drive plugged in? (A new one on purpose: Setup Doctor › 🧭)"
         return 1
     fi
     if [[ -e "$CRUMB_STATE/$ID.seen" ]]; then
@@ -920,6 +969,9 @@ def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 9
     return found
 
 
+CRUMB_OTHER = "a different folder / drive is there"
+
+
 def crumb_problems(state: dict) -> list[dict]:
     """Every job place whose crumb is missing or different (cheap: only looks at the recorded paths)."""
     out = []
@@ -933,7 +985,7 @@ def crumb_problems(state: dict) -> list[dict]:
             if here and here.get("id") == c["id"]:
                 continue
             out.append({"kind": kind, "job": job, "role": c["role"], "path": c["path"], "id": c["id"],
-                        "why": "a different folder / drive is there" if here else
+                        "why": CRUMB_OTHER if here else
                         ("it's gone" if not os.path.exists(c["path"]) else "its breadcrumb is gone")})
     return out
 

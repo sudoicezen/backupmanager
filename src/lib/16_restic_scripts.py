@@ -1375,7 +1375,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: old snapshots weren't removed (retention failed: $(bm_why "$RUN_LOG" "$PSEG")) - it keeps growing until that's fixed"
     fi
-    [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
+    [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -s "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     OK_REPOS+=("${{REPOS[$i]}}")   # as saved (a login file's address can hold a password)
 done

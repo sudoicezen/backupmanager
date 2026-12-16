@@ -207,7 +207,8 @@
             return "" if root else str(Path(sv["root_mount"]) / rel)     # ("": not reachable here — nothing to act on)
         return str(Path(best[1]) / rel[len(best[0]):].lstrip("/"))
 
-    def _execute_stale_mount_fix(self, report: dict, quiet_startup: bool = False) -> None:
+    def _execute_stale_mount_fix(self, report: dict, quiet_startup: bool = False, left: int = 0) -> None:
+        """left: mounts that look stuck too, but aren't touched at start-up by themselves (only said)."""
         sys_units = report.get("conflicting_system_units", [])
         issues = report.get("issues", [])
 
@@ -231,21 +232,29 @@
             if not ok:
                 failed_unmounts.append(msg)
 
-        run_systemctl_user("reset-failed")
+        not_started = []
+        if services_to_restart:
+            run_systemctl_user("reset-failed")
         for svc in services_to_restart:
-            run_systemctl_user("restart", svc)
+            ok, msg = run_systemctl_user("restart", svc)
+            if not ok:
+                not_started.append(f"{svc} ({(msg.splitlines() or ['no reason given'])[-1]})")
 
         self.refresh_all()
         if self.log_streaming:
             self.restart_log_stream()
 
         prefix = "🔄 Startup auto-fix: " if quiet_startup else "✅ "
-        if failed_unmounts:
-            self.set_status(f"⚠️ Partial cleanup: {failed_unmounts[0]}")
+        also = f" ⚠️ {left} more mount(s) look stuck and weren't touched: ⚠️ Scan & Fix Stale Mounts shows them." if left else ""
+        if not_started:
+            self.set_status(f"⚠️ {len(not_started)} mount(s) didn't start again and aren't mounted now: {'; '.join(not_started)}. "
+                            "Start them on the Mounts page." + (f" {failed_unmounts[0]}" if failed_unmounts else "") + also)
+        elif failed_unmounts:
+            self.set_status(f"⚠️ Partial cleanup: {failed_unmounts[0]}" + also)
+        elif unmount_targets:
+            self.set_status(f"{prefix}Cleared {len(unmount_targets)} stale mount(s) & restarted {len(services_to_restart)} service(s)!" + also)
         else:
-            self.set_status(
-                f"{prefix}Cleared {len(unmount_targets)} stale mount(s) & restarted {len(services_to_restart)} service(s)!"
-            )
+            self.set_status(also.strip() or "✅ Nothing to clear.")
 
     def _delete_remote_and_cascade(self, remote_name: str, cascade: bool) -> None:
         clean_name = remote_name.rstrip(":")

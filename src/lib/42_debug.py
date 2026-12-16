@@ -1434,6 +1434,7 @@ def doctor_checks(state: dict) -> list[dict]:
         debug_swallowed("doctor_checks: markers")
     for c in crumb_problems(state):
         add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
+            "Plug in the right one, or 🧭 scan and say it's a new one on purpose" if c["why"] == CRUMB_OTHER else
             "Find where it went (🧭 scan)", "crumbfind")
     for kind, job in all_jobs(state):
         if kind in ("restic", "borg", "kopia", "tar"):

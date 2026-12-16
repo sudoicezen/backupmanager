@@ -687,8 +687,7 @@ def btrfs_nested_mounts(target: str) -> list[str]:
     """Btrfs subvolumes mounted inside a folder (openSUSE's @/home, @/var…, Arch / Manjaro's @home): a snapshot of
     the folder doesn't include them."""
     t = os.path.realpath(target).rstrip("/") or "/"
-    rc, out = _run_quiet(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET"], timeout=15)
-    mps = sorted({findmnt_text(m) for m in out.split()} if rc == 0 else set())
+    mps = sorted({mp for mp, _src in btrfs_mount_points()})
     return [m for m in mps if m != t and (m.startswith(t + "/") or (t == "/" and m != "/"))
             and "/.snapshots" not in m + "/"]
 

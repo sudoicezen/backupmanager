@@ -241,7 +241,7 @@ def snapview_problem(paths: list[str], dest_paths: list[str] | None = None) -> s
         parts = ln.rsplit(" ", 1)
         if len(parts) != 2 or parts[1] in SNAPVIEW_ALLOWED_INSIDE:
             continue
-        m = parts[0].encode().decode("unicode_escape")
+        m = decode_findmnt(parts[0])
         for p in on_zfs:
             if m.startswith(os.path.realpath(p).rstrip("/") + "/"):
                 return f"{m} ({parts[1]}) is mounted inside {p} and isn't a ZFS dataset of it — the snapshot would hide it"

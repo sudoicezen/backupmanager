@@ -821,25 +821,35 @@
 
         def handle(chosen: list[tuple[str, bool]] | None) -> None:
             if chosen:
-                locs = {loc for loc, _m in chosen}
-                if any(j.get("mode") == "bisync" and j.get("trigger") == "cron-root"
-                       and locs & {j["source"], *sync_dests(j)} for j in self.state.get("syncs", [])):
-                    self._prime_sudo()   # a root job's baseline lives in a root-only folder
-                self.set_status(f"⏳ Re-establishing {len(chosen)} .sync marker(s)…")
-                self._reestablish_worker(chosen)
+                self._reestablish_chosen(chosen)
 
         self.push_screen(LostMarkersModal(items, overview), handle)
+
+    def _reestablish_chosen(self, chosen: list[tuple[str, bool]]) -> None:
+        """The markers picked in the dialog, from both ways in. Root's own record of a marker, and a root job's baseline, need sudo."""
+        locs = {loc for loc, _m in chosen}
+        if any(root_pin_path(loc).exists() for loc in locs) or \
+                any(j.get("mode") == "bisync" and j.get("trigger") == "cron-root"
+                    and locs & {j["source"], *sync_dests(j)} for j in self.state.get("syncs", [])):
+            self._prime_sudo()      # (refused: the marker is made, and what stays stopped is said)
+        self.set_status(f"⏳ Making {len(chosen)} .sync marker(s)…")
+        self._reestablish_worker(chosen)
 
     @work(thread=True, group="sync-save")
     def _reestablish_worker(self, chosen: list[tuple[str, bool]]) -> None:
         done, errs, baselines = [], [], 0
         for loc, allow_moved in chosen:
-            if marker_status(loc)["state"] == "missing":       # never had one: make the first
-                ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=False)
-            else:
-                ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
+            try:
+                if marker_status(loc)["state"] == "missing":       # never had one: make the first
+                    ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=False)
+                else:
+                    ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
+            except (OSError, subprocess.SubprocessError) as e:     # (your record couldn't be written: the others still go on)
+                ok, err = False, str(e)
             if ok:
                 done.append(loc)
+                if err:
+                    errs.append(f"{loc}: {err}")
                 baselines += reset_bisync_baselines(self.state, loc, errs)
             else:
                 errs.append(f"{loc}: {err}")

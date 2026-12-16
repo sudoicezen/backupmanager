@@ -1727,7 +1727,8 @@ class BackupManagerApp(App):
         issues = stale_report["issues"]
 
         if self.state.get("auto_fix_stale_mounts", True) and issues and not sys_units:
-            self._execute_stale_mount_fix(stale_report, quiet_startup=True)
+            auto = [i for i in issues if i.get("auto", True)]
+            self._execute_stale_mount_fix({**stale_report, "issues": auto}, quiet_startup=True, left=len(issues) - len(auto))
         else:
             self.refresh_all()
             self.refresh_active_jobs_table()

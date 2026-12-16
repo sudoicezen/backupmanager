@@ -75,11 +75,8 @@ def scrub_targets() -> list[dict]:
             errs = "errors: No known data errors" not in st
             out.append({"kind": "zfs", "name": p, "target": p, "last": (m.group(1).strip() if m else "never"),
                         "schedule": sched, "problem": errs})
-    rc, mnts = _run_quiet(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET,SOURCE"], timeout=10)
     seen = set()
-    for line in mnts.splitlines() if rc == 0 else []:
-        raw, src = (line.split(" ") + [""])[:2]
-        mp = findmnt_text(raw)
+    for mp, src in btrfs_mount_points():
         dev = src.split("[")[0]
         if dev in seen:
             continue
@@ -87,11 +84,12 @@ def scrub_targets() -> list[dict]:
         rc, st = _run_quiet(["btrfs", "scrub", "status", mp], timeout=20) if shutil.which("btrfs") else (1, "")
         m = re.search(r"Scrub (?:started|resumed):\s+(.*)", st)
         # (a schedule made before the path was decoded has the undecoded one in its name)
+        raw = mp.replace("\\", "\\x5c").replace(" ", "\\x20")
         escs = [_run_quiet(["systemd-escape", "-p", p], timeout=5)[1].strip() for p in dict.fromkeys((mp, raw))]
         sched = run_systemctl_system_enabled(f"btrfs-scrub@{escs[0]}.timer") and "monthly (btrfs-scrub)" or \
             any(run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}-scrub-btrfs-{e}.timer") for e in escs) and \
             "monthly (backupmanager)" or ""
-        out.append({"kind": "btrfs", "name": mp, "target": mp, "last": m.group(1).strip() if m else "never",
+        out.append({"kind": "btrfs", "name": shown_path(mp), "target": mp, "last": m.group(1).strip() if m else "never",
                     "schedule": sched, "problem": "Error summary:" in st and "no errors found" not in st})
     return out
 

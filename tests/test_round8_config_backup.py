@@ -193,7 +193,7 @@ REMAP = [
     ("/home/alex/docs", True), ("PATH=/a:/home/alex/bin", True), ("PATH=$PATH:/home/alex/bin", True), ("PATH=:/home/alex/bin", True),
     ("-v /x:/home/alex/y", True), ("X='/home/alex/a b'", True), ("local:/home/alex/r", True), ("file:///home/alex/r", True),
     ("EnvironmentFile=-/home/alex/e", True), ("${X:-/home/alex/e}", True), ("ssh -i/home/alex/k", True), ("line\\n/home/alex/k", True),
-    ("cd /home/alex; ls", True), ("a\n/home/alex", True),
+    ("#!/home/alex/venv/bin/python", True), ("cd /home/alex; ls", True), ("a\n/home/alex", True),
 ]
 
 
@@ -471,3 +471,55 @@ def test_a_timer_run_that_stops_is_written_down(env, monkeypatch):
     monkeypatch.setattr(BM, "build_config_archive", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
     assert BM.run_scheduled_config_backup("nightly") == 1
     assert BM.read_cfgbak_status({"name": "nightly"})["ok"] is False and "No space left" in env.posted[0][1]
+
+
+# ---------- found when the fixes were gone over
+@needs_user
+def test_a_whole_run_by_hand_doesnt_start_the_alerts_again(env):
+    env.put("photos.pass", "x\n")
+    env.nosudo.touch()
+    run(env)
+    assert len(env.posted) == 1
+    env.nosudo.unlink()
+    run(env)
+    assert not BM.read_cfgbak_status({"name": "nightly"})["warned"]
+    env.nosudo.touch()
+    run(env)
+    assert BM.read_cfgbak_status({"name": "nightly"})["warned"] and len(env.posted) == 1, "the same files: said before"
+
+
+def test_a_status_that_cant_be_written_keeps_the_last_one(env, monkeypatch):
+    """It names the archive that must not be rotated away: a full disk must not empty it."""
+    j = {"name": "nightly"}
+    BM.write_cfgbak_status(j, {"whole": "a.tar.gz"})
+    real = os.fdopen
+
+    class Full:
+        def __init__(self, fh): self.fh = fh
+        def __enter__(self): return self
+        def __exit__(self, *a): self.fh.close()
+        def write(self, _): raise OSError(28, "No space left on device")
+    monkeypatch.setattr(BM.os, "fdopen", lambda *a, **k: Full(real(*a, **k)))
+    monkeypatch.setattr(Path, "write_text", lambda p, *a, **k: open(p, "w").close())     # (what a full disk leaves)
+    BM.write_cfgbak_status(j, {"whole": "b.tar.gz"})
+    assert BM.cfgbak_whole_names() == {"a.tar.gz"} and len(os.listdir(BM.CFGBAK_STATUS_DIR)) == 1
+
+
+def test_an_unreachable_folder_is_never_called_missing(tmp_path, monkeypatch):
+    """From Python 3.14 is_dir() answers False there, and the page keeps quiet about a folder that doesn't exist yet."""
+    real = os.stat
+
+    def st(p, *a, **k):
+        if str(p) == str(tmp_path / "dead"):
+            raise OSError(107, "Transport endpoint is not connected")
+        return real(p, *a, **k)
+    monkeypatch.setattr(BM.os, "stat", st)
+    monkeypatch.setattr(Path, "is_dir", lambda p: False)
+    assert "not connected" in BM.list_config_backups(LOCAL, str(tmp_path / "dead"))[1]
+    assert "doesn't exist" in BM.list_config_backups(LOCAL, str(tmp_path / "none"))[1]
+
+
+def test_a_damaged_version_entry_doesnt_stop_the_merge():
+    have = json.dumps({"files": {}, "versions": [{"path": "/a", "id": "1", "when": 5}]}).encode()
+    came = json.dumps({"files": {}, "versions": [{"path": ["x"], "id": {}}, {"path": "/a", "id": "1"}, {"path": "/b", "id": "2"}]}).encode()
+    assert {str(v["path"]) for v in json.loads(BM.merge_fh_index(have, came, 0))["versions"]} == {"/a", "/b", "['x']"}

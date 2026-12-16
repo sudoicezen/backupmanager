@@ -2141,9 +2141,11 @@ def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
     if source == LOCAL_SOURCE:
         d = Path(os.path.expanduser(folder or str(CFGBAK_DEFAULT_DIR)))
         try:     # (a folder that may not be opened, a share that went away: said — it ended the app each time the page opened)
-            if not d.is_dir():
-                return [], f"{d} doesn't exist yet"
+            if not stat.S_ISDIR(os.stat(d).st_mode):     # (not is_dir(): from Python 3.14 that calls such a folder "not there")
+                return [], f"{d} isn't a folder"
             names = [p for p in d.iterdir() if p.name.startswith(CFGBAK_PREFIX) and p.name.endswith((".tar.gz", ".tar.gz.gpg"))]
+        except (FileNotFoundError, NotADirectoryError):
+            return [], f"{d} doesn't exist yet"
         except OSError as e:
             return [], f"can't be looked into ({e.strerror or type(e).__name__})"
         for p in names:
@@ -2619,7 +2621,8 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                 say(f"❌ sync '{sj.get('label') or sj['id']}': still running after an hour — stopped waiting")
                 ok_all = False
     # (files left out are an alert when the list grows, not every night: an alert that always comes is soon ignored)
-    told = [x for x in old.get("told") or [] if x in left]
+    # (root's own ones stay told, also after a run by hand that had your password: the next night lacks them again, as said)
+    told = [x for x in old.get("told") or [] if x in left or str(x).startswith(str(BR_SECRET_DIR) + "/")]
     status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "warned": warned and ok_all, "log": lines[-40:],
               "whole": whole, "told": told, "last_ok": time.time() if ok_all else old.get("last_ok")}   # (last_ok: the daily check reads it)
     write_cfgbak_status(job, status)
@@ -2627,14 +2630,23 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
         title = (f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems" if not ok_all else
                  f"⚠️ Config backup '{job['name']}' on {socket.gethostname()}: made, but files were left out")
         if cfgbak_alert(state, job, title, "\n".join(lines)) and left:   # (not sent: said again next time)
-            write_cfgbak_status(job, {**status, "told": left})
+            write_cfgbak_status(job, {**status, "told": left + [x for x in told if x not in left]})
     return ok_all, lines
 
 
 def write_cfgbak_status(job: dict, status: dict) -> None:
     with contextlib.suppress(OSError):
         CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
-        (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(status, indent=1))
+        # (moved into place whole: cut off or on a full disk, it forgot which archive must not be rotated away)
+        fd, tmp = tempfile.mkstemp(dir=CFGBAK_STATUS_DIR, prefix=".status-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(json.dumps(status, indent=1))
+            os.replace(tmp, CFGBAK_STATUS_DIR / f"{job['name']}.json")
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
 
 def cfgbak_alert(state: dict, job: dict, title: str, text: str) -> bool:
@@ -2821,7 +2833,7 @@ def _local_path_starts(data: bytes, i: int) -> bool:
     if c in (b"n", b"r", b"t") and before[-1:] == b"\\":            # ("\n/home/alex" in a quoted text)
         return True
     if c and c in b"-+@!":      # (systemd's ExecStart=-/…, bash's ${X:-/…})
-        return before[-1:] in b"=:-+@! \t\n\"'"
+        return before[-1:] in b"=:-+@!# \t\n\"'"      # (and "#!/home/…", a script's first line)
     if data[max(0, i - 7):i] == b"file://" or re.search(rb"(?:^|[\s\"'])-[A-Za-z]$", data[max(0, i - 3):i]):
         return True             # (-I/home/alex/key: an option and its value in one)
     return re.match(rb"[A-Za-z0-9._~/)\]}\x80-\xff]", c) is None
@@ -2929,8 +2941,8 @@ def merge_fh_index(have: bytes, came: bytes, since: float) -> bytes:
     def when(v, key: str) -> float:
         t = v.get(key) if isinstance(v, dict) else None
         return float(t) if isinstance(t, (int, float)) else 0.0
-    seen = {(v.get("path"), v.get("id")) for v in a["versions"] if isinstance(v, dict)}
-    more = [v for v in b["versions"] if isinstance(v, dict) and (v.get("path"), v.get("id")) not in seen]
+    seen = {str((v.get("path"), v.get("id"))) for v in a["versions"] if isinstance(v, dict)}   # (str: a damaged entry may hold a list)
+    more = [v for v in b["versions"] if isinstance(v, dict) and str((v.get("path"), v.get("id"))) not in seen]
     files = {**b["files"], **{k: r for k, r in a["files"].items() if k not in b["files"] or when(r, "first") < since}}
     return json.dumps({**b, **a, "files": files, "versions": sorted(a["versions"] + more, key=lambda v: when(v, "when"))},
                       indent=1).encode()

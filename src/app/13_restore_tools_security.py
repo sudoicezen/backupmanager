@@ -18,6 +18,7 @@
                     self._db_restore_file(st, cli)
             self.push_screen(FormModal(f"🗄 Restore a dump into {container}", [
                 {"kind": "select", "id": "type", "label": "Database:", "value": "postgres",
+                 "fill": {"postgres": {"user": "postgres"}, "mysql": {"user": "root"}},
                  "options": [("PostgreSQL", "postgres"), ("MySQL / MariaDB", "mysql")]},
                 {"kind": "input", "id": "user", "label": "Database user:", "value": "postgres"}],
                 "Next ›", "primary"), typed)
@@ -206,26 +207,32 @@
                 if f == real or f.startswith(real.rstrip("/") + "/"):
                     return (w.rstrip("/") + f[len(real.rstrip("/")):]) or "/"
             return None
+
+        def cant_look(f: str, err: str) -> None:
+            self.call_from_thread(self._result, "♻ Restore the stack", False, f"Couldn't look into that backup for {f}: "
+                                  f"{(err or 'no answer').strip()[-200:]}\n\nNothing was changed. Try again.")
         covered = [as_backed_up(f) for f in folders if as_backed_up(f)]
         missing = [f for f in folders if not as_backed_up(f)]
         # (is it really in THIS backup? One made before the folder was added to the job: restic restores nothing for it, and ends "fine")
         for f in list(covered):
-            nodes, err = snap_ls(ctx, snap, f)
-            if nodes is None:      # (couldn't look isn't "not in it": the stack would start with that folder as it is now)
-                self.call_from_thread(self._result, "♻ Restore the stack", False, f"Couldn't look into that backup for {f}: "
-                                      f"{(err or 'no answer').strip()[-200:]}\n\nNothing was changed. Try again.")
+            typ, err = snap_entry(ctx, snap, f)
+            if typ is None:      # (couldn't look isn't "not in it": the stack would start with that folder as it is now)
+                cant_look(f, err)
                 return
-            if not nodes:
-                up, _e = snap_ls(ctx, snap, os.path.dirname(f.rstrip("/")) or "/")
-                if not any(n.get("path", "").rstrip("/") == f.rstrip("/") for n in up or []):
-                    covered.remove(f)
-                    missing.append(f)
+            if not typ:
+                covered.remove(f)
+                missing.append(f)
         names = {c["name"]: c.get("labels", {}).get("com.docker.compose.service", "") for c in s.get("containers") or []}
         dbs = []
         for k, j, st in db_dump_steps(self.state):
             if st["container"] in names:
                 folder = os.path.expanduser(st["folder"]).rstrip("/")
-                nodes, _e = snap_ls(ctx, snap, folder)
+                nodes, err = snap_ls(ctx, snap, folder)
+                if err:      # (half a list could pick an older dump, an empty one "has no dump")
+                    if snap_entry(ctx, snap, folder)[0] != "":
+                        cant_look(folder, err)
+                        return
+                    nodes = []
                 fs = sorted([n["path"] for n in nodes or [] if n["type"] == "file" and
                              is_dump_of(n["path"], st["container"], safety=False)], reverse=True)
                 if fs:
@@ -318,12 +325,13 @@
                 if not f2 or f2 in done_files or repo_key(r2["repo"]) != repo_key(repo):
                     continue
                 done_files.add(f2)
-                other = [job_title(k3, j3) for k3, j3 in all_jobs(self.state) if k3 in ("restic", "borg", "kopia")
+                other = [job_title(k3, j3) for k3, j3 in all_jobs(self.state) if k3 in ("restic", "borg", "kopia", "tar")
                          for r3 in restic_repos(j3) if os.path.expanduser(r3.get("password_file") or "") == f2
-                         and repo_key(r3["repo"]) != repo_key(repo)]
-                if other:   # the same file opens another repository too: changing it would lock that one out
+                         and (k3 == "tar" or repo_key(r3["repo"]) != repo_key(repo))]
+                # the same file opens another repository (or an encrypted tar job's archives) too: changing it would lock that out
+                if other:
                     notes.append(f"⚠️ {job_title(k2, j2)} uses the same repository, but its password file {f2} also "
-                                 f"opens another repository ({', '.join(dict.fromkeys(other))}) — not changed. Give "
+                                 f"opens other backups ({', '.join(dict.fromkeys(other))}) — not changed. Give "
                                  f"{job_title(k2, j2)} a password file of its own with the new password.")
                     continue
                 try:
@@ -358,7 +366,7 @@
             for i, r in enumerate(restic_repos(j)):
                 if r["repo"].startswith(("/", "~")):
                     continue
-                items.append((f"{'🔒 ' if r.get('append_only') else ''}{j['name']}: {r['repo']}",
+                items.append((f"{'🔒 ' if r.get('append_only') else ''}{j['name']}: {_no_login(r['repo'])}",
                               (lambda j=j, i=i: self._immutable_guide(j, i))))
         items.append(("🏠 Or: your own append-only server on one of your machines (no cloud account)…",
                       self._srv_rest_new))
@@ -370,7 +378,13 @@
         spec = repo[len("rclone:"):] if repo.startswith("rclone:") else repo
         head = spec.split(":", 1)[0] if ":" in spec else ""
         rtype = head if head in ("s3", "b2", "sftp", "rest") else remote_type(head)
-        bucket = (spec.split(":", 1)[1].strip("/").split("/")[0] if ":" in spec else "") or "YOUR-BUCKET"
+        where = spec.split(":", 1)[1] if ":" in spec else ""
+        if not repo.startswith("rclone:"):      # (restic's own way: s3:https://server/bucket/…, b2:bucket:folder)
+            if head == "s3":
+                where = re.sub(r"^https?://", "", where).strip("/").partition("/")[2]
+            where = where.split(":")[0]
+        bucket = where.strip("/").split("/")[0] or "YOUR-BUCKET"
+        shown = _no_login(repo)
         guides = {
             "b2": (f"Backblaze B2 — bucket '{bucket}':\n"
                    "1. In the B2 web console: Buckets › your bucket › Object Lock: enable it (only possible on new "
@@ -394,7 +408,7 @@
                      "decides what's old — not a computer that could be compromised."),
         }
         key = "b2" if rtype == "b2" else ("rest" if rtype in ("rest", "sftp") else "s3")
-        text = (f"🔒 {job['name']} → {repo}\n\nAn undeletable copy can only be added to: ransomware, or someone with "
+        text = (f"🔒 {job['name']} → {shown}\n\nAn undeletable copy can only be added to: ransomware, or someone with "
                 "your passwords, can't delete or encrypt your old backups there.\n\n" + guides[key] +
                 "\n\nThen tell backupmanager it can't delete there: it stops pruning that destination (the "
                 "provider's own rules remove old data), so backups don't fail on a forbidden delete.")
@@ -407,11 +421,11 @@
                 job["extra_repos"][i - 1]["append_only"] = not now
             save_state(self.state)
             ok, msg = generate_restic_backup_files(job, self.state)
-            self._result("🔒 Undeletable copy", ok, (f"{repo} is now append-only: backups are added there, never "
+            self._result("🔒 Undeletable copy", ok, (f"{shown} is now append-only: backups are added there, never "
                                                      "pruned from here." if not now else
-                                                     f"{repo} is pruned normally again.") if ok else msg)
+                                                     f"{shown} is pruned normally again.") if ok else msg)
         self.push_screen(ResticSnapshotsModal(f"🔒 Undeletable copy — {job['name']}", text),
-                         lambda _r=None: self._menu_fns(f"🔒 {repo}", [
+                         lambda _r=None: self._menu_fns(f"🔒 {shown}", [
                              (("🔓 It's no longer append-only — prune it normally again" if now else
                                "🔒 Done — it's append-only now: stop pruning it from here"), toggle),
                              ("Not yet", lambda: None)]))
@@ -461,18 +475,21 @@
             cmd = ["borg", "diff", f"{ctx['repo']}::{a['id']}", b["id"]]
             env = {**os.environ, **ctx.get("envd", {})}
         else:
-            cmd = ["kopia", "diff", a.get("root", a["id"]), b.get("root", b["id"]), "--files"]
+            cmd = ["kopia", "diff", a.get("root", a["id"]), b.get("root", b["id"])]   # (never --files: it shows what's IN your files)
             env = {**os.environ, **ctx.get("envd", {})}
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, env=env)
+            res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=3600, env=env)
             out = (res.stdout or "") + (("\n" + res.stderr) if res.returncode and res.stderr else "")
         except (OSError, subprocess.TimeoutExpired) as e:
             out = str(e)
-        lines = out.splitlines()
+        lines = [ln for ln in out.splitlines() if kind != "kopia" or not ln.startswith("{")]   # (Kopia ends with its totals as JSON)
         counts = {"+": 0, "-": 0, "M": 0}
         for ln in lines:
-            t = ln.strip()[:1] if kind != "borg" else ("+" if ln.startswith("added") else "-" if
-                                                        ln.startswith("removed") else "M" if ln.strip() else "")
+            if kind == "kopia":
+                t = {"added": "+", "removed": "-", "changed": "M"}.get(ln.split(" ")[0], "")
+            else:
+                t = ln.strip()[:1] if kind != "borg" else ("+" if ln.startswith("added") else "-" if
+                                                            ln.startswith("removed") else "M" if ln.strip() else "")
             if t in counts:
                 counts[t] += 1
         head = (f"{a.get('time', '')[:16].replace('T', ' ')}  →  {b.get('time', '')[:16].replace('T', ' ')}\n"

@@ -219,7 +219,8 @@ def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str
         member = path.lstrip("/")
         parent = os.path.dirname(path.rstrip("/")) or "/"
         from_parent = (shlex.join(restic_ctx_cmd(ctx, "dump", "--archive", "tar", sid, parent)) +
-                       f" | tar -x{keep} -C {q(t)} -f - -- {q(member)}")
+                       # (--no-unquote: the name is the real one — tar would read a \\t or \\n in it as a tab or a line break)
+                       f" | tar -x{keep} --no-unquote -C {q(t)} -f - -- {q(member)}")
         meta = restic_file_meta(ctx, sid, path) if ovw != "if-newer" else None
         script = ["set -o pipefail", f"D={q(dst)}", 'mkdir -p -- "$(dirname -- "$D")" || exit 1']
         if ovw == "never":
@@ -228,8 +229,12 @@ def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str
             script.append(from_parent)
         else:
             script += ['E=$(mktemp) || exit 1',
-                       f'if {shlex.join(restic_ctx_cmd(ctx, "dump", sid, path))} > "$D.part" 2>"$E"; then',
-                       *([f'    chmod {meta[0]} "$D.part" && touch -d {q(meta[1])} "$D.part"'] if meta else []),
+                       # (only yours while it's written; its own permissions come after)
+                       'rm -f -- "$D.part"',
+                       f'if ( umask 077; {shlex.join(restic_ctx_cmd(ctx, "dump", sid, path))} > "$D.part" ) 2>"$E"; then',
+                       f'    chmod {meta[0]} "$D.part" && touch -d {q(meta[1])} "$D.part"' if meta else
+                       '    echo "ℹ️ Its permissions and date could not be read from the backup: only you can open this file '
+                       '(chmod changes that)."',
                        '    mv -f -- "$D.part" "$D"; R=$?',
                        'elif grep -qi "symlink" "$E"; then   # a link: from its folder',
                        f'    rm -f -- "$D.part"; {from_parent}; R=$?',
@@ -502,7 +507,7 @@ class SnapshotBrowserModal(ModalScreen[None]):
         self.query_one("#snap-path", Label).update(
             f"2. Files in {self.snap.get('short_id', '')} ({self.snap.get('time', '')[:16].replace('T', ' ')}): {path}")
         slow = self.ctx.get("kind") in ("borg", "tar") and \
-            f"{self.ctx.get('kind')}|{self.ctx.get('repo')}|{self.snap['id']}" not in _SNAP_TREE_CACHE
+            f"{self.ctx.get('kind')}|{self.ctx.get('repo')}|{self.snap['id']}" not in _SNAP_TREE_CACHE and self.snap["id"] not in (self.ctx.get("partial") or {})
         self.status(f"⏳ Listing {path}…" + (" (reading the whole archive once — this can take a while)" if slow else ""))
         self.loading = True
         snap = self.snap
@@ -531,7 +536,11 @@ class SnapshotBrowserModal(ModalScreen[None]):
             t = n.get("type", "")
             sf.add_row(("📁 " if t == "dir" else "📄 " if t == "file" else "🔗 ") + n.get("name", ""), t,
                        human_size(n.get("size", 0)) if t == "file" else "", str(n.get("mtime", ""))[:16].replace("T", " "))
-        if err and not kids:
+        if err and kids:      # (half a list is never shown as all there is)
+            self.status(f"⚠️ This list may not be complete: the backup couldn't be read to its end ([dim]"
+                        f"{escape_markup((err.strip().splitlines() or ['no reason given'])[-1][:200])}[/dim]). What's listed "
+                        "can be restored as far as it's readable.")
+        elif err:
             self.status("❌ " + (err.strip().splitlines() or ["restic ls failed"])[-1][:200])
         else:
             want = getattr(self, "_select_after_load", None)
@@ -579,7 +588,8 @@ class SnapshotBrowserModal(ModalScreen[None]):
             if not v or not v["pat"].strip():
                 return
             self.status(f"🔎 Searching every snapshot for {v['pat'].strip()}…")
-            args = ["find", "--json", *self.ctx.get("filter", [])] + (["--ignore-case"] if v["icase"] else []) + ["--", v["pat"].strip()]
+            args = ["find", "--json", *self.ctx.get("filter", [])] + (["--ignore-case"] if v["icase"] else []) + \
+                ["--", find_pattern(v["pat"], restic=True, part=False)]
 
             def work_() -> None:
                 rc, out = _run_quiet(restic_ctx_cmd(self.ctx, *args), timeout=3600)
@@ -684,6 +694,7 @@ class SnapshotBrowserModal(ModalScreen[None]):
             else:
                 self.status("Select a folder (📁) in the right-hand list first.")
         elif bid == "snap-refresh":
+            self.ctx.pop("partial", None)      # (an archive that couldn't be read to its end: read again)
             self.load_snapshots()
         elif bid == "snap-find":
             self.find_dialog()
@@ -694,6 +705,12 @@ class SnapshotBrowserModal(ModalScreen[None]):
                 self.status("Open a snapshot first.")
                 return
             if bid == "snap-restore-all":
+                if self.ctx.get("kind") == "tar" and not tar_base_known(self.ctx, self.snap["id"]):
+                    # (an archive made when the job had other folders would be put in the wrong place)
+                    self.status("⏳ This archive is still being read — where its files belong isn't known yet. Press it again when "
+                                "the list is here." if self.loading else "❌ This archive couldn't be read, so where its files "
+                                "belong isn't known. Pick another one, or 🔄 Refresh to try again.")
+                    return
                 self.app._snapshot_restore(self.ctx, self.snap, None, True)
                 return
             e = self.selected_entry()

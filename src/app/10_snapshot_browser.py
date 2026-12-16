@@ -1,7 +1,7 @@
     # ----- snapshot browser (restic) -----
     def _restic_ctx_for_job(self, job: dict, idx: int = 1) -> dict:
         r = restic_repos(job)[idx - 1]
-        return {"label": f"{job['name']} → {r['repo']}", "repo": r["repo"], "pass_file": r["password_file"],
+        return {"label": f"{job['name']} → {_no_login(r['repo'])}", "repo": r["repo"], "pass_file": r["password_file"],
                 "sudo": False, "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", ""),
                 "flags": [], "filter": [], "maps": [],
                 "name": job["name"]}
@@ -76,27 +76,29 @@
         fields += [{"kind": "checkbox", "id": "override", "value": False,
                     "label": "Override protection — I really want to restore over a system or home folder"}]
 
-        def host_targets(p: str) -> list[tuple[str, str, str]]:
-            """(restic source 'ID:path' or ID, include, host target) commands to put p back in place."""
+        def units(p: str) -> list[dict]:
+            """What to restore, and to where, to put p back in place (no entry = it has no place on this computer)."""
             if not maps:
-                return [(sid, p, "/")]
-            out = []
-            for m in maps:
-                sm = m["snap"].rstrip("/")
-                if p == sm or p.startswith(sm + "/"):
-                    rel = p[len(sm):]
-                    host = m["host"].rstrip("/") + rel
-                    if is_dir or p == sm:
-                        return [(f"{sid}:{p}", "", host)]
-                    return [(f"{sid}:{os.path.dirname(p)}", "/" + os.path.basename(p), os.path.dirname(host))]
-                if sm.startswith(p.rstrip("/") + "/") or p == "/":
-                    out.append((f"{sid}:{sm}", "", m["host"]))
+                return [{"src": sid, "inc": p, "to": "/", "cut": [], "look": "", "guard": p}]
+            out = put_back_units(sid, p, is_dir, maps)
             # a real path (a plan switched to 🔁 real paths: its newer backups hold the folders as they are on this
             # computer): it goes back exactly where it was. Only then — a container path no mapping covers has no
             # place on this computer (it would land in / here)
             if not out and (ctx.get("br_job") or {}).get("real_paths") and p != "/":
-                return [(sid, p, "/")]
+                return [{"src": sid, "inc": p, "to": "/", "cut": [], "look": "", "guard": p}]
             return out
+
+        no_place = [p for p in guard_paths if not units(p)]
+        if no_place and len(no_place) < len(guard_paths):
+            fields.insert(-1, {"kind": "note", "value": "[yellow]⚠️ The original location isn't known for "
+                                                        f"{escape_markup(', '.join(no_place))} (not on one of the plan's folder "
+                                                        "mappings): left out when you restore to the original location. A "
+                                                        "separate folder gets everything.[/yellow]"})
+
+        only_in = {u["look"] for p in guard_paths for x in [units(p)] if x and all(u["look"] for u in x) for u in x}
+        if only_in:
+            fields.insert(-1, {"kind": "note", "value": "[dim]Back to the original location go the folders mapped from this "
+                                                        f"computer: {escape_markup(', '.join(sorted(only_in)))}.[/dim]"})
 
         def validate(v: dict) -> str | None:
             if v["where"] == "folder":
@@ -107,66 +109,104 @@
                 if g and not v.get("override"):
                     return f"Not into {t}: {g}. Pick another folder (or tick Override)."
             else:
-                if maps and not any(host_targets(p) for p in guard_paths):
+                if guard_paths and len(no_place) == len(guard_paths):
                     return "That path isn't on one of the plan's folder mappings, so it has no original location."
-                for p in guard_paths:
-                    g = path_guard(p if not maps else (host_targets(p)[0][2] if host_targets(p) else p))
+                for u in (u for p in guard_paths for u in units(p)):
+                    g = path_guard(u["guard"])
                     if g and not v.get("override"):
-                        return f"Restoring over {p}: {g}. Tick Override if you mean it."
+                        return f"Restoring over {u['guard']}: {g}. Tick Override if you mean it."
             return None
 
-        def go(v: dict | None) -> None:
-            if not v:
-                return
+        def commands(v: dict) -> tuple[list[list[str]], list[str]]:
+            """(the restic commands, what can't be put back and why). Looks into the backup: never on the screen's thread."""
             ow = ["--overwrite", v["overwrite"]] if newer and v.get("overwrite") else []
-            cmds: list[list[str]] = []
             if v["where"] == "folder":
                 t = os.path.expanduser(v["target"].strip())
                 if ctx["sudo"] and v.get("mine"):
                     # root only READS the backup (restic dump); the files are written by you, as yours — root never
                     # writes into your folder (a link put there mid-restore could aim its writes elsewhere), and
                     # nothing already in the folder changes owner
-                    Path(t).mkdir(parents=True, exist_ok=True)
-                    cmds.append(mine_restore_cmd(ctx, sid, path, is_dir, t, v.get("overwrite") or "always"))
-                else:
-                    c = ["restore", sid, "--target", t] + (["--include", restic_literal(path)] if path else []) + ow
-                    cmds.append(restic_ctx_cmd(ctx, *c))
-                if not ctx["sudo"]:
-                    Path(t).mkdir(parents=True, exist_ok=True)
-                dest = t
-            else:
-                for p in guard_paths:
-                    for src, inc, tgt in host_targets(p):
-                        c = ["restore", src, "--target", tgt] + (["--include", restic_literal(inc)] if inc else []) + ow
-                        if src == sid and path is None:
-                            c = ["restore", sid, "--target", "/"] + ow
-                        cmds.append(restic_ctx_cmd(ctx, *c))
-                    if not maps and path is None:
-                        break
-                dest = "the original location"
-            cmds = [c for i, c in enumerate(cmds) if c not in cmds[:i]]   # (the same restore once, never twice)
-            if not cmds:
-                self.set_status("Nothing to restore.")
+                    return [mine_restore_cmd(ctx, sid, path, is_dir, t, v.get("overwrite") or "always")], []
+                return [restic_ctx_cmd(ctx, "restore", sid, "--target", t,
+                                       *(["--include", restic_literal(path)] if path else []), *ow)], []
+            todo = [u for p in guard_paths for u in units(p)]
+            if path is None and not no_place and all(u["src"] == sid for u in todo):     # (everything, where it was)
+                return [restic_ctx_cmd(ctx, "restore", sid, "--target", "/", *ow)] if todo else [], []
+            cmds: list[list[str]] = []
+            left = [f"{p} — not on one of the plan's folder mappings" for p in no_place]
+            for u in todo:
+                if u["look"]:      # (a mapping inside what's restored: is it in this backup, and a folder or one file?)
+                    typ, why = snap_entry(ctx, snap, u["look"])
+                    if typ is None:
+                        raise ValueError(f"Couldn't look into the backup for {u['look']}: {why.strip()[-300:]}\n\n"
+                                         "Nothing was changed. Try again.")
+                    if not typ:
+                        left.append(f"{u['look']} — not in this backup")
+                        continue
+                    if typ != "dir":
+                        if os.path.basename(u["look"]) != os.path.basename(u["to"]):
+                            left.append(f"{u['look']} — one file, called {u['to']} on this computer: restore it into a "
+                                        "separate folder and copy it there")
+                            continue
+                        u = {**u, "src": f"{sid}:{os.path.dirname(u['look'])}", "to": os.path.dirname(u["to"]),
+                             "inc": "/" + os.path.basename(u["look"])}
+                cmds.append(restic_ctx_cmd(ctx, "restore", u["src"], "--target", u["to"],
+                                           *(["--include", restic_literal(u["inc"])] if u["inc"] else []),
+                                           *[a for x in u["cut"] for a in ("--exclude", restic_literal(x))], *ow))
+            return [c for i, c in enumerate(cmds) if c not in cmds[:i]], left     # (the same restore once, never twice)
+
+        def go(v: dict | None) -> None:
+            if not v:
                 return
+            # (sudo first: what's read from the backup to build the command needs it too)
             if ctx["sudo"] and not self._prime_sudo():
                 return
-            if len(cmds) == 1:
-                full = cmds[0]
-            elif all(c[:2] == ["sudo", "-n"] for c in cmds):   # one root task rather than sudo inside a script
-                full = ["sudo", "-n", "sh", "-c", " && ".join(shlex.join(c[2:]) for c in cmds)]
-            else:
-                full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
-            self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full)
+            dest = "the original location"
+            if v["where"] == "folder":
+                dest = os.path.expanduser(v["target"].strip())
+                if not ctx["sudo"] or v.get("mine"):
+                    try:
+                        Path(dest).mkdir(parents=True, exist_ok=True)
+                    except OSError as e:
+                        self._result("♻️ Restore", False, f"The folder {dest} can't be made: {e.strerror or e}. Nothing was "
+                                     "restored — pick another folder, or check that its drive is connected and can be written to.")
+                        return
+
+            def build() -> None:
+                try:
+                    cmds, left = commands(v)
+                except (OSError, ValueError) as e:
+                    self.call_from_thread(self._result, "♻️ Restore", False, str(e))
+                    return
+                self.call_from_thread(start, cmds, left)
+
+            def start(cmds: list[list[str]], left: list[str]) -> None:
+                if not cmds:
+                    self._result("♻️ Restore", False, "Nothing to restore." + ("\n\n" + "\n".join(left) if left else ""))
+                    return
+                if len(cmds) == 1:
+                    full = cmds[0]
+                elif all(c[:2] == ["sudo", "-n"] for c in cmds):   # one root task rather than sudo inside a script
+                    full = ["sudo", "-n", "sh", "-c", " && ".join(shlex.join(c[2:]) for c in cmds)]
+                else:
+                    full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
+                self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full, left)
+
+            self.set_status("⏳ Getting the restore ready…")
+            self.run_worker(build, thread=True, group="snap-restore-prep")
 
         # (a typed "I agree" only where something of yours can be overwritten — a new, separate folder touches nothing)
         self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate,
                                    agree=restore_needs_agree), go)
 
     @work(group="snap-restore")
-    async def _snapshot_restore_run(self, title: str, cmd: list[str]) -> None:
+    async def _snapshot_restore_run(self, title: str, cmd: list[str], left: list[str] | None = None) -> None:
         rc, _out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
                                                         "no-log-for-restores", True)
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
+        if left:
+            self._result("♻️ Restore", rc == 0, ("Done, but for:" if rc == 0 else f"The restore failed (exit {rc}). Also not put "
+                         "back:") + "\n\n" + "\n".join(left))
 
     def _engine_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
         kind = ctx["kind"]
@@ -245,7 +285,7 @@
                 pw = ""
             envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])), "KOPIA_PASSWORD": pw,
                     "KOPIA_CHECK_FOR_UPDATES": "false"}
-        ctx = {"kind": engine, "label": f"{job['name']} ({engine}) → {r['repo']}", "repo": r["repo"],
+        ctx = {"kind": engine, "label": f"{job['name']} ({engine}) → {_no_login(r['repo'])}", "repo": r["repo"],
                "pass_file": r.get("password_file") or job.get("password_file", ""), "sudo": False, "env": {},
                "envd": envd, "flags": [], "filter": [], "maps": [], "name": job["name"], "script": str(script),
                "repo_index": idx, "sources": srcs, "prefix": r.get("tag") or job["name"],
@@ -259,7 +299,7 @@
         if not jobs:
             self.set_status(f"There are no {engine} jobs yet — add one from ≡ Actions.")
             return
-        items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], str(i)) for i, j in enumerate(jobs)]
+        items = [(f"{j['name']}  —  {sources_display(j)} → {_no_login(j['repo'])}"[:110], str(i)) for i, j in enumerate(jobs)]
         pre: set[str] = set()
         try:
             row = self.query_one(f"#{engine}-table", DataTable).cursor_row

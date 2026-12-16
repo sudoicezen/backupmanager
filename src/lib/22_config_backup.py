@@ -84,9 +84,9 @@ RESTORE_KIT_SH = r'''#!/usr/bin/env bash
 #              --data       also bring back the files that are missing, from each job's newest copy (with --yes: without
 #                           asking). Without it, --yes leaves a job with missing files paused
 #              --dry-run    only show what would be done
-#              --from=local | --from=cloud   jobs that back up to several places: restore from a local / USB
-#                           drive, or from the cloud (default: the destination you marked as preferred in
-#                           backupmanager, else the first one that's connected; without --yes it asks)
+#              --from=local | --from=cloud   backups that go to several places: look only in the local / USB
+#                           ones, or only in the cloud (default: every place that's connected is looked at, and
+#                           the newest copy is used)
 #
 #  What it does, in order — every step is shown before it runs and can be skipped:
 #    1. unpacks the archive (asks for the passphrase if it's encrypted)
@@ -128,12 +128,14 @@ die()  { printf '%s✘ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
 ask()  {   # ask "question" [default y|n]
     local def="${2:-y}" r
     if [ "$YES" = 1 ]; then return 0; fi
-    read -r -p "$1 [$([ "$def" = y ] && echo Y/n || echo y/N)] " r </dev/tty || r=""
+    # (an empty line is the default; no answer at all - Ctrl-D, the terminal gone - is never a yes)
+    read -r -p "$1 [$([ "$def" = y ] && echo Y/n || echo y/N)] " r </dev/tty || { [ "$DRY" = 1 ]; return; }
     r="${r:-$def}"; [[ "$r" =~ ^[Yy] ]]
 }
 run()  { if [ "$DRY" = 1 ]; then say "   would run: $*"; else "$@"; fi; }
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
 asroot() { if [ "$DRY" = 1 ]; then say "   would run as root: $*"; else $SUDO "$@"; fi; }
+[ "$YES$DRY" != 00 ] || { : </dev/tty; } 2>/dev/null || die "There's no terminal here to ask you anything on. Start it in one (over ssh: ssh -t), or use --yes to go on without questions."
 
 # ---------- 0. the package manager ----------
 PM=""
@@ -189,7 +191,8 @@ if [ -z "$ARCHIVE" ]; then
 fi
 WORK=$(mktemp -d /tmp/bm-restore-XXXXXX) || die "mktemp failed"
 chmod 700 "$WORK"
-trap 'rm -rf "$WORK"' EXIT
+PKGD=""
+trap 'rm -rf "$WORK" ${PKGD:+"$PKGD"}' EXIT
 if [[ "$ARCHIVE" == *:* && ! -e "$ARCHIVE" ]]; then
     command -v rclone >/dev/null 2>&1 || die "$ARCHIVE looks like an rclone remote, but rclone isn't set up here. Download the archive (e.g. from the provider's website) and pass the file instead."
     say "Downloading $ARCHIVE…"
@@ -202,7 +205,7 @@ TAR="$ARCHIVE"
 if [ "$(head -c 2 "$ARCHIVE" | od -An -tx1 | tr -d ' \n')" != "1f8b" ]; then
     need gpg gnupg || need gpg gpg || die "gpg is needed to decrypt this archive."
     say "The archive is encrypted — enter the passphrase you chose when it was made."
-    gpg --quiet --pinentry-mode loopback --no-symkey-cache -o "$WORK/config.tar.gz" -d "$ARCHIVE" </dev/tty || die "Couldn't decrypt (wrong passphrase?)."
+    ( umask 077; gpg --quiet --pinentry-mode loopback --no-symkey-cache -o "$WORK/config.tar.gz" -d "$ARCHIVE" </dev/tty ) || die "Couldn't decrypt (wrong passphrase?)."
     TAR="$WORK/config.tar.gz"
 fi
 mkdir "$WORK/x"
@@ -243,6 +246,15 @@ import re
 STORED = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")   # (a saved version's name in 🗂 file history)
 SSHKEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
                     rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
+def path_starts(before):   # is this where a path starts? (backupmanager's _path_starts_here: keep them the same)
+    # not inside another path (/mnt/usb/home/alex), and not after the ":" of another computer or a remote (alex@nas:/home/alex)
+    if re.search(rb"(?:\\[nrt]|[=:]-|file://)\Z", before): return True
+    if re.search(rb"[A-Za-z0-9._~/\-})\x80-\xff]\Z", before): return False
+    if not before.endswith(b":"): return True
+    word = re.search(rb"[^\s\"'`,;=(|&<>]*\Z", before[:-1]).group()     # (/a:/home/alex/b is a list of paths)
+    return (b"/" in word and b"://" not in word) or bool(re.search(rb"(?:PATH\}?|:local)\Z", word))
+def remap(data, old, new):
+    return re.sub(re.escape(old) + rb"(?=[/\"'\s:;\\]|$)", lambda m: new if path_starts(data[max(0, m.start() - 500):m.start()]) else m.group(), data)
 def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak_allowed_dest)
     d, n = os.path.dirname(p), os.path.basename(p)
     if any(ord(c) < 32 or ord(c) == 127 for c in p):      # (a line break in a name was read as a second file)
@@ -342,6 +354,37 @@ elif cmd == "units":   # unit \t system? \t enabled-state
             print("\t".join([f["unit"], "1" if f.get("root") else "0", f.get("enabled") or ""]))
 elif cmd == "oldhome":
     print(man.get("home",""))
+elif cmd == "remap":   # FILE: the old home folder in it becomes this one
+    p = sys.argv[3]; data = open(p, "rb").read()
+    new = remap(data, os.fsencode(man["home"]), os.fsencode(HOME))
+    if new != data:
+        with open(p, "wb") as fh: fh.write(new)
+elif cmd == "fstab":   # OLD CURRENT WORK → what to do with each line that isn't in CURRENT \x20 its mount point as written \x20 the line
+    # add: now. later: it would cover what's in use until the next start. home, system: never added on its own. away: its drive isn't here
+    def plain(x): return re.sub(rb"\\(040|011|012|134)", lambda m: bytes([int(m.group(1), 8)]), x)
+    def rows(p):
+        try: L = open(p, "rb").read().split(b"\n")
+        except FileNotFoundError: return
+        for ln in L:
+            f = ln.split()
+            if len(f) > 2 and not f[0].startswith(b"#"): yield ln.strip(), f, os.path.normpath(os.fsdecode(plain(f[1])))
+    def here(spec):      # (udev writes a space in a label as \x20)
+        k, _, v = spec.partition(b"=")
+        d = {b"UUID": "uuid", b"LABEL": "label", b"PARTUUID": "partuuid", b"PARTLABEL": "partlabel"}.get(k)
+        if not d: return not spec.startswith(b"/dev/") or os.path.exists(plain(spec))
+        try: names = os.listdir(b"/dev/disk/by-" + d.encode())
+        except OSError: return False
+        return plain(v.strip(b'"')) in [re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]), n) for n in names]
+    def covers(mp, paths): return any(under(b, a) for a in (mp, os.path.realpath(mp)) for p in paths for b in (p, os.path.realpath(p)))
+    have = {mp for _, _, mp in rows(sys.argv[4])}
+    for ln, f, mp in rows(sys.argv[3]):
+        if not mp.startswith("/") or mp in ("/", "/boot", "/boot/efi", "/efi") or f[2] == b"swap" or mp in have: continue
+        if not here(f[0]): how = "away"
+        elif covers(mp, [HOME + x for x in ("/.config/backupmanager", "/.config/systemd/user", "/.config/rclone", "/.ssh", "/scripts")]): how = "home"
+        elif covers(mp, ["/usr/bin", "/usr/local/lib/backupmanager", "/etc/systemd/system", "/etc/backupmanager", "/var/lib/backupmanager"]): how = "system"
+        elif not os.path.ismount(mp) and (covers(mp, [sys.argv[5]]) or mp in ("/tmp", "/var/tmp", "/var/log", "/var/cache", "/run", "/run/lock", "/dev", "/dev/shm")): how = "later"
+        else: how = "add"
+        sys.stdout.buffer.write(how.encode() + b" " + f[1] + b" " + ln + b"\n")
 elif cmd == "tools":
     st = state(); names = {os.path.basename(f["path"]) for f in man["files"]}
     need = set()
@@ -447,7 +490,7 @@ class Restic:
             except ValueError: continue
             if d.get("struct_type") == "node" or d.get("message_type") == "node": out.append((d["path"], d.get("type") == "dir", (d.get("mode") or 0) & 0o777))
         return out
-    def bring(s, sid, frm, to, miss):      # (only what's missing is named, so nothing that's there is touched. None: everything)
+    def bring(s, sid, frm, to, miss, over):      # (only what's missing is named, so nothing that's there is touched. None: everything. over: what's there is replaced)
         v = re.match(rb"restic (\d+)\.(\d+)", call(["restic", "version"], s.pre, s.root))
         if frm == to:
             for b in batches(lambda m: ["--include", lit(frm.rstrip("/") + ("/" + m if m else ""))], miss or [""]):
@@ -461,7 +504,7 @@ class Restic:
             try:
                 for b in batches(lambda m: ["--include", lit(frm.rstrip("/") + ("/" + m if m else ""))], miss or [""]):
                     call(["restic", *s.flags, "restore", sid, "--target", t, *b], s.pre, s.root)
-                py(MERGE, t + frm, to, "1" if miss is None else "0", root=s.root)
+                py(MERGE, t + frm, to, "1" if over else "0", root=s.root)
             finally: call(["rm", "-rf", "--", t], root=s.root)
 MERGE = """import os,sys
 a,b,over=sys.argv[1:4]
@@ -514,7 +557,7 @@ class Borg:
             d = json.loads(x); m = d.get("mode") or ""
             out.append(("/" + d["path"].lstrip("/"), d.get("type") == "d", sum(1 << (8 - i) for i, c in enumerate(m[1:10]) if c in "rwxst")))
         return out
-    def bring(s, sid, frm, to, miss):
+    def bring(s, sid, frm, to, miss, over):
         base, strip = ("/", []) if frm == to else (to, ["--strip-components", str(len([x for x in frm.split("/") if x]))])
         for b in batches(lambda m: ["pp:" + (frm.strip("/") + ("/" + m if m else "")).lstrip("/")], miss or [""]):
             call(["borg", "extract", *strip, f"{s.repo}::{sid}", *b], s.pre, ok=(0, 1), cwd=base)
@@ -539,8 +582,8 @@ class Kopia:
     def files(s, sid, frm):
         out = call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n")    # ("ID/folder/file")
         return [(frm.rstrip("/") + x[len(sid):].rstrip("/"), x.endswith("/"), 0) for x in out if x.startswith(sid + "/")]
-    def bring(s, sid, frm, to, miss):
-        call([*s.k, "snapshot", "restore", *(["--skip-existing"] if miss else []), sid, to], s.pre)
+    def bring(s, sid, frm, to, miss, over):
+        call([*s.k, "snapshot", "restore", *([] if over else ["--skip-existing"]), sid, to], s.pre)
 class Tar:
     note, root = "", False
     def __init__(s, j, n):
@@ -568,12 +611,12 @@ class Tar:
             x = re.sub(rb"\\([0-7]{3}|.)", lambda m: bytes([int(m.group(1), 8)]) if len(m.group(1)) == 3 else {b"n": b"\n", b"t": b"\t", b"r": b"\r", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"v": b"\v"}.get(m.group(1), m.group(1)), x)
             if x: out.append((os.path.join(s.base, os.fsdecode(x)).rstrip("/"), x.endswith(b"/"), 0))
         return out
-    def bring(s, sid, frm, to, miss):      # (members as they're called in the archive; another user name's folder goes to this one)
+    def bring(s, sid, frm, to, miss, over):      # (members as they're called in the archive; another user name's folder goes to this one)
         rel = os.path.relpath(frm, s.base)
         fd, lst = tempfile.mkstemp(dir=W)
-        with os.fdopen(fd, "wb") as fh: fh.write(b"".join(os.fsencode(os.path.join(rel, m) if m else rel) + b"\0" for m in miss or [""]))
+        with os.fdopen(fd, "wb") as fh: fh.write(b"".join(os.fsencode(m if m and rel == "." else os.path.join(rel, m) if m else rel) + b"\0" for m in miss or [""]))
         deep = len([x for x in rel.split("/") if x not in ("", ".")])
-        s.read(sid, f"tar -x -p {s.extra}{'--skip-old-files ' if miss else ''}--no-wildcards --strip-components={deep} -C {shlex.quote(to)} --null -T {shlex.quote(lst)}")
+        s.read(sid, f"tar -x -p {s.extra}{'' if over else '--skip-old-files '}--no-wildcards --strip-components={deep} -C {shlex.quote(to)} --null -T {shlex.quote(lst)}")
 ENGINE = {"restic": Restic, "borg": Borg, "kopia": Kopia, "tar": Tar, "backrest": Backrest}
 def sources(j):
     return [real(x) for x in (j.get("sources") or [j.get("source", "")]) if x]
@@ -634,13 +677,18 @@ def there(p, root=False):
     return subprocess.call([*SUDO, "test", "-d", p]) == 0 if root else os.path.isdir(p)
 
 def in_copy(R, frm, to):     # its newest snapshots there that hold files of this folder → (id, when, files, folders' modes) or None
+    # → also: is it one file, not a folder (its place is then the folder it's in)
     L = R.snaps(to, frm); base = frm.rstrip("/")
     # (the newest backup may have been made after the files were gone, or while that folder was skipped: the newest one that has any)
     for sid, when in L[:40]:
         if R.__dict__.get("last", ("",))[0] != sid: R.last = (sid, R.files(sid, frm))
+        # (a link to a folder is only the link in a backup: what's behind it isn't there)
+        if any(p == base and not d for p, d, _ in R.last[1]) and not (os.path.islink(to) and os.path.isdir(to)):
+            up = os.path.dirname(base)
+            return sid, when, [(os.path.basename(base), False)], next((m for p, d, m in R.last[1] if p == up and d), 0), when != L[0][1], True
         inside = [(p[len(base) + 1:], d) for p, d, _ in R.last[1] if p.startswith(base + "/")]
         inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT]
-        if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1]
+        if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1], False
     return None
 def check_backup(kind, j, only):
     # every place that is on is asked; those whose copy is as new as the newest (within a day: one run fills them one after the other)
@@ -663,15 +711,20 @@ def check_backup(kind, j, only):
             res.append({"to": to, "state": "error" if bad else "nocopy", "why": bad[0][1] if bad else "no backup there holds files of it"}); continue
         now = time.time() + 86400; top_t = max((g[1] for g in got.values() if g[1] < now), default=max(g[1] for g in got.values()))
         for n in got:
-            sid, when, inside, mode, older = got[n]
+            sid, when, inside, mode, older, one = got[n]
+            if one and os.path.basename(to) != os.path.basename(frm):      # (a folder Backrest saw under another name)
+                if not lost(os.path.dirname(to), [os.path.basename(to)], R[n].root): res.append({"to": to, "state": "ok"})
+                else: res.append({"to": to, "state": "error", "why": f"{to} is gone; it's called {frm} in the backup: bring it back by hand"})
+                continue
             if when < top_t - 86400 and not only: continue
             odd = [p for p, d in inside if not d and "�" in p]       # (a name the tool can't give as it is)
             inside = [(p, d) for p, d in inside if "�" not in p]
-            gone = lost(to, [p for p, _ in inside], R[n].root)
+            at, old = (os.path.dirname(to), os.path.dirname(frm)) if one else (to, frm)
+            gone = lost(at, [p for p, _ in inside], R[n].root)
             files = [p for p, d in inside if not d]; miss = [p for p in files if p in gone]
             # (a folder that's gone as a whole is asked for once, not file by file)
             top = [p for p, _ in inside if p in gone and os.path.dirname(p) not in gone]
-            res.append({"to": to, "frm": frm, "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) else "part", "sid": sid, "when": shown(when),
+            res.append({"to": to, "dir": at, "frm": old, "one": inside[0][0] if one else "", "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) else "part", "sid": sid, "when": shown(when),
                         "older": older, "n": len(miss), "miss": top, "eg": miss[:3], "mode": mode, "odd": len(odd), "note": R[n].note, "off": off(kind, j, n)})
             if miss and (R[n].note or off(kind, j, n)): res[-1]["state"] = "unsure"
             if not miss and off(kind, j, n): res[-1]["state"] = "unsure"
@@ -722,15 +775,21 @@ def skip_of(j):      # the job's own "Skip these" list: what it names was left o
     return out
 SSH = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
 KEPT = ".backupmanager-kept/replaced-" + os.environ.get("KIT_STAMP", "x")
-def reverse(j, src, dst, dry, newer):    # the sync the other way round: adds what's missing in src — and (kept aside) replaces what's newer in dst: "time",
-    # or what differs: "size"
+def reverse(j, src, dst, dry, newer, names=None):    # the sync the other way round: adds what's missing in src — and (kept aside) replaces what's newer in
+    # dst: "time", or what differs: "size" → what's missing, what's newer, folders that are missing (rclone: one list, makes folders itself).
+    # names (rsync): only these, as the look before gave them: a whole run also gives the folders that are there the copy's owner and permissions
     root = j.get("trigger") == "cron-root"
     if j.get("tool") == "rsync":
+        if names is not None and not names: return [], [], []
         a = ["rsync", "-a", "--timeout=600", "--partial-dir=.rsync-partial", "--out-format=%i %n", "-e", SSH, *[f"--exclude={x}" for x in SKIP + skip_of(j)]]
-        a += ["--update", "--modify-window=1"] + ([] if dry else ["--backup", "--backup-dir=" + KEPT]) if newer else ["--ignore-existing"]
-        out = call(a + (["-n"] if dry else []) + [dst.rstrip("/") + "/", src.rstrip("/") + "/"], root=root).decode(errors="replace").splitlines()
-        hit = [x.split(" ", 1) for x in out if x[:2] in (">f", "<f", "cL")]
-        return [x[1].split(" -> ")[0] for x in hit if "+++" in x[0]], [x[1] for x in hit if "+++" not in x[0]]
+        a += ["--update", "--modify-window=1"] + ([] if dry else ["--backup", "--backup-dir=" + KEPT, "--no-perms", "--no-owner", "--no-group"]) if newer else ["--ignore-existing"]
+        a += ["--files-from=-", "--from0", "--no-implied-dirs"] if names is not None else []
+        # ("./": a name that starts with # is no comment)
+        out = call(a + (["-n"] if dry else []) + [dst.rstrip("/") + "/", src.rstrip("/") + "/"], root=root, data=b"\0".join(b"./" + os.fsencode(x) for x in names or [])).split(b"\n")
+        # (rsync writes a byte it can't show as \#ooo)
+        hit = [(w, os.fsdecode(re.sub(rb"\\#([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), n))) for w, _, n in (x.partition(b" ") for x in out)]
+        files = [(w, n) for w, n in hit if w[:2] in (b">f", b"<f", b"cL")]
+        return [n for w, n in files if b"+++" in w], [n for w, n in files if b"+++" not in w], [n.rstrip("/") for w, n in hit if w[:2] == b"cd" and b"+++" in w and n != "./"]
     a = ["rclone", "copy", dst, src, "--ask-password=false", "--contimeout=30s", "--retries=3", "--use-json-log", "-v", "--stats=0",
          *[x for p in SKIP + [".backupmanager-kept/**", "lost+found/**", ".bm-restoring-*/**"] + skip_of(j) for x in ("--exclude", p)]]
     a += ["--update" if newer == "time" else "--size-only"] + ([] if dry else ["--backup-dir", src + ("" if src.endswith(":") else "/") + KEPT]) if newer else ["--ignore-existing"]
@@ -743,7 +802,7 @@ def reverse(j, src, dst, dry, newer):    # the sync the other way round: adds wh
         bad = ([x.get("msg", "") for x in L if x.get("level") in ("error", "critical", "fatal")] or [""])[-1]
         if "backup-dir" in bad: bad = "this rclone can't keep what it replaces: a newer one is needed (https://rclone.org/downloads/)"
         raise No(bad[:300] or f"rclone: exit code {r.returncode}")
-    return [x.get("object", "?") for x in L if x.get("skipped") == "copy" or str(x.get("msg", "")).startswith(("Copied (new)", "Skipped copy", "Not copying as --dry-run"))], []
+    return [x.get("object", "?") for x in L if x.get("skipped") == "copy" or str(x.get("msg", "")).startswith(("Copied (new)", "Skipped copy", "Not copying as --dry-run"))], [], []
 def keeps_times(j, loc):    # (a place that doesn't keep file times can't say which copy is newer)
     if j.get("tool") == "rsync": return True
     try: return json.loads(call(["rclone", "backend", "features", loc if local(loc) else loc.split(":", 1)[0] + ":"], sync_env(j), j.get("trigger") == "cron-root")).get("Precision", 0) < 3600 * 10 ** 9
@@ -774,11 +833,11 @@ def check_pair(j, src, n):
     if local(src): empty = not has_files(src) if not root else not call(["find", "-H", src, "-mindepth", "1", "!", "-type", "d", "!", "-name", ".sync", "!", "-name", LEFT[1], "-print", "-quit"], root=True, ok=(0, 1))
     look = src
     if local(src) and j.get("tool") == "rsync" and not there(src, root): look = tempfile.mkdtemp(dir=W)    # (rsync needs a folder, also to only look)
-    miss, _ = reverse(j, look, dst, True, "")
+    miss, _, _ = reverse(j, look, dst, True, "")
     newer, how = [], "time"
     if not empty and j.get("mode") != "bisync":
         how = "time" if keeps_times(j, src) and keeps_times(j, dst) else "size"
-        a, b = reverse(j, look, dst, True, how)
+        a, b, _ = reverse(j, look, dst, True, how)
         newer = [x for x in b or a if x not in set(miss)]
     r = {"to": src, "frm": dst, "at": n, "n": len(miss), "eg": (miss + newer)[:3], "newer": len(newer), "how": how, "two": j.get("mode") == "bisync", "copy": j.get("mode") == "copy"}
     if empty: r["state"] = "empty" if miss else "nocopy"; r["why"] = f"{dst} has no files either"
@@ -788,16 +847,33 @@ def check_pair(j, src, n):
     else: r["state"] = "unsure" if newer and how == "size" else "part"
     return r
 
-OWN = """import os,sys
-to=sys.argv[1]; s=os.stat(to)
-if s.st_uid:
+# (which of these, the folders above them and the top folder are there, and whose → a line of JSON. Nothing through a link out of the folder)
+WALK = """import json,os,stat,sys
+to=os.fsencode(sys.argv[1]); top=os.path.realpath(to)
+def each(names):
     seen=set()
-    for x in sys.stdin.buffer.read().split(b'\\0'):
-        p=os.path.join(os.fsencode(to),x)
+    for x in names:
+        p=os.path.join(to,x) if x else to
         while p not in seen and len(p)>len(to):
             seen.add(p)
-            if os.path.lexists(p) and os.lstat(p).st_uid==0: os.lchown(p,s.st_uid,s.st_gid)
-            p=os.path.dirname(p)"""
+            d=os.path.realpath(os.path.dirname(p))
+            if os.path.lexists(p) and (d==top or d.startswith(top.rstrip(b'/')+b'/')): yield p,os.lstat(p)
+            p=os.path.dirname(p)
+"""
+STAT = WALK + """
+s=os.stat(to)
+print(json.dumps([[s.st_uid,s.st_gid],{os.fsdecode(p):[s.st_uid,s.st_gid,stat.S_IMODE(s.st_mode)] for p,s in each(sys.stdin.buffer.read().split(b'\\0'))}]))"""
+# (what was there: as it was. What's new and came as root's, in a folder of yours: yours)
+OWN = WALK + """
+old,names=sys.stdin.buffer.read().split(b'\\n',1)
+(u,g),old=json.loads(old)
+if u and os.stat(to).st_uid==0: os.chown(to,u,g)
+for p,s in each(names.split(b'\\0')):
+    o=old.get(os.fsdecode(p))
+    if o:
+        if [s.st_uid,s.st_gid]!=o[:2] and os.geteuid()==0: os.lchown(p,o[0],o[1])
+        if not os.path.islink(p) and stat.S_IMODE(os.lstat(p).st_mode)!=o[2]: os.chmod(p,o[2])
+    elif u and s.st_uid==0: os.lchown(p,u,g)"""
 def folder(to, root):     # the folder itself, when it's gone: closed to others first, then as the backup says; in a folder of yours it's yours
     code = """import os,sys
 p=sys.argv[1]; need=[]
@@ -869,32 +945,45 @@ elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure 
         if r.get("odd"): print(f"  ({r['odd']} file(s) there have names that can't be compared: look yourself)")
 elif KC in ("bring", "whole"):     # KEY: what the last check found missing comes back — or (whole) everything as it was in that backup
     kind, j = J[KARG[0]]
-    try:
-        res = json.load(open(f"{W}/chk.json"))
-        done = set()
-        for r in res:
-            if KC == "whole":
-                if not r.get("sid") or r["to"] in done: continue
-            elif r["state"] not in ("part", "empty", "unsure") or not (r.get("n") or r.get("newer")): continue
-            done.add(r["to"])
-            root = j.get("trigger") == "cron-root" if kind == "sync" else kind == "backrest"
+    try: res = json.load(open(f"{W}/chk.json"))
+    except (OSError, ValueError) as e:
+        print(e); sys.exit(1)
+    done, bad = set(), []
+    for r in res:
+        if KC == "whole":
+            if not r.get("sid") or r["to"] in done: continue
+        elif r["state"] not in ("part", "empty", "unsure") or not (r.get("n") or r.get("newer")): continue
+        done.add(r["to"])
+        root = j.get("trigger") == "cron-root" if kind == "sync" else kind == "backrest"
+        try:
             if kind == "sync":
-                if local(r["to"]): folder(r["to"], root)
-                miss = reverse(j, r["to"], r["frm"], True, "")[0] if root else []
-                if r.get("newer"): reverse(j, r["to"], r["frm"], False, r["how"])
-                reverse(j, r["to"], r["frm"], False, "")
-                if root and local(r["to"]): py(OWN, r["to"], root=True, data=b"\0".join(os.fsencode(x) for x in miss))
+                here = local(r["to"]); new = here and folder(r["to"], root)
+                # (looked at first: only what's missing or newer is asked for, and what was there keeps its owner and permissions —
+                # a copy on a USB stick or a share knows neither)
+                newer = reverse(j, r["to"], r["frm"], True, r["how"])[0 if j.get("tool") != "rsync" else 1] if r.get("newer") else []
+                miss, _, dirs = reverse(j, r["to"], r["frm"], True, "")
+                names = b"\0".join(os.fsencode(x) for x in [*miss, *dirs, *newer, *(f"{KEPT}/{x}" for x in newer)])
+                was_so = py(STAT, r["to"], root=root, data=names) if here else b""
+                try:
+                    if newer: reverse(j, r["to"], r["frm"], False, r["how"], newer)
+                    reverse(j, r["to"], r["frm"], False, "", None if new else miss + dirs)
+                finally:
+                    if here: py(OWN, r["to"], root=root, data=was_so.strip() + b"\n" + names)
                 continue
             # (the folder itself is made here, and some tools leave it as it's made: what the backup says about it counts)
-            new = folder(r["to"], root)
-            miss = None
+            to = r["dir"]; new = folder(to, root)
+            miss = [r["one"]] if r["one"] else None
             if KC == "bring":       # (another place may have brought some of them back already)
-                gone = lost(r["to"], r["miss"], root); miss = [x for x in r["miss"] if x in gone]
+                gone = lost(to, r["miss"], root); miss = [x for x in r["miss"] if x in gone]
                 if not miss: continue
-            ENGINE[kind](j, r["at"]).bring(r["sid"], r["frm"], r["to"], miss)
-            if new and r.get("mode"): call(["chmod", "%o" % r["mode"], r["to"]], root=root)
-    except (No, OSError, ValueError) as e:
-        print(e); sys.exit(1)
+            try: ENGINE[kind](j, r["at"]).bring(r["sid"], r["frm"], to, miss, KC == "whole")
+            finally:
+                if new and r.get("mode"): call(["chmod", "%o" % r["mode"], to], root=root)
+        except (No, OSError, ValueError) as e:     # (one folder's trouble never keeps the others away)
+            x = f"{r['to']}: {e}"
+            if x not in bad: bad.append(x)
+    if bad:
+        print("\n".join(bad)); sys.exit(1)
 elif KC == "marker":
     kind, j = J[KARG[0]]
     try:
@@ -962,19 +1051,21 @@ rclone_old() {
     [ -n "$a" ] && [ "$a" -eq 1 ] && [ "$b" -lt 66 ]
 }
 rclone_now() {   # the current one from rclone's own site: its package, checked against the list of sums published with it
-    local v f m ext d="$WORK/rclone"
+    local v f m ext d
     case "$(uname -m)" in x86_64) m=amd64 ;; aarch64) m=arm64 ;; armv7l) m=arm-v7 ;; *) return 1 ;; esac
     case "$PM" in apt-get) ext=deb ;; dnf|zypper) ext=rpm ;; *) return 1 ;; esac
     need curl curl || return 1
-    mkdir -p "$d"
+    # (a folder of its own: the installer reads the package as another user, and $WORK holds your passwords and keys)
+    d=$(mktemp -d /tmp/bm-rclone-XXXXXX) || return 1
+    PKGD="$d"
     v=$(curl -fsSL --proto '=https' --max-time 60 https://downloads.rclone.org/version.txt | sed -n 's/^rclone \(v[0-9.]*\)$/\1/p')
     [ -n "$v" ] || return 1
     f="rclone-$v-linux-$m.$ext"
     curl -fsSL --proto '=https' -o "$d/SHA256SUMS" "https://downloads.rclone.org/$v/SHA256SUMS" && curl -fsSL --proto '=https' -o "$d/$f" "https://downloads.rclone.org/$v/$f" || return 1
     ( cd "$d" && grep -F "  $f" SHA256SUMS | sha256sum -c --status - ) || { warn "The download doesn't match its published checksum: not used."; return 1; }
-    chmod 755 "$WORK" "$d"; chmod 644 "$d/$f"      # (apt reads it as its own user)
+    chmod 755 "$d"; chmod 644 "$d/$f"      # (apt reads it as its own user)
     case "$PM" in apt-get) asroot apt-get install -y "$d/$f" ;; dnf) asroot dnf install -y "$d/$f" ;; zypper) asroot rpm -U "$d/$f" ;; esac
-    chmod 700 "$WORK"; hash -r
+    rm -rf "$d"; PKGD=""; hash -r
 }
 if rclone_old && [ -n "$(H twoway 2>/dev/null)" ]; then
     warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2): two-way syncs need 1.66 or newer, and your system's own package is older."
@@ -991,12 +1082,11 @@ fi
 
 # ---------- 3. files ----------
 step "3. Settings, passwords, scripts and service files"
-H files >/dev/null   # (shows any file refused)
-NROOT=$(H files 2>/dev/null | awk -F'\t' '$4 == 1 && $5 != "reference"' | wc -l)
-ask "Put back $(H files 2>/dev/null | awk -F'\t' '$5 != "reference"' | wc -l) file(s)$([ "$NROOT" -gt 0 ] && echo " ($NROOT of them as root)")?" y || { warn "Skipped: nothing was put back."; SKIP_FILES=1; }
+# (a list that can't be read is never taken for an empty one)
+FILES=$(H files) || die "Couldn't read the list of files in the archive: nothing was put back."      # (shows any file refused)
+NROOT=$(awk -F'\t' '$4 == 1 && $5 != "reference"' <<<"$FILES" | wc -l)
+ask "Put back $(awk -F'\t' 'NF && $5 != "reference"' <<<"$FILES" | wc -l) file(s)$([ "$NROOT" -gt 0 ] && echo " ($NROOT of them as root)")?" y || { warn "Skipped: nothing was put back."; SKIP_FILES=1; }
 OLDHOME=$(H oldhome)
-# (both as sed needs them: a # . or & in a home folder's path broke the replacement)
-OLDHOME_RE=$(printf '%s' "$OLDHOME" | sed 's/[][\\.*^$+?(){}|#]/\\&/g'); HOME_RE=$(printf '%s' "$HOME" | sed 's/[\\&#]/\\&/g')
 NF=0; KEPT=0; BADF=()
 # put one file back ($1: "" or 1 = as root). Yours is copied aside FIRST; when that can't be done (a full disk), it's left alone. The new
 # one is written beside it and swapped in whole: never half a file in the place of a good one
@@ -1027,8 +1117,8 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
     # files from another home folder (new username): fix the paths inside text files
     # (secrets: only the saved settings copies — never a password or key file)
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && { [[ "$cat" != secrets && "$cat" != sshkeys ]] || [[ "$cat" == secrets && "$dest" == *.json ]]; } && grep -Iq . "$src" 2>/dev/null; then
-        # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
-        sed -i -E "s#${OLDHOME_RE}(/|\"|'|:|;|[[:space:]]|$)#${HOME_RE}\1#g" "$src"
+        # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander; a server's own /home/alex stays
+        H remap "$src" || { BADF+=("$dest"); continue; }
     fi
     # timers and services that run backupmanager's own Python: until the app has been opened once here, that
     # Python doesn't exist yet — use the system's python3 so they work right away
@@ -1065,7 +1155,7 @@ json.dump(d, open(p, "w"), indent=2)' "$src" "$dest" 2>/dev/null \
         put_back "" "$src" "$dest" "$mode" || { BADF+=("$dest"); continue; }
     fi
     NF=$((NF+1))
-done < <(H files 2>/dev/null)
+done <<<"$FILES"
 if [ ${#BADF[@]} -gt 0 ]; then
     warn "${#BADF[@]} file(s) could NOT be put back (is the disk full? df -h) - what was there before is unchanged:"
     printf '      %s\n' "${BADF[@]}" | head -n 20
@@ -1106,37 +1196,39 @@ cron_line() {   # cron_line user|root ID → the line that runs this sync there 
 step "4. /etc/fstab and crontab (only lines that are missing)"
 FSTAB=$(find "$X/files/root/etc" -maxdepth 1 -name fstab 2>/dev/null | head -n 1)
 if [ -n "$FSTAB" ]; then
-    MISSING=$(grep -vE '^\s*(#|$)' "$FSTAB" | while IFS= read -r l; do
-        set -- $l; [ -n "$2" ] || continue
-        [ "$2" = / ] || [ "$2" = /boot ] || [ "$2" = /boot/efi ] || [ "$2" = none ] || [ "$3" = swap ] && continue
-        grep -qE "^[^#]*[[:space:]]$(printf '%s' "$2" | sed 's/[.[\*^$]/\\&/g')[[:space:]]" /etc/fstab || printf '%s\n' "$l"
-    done)
-    # (a drive that isn't here: its line could stop the next start of this computer)
-    NOTHERE=$(while IFS= read -r l; do [ -n "$l" ] || continue
-        d=${l#"${l%%[![:space:]]*}"}; d=${d%%[[:space:]]*}; d=${d//\"/}
-        case "$d" in
-            UUID=*) d="/dev/disk/by-uuid/${d#*=}" ;; LABEL=*) d="/dev/disk/by-label/${d#*=}" ;;
-            PARTUUID=*) d="/dev/disk/by-partuuid/${d#*=}" ;; PARTLABEL=*) d="/dev/disk/by-partlabel/${d#*=}" ;; /dev/*) ;; *) continue ;;
-        esac
-        [ -e "$d" ] || printf '%s\n' "$l"; done <<<"$MISSING")
-    if [ -n "$NOTHERE" ]; then
-        MISSING=$(grep -vxF -- "$NOTHERE" <<<"$MISSING")
-        warn "These were in the old /etc/fstab, but their drives aren't connected here - not added (connect them and run this again):"; say "$NOTHERE" | sed 's/^/    /'
+    TAB=$(H fstab "$FSTAB" /etc/fstab "$WORK") || { warn "Couldn't compare the old /etc/fstab with this one: no line was added."; TAB="?"; }
+    lines() { sed -n "s/^$1 [^ ]* /    /p" <<<"$TAB"; }
+    if [ -n "$(lines away)" ]; then     # (its line could stop the next start of this computer)
+        warn "These were in the old /etc/fstab, but their drives aren't connected here - not added (connect them and run this again):"; lines away
     fi
-    if [ -n "$MISSING" ]; then
-        say "These mounts were in the old /etc/fstab but aren't in this one:"; say "$MISSING" | sed 's/^/    /'
+    if [ -n "$(lines home)" ]; then     # (it would hide the settings just put back - and a home folder that isn't yours could keep you from logging in)
+        warn "These were in the old /etc/fstab, but would be mounted over your home folder or the settings just put back - not added. To have them there again: add them yourself (man fstab), restart, and run this script again."; lines home
+    fi
+    if [ -n "$(lines system)" ]; then
+        warn "These were in the old /etc/fstab, but hold the old computer's own system - not added:"; lines system
+    fi
+    if [ -n "$(lines add)$(lines later)" ]; then
+        say "These mounts were in the old /etc/fstab but aren't in this one:"; lines add; lines later
+        [ -n "$(lines later)" ] && { say "Of these, only mounted from the next start on (that place is in use now):"; lines later; }
         if ask "Add them to /etc/fstab (the current file is kept as /etc/fstab.before-restore-$STAMP) and mount them now?" y; then
-            asroot cp -p /etc/fstab "/etc/fstab.before-restore-$STAMP"
-            printf '\n# added by backupmanager-restore.sh %s\n%s\n' "$STAMP" "$MISSING" | asroot tee -a /etc/fstab >/dev/null
-            say "$MISSING" | awk '{print $2}' | while read -r mp; do asroot mkdir -p "$mp"; done
-            asroot systemctl daemon-reload
-            # (now: the jobs' folders and copies on them are looked at in step 6)
-            while read -r mp; do
-                [ "$DRY" = 1 ] || mountpoint -q "$mp" || asroot mount "$mp" || warn "Couldn't mount $mp (sudo mount $mp says why)."
-            done < <(awk '{print $2}' <<<"$MISSING")
-            [ "$DRY" = 1 ] || ok "Added."
+            if [ -e /etc/fstab ] && ! asroot cp -p /etc/fstab "/etc/fstab.before-restore-$STAMP"; then
+                warn "Couldn't keep a copy of /etc/fstab: nothing was added to it."
+            elif ! printf '\n# added by backupmanager-restore.sh %s\n%s\n' "$STAMP" "$(sed -nE 's/^(add|later) [^ ]* //p' <<<"$TAB")" | asroot tee -a /etc/fstab >/dev/null; then
+                warn "Couldn't add them to /etc/fstab: it's put back as it was."
+                asroot cp -p "/etc/fstab.before-restore-$STAMP" /etc/fstab
+            else
+                [ "$DRY" = 1 ] || ok "Added."
+                asroot systemctl daemon-reload
+                # (now: the jobs' folders and copies on them are looked at in step 6)
+                while read -r how mp _; do
+                    case "$how" in add|later) ;; *) continue ;; esac
+                    mp=${mp//\\040/ }; mp=${mp//\\011/$'\t'}; mp=${mp//\\012/$'\n'}; mp=${mp//\\134/\\}
+                    asroot mkdir -p "$mp"
+                    [ "$how" = later ] || [ "$DRY" = 1 ] || mountpoint -q "$mp" || asroot mount "$mp" </dev/null || warn "Couldn't mount $mp (sudo mount \"$mp\" says why)."
+                done <<<"$TAB"
+            fi
         fi
-    elif [ -z "$NOTHERE" ]; then
+    elif [ -z "$TAB" ]; then
         ok "Nothing missing in /etc/fstab."
     fi
 fi
@@ -1156,7 +1248,7 @@ for who in user root; do
     fi
     # (another user name: the same whole-folder change as in the files — these lines ran scripts in a home that isn't here)
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
-        sed -i -E "s#${OLDHOME_RE}(/|\"|'|:|;|[[:space:]]|$)#${HOME_RE}\1#g" "$CT"
+        H remap "$CT" || { warn "Couldn't change the old home folder's path in the $who crontab lines: left out."; continue; }
     fi
     ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
     # root's crontab: only backupmanager's own sync lines (marked), and only if you say yes — never anything else
@@ -1174,6 +1266,8 @@ step "5. Mount points, mounts and timers (the backup and sync jobs come after a 
 if [ -n "${SKIP_FILES:-}" ] || ! ask "Turn on the timers / mounts / services that were on?" y; then
     warn "Skipped: nothing was turned on."; SKIP_UNITS=1
 fi
+UNITS=""
+[ -n "${SKIP_UNITS:-}" ] || UNITS=$(H units) || die "Couldn't read the list of timers: your files are back, but none was turned on. Run this again."
 [ -z "${SKIP_UNITS:-}" ] && H mountpoints | while read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
 run systemctl --user daemon-reload 2>/dev/null
 asroot systemctl daemon-reload 2>/dev/null
@@ -1192,7 +1286,7 @@ turn_on() {   # turn_on UNIT ROOT
     else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (systemctl --user status $unit)"; return 1; }; fi
 }
 # (root's jobs leave their alerts in this folder, for you: without it they reached nobody)
-if [ -z "${SKIP_UNITS:-}" ] && H units | grep -q "^backupmanager-outbox-$(id -u)\."; then
+if grep -q "^backupmanager-outbox-$(id -u)\." <<<"$UNITS"; then
     asroot install -d -m 755 -o root -g root /var/lib/backupmanager /var/lib/backupmanager/outbox
     asroot install -d -m 750 -o root -g "$(id -g)" "/var/lib/backupmanager/outbox/$(id -u)"
 fi
@@ -1201,8 +1295,11 @@ fi
 is_job() { case "$1" in restic-backup-*|borg-backup-*|kopia-backup-*|tar-backup-*|rclone-sync-*|rclone-sync.*|rclone-copy*|backupmanager-sync-*|backupmanager-backrest-*) return 0 ;; esac; return 1; }
 while IFS=$'\t' read -r unit sys state; do
     [ "$state" = enabled ] || continue
+    # (made for another user number: it would deliver to somebody else here, or to nobody)
+    case "$unit" in backupmanager-outbox-"$(id -u)".*) ;; backupmanager-outbox-*) OTHERBOX=1; continue ;; esac
     is_job "$unit" || turn_on "$unit" "$sys"
-done < <([ -z "${SKIP_UNITS:-}" ] && H units)
+done <<<"$UNITS"
+[ -n "${OTHERBOX:-}" ] && warn "Not turned on: the delivery of alerts from root's jobs (your user number is $(id -u) here, it was another one on the old computer). See the end."
 ok "$ON mount(s) / timer(s) / service(s) turned on, as they were."
 if command -v loginctl >/dev/null 2>&1 && [ ! -e "/var/lib/systemd/linger/$(id -un)" ]; then
     warn "Timers run while you're logged in. To run them even when you aren't: loginctl enable-linger"
@@ -1210,12 +1307,13 @@ fi
 
 # ---------- 6. every job: its folders, then on or paused ----------
 step "6. Your jobs: is everything there?"
+JOBS=$(D jobs) || die "Couldn't read your jobs from the saved settings: no backup or sync was turned on. Run this again."
 declare -A PLAN WHATIS UNITS_OF KINDOF NOFD WHY
 KEYS=(); ONJOBS=0
 while IFS=$'\t' read -r key kind name what nd us; do
     [ -n "$key" ] || continue
     KEYS+=("$key"); KINDOF[$key]=$kind; WHATIS[$key]="$kind '$name': $what"; NOFD[$key]=$nd; UNITS_OF[$key]=$us
-done < <(D jobs)
+done <<<"$JOBS"
 [ ${#KEYS[@]} -gt 0 ] || say "No backup or sync jobs in this archive."
 if [ ${#KEYS[@]} -gt 0 ]; then
     say "Each job's folders are compared with its newest copy. Nothing that's there is replaced or deleted."
@@ -1248,6 +1346,11 @@ decide() {   # decide KEY [last] → PLAN[KEY]: on | pause
         PLAN[$key]=pause; WHY[$key]="it's a two-way sync, and rclone here is too old for it (1.66 or newer: https://rclone.org/downloads/)"; say "   ${WHY[$key]}"; return
     fi
     while :; do
+        # (a sync that deletes, and only one of its places was looked at: what only another one has would go)
+        if [ "$ST" = ok ] && [ -n "$ONLY" ] && [ "$(D deletes "$key")" = yes ]; then
+            say "   This sync deletes on the other side what isn't here: its other places are looked at too."
+            look "$key"; say "$SAID" | sed 's/^/   /'
+        fi
         if [ "$ST" = ok ]; then PLAN[$key]=on; return; fi
         WHY[$key]=$(grep -v '^whole: ' <<<"$SAID" | head -n 1)
         PLAN[$key]=pause
@@ -1270,7 +1373,7 @@ decide() {   # decide KEY [last] → PLAN[KEY]: on | pause
         n=2; case "$ST" in part|empty) n=1 ;; esac
         read -r -p "   Number [$n]: " r </dev/tty || r=2
         case "${r:-$n}" in
-            1) [ "$some" = 1 ] && bring "$key" && { PLAN[$key]=on; return; } ;;
+            1) [ "$some" = 1 ] && bring "$key" ;;      # (whole now: the top of this loop turns it on)
             3) if [ "$ST" != nocopy ] && [ "$(D deletes "$key")" = yes ]; then
                    warn "This sync then DELETES on the other side what isn't here."; agree || continue
                fi
@@ -1291,7 +1394,7 @@ for key in "${KEYS[@]}"; do [ "${PLAN[$key]}" = later ] && decide "$key" last; d
 
 # on: its folder gets its own .sync marker back, then its timer / watcher / crontab line. Paused: what would start it stays off
 PAUSED=(); PSYNC=(); ONLY=""
-MYUNITS=$([ -z "${SKIP_UNITS:-}" ] && H units)
+MYUNITS="$UNITS"
 for key in "${KEYS[@]}"; do
     [ -n "${SKIP_UNITS:-}" ] && { [ "${PLAN[$key]}" = on ] || PAUSED+=("$key"); continue; }
     WASON=0; STARTER=0
@@ -1343,6 +1446,11 @@ if [ ${#PAUSED[@]} -gt 0 ]; then
     say "  Run this script again when their drive is connected or their files are back: it looks again and turns them on."
 fi
 
+if [ -n "${OTHERBOX:-}" ]; then
+    RJ=$(H rootjobs 2>/dev/null)
+    warn "When a job that root runs fails${RJ:+ ($RJ)}, its alert reaches nobody yet: those jobs were made for another user number."
+    say "   open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files (it asks for your sudo password)."
+fi
 if H rootjobs 2>/dev/null | grep -qE 'replication|snapshot'; then
     warn "Jobs that root runs ($(H rootjobs)) may need root's own copies of their keys:"
     say "   open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files (it asks for your sudo password)."
@@ -2636,10 +2744,25 @@ def cfgbak_dest_for(entry: dict) -> Path:
     return HOME / p[2:] if p.startswith("~/") else Path(p)
 
 
+def _path_starts_here(before: bytes) -> bool:
+    """Does a path start after this text? Not inside another path (/mnt/usb/home/alex), and not after the ":" of another
+    computer or a remote (alex@nas:/home/alex): that home folder is the server's, and stays. (The restore script's
+    path_starts does the same: keep them the same.)"""
+    if re.search(rb"(?:\\[nrt]|[=:]-|file://)\Z", before):
+        return True
+    if re.search(rb"[A-Za-z0-9._~/\-})\x80-\xff]\Z", before):
+        return False
+    if not before.endswith(b":"):
+        return True
+    word = re.search(rb"[^\s\"'`,;=(|&<>]*\Z", before[:-1]).group()     # (/a:/home/alex/b is a list of paths)
+    return (b"/" in word and b"://" not in word) or bool(re.search(rb"(?:PATH\}?|:local)\Z", word))
+
+
 def remap_home(data: bytes, old_home: str, new_home: str) -> bytes:
     if not old_home or old_home == new_home:
         return data
-    return re.sub(re.escape(old_home.encode()) + rb"(?=[/\"'\s:]|$)", new_home.encode(), data)
+    return re.sub(re.escape(old_home.encode()) + rb"(?=[/\"'\s:;\\]|$)",
+                  lambda m: new_home.encode() if _path_starts_here(data[max(0, m.start() - 500):m.start()]) else m.group(), data)
 
 
 def _drop_plugin_approvals(data: bytes) -> bytes:

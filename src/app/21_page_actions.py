@@ -2,7 +2,7 @@
     def _br_edit(self, job: dict) -> None:
         r = job.get("retention", {})
         fields = [
-            {"kind": "note", "value": f"[bold]{job['plan_id']}[/bold] → {job['uri']}"},
+            {"kind": "note", "value": f"[bold]{job['plan_id']}[/bold] → {_no_login(job['uri'])}"},
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:", "value": "CUSTOM",
              "options": SCHEDULE_PRESETS},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar (manual = no timer):",
@@ -25,12 +25,14 @@
             {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
              "label": "🔓 Always remove stale locks before each backup and prune — on every destination"},
         ]
-        if len(br_dests(job)) > 1:
+        # (on its own but switched off — split off by an older version while it was: the tick is the only way back on)
+        pick_dests = len(br_dests(job)) > 1 or bool(job.get("disabled"))
+        if pick_dests:
             fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — untick one to stop backing up there for "
                                                     "now (its backups and settings stay). ✂️ Split (Enter on the plan) "
                                                     "makes one its own plan again."})
             fields += [{"kind": "checkbox", "id": f"dest{i}", "value": not d.get("disabled"),
-                        "label": f"{i + 1}. {d['uri']}   ({d['plan_id']})"} for i, d in enumerate(br_dests(job))]
+                        "label": f"{i + 1}. {_no_login(d['uri'])}   ({d['plan_id']})"} for i, d in enumerate(br_dests(job))]
         # 📸 — next to the pre-backup steps: a pause step is added right below
         live_paths = list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d)))
         pools = snapview_pools(live_paths) if shutil.which("zfs") else []
@@ -56,7 +58,7 @@
             why = oncalendar_problem(v.get("sched-custom") or "")
             if why:
                 return why
-            if len(br_dests(job)) > 1 and not any(v.get(f"dest{i}") for i in range(len(br_dests(job)))):
+            if pick_dests and not any(v.get(f"dest{i}") for i in range(len(br_dests(job)))):
                 return "Keep at least one destination switched on (or turn the plan's timer off instead)."
             for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly", "keep-monthly", "keep-yearly"):
                 if not (v.get(k) or "0").isdecimal():
@@ -101,7 +103,7 @@
             new["snap_view"] = bool(v.get("snap_view"))
             if "snap_no_pause_tip" in v:
                 new["snap_no_pause_tip"] = bool(v.get("snap_no_pause_tip"))
-            if len(br_dests(new)) > 1:
+            if pick_dests:
                 for i, d in enumerate(br_dests(new)):
                     d["disabled"] = not v.get(f"dest{i}")
             new["pre_steps"], new["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
@@ -163,6 +165,26 @@
         self.refresh_backrest_page()
         self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
 
+    def _br_ask_places(self, jobs: list[dict], go) -> None:
+        """Before root installs plans it has no record of (imported, split off, brought back): where a folder leads into
+        the system's own places — Docker's volumes, say — you look first, typed; then go(). Without this they were
+        refused with "open the plan and save it", and a plan that isn't there yet can't be opened. Needs cached sudo."""
+        ask = [(j, br_place_changes(j)) for j in jobs]
+        ask = [(j, ch) for j, ch in ask if ch]
+        if not ask:
+            go()
+            return
+
+        def yes() -> None:
+            for j, _ch in ask:
+                j["_places_ok"] = True
+            go()
+        self._confirm("⚠️ Look at these folders first", "Root is going to back up these folders:\n" + "\n".join(
+            f"  {j.get('plan_id') or j['name']} — {c}" for j, ch in ask for c in ch) + "\n\nFor a container's data "
+            "(/var/lib/docker/…) that's expected: confirm. If a folder of yours leads somewhere you don't expect, "
+            "something may have swapped it for a link — cancel and look first (nothing is changed then).",
+            "They're right, back them up", yes, "error")
+
     def _br_real_paths(self, job: dict) -> None:
         """Back up the real folders instead of showing them at Backrest's container paths. Nothing is uploaded
         again (restic stores content, not paths); older snapshots stay and still restore to the right place."""
@@ -172,7 +194,9 @@
                          "\n  ".join(br_live_paths(job)))
             return
         maps = job.get("maps", [])
-        pairs = [(p, br_expand(p, maps)) for p in job.get("paths") or []]
+        # (every destination's: they all switch)
+        pairs = list(dict.fromkeys((p, tuple(br_expand(p, d.get("maps") or [], d.get("excludes"))))
+                                   for d in br_dests(job) for p in d.get("paths") or []))
         missing = [p for p, r in pairs if not r]
         if missing:
             self._result("🔁 Real paths", False, "These plan folders aren't on — and don't contain — any folder "
@@ -191,7 +215,7 @@
         body = ("New snapshots will hold the folders under their real names:\n" +
                 "\n".join(f"  {p}  →  {', '.join(rs)}" for p, rs in pairs) +
                 ("\n  (a folder made of several mounted folders becomes those folders — everything that was "
-                 "in it is still backed up)" if any(len(rs) > 1 or br_real_path(p, maps) is None
+                 "in it is still backed up)" if any(len(rs) > 1 or (maps and br_real_path(p, maps) is None)
                                                   for p, rs in pairs) else "") +
                 "\n\n• Nothing is uploaded again — restic keeps files by content, and all of it is already in the "
                 "repository. But the first run reads and checks every file once (there's no earlier snapshot "
@@ -202,9 +226,15 @@
                 "there, or it keeps adding snapshots under the old paths.")
 
         def go() -> None:
-            prev = json.loads(json.dumps(job))
-            for d in br_dests(job):     # a merged plan: every destination switches
+            new = copy.deepcopy(job)
+            for d in br_dests(new):     # a merged plan: every destination switches
                 d["real_paths"] = True
+            self._br_ask_places([new], lambda: switch(new))
+
+        def switch(new: dict) -> None:
+            prev = json.loads(json.dumps(job))
+            job.clear()
+            job.update(new)
             ok, msg = install_br_job(job, None)
             if not ok:
                 job.clear()

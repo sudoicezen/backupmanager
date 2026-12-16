@@ -191,20 +191,22 @@
                                                         + (f" · {len(mounts)} folder mapping(s)" if mounts else
                                                            " · no mappings (Backrest ran on this computer)")}]
         need_pw: dict[str, str] = {}
+        pw_field: dict[str, str] = {}   # repository id → its field (numbered: an id like "nas.local" can't name one)
         for i, v in enumerate(views):
             ret = ", ".join(f"{k.replace('keep-', '')} {n}" for k, n in v["retention"].items()) or "keep all"
             maps = "; ".join(f"{m['snap']} ← {m['host']}" for m in v["maps"]) if v["maps"] else ", ".join(v["paths"])
             fields.append({"kind": "checkbox", "id": f"p{i}", "value": v["plan_id"] not in done and not any(
                 "refused" in x for x in v["problems"]),
                 "label": f"Plan '{v['plan_id']}'" + (" (already migrated)" if v["plan_id"] in done else "")
-                         + f" — {v['uri']} · {maps} · {v['schedule_note']} · keep {ret}"})
+                         + f" — {_no_login(v['uri'])} · {maps} · {v['schedule_note']} · keep {ret}"})
             for pr in v["problems"]:
                 fields.append({"kind": "note", "value": f"   [yellow]⚠️ {pr}[/yellow]"})
             if not v["password"] and not v["pass_file_host"] and v["repo_id"] not in need_pw:
                 need_pw[v["repo_id"]] = v["uri"]
+                pw_field[v["repo_id"]] = f"pw-{len(pw_field)}"
         for rid, uri in need_pw.items():
-            fields.append({"kind": "input", "id": f"pw-{rid}", "password": True,
-                           "label": f"Password for repository '{rid}' ({uri}):", "value": ""})
+            fields.append({"kind": "input", "id": pw_field[rid], "password": True,
+                           "label": f"Password for repository '{rid}' ({_no_login(uri)}):", "value": ""})
         af = alert_fields(self.state, None, "these plans")
         if any(vw.get("webhook") for vw in views):
             af[0]["options"].insert(0, ("Keep each plan's own Discord webhook from Backrest",
@@ -230,7 +232,7 @@
             for c in chosen:
                 if any("refused" in x for x in c["problems"]):
                     return f"Plan '{c['plan_id']}' can't be migrated as is (see the warning)."
-                if not c["password"] and not c["pass_file_host"] and not v.get(f"pw-{c['repo_id']}"):
+                if not c["password"] and not c["pass_file_host"] and not v.get(pw_field.get(c["repo_id"], "")):
                     return f"Enter the password for repository '{c['repo_id']}'."
             return None
 
@@ -243,10 +245,12 @@
                     t, e = read_root_file(c["pass_file_host"])
                     c["password"] = t.strip()
                 if not c["password"]:
-                    c["password"] = v.get(f"pw-{c['repo_id']}", "")
+                    c["password"] = v.get(pw_field.get(c["repo_id"], ""), "")
             opts = {"alert": v.get("alert", ""), "alert_extras": bool(v.get("alert_extras", True)), "prune": v.get("prune", True),
                     "timers": v.get("timers", True), "stop": v.get("stop", False),
-                    "userconf": v.get("userconf", True)}
+                    "userconf": v.get("userconf", True),
+                    "unticked": [w["plan_id"] for i, w in enumerate(views) if not v.get(f"p{i}") and w["plan_id"] not in done]
+                    + [x.rsplit(": ", 1)[0] for x in unreadable]}
             self.set_status(f"🔐 Checking {len(chosen)} repositor{'y' if len(chosen) == 1 else 'ies'} as root…")
 
             def probe() -> None:
@@ -295,7 +299,9 @@
             if v is None or not self._prime_sudo():
                 return
             notes = []
-            names = {j["name"] for j in self._br_jobs()}
+            # (a merged plan's too: root's password and address files go by name, and it still reads its own)
+            names = {d["name"] for j in self._br_jobs() for d in br_dests(j) if d.get("name")}
+            todo = []
             for view, host, tags in ok_plans:
                 name = sanitize_slug(view["plan_id"]) or "plan"
                 # (the same plan and repository: by address — or by Backrest's repository id, since a remote renamed
@@ -339,10 +345,18 @@
                              if k in job}
                     differs = [w for k, w in (("schedule", "schedule"), ("retention", "retention"),
                                               ("excludes", "excludes")) if job.get(k) != old.get(k)]
-                    job = {**old, **fresh}
+                    job = {**copy.deepcopy(old), **fresh}
+                    if old.get("added_paths"):   # (➕ folders added here: Backrest never knew them)
+                        br_set_added(job, old["added_paths"])
                     if differs:
                         notes.append(f"ℹ️ {view['plan_id']}: Backrest's {', '.join(differs)} differ from this job's — "
                                      "kept yours (change them on the plan here if you want Backrest's).")
+                todo.append((view, job, old))
+            self._br_ask_places([j for _v, j, _o in todo], lambda: install(todo, notes))
+
+        def install(todo: list, notes: list[str]) -> None:
+            left = [r[0]["plan_id"] for r in results if r[1].get("error")]   # (chosen, but not running here)
+            for view, job, old in todo:
                 conf_note = ""
                 prev = json.loads(json.dumps(job))
                 adopted = False
@@ -373,11 +387,22 @@
                     if job["check"].get("enabled"):
                         cok, cmsg, _sc = install_check("backrest", job, self.state)
                         msg += f" Repository checks: {cmsg}"
+                if not ok:
+                    left.append(view["plan_id"])
                 notes.append(("✅ " if ok else "❌ ") + f"{view['plan_id']}: {msg}")
             save_state(self.state)
-            if opts.get("stop") and container:
+            if opts.get("stop") and container and left:
+                # (a plan that didn't make it here is backed up by Backrest alone)
+                notes.append(f"⚠️ Container {container['name']} was left running: {', '.join(left)} "
+                             f"{'is' if len(left) == 1 else 'are'} not set up here, so only Backrest backs "
+                             f"{'it' if len(left) == 1 else 'them'} up. Turn the plans that did move off in Backrest, or "
+                             "they run twice.")
+            elif opts.get("stop") and container:
                 rc, out = _run_quiet(container["cli"] + ["stop", container["id"]], timeout=120)
                 notes.append(f"Stopped container {container['name']}." if rc == 0 else f"⚠️ Couldn't stop it: {out[-200:]}")
+                if rc == 0 and opts.get("unticked"):
+                    notes.append(f"⚠️ Not moved here (you didn't choose them, or they couldn't be read): "
+                                 f"{', '.join(opts['unticked'])} — with the container stopped nothing backs them up.")
             else:
                 notes.append("Remember to turn these plans off in Backrest (or stop its container).")
             notes.append("The plans are now listed on Restic: Backups & Schedules (marked ⟵ Backrest).")
@@ -441,7 +466,7 @@
         if bad:
             self._show_text(f"🔄 '{name}' stays a plan for now", "These destinations don't open as you (a job that "
                             "runs as you would fail there):\n\n" + "\n".join(
-                                f"• {d['uri']}: {why}" for d, _ok, why, _p in bad) + "\n\nOften: an SSH key only "
+                                f"• {_no_login(d['uri'])}: {why}" for d, _ok, why, _p in bad) + "\n\nOften: an SSH key only "
                             "root has, or a login file only root can read. Nothing was changed.")
             return
         text, n = report

@@ -685,7 +685,7 @@
     def _split_job(self, kind: str, job: dict) -> None:
         if kind == "backrest":
             members = job.get("merged_plans") or []
-            opts = [(f"{m['plan_id']} → {m['uri']}", (lambda m=m: self._split_br([m]))) for m in members]
+            opts = [(f"{m['plan_id']} → {_no_login(m['uri'])}", (lambda m=m: self._split_br([m]))) for m in members]
             if len(members) > 1:
                 opts.append(("All of them — every plan on its own again", lambda: self._split_br(list(members))))
             self._menu_fns(f"✂️ Split '{job['plan_id']}' — which destination becomes its own plan again?", opts)
@@ -723,8 +723,10 @@
                 return
             leader = next((j for j in self.state.get("backrest_jobs", []) if any(
                 m is x for x in j.get("merged_plans") or [] for m in members)), None)
-            if not leader:
-                return
+            if leader:
+                self._br_ask_places(members, lambda: split(leader))
+
+        def split(leader: dict) -> None:
             res = []
             for m in members:
                 leader["merged_plans"] = [x for x in leader["merged_plans"] if x is not m]
@@ -732,6 +734,8 @@
                     m["added_paths"] = [x for x in leader["added_paths"] if x in (m.get("paths") or [])]
                     if not m["added_paths"]:
                         m.pop("added_paths")
+                if m.pop("disabled", None):   # (a plan of its own has its timer: switched off, every run would fail)
+                    res.append(f"▶ {m['plan_id']} was switched off as a destination: it backs up again now")
                 self.state["backrest_jobs"].append(m)
                 ok, msg = install_br_job(m, None)
                 # (its own repository check comes back too — the merge had taken its timer away)
@@ -740,20 +744,29 @@
                     msg = (msg + " " if msg else "") + f"Repository check: {cmsg}"
                     if not cok:
                         ok = False
-                res.append(("✅ " if ok else "❌ ") + f"{m['plan_id']} → {m['uri']}" + (f" — {msg}" if msg and ok else
+                res.append(("✅ " if ok else "❌ ") + f"{m['plan_id']} → {_no_login(m['uri'])}" + (f" — {msg}" if msg and ok else
                                                                                        "" if ok else f": {msg}"))
+            if not leader["merged_plans"] and leader.pop("disabled", None):
+                res.append(f"▶ {leader['plan_id']} was switched off as a destination: it backs up again now")
             ok, msg = install_br_job(leader, None)
-            res.append(("✅ " if ok else "❌ ") + f"{leader['plan_id']} keeps {leader['uri']}" + ("" if ok else f": {msg}"))
+            res.append(("✅ " if ok else "❌ ") + f"{leader['plan_id']} keeps {_no_login(leader['uri'])}" + ("" if ok else f": {msg}"))
             save_state(self.state)
             log_activity("Merge", f"Split {len(members)} plan(s) off '{leader['plan_id']}'", "\n".join(res))
             self.refresh_all()
             steps = "" if not leader.get("pre_steps") else ("\n\nThe pre-backup steps stay on "
                                                             f"'{leader['plan_id']}' — if a split-off plan needs them too "
                                                             "(a database dump, pausing an app), add them to it.")
-            self._result("✂️ Split", all(r.startswith("✅") for r in res), "\n".join(res) + "\n\nEach plan runs on "
+            self._result("✂️ Split", not any(r.startswith("❌") for r in res), "\n".join(res) + "\n\nEach plan runs on "
                          "its own schedule again, exactly as before the merge." + steps)
+        lead = next((j for j in self.state.get("backrest_jobs", []) if any(
+            m is x for x in j.get("merged_plans") or [] for m in members)), {})
+        off = [m["plan_id"] for m in members if m.get("disabled")]
+        if lead.get("disabled") and len(members) == len(lead.get("merged_plans") or []):
+            off.append(lead["plan_id"])
         self._confirm("✂️ Split it?", f"{len(members)} plan(s) become separate again — with their own schedule, "
-                      "timer and script, exactly as before they were merged. No backup is touched.", "✂️ Split", go,
+                      "timer and script, exactly as before they were merged. No backup is touched." +
+                      (f"\n\n{', '.join(off)}: switched off now, backs up again after the split. To keep it paused, turn "
+                       "its timer off then (✏️ Edit)." if off else ""), "✂️ Split", go,
                       variant="primary")
 
     # ----- 🗄 repositories: one row each, with what keeps it healthy -----

@@ -990,7 +990,7 @@
             e = j.get("engine", "borg")
             opts.append((f"➕ Add it to the {e} job '{j['name']}' ({j['repo']})", f"job:{e}:{j['name']}"))
         for j in self.state.get("backrest_jobs", []):
-            opts.append((f"➕ Add it to the ⟵ Backrest plan '{j['name']}' ({j['uri']})", f"job:backrest:{j['name']}"))
+            opts.append((f"➕ Add it to the ⟵ Backrest plan '{j['name']}' ({_no_login(j['uri'])})", f"job:backrest:{j['name']}"))
         opts.append(("No thanks", "none"))
         remotes = [r["name"].rstrip(":") for r in self.remotes_list]
         m = re.match(r"^\*-\*-\* (\d\d):(\d\d)", job.get("schedule", ""))

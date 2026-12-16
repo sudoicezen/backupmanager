@@ -131,13 +131,22 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     problems: list[str] = []
     env = dict(e.split("=", 1) for e in (repo.get("env") or []) if isinstance(e, str) and "=" in e)
     password = repo.get("password", "") or env.pop("RESTIC_PASSWORD", "")
+    # (Backrest fills ${NAME} in from its own environment: the real password isn't here — a field asks for it)
+    pw_elsewhere = "${" in str(password)
+    if pw_elsewhere:
+        password = ""
+        env.pop("RESTIC_PASSWORD_FILE", None)
+        env.pop("RESTIC_PASSWORD_COMMAND", None)
     pass_file_host = ""
     if not password and env.get("RESTIC_PASSWORD_FILE"):
         pass_file_host = (map_to_host(env.pop("RESTIC_PASSWORD_FILE"), mounts) if mounts else
                           env.pop("RESTIC_PASSWORD_FILE")) or ""
         if not pass_file_host:
             problems.append("The repository password file isn't on a mapped folder.")
-    if not password and not pass_file_host:
+    if pw_elsewhere:
+        problems.append("Backrest fills this repository's password in from its own environment (${…}) — enter the real "
+                        "one by hand, below.")
+    elif not password and not pass_file_host:
         if env.get("RESTIC_PASSWORD_COMMAND"):
             problems.append("The password comes from RESTIC_PASSWORD_COMMAND — enter it by hand.")
         else:
@@ -146,9 +155,10 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
         env.pop(k, None)
     uri = repo.get("uri", "")
     # Backrest fills ${NAME} / ${file:…} in from its own environment when it runs — read here, it's just that text
-    if any("${" in str(x) for x in [password, uri, *env.values(), *(repo.get("flags") or [])]):
+    if any("${" in str(x) for x in [uri, *env.values(), *(repo.get("flags") or [])]):
         problems.append("Backrest fills some of this repository's settings in from its own environment (${…}) — "
-                        "enter the real password / address by hand.")
+                        "make a copy of config.json with the real address / values in it and import that copy "
+                        "(✍️ Backrest config & mappings).")
     repo_forget = repo.get("forgetPolicy") or repo.get("forget_policy") or {}
     fsch = repo_forget.get("schedule") if isinstance(repo_forget, dict) else None
     # (on in Backrest only with a real schedule — cron or a frequency; {} or a clock alone is off, as in Backrest)
@@ -283,6 +293,12 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
 
 def br_probe(view: dict, password: str) -> dict:
     """Find Backrest's latest snapshot of this plan (as root, the way the job will run)."""
+    # (the same refusals as when the plan is saved, before root starts anything with these settings)
+    rcf = view.get("rclone_conf", "")
+    data = read_bytes_maybe_root(rcf) if rcf and not root_may_read(rcf) else None
+    bad = br_flags_problem([view]) or root_address_problem(view["uri"]) or (root_conf_problem(data) if data else None)
+    if bad:
+        return {"error": f"not checked: {bad}"}
     with tempfile.TemporaryDirectory(prefix="bm-br-") as td:
         pf = Path(td) / "pw"
         fd = os.open(pf, os.O_WRONLY | os.O_CREAT, 0o600)
@@ -292,10 +308,8 @@ def br_probe(view: dict, password: str) -> dict:
         env = {"RESTIC_PASSWORD_FILE": str(pf), "RESTIC_REPOSITORY": view["uri"], "RESTIC_CACHE_DIR": BR_CACHE_DIR,
                **view.get("env", {})}
         tmp_conf = None
-        rcf = view.get("rclone_conf", "")
         if rcf and not root_may_read(rcf):   # root uses a copy of its own, never a file your user can change
             tmp_conf = BR_SECRET_DIR / f".probe-{os.getpid()}.rclone.conf"
-            data = read_bytes_maybe_root(rcf)
             if data is None:   # (never an empty config: the probe would say "no such remote" for the wrong reason)
                 return {"error": f"couldn't read {rcf} (root's copy of it can't be made)"}
             subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)

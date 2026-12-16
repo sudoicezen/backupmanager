@@ -965,7 +965,15 @@
                     if need_root and not self._prime_sudo():
                         self._result("♻ Restore", False, "This needs sudo (it puts back root-owned files).")
                         return
-                    ok, notes = trash_restore(m, self.state)
+                    if m["kind"] == "br":   # (root has no record of its folders any more: you look first, as on saving)
+                        seen = copy.deepcopy(m["entry"])
+                        seen.pop("_places_ok", None)
+                        self._br_ask_places([seen], lambda: restore(bool(seen.get("_places_ok"))))
+                        return
+                    restore()
+
+                def restore(places_ok: bool = False) -> None:
+                    ok, notes = trash_restore(m, self.state, places_ok)
                     self.refresh_all()
                     self._trash_refresh()
                     self._result("♻ " + TRASH_KINDS[m["kind"]][1] + (" restored" if ok else " — not restored"), ok,

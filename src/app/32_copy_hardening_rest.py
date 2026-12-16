@@ -637,7 +637,7 @@
         rj = self.state.get("restic_jobs", [])
         bj = self.state.get("backrest_jobs", [])
         items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], f"r:{i}") for i, j in enumerate(rj)]
-        items += [(f"{j['name']} ⟵ Backrest  —  {', '.join(j.get('paths', []))} → {j['uri']}"[:110], f"b:{i}")
+        items += [(f"{j['name']} ⟵ Backrest  —  {', '.join(j.get('paths', []))} → {_no_login(j['uri'])}"[:110], f"b:{i}")
                   for i, j in enumerate(bj)]
         if not items:
             self.set_status("There are no restic jobs yet — add one from ≡ Actions.")
@@ -704,7 +704,7 @@
         rj = self.state.get("restic_jobs", [])
         bj = self.state.get("backrest_jobs", [])
         items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], str(i)) for i, j in enumerate(rj)]
-        items += [(f"{j['name']} ⟵ Backrest  —  {', '.join(j.get('paths', []))} → {j['uri']}"[:110], str(len(rj) + i))
+        items += [(f"{j['name']} ⟵ Backrest  —  {', '.join(j.get('paths', []))} → {_no_login(j['uri'])}"[:110], str(len(rj) + i))
                   for i, j in enumerate(bj)]
         if not items:
             self.set_status("There are no restic jobs yet — add one from ≡ Actions.")

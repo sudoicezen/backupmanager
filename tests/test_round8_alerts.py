@@ -150,6 +150,27 @@ def test_a_full_home_disk_is_still_reported(channels, monkeypatch):
     assert len(t.go()) == 1, "a preview uses nothing up"
 
 
+def test_a_full_disk_without_a_session_folder_repeats_nothing(channels, monkeypatch):
+    """A folder can still be made on the full disk, but what's copied into it is empty: the next place is used, or all that
+    was told is told again at every check."""
+    t = OsAlerts(channels, monkeypatch)
+    (channels / "zpool").write_text(pool())
+    assert len(t.go()) == 1
+    t.run_dir = str(channels / "none")
+    (channels / "tmp").mkdir()
+    monkeypatch.setenv("TMPDIR", str(channels / "tmp"))
+    cp = channels / "bin" / "cp"
+    cp.write_text(f"""#!/bin/bash
+[[ "$*" == *"/state dir/.new-"* ]] || exec {shutil.which("cp")} "$@"
+for a; do [[ -d "$a" ]] && D="$a"; done
+for a; do [[ -f "$a" ]] && : > "$D/${{a##*/}}"; done
+exit 1
+""")
+    cp.chmod(0o755)
+    assert t.go() == [], "told already"
+    assert not list((channels / "tmp").iterdir())
+
+
 # ---------------------------------------------------------------------------------------------- mail
 class Mail:
     """A small mail server: refuses the addresses in `no` with their code; `got` = who each mail it took went to."""
@@ -310,6 +331,18 @@ def test_an_unusual_backup_is_told_when_the_network_is_back(tmp_path, monkeypatc
     assert BM.anomaly_alerts({}) == 0 and len(tries) == 5, "waited for the network, once"
     net[0] = True
     assert BM.anomaly_alerts({}, wait=False) == 2 and BM.anomaly_alerts({}) == 0
+
+
+def test_waiting_for_the_network_forgets_no_other_run(tmp_path, monkeypatch):
+    """The daily check waits for minutes: what a backup that ended meanwhile told stays told."""
+    monkeypatch.setattr(BM, "ANOMALY_SEEN", tmp_path / "seen.json")
+    monkeypatch.setattr(BM, "backup_anomalies", lambda st: [{"name": "a", "job": {}, "log": "a", "why": ["w"]}])
+
+    def send(*a, **k):
+        (tmp_path / "seen.json").write_text('["b"]')
+        return True
+    monkeypatch.setattr(BM, "send_overdue", send)
+    assert BM.anomaly_alerts({}) == 1 and json.loads((tmp_path / "seen.json").read_text()) == ["a", "b"]
 
 
 def test_a_reminder_counts_when_it_arrived(monkeypatch):

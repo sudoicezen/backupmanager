@@ -31,13 +31,17 @@ WORK=""
 for D in "$RUN" "$REAL_STATE" "${TMPDIR:-/tmp}"; do
     [[ -n "$D" && -d "$D" ]] || continue
     find "$D" -maxdepth 1 -name '.new-bm-os-alerts-*' -type d -user "$UID" -mmin +120 -exec rm -rf -- {} + 2>/dev/null
-    WORK=$(mktemp -d "$D/.new-bm-os-alerts-XXXXXX" 2>/dev/null) && break
+    W=$(mktemp -d "$D/.new-bm-os-alerts-XXXXXX" 2>/dev/null) || continue
+    [[ -z "$WORK" ]] || rm -rf -- "$WORK"
+    WORK="$W"
+    # (a folder can often still be made on a full disk, but the copies in it are empty: what was told is told again, and
+    # the whole log counts as new. Then the next place)
+    find "$FROM" -maxdepth 1 -type f ! -name '.*' -exec cp -a -t "$WORK" -- {} + 2>/dev/null && break
 done
 [[ -n "$WORK" ]] || { echo "No folder to work in (is every disk full?)"; exit 1; }
 trap 'rm -rf -- "$WORK"' EXIT
 export TMPDIR="$WORK"   # (bash keeps long texts in a file there)
-find "$FROM" -maxdepth 1 -type f ! -name '.*' -exec cp -a -- {} "$WORK"/ \; 2>/dev/null
-[[ -n "$WORK" ]] && STATE_DIR="$WORK"
+STATE_DIR="$WORK"
 keep_in() {   # keep_in FOLDER: what was seen, each file swapped in whole
     local F T="$1/.tmp-$$"
     mkdir -p -- "$1" 2>/dev/null || return 1

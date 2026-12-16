@@ -347,6 +347,8 @@ def anomaly_alerts(state: dict, wait: bool = True) -> int:
         if told:
             seen.add(a["log"])
             n += 1
+    with contextlib.suppress(OSError, ValueError):     # (a backup that ended while this waited for the network told of its own)
+        seen |= set(json.loads(ANOMALY_SEEN.read_text()))
     try:
         ANOMALY_SEEN.write_text(json.dumps(sorted(seen)[-500:]))
     except OSError:

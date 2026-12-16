@@ -416,6 +416,7 @@ bm_since_lines() {   # FILE FOLDER… → its lines about those folders (one tak
     while IFS= read -r L; do
         for S; do [[ "${L#*"$TAB"*"$TAB"}" == "$S" ]] && { printf '%s\n' "$L"; break; }; done
     done < "$F"
+    return 0      # (else a last line about another folder made the answer look like a failure)
 }
 bm_before() {   # LAST_SEEN SINCE, "time <tab> id" lines on stdin → the backup of the last run that saw the files: the first one
     # since LAST_SEEN, else (that run failed here, or it's not known) the newest from before SINCE

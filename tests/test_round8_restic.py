@@ -133,6 +133,31 @@ def test_one_file_back_in_an_emptied_folder_never_costs_the_last_good_copy(engin
     assert not BM.held_backups(job, engine) and not holds(engine, job, "good-7.txt") and holds(engine, job, "good-0.txt")
 
 
+def test_kopia_remembers_the_folder_thats_still_away_when_the_other_is_back(box):
+    """All folders emptied, the second one back first: the note about the first was dropped, and its own return cost the good copy."""
+    tmp, one, _pw = box
+    two = tmp / "two"
+    two.mkdir()
+    job, script = make("kopia", "r8two-kopia", box, sources=[str(one), str(two)])
+    for i in range(5):
+        (one / f"one-{i}.txt").write_text(f"{i}")
+        (two / f"two-{i}.txt").write_text(f"{i}")
+    run(script)
+    empty(one)
+    empty(two)
+    run(script)
+    for i in range(5):
+        (two / f"two-{i}.txt").write_text(f"{i}")
+    run(script)
+    assert BM.skipped_folders("kopia", job) == [str(one)] and not BM.held_backups(job, "kopia")
+    run(script)
+    (one / "one-0.txt").write_text("0")
+    run(script)
+    assert holds("kopia", job, "one-3.txt") and BM.held_backups(job, "kopia")
+    run(script)
+    assert holds("kopia", job, "one-3.txt")
+
+
 @pytest.mark.parametrize("engine", ["restic", "borg", "tar"])
 def test_a_drive_that_comes_back_with_less_on_it(engine, box):
     """Away for some runs, and back: whole → nothing extra is kept (tar can't tell, and keeps it); half empty → the

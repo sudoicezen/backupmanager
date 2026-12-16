@@ -141,7 +141,7 @@ def local_mount_info(location: str) -> tuple[str, str]:
         mp = mp.parent
     src = ""
     try:
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
             parts = line.split()
             if len(parts) > 6 and parts[4].replace("\\040", " ") == str(mp) and "-" in parts:
                 i = parts.index("-")
@@ -154,7 +154,7 @@ def local_mount_info(location: str) -> tuple[str, str]:
 def fstab_mount_points() -> list[str]:
     out = []
     try:
-        for line in Path("/etc/fstab").read_text().splitlines():
+        for line in fstab_raw().splitlines():
             f = line.split()
             if len(f) >= 3 and not f[0].startswith("#") and f[1].startswith("/") and f[2] != "swap":
                 out.append(f[1].replace("\\040", " ").rstrip("/") or "/")
@@ -880,10 +880,10 @@ def crumb_scan_roots() -> list[str]:
             "jfs", "reiserfs", "hfsplus", "apfs", "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.mergerfs"}
     out = []
     try:
-        for line in Path("/proc/mounts").read_text().splitlines():
+        for line in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines():
             f = line.split()
             if len(f) > 2 and f[2] in keep:
-                mp = f[1].encode().decode("unicode_escape")
+                mp = fstab_unescape(f[1])
                 if not mp.startswith(("/proc", "/sys", "/dev", "/snap", "/boot", "/var/lib/docker", "/run/user")):
                     out.append(mp)
     except OSError:

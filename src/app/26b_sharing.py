@@ -70,7 +70,7 @@
                 return "Choose exactly one folder."
             if v["path"][0] in ("/", "/etc", "/root", "/boot", "/usr", "/var"):
                 return "Don't share a system folder."
-            bad = share_path_problem(v["path"][0])
+            bad = share_path_problem(v["path"][0], samba=True)
             if bad:
                 return bad
             if v.get("anon") in ("ro", "rw"):
@@ -233,7 +233,7 @@
             if not share.get("hosts_allow"):
                 warn += "\nYou left 'Only allow this network' empty — consider going back and setting it."
             try:
-                cur_conf = SMB_CONF.read_text() if SMB_CONF.exists() else ""
+                cur_conf = SMB_CONF.read_text(errors="replace") if SMB_CONF.exists() else ""
             except OSError:
                 cur_conf = ""
             mtg = smb_map_to_guest(cur_conf)
@@ -404,7 +404,7 @@
             if f == NFS_EXPORTS_FILE:
                 continue
             try:
-                for line_ in f.read_text().splitlines():
+                for line_ in f.read_text(errors="replace").splitlines():
                     s_ = line_.strip()
                     if s_ and not s_.startswith("#"):
                         parts = s_.split(None, 1)

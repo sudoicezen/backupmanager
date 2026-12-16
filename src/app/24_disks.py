@@ -128,6 +128,9 @@
         mounts = fstab_lines_of(d, getattr(self, "disk_rows", [])) if erases else []
         if mounts:
             fields += self._fstab_off_fields(mounts)
+        crypt = crypttab_note(d, getattr(self, "disk_rows", [])) if erases else ""
+        if crypt:
+            fields.append({"kind": "note", "value": "⚠️ " + crypt.replace("[", "\\[")})
         if typed:
             fields.append({"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""})
 
@@ -152,7 +155,7 @@
     def _fstab_off_fields(mounts: list[dict]) -> list[dict]:
         hard = [e for e in mounts if not {"nofail", "noauto"} & set(e["options"].split(","))]
         return [{"kind": "note", "value": "[yellow]⚠️ /etc/fstab mounts this at " + ", ".join(e["file"] for e in mounts) + ".[/yellow] "
-                 "Once it's erased, that line points to nothing" + (" — and the next start would stop in emergency mode, because the "
+                 "Once it's erased, that line no longer fits what's on it" + (" — and the next start can stop in emergency mode, because the "
                                                                     "line doesn't say 'nofail'." if hard else ".")},
                 {"kind": "checkbox", "id": "fstab_off", "value": True,
                  "label": "Switch that line off afterwards (kept in the file; 📌 fstab can switch it on again)"}]
@@ -184,6 +187,8 @@
                              "restart: " + ", ".join(e["file"] for e in found))
             else:
                 log_activity("fstab", "Switched off after an erase: " + ", ".join(e["file"] for e in found))
+                if getattr(self, "fstab_entries", None) is not None:
+                    self.refresh_fstab_page()      # (its older copy still had the line on: mounting there again was refused)
                 self.notify("Switched off in /etc/fstab (what it mounted is erased): " + ", ".join(e["file"] for e in found), timeout=12)
 
     def _disk_still_same(self, d: dict) -> bool:

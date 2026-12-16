@@ -159,7 +159,7 @@ def zpool_users(state: dict, pool: str) -> dict:
     """What on this computer refers to the pool: fstab lines (its zvols / mount points), snapshot schedules."""
     out = {"fstab": [], "snapshots": []}
     try:
-        for e in parse_fstab(FSTAB_PATH.read_text()):
+        for e in parse_fstab(fstab_raw()):
             if e["disabled"]:
                 continue
             if e["spec"].startswith(f"/dev/zvol/{pool}/") or (e["type"] == "zfs" and e["spec"].split("/")[0] == pool):

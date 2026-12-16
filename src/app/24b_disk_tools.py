@@ -370,6 +370,9 @@
         mounts = fstab_lines_of(d, getattr(self, "disk_rows", []))
         if mounts:      # (its line left behind: without nofail the next start stops in emergency mode)
             fields[-1:-1] = self._fstab_off_fields(mounts)
+        crypt = crypttab_note(d, getattr(self, "disk_rows", []))
+        if crypt:
+            fields[-1:-1] = [{"kind": "note", "value": "⚠️ " + crypt.replace("[", "\\[")}]
 
         def validate(v: dict) -> str | None:
             if not v.get("sure"):

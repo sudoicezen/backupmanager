@@ -1,7 +1,7 @@
     # ---------------- fstab page ----------------
     def refresh_fstab_page(self) -> None:
         try:
-            self.fstab_text = FSTAB_PATH.read_text()
+            self.fstab_text = fstab_raw()
         except OSError as e:
             self.fstab_text = ""   # (shown empty; a save is refused — apply_fstab reads it again itself)
             self.set_status(f"⚠️ Can't read /etc/fstab: {e.strerror or e} — changes here are refused until it can be read")
@@ -24,7 +24,7 @@
                 st = "○ not mounted"
             what = e["spec"] + (f"  ({e['label']})" if e["label"] else "")
             opts = e["options"] if len(e["options"]) <= 60 else e["options"][:57] + "…"
-            t.add_row(st, what, e["file"], e["type"], opts)
+            t.add_row(st, *(shown_text(x) for x in (what, e["file"], e["type"], opts)))
         if prev is not None and 0 <= prev < t.row_count:
             t.move_cursor(row=prev)
 
@@ -504,7 +504,7 @@
             if not v:
                 return
             try:
-                text = Path(v["bak"]).read_text()
+                text = Path(v["bak"]).read_text(errors="surrogateescape")
             except OSError as ex:
                 self.set_status(f"⚠️ Can't read {v['bak']}: {ex.strerror or ex}")
                 return

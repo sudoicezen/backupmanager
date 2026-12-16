@@ -302,6 +302,8 @@ class RemoteRemovalModal(EscModal):   # → str | None
         self.syncs = deps["syncs"]
         self.restic = deps.get("restic", [])
         self.backups = deps.get("backups", [])
+        self.kept = [f"Backrest plan {j.get('plan_id') or j.get('name')}" for j in deps.get("backrest", [])] + \
+            [f"config backup {j.get('name')}" for j in deps.get("cfgbak", [])]
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
@@ -309,6 +311,10 @@ class RemoteRemovalModal(EscModal):   # → str | None
             yield Label(
                 f"This will delete [bold]{self.remote}[/bold] from your rclone configuration (`rclone config delete`)."
             )
+            if self.kept:
+                yield Label(f"\n[bold yellow]⚠️ These back up to {self.remote} and will fail from then on (they aren't "
+                            "removed; give them another place first):[/bold yellow]\n" +
+                            "\n".join(f"  • {k}" for k in self.kept))
 
             if self.mounts or self.syncs or self.restic or self.backups:
                 yield Label(
@@ -340,7 +346,7 @@ class RemoteRemovalModal(EscModal):   # → str | None
                 yield Label(
                     "\nWould you also like to remove these dependent mount services, sync mappings, and Restic jobs?"
                 )
-            else:
+            elif not self.kept:
                 yield Label(
                     "\n[green]No mount services, sync mappings, or Restic jobs reference this remote.[/green]"
                 )

@@ -211,7 +211,7 @@
                     return
                 if not self._prime_sudo():
                     return
-                remove_replication(job)
+                remove_replication(job, new)
                 job["name"] = new
                 ok, msg = install_replication(job)
             else:

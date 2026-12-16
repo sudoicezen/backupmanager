@@ -91,6 +91,10 @@
                 return "Fill in what to replicate and where."
             if not v["keep"].strip().isdecimal() or int(v["keep"]) < 2:
                 return "Keep at least 2 (the last one is what the next run builds on)."
+            if fs == "btrfs" and not v["source"].strip().strip("/"):
+                return "/ itself can't be replicated: name a subvolume inside it, like /home."
+            if not v["target"].strip().strip("/"):
+                return "Name a folder there, not / itself."
             for what, x in (("What to replicate", v["source"].strip()), ("Where to", v["target"].strip())):
                 why = rep_name_chars_problem(x)
                 if why:
@@ -221,22 +225,32 @@
             SERVER_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
             os.chmod(SERVER_SECRETS_DIR, 0o700)
             envf = SERVER_SECRETS_DIR / f"rest-{h['host']}-{port}-{user}.env"
-            fd = os.open(envf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(rest_server_env_text(user, pw, h["host"], port))
+            write_rest_envs(self.state, envf, user, pw, h["host"], port)
             srv = {"host": h["host"], "port": port, "data": data, "user": user, "append_only": ao,
                    "env_file": str(envf), "jobs": []}
             msg = f"rest-server runs on {h['host']}:{port}{' (append-only)' if ao else ''}.\nIts login is in {envf}."
             if v["job"]:
                 job = next(j for j in jobs if j["name"] == v["job"])
-                job.setdefault("extra_repos", []).append({
-                    "repo": f"rest:http://{h['host']}:{port}/{user}/", "password_file": job["password_file"],
-                    "env_file": str(envf), "append_only": ao, "import_existing": False, "tag": job["name"],
-                    "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
-                    "keep_monthly": job.get("keep_monthly", 6), "keep_yearly": job.get("keep_yearly", 0)})
+                base = f"rest:http://{h['host']}:{port}/{user}/"
+                had, taken = place_users(self.state, job, base)
+                if taken and not had:      # (another job's repository, with its own password: this one gets its own folder)
+                    sub, base, had = own_place(self.state, job, lambda n: f"rest:http://{h['host']}:{port}/{user}/{n}/")
+                    envf = SERVER_SECRETS_DIR / f"rest-{h['host']}-{port}-{user}-{sub}.env"
+                    write_rest_env(envf, user, pw, h["host"], port, f"{sub}/")
+                if not had:
+                    job.setdefault("extra_repos", []).append({
+                        "repo": base, "password_file": job["password_file"],
+                        "env_file": str(envf), "append_only": ao, "import_existing": False, "tag": job["name"],
+                        "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
+                        "keep_monthly": job.get("keep_monthly", 6), "keep_yearly": job.get("keep_yearly", 0)})
+                else:                      # (there already: as the server is now, or its clean-up there would fail every run)
+                    for r in job.get("extra_repos", []):
+                        if repo_key(r.get("repo", "")) == repo_key(base):
+                            r["append_only"] = ao
                 okg, m2 = generate_restic_backup_files(job, self.state)
                 srv["jobs"].append(job["name"])
-                msg += (f"\n\n'{job['name']}' backs up there too from its next run (the repository is created "
+                msg += (f"\n\n'{job['name']}' backs up there already: it uses the new login from now on." if had and okg else
+                        f"\n\n'{job['name']}' backs up there too from its next run (the repository is created "
                         "then)." if okg or "timer" in m2 else f"\n\n⚠️ Couldn't rewrite '{job['name']}': {m2}")
                 if ao:
                     msg += ("\nBecause it's append-only, nothing is pruned there from here — the space grows. To "
@@ -445,6 +459,18 @@
                 kind, jn = v["job"].split(":", 1)
                 job = next(j for k, j in jobs if k == kind and j["name"] == jn)
                 repo = provider_repo(v["pid"], kind, user, host, name)
+                had, taken = place_users(self.state, job, repo)
+                if taken and not had:
+                    if "{name}" not in p[kind]:      # (one repository for each address: BorgBase)
+                        self._result(f"🏢 {p['title']}", False, f"'{taken}' already backs up to {repo}, with its own "
+                                     f"password. Make another repository at {p['title']} for '{jn}', and use its user and host.")
+                        return
+                    _n, repo, had = own_place(self.state, job, lambda n: provider_repo(v["pid"], kind, user, host, f"{name}-{n}"))
+                    lines.append(f"\n'{taken}' already uses {name} there, with its own password, so '{jn}' gets a place of "
+                                 f"its own:  {repo}")
+                if had:
+                    self._result(f"🏢 {p['title']}", False, f"'{jn}' already backs up to {repo}.")
+                    return
                 job.setdefault("extra_repos", []).append({
                     "repo": repo, "password_file": job.get("password_file", ""), "import_existing": False,
                     "tag": job["name"], "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
@@ -584,7 +610,11 @@
             if not v:
                 return
             path = os.path.expanduser(v["path"].strip())
-            os.makedirs(path, exist_ok=True)
+            try:
+                os.makedirs(path, exist_ok=True)
+            except OSError as e:
+                self._result("🔄 Syncthing", False, f"Can't make {path}: {e.strerror or e}. Nothing was shared.")
+                return
             fid = re.sub(r"[^a-z0-9-]", "-", (v["label"].strip() or Path(path).name).lower())[:40] + "-" + \
                 secrets.token_hex(2)
             dev = v["dev"] or v["newid"].strip().upper()
@@ -809,6 +839,7 @@
         if not e:
             return []
         ctx = e["ctx"]
+        new_enough = restic_version() >= (0, 16, 0)
         safe = [
             ("📸 Browse its snapshots", lambda: self._open_snapshot_browser(ctx)),
             ("🩺 Check the structure (quick)", lambda: self._repo_act(e, "check", ["check"])),
@@ -822,14 +853,16 @@
              lambda: self._repo_act(e, "unlock", ["unlock"], write=True)),
             ("🧹 Prune now (frees space of snapshots already forgotten)",
              lambda: self._repo_act(e, "prune", ["prune"], write=True)),
+            # (restic before 0.16, Debian 12's: "rebuild-index", and no repairing of snapshots yet)
             ("🔧 Rebuild the index (fixes 'pack not found in index')",
-             lambda: self._repo_act(e, "repair", ["repair", "index"], ["check"], write=True)),
-            ("🩹 Repair damaged snapshots (removes what can't be read)…", lambda: self._confirm(
+             lambda: self._repo_act(e, "repair", ["repair", "index"] if new_enough else ["rebuild-index"], ["check"],
+                                    write=True)),
+            *([("🩹 Repair damaged snapshots (removes what can't be read)…", lambda: self._confirm(
                 "🩹 Repair damaged snapshots?", "restic rewrites snapshots that reference missing data and FORGETS the "
                 "ones that can't be repaired — that data is gone for good. Only do this after a check reports missing "
                 "or damaged data and rebuilding the index didn't help.", "Repair them",
                 lambda: self._repo_act(e, "repair", ["repair", "snapshots", "--forget"], ["check"], write=True),
-                variant="error")),
+                variant="error"))] if new_enough else []),
             ("🔑 Password & keys…", lambda: self._restic_key_dialog(
                 e["repo"], [{"label": e["repo"], "repo": e["repo"], "pass_file": ctx["pass_file"], "sudo": ctx["sudo"],
                              "env": ctx.get("env", {})}]))]

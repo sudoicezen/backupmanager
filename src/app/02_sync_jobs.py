@@ -1030,6 +1030,10 @@
                 usage_parts.append(f"{len(deps['restic'])} restic")
             if deps["backups"]:
                 usage_parts.append(f"{len(deps['backups'])} kopia/tar")
+            if deps["backrest"]:
+                usage_parts.append(f"{len(deps['backrest'])} Backrest plan(s)")
+            if deps["cfgbak"]:
+                usage_parts.append(f"{len(deps['cfgbak'])} config backup(s)")
             usage_str = ", ".join(usage_parts) if usage_parts else "Unused"
             mark = remote_privacy_mark(self.state, r["name"].rstrip(":"), r["type"])
             rt.add_row(r["name"], f"{r['type']} {mark}".strip(), usage_str)

@@ -98,9 +98,52 @@ systemctl is-active --quiet backupmanager-rest-server && echo "✅ rest-server r
 """
 
 
-def rest_server_env_text(user: str, pw: str, host: str, port: int) -> str:
+def rest_server_env_text(user: str, pw: str, host: str, port: int, sub: str = "") -> str:
     return (f"# Login for your rest-server on {host} (written by backupmanager). Private: chmod 600.\n"
-            f"RESTIC_REPOSITORY={shlex.quote(f'rest:http://{user}:{pw}@{host}:{port}/{user}/')}\n")
+            f"RESTIC_REPOSITORY={shlex.quote(f'rest:http://{user}:{pw}@{host}:{port}/{user}/{sub}')}\n")
+
+
+def write_rest_env(path: Path, user: str, pw: str, host: str, port: int, sub: str = "") -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(rest_server_env_text(user, pw, host, port, sub))
+
+
+def write_rest_envs(state: dict, path: Path, user: str, pw: str, host: str, port: int) -> None:
+    """The login file of a rest-server user, and those of the jobs with a folder of their own under that login (each
+    names its own address): a new password goes into all of them."""
+    write_rest_env(path, user, pw, host, port)
+    base = f"rest:http://{host}:{port}/{user}/"
+    for job in state.get("restic_jobs", []):
+        for r in restic_repos(job):
+            sub, env = (r.get("repo") or "").removeprefix(base), r.get("env_file")
+            if sub and sub != r.get("repo") and env and Path(env).parent == path.parent and Path(env) != path:
+                write_rest_env(Path(env), user, pw, host, port, sub)
+
+
+def place_users(state: dict, job: dict, repo: str) -> tuple[bool, str]:
+    """Who backs up to this address already: (this job does, the name of another job that has it with ANOTHER password —
+    this one could never open that repository; with the same password file, sharing works)."""
+    key, pw = repo_key(repo), os.path.expanduser(job.get("password_file") or "")
+    had = any(repo_key(r.get("repo", "")) == key for r in restic_repos(job))
+    for j in [*state.get("restic_jobs", []), *state.get("backup_jobs", [])]:
+        for r in restic_repos(j) if j is not job else []:
+            if repo_key(r.get("repo", "")) == key and os.path.expanduser(r.get("password_file") or "") != pw:
+                return had, str(j.get("name"))
+    return had, ""
+
+
+def own_place(state: dict, job: dict, make) -> tuple[str, str, bool]:
+    """A folder of its own for a job on a server whose usual one is another job's: (folder name, address — make(name) —,
+    the job backs up there already). job-…: a plain "data" or "keys" is refused by rest-server."""
+    stem = "job-" + re.sub(r"[^A-Za-z0-9_.-]", "_", str(job.get("name") or "x"))
+    n = 1
+    while True:      # (a renamed job may have the name already)
+        name = stem if n == 1 else f"{stem}-{n}"
+        had, taken = place_users(state, job, make(name))
+        if had or not taken:
+            return name, make(name), had
+        n += 1
 
 
 # --- Proxmox Backup Server (file-level backups with proxmox-backup-client) ---
@@ -137,6 +180,12 @@ def pbs_script(job: dict) -> str:
     archives = " ".join(q(f"{n}.pxar:{p}") for n, p in zip(names, job["sources"]))
     k = job.get("keep", {})
     keep = " ".join(f"--keep-{n} {int(k[n])}" for n in ("daily", "weekly", "monthly") if k.get(n))
+    notes = str(pbs_ok_file(job))
+    # (written here, not inside the text below: Python before 3.12 takes no # there)
+    skip_alert = alert_call_bash('"📂 PBS backup ' + _bash_dq(job['name']) + ': ${#AWAY[@]} folder(s) skipped on $(uname -n)" '
+                                 '15105570 "$WITHOUT" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")
+    thin_if = ('if (( ${#AWAY[@]} || EMPTY == ${#SRCS[@]} )); then echo "NOT thinned: a folder is empty, so the old backups '
+               'may hold its last good copies"; else') if keep else ""
     return f"""#!/usr/bin/env bash
 # backupmanager: Proxmox Backup Server job '{job['name']}' — plain script, works without backupmanager.
 set -uo pipefail
@@ -144,8 +193,48 @@ export PBS_REPOSITORY={q(job['repository'])}
 BACKUP_ID="$(uname -n)"{q('-' + job['backup_id']) if job.get('backup_id') else ''}   # what its backups are filed under on the server
 export PBS_PASSWORD_FILE={q(job['password_file'])}
 export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
+NOTES={q(notes)}; mkdir -p "$(dirname "$NOTES")"
 fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(uname -n)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
 echo "=== $(date) — backing up to $PBS_REPOSITORY"
+# 📂 a folder whose disk isn't mounted looks empty: backed up like that, the clean-up would push out the good backups one
+# by one. Such a folder is left out, and while one is, nothing old is removed
+SRCS=({" ".join(q(p) for p in job["sources"])}); ALL=({archives})
+had_files() {{ echo "$NOTES.had-files.$(printf '%s' "$1" | md5sum | cut -c1-12)"; }}
+not_mounted() {{   # FOLDER → the place in /etc/fstab it is on, or the usual places for drives, with nothing mounted there
+    local T M
+    while read -r T; do
+        T=$(printf '%b' "$T"); [[ "$T" == /?* && "${{1%/}}/" == "${{T%/}}/"* ]] || continue
+        findmnt -rn -M "$T" >/dev/null 2>&1 || return 0
+    done < <(findmnt -srn -o TARGET 2>/dev/null)
+    case "$1" in /mnt/*|/media/*|/run/media/*) ;; *) return 1 ;; esac
+    M=$(findmnt -rn -o TARGET -T "$1" 2>/dev/null | tail -n 1)
+    case "$M" in /|/mnt|/media|/run|/run/media) return 0 ;; esac
+    return 1
+}}
+GO=(); AWAY=(); EMPTY=0
+for k in "${{!SRCS[@]}}"; do
+    S="${{SRCS[$k]}}"
+    if [ -d "$S" ]; then
+        if [ -n "$(find "${{S%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then
+            : > "$(had_files "$S")"
+        elif not_mounted "$S"; then
+            AWAY+=("$S"); echo "SKIPPED: $S is empty and no disk is mounted there (No disk belongs there? Put any file in it, or make the job again without it)"; continue
+        elif [ -e "$(had_files "$S")" ]; then
+            AWAY+=("$S"); echo "SKIPPED: $S is empty - is its disk mounted? (Emptied it yourself? rm -f '$(had_files "$S")')"; continue
+        else EMPTY=$((EMPTY + 1)); fi
+    fi
+    GO+=("${{ALL[$k]}}")
+done
+(( ${{#GO[@]}} )) || fail "nothing to back up: ${{AWAY[*]}} empty - is the disk mounted? No backup was made and no old one removed"
+WITHOUT=""
+if (( ${{#AWAY[@]}} )); then
+    WITHOUT="Left out, empty now - is the disk mounted? ${{AWAY[*]}}. No old backup is removed until it's back (the job's script and its output say more)."
+    # (said when it starts or changes, then once a week)
+    if [ "$(cat "$NOTES.skipped" 2>/dev/null)" != "${{AWAY[*]}}" ] || [ -n "$(find "$NOTES.skipped" -mtime +6 2>/dev/null)" ]; then
+        {skip_alert}
+        printf '%s\n' "${{AWAY[*]}}" > "$NOTES.skipped"
+    fi
+else rm -f "$NOTES.skipped"; fi
 # (proxmox-backup-client never crosses into another filesystem by itself: a disk mounted inside a folder you picked
 # would be skipped without a word. Local disks inside them are included, as restic jobs do; network / cloud
 # mounts stay out — said in the log)
@@ -159,13 +248,15 @@ while read -r M T; do
     done
 done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
 OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
-proxmox-backup-client backup {archives} --backup-id "$BACKUP_ID"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
+proxmox-backup-client backup "${{GO[@]}}" --backup-id "$BACKUP_ID"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
 [ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
-mkdir -p {q(str(pbs_ok_file(job).parent))} && date +%s > {q(str(pbs_ok_file(job)))}   # (the daily check reads when it last worked)
+date +%s > "$NOTES"   # (the daily check reads when it last worked)
 SKIPPED=$(grep -i "skip mount point" "$OUT" | head -n 20); rm -f "$OUT"
 [ -n "$SKIPPED" ] && echo "NOTE: left out (network / cloud / system mounts, not this computer's files): $SKIPPED"
+{thin_if}
 {f'proxmox-backup-client prune "host/$BACKUP_ID" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
-{alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(uname -n)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
+{"fi" if keep else ""}
+{alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(uname -n)" ' + str(COLOR_OK) + ' "$WITHOUT" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
 echo "=== done"
 """
 

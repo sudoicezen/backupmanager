@@ -205,12 +205,12 @@
                                else f"rclone couldn't list {name}:\n\n{out.strip()[-1500:]}"))
 
     def _remote_users(self, name: str) -> list[str]:
-        rx = _remote_ref_re(name.rstrip(":"))
+        rx = _remote_ref_re(name.rstrip(":"), [r["name"] for r in self.remotes_list])
         out = []
         for key, word in (("mounts", "mount"), ("syncs", "sync"), ("restic_jobs", "restic"), ("backup_jobs", None),
                           ("backrest_jobs", "Backrest")):
             for j in self.state.get(key, []):
-                if rx.search(json.dumps(j)):
+                if rx.search(json.dumps(j, ensure_ascii=False)):
                     out.append(f"{word or j.get('engine', 'borg')} {j.get('label') or j.get('name') or j.get('id')}")
         for j in self.state.get("cfgbak_jobs", []):
             if any(d.get("source", "").rstrip(":") == name.rstrip(":") for d in j.get("dests", [])):
@@ -555,7 +555,9 @@
         lines.append("")
         backups = [(f"Restic '{b.get('name')}'", b.get("repo", "")) for b in deps["restic"]] + \
                   [(f"{BACKUP_ENGINES.get(b.get('engine'), {}).get('label', 'Backup')} '{b.get('name')}'", b.get("repo", ""))
-                   for b in deps["backups"]]
+                   for b in deps["backups"]] + \
+                  [(f"Backrest plan '{b.get('plan_id') or b.get('name')}'", _no_login(b.get("uri") or "")) for b in deps["backrest"]] + \
+                  [(f"Config backup '{b.get('name')}'", deps["remote"]) for b in deps["cfgbak"]]
         lines.append(f"💾 Backups stored here ({len(backups)})")
         lines += [f"   {name}  →  {repo}" for name, repo in backups] or ["   none"]
         box.load_text("\n".join(lines))

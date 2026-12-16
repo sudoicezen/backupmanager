@@ -309,8 +309,16 @@
             if not s:
                 return
             snap_id, short = s["name"], s["name"].replace("/", "_").replace("@", "_")
-            src_cmd = f"zfs send -c {shlex.quote(snap_id)}"
+            locked = zfs_is_encrypted(snap_id.split("@")[0])
+            if locked is None:
+                self._result(f"📤 Send {snap_id}", False, "Couldn't ask ZFS whether this dataset is encrypted, so nothing "
+                             "was sent: an encrypted one would have landed there readable. Try again.")
+                return
+            src_cmd = f"zfs send {'-w' if locked else '-c'} {shlex.quote(snap_id)}"
             ext, restore_hint = "zfs.zst", "zstd -dc FILE | sudo zfs receive pool/new-dataset"
+            if locked:
+                restore_hint += (", then sudo zfs load-key pool/new-dataset\nThis dataset is encrypted, and so is the file: "
+                                 "restoring it needs the dataset's passphrase (or key file). Keep that somewhere safe")
         else:
             s = self._bsnap_selected()
             if not s:
@@ -719,6 +727,7 @@
                 "extra_new": res.get("extra_new") or [], "extra_known": res.get("extra_known") or {},
                 **{k: res.get(k, (existing or {}).get(k)) for k in ("keep_hourly", "keep_last", "converted_from")
                    if k in res or k in (existing or {})},
+                **(res.get("adv") or {}),       # (⚙️ Advanced, as chosen — not back to "as recommended")
             }
 
             def handle(again: dict | None) -> None:

@@ -688,7 +688,7 @@ def btrfs_nested_mounts(target: str) -> list[str]:
     the folder doesn't include them."""
     t = os.path.realpath(target).rstrip("/") or "/"
     rc, out = _run_quiet(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET"], timeout=15)
-    mps = sorted({m.replace("\\x20", " ") for m in out.split()} if rc == 0 else set())
+    mps = sorted({findmnt_text(m) for m in out.split()} if rc == 0 else set())
     return [m for m in mps if m != t and (m.startswith(t + "/") or (t == "/" and m != "/"))
             and "/.snapshots" not in m + "/"]
 

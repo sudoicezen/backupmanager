@@ -64,7 +64,6 @@ echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
     if job["fs"] == "zfs":
         protect = bool(job.get("protect"))
         uh = (job.get('user') + '@' if job.get('user') else '') + job['host']
-        recv_f = "" if protect else " -F"
         if protect:
             keep_there = f"""# (history protected: every snapshot that arrives is held there — this computer may add holds but not release
 # them, so nothing from here (a hacked computer either) can delete the copy's history. Thinning it is done there.)
@@ -74,13 +73,16 @@ echo "(history protected: the copy on {job['host']} keeps every snapshot — thi
 """
         else:
             keep_there = f"""# keep the newest $KEEP there too (never the one just sent)
-"${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
-    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || echo "(couldn't prune on {job['host']})"
+"${{R[@]}}" "zfs list -H -t snapshot -o name -s createtxg -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
+    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || {{ echo "(couldn't prune on {job['host']})"; bm_outbox "⚠️ Replication {job['name']}: old snapshots stay on {job['host']}" 15105570 "The new snapshot arrived, but old ones there couldn't be removed. They keep using space until that's fixed - see the replication log." || true; }}
 """
         body = f"""# a transfer cut off last time (a network drop): carried on from where it stopped instead of starting over (-s keeps
 # what arrived). Done before this run's snapshot: a resume that fails again ends the run, keeping what arrived (and
 # leaving no new snapshot behind); only a part that can't be resumed at all (its snapshot gone here) is thrown away.
-TOKEN=$("${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>/dev/null)
+TOKEN=$("${{R[@]}}" "zfs get -H -o value receive_resume_token $DST" 2>>"$RXERR"); TRC=$?
+# (255 = ssh itself: no connection. Nothing is snapshotted then: each failed run left one, for as long as the other
+# machine was off)
+[ "$TRC" -eq 255 ] && fail "can't reach {job['host']} - nothing was sent; the next run tries again$(rx_why)"
 # The token comes from the OTHER machine, and zfs resumes whatever it names (by its guid, in any dataset here) and
 # decrypts unless it says "rawok": never trusted as it came. It must name one of THIS job's snapshots, that very
 # snapshot's guid, and — when this side is encrypted — stay raw (still encrypted). Anything else: not resumed.
@@ -111,20 +113,24 @@ if [ -n "$TOKEN" ] && [ "$TOKEN" != - ]; then
         {('fail "a transfer cut off last time can no longer be resumed (its snapshot is gone here). The copy is protected, so it is not thrown away from here: on ' + job['host'] + ' run zfs receive -A $DST, then run again"') if protect else ('echo "(the transfer cut off last time can no longer be resumed — that part is thrown away and sent again)"; "${R[@]}" "' + rs + 'zfs receive -A $DST" >/dev/null 2>&1')}
     fi
 fi
+KIDS=$(zfs list -H -o name -t filesystem,volume -r "$SRC" 2>/dev/null | tail -n +2 | head -n 20 | paste -sd ' ')
+[ -n "$KIDS" ] && echo "NOT in this replication (datasets inside $SRC, each needs its own): $KIDS"
 zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
 SNAP_MADE="$SRC@$NOW"
+# (the order they were MADE in — createtxg, never their clock time: after one run with the clock ahead, that snapshot
+# stayed "the newest" for as long, and every run after it threw away the one before on the copy)
 # the newest replication snapshot that is on BOTH machines (not just the newest there: a rollback here removes the
 # newer ones on this side, and that's no reason to give up — or to throw the copy there away). A snapshot here that
 # was deleted still counts through its bookmark (a tiny marker kept after each run): the copy carries on from it.
 LAST=""; FROM=""
-for S in $("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
+for S in $("${{R[@]}}" "zfs list -H -t snapshot -o name -s createtxg -d 1 $DST 2>/dev/null" | \\
            sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tac); do
     if zfs list -H "$SRC@$S" >/dev/null 2>&1; then LAST="$S"; FROM="$SRC@$S"; break
     elif zfs list -H -t bookmark "$SRC#$S" >/dev/null 2>&1; then LAST="$S"; FROM="$SRC#$S"; break; fi
 done
-NEWEST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
+NEWEST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s createtxg -d 1 $DST 2>/dev/null" | \\
          sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
-# any snapshot there newer than the common one — whatever its name: receiving (-F) would destroy those too
+# any snapshot there newer than the common one — whatever its name: they're in the way of the next one
 OTHER=""
 [ -n "$LAST" ] && OTHER=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s createtxg -d 1 $DST 2>/dev/null" | \\
     sed -n "\\|^$DST@$LAST\\$|,\\$p" | tail -n +2 | grep -v "@{REP_PREFIX}-" | sed 's|.*@||' | head -3 | paste -sd ' ')
@@ -147,14 +153,14 @@ elif [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
     fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {uh} {rs}zfs rollback -r $DST@$LAST - then run again"
 elif [ -n "$LAST" ] && {'false' if protect else 'true'} && W=$("${{R[@]}}" "zfs get -Hp -o value written $DST" 2>/dev/null) && \
         [[ "$W" =~ ^[0-9]+$ ]] && (( W > 0 )); then
-    # (receiving rolls the copy back to its last snapshot (-F): whatever was written on it since — the copy used
-    # after a failover, say — would be gone without a word. Not done behind your back.)
+    # (the copy was used after a failover, say: what was written there is never thrown away behind your back — it's
+    # also received without -F, which would roll it back)
     fail "the copy on {job['host']} was changed since the last replication ($W bytes written there - used after a failover?). Replicating would throw that away. Copy off what you need from $DST there, then undo the changes and make the copy read-only so it can't happen again (just browsing it counts too): ssh {uh} {rs}zfs rollback $DST@$LAST and ssh {uh} {rs}zfs set readonly=on $DST - then run again"
 elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
     [[ "$FROM" == *#* ]] && echo "(from the bookmark of $LAST — that snapshot was deleted here)"
     # (-i: only the replication snapshots go across — other snapshots here would pile up there, never pruned)
-    zfs send ${{RAW:--c}} -i "$FROM" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u{recv_f} $DST" 2>>"$RXERR" || {{ keep_partial; fail "send/receive failed$(rx_why){' (history protected: was the copy changed there? set readonly=on on it)' if protect else ''}"; }}
+    zfs send ${{RAW:--c}} -i "$FROM" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" 2>>"$RXERR" || {{ keep_partial; fail "send/receive failed$(rx_why) (was the copy changed there? set readonly=on on it)"; }}
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
     fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
 else
@@ -178,7 +184,7 @@ else
     echo "(couldn't hold $SRC@$NOW for this job — another replication of $SRC could prune it; its bookmark stays)"
 fi
 # keep the newest $KEEP here (never the one just sent); a snapshot another replication still needs (held) stays
-zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
+zfs list -H -t snapshot -o name -s createtxg -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
     while read -r s; do
         zfs destroy "$s" 2>/dev/null && continue
         if [ -n "$(zfs holds -H "$s" 2>/dev/null)" ]; then echo "(kept $s: another replication still needs it)"
@@ -190,10 +196,17 @@ zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{RE
     while read -r s; do zfs destroy "$s"; done
 {keep_there}"""
     else:
+        # (recorded where the folder really is: one swapped for a link later would send something else)
+        same_place = "" if not os.path.isdir(job["source"]) else (
+            f'[ "$(realpath -e -- "$SRC" 2>/dev/null)" = {q(os.path.realpath(job["source"]))} ] || '
+            'fail "$SRC leads somewhere else now than when this replication was saved - not sent. If you moved it, save the '
+            'replication again"\n')
         body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
 {ROOT_DIR_GUARD_BASH}
 # root's own folder, worked in by name only (./…): nothing in a folder your user owns can aim its deletes elsewhere
 bm_enter_root_dir "$SNAPDIR" 700 || fail "can't use $SNAPDIR safely"
+{same_place}KIDS=$(btrfs subvolume list -o "$SRC" 2>/dev/null | sed 's/^.* path //' | head -n 20 | paste -sd ' ')
+[ -n "$KIDS" ] && echo "NOT in this replication (subvolumes inside $SRC arrive as empty folders, each needs its own): $KIDS"
 btrfs subvolume snapshot -r "$SRC" "./$NOW" >/dev/null || fail "couldn't snapshot $SRC"
 sync
 # the newest snapshot that is on BOTH machines and was received completely (a run that failed or was killed
@@ -240,11 +253,21 @@ if ls -1 . | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
 fi
 rm -f "$OKLIST.new"
 "${{R[@]}}" "ls -1 $QDST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
-    while read -r s; do {rs}btrfs subvolume delete $QDST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
+    while read -r s; do {rs}btrfs subvolume delete $QDST/\\$s >/dev/null; done" || {{ echo "(couldn't prune on {job['host']})"; bm_outbox "⚠️ Replication {job['name']}: old snapshots stay on {job['host']}" 15105570 "The new snapshot arrived, but old ones there couldn't be removed. They keep using space until that's fixed - see the replication log." || true; }}
 """
     # (a success says so too: the repeat rule starts over — a later failure is reported, not taken for "still
     # failing" or dropped — and a check-in service hears it worked)
     return head + body + 'echo "=== done: $NOW is on the other machine"\nbm_outbox "" "" "" ok || true\n'
+
+
+def zfs_children_left_out(state: dict, source: str, names: list[str] | None = None) -> list[str]:
+    """Datasets inside a replicated one that no replication sends: only the dataset you pick goes across, and nothing
+    said so."""
+    if names is None:
+        rc, out = _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume", "-r", source], timeout=20)
+        names = out.split() if rc == 0 else []
+    own = {j.get("source") for j in state.get("replications", []) if j.get("fs") == "zfs"}
+    return [n for n in names if n.startswith(source.rstrip("/") + "/") and n not in own]
 
 
 def rep_remote_prep(job: dict) -> str:

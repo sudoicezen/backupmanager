@@ -60,7 +60,10 @@
             {"kind": "note", "value": "Every run takes a snapshot here and sends only what changed since the last "
                                       "one to the other machine, which keeps a ready-to-use copy (not an archive "
                                       "to restore). Uses SSH key login; the other machine needs a one-time setup "
-                                      "(shown after saving)."},
+                                      "(shown after saving).\n" +
+                                      ("Only the dataset you pick goes across, not the ones inside it: those need a "
+                                       "replication of their own." if fs == "zfs" else
+                                       "Subvolumes inside it aren't sent: those need a replication of their own.")},
             {"kind": "input", "id": "name", "label": "Name:", "value": ""},
             src_field,
             {"kind": "select", "id": "host", "label": "To:", "value": "0",
@@ -118,7 +121,10 @@
                                  f"{job['host']}:{job['target']}", msg)
                 self._result("🔁 Replication", ok, msg + ("\n\n▶ Run it now from 🔁 Replicate… to send the first "
                                                           "(full) copy." if ok else ""))
-            self._confirm(f"Install replication {job['name']}?", f"{job['source']} → {job['user']}@{job['host']}:"
+            inside = zfs_children_left_out(self.state, job["source"], names) if fs == "zfs" else []
+            left = ("⚠️ NOT copied (datasets inside it, each needs its own replication): " + ", ".join(inside[:8]) +
+                    (f" and {len(inside) - 8} more" if len(inside) > 8 else "") + "\n\n") if inside else ""
+            self._confirm(f"Install replication {job['name']}?", left + f"{job['source']} → {job['user']}@{job['host']}:"
                           f"{job['target']}\nSchedule: {job['schedule']} · keeps {job['keep']} snapshots each side\n\n"
                           f"A root timer runs {ROOT_LIB_DIR}/{rep_unit_base(job)}.sh (readable — 📄 Show the "
                           "script).\n\n" + rep_remote_prep(job) + "\n(Also under 🔁 Replicate… › this replication.)",

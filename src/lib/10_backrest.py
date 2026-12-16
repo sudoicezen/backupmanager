@@ -40,7 +40,7 @@ def parse_mappings(text: str) -> tuple[list[dict], str]:
     """'host:container' lines (as in docker-compose) → mounts."""
     out = []
     for raw in (text or "").splitlines():
-        line = raw.strip().strip("-").strip().strip('"').strip("'")
+        line = re.sub(r"^-\s+", "", raw.strip()).strip().strip('"').strip("'")     # (a "- " from a compose file)
         if not line or line.startswith("#"):
             continue
         parts = line.split(":")
@@ -498,7 +498,7 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
-RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
+RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(hostname)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$D"
@@ -791,9 +791,9 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
 BR_FLAG_DENY_RE = re.compile(r"(\.(program|command|args)\b|--password-command)", re.I)
 # options that read a file: fine from a place of root's (/etc, /srv…), not from a home folder
 BR_FILE_FLAG_RE = re.compile(r"^--?(files-from[a-z-]*|exclude-file|iexclude-file|password-file|repository-file|"
-                             r"tls-client-cert|cacert)(=|$)", re.I)
+                             r"tls-client-cert|cacert)(=|$)|^-(p)(=|$)", re.I)
 BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|PS4|PROMPT_COMMAND|"
-                            r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|GIT_[A-Z_]*|RCLONE_CONFIG|"
+                            r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|GIT_[A-Z_]*|RCLONE_CONFIG|RCLONE_METADATA_MAPPER|"
                             r"RCLONE_[A-Z0-9_]*SSH[A-Z0-9_]*|RCLONE_[A-Z0-9_]*ARGS|"
                             r"[A-Z0-9_]*_(COMMAND|PROGRAM|CMD))$")
 # The plan script's own variables (its restic options, where it appends its report…): a plan's saved settings never
@@ -811,9 +811,10 @@ def br_flags_problem(plans: list[dict]) -> str | None:
         for i, fl in enumerate(fls):
             if BR_FLAG_DENY_RE.search(fl):
                 return f"the option {fl[:60]!r} would make root run a program"
+            fl = "-p=" + fl[2:] if re.match(r"-p[^=]", fl) else fl        # (-p/a/file)
             m = BR_FILE_FLAG_RE.match(fl)
             if m:
-                path = fl.split("=", 1)[1] if m.group(2) == "=" else (fls[i + 1] if i + 1 < len(fls) else "")
+                path = fl.split("=", 1)[1] if "=" in fl else (fls[i + 1] if i + 1 < len(fls) else "")
                 if not path.startswith("/") or home_re.match(path):
                     return f"the option {fl[:60]!r} would make root read a file in a home folder"
         for k, v in (d.get("env") or {}).items():
@@ -835,6 +836,8 @@ def br_env_after_bash(d: dict, indent: str = "    ") -> str:
     secret = BR_SECRET_DIR / d["name"]
     lines = [
         "unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_PASSWORD_FILE RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR",
+        # (rclone's settings are root's own: a folder named here could hold one of yours, which names a program to run)
+        "unset XDG_CONFIG_HOME XDG_CACHE_HOME",
         'BM_HOMES=$(command -v getent >/dev/null 2>&1 && getent passwd | awk -F: \'$3 >= 1000 && $3 < 65534 {print $6}\')',
         "for BM_V in ${BM_ENV_SET:-}; do",
         '    BM_X="${!BM_V:-}"; BM_DROP=""',

@@ -330,6 +330,15 @@ bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stoppe
 SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}; SKIP_KEY={shlex.quote(unit_base)}   # 📄 what a run didn't back up, and why
 SKIP_WHAT="{_bash_dq(engine_label)} job '{_bash_dq(slug)}': $SOURCE_DIR"
 {SKIP_REPORT_BASH}
+# an address that opened once and now has no repository is a disk that isn't mounted (there, or on the server), never a
+# reason to make a new one: that "backup" landed on the wrong disk and said it went fine
+opened_note() {{ echo "$LOG_DIR/.{slug}.opened.$(printf '%s' "$TARGET_NAME" | md5sum | cut -c1-12)"; }}
+opened_before() {{
+    [[ -e "$(opened_note)" ]] || return 1
+    log_line "ERROR: the repository at $TARGET_NAME is gone: it was there at an earlier run. Not making a new one - not backed up. Is its disk mounted (on the server too)? If you removed it on purpose: rm '$(opened_note)'"
+    notify_discord "🛑 {engine_label} repository gone" 15158332 "$TARGET_NAME opened at an earlier run and now holds no repository - nothing was backed up there, and no new one was made. Is its disk mounted (on the server too)? If you removed it on purpose: rm '$(opened_note)'"
+    return 0
+}}
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
@@ -647,6 +656,9 @@ use_repo() {{
     export BORG_REPO="${{REPOS[$1]}}"
     export BORG_PASSPHRASE="$(cat "${{PASS_FILES[$1]}}" 2>/dev/null)"
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+    # (an existing repository you added may be one without encryption: Borg asks about those, and a timer can't answer)
+    unset BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK
+    [[ "$ALLOW_INIT" == 0 ]] && export BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK=yes
     TARGET_NAME="$BORG_REPO"
     PREFIX="${{PREFIXES[$1]:-{slug}}}"
     read -r KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY <<<"${{KEEPS[$1]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
@@ -662,9 +674,17 @@ repo_ready() {{
     fi
     local OUT RC
     # (another computer, or a long check, may be using it: waited for like the backup itself — not "unreachable")
+{borg_unlock_bash('"' + _bash_dq(str(HOOKS_DIR)) + '/borg-backup-$JOB_SLUG.unlock"', "borg", "    ", raw=True)}
     OUT=$(borg info --lock-wait 600 "$BORG_REPO" 2>&1 >/dev/null)
     RC=$?
-    [[ $RC -eq 0 ]] && return 0
+    [[ $RC -eq 0 ]] && {{ : > "$(opened_note)"; return 0; }}
+    # (a folder that holds nothing but the note backupmanager put there when the job was saved: still a new one — Borg
+    # takes only an empty folder)
+    if [[ "$1" == "create" && "$ALLOW_INIT" == "1" && "$BORG_REPO" == /* && "$OUT" == *"not a valid repository"* && \
+          "$(ls -A -- "$BORG_REPO" 2>/dev/null)" == "{CRUMB_NAME}" ]] && ! [[ -e "$(opened_note)" ]]; then
+        rm -f -- "$BORG_REPO/{CRUMB_NAME}"
+        OUT="does not exist"
+    fi
     if grep -qE "Failed to create/acquire the lock .*\\(timeout\\)" <<< "$OUT"; then   # (only "busy": not a full or read-only disk)
         log_line "Borg repository $BORG_REPO is in use (locked) for over 10 minutes - not backed up this time: $OUT"
         notify_discord "⚠️ Borg repository busy" 15105570 "It was locked for over 10 minutes (another backup, a check, or a run that was cut off - Enter on the job › 🛠 Upkeep › 🔓 Unlock if nothing is running). Not backed up this time."
@@ -672,8 +692,10 @@ repo_ready() {{
     fi
     if grep -qi "does not exist" <<< "$OUT"; then
         if [[ "$1" == "create" && "$ALLOW_INIT" == "1" ]]; then
+            opened_before && return 1
             log_line "Initializing new Borg repository at $BORG_REPO (repokey-blake2)..."
             if borg init --encryption=repokey-blake2 "$BORG_REPO" >>"$RUN_LOG" 2>&1; then
+                : > "$(opened_note)"
                 return 0
             fi
             notify_discord "⚠️ Borg Init Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
@@ -709,7 +731,8 @@ prune_current() {{
         --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" \\
         --keep-yearly "${{KEEP_YEARLY:-0}}" >>"$RUN_LOG" 2>&1
     local RC=$?
-    borg compact --lock-wait 600 "$BORG_REPO" >>"$RUN_LOG" 2>&1
+    # (compact is what frees the space: failing, the repository grows for ever)
+    borg compact --lock-wait 600 "$BORG_REPO" >>"$RUN_LOG" 2>&1 || {{ log_line "Freeing the space of removed archives (borg compact) failed."; RC=1; }}
     return $RC
 }}
 
@@ -825,14 +848,22 @@ repo_ready() {{
         notify_discord "⚠️ Kopia password missing" 15158332 "The password file for $TARGET_NAME is missing or empty - nothing was backed up. Put it back (your Disaster-Recovery copy), or Enter on the job › 🔑 Password & keys."
         return 1
     fi
-    kopia repository status >/dev/null 2>&1 && return 0
+    # (Kopia answers from its own cache for a quarter of an hour, also when the folder is empty: looked at on the disk)
+    if [[ "$REPO_SPEC" == /* ]] && ! compgen -G "${{REPO_SPEC%/}}/kopia.repository*" >/dev/null && \
+       [[ ! -e "${{REPO_SPEC%/}}/kopia.repository.f" && -e "$(opened_note)" ]]; then
+        opened_before
+        return 1
+    fi
+    kopia repository status >/dev/null 2>&1 && {{ : > "$(opened_note)"; return 0; }}
     local OUT
-    OUT=$(kopia repository connect "${{REPO_ARGS[@]}}" 2>&1) && return 0
+    OUT=$(kopia repository connect "${{REPO_ARGS[@]}}" 2>&1) && {{ : > "$(opened_note)"; return 0; }}
     if grep -qi "not initialized" <<< "$OUT"; then
         if [[ "$1" == "create" && "$ALLOW_CREATE" == "1" ]]; then
+            opened_before && return 1
             log_line "Creating new Kopia repository at $REPO_SPEC..."
             [[ "$REPO_SPEC" != rclone:* ]] && mkdir -p "$REPO_SPEC"
             if kopia repository create "${{REPO_ARGS[@]}}" >>"$RUN_LOG" 2>&1; then
+                : > "$(opened_note)"
                 return 0
             fi
             notify_discord "⚠️ Kopia Repository Create Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
@@ -852,7 +883,7 @@ backup_current() {{
     mapfile -t NETS < <(net_mount_note; bm_dests_inside "${{SOURCE_DIRS[@]}}")   # (and its own repositories)
     # (Kopia thins old snapshots by itself right after making one: with the folders EMPTY (deleted by mistake?) the
     # empty snapshot would push the good ones out — so this run keeps every one; the next normal run sets it back)
-    local KL=1
+    local KL={1 if any(int(job.get(k, d) or 0) for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0))) else 999999}   # (every keep number 0: no rule, so all are kept)
     [[ "$SRC_EMPTY" == 1 ]] && KL=999999
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
         kopia policy set "$S" --keep-latest "$KL" --keep-hourly 0 \\
@@ -875,12 +906,12 @@ backup_current() {{
         }} | sed '/^$/d' | LC_ALL=C sort -u > "$NOW"
         KOK=1
         if [[ -f "$OLD" ]]; then
-            while IFS= read -r R; do kopia policy set "$S" --remove-ignore "$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
+            while IFS= read -r R; do kopia policy set "$S" --remove-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
                 < <(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$OLD") "$NOW")
         else
             kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1 || KOK=0   # (first run since .113: all ours)
         fi
-        while IFS= read -r R; do kopia policy set "$S" --add-ignore "$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
+        while IFS= read -r R; do kopia policy set "$S" --add-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
         # (remembered only when Kopia took every change — else the next run tries again)
         if (( KOK )); then mv -f -- "$NOW" "$OLD"; else rm -f -- "$NOW"; fi
     done
@@ -920,14 +951,23 @@ def _tar_script_body(job: dict) -> str:
     encrypt = bool(job.get("encrypt"))
     full_ext = f".tar{ext}{'.gpg' if encrypt else ''}"
     excludes = excl_list(job.get("excludes", ""))
-    exclude_flags = " ".join(f'--exclude="{_bash_dq(ex)}"' for ex in excludes)
+    # (a full path inside a folder it backs up: as tar sees it — from the archive's top, anchored. Given as it was, it
+    # matched nothing, and what you left out was in every archive)
+    srcs = [os.path.expanduser(s).rstrip("/") for s in job_sources(job)]
+    top = os.path.dirname(srcs[0]).rstrip("/") if len(srcs) == 1 else ""
+    full = [ex for ex in excludes if any(ex.startswith(s + "/") for s in srcs)]
+    flag = lambda x: '--exclude="' + _bash_dq(x) + '"'  # noqa: E731
+    exclude_flags = " ".join([flag(ex) for ex in excludes if ex not in full] +
+                             (["--anchored", *(flag(ex[len(top) + 1:].rstrip("/")) for ex in full), "--no-anchored"]
+                              if full else []))
     repos = restic_repos(job)
     dests = [r["repo"] for r in repos]
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in destination keeps its old job's file names
     pats = ["^" + re.sub(r"([.\[\]()*+?^$|{}\\])", r"\\\1", p) +
             "-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.](tar|tgz)([.](gz|zst|xz|bz2|lz4|gpg))*$"
             for p in prefixes]       # ($: a half-written .partial from a run that was cut off is never a kept archive)
-    keeps = [str(max(1, int(r.get("keep_last", job.get("keep_last", 5))))) for r in repos]
+    # (0 = no rule, so nothing is removed — as restic has it; it kept one and deleted the rest)
+    keeps = [str(int(r.get("keep_last", job.get("keep_last", 5))) or 1000000) for r in repos]
     return f"""
 JOB_SLUG="{slug}"
 DESTS=({_bash_array(dests)})
@@ -935,7 +975,7 @@ PREFIXES=({_bash_array(prefixes)})
 PATTERNS=({" ".join(shlex.quote(x) for x in pats)})
 KEEP_LASTS=({" ".join(keeps)})
 N_REPOS=${{#DESTS[@]}}
-KEEP_LAST={max(1, int(job.get('keep_last', 5)))}
+KEEP_LAST={int(job.get('keep_last', 5)) or 1000000}
 EXT="{full_ext}"
 COMPRESS_CMD="{comp_cmd}"
 ENCRYPT={1 if encrypt else 0}
@@ -1003,7 +1043,7 @@ pw_same() {{
             log_line "The password was changed in backupmanager - archives made before need the old one (kept as $(cat "$PASS_FILE.changed" 2>/dev/null)); the check now takes the new one."
         else
             log_line "ERROR: the password file is not the one this destination's archives were made with - not backed up (the archives there would need two passwords)."
-            notify_discord "⚠️ Archive password changed" 15158332 "The password in $PASS_FILE doesn't open this destination's archives - nothing was backed up, so the archives there don't end up under two passwords. Put the old password back. If you changed it on purpose: remove $PWCHECK from $DEST (archives made before keep needing the OLD password - keep it somewhere safe), then run again."
+            notify_discord "⚠️ Archive password changed" 15158332 "The password in $PASS_FILE doesn't open this destination's archives - nothing was backed up, so the archives there don't end up under two passwords. Does another computer keep archives of a job with this same name there? Then give this job another name, and leave $PWCHECK alone. Otherwise put the old password back. If you changed it on purpose: remove $PWCHECK from $DEST (archives made before keep needing the OLD password - keep it somewhere safe), then run again."
             return 1
         fi
     fi
@@ -1027,7 +1067,7 @@ list_archives() {{
         rclone lsf --files-only "$DEST" 2>/dev/null
     else
         ls -1 "$DEST" 2>/dev/null
-    fi | grep -E "$NAME_PATTERN" | sort
+    fi | {{ grep -E "$NAME_PATTERN" || true; }} | sort      # (none yet is an answer, not a failure)
 }}
 decompressor() {{
     case "${{1%.gpg}}" in
@@ -1105,18 +1145,29 @@ test_current() {{ ( set -o pipefail; fetch_archive "$1" | decrypt_stream "$1" | 
 TAR_ARGS=()
 if (( ${{#SOURCE_DIRS[@]}} == 1 )); then
     ONE="${{SOURCE_DIRS[0]%/}}"
-    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" --exclude="$(basename "$ONE")/{CRUMB_NAME}"{' --exclude="*.bm-backup"' if vm_overlay_excluded(job) else ''} "$(basename "$ONE")")
+    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" --exclude="$(basename "$ONE")/{CRUMB_NAME}"{' --exclude="*.bm-backup"' if vm_overlay_excluded(job) else ''} --add-file="$(basename "$ONE")")
 else
     TAR_ARGS=(-C /)
     for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--exclude="${{R#/}}/.sync" --exclude="${{R#/}}/{CRUMB_NAME}"); done
 {'    TAR_ARGS+=(--exclude="*.bm-backup")   # (a VM live-backup overlay: it changes while being read)' if vm_overlay_excluded(job) else ''}
-    for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=("${{R#/}}"); done
+    for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--add-file="${{R#/}}"); done
 fi
 NETX=()
 TAR_BASE=$([[ "${{TAR_ARGS[1]}}" == / ]] && echo "" || echo "${{TAR_ARGS[1]%/}}")
 BM_SKIP_BASE="$TAR_BASE"   # (tar names what it couldn't read relative to this: the report gives full paths)
 while IFS= read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); done < <(net_mount_note)
-TAR_ARGS=("${{TAR_ARGS[@]:0:2}}" --exclude-caches --no-wildcards "${{NETX[@]}}" --wildcards "${{TAR_ARGS[@]:2}}")
+# (this job's own archives, when they go inside a folder it backs up: each one held all the ones before it. Only they are
+# left out — what else is in that folder is yours)
+OWNX=()
+while IFS= read -r M; do
+    [[ -n "$M" ]] || continue
+    log_line "Left out (this job's own archives): $M"
+    R="${{M#"$TAR_BASE"}}"; R=$(bm_literal "${{R#/}}")
+    for P in "${{PREFIXES[@]}}"; do OWNX+=(--exclude="$R/$(bm_literal "$P")-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.t*"); done
+done < <(bm_dests_inside "${{SOURCE_DIRS[@]}}")
+# (anchored: from the top only — a folder of yours elsewhere with the same ending was left out too. --add-file and
+# --no-unquote: a folder whose name starts with - or holds a backslash is that folder)
+TAR_ARGS=("${{TAR_ARGS[@]:0:2}}" --exclude-caches --no-unquote --anchored --no-wildcards "${{NETX[@]}}" --wildcards "${{OWNX[@]}}" --no-anchored "${{TAR_ARGS[@]:2}}")
 
 # The first destination gets the archive written straight there (no big local temp copy); every other
 # destination gets a copy of that file — the folders are packed, compressed and encrypted only once.
@@ -1159,10 +1210,20 @@ backup_current() {{
             | {{ $COMPRESS_CMD; }} 2>>"$RUN_LOG" | {{ encrypt_stream > "$TARGET.partial"; }} 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     fi
+    # (a folder itself that tar couldn't find: with --ignore-failed-read that's an empty archive and "fine")
+    local GONE="" A
+    for A in "${{TAR_ARGS[@]}}"; do
+        [[ "$A" == --add-file=* ]] && grep -qF -- "tar: ${{A#--add-file=}}: Warning: Cannot stat" "$TAR_ERR" && GONE="${{A#--add-file=}}"
+    done
     cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"   # (unreadable files: named after the run, like restic / borg)
     TAR_RC=${{RCS[0]}}
     PIPE_FAIL=0
     for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
+    if [[ -n "$GONE" ]]; then
+        log_line "ERROR: $TAR_BASE/$GONE couldn't be opened - no archive kept"
+        if is_remote; then rclone deletefile "$TARGET.partial" >/dev/null 2>&1; else rm -f -- "$TARGET.partial"; fi
+        return 1
+    fi
     # GNU tar: 1 = some files changed while being archived (archive still usable), 2 = fatal
     if (( TAR_RC > 1 || PIPE_FAIL )); then
         if [[ " ${{RCS[*]}} " == *" 143 "* || " ${{RCS[*]}} " == *" 137 "* ]]; then   # (stopped: the watchdog said why, just above)

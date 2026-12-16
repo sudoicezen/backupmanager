@@ -77,7 +77,9 @@ def outbox_units() -> tuple[str, str, str]:
     except KeyError:
         name, home = getpass_user(), str(HOME)
     py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or "/usr/bin/python3")
-    svc = (f"[Unit]\nDescription=backupmanager: send on what root's jobs reported (runs as {name})\n\n"
+    svc = (f"[Unit]\nDescription=backupmanager: send on what root's jobs reported (runs as {name})\n"
+           # (many notes within seconds: systemd would stop starting it, and the path unit with it, until a restart)
+           "StartLimitIntervalSec=0\n\n"
            f"[Service]\nType=oneshot\nUser={os.getuid()}\nGroup={os.getgid()}\nEnvironment=HOME={home}\n"
            f"ExecStart={system_python()} {ALERT_BIN} deliver-outbox\nTimeoutStartSec=300\n")
     path = (f"[Unit]\nDescription=backupmanager: notes from root's jobs for {name}\n\n"

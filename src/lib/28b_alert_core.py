@@ -460,6 +460,11 @@ def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | N
     return "@@T@@"
 
 
+def root_ok_file(kind: str, name: str) -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "root-ok"
+    return base / re.sub(r"[^A-Za-z0-9_.-]", "_", f"{kind}-{name}")
+
+
 def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set | None = None,
                         left: list | None = None, retry: dict | None = None) -> bool:
     """Send one note on. True = done with it (sent, or nothing to send to). checkin=False: its check-in was done on
@@ -468,6 +473,12 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
     retry: in — the title and kind the first try sent (a "✅ Recovered" stays one); out — filled for the next try."""
     job = _outbox_job(state, str(note.get("kind", "")), str(note.get("job", "")))
     host = socket.gethostname()
+    if note.get("checkin") == "ok" and note.get("kind") in ("replication", "snapshot"):
+        with contextlib.suppress(OSError, TypeError, ValueError):    # (when it last worked: the daily check reads it)
+            f = root_ok_file(str(note["kind"]), str(note.get("job") or ""))
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(str(int(note.get("time") or time.time())))
+    # ("fine": a check or a drill that passed — the repeat rule starts over, but it's no backup to check in for)
     if checkin and note.get("checkin") in ("ok", "fail"):
         checkin_send(note["checkin"], str(note.get("source") or "job"), str(note.get("name") or note.get("job") or ""))
     def _mend(s) -> str:   # (a note's text cut in the middle of a character)
@@ -475,7 +486,7 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
     title = _mend(note.get("title"))
     gkey = f"{note.get('kind') or note.get('source')}-{note.get('job') or ''}"
     policy = (job or {}).get("alert_repeat", "hourly")
-    if not title and note.get("checkin") == "ok":
+    if not title and note.get("checkin") in ("ok", "fine"):
         # (a success that only checks in: the repeat rule starts over — and after a failure, it's said once:
         # "✅ Recovered", as your own jobs say it; a root job used to go quiet, so you never learnt it was fixed)
         # (decided only: the rule below records it once it really went out — a send that failed is tried again

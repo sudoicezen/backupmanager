@@ -112,9 +112,11 @@
                     if k in v and int(v[k]) > 100000:
                         return "Retention values: 100000 at most."
                 # (borg needs at least one to keep: all 0 made its prune fail — and so the job — at every run)
-                if engine == "borg" and all(int(v.get(k) or 0) == 0 for k in
+                if engine == "tar" and int(v.get("keep_last") or 0) < 1:
+                    return "Keep at least one archive."
+                if engine in ("borg", "kopia") and all(int(v.get(k) or 0) == 0 for k in
                                              ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly")):
-                    return "Keep at least one backup (daily, weekly, monthly or yearly) — borg needs one to prune by."
+                    return "Keep at least one backup (daily, weekly, monthly or yearly) — that's the rule for which ones stay."
             except ValueError:
                 return "Retention values must be whole numbers."
             why = oncalendar_problem(v.get("sched-custom") or "")

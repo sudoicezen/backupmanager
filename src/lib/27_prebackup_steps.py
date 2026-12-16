@@ -756,6 +756,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             "  echo \"=== RESULT: no problems found; in use, so not checked: ${BUSY[*]} (checked next time) ===\"; exit 0",
             "fi",
             "echo \"=== RESULT: all repositories OK ===\""]
+    if kind == "backrest":     # (or the repeat rule stays at "failed": with "alert once", no later damage was reported)
+        tail.append("bm_outbox \"\" \"\" \"\" fine || true")
     return "\n".join(head + body + tail) + "\n"
 
 

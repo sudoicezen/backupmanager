@@ -3318,7 +3318,8 @@ def test_tar_leaves_another_computers_half_written_archive(home):
     theirs, ours = dest / f"{prefix}-2026-01-01_01-01-01.tar.gz.partial", dest / f"{prefix}-2026-01-02_01-01-01.tar.gz.partial"
     theirs.write_text("another computer is writing this")
     ours.write_text("left by this computer")
-    notes = [p for p in (BM.SCRIPTS_DIR / "logs").rglob(".*.made.*.partial")]
+    # (other tests' tar jobs of this name leave their own: this destination's is the one naming this run's archive)
+    notes = [p for p in (BM.SCRIPTS_DIR / "logs").rglob(".*.made.*.partial") if p.read_text().strip() == f"{made}.partial"]
     assert len(notes) == 1, notes
     notes[0].write_text(ours.name + "\n")
     _run(script)
@@ -3354,3 +3355,91 @@ def test_two_way_sync_locks_both_sides(home, tmp_path):
     lock.unlink()
     _run(Path(script))
     assert (b / "new.txt").exists()
+
+
+def _engine_job(tmp_path, srcs, pw, repo, engine, name, **kw):
+    job = _job(tmp_path, srcs[0], pw, repo=str(repo), engine=engine, **kw)
+    job.update(name=name, sources=[str(s) for s in srcs])
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    return BM.backup_script_path(engine, name)
+
+
+@pytest.mark.parametrize("engine", ["borg", "kopia"])
+def test_a_repository_that_is_gone_is_never_made_anew(home, engine):
+    """Microscope E-1, E-2: with the repository's disk not mounted (Kopia: the mount point itself; Borg: a server), the run
+    made a new repository in its place and said "Completed". Once it opened, a missing one is a failure, and said."""
+    if not shutil.which(engine):
+        pytest.skip(f"{engine} isn't installed")
+    tmp_path, src, pw = home
+    repo = tmp_path / "usb"
+    if engine == "kopia":
+        repo.mkdir()
+    script = _engine_job(tmp_path, [src], pw, repo, engine, f"gone-{engine}")
+    _run(script)
+    away = tmp_path / "away"
+    repo.rename(away)
+    if engine == "kopia":
+        repo.mkdir()                                 # (the empty mount point)
+    else:                                            # (no breadcrumb guard, as for a server's address)
+        text = script.read_text()
+        script.write_text(BM.re.sub(r"CRUMB_DST_PATHS=\(.*\)", 'CRUMB_DST_PATHS=("")', text))
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=200)
+    assert r.returncode != 0 and "is gone: it was there at an earlier run" in r.stdout, r.stdout[-1500:]
+    assert not repo.exists() or not any(repo.iterdir())
+    if repo.exists():
+        repo.rmdir()
+    away.rename(repo)
+    _run(script)                                     # (the disk is back)
+
+
+def test_borg_takes_an_empty_folder(home):
+    """Microscope E-7: saving the job put a breadcrumb in the empty folder chosen for the repository; Borg then refused it
+    at every run."""
+    if not shutil.which("borg"):
+        pytest.skip("borg isn't installed")
+    tmp_path, src, pw = home
+    repo = tmp_path / "empty"
+    repo.mkdir()
+    _run(_engine_job(tmp_path, [src], pw, repo, "borg", "emptyborg"))
+    assert (repo / "config").exists()
+
+
+def test_tar_leaves_out_what_was_asked_and_nothing_else(home):
+    """Microscope E-3, E-6, E-19, E-10: archives kept inside the folder held all the earlier ones; a full-path exclude matched
+    nothing; folders starting with "-" or holding a backslash. One folder, and several. Real tar."""
+    tmp_path, src, pw = home
+    for d in ("cache", "old/data/cache", "my [1] backups"):
+        (src / d).mkdir(parents=True)
+        (src / d / "f.txt").write_text("x")
+    (src / "my [1] backups" / "mine.txt").write_text("mine")
+    dash, back = tmp_path / "-dash", tmp_path / "a\\tb"
+    for d in (dash, back):
+        d.mkdir()
+        (d / "in.txt").write_text("x")
+        assert BM.ensure_sync_marker(str(d))[0]
+    dest = src / "my [1] backups"
+    import time
+    for n, srcs in (("onetar", [src]), ("manytar", [src, dash, back]), ("dashtar", [dash])):
+        script = _engine_job(tmp_path, srcs, pw, dest, "tar", n, keep_last=3, compression="gzip", excludes=f"{src}/cache\n")
+        for _ in range(2):
+            _run(script)
+            time.sleep(1.1)
+        arch = sorted(p for p in dest.iterdir() if p.name.startswith(n + "-") and p.name.endswith(".gz"))
+        assert len(arch) == 2
+        names = subprocess.run(["tar", "-tf", str(arch[-1])], capture_output=True, text=True).stdout
+        if src in srcs:
+            assert "old/data/cache/f.txt" in names and "mine.txt" in names and "a.txt" in names
+            assert "data/cache/f.txt" not in names.replace("old/data/cache/f.txt", ""), "left out, as asked"
+            assert not [x for x in names.splitlines() if f"/{n}-2" in x], "never its own archives"
+        if dash in srcs:
+            assert "-dash/in.txt" in names
+        if back in srcs:
+            assert "tb/in.txt" in names
+
+
+def test_kopia_files_it_couldnt_read_are_named(home):
+    """Microscope E-9: Kopia's own wording for an unreadable file wasn't known: a warning with no name in it."""
+    out = subprocess.run(["bash", "-c", BM.SKIP_REPORT_BASH + '\nbm_skip_items'], capture_output=True, text=True, input=(
+        'Snapshotting me@pc:/home/me/data ...\n ! Error when processing "sub dir/secret": open /home/me/data/sub dir/secret: '
+        "permission denied\n")).stdout
+    assert "/home/me/data/sub dir/secret" in out and out.startswith("denied"), out

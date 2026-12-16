@@ -779,6 +779,8 @@
                         return "The two passphrases don't match."
             if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
                 return "Enter an OnCalendar schedule."
+            if oncalendar_problem(v["sched-custom"]):
+                return oncalendar_problem(v["sched-custom"])
             try:
                 keep, days = int(v.get("keep") or 0), int(v.get("max_days") or 0)
             except ValueError:

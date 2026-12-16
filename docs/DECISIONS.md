@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [The microscope review: what was decided while fixing it (decided 2026-12-15)](#the-microscope-review-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)](#ten-review-passes-7-and-9-odd-data-and-two-things-at-once-decided-2026-12-15)
 - [Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15 — planned)](#past-decisions-looked-at-again-safe-defaults-with-the-choice-shown-decided-2026-12-15--planned)
 - [When fixes go round in circles: choose, or let the user choose (decided 2026-12-15)](#when-fixes-go-round-in-circles-choose-or-let-the-user-choose-decided-2026-12-15)
@@ -86,6 +87,15 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## The microscope review: what was decided while fixing it (decided 2026-12-15)
+
+- **A repository that opened once is never made again by a run.** Missing means "the disk isn't mounted", not "start
+  afresh". Given up: someone who deletes a repository on purpose has to remove one small note; the alert names it.
+- **Replication never uses `zfs receive -F`.** A copy that was changed there fails and is said, instead of being rolled back.
+- **Keep 0 = keep everything, in every engine** (tar kept one, Kopia the newest). Existing jobs with 0 grow from now on;
+  the forms ask for at least one. A full disk is said, a deleted backup can't be undone.
+- **tar leaves out only its own archives** inside a folder it backs up, not the folder they're in: other files there are yours.
 
 ## Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)
 

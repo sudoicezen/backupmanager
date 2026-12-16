@@ -591,7 +591,7 @@ BR_DRILL_PY = r'''#!/usr/bin/env python3
 # backupmanager, not here. Restores a few random files from the newest backup in every destination into a temporary
 # folder and compares each with the live file. A plain script (Python's standard library only): it works without
 # backupmanager, and it never touches anything of your user's (an alert goes into the outbox for you to send on).
-import hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile, time
+import datetime, hashlib, json, os, random, re, shutil, socket, stat, subprocess, sys, tempfile, time
 CFG = json.loads(@@CFG@@)
 
 
@@ -623,7 +623,10 @@ def run(cmd, timeout=3600):
 def sha(path):
     try:
         h = hashlib.sha256()
-        with open(path, "rb") as fh:
+        # (a plain file only: one replaced by a pipe since the backup kept the drill waiting for ever)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
@@ -675,8 +678,10 @@ def one(d):
     pick = random.sample(files, min(CFG["n_files"], len(files)))
     log(f"Testing {len(pick)} random file(s) (of {len(files)} candidates)…")
     try:
-        snap_time = time.mktime(time.strptime(snap.get("time", "")[:19], "%Y-%m-%dT%H:%M:%S"))
-    except ValueError:
+        m = re.match(r"([0-9-]{10}T[0-9:]{8})(?:[.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})?$", snap.get("time", ""))
+        z = (m.group(2) or "").replace("Z", "+00:00")      # (its own time zone: restic writes it)
+        snap_time = datetime.datetime.fromisoformat(m.group(1) + z).timestamp()
+    except (ValueError, AttributeError):
         snap_time = 0.0
     ok = changed = bad = 0
     td = tempfile.mkdtemp(prefix="bm-drill-")
@@ -713,7 +718,7 @@ def one(d):
     return ok, changed, bad
 
 
-def alert(failed):
+def alert(failed, fine=False):
     """A note in the 📮 outbox (root-owned, readable by your group only): your backupmanager sends it on as you."""
     o = CFG["outbox"]
     if not os.path.isdir(o["dir"]) or os.path.islink(o["dir"]):
@@ -722,6 +727,8 @@ def alert(failed):
     note = {"title": f"❌ Restore drill failed — {CFG['title']} on {host}", "color": "15158332",
             "detail": "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.",
             "checkin": "", "kind": "drill", "job": CFG["name"], "source": "Restore drill", "time": str(int(time.time()))}
+    if fine:      # (says nothing; the repeat rule starts over: "alert once" never reported a later failure)
+        note.update(title="", color="", detail="", checkin="fine")
     f = os.path.join(o["dir"], f"{time.time_ns()}-{os.getpid()}-{random.randint(0, 99999)}")
     try:
         with open(f + ".tmp", "w") as fh:
@@ -755,8 +762,7 @@ def main():
     if len(dests) > 1:
         log("\n" + "\n".join(summary))
     log(f"=== RESULT: {tot[0]} identical, {tot[1]} changed since the backup, {tot[2]} failed ===")
-    if tot[2]:
-        alert(failed)
+    alert(failed, fine=not tot[2])
     return 1 if tot[2] else 0
 
 

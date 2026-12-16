@@ -492,6 +492,25 @@ def sync_overdue(state: dict) -> list[str]:
         if now - since > (max(gap, 1) + slack) * 86400:
             out.append(f"{name} (sync): " + (f"last run {fmt_age((now - last) / 86400)}" + (
                 f", it ended with '{word}'" if word and word != "ok" else "") if last else "hasn't run yet"))
+    # replications and snapshot schedules: root leaves a note after each good run; kept when it's delivered
+    for kind, j, base in [("replication", j, rep_unit_base(j)) for j in state.get("replications", []) if j.get("name")] + \
+            [("snapshot", j, snapshot_unit_base(j)) for j in state.get("snapshot_jobs", []) if j.get("name")]:
+        days = expected_interval_days(j.get("schedule") or "manual")
+        if days is None:
+            continue
+        try:
+            last = float(root_ok_file(kind, j["name"]).read_text())
+        except (OSError, ValueError):
+            last = None
+        script = (ROOT_LIB_DIR if kind == "replication" else _snapshot_lib_dir(base)) / f"{base}.sh"
+        try:    # (no good run known: counted from when its script was written)
+            since = max(last or 0, script.stat().st_mtime)
+        except OSError:
+            since = last or 0
+        if now - since > (max(days, 1) + slack) * 86400 and script_running_since(str(script)) is None:
+            what = "replication" if kind == "replication" else "snapshot schedule"
+            out.append(f"{j['name']} ({what}): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
+                                                    "no good run known"))
     return out
 
 

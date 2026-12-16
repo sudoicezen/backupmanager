@@ -149,7 +149,7 @@ bm_dests_inside() {   # bm_dests_inside FOLDER… → this job's own repositorie
     local S R RS RR
     for S; do
         RS=$(realpath -m -- "$S" 2>/dev/null) || continue
-        for R in "${REPOS[@]}"; do
+        for R in "${REPOS[@]}" "${DESTS[@]}"; do      # (tar calls them DESTS)
             R="${R#local:}"
             [[ "$R" == /* ]] || continue
             RR=$(realpath -m -- "$R" 2>/dev/null) || continue
@@ -223,6 +223,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
     local E
     E=$(grep -vE '^\[|^ *[0-9.]+ *(B|KiB|MiB|GiB|TiB)|INFO *:|NOTICE *:|Transferred:|Checks:|Elapsed time|^[<>.ch*][fdLDS]' <<<"$T" |
         grep -iE 'error|fatal|fail|denied|refused|unable|cannot|can.t|couldn.t|invalid|expired|forbidden|unauthori[sz]ed|no space|quota|timed out|timeout|no such|not found|does not exist|lock|not (been )?initiali[sz]ed|[^0-9](401|403)([^0-9]|$)|unreachable|reset by peer')
+    E=$(grep -vE '^(sys\.argv|Platform|SSH_ORIGINAL_COMMAND|Borg|PID|Linux): ' <<<"$E")     # (what Borg prints about itself)
     _bm_pick() { grep -iE -- "$1" <<<"$E" | tail -n 1 | sed -E 's/^[^A-Za-z]*(ERROR|NOTICE|INFO|Fatal)? *:? *//' | cut -c1-160; }
     if L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
         echo "wrong password ($L)"
@@ -252,7 +253,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
 bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't be read - e.g. …" (or nothing)
     local E
     mapfile -t E < <(tail -n +"${2:-1}" "$1" 2>/dev/null |
-        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)|^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir)|does not exist, skipping|cannot be accessed, skipping' | head -n 200)
+        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)|^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir)|does not exist, skipping|cannot be accessed, skipping|Error when processing "' | head -n 200)
     (( ${#E[@]} == 0 )) && return 0
     local M; M=$(printf '%s\n' "${E[@]}" | grep -m1 -E 'does not exist, skipping|cannot be accessed, skipping')
     # (restic skips a source folder that's gone and backs up the rest — said first: a whole folder missing)
@@ -308,6 +309,10 @@ bm_skip_items() {   # stdin: a run's log → "kind<TAB>path<TAB>message" per ite
     /^rsync: .*(failed to open|opendir|readlink|readdir|link_stat) "\/[^"]*"/ { j = match($0, /"\/[^"]*"/)
         q = substr($0, RSTART + 1, RLENGTH - 2); r = substr($0, RSTART + RLENGTH); sub(/^( failed)?: */, "", r)
         out(q, r); next }
+    # (Kopia 0.2x: which folder it is at, then "Error when processing "name": why" — the name from that folder)
+    /Snapshotting [^ ]+@[^ ]+:\// { KB = $0; sub(/^.*Snapshotting [^ ]+@[^: ]+:/, "", KB); sub(/ \.\.\.$/, "", KB); next }
+    /Error when processing "/ { r = $0; sub(/^.*Error when processing "/, "", r); j = index(r, "\": ")
+        if (j > 1) { q = substr(r, 1, j - 1); if (KB != "" && q !~ /^\//) q = KB "/" q; out(q, substr(r, j + 3)) }; next }
     /^E [^ ]+: .*(denied|error)/ { r = $0; sub(/^E /, "", r); j = index(r, ": "); out(substr(r, 1, j - 1), substr(r, j + 2)); next }
     '
 }

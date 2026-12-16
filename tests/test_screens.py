@@ -7136,7 +7136,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     j = {"name": "z", "fs": "zfs", "source": "tank/d", "host": "nas", "user": "bk", "target": "bk/d", "keep": 5,
          "schedule": "daily"}
     t = BM.rep_script(j)
-    assert "receive_resume_token" in t and "zfs send -t" in t and "receive -s -u -F" in t
+    assert "receive_resume_token" in t and "zfs send -t" in t and "receive -s -u $DST" in t and "receive -s -u -F" not in t
     # (review: resumed before this run's snapshot; only an unresumable part is thrown away; protected: never from here)
     assert t.index("zfs send -nt") < t.index('zfs snapshot "$SRC@$NOW"') and "zfs receive -A" in t
     assert 'zfs bookmark "$SRC@$NOW" "$SRC#$NOW"' in t and 'FROM="$SRC#$S"' in t and "zfs destroy \\\"\\$s\\\"" in t

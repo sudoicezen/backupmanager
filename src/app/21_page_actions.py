@@ -53,6 +53,9 @@
             **job, "maps": [{"host": x["host"], "snap": x["container"]} for x in parse_mappings(m.collect()["maps"])[0]]}))
 
         def validate(v: dict) -> str | None:
+            why = oncalendar_problem(v.get("sched-custom") or "")
+            if why:
+                return why
             if len(br_dests(job)) > 1 and not any(v.get(f"dest{i}") for i in range(len(br_dests(job)))):
                 return "Keep at least one destination switched on (or turn the plan's timer off instead)."
             for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly", "keep-monthly", "keep-yearly"):
@@ -80,49 +83,59 @@
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
+            # (worked out on a copy: cancelled, or refused by root, nothing has changed — the plan used to keep the edit
+            # while root's script was the old one)
+            new = copy.deepcopy(job)
             sched = v["sched-custom"].strip()
-            job["schedule"] = "" if sched.lower() in ("", "manual") else sched
-            job["timer_enabled"] = bool(v.get("timer_on", True))
-            job["retention"] = {k: int(v[k]) for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly",
+            new["schedule"] = "" if sched.lower() in ("", "manual") else sched
+            new["timer_enabled"] = bool(v.get("timer_on", True))
+            new["retention"] = {k: int(v[k]) for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly",
                                                        "keep-monthly", "keep-yearly") if int(v.get(k) or 0)}
             maps, _ = parse_mappings(v["maps"])
-            job["maps"] = [{"host": m["host"], "snap": m["container"]} for m in maps]
-            job["excludes"] = [e.strip() for e in v["excludes"].splitlines() if e.strip()]
-            br_set_added(job, [x.strip() for x in v.get("added", "").splitlines() if x.strip()])
-            apply_alert_values(job, v)
-            job["prune_weekly"] = bool(v["prune"])
-            was_snap = bool(job.get("snap_view"))
-            job["snap_view"] = bool(v.get("snap_view"))
+            new["maps"] = [{"host": m["host"], "snap": m["container"]} for m in maps]
+            new["excludes"] = [e.strip() for e in v["excludes"].splitlines() if e.strip()]
+            br_set_added(new, [x.strip() for x in v.get("added", "").splitlines() if x.strip()])
+            apply_alert_values(new, v)
+            new["prune_weekly"] = bool(v["prune"])
+            was_snap = bool(new.get("snap_view"))
+            new["snap_view"] = bool(v.get("snap_view"))
             if "snap_no_pause_tip" in v:
-                job["snap_no_pause_tip"] = bool(v.get("snap_no_pause_tip"))
-            if len(br_dests(job)) > 1:
-                for i, d in enumerate(br_dests(job)):
+                new["snap_no_pause_tip"] = bool(v.get("snap_no_pause_tip"))
+            if len(br_dests(new)) > 1:
+                for i, d in enumerate(br_dests(new)):
                     d["disabled"] = not v.get(f"dest{i}")
-            job["pre_steps"], job["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
-            lim = job.setdefault("limits", {})
-            if bool(lim.get("auto_unlock")) != bool(v.get("auto_unlock")):
-                lim["auto_unlock"] = bool(v.get("auto_unlock"))
-                install_limits("backrest", job)
-            install_pre_hook("backrest", job)
-            changed = br_place_changes(job)
+            new["pre_steps"], new["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
+            lim = new.setdefault("limits", {})
+            unlock = bool(lim.get("auto_unlock")) != bool(v.get("auto_unlock"))
+            lim["auto_unlock"] = bool(v.get("auto_unlock"))
+
+            def put_in() -> tuple[bool, str]:
+                ok, msg = install_br_job(new, None)
+                if not ok:
+                    self.set_status(f"❌ {msg} — nothing was changed")
+                    return ok, msg
+                more = [install_limits("backrest", new)] if unlock else []
+                more.append(install_pre_hook("backrest", new))
+                job.clear()
+                job.update(new)
+                save_state(self.state)
+                self.refresh_backrest_page()
+                bad = [m for good, m in more if not good]
+                self.set_status(f"⚠️ {msg} But not everything went through: {'; '.join(bad)}" if bad else f"✅ {msg}")
+                return ok, msg
+            changed = br_place_changes(new)
             if changed:   # (a folder now leads elsewhere than when last saved: you look first, typed)
                 def go_on() -> None:
-                    job["_places_ok"] = True
-                    ok2, msg2 = install_br_job(job, None)
-                    save_state(self.state)
-                    self.refresh_backrest_page()
-                    self.set_status(("✅ " if ok2 else "❌ ") + msg2)
+                    new["_places_ok"] = True
+                    put_in()
                 self._confirm("⚠️ Folders lead somewhere else now", "Since this plan was last saved, these folders lead "
                               "to a different place:\n  " + "\n  ".join(changed) + "\n\nIf you moved them, that's "
                               "expected: confirm, and root backs up the new place from now on. If you didn't, something "
                               "running as you may have swapped a folder for a link (to /root or /etc, say) — cancel and "
-                              "look first.", "They're mine, back up the new place", go_on, "error")
-                save_state(self.state)
+                              "look first (your changes to the plan aren't saved then).", "They're mine, back up the new place",
+                              go_on, "error")
                 return
-            ok, msg = install_br_job(job, None)
-            save_state(self.state)
-            self.refresh_backrest_page()
-            self.set_status(("✅ " if ok else "❌ ") + msg)
+            ok, msg = put_in()
             if ok and job.get("snap_view") and not was_snap:   # (said once, when 📸 is switched on — the Doctor keeps it)
                 live = list(dict.fromkeys(p for d in br_dests(job) for p in br_live_paths(d)))
                 _z, rest = snapview_split(live)

@@ -1177,6 +1177,12 @@ def doctor_checks(state: dict) -> list[dict]:
                     "ref": job, "action": action})
     unchecked = []
     user_timed: list[tuple[str, dict]] = []
+    for x in [r_ for r_ in state.get("replications", []) if r_.get("fs") == "zfs" and shutil.which("zfs")]:
+        left = zfs_children_left_out(state, x.get("source") or "")
+        if left:
+            add("⚠️", "replication", x, f"datasets inside {x.get('source')} aren't copied: {', '.join(left[:6])}"
+                + (f" and {len(left) - 6} more" if len(left) > 6 else ""), "Only the picked dataset goes across: add a "
+                "replication for each one you want on the other machine", "")
     for x in state.get("set_aside", []):
         add("❌", x.get("list", "job"), x.get("job") or {}, f"its settings are damaged ({x.get('why')}), so it was set aside: "
             "it isn't shown on its page. Its script and timer, if they're there, still run", "Make the job again (an "

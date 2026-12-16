@@ -401,6 +401,8 @@
                 return f"A snapshot schedule named '{name}' already exists."
             if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
                 return "Enter an OnCalendar schedule."
+            if oncalendar_problem(v["sched-custom"]):
+                return oncalendar_problem(v["sched-custom"])
             if v.get("rotation") == "tiers" and not snapshot_tiers({"tiers": v.get("tiers", "")}):
                 return "Tiered: four whole numbers — hourly, daily, weekly, monthly — e.g. 24,7,4,6."
             try:
@@ -481,6 +483,8 @@
         def validate(v: dict) -> str | None:
             if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
                 return "Enter an OnCalendar schedule."
+            if oncalendar_problem(v["sched-custom"]):
+                return oncalendar_problem(v["sched-custom"])
             if v.get("rotation") == "tiers" and not snapshot_tiers({"tiers": v.get("tiers", "")}):
                 return "Tiered: four whole numbers — hourly, daily, weekly, monthly — e.g. 24,7,4,6."
             try:

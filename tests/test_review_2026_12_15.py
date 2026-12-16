@@ -1271,3 +1271,77 @@ async def test_pass7_the_agree_box_fits_a_small_screen():
             r = box.query_one(wid).region
             assert r.height and r.bottom <= 23, (wid, r)
         assert box.query_one("#agree-head").region.height >= 2 and box.query_one("#agree-body").region.height >= 3
+
+
+def test_microscope_replication_never_destroys_the_copys_newest(tmp_path):
+    """Microscope RJ-1, RJ-5, RJ-2: after one run with the clock ahead, every later run rolled the copy back and destroyed
+    the run before; with the other machine off, each run left a snapshot here. Real script, a stand-in zfs and ssh."""
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "zfs").write_text((ROOT / "tests" / "fake_zfs.py").read_text())
+    (b / "ssh").write_text('#!/bin/bash\n[ -e "$SSHDOWN" ] && { echo "No route to host" >&2; exit 255; }\n'
+                           'ZSTATE="$RSTATE" exec bash -c "${@: -1}"\n')
+    (b / "date").write_text('#!/bin/bash\nexec /usr/bin/date -d "@$(( $(/usr/bin/date +%s) + ${CLOCK_OFF:-0} ))" "$@"\n')
+    for f in b.iterdir():
+        f.chmod(0o755)
+    here, there, down = tmp_path / "L.json", tmp_path / "R.json", tmp_path / "DOWN"
+    here.write_text('{"txg":0,"ds":{"tank/data":{"snaps":[],"marks":[],"written":0}}}')
+    job = {"name": "r1", "fs": "zfs", "source": "tank/data", "user": "bk", "host": "nas", "key_file": "/k", "target": "back/data",
+           "keep": 7}
+    script = tmp_path / "rep.sh"
+    script.write_text(BM.rep_script(job))
+
+    def run(hours):
+        return subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60, env={
+            **os.environ, "PATH": f"{b}:{os.environ['PATH']}", "ZSTATE": str(here), "RSTATE": str(there), "SSHDOWN": str(down),
+            "CLOCK_OFF": str(int(hours * 3600)), "BM_WATCHDOG_MIN": "0"})
+    snaps = lambda f, ds: [s["n"] for s in json.loads(f.read_text())["ds"][ds]["snaps"]]  # noqa: E731
+    for n, h in enumerate((0, 1, 25, 2, 3, 4), 1):           # (the third one a day ahead)
+        r = run(h)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert len(snaps(there, "back/data")) == n, "nothing on the copy is thrown away"
+    assert "ROLLBACK" not in (tmp_path / "R.json.log").read_text()
+    down.touch()
+    before = snaps(here, "tank/data")
+    r = run(5)
+    assert r.returncode == 1 and "can't reach nas" in r.stdout and snaps(here, "tank/data") == before
+    down.unlink()
+    for h in range(6, 12):
+        assert run(h).returncode == 0
+    assert len(snaps(there, "back/data")) == 7 and snaps(there, "back/data") == snaps(here, "tank/data")[-7:]
+    assert BM.zfs_children_left_out({"replications": [{**job, "source": "t/b"}]}, "t", ["t", "t/a", "t/b", "tt/c"]) == ["t/a"]
+
+
+def test_microscope_root_jobs(tmp_path, monkeypatch):
+    """Microscope RJ-3/4/6/8/13: a check that passed starts the repeat rule over; a replication that stopped is said; root's
+    rclone reads no settings folder named in a plan; a drill doesn't wait on a pipe; a folder ending in a dash."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "c"))
+    sent = []
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, *a, **k: sent.append(title) or [])
+    pinged = []
+    monkeypatch.setattr(BM, "checkin_send", lambda *a: pinged.append(a))
+    st = {"backrest_jobs": [{"name": "p", "plan_id": "p", "alert_repeat": "once"}], "notify": {}}
+    fail = {"title": "❌ bad", "color": "15158332", "kind": "check", "job": "p", "checkin": ""}
+    for note in (fail, fail, {"title": "", "kind": "check", "job": "p", "checkin": "fine"}, fail):
+        BM.deliver_outbox_note(st, note)
+    assert len([t for t in sent if "bad" in t]) == 2 and any("Recovered" in t for t in sent) and not pinged
+    plan = {"name": "p", "plan_id": "p", "uri": "/r", "paths": ["/srv"], "env": {}, "check": {}}
+    assert 'bm_outbox "" "" "" fine' in BM.check_script("backrest", plan, {})
+    assert "unset XDG_CONFIG_HOME" in BM.br_env_after_bash(plan)
+    assert BM.br_flags_problem([{"repo_flags": ["-p /home/x/pw"]}]) and BM.br_flags_problem([{"repo_flags": ["-p/home/x/pw"]}])
+    assert not BM.br_flags_problem([{"repo_flags": ["-p /etc/pw", "--pack-size 64"]}])
+    assert BM.parse_mappings("- /srv/photos-:/photos-\n\"/a:/b\"")[0][0] == {"host": "/srv/photos-", "container": "/photos-", "rw": True}
+    # (the drill script's own reading of a file)
+    src = BM.BR_DRILL_PY
+    ns = {}
+    exec("import hashlib, os, stat\n" + src[src.index("def sha("):src.index("def live_path(")], ns)
+    os.mkfifo(tmp_path / "pipe")
+    (tmp_path / "f").write_text("x")
+    assert ns["sha"](str(tmp_path / "pipe")) is None and ns["sha"](str(tmp_path / "f"))
+    compile(BM.re.sub(r"@@\w+@@", "''", src), "drill", "exec")
+    # (never a good run, its script gone or old: said; a fresh note: not)
+    monkeypatch.setattr(BM, "ROOT_LIB_DIR", tmp_path)
+    rep = {"replications": [{"name": "r1", "schedule": "hourly"}, {"name": "hand", "schedule": "manual"}]}
+    assert [x.split(" ")[0] for x in BM.sync_overdue(rep)] == ["r1"]
+    BM.deliver_outbox_note(rep, {"title": "", "kind": "replication", "job": "r1", "checkin": "ok", "time": str(int(BM.time.time()))})
+    assert BM.sync_overdue(rep) == []

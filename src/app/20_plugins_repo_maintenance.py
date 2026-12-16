@@ -986,7 +986,9 @@
             self._check_run(f"🧪 Restore drill — {job.get('plan_id') or job['name']}", cmd, Path(tempfile.gettempdir()),
                             "no-log-for-drills", "restored correctly")
 
-        self.push_screen(FormModal("🧪 Restore Drill", fields, "Go", "primary"), go)
+        self.push_screen(FormModal(
+            "🧪 Restore Drill", fields, "Go", "primary",
+            lambda v: oncalendar_problem(v["sched-custom"]) if v["action"] == "schedule" else None), go)
 
     # ----- repository checks -----
     def _check_dialog(self, kind: str, job: dict) -> None:
@@ -1009,9 +1011,9 @@
             fields.append({"kind": "checkbox", "id": "thorough", "value": bool(c.get("thorough")),
                            "label": "Thorough — read and verify all data (slow on big repositories)"})
         if kind == "tar":
-            fields.append({"kind": "note", "value": "[dim]Tar: the newest archive is downloaded and unpacked into a "
-                                                    "temporary folder to prove it's readable (needs that much free "
-                                                    "space).[/dim]"})
+            fields.append({"kind": "note", "value": "[dim]Tar: the newest archive is read whole (downloaded, "
+                                                    "decrypted, unpacked to nowhere) to prove it's readable: it "
+                                                    "needs no free space.[/dim]"})
         fields += [
             {"kind": "select", "id": "sched-preset", "label": "Schedule (for 'on a schedule'):", "value": "CUSTOM",
              "options": SCHEDULE_PRESETS},
@@ -1024,7 +1026,7 @@
                 return "Use a percentage from 0 to 100."
             if v["action"] == "schedule" and (not v["sched-custom"].strip() or v["sched-custom"].lower() == "manual"):
                 return "Enter a schedule."
-            return None
+            return oncalendar_problem(v["sched-custom"]) if v["action"] == "schedule" else None
 
         def go(v: dict | None) -> None:
             if not v:

@@ -203,7 +203,9 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
             for line in res.stdout.splitlines():
                 m = re.match(r"^(\S)\S*\s+\S+\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)\s+(.*)$", line)
                 if m:
-                    raw.append((tar_unescape(m.group(4).split(" -> ")[0].split(" link to ")[0]), m.group(1), m.group(2),
+                    nm = m.group(4)      # (only a link's line names where it leads: " -> " may be part of a file's name)
+                    nm = nm.split(" -> ")[0] if m.group(1) == "l" else nm.split(" link to ")[0] if m.group(1) == "h" else nm
+                    raw.append((tar_unescape(nm), m.group(1), m.group(2),
                                 m.group(3)))
             # where this archive's paths start: worked out from the archive itself (the job's folders may have
             # changed since it was made — one folder is stored as <name>/…, several by their full path)

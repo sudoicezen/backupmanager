@@ -1250,6 +1250,7 @@ notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
     swap_in_script(script_path, script_content)     # (yours only: an address may hold a login)
+    check_script_again("restic", job, state)
 
     service_content = f"""[Unit]
 Description=Restic Encrypted Backup ({slug})

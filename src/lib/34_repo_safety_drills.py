@@ -1131,27 +1131,64 @@ def wipe_target_problem(loc: str) -> str | None:
     return None
 
 
+def place_parts(loc: str) -> tuple[str, str]:
+    """A place as each tool writes it, taken apart: (which computer or remote, its path) — the same folder is user@nas:/x to rsync,
+    sftp:user@nas:/x to restic and ssh://user@nas:22/x to Borg. The path starts with / on a computer, never on a remote."""
+    s = (loc or "").strip().removeprefix("rclone:")
+    m = re.match(r"^(?:ssh|sftp)://(?:[^/@]*@)?(\[[^\]]*\]|[^/:]+)(?::\d+)?(/.*)?$", s)
+    if m:
+        host, path = m.group(1), m.group(2) or "/"
+        if s.startswith("sftp:") and not path.startswith("//"):      # (restic: one / is the login's home folder, two the whole disk)
+            path = path[1:]
+    else:
+        # (an rclone remote's name may have spaces; a : or @ further on belongs to the path)
+        m = re.match(r"^(sftp:)?((?:[^/@:]*@)?)(\[[^\]]*\]|[^/:@]+):(.*)$", s, re.S)
+        if not m:
+            return "", posixpath.normpath(os.path.expanduser(s)) if s else ""
+        if not m.group(1) and not m.group(2):      # remote:path
+            path = posixpath.normpath("/" + m.group(4)).strip("/")
+            return "remote " + m.group(3).split(",")[0], path
+        host, path = m.group(3), m.group(4)
+    path = re.sub(r"^/?(?:~|\.)(?:/|$)", "", path)      # (Borg: /./x and /~/x are in the home folder)
+    path = posixpath.normpath(path) if path else ""
+    return "computer " + host.strip("[]").lower(), "/" + path.lstrip("/") if path.startswith("/") else path
+
+
+def places_overlap(a: str, b: str) -> bool:
+    """Is one of these the same folder as the other, or inside it?"""
+    (wa, pa), (wb, pb) = place_parts(a), place_parts(b)
+    if wa != wb and wa.partition(" ")[2].lower() == wb.partition(" ")[2].lower():
+        # nas:/x is also how Borg and rsync write an SSH host without its user: taken for the same place (a job too many, never one too few)
+        (wa, pa), (wb, pb) = ((w, p.strip("/")) for w, p in ((wa, pa), (wa, pb)))
+    if wa != wb or (not wa and not (pa and pb)):
+        return False
+    if wa.startswith("computer ") and pa.startswith("/") != pb.startswith("/"):
+        # one is written from the login's home folder, and where that is isn't known: the same when the full path ends like it
+        full, rel = (pa, pb) if pa.startswith("/") else (pb, pa)
+        parts = rel.split("/") if rel else []
+        return f"/{rel}/" in full + "/" or any(full.endswith("/" + "/".join(parts[:n])) for n in range(1, len(parts) + 1)) if parts else False
+    pa, pb = pa.strip("/"), pb.strip("/")      # ("": the whole remote or disk)
+    return not pa or not pb or pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+
+
 def other_users_of_location(state: dict, loc: str, job: dict) -> list[str]:
     """Other jobs / mounts / backups that read or write the same place (or inside / above it)."""
-    def overlaps(a: str, b: str) -> bool:
-        a, b = a.rstrip("/"), b.rstrip("/")
-        return bool(a and b) and (a == b or a.startswith(b + "/") or b.startswith(a + "/"))
     out = []
     for j in state.get("syncs", []):
         if j is job:
             continue
-        if any(overlaps(loc, x) for x in [j["source"]] + sync_dests(j)):
+        if any(places_overlap(loc, x) for x in [j["source"]] + sync_dests(j)):
             out.append(f"sync '{j.get('label') or j['id']}'")
     for m in state.get("mounts", []):
-        if overlaps(loc, m.get("remote", "")):
+        if places_overlap(loc, m.get("remote", "")):
             out.append(f"mount {m.get('mount_point', '')}")
     for b in state.get("restic_jobs", []) + state.get("backup_jobs", []):
         for r in restic_repos(b):
-            repo = r.get("repo", "")
-            repo = repo[len("rclone:"):] if repo.startswith("rclone:") else repo
-            if overlaps(loc, repo):
+            if places_overlap(loc, r.get("repo", "")):
                 out.append(f"backup '{b.get('name')}'")
-    return out
+    for p in state.get("backrest_jobs", []):
+        out += [f"Backrest plan '{d.get('plan_id') or d.get('name')}'" for d in br_dests(p) if places_overlap(loc, d.get("uri", ""))]
+    return list(dict.fromkeys(out))
 
 
 def wipe_command(loc: str) -> list[str]:

@@ -122,6 +122,8 @@
                     return ok, msg
                 more = [install_limits("backrest", new)] if unlock else []
                 more.append(install_pre_hook("backrest", new))
+                if (new.get("check") or {}).get("enabled"):      # (or a destination switched on now was never checked)
+                    more.append(install_check("backrest", new, self.state)[:2])
                 job.clear()
                 job.update(new)
                 save_state(self.state)

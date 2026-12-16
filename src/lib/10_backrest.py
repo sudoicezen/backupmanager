@@ -1969,8 +1969,9 @@ def _br_remove_root_files(job: dict, side: list | None = None) -> None:
 
 
 def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = "", sudo: bool = False,
-                  env: dict | None = None) -> tuple[bool, list[str], list[dict]]:
+                  env: dict | None = None, before=None) -> tuple[bool, list[str], list[dict]]:
     """Change a restic repository's password or replace its key.
+    before: called right before the repository is changed; what it returns ("" = go on) stops it.
     action: 'list' | 'passwd' (same key, new password) | 'rotate' (add a new key with the new password, check it,
     then remove the key that was used). The new password is verified before anything old is removed.
     Returns (ok, log lines, keys)."""
@@ -1992,6 +1993,9 @@ def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = ""
     current = next((k for k in keys if k.get("current")), None)
     if action == "list":
         return True, [], keys
+    why = before() if before else ""
+    if why:
+        return False, [why], keys
     with tempfile.TemporaryDirectory(prefix="bm-key-") as td:
         nf = Path(td) / "new"
         fd = os.open(nf, os.O_WRONLY | os.O_CREAT, 0o600)
@@ -2026,6 +2030,58 @@ def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = ""
     return True, log, keys
 
 
+def restic_key_change(pl: dict, action: str, new_password: str, sharers: list[tuple[str, str, bool]], name: str) -> dict:
+    """restic_key_op, and the new password put in every stored copy — all of it here, so closing the app half-way loses nothing: it's
+    among your other passwords on the disk BEFORE the repository changes, and that copy goes only when every stored one has it
+    (what's left of a change that was cut off is named by the Doctor)."""
+    kept = ""
+
+    def keep() -> str:
+        nonlocal kept
+        try:
+            RESTIC_SECRETS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd, kept = tempfile.mkstemp(prefix=f"new-password-{sanitize_slug(name or 'job')}-", suffix=".pass", dir=RESTIC_SECRETS_DIR)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(new_password + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError as e:
+            return f"The new password couldn't be put on this disk first ({e.strerror or e}), so nothing was changed."
+        return ""
+
+    def opens(pw_file: str) -> bool:
+        return restic_env_run({"RESTIC_REPOSITORY": pl["repo"], **(pl.get("env") or {}), "RESTIC_PASSWORD_FILE": pw_file}, ["cat", "config"],
+                              sudo=pl["sudo"])[0] == 0
+
+    def drop() -> None:
+        nonlocal kept
+        if kept:
+            with contextlib.suppress(OSError):
+                os.unlink(kept)
+            kept = ""
+
+    ok, log, keys = restic_key_op(pl["repo"], pl["pass_file"], action, new_password, pl["sudo"], pl.get("env"), keep)
+    updated, failed = [], []
+    if kept and not ok:      # (cut off in the middle — a lost connection, a time limit — it may have changed all the same)
+        if opens(pl["pass_file"]):
+            drop()
+        elif opens(kept):
+            ok = True
+            log.append("The repository takes the new password all the same.")
+        else:
+            log.append(f"⚠️ Neither password opens the repository right now, so it isn't known which one counts. The new one is kept in {kept} "
+                       "— try again when the repository can be reached.")
+    if ok and action != "list":
+        for desc, path, root in dict.fromkeys([*sharers, (name, pl["pass_file"], pl["sudo"])]):
+            if any(path == p for _d, p, _r in updated + [f[:3] for f in failed]):
+                continue
+            good, err = write_secret_file(path, new_password, root)
+            (updated if good else failed).append((desc, path, root) if good else (desc, path, root, err))
+        if not failed:
+            drop()
+    return {"ok": ok, "log": log, "keys": keys, "updated": updated, "failed": failed, "kept": kept}
+
+
 def write_secret_file(path: str, secret: str, sudo: bool = False) -> tuple[bool, str]:
     if sudo:
         return _sudo_install_bytes(secret.encode(), Path(path), 0o600)
@@ -2035,6 +2091,8 @@ def write_secret_file(path: str, secret: str, sudo: bool = False) -> tuple[bool,
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write(secret)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
         return True, ""
     except OSError as e:

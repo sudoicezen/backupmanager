@@ -235,6 +235,11 @@
                 self.set_status("Returned to live color log stream.")
 
     async def action_quit(self) -> None:
+        if self.__dict__.get("_key_change") and not self.__dict__.get("_quit_anyway"):
+            self._quit_anyway = True
+            self.notify("A repository's password is being changed right now. Wait until its window says it's done — or quit again: the change "
+                        "is then finished in the background, and the new password is stored.", title="🔑 One moment", severity="warning", timeout=15)
+            return
         # Stop a running backup scan first: its rclone child could otherwise keep the process
         # alive after the screen closes.
         if getattr(self, "_disc_cancel", None) is not None:

@@ -257,6 +257,11 @@ def oncalendar_problem(expr: str) -> str | None:
     return None
 
 
+def timer_schedule_problem(expr: str) -> str | None:
+    """The same, where it's a timer that's asked for: empty or "manual" never runs."""
+    return "Enter a schedule." if (expr or "").strip().lower() in ("", "manual") else oncalendar_problem(expr)
+
+
 def _calendar_runs(expr: str, days: int = 7) -> list[float]:
     """Start times of an OnCalendar expression over the next 'days' days."""
     rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", expr], timeout=15)

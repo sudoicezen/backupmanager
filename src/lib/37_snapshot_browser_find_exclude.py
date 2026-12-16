@@ -38,8 +38,25 @@ def no_snaps_why(ctx: dict) -> str:
             "computer's name hasn't changed since the last one")
 
 
+def _tool_trouble(e: Exception) -> str:
+    """Why a backup tool couldn't be run, in plain words."""
+    if isinstance(e, FileNotFoundError):
+        return f"{os.path.basename(str(e.filename or 'its program'))} isn't installed here (or can't be found)"
+    if isinstance(e, subprocess.TimeoutExpired):
+        return f"stopped after {int(e.timeout // 60)} minutes: it took too long"
+    return str(e)
+
+
 def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
-    """Restore points of a repository, newest first, as dicts with id/short_id/time/hostname/paths/tags/size."""
+    """Restore points of a repository, newest first, as dicts with id/short_id/time/hostname/paths/tags/size.
+    Couldn't list them (a missing program and a time limit included): (None, why)."""
+    try:
+        return _snap_list_read(ctx)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        return None, _tool_trouble(e)
+
+
+def _snap_list_read(ctx: dict) -> tuple[list[dict] | None, str]:
     kind = ctx.get("kind", "restic")
     if kind == "restic":
         rc, out = _run_quiet(restic_ctx_cmd(ctx, "snapshots", "--json", *ctx.get("filter", [])), timeout=600)
@@ -58,7 +75,7 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
         # by whatever made them)
         glob = (["--glob-archives", f"{ctx['prefix']}-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"]
                 if ctx.get("prefix") and not ctx.get("imported") else [])
-        res = subprocess.run(["borg", "list", "--json", *glob], capture_output=True, text=True, env=_ctx_env(ctx),
+        res = subprocess.run(["borg", "list", "--json", *glob], capture_output=True, text=True, errors="replace", env=_ctx_env(ctx),
                              timeout=600)
         try:
             arcs = json.loads(res.stdout).get("archives", []) if res.returncode == 0 else None
@@ -70,7 +87,7 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
                   "hostname": "", "paths": ctx.get("sources", []), "tags": [], "size": None} for a in arcs]
         return sorted(snaps, key=lambda x: x["time"], reverse=True), ""
     if kind == "kopia":
-        res = subprocess.run([ctx["script"], "--list"], capture_output=True, text=True,
+        res = subprocess.run([ctx["script"], "--list"], capture_output=True, text=True, errors="replace",
                              env={**_ctx_env(ctx), "REPO_INDEX": str(ctx.get("repo_index", 1))}, timeout=600)
         out = res.stdout
         try:
@@ -91,7 +108,7 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
                           "size": ((root.get("summ") or {}).get("size")), "root": root.get("obj", "")})
         return sorted(snaps, key=lambda x: x["time"], reverse=True), ""
     if kind == "tar":
-        res = subprocess.run([ctx["script"], "--list"], capture_output=True, text=True,
+        res = subprocess.run([ctx["script"], "--list"], capture_output=True, text=True, errors="replace",
                              env={**_ctx_env(ctx), "REPO_INDEX": str(ctx.get("repo_index", 1))}, timeout=600)
         if res.returncode != 0:
             return None, res.stderr or res.stdout
@@ -140,6 +157,11 @@ _SNAP_TREE_CACHE: dict[str, dict] = {}
 _TAR_BASES: dict[str, str] = {}   # same keys: where each listed tar archive's paths start
 
 
+def tar_base_known(ctx: dict, snap_id: str) -> bool:
+    """Was this tar archive listed, so where its paths start is known (not only what the job has now)?"""
+    return bool((ctx.get("tar_bases") or {}).get(snap_id) or _TAR_BASES.get(f"tar|{ctx.get('repo')}|{snap_id}"))
+
+
 def tar_snap_base(ctx: dict, snap_id: str) -> str:
     """Where a tar archive's paths start: worked out when it was listed (kept as long as its listing is, so a
     browser opened again — a new context — still knows), else the job's current base."""
@@ -147,8 +169,65 @@ def tar_snap_base(ctx: dict, snap_id: str) -> str:
     return (ctx.get("tar_bases") or {}).get(snap_id) or _TAR_BASES.get(key) or ctx.get("tar_base", "/")
 
 
+def snap_entry(ctx: dict, snap: dict, path: str) -> tuple[str | None, str]:
+    """What path is inside a restore point: ("dir" / "file" / …, ""), ("", "") = it isn't in it, (None, why) = couldn't
+    look. An error alone never means "not in it": the folders above are asked until one answers."""
+    path = path.rstrip("/") or "/"
+    nodes, bad = snap_ls(ctx, snap, path)
+    if nodes or path == "/":
+        me = next((n for n in nodes if n["path"].rstrip("/") == path), None)
+        return (me.get("type", "dir") if me else None if bad and not nodes else "dir"), "" if nodes else bad
+    up = path
+    while up != "/":
+        child, up = up, os.path.dirname(up)
+        nodes, err = snap_ls(ctx, snap, up)
+        hit = next((n for n in nodes if n["path"].rstrip("/") == child), None)
+        if hit and child == path:
+            return hit.get("type", "dir"), ""
+        if hit:             # (the folder it would be in is there, but couldn't be listed)
+            return (None, bad) if bad else ("", "")
+        if not err:
+            return "", ""
+        bad = bad or err
+    return None, bad
+
+
+def put_back_units(sid: str, p: str, is_dir: bool, maps: list[dict]) -> list[dict]:
+    """Putting p (a path in a Backrest plan's snapshot) back where it came from, one restore per place: {src: "ID:folder",
+    inc: the one file in it, to: folder on this computer, cut: what's left out of it, look: check that this is in the
+    backup first, guard: the place that's written over}. One mapping can be inside another (/data on one disk,
+    /data/photos on another): each part goes to its own. [] = no mapping covers p."""
+    kept: list[dict] = []
+    for m in sorted(maps, key=lambda m: len(m["snap"].rstrip("/"))):      # (one that only repeats the outer one adds nothing)
+        snap, host = m["snap"].rstrip("/"), m["host"].rstrip("/") or "/"
+        if not any(k["snap"] == snap for k in kept) and br_real_path(snap or "/", kept) != host:
+            kept.append({"snap": snap, "host": host})
+    p = p.rstrip("/")
+    host = br_real_path(p or "/", kept)
+    if host and not is_dir:
+        if os.path.basename(host) != os.path.basename(p):      # (one file, mapped under another name)
+            return []
+        return [{"src": f"{sid}:{os.path.dirname(p)}", "inc": "/" + os.path.basename(p), "to": os.path.dirname(host),
+                 "cut": [], "look": "", "guard": os.path.dirname(host)}]
+
+    def inside(top: str) -> list[str]:
+        return [k["snap"] for k in kept if k["snap"].startswith(top + "/")]
+    out = [{"src": f"{sid}:{p or '/'}", "to": host, "look": "", "top": p}] if host else []
+    out += [{"src": f"{sid}:{k['snap']}", "to": k["host"], "look": k["snap"], "top": k["snap"]}
+            for k in kept if is_dir and k["snap"].startswith(p + "/")]
+    return [{**u, "inc": "", "guard": u["to"], "cut": [x[len(u["top"]):] for x in inside(u["top"])]} for u in out]
+
+
 def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
-    """Direct children of path inside a restore point."""
+    """Direct children of path inside a restore point, and an error ("" = the list is whole). Never raises for a missing
+    program, a time limit or an answer that can't be read: ([], why)."""
+    try:
+        return _snap_ls_read(ctx, snap, path)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        return [], _tool_trouble(e)
+
+
+def _snap_ls_read(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
     kind = ctx.get("kind", "restic")
     if kind == "restic":
         rc, out = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", snap["id"], path), timeout=600)
@@ -163,7 +242,7 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
                 return [], "not in this backup"
             name = src[len(above):].split("/")[0]
             return [{"name": name, "type": "dir", "path": above + name, "size": 0, "mtime": ""}], ""
-        res = subprocess.run(["kopia", "ls", "-l", snap["root"] + rel], capture_output=True, text=True,
+        res = subprocess.run(["kopia", "ls", "-l", snap["root"] + rel], capture_output=True, text=True, errors="replace",
                              env=_ctx_env(ctx), timeout=600)
         nodes = []
         for line in res.stdout.splitlines():
@@ -177,14 +256,24 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
                           "path": (path.rstrip("/") + "/" + name) if path != "/" else "/" + name,
                           "size": int(m.group(2)), "mtime": m.group(3)})
         return nodes, "" if res.returncode == 0 else (res.stderr or res.stdout)
+    tree, err = _snap_tree(ctx, snap)
+    return tree.get(path.rstrip("/") or "/", []), err
+
+
+def _snap_tree(ctx: dict, snap: dict) -> tuple[dict[str, list[dict]], str]:
+    """Everything in a Borg / tar archive, as {folder: [children]} (read once, then kept), and an error. A tar archive
+    that couldn't be read to its end gives what was read AND the error: kept for this window only, never as the whole."""
+    kind = ctx.get("kind")
     key = f"{kind}|{ctx.get('repo')}|{snap['id']}"
+    if snap["id"] in (ctx.get("partial") or {}):
+        return ctx["partial"][snap["id"]]
     if key not in _SNAP_TREE_CACHE:
         entries: list[tuple[str, str, int, str]] = []
         if kind == "borg":
-            res = subprocess.run(["borg", "list", "--json-lines", f"::{snap['id']}"], capture_output=True, text=True,
+            res = subprocess.run(["borg", "list", "--json-lines", f"::{snap['id']}"], capture_output=True, text=True, errors="replace",
                                  env=_ctx_env(ctx), timeout=3600)
             if res.returncode != 0:
-                return [], res.stderr or res.stdout
+                return {}, res.stderr or res.stdout
             for line in res.stdout.splitlines():
                 try:
                     it = json.loads(line)
@@ -194,11 +283,10 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
                 entries.append(("/" + it.get("path", "").lstrip("/"), "dir" if t == "d" else "link" if t == "l" else "file",
                                 int(it.get("size") or 0), str(it.get("mtime", ""))[:16].replace("T", " ")))
         else:  # tar: read the whole archive once (it has no index)
-            res = subprocess.run(["sh", "-c", _tar_pipeline(ctx, snap["id"]) + " | tar --quoting-style=escape -tvf -"],
-                                 capture_output=True,
-                                 text=True, env=_ctx_env(ctx), timeout=7200)
+            res = subprocess.run(["bash", "-c", "set -o pipefail; " + _tar_pipeline(ctx, snap["id"]) + " | tar --quoting-style=escape -tvf -"],
+                                 capture_output=True, text=True, errors="replace", env=_ctx_env(ctx), timeout=7200)
             if res.returncode != 0 and not res.stdout:
-                return [], res.stderr
+                return {}, res.stderr
             raw = []
             for line in res.stdout.splitlines():
                 m = re.match(r"^(\S)\S*\s+\S+\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)\s+(.*)$", line)
@@ -211,15 +299,19 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
             # changed since it was made — one folder is stored as <name>/…, several by their full path)
             base = tar_archive_base([r[0] for r in raw], ctx.get("sources") or [], ctx.get("tar_base", "/"))
             ctx.setdefault("tar_bases", {})[snap["id"]] = base
-            _TAR_BASES[key] = base
+            if res.returncode == 0:
+                _TAR_BASES[key] = base
             for name, t, size, when in raw:
                 entries.append((os.path.join(base, name.rstrip("/")), "dir" if t == "d" else
                                 "link" if t in ("l", "h") else "file", int(size), when))
-        _SNAP_TREE_CACHE[key] = _tree_from_entries(entries)
-    tree = _SNAP_TREE_CACHE[key]
+        tree = _tree_from_entries(entries)
+        if res.returncode != 0:      # (tar: cut off, damaged, or the connection was lost)
+            ctx.setdefault("partial", {})[snap["id"]] = (tree, res.stderr.strip() or "it couldn't be read to its end")
+            return ctx["partial"][snap["id"]]
+        _SNAP_TREE_CACHE[key] = tree
     if key in _TAR_BASES:
         ctx.setdefault("tar_bases", {})[snap["id"]] = _TAR_BASES[key]
-    return tree.get(path.rstrip("/") or "/", []), ""
+    return _SNAP_TREE_CACHE[key], ""
 
 
 def tar_unescape(name: str) -> str:
@@ -249,10 +341,19 @@ def tar_unescape(name: str) -> str:
 
 
 # --- 🔎 Find a file in any backup ---
+def find_pattern(text: str, restic: bool = False, part: bool = True) -> str:
+    """What was typed as a search pattern. Without * or ? it's a name as it is — its [ ] too ("song [live].mp3") — found
+    anywhere in a name (part). restic has its own way to write a real [, and finds Documents/taxes* in any folder itself."""
+    text = text.strip()
+    if not any(ch in text for ch in "*?"):
+        name = restic_literal(text) if restic else text.replace("[", "[[]")
+        # (a full path, as copied from a file manager: restic's * never stands for the first /, so one in front found nothing)
+        return (f"{name}*" if restic and name.startswith("/") else f"*{name}*") if part else name
+    return text if restic or "/" not in text or text.startswith(("/", "*")) else "*/" + text
+
+
 def _find_match(pattern: str, icase: bool):
-    pat = pattern.strip()
-    if not any(ch in pat for ch in "*?["):
-        pat = f"*{pat}*"
+    pat = find_pattern(pattern)
     if icase:
         pat = pat.lower()
     full = "/" in pat
@@ -274,8 +375,8 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
     snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)
     out: list[dict] = []
     if kind == "restic":
-        pat = pattern.strip() if any(ch in pattern for ch in "*?[") else f"*{pattern.strip()}*"
-        args = ["find", "--json", *ctx.get("filter", [])] + (["--ignore-case"] if icase else []) + ["--", pat]
+        args = ["find", "--json", *ctx.get("filter", [])] + (["--ignore-case"] if icase else []) + \
+            ["--", find_pattern(pattern, restic=True)]
         rc, txt = _run_quiet(restic_ctx_cmd(ctx, *args), timeout=3600)
         try:
             res = json.loads(txt[txt.index("["):]) if "[" in txt else []
@@ -292,20 +393,21 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
                             "size": m.get("size") or 0, "mtime": str(m.get("mtime", ""))[:16].replace("T", " ")})
         # (the newest versions first, then the limit: it kept the oldest ones and left the newest out, unsaid)
         out.sort(key=lambda x: x["snap"].get("time", ""), reverse=True)
-        if len(out) > limit:
-            return out[:limit], ""
-        return out, "" if rc == 0 or out else (txt.strip().splitlines() or [""])[-1][:200]
+        return out[:limit], "" if rc == 0 else (txt.strip().splitlines() or [""])[-1][:200] or f"restic stopped (exit {rc})"
     ok = _find_match(pattern, icase)
+    bad, unread = "", 0      # (a backup that can't be read to its end: what's in it is kept, and the older ones are still searched)
     for sn in snaps[:max_snaps]:
         if cancel is not None and cancel.is_set():
             break
         if kind == "kopia":
             src = (sn.get("paths") or ["/"])[0].rstrip("/") or "/"
             try:
-                res = subprocess.run(["kopia", "ls", "-l", "-r", sn["root"]], capture_output=True, text=True,
+                res = subprocess.run(["kopia", "ls", "-l", "-r", sn["root"]], capture_output=True, text=True, errors="replace",
                                      env=_ctx_env(ctx), timeout=1800)
             except (OSError, subprocess.TimeoutExpired) as e:
-                return out, str(e)
+                return out, _tool_trouble(e)
+            if res.returncode != 0:
+                bad = f"{sn.get('time', '')[:16]}: " + ((res.stderr.strip().splitlines() or ["couldn't be read"])[-1][:200])
             for line in res.stdout.splitlines():
                 m = re.match(r"^(\S+)\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+\S+\s+\S+\s+(.+)$", line)
                 if not m:
@@ -316,10 +418,15 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
                     out.append({"snap": sn, "path": path, "type": "dir" if m.group(1).startswith("d") else "file",
                                 "size": int(m.group(2)), "mtime": m.group(3)[:16]})
         else:   # borg / tar: the whole listing, kept in the browser's cache
-            _nodes, e = snap_ls(ctx, sn, "/")
+            try:
+                tree, e = _snap_tree(ctx, sn)
+            except (OSError, subprocess.SubprocessError, ValueError) as x:
+                tree, e = {}, _tool_trouble(x)
             if e:
-                return out, (e.strip().splitlines() or [""])[-1][:200]
-            tree = _SNAP_TREE_CACHE.get(f"{kind}|{ctx.get('repo')}|{sn['id']}", {})
+                bad = f"{sn.get('time', '')[:16]}: " + (e.strip().splitlines() or ["couldn't be read"])[-1][:200]
+                unread += not tree
+                if unread == 2:      # (two that give nothing at all: the place itself is away)
+                    break
             for kids in tree.values():
                 for n in kids:
                     if ok(n["path"]):
@@ -327,12 +434,17 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
                                     "mtime": n.get("mtime", "")})
         if len(out) >= limit:
             break
-    return out, ""
+    return out, bad
 
 
 def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: int = 2000,
-                        deadline: float = 0) -> list[dict]:
-    """ZFS (.zfs/snapshot) and Btrfs read-only snapshots this user can read."""
+                        deadline: float = 0, unread: list[str] | None = None) -> list[dict]:
+    """ZFS (.zfs/snapshot) and Btrfs read-only snapshots this user can read. unread: filled with the snapshot folders
+    that couldn't be opened (snapper's is root's only) — the others are searched all the same."""
+    skipped = unread if unread is not None else []
+
+    def note(where: str, e: OSError) -> None:
+        skipped.append(f"{where}: {e.strerror or e}")
     ok = _find_match(pattern, icase)
     out: list[dict] = []
     roots: list[tuple[str, str, str, str]] = []   # (snapshot folder, label, time, original folder)
@@ -353,19 +465,29 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
         f = line.split()
         if len(f) > 2 and f[2] == "btrfs":
             for d in ("/.snapshots", "/snapshots", "/@snapshots"):
-                base = f[1].rstrip("/") + d
+                mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[1])      # (a space is written \040 there)
+                base = mp.rstrip("/") + d
                 if os.path.isdir(base):
-                    for e in sorted(os.listdir(base), reverse=True)[:30]:
+                    try:
+                        names = sorted(os.listdir(base), reverse=True)[:30]
+                    except OSError as x:
+                        note(base, x)
+                        continue
+                    for e in names:
                         p = os.path.join(base, e, "snapshot") if os.path.isdir(os.path.join(base, e, "snapshot")) \
                             else os.path.join(base, e)
-                        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(p).st_mtime))
-                        roots.append((p, f"Btrfs {e}", when, f[1]))
+                        try:
+                            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(p).st_mtime))
+                        except OSError as x:
+                            note(p, x)
+                            continue
+                        roots.append((p, f"Btrfs {e}", when, mp))
     seen = set()
     for root, label, when, orig in roots:
         if root in seen:
             continue
         seen.add(root)
-        for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
+        for dirpath, dirs, files in os.walk(root, onerror=lambda e, root=root: note(root, e) if e.filename == root else None):
             if (cancel is not None and cancel.is_set()) or (deadline and time.time() > deadline):
                 return out
             for nm in dirs + files:

@@ -404,15 +404,15 @@
         pref = pref if isinstance(pref, int) and 1 <= pref <= len(repos) else None
         if pref and job.get("restore_pref_always"):
             if info[pref - 1][3]:
-                self.set_status(f"Using your preferred destination {info[pref - 1][1]} (change: the "
+                self.set_status(f"Using your preferred destination {_no_login(info[pref - 1][1])} (change: the "
                                 "destination list in this window, or Destinations…).")
                 then(pref)
                 return
-            self.notify(f"Your preferred destination {info[pref - 1][1]} isn't connected — pick another.",
+            self.notify(f"Your preferred destination {_no_login(info[pref - 1][1])} isn't connected — pick another.",
                         title="Restore from", timeout=8)
         order = sorted(info, key=lambda x: (x[0] != pref, not x[3], x[0]))
         default = next((x[0] for x in order if x[3]), order[0][0])
-        opts = [(f"{'★ ' if n == pref else ''}{n}. {repo}   —   {label}", str(n)) for n, repo, label, _ok in order]
+        opts = [(f"{'★ ' if n == pref else ''}{n}. {_no_login(repo)}   —   {label}", str(n)) for n, repo, label, _ok in order]
         fields = [
             {"kind": "select", "id": "idx", "label": "Restore from:", "options": opts, "value": str(default)},
             {"kind": "select", "id": "remember", "label": "Next time:", "value": "always" if job.get(

@@ -636,7 +636,7 @@
         """Backup Now: tick one or more restic jobs (yours and plans imported from Backrest) or run them all."""
         rj = self.state.get("restic_jobs", [])
         bj = self.state.get("backrest_jobs", [])
-        items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], f"r:{i}") for i, j in enumerate(rj)]
+        items = [(f"{j['name']}  —  {sources_display(j)} → {_no_login(j['repo'])}"[:110], f"r:{i}") for i, j in enumerate(rj)]
         items += [(f"{j['name']} ⟵ Backrest  —  {', '.join(j.get('paths', []))} → {_no_login(j['uri'])}"[:110], f"b:{i}")
                   for i, j in enumerate(bj)]
         if not items:
@@ -703,7 +703,7 @@
         """✏️ Edit Jobs…: choose the job from a list, then open its editor."""
         rj = self.state.get("restic_jobs", [])
         bj = self.state.get("backrest_jobs", [])
-        items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], str(i)) for i, j in enumerate(rj)]
+        items = [(f"{j['name']}  —  {sources_display(j)} → {_no_login(j['repo'])}"[:110], str(i)) for i, j in enumerate(rj)]
         items += [(f"{j['name']} ⟵ Backrest  —  {', '.join(j.get('paths', []))} → {_no_login(j['uri'])}"[:110], str(len(rj) + i))
                   for i, j in enumerate(bj)]
         if not items:
@@ -1832,7 +1832,7 @@
         elif bid == "btn-restic-key":
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))
             if job:
-                places = [{"label": f"{r['repo']}", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
+                places = [{"label": _no_login(r["repo"]), "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
                            "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", "")}
                           for r in restic_repos(job)
                           if r.get("password_file")]

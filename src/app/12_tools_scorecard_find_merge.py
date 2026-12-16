@@ -271,10 +271,10 @@
                                                      "deleted.") + note) if ok else f"borg config failed: {out[-800:]}")
             self._ransom_refresh()
         if off:
-            self._confirm("🔓 Allow deletions again?", f"{r['repo']} stops being append-only: this computer (and "
+            self._confirm("🔓 Allow deletions again?", f"{_no_login(r['repo'])} stops being append-only: this computer (and "
                           "anything that takes it over) can delete and prune its backups again.", "Allow Deletions", go)
         else:
-            self._confirm("🔒 Make it append-only?", f"{r['repo']}: from now on backups can be added but not deleted "
+            self._confirm("🔒 Make it append-only?", f"{_no_login(r['repo'])}: from now on backups can be added but not deleted "
                           "from here. Pruning no longer frees space (prune from a trusted machine instead).",
                           "Make Append-only", go, "warning")
 
@@ -408,11 +408,13 @@
             show(self._ff_set_rows, list(rows))
         if fs and not cancel.is_set():
             show(self._ff_status, f"🔎 {total}/{total}: ZFS / Btrfs snapshots…")
+            unread: list[str] = []
             try:
                 rows += [({"kind": "fs", "label": m["snap"]["short_id"], "name": "snapshot"}, m)
-                         for m in search_fs_snapshots(q["pat"], q["icase"], cancel, deadline=time.time() + 300)]
+                         for m in search_fs_snapshots(q["pat"], q["icase"], cancel, deadline=time.time() + 300, unread=unread)]
             except Exception as e:  # noqa: BLE001
                 errs.append(f"snapshots: {e}")
+            errs += [f"snapshots: {x}" for x in unread]
         show(self._ff_done, rows, errs, cancel.is_set())
 
     def _ff_status(self, text: str) -> None:

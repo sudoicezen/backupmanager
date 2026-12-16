@@ -437,11 +437,7 @@ def _drill_ctx(state: dict, kind: str, name: str) -> tuple[dict | None, dict | N
 
 
 def _drill_live_path(ctx: dict, path: str) -> str:
-    for m in ctx.get("maps") or []:
-        sm = m["snap"].rstrip("/")
-        if path == sm or path.startswith(sm + "/"):
-            return m["host"].rstrip("/") + path[len(sm):]
-    return path
+    return br_real_path(path, ctx.get("maps") or []) or path
 
 
 def _sha256_file(path: str, sudo: bool) -> str | None:
@@ -748,7 +744,7 @@ def sha(path):
 
 
 def live_path(maps, p):
-    for m in maps:
+    for m in sorted(maps, key=lambda m: -len(m["snap"].rstrip("/"))):      # (the longest: one mapping can be inside another)
         sm = m["snap"].rstrip("/")
         if p == sm or p.startswith(sm + "/"):
             return m["host"].rstrip("/") + p[len(sm):]

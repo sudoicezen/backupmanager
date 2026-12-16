@@ -359,28 +359,35 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     Root-owned ones (Backrest plans, their checks, root cron syncs) only when root_ok (cached sudo)."""
     _remember_state(state)
     notes, skipped = [], 0
+
+    each = _try_files
     n = 0
     for j in state.get("syncs", []):
         if j.get("trigger") == "cron-root" and not root_ok:
             skipped += 1
             continue
-        ok, _m = apply_sync_job(state, j)
+        ok, _m = each(f"sync {j.get('label') or j.get('id')}", apply_sync_job, state, j)
         n += ok
         if not ok:
             notes.append(f"⚠️ {_m}")
     for j in state.get("restic_jobs", []):
-        ok, _m = generate_restic_backup_files(j, state)
+        ok, _m = each(j.get("name"), generate_restic_backup_files, j, state)
         n += ok
         if not ok:
             notes.append(f"⚠️ {_m}")
     for j in state.get("backup_jobs", []):
-        ok, _m = generate_engine_backup_files(j, state)
+        ok, _m = each(j.get("name"), generate_engine_backup_files, j, state)
+        n += ok
+        if not ok:
+            notes.append(f"⚠️ {_m}")
+    for j in state.get("pbs_jobs", []):   # (never rewritten before: disks mounted inside their folders were skipped)
+        ok, _m = each(f"Proxmox job {j.get('name')}", install_pbs_job, j)
         n += ok
         if not ok:
             notes.append(f"⚠️ {_m}")
     for j in state.get("restic_jobs", []):
         if j.get("check"):
-            ok, _m, _p = install_check("restic", j, state)
+            ok, _m = each(f"check of {j.get('name')}", install_check, "restic", j, state)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
@@ -389,29 +396,29 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             if not root_ok:
                 skipped += 1
                 continue
-            ok, _m, _p = install_check("backrest", j, state)
+            ok, _m = each(f"check of {j.get('name')}", install_check, "backrest", j, state)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
     for j in state.get("backup_jobs", []):
         if j.get("check"):
-            ok, _m, _p = install_check(j.get("engine", "borg"), j, state)
+            ok, _m = each(f"check of {j.get('name')}", install_check, j.get("engine", "borg"), j, state)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
     if root_ok:
         for j in state.get("backrest_jobs", []):
-            ok, _m = install_br_job(j, None)
+            ok, _m = each(f"plan {j.get('name')}", install_br_job, j, None)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
         for j in state.get("replications", []):   # root's own copies of the SSH key and known_hosts
-            ok, _m = install_replication(j)
+            ok, _m = each(f"replication {j.get('name')}", install_replication, j)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
         for j in state.get("snapshot_jobs", []):  # (root scripts that delete snapshots: they were never rewritten)
-            ok, _m = generate_snapshot_job(j)
+            ok, _m = each(j.get("name"), generate_snapshot_job, j)
             n += ok
             if not ok:
                 notes.append(f"⚠️ snapshot schedule {j.get('name')}: {_m}")
@@ -481,6 +488,15 @@ def root_job_files(state: dict) -> list[str]:
     return notes + [f"⚠️ {b}" for b in bad]
 
 
+def _try_files(what: str, fn, *args) -> tuple[bool, str]:
+    """One job's extra files: a failure to write them is said, never the end of the whole rewrite."""
+    try:
+        r = fn(*args)
+        return r[0], r[1]
+    except Exception as e:  # noqa: BLE001
+        return False, f"{what}: not rewritten ({getattr(e, 'strerror', None) or e})"
+
+
 def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
     current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
@@ -506,17 +522,17 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             skipped += bool(j.get("drill") or j.get("limits"))
             continue
         if j.get("limits"):
-            ok, _m = install_limits(kind, j)
+            ok, _m = _try_files(f"limits of {j.get('name') or j.get('id')}", install_limits, kind, j)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
         if j.get("drill"):
-            ok, _m = install_drill_timer(kind, j)
+            ok, _m = _try_files(f"drill of {j.get('name') or j.get('id')}", install_drill_timer, kind, j)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
         if j.get("pre_steps"):   # (a Backrest plan's are root's: only here with sudo — see above)
-            ok, _m = install_pre_hook(kind, j)
+            ok, _m = _try_files(f"steps of {j.get('name') or j.get('id')}", install_pre_hook, kind, j)
             if not ok:
                 notes.append(f"⚠️ {_m}")
     for j in state.get("syncs", []):
@@ -524,7 +540,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         if root and not root_ok:
             continue
         if j.get("pre_steps") or root:
-            ok, _m = install_pre_hook("sync", j)   # a root-cron sync's steps move to a root-owned file
+            ok, _m = _try_files(f"steps of {j.get('name') or j.get('id')}", install_pre_hook, "sync", j)   # a root-cron sync's steps move to a root-owned file
             if not ok:
                 notes.append(f"⚠️ {_m}")
     if any(m.get("enabled", True) for m in state.get("monitors", [])):

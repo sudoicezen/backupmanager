@@ -11250,15 +11250,28 @@ def sync_presteps_problem(job: dict) -> str | None:
     return None
 
 
+def swap_in_script(path: Path, content: str, mode: int = 0o700) -> None:
+    """Write a script that may be running right now: a new file swapped in whole. bash reads its script as it goes —
+    rewritten in place, a running backup went on at a random line of the new one, and its result and alert were
+    never sent; a full disk left half a script. (A link stays a link: the file it points to is swapped.)"""
+    real = Path(os.path.realpath(path)) if path.is_symlink() else path
+    tmp = real.with_name(real.name + ".tmp")
+    try:
+        tmp.write_text(content)
+        tmp.chmod(mode)
+        os.replace(tmp, real)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _write_user_script(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fh_keep(path, "", content)
     # Write a new file and swap it in: rewriting in place can corrupt a bash process that is
     # still reading the old one (a running real-time job).
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(content)
-    tmp.chmod(0o755)
-    os.replace(tmp, path)
+    swap_in_script(path, content, 0o755)
 
 
 CRON_RE = re.compile(r"^(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|(\S+\s+){4}\S+)$")
@@ -11653,7 +11666,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                 _write_user_script(script, content)
             job["script_path"] = str(script)
         except Exception as e:  # noqa: BLE001
-            notes.append(f"⚠️ its script couldn't be written ({e}) — save the job again before ▶ Sync now")
+            # (it IS paused — but its old script is still there: said as a failure, so a rewrite isn't counted as done)
+            return False, f"{job.get('label') or job['id']} is paused, but its script couldn't be written ({e}) — save it again before ▶ Sync now"
         if old and old.get("trigger") == "cron-root" and job.get("trigger") != "cron-root":
             drop_root_sync_copies(state)
         return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)
@@ -13520,6 +13534,12 @@ def when(x):
 s = sorted(json.load(sys.stdin) or [], key=when)
 print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
 }
+bm_keep_none() {   # true when every "keep" number is 0 (or empty): that's no rule at all — everything is kept. restic itself
+    # says so only without --keep-tag; with it, it removed EVERY snapshot that isn't held (pass 3 of 2026-12-15)
+    local n
+    for n in "$@"; do [[ "${n:-0}" =~ ^0+$ ]] || return 1; done
+    return 0
+}
 bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+; older restic took -1 but then
     # forgot snapshots it should have kept (restic #2565) — so there a number no schedule reaches
     # (the keep options' own wording: other help lines say 'unlimited' too — --max-unused, --limit-download — and
@@ -13984,6 +14004,10 @@ if [[ "$1" == "--prune-only" ]]; then
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")
+        if bm_keep_none "$KD" "$KW" "$KM" "$KY" "$KH" "$KL"; then
+            log_line "Every keep number is 0 for $RESTIC_REPOSITORY: no rule, so every snapshot is kept (set how many to keep in ✏️ Edit)."
+            continue
+        fi
         RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
         PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
         PRC=0
@@ -14215,6 +14239,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."
     fi
+    if [[ -n "$PT" ]] && bm_keep_none "$KD" "$KW" "$KM" "$KY" "$KH" "$KL"; then
+        log_line "Every keep number is 0: no rule, so every snapshot is kept (set how many to keep in ✏️ Edit)."
+        PT=""
+    fi
     PSEG=1
     PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
     # which snapshots to keep: every run; freeing their space (prune — reads and rewrites the repository's packs:
@@ -14302,8 +14330,7 @@ log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
-    script_path.write_text(script_content)
-    script_path.chmod(0o755)
+    swap_in_script(script_path, script_content, 0o755)
 
     service_content = f"""[Unit]
 Description=Restic Encrypted Backup ({slug})
@@ -15600,8 +15627,7 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
         job.get("alert_repeat", "hourly")
     ) + crumb_bash(engine, job) + body
     script_path = backup_script_path(engine, slug)
-    script_path.write_text(script)
-    script_path.chmod(0o700)  # holds no secrets itself, but reads the password file
+    swap_in_script(script_path, script)   # (0700: holds no secrets itself, but reads the password file)
     return _write_user_backup_units(
         unit_base, f"{label} Backup ({slug})", script_path,
         job.get("schedule", "manual"), bool(job.get("timer_enabled", True)),
@@ -19106,12 +19132,19 @@ echo "=== done"
 """
 
 
+def pbs_installed_text(job: dict) -> str:
+    """The script as it is on disk — what really runs (not what this version would write)."""
+    try:
+        return (SCRIPTS_DIR / f"{pbs_unit_base(job)}.sh").read_text(errors="replace")
+    except OSError as e:
+        return f"(its script can't be read: {e.strerror or e} — 🩺 Setup Doctor › 🔄 Rewrite All Job Files writes it again)"
+
+
 def install_pbs_job(job: dict) -> tuple[bool, str]:
     base = pbs_unit_base(job)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     sp = SCRIPTS_DIR / f"{base}.sh"
-    sp.write_text(pbs_script(job))
-    sp.chmod(0o700)
+    swap_in_script(sp, pbs_script(job))
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(
         f"[Unit]\nDescription=backupmanager: Proxmox Backup Server job {job['name']}\nAfter=network-online.target\n\n"
@@ -22821,6 +22854,11 @@ class ResticJobModal(ModalScreen[dict | None]):
         keep_daily, keep_weekly, keep_monthly, keep_yearly = (vals["r-daily"], vals["r-weekly"], vals["r-monthly"],
                                                               vals["r-yearly"])
 
+        if not any(vals.values()):
+            self.app.notify("Every keep number is 0, so there's no rule for which backups to keep. Set at least one — or "
+                            "-1 to keep them all.", severity="error", timeout=10)
+            return
+
         dest_on = None
         if self.existing and len(restic_repos(self.existing)) > 1:
             dest_on = [self.query_one(f"#r-dest-{i}", Checkbox).value for i in range(len(restic_repos(self.existing)))]
@@ -25319,8 +25357,7 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
         strict.unlink(missing_ok=True)
         return True, "No pre-backup steps."
     HOOKS_DIR.mkdir(parents=True, exist_ok=True)
-    path.write_text(pre_hook_script(steps, container_cli_plain() or "docker"))
-    path.chmod(0o700)
+    swap_in_script(path, pre_hook_script(steps, container_cli_plain() or "docker"))
     if job.get("pre_strict"):
         strict.write_text("")
     else:
@@ -25495,8 +25532,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
         return True, "Scheduled checks are off.", script
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     script = SCRIPTS_DIR / f"{base}.sh"
-    script.write_text(text)
-    script.chmod(0o700)
+    swap_in_script(script, text)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(
         f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n"
@@ -31145,28 +31181,35 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     Root-owned ones (Backrest plans, their checks, root cron syncs) only when root_ok (cached sudo)."""
     _remember_state(state)
     notes, skipped = [], 0
+
+    each = _try_files
     n = 0
     for j in state.get("syncs", []):
         if j.get("trigger") == "cron-root" and not root_ok:
             skipped += 1
             continue
-        ok, _m = apply_sync_job(state, j)
+        ok, _m = each(f"sync {j.get('label') or j.get('id')}", apply_sync_job, state, j)
         n += ok
         if not ok:
             notes.append(f"⚠️ {_m}")
     for j in state.get("restic_jobs", []):
-        ok, _m = generate_restic_backup_files(j, state)
+        ok, _m = each(j.get("name"), generate_restic_backup_files, j, state)
         n += ok
         if not ok:
             notes.append(f"⚠️ {_m}")
     for j in state.get("backup_jobs", []):
-        ok, _m = generate_engine_backup_files(j, state)
+        ok, _m = each(j.get("name"), generate_engine_backup_files, j, state)
+        n += ok
+        if not ok:
+            notes.append(f"⚠️ {_m}")
+    for j in state.get("pbs_jobs", []):   # (never rewritten before: disks mounted inside their folders were skipped)
+        ok, _m = each(f"Proxmox job {j.get('name')}", install_pbs_job, j)
         n += ok
         if not ok:
             notes.append(f"⚠️ {_m}")
     for j in state.get("restic_jobs", []):
         if j.get("check"):
-            ok, _m, _p = install_check("restic", j, state)
+            ok, _m = each(f"check of {j.get('name')}", install_check, "restic", j, state)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
@@ -31175,29 +31218,29 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             if not root_ok:
                 skipped += 1
                 continue
-            ok, _m, _p = install_check("backrest", j, state)
+            ok, _m = each(f"check of {j.get('name')}", install_check, "backrest", j, state)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
     for j in state.get("backup_jobs", []):
         if j.get("check"):
-            ok, _m, _p = install_check(j.get("engine", "borg"), j, state)
+            ok, _m = each(f"check of {j.get('name')}", install_check, j.get("engine", "borg"), j, state)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
     if root_ok:
         for j in state.get("backrest_jobs", []):
-            ok, _m = install_br_job(j, None)
+            ok, _m = each(f"plan {j.get('name')}", install_br_job, j, None)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
         for j in state.get("replications", []):   # root's own copies of the SSH key and known_hosts
-            ok, _m = install_replication(j)
+            ok, _m = each(f"replication {j.get('name')}", install_replication, j)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
         for j in state.get("snapshot_jobs", []):  # (root scripts that delete snapshots: they were never rewritten)
-            ok, _m = generate_snapshot_job(j)
+            ok, _m = each(j.get("name"), generate_snapshot_job, j)
             n += ok
             if not ok:
                 notes.append(f"⚠️ snapshot schedule {j.get('name')}: {_m}")
@@ -31267,6 +31310,15 @@ def root_job_files(state: dict) -> list[str]:
     return notes + [f"⚠️ {b}" for b in bad]
 
 
+def _try_files(what: str, fn, *args) -> tuple[bool, str]:
+    """One job's extra files: a failure to write them is said, never the end of the whole rewrite."""
+    try:
+        r = fn(*args)
+        return r[0], r[1]
+    except Exception as e:  # noqa: BLE001
+        return False, f"{what}: not rewritten ({getattr(e, 'strerror', None) or e})"
+
+
 def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
     current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
@@ -31292,17 +31344,17 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             skipped += bool(j.get("drill") or j.get("limits"))
             continue
         if j.get("limits"):
-            ok, _m = install_limits(kind, j)
+            ok, _m = _try_files(f"limits of {j.get('name') or j.get('id')}", install_limits, kind, j)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
         if j.get("drill"):
-            ok, _m = install_drill_timer(kind, j)
+            ok, _m = _try_files(f"drill of {j.get('name') or j.get('id')}", install_drill_timer, kind, j)
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
         if j.get("pre_steps"):   # (a Backrest plan's are root's: only here with sudo — see above)
-            ok, _m = install_pre_hook(kind, j)
+            ok, _m = _try_files(f"steps of {j.get('name') or j.get('id')}", install_pre_hook, kind, j)
             if not ok:
                 notes.append(f"⚠️ {_m}")
     for j in state.get("syncs", []):
@@ -31310,7 +31362,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         if root and not root_ok:
             continue
         if j.get("pre_steps") or root:
-            ok, _m = install_pre_hook("sync", j)   # a root-cron sync's steps move to a root-owned file
+            ok, _m = _try_files(f"steps of {j.get('name') or j.get('id')}", install_pre_hook, "sync", j)   # a root-cron sync's steps move to a root-owned file
             if not ok:
                 notes.append(f"⚠️ {_m}")
     if any(m.get("enabled", True) for m in state.get("monitors", [])):
@@ -37672,6 +37724,9 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
             for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0)):
                 e[k] = int(r.get(k, b.get(k, d)) or 0)
         if kind == "restic":
+            for k in ("host", "keep_hourly", "keep_last"):   # (a converted plan's: its snapshots' host, its own rules —
+                if r.get(k):                                  # "keep all" (-1) was lost here, leaving 0/0/0/0)
+                    e[k] = r[k]
             e["mode"] = mode
             e["prune_tags"] = sorted(set(r.get("prune_tags") or []) | {e["tag"]})
         for k in ("env_file", "append_only", "disabled"):   # its login file, append-only server, switched off
@@ -48022,6 +48077,8 @@ class BackupManagerApp(App):
 
             def work_() -> None:
                 notes = rewrite_all_job_files(self.state, root_ok)
+                if (root_ok or not root) and not any(x.startswith("⚠️") for x in notes):
+                    self.state["settings_format"] = SETTINGS_FORMAT   # (done here too: not asked again at the next start)
                 save_state(self.state)
                 self.call_from_thread(self._result, "🔄 Rewrite All Job Files",
                                       not any(x.startswith("⚠️") for x in notes), " ".join(notes))
@@ -49483,6 +49540,10 @@ class BackupManagerApp(App):
             # hourly / last rules a converted plan has — else the preview lists more than the job removes)
             r1 = restic_repos(job)[0]
             extra = [f"--keep-{w}={_k(r1.get(f'keep_{w}'))}" for w in ("hourly", "last") if int(r1.get(f"keep_{w}") or 0)]
+            if not any(int(r1.get(f"keep_{w}", job.get(f"keep_{w}", d)) or 0) for w, d in (
+                    ("daily", 7), ("weekly", 4), ("monthly", 6), ("yearly", 0), ("hourly", 0), ("last", 0))):
+                self._show_text("🗓 Retention", "Every keep number of this job is 0: no rule, so every backup is kept.")
+                return
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job),
                                  "--host", r1.get("host") or socket.gethostname(), "--group-by", "host,tags",
                                  "--keep-tag", "bm-held",
@@ -52185,7 +52246,7 @@ class BackupManagerApp(App):
         base = pbs_unit_base(j)
         return [("▶ Run it now", lambda: self._run_terminal_steps([["bash", str(SCRIPTS_DIR / f"{base}.sh")]],
                                                                    f"📦 {j['name']}")),
-                ("📄 Show the script", lambda: self._show_text(base, pbs_script(j))),
+                ("📄 Show the script", lambda: self._show_text(base, pbs_installed_text(j))),
                 ("🗑 Remove it…", lambda: self._confirm(
                     f"Remove {j['name']}?", "Its script and timer go; the backups on the server stay.", "Remove",
                     lambda: (remove_pbs_job(j), self.state.__setitem__(
@@ -52200,7 +52261,7 @@ class BackupManagerApp(App):
                 self._menu_fns(f"📦 {j['name']}", [
                     ("▶ Run it now", lambda: self._run_terminal_steps(
                         [["bash", str(SCRIPTS_DIR / f"{base}.sh")]], f"📦 {j['name']}")),
-                    ("📄 Show the script", lambda: self._show_text(base, pbs_script(j))),
+                    ("📄 Show the script", lambda: self._show_text(base, pbs_installed_text(j))),
                     ("🗑 Remove it…", lambda: self._confirm(f"Remove {j['name']}?", "Its script and timer go; the "
                                                          "backups on the server stay.", "Remove",
                                                          lambda: (remove_pbs_job(j), self.state.__setitem__(

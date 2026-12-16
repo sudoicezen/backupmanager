@@ -584,6 +584,10 @@
             # hourly / last rules a converted plan has — else the preview lists more than the job removes)
             r1 = restic_repos(job)[0]
             extra = [f"--keep-{w}={_k(r1.get(f'keep_{w}'))}" for w in ("hourly", "last") if int(r1.get(f"keep_{w}") or 0)]
+            if not any(int(r1.get(f"keep_{w}", job.get(f"keep_{w}", d)) or 0) for w, d in (
+                    ("daily", 7), ("weekly", 4), ("monthly", 6), ("yearly", 0), ("hourly", 0), ("last", 0))):
+                self._show_text("🗓 Retention", "Every keep number of this job is 0: no rule, so every backup is kept.")
+                return
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job),
                                  "--host", r1.get("host") or socket.gethostname(), "--group-by", "host,tags",
                                  "--keep-tag", "bm-held",

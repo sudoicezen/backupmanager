@@ -119,12 +119,19 @@ echo "=== done"
 """
 
 
+def pbs_installed_text(job: dict) -> str:
+    """The script as it is on disk — what really runs (not what this version would write)."""
+    try:
+        return (SCRIPTS_DIR / f"{pbs_unit_base(job)}.sh").read_text(errors="replace")
+    except OSError as e:
+        return f"(its script can't be read: {e.strerror or e} — 🩺 Setup Doctor › 🔄 Rewrite All Job Files writes it again)"
+
+
 def install_pbs_job(job: dict) -> tuple[bool, str]:
     base = pbs_unit_base(job)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     sp = SCRIPTS_DIR / f"{base}.sh"
-    sp.write_text(pbs_script(job))
-    sp.chmod(0o700)
+    swap_in_script(sp, pbs_script(job))
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(
         f"[Unit]\nDescription=backupmanager: Proxmox Backup Server job {job['name']}\nAfter=network-online.target\n\n"

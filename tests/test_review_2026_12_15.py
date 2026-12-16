@@ -972,3 +972,29 @@ def test_pass2_slow_is_not_failed(tmp_path, monkeypatch):
     ups = [ln for ln in body.splitlines() if "rclone copyto" in ln or "rclone rcat" in ln or "rclone moveto" in ln]
     ups = [ln for ln in ups if "PWCHECK" not in ln]      # (a few bytes to check the password with)
     assert len(ups) >= 3 and all("--timeout=30m" in ln for ln in ups), ups
+
+
+def test_pass3_one_bad_file_never_stops_the_rewrite(monkeypatch, tmp_path):
+    """Pass 3 of the ten: one script that couldn't be written closed the app, and the jobs after it kept their old
+    files. Each job on its own now, said; Proxmox jobs are rewritten too; a paused sync that couldn't be written isn't
+    "done". Merging keeps a converted plan's own rules."""
+    st = {"restic_jobs": [{"name": "one", "source": "/x", "repo": "/r", "schedule": "manual", "password_file": "/p"},
+                          {"name": "two", "source": "/x", "repo": "/r2", "schedule": "manual", "password_file": "/p"}],
+          "pbs_jobs": [{"name": "px", "sources": ["/x"], "repository": "u@pam@h:s", "schedule": "manual", "password_file": "/p"}]}
+    real, wrote = BM.swap_in_script, []
+
+    def swap(path, text, mode=0o700):
+        if "backup-one" in path.name:
+            raise PermissionError(13, "Permission denied")
+        wrote.append(path.name)
+        return real(path, text, mode)
+    monkeypatch.setattr(BM, "swap_in_script", swap)
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    notes = BM.rewrite_all_job_files(st, False)
+    assert any(x.startswith("⚠️") and "one" in x and "Permission denied" in x for x in notes), notes
+    assert "restic-backup-two.sh" in wrote and any("px" in w for w in wrote)
+    a = {"name": "a", "repo": "/a", "extra_repos": []}
+    b = {"name": "b", "repo": "/b", "keep_last": -1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0,
+         "host": "backrest"}
+    BM.merge_jobs(a, b, "daily", "union", "full")
+    assert a["extra_repos"][0]["keep_last"] == -1 and a["extra_repos"][0]["host"] == "backrest"

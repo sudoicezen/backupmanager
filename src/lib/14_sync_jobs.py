@@ -2816,15 +2816,28 @@ def sync_presteps_problem(job: dict) -> str | None:
     return None
 
 
+def swap_in_script(path: Path, content: str, mode: int = 0o700) -> None:
+    """Write a script that may be running right now: a new file swapped in whole. bash reads its script as it goes —
+    rewritten in place, a running backup went on at a random line of the new one, and its result and alert were
+    never sent; a full disk left half a script. (A link stays a link: the file it points to is swapped.)"""
+    real = Path(os.path.realpath(path)) if path.is_symlink() else path
+    tmp = real.with_name(real.name + ".tmp")
+    try:
+        tmp.write_text(content)
+        tmp.chmod(mode)
+        os.replace(tmp, real)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _write_user_script(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fh_keep(path, "", content)
     # Write a new file and swap it in: rewriting in place can corrupt a bash process that is
     # still reading the old one (a running real-time job).
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(content)
-    tmp.chmod(0o755)
-    os.replace(tmp, path)
+    swap_in_script(path, content, 0o755)
 
 
 CRON_RE = re.compile(r"^(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|(\S+\s+){4}\S+)$")
@@ -3219,7 +3232,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                 _write_user_script(script, content)
             job["script_path"] = str(script)
         except Exception as e:  # noqa: BLE001
-            notes.append(f"⚠️ its script couldn't be written ({e}) — save the job again before ▶ Sync now")
+            # (it IS paused — but its old script is still there: said as a failure, so a rewrite isn't counted as done)
+            return False, f"{job.get('label') or job['id']} is paused, but its script couldn't be written ({e}) — save it again before ▶ Sync now"
         if old and old.get("trigger") == "cron-root" and job.get("trigger") != "cron-root":
             drop_root_sync_copies(state)
         return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)

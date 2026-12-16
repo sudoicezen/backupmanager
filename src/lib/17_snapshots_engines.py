@@ -1226,8 +1226,7 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
         job.get("alert_repeat", "hourly")
     ) + crumb_bash(engine, job) + body
     script_path = backup_script_path(engine, slug)
-    script_path.write_text(script)
-    script_path.chmod(0o700)  # holds no secrets itself, but reads the password file
+    swap_in_script(script_path, script)   # (0700: holds no secrets itself, but reads the password file)
     return _write_user_backup_units(
         unit_base, f"{label} Backup ({slug})", script_path,
         job.get("schedule", "manual"), bool(job.get("timer_enabled", True)),

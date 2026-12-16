@@ -727,6 +727,9 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
             for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0)):
                 e[k] = int(r.get(k, b.get(k, d)) or 0)
         if kind == "restic":
+            for k in ("host", "keep_hourly", "keep_last"):   # (a converted plan's: its snapshots' host, its own rules —
+                if r.get(k):                                  # "keep all" (-1) was lost here, leaving 0/0/0/0)
+                    e[k] = r[k]
             e["mode"] = mode
             e["prune_tags"] = sorted(set(r.get("prune_tags") or []) | {e["tag"]})
         for k in ("env_file", "append_only", "disabled"):   # its login file, append-only server, switched off

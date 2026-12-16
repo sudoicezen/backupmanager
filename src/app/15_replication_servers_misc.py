@@ -305,7 +305,7 @@
         base = pbs_unit_base(j)
         return [("▶ Run it now", lambda: self._run_terminal_steps([["bash", str(SCRIPTS_DIR / f"{base}.sh")]],
                                                                    f"📦 {j['name']}")),
-                ("📄 Show the script", lambda: self._show_text(base, pbs_script(j))),
+                ("📄 Show the script", lambda: self._show_text(base, pbs_installed_text(j))),
                 ("🗑 Remove it…", lambda: self._confirm(
                     f"Remove {j['name']}?", "Its script and timer go; the backups on the server stay.", "Remove",
                     lambda: (remove_pbs_job(j), self.state.__setitem__(
@@ -320,7 +320,7 @@
                 self._menu_fns(f"📦 {j['name']}", [
                     ("▶ Run it now", lambda: self._run_terminal_steps(
                         [["bash", str(SCRIPTS_DIR / f"{base}.sh")]], f"📦 {j['name']}")),
-                    ("📄 Show the script", lambda: self._show_text(base, pbs_script(j))),
+                    ("📄 Show the script", lambda: self._show_text(base, pbs_installed_text(j))),
                     ("🗑 Remove it…", lambda: self._confirm(f"Remove {j['name']}?", "Its script and timer go; the "
                                                          "backups on the server stay.", "Remove",
                                                          lambda: (remove_pbs_job(j), self.state.__setitem__(

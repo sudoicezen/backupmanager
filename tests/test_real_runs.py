@@ -1744,6 +1744,57 @@ def test_a_failed_listing_is_never_an_empty_side(tmp_path):
             assert not (b / "gone.txt").exists() and (b / "doc.txt").exists()      # (and it works again by itself)
 
 
+def test_restic_with_every_keep_at_zero_keeps_everything(home):
+    """Pass 3 of the ten, the worst find: every "keep" number at 0 is "no rule" — restic kept everything, until the
+    script added --keep-tag (a rule of its own): then one run removed EVERY snapshot and said ✓. Real restic, the
+    run and the prune-only mode; one real number still thins."""
+    import json
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    tmp_path, src, pw = home
+    repo = tmp_path / "repo"
+    job = {**_job(tmp_path, src, pw, repo=str(repo)), "name": "zero", "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    BM.generate_restic_backup_files(job, st)
+    script = BM.SCRIPTS_DIR / "restic-backup-zero.sh"
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    count = lambda: len(json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True,  # noqa: E731
+                                                  text=True, timeout=60).stdout) or [])
+    for n in range(3):
+        (src / "a.txt").write_text(f"{n}")
+        _run(script)
+        assert count() == n + 1
+    r = _run(script, 120) if "--prune" not in script.read_text() else subprocess.run(
+        ["bash", str(script), "--prune"], env=os.environ, capture_output=True, text=True, timeout=120)
+    assert count() >= 3, r.stdout[-1500:]
+    job["keep_daily"] = 1
+    BM.generate_restic_backup_files(job, st)
+    _run(script)
+    assert count() == 1
+
+
+def test_rewriting_a_job_while_it_runs_leaves_the_run_whole(home):
+    """Pass 3 of the ten: the script of a running backup was rewritten in place — bash went on at a random line of the
+    new one; neither its result nor its alert was sent. (An update rewrites every job's files.)"""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    tmp_path, src, pw = home
+    job = {**_job(tmp_path, src, pw, repo=str(tmp_path / "repo")), "name": "midrun"}
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    BM.generate_restic_backup_files(job, st)
+    script = BM.SCRIPTS_DIR / "restic-backup-midrun.sh"
+    ino = script.stat().st_ino
+    p = subprocess.Popen(["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         start_new_session=True)
+    for n in range(12):
+        time.sleep(0.15)
+        job["excludes"] = "\n".join(f"pattern-{n}-{i}" for i in range(40 * (n % 3)))
+        BM.generate_restic_backup_files(job, st)
+    out, _ = p.communicate(timeout=120)
+    assert p.returncode == 0 and "Completed Restic backup" in out, out[-2000:]
+    assert script.stat().st_ino != ino and os.access(script, os.X_OK)
+
+
 def test_baseline_hold_without_a_shared_checksum(tmp_path):
     """Review of .208: a side with no checksum both share (an encrypted remote, SFTP without md5sum) — rclone check
     compared sizes only, a same-size edit looked identical, and the old copy won the baseline. By size AND time then.

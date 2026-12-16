@@ -177,6 +177,12 @@ def when(x):
 s = sorted(json.load(sys.stdin) or [], key=when)
 print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
 }
+bm_keep_none() {   # true when every "keep" number is 0 (or empty): that's no rule at all — everything is kept. restic itself
+    # says so only without --keep-tag; with it, it removed EVERY snapshot that isn't held (pass 3 of 2026-12-15)
+    local n
+    for n in "$@"; do [[ "${n:-0}" =~ ^0+$ ]] || return 1; done
+    return 0
+}
 bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+; older restic took -1 but then
     # forgot snapshots it should have kept (restic #2565) — so there a number no schedule reaches
     # (the keep options' own wording: other help lines say 'unlimited' too — --max-unused, --limit-download — and
@@ -641,6 +647,10 @@ if [[ "$1" == "--prune-only" ]]; then
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")
+        if bm_keep_none "$KD" "$KW" "$KM" "$KY" "$KH" "$KL"; then
+            log_line "Every keep number is 0 for $RESTIC_REPOSITORY: no rule, so every snapshot is kept (set how many to keep in ✏️ Edit)."
+            continue
+        fi
         RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
         PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
         PRC=0
@@ -872,6 +882,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."
     fi
+    if [[ -n "$PT" ]] && bm_keep_none "$KD" "$KW" "$KM" "$KY" "$KH" "$KL"; then
+        log_line "Every keep number is 0: no rule, so every snapshot is kept (set how many to keep in ✏️ Edit)."
+        PT=""
+    fi
     PSEG=1
     PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
     # which snapshots to keep: every run; freeing their space (prune — reads and rewrites the repository's packs:
@@ -959,8 +973,7 @@ log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
-    script_path.write_text(script_content)
-    script_path.chmod(0o755)
+    swap_in_script(script_path, script_content, 0o755)
 
     service_content = f"""[Unit]
 Description=Restic Encrypted Backup ({slug})

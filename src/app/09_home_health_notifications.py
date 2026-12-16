@@ -404,6 +404,8 @@
 
             def work_() -> None:
                 notes = rewrite_all_job_files(self.state, root_ok)
+                if (root_ok or not root) and not any(x.startswith("⚠️") for x in notes):
+                    self.state["settings_format"] = SETTINGS_FORMAT   # (done here too: not asked again at the next start)
                 save_state(self.state)
                 self.call_from_thread(self._result, "🔄 Rewrite All Job Files",
                                       not any(x.startswith("⚠️") for x in notes), " ".join(notes))

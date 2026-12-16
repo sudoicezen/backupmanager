@@ -615,8 +615,7 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
         strict.unlink(missing_ok=True)
         return True, "No pre-backup steps."
     HOOKS_DIR.mkdir(parents=True, exist_ok=True)
-    path.write_text(pre_hook_script(steps, container_cli_plain() or "docker"))
-    path.chmod(0o700)
+    swap_in_script(path, pre_hook_script(steps, container_cli_plain() or "docker"))
     if job.get("pre_strict"):
         strict.write_text("")
     else:
@@ -791,8 +790,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
         return True, "Scheduled checks are off.", script
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     script = SCRIPTS_DIR / f"{base}.sh"
-    script.write_text(text)
-    script.chmod(0o700)
+    swap_in_script(script, text)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(
         f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n"

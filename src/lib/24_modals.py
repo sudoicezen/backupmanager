@@ -667,6 +667,11 @@ class ResticJobModal(ModalScreen[dict | None]):
         keep_daily, keep_weekly, keep_monthly, keep_yearly = (vals["r-daily"], vals["r-weekly"], vals["r-monthly"],
                                                               vals["r-yearly"])
 
+        if not any(vals.values()):
+            self.app.notify("Every keep number is 0, so there's no rule for which backups to keep. Set at least one — or "
+                            "-1 to keep them all.", severity="error", timeout=10)
+            return
+
         dest_on = None
         if self.existing and len(restic_repos(self.existing)) > 1:
             dest_on = [self.query_one(f"#r-dest-{i}", Checkbox).value for i in range(len(restic_repos(self.existing)))]

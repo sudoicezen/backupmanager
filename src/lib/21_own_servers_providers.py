@@ -217,7 +217,9 @@ for k in "${{!SRCS[@]}}"; do
     if [ -d "$S" ]; then
         if [ -n "$(find "${{S%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then
             : > "$(had_files "$S")"
-        elif [ -e "$(had_files "$S")" ] || not_mounted "$S"; then
+        elif not_mounted "$S"; then
+            AWAY+=("$S"); echo "SKIPPED: $S is empty and no disk is mounted there (No disk belongs there? Put any file in it, or make the job again without it)"; continue
+        elif [ -e "$(had_files "$S")" ]; then
             AWAY+=("$S"); echo "SKIPPED: $S is empty - is its disk mounted? (Emptied it yourself? rm -f '$(had_files "$S")')"; continue
         else EMPTY=$((EMPTY + 1)); fi
     fi

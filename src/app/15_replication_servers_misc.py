@@ -243,6 +243,10 @@
                         "env_file": str(envf), "append_only": ao, "import_existing": False, "tag": job["name"],
                         "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
                         "keep_monthly": job.get("keep_monthly", 6), "keep_yearly": job.get("keep_yearly", 0)})
+                else:                      # (there already: as the server is now, or its clean-up there would fail every run)
+                    for r in job.get("extra_repos", []):
+                        if repo_key(r.get("repo", "")) == repo_key(base):
+                            r["append_only"] = ao
                 okg, m2 = generate_restic_backup_files(job, self.state)
                 srv["jobs"].append(job["name"])
                 msg += (f"\n\n'{job['name']}' backs up there already: it uses the new login from now on." if had and okg else

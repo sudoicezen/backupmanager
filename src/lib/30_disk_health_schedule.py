@@ -249,7 +249,9 @@ BEFORE=$(cat "$STATE/disk-health.sig" 2>/dev/null)
 [ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
 # (what was reported before problems were kept for each disk: the same one isn't sent again)
 [ "$1" != "--test" ] && [ ${{#MSG[@]}} -gt 0 ] && [ "$BEFORE" = "$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)" ] && {{ printf '%s\\n' "$SIG" > "$STATE/disk-health.sig"; exit 0; }}
-[ ${{#MSG[@]}} -eq 0 ] && [ ${{#HELD[@]}} -gt 0 ] && exit 0      # (nothing wrong on the disks that are here; the one that had it isn't)
+# (nothing wrong on the disks that are here; the one that had it isn't. Only that one is noted as reported from now on:
+# anything else that was wrong and is fine again must be reported when it comes back)
+[ ${{#MSG[@]}} -eq 0 ] && [ ${{#HELD[@]}} -gt 0 ] && {{ [ -n "$BEFORE" ] && printf '%s\\n' "$SIG" > "$STATE/disk-health.sig"; exit 0; }}
 # (healthy again after a problem: said once, so the repeat rule starts over — the next problem is reported)
 [ ${{#MSG[@]}} -eq 0 ] && {{ [ -f "$STATE/disk-health.sig" ] && bm_outbox "" "" "" ok; rm -f "$STATE/disk-health.sig"; exit 0; }}
 [ "$SIG" = "$BEFORE" ] && exit 0      # already reported
@@ -260,7 +262,11 @@ SENT=0
 bm_outbox "🩺 Disk health problem on $(uname -n)" 15158332 "$TEXT" && SENT=1
 # remembered once it's handed over (not handed over — no outbox yet: tried again tomorrow)
 # (a test never replaces what was last reported: a real problem isn't sent again because of it)
-if [ "$SENT" = 1 ]; then [ "$SIG" = test ] || echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
+if [ "$SENT" = 1 ]; then [ "$SIG" = test ] || echo "$SIG" > "$STATE/disk-health.sig"; else
+    # (nobody has heard of it: not kept as known either, or a disk unplugged now would come back as already reported)
+    [ "$SIG" = test ] || rm -f "$STATE"/disk-said-*
+    printf '%s\\n' "${{MSG[@]}}"; exit 1
+fi
 """
 
 

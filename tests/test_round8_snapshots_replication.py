@@ -231,6 +231,7 @@ def test_proxmox_backup_never_prunes_for_an_unmounted_disk(tmp_path, monkeypatch
     tab.write_text(str(a).replace(" ", "\\x20") + "\n")
     r, did = run("three", a, b)
     assert "usb_disk.pxar" not in did and "prune" not in did, did
+    assert "no disk is mounted there" in r.stdout and "rm -f" not in r.stdout, "that advice wouldn't help here"
     tab.write_text("")
     r, did = run("four", a, b)                                # (empty from the start, no disk missing: fine)
     assert "usb_disk.pxar" in did and "prune" in did
@@ -369,6 +370,9 @@ def test_a_second_job_on_one_server_gets_its_own_repository(bm, monkeypatch):
         assert "/pc/job-data/" in env[1] and env[0] == env[2] and "/pc/\n" in env[0].replace("'", "")
         pw = lambda t: re.search(r"://pc:([^@]+)@", t).group(1)  # noqa: E731
         assert pw(env[0]) == pw(env[1]), "a new password reaches every job under that login"
+        app._srv_rest_new()
+        opened.pop()[1]({**base, "ao": False, "job": "data"})
+        assert len(jobs[1]["extra_repos"]) == 1 and jobs[1]["extra_repos"][0]["append_only"] is False
         # a provider
         for n in ("restic:one", "restic:data"):
             app._srv_provider()
@@ -436,6 +440,42 @@ def test_disk_check_after_an_update_doesnt_repeat_what_was_reported(tmp_path):
         subprocess.run(["bash", "-c", text, "x", ""], capture_output=True, text=True, timeout=60, check=True,
                        env={**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"})
         assert not out.exists()
+
+
+@needs_bash
+def test_disk_check_reports_what_comes_back_while_a_bad_disk_is_unplugged(tmp_path):
+    """A pool's problem that went away and came back is news, also when a disk with a known problem isn't here."""
+    st, out, plan, box = (tmp_path / n for n in ("state", "out", "plan", "box"))
+    st.mkdir()
+    box.mkdir()
+    text = BM.disk_health_script({}).replace("STATE=/var/lib/backupmanager;", f"STATE={st};").replace(
+        "MSG=(); SIGS", f'bm_outbox() {{ [ -d {box} ] || return 1; echo "[$1$4] $3" >> {out}; }}\nMSG=(); SIGS', 1)
+    bins = _tools(tmp_path / "bin",
+                  lsblk=f'. {plan}\ncase "$*" in *SERIAL*) echo S ;; *) [ "$HERE" = 1 ] && echo "/dev/sdb disk" ;; esac\nexit 0\n',
+                  smartctl='echo "  5 Realloc x x x x x x x 12"\n',
+                  zpool=f'. {plan}\n[ "$POOL" = bad ] && echo "pool tank DEGRADED" || echo "all pools are healthy"\n',
+                  btrfs="exit 0\n", findmnt="exit 0\n")
+
+    def run(here, pool):
+        out.write_text("")
+        plan.write_text(f"HERE={here}; POOL={pool}\n")
+        r = subprocess.run(["bash", "-c", text, "x", ""], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"})
+        return r.returncode, out.read_text()
+    assert "12 reallocated" in run(1, "ok")[1]
+    assert "DEGRADED" in run(0, "bad")[1] and run(0, "bad") == (0, "")
+    assert run(0, "ok") == (0, "")
+    assert "DEGRADED" in run(0, "bad")[1], "it came back"
+    assert run(0, "ok") == (0, "") and run(1, "ok") == (0, ""), "the disk is back with what was reported"
+    # couldn't be handed over: the disk's problem isn't taken for a reported one later
+    for f in st.iterdir():
+        f.unlink()
+    assert "DEGRADED" in run(0, "bad")[1]
+    box.rmdir()
+    assert run(1, "bad")[0] == 1
+    box.mkdir()
+    run(0, "ok")
+    assert "12 reallocated" in run(1, "ok")[1]
 
 
 # ---------------------------------------------------------------- the restic form opened again (12)

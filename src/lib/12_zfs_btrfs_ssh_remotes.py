@@ -658,7 +658,7 @@ def zfs_is_encrypted(dataset: str) -> bool | None:
     None = ZFS didn't answer."""
     rc, out = _run_quiet(["zfs", "get", "-H", "-o", "value", "encryption", dataset], timeout=15)
     if rc != 0:
-        return False if "property" in out else None      # (older ZFS doesn't know the word: no encryption there)
+        return False if "invalid property" in out else None      # (older ZFS doesn't know the word: no encryption there)
     return out.strip() not in ("", "off", "-")
 
 

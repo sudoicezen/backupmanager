@@ -1414,7 +1414,7 @@
             modal.finish(final_ok, final_msg, fix=(lambda: self._open_job_key(key)) if key else None)
         else:
             self.set_status(f"{title}: {final_msg}")
-        if run["cancelled"] and rc == 0:
+        if run["cancelled"]:      # (whatever the stopped program ended with: a queue goes by this number)
             rc = 130
         if rc not in (0, 130) and not run["cancelled"] and (repair_key or job_key):
             self._offer_repair_from_output("\n".join(out_lines), repair_key or job_key)

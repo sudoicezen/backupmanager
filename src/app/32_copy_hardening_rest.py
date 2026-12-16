@@ -204,11 +204,17 @@
             {"kind": "note", "value": f"Host [bold]{target}[/bold] · OpenSSH {st['openssh'] or '?'} · "
                                       f"it sees you connecting from [bold]{me_ip or 'unknown'}[/bold]\n"
                                       f"[dim]Current:[/dim] {summarize_effective(st)}\n"
-                                      "[dim]Everything below is optional — anything left blank or on "
-                                      "'leave as it is' is not changed.[/dim]"},
+                                      "[dim]Everything below is optional. It goes into one settings file on the host, "
+                                      "written anew each time: for anything left blank or on 'not set here' the host's "
+                                      "own setting counts — also when this page had set it before.[/dim]"},
+            *([{"kind": "note", "value": "[bold yellow]⚠️ This host has hardening already that this computer has no record "
+                                         "of[/bold yellow] (made from another computer, or the record was lost), so the options "
+                                         "below don't show it. The new file replaces it: set again here what should stay."},
+               {"kind": "text", "value": "\n".join(x for x in st["dropin_lines"] if x.strip() and not x.startswith("#"))}]
+              if st.get("dropin_lines") and not prev else []),
             {"kind": "note", "value": "[bold]Login methods[/bold]"},
             {"kind": "select", "id": "password", "label": "Password logins:",
-             "options": [("Leave as it is", "keep"),
+             "options": [("Not set here (the host's own setting counts)", "keep"),
                          ("Disable — SSH keys only (your key login was just verified)", "no"),
                          ("Disable — except from the IPs / networks below", "except")],
              "value": prev.get("password", "keep")},
@@ -218,7 +224,7 @@
                       (str(ipaddress.ip_network(f"{me_ip}/24", strict=False)) if me_ip and "." in me_ip else ""),
              "placeholder": "e.g. 192.168.1.0/24, 10.0.0.5"},
             {"kind": "select", "id": "root", "label": "Root login:",
-             "options": [("Leave as it is", "keep"),
+             "options": [("Not set here (the host's own setting counts)", "keep"),
                          ("Key only (prohibit-password)", "prohibit-password"),
                          ("Never allow root to log in", "no")],
              "value": prev.get("root", "keep")},
@@ -311,18 +317,23 @@
                 return
             opts, _ = collect(v)
             conf, notes = build_sshd_dropin(opts, me_user, me_ip)
-            self._confirm_harden(h, opts, conf, notes, token, helper)
+            self._confirm_harden(h, opts, conf, notes, token, helper, sshd_dropin_lost(st.get("dropin_lines") or [], conf))
 
         self.push_screen(FormModal(f"🛡️ Harden SSH on {target}", fields, "Preview Changes →", "primary", validate),
                          handle)
 
-    def _confirm_harden(self, h: dict, opts: dict, conf: str, notes: list[str], token: str, helper: str) -> None:
+    def _confirm_harden(self, h: dict, opts: dict, conf: str, notes: list[str], token: str, helper: str,
+                        lost: list[str] | None = None) -> None:
         target = f"{h['user']}@{h['host']}"
         body = [{"kind": "note", "value": f"This file will be written on [bold]{target}[/bold] as "
                                           "/etc/ssh/sshd_config.d/01-backupmanager-hardening.conf:"},
                 {"kind": "text", "value": conf}]
         for n in notes:
             body.append({"kind": "note", "value": f"[yellow]• {n}[/yellow]"})
+        if lost:
+            body.append({"kind": "note", "value": "[bold red]⚠️ The hardening that's on the host now is replaced. These "
+                                                  "settings of it go or change:[/bold red]"})
+            body.append({"kind": "text", "value": "\n".join(lost)})
         ip_limited = opts.get("ip_mode", "none") != "none" or opts.get("password") == "except"
         if ip_limited:
             body.append({"kind": "note", "value": "[bold red]⚠️ These settings let you in only from certain IP addresses. "
@@ -383,7 +394,7 @@
                 print("Nothing was changed on the host:")
                 for e in st["errors"] or [result.strip()[-300:] or "no output"]:
                     print("   " + e)
-            input("\nPress Enter to return to Backup Manager...")
+            press_enter()
 
         st = parse_harden_status(result)
         if not confirmed and relogin_failed:
@@ -662,7 +673,21 @@
 
         self.push_screen(JobChecklistModal("💾 Back up now — which jobs?", items, pre), chosen)
 
-    @work(group="restic-queue", exclusive=True)
+    def _queue_run(self, title: str, job_key: str) -> dict:
+        """The run a queue just waited for — looked up by its name: the newest one can be another task's."""
+        return next((r for r in reversed(getattr(self, "_running_jobs", [])) if r.get("title") == title and
+                     r.get("job_key") == job_key), {})
+
+    def _queue_close(self, run: dict) -> None:
+        """Close a finished run's window — only when it's the one in front: dismiss() closes whatever is on top, which can be
+        another queue's window, its question, or a form somebody is typing in."""
+        m = run.get("modal")
+        if m is not None and m is self.screen:
+            m.dismiss(None)
+
+    # (not exclusive: a second "back up now" cancelled the first queue, and its other jobs never ran, unsaid. Two on one
+    # repository: the second one asks — _run_backup_with_progress)
+    @work(group="restic-queue")
     async def _run_restic_queue(self, queue: list[tuple[dict, str]]) -> None:
         results: list[str] = []
         for n, (job, kind) in enumerate(queue, 1):
@@ -671,18 +696,18 @@
                 script = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh"
                 if not script.exists():
                     generate_restic_backup_files(job, self.state)
-                title = f"{prefix}💾 Restic backup — {job['name']}"
+                title, key = f"{prefix}💾 Restic backup — {job['name']}", f"restic:{job['name']}"
                 rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
                                                               RESTIC_LOGS_DIR, job["name"], restic=True,
-                                                              job_key=f"restic:{job['name']}")
+                                                              job_key=key)
             else:
                 script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
-                title = f"{prefix}💾 Backing up {job['plan_id']} (from Backrest)"
+                title, key = f"{prefix}💾 Backing up {job['plan_id']} (from Backrest)", f"br:{job['name']}"
                 rc, _o = await self._run_backup_with_progress(
                     title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", script], dict(os.environ), BR_LOG_DIR,
-                    br_unit_base(job), True, job_key=f"br:{job['name']}")
-            runs = getattr(self, "_running_jobs", [])
-            cancelled = bool(runs and runs[-1].get("title") == title and runs[-1].get("cancelled"))
+                    br_unit_base(job), True, job_key=key)
+            run = self._queue_run(title, key)
+            cancelled = rc == 130      # (never from the list of runs: an older, cancelled one of the same name may be in it)
             name = job.get("plan_id") or job["name"]
             results.append(("⏹ " if cancelled else "✅ " if rc in (0, 3) else "❌ ") + name +
                            ("" if rc in (0, 3) or cancelled else f" (exit {rc})"))
@@ -690,10 +715,8 @@
                 results += [f"⏭ {(j.get('plan_id') or j['name'])} — skipped" for j, _k in queue[n:]]
                 break
             # close a finished window before the next job's opens (failed ones stay so you can read them)
-            if n < len(queue) and runs and runs[-1].get("title") == title and rc in (0, 3):
-                m = runs[-1].get("modal")
-                if m is not None and m.is_attached:
-                    m.dismiss(None)
+            if n < len(queue) and rc in (0, 3):
+                self._queue_close(run)
         self.refresh_all()
         if len(queue) > 1:
             self.set_status(f"💾 Done: {sum(1 for r in results if r.startswith('✅'))} of {len(queue)} job(s) backed up.")

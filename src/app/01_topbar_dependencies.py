@@ -215,7 +215,7 @@
             with self.suspend():
                 print(f"\n>>> Disabling conflicting system-level units: {', '.join(sys_units)}\n")
                 subprocess.run(["sudo", "systemctl", "disable", "--now", *sys_units])
-                input("\nPress Enter to continue cleaning stale mounts in Backup Manager...")
+                press_enter("\nPress Enter to continue cleaning stale mounts in Backup Manager...")
 
         unmount_targets = list(dict.fromkeys(iss["mount_point"] for iss in issues))
         services_to_restart = list(
@@ -396,7 +396,7 @@
                 )
                 if gen_res.returncode != 0 or not pub_path.exists():
                     print("\n❌ SSH key generation did not complete.")
-                    input("Press Enter to return to Backup Manager...")
+                    press_enter("Press Enter to return to Backup Manager...")
                     self.refresh_all()
                     return
             else:
@@ -430,7 +430,7 @@
                 for t, res in results:
                     mark = "✅" if res == "ok" else "❌"
                     print(f"  {mark} {format_ssh_target(t):40} {res if res != 'ok' else 'ready'}")
-            input("\nPress Enter to return to Backup Manager...")
+            press_enter()
 
         verified = [t for t, res in results if res == "ok"]
         for t in verified:

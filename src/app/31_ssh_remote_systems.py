@@ -527,7 +527,8 @@
                            ("deny_nets", "IP(s) blocked")):
             if hd.get(key):
                 parts.append(f"{len(hd[key])} {label}")
-        return "🛡️ " + (", ".join(parts) or "limits only")
+        # (written, but a line in the host's own sshd_config wins: never shown as if it counted)
+        return ("⚠️ NOT fully in force: " if hd.get("not_in_force") else "🛡️ ") + (", ".join(parts) or "limits only")
 
     def _ssh_selected_host(self) -> dict | None:
         if not self.ssh_hosts_view:
@@ -537,9 +538,12 @@
 
     def _record_ssh_host(self, user: str, host: str, port: str, key_file: str, verified: str | None = None) -> None:
         hosts = self.state.setdefault("ssh_hosts", [])
-        hosts[:] = [h for h in hosts if (h["user"], h["host"], str(h["port"])) != (user, host, str(port))]
-        hosts.append({"user": user, "host": host, "port": str(port), "key_file": key_file,
+        mine = [h for h in hosts if (h["user"], h["host"], str(h["port"])) == (user, host, str(port))]
+        # (updated in place: a second key setup lost the record of its hardening, and the next hardening undid it)
+        entry = mine[0] if mine else {}
+        entry.update({"user": user, "host": host, "port": str(port), "key_file": key_file,
                       "verified": datetime.now().strftime("%Y-%m-%d %H:%M") if verified is None else verified})
+        hosts[:] = [h for h in hosts if not any(h is x for x in mine[1:])] + ([] if mine else [entry])
         save_state(self.state)
 
     def _ssh_edit_host(self, h: dict) -> None:
@@ -770,7 +774,14 @@
                 ]
                 save_state(self.state)
                 self.refresh_ssh_page()
-                self.set_status(f"Forgot {h['user']}@{h['host']} (keys on the server and rclone remotes were not touched).")
+                if h.get("remote"):
+                    self._result("- Forget this host", False,
+                                 f"{h['user']}@{h['host']} stays in this list: it comes from the rclone remote {h['remote']} "
+                                 "— remove that under ☁️ Remotes when nothing uses it any more, and the row goes too." +
+                                 ("\n\nWhat this page itself kept about the host (its key file, its hardening record) is "
+                                  "forgotten." if h.get("verified") or h.get("hardening") else ""))
+                else:
+                    self.set_status(f"Forgot {h['user']}@{h['host']} (keys on the server were not touched).")
         else:
             return False
         return True
@@ -800,7 +811,7 @@
                 print("A passphrase means a stolen copy of the key is useless. Leave it empty only for a key that\n"
                       "rclone or scheduled backups must use on their own (then keep it for backups only).\n")
                 res = subprocess.run(cmd)
-                input("\nPress Enter to return to Backup Manager...")
+                press_enter()
             self.refresh_ssh_page()
             self.set_status(f"✅ Created {priv}" if res.returncode == 0 else "❌ ssh-keygen did not complete.")
 

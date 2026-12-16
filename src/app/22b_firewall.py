@@ -146,11 +146,19 @@
                 armed, why = fw_revert_arm(backup, ufw)
                 if not armed:
                     outs.append(f"(the automatic undo couldn't be set up: {why})")
+            done = []
             for c in cmds:
                 rc, out = _sudo_out(*c, timeout=60)
+                if rc == 0 and c[0] == "ufw" and "Skipping inserting" in out:   # (exit 0, and nothing was changed)
+                    rc = 1
+                    out += "\nufw left the rule that was there as it is: this one was NOT added."
+                done.append((c, out))
                 outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
                 if rc != 0:
                     break
+            for c in ufw_put_back(done) if rc != 0 and not armed else []:
+                _rc, out = _sudo_out(*c, timeout=60)
+                outs.append(f"(the rule from before, put back)\n$ {shlex.join(c)}\n{out.strip()}")
             if armed and rc != 0:   # (the change failed: nothing new to keep — the undo puts back what was there)
                 _run_quiet(["sudo", "-n", "/bin/bash", str(fw_revert_path()), "failed"], timeout=60)
                 _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
@@ -335,18 +343,8 @@
             if not v:
                 return
             pt, src = v["port"].strip(), v["src"].strip()
-            # (the first rule that fits wins: a "deny" added at the end did nothing when the port was open already)
-            cmd = ["ufw"] + (["prepend"] if v["action"] != "allow" else []) + [v["action"]]
-            if src or pt.replace(":", "").isdecimal():
-                if v["proto"] != "any" and pt.replace(":", "").isdecimal():
-                    cmd += ["proto", v["proto"]]
-                cmd += ["from", src or "any", "to", "any"]
-                cmd += ["port", pt] if pt.replace(":", "").isdecimal() else ["app", pt]
-            else:
-                cmd.append(pt)
-            if v["comment"].strip():
-                cmd += ["comment", v["comment"].strip()[:60]]
-            self._fw_run(f"ufw {v['action']} {pt}", [cmd])
+            self._fw_run(f"ufw {v['action']} {pt}",
+                         ufw_rule_cmds(v["action"], pt, v["proto"], src, v["comment"].strip(), r.get("ufw_apps")))
         self.push_screen(FormModal("➕ ufw rule", fields, "Add Rule", "primary", validate), go)
 
     def _ufw_defaults(self, r: dict | None = None) -> None:
@@ -355,14 +353,22 @@
             return
         if not r:
             return
+        now = {"in": "", "out": "", "log": "", **(r.get("ufw_now") or {})}
+
+        def pick(key: str, label: str, options: list[tuple[str, str]]) -> dict:   # (starts as it is now, never at "our" value)
+            known = now[key] in [o[1] for o in options]
+            return {"kind": "select", "id": key, "label": label, "value": now[key] if known else "keep",
+                    "options": options if known else [(f"leave as it is ({now[key] or 'unknown'})", "keep")] + options}
+        was = r.get("ufw_defaults") or f"incoming {now['in'] or 'unknown'}, outgoing {now['out'] or 'unknown'} (ufw is off)"
         fields = [
-            {"kind": "note", "value": f"Now: {r.get('ufw_defaults') or 'unknown (ufw is off)'}"},
-            {"kind": "select", "id": "in", "label": "Incoming (nothing matches a rule):", "value": "deny",
-             "options": [("deny — recommended", "deny"), ("reject", "reject"), ("allow — no protection", "allow")]},
-            {"kind": "select", "id": "out", "label": "Outgoing:", "value": "allow",
-             "options": [("allow — recommended", "allow"), ("deny — you must allow everything you use", "deny")]},
-            {"kind": "select", "id": "log", "label": "Logging:", "value": "low",
-             "options": [("off", "off"), ("low", "low"), ("medium", "medium"), ("high", "high")]},
+            {"kind": "note", "value": f"Now: {was} · logging {now['log'] or 'unknown'}\nOnly what you change here is changed."},
+            pick("in", "Incoming (nothing matches a rule):",
+                 [("deny — recommended", "deny"), ("reject", "reject"), ("allow — no protection", "allow")]),
+            pick("out", "Outgoing:",
+                 [("allow — recommended", "allow"), ("deny — you must allow everything you use", "deny"),
+                  ("reject — the same, but programs are told at once", "reject")]),
+            pick("log", "Logging:",
+                 [("off", "off"), ("low", "low"), ("medium", "medium"), ("high", "high"), ("full", "full")]),
         ]
 
         over_ssh = bool(os.environ.get("SSH_CONNECTION"))
@@ -379,14 +385,21 @@
                         "label": "I understand — apply anyway"}]
 
         def validate(v: dict) -> str | None:
-            if over_ssh and not ssh_ok and v["in"] != "allow" and not v.get("agree"):
+            if over_ssh and not ssh_ok and v["in"] not in ("allow", "keep", now["in"]) and not v.get("agree"):
                 return "Add an SSH rule first, or tick 'I understand'."
             return None
 
         def go(v: dict | None) -> None:
-            if v:
-                self._fw_run("ufw defaults", [["ufw", "default", v["in"], "incoming"],
-                                              ["ufw", "default", v["out"], "outgoing"], ["ufw", "logging", v["log"]]])
+            if not v:
+                return
+            cmds = [["ufw", "default", v[k], word] for k, word in (("in", "incoming"), ("out", "outgoing"))
+                    if v[k] not in ("keep", now[k])]
+            if v["log"] not in ("keep", now["log"]):
+                cmds.append(["ufw", "logging", v["log"]])
+            if cmds:
+                self._fw_run("ufw defaults", cmds)
+            else:
+                self.set_status("Nothing to change: the defaults and logging are as they were.")
         self.push_screen(FormModal("⚙ ufw defaults & logging", fields, "Apply", "warning", validate), go)
 
     def _ufw_reset(self, r: dict | None = None) -> None:
@@ -467,21 +480,25 @@
         if not r:
             return
         manager = "ufw" if r["ufw"] == "active" else ("firewalld" if r["firewalld"] else "")
-        body = ("Saves the current iptables rules so they're loaded again at boot (iptables-persistent / "
-                "netfilter-persistent).")
+        plan = r.get("ipt_save") or ipt_save_plan()
+        body = f"Saves the current iptables rules to {plan['files']}"
+        if plan["unit"] and plan["on"]:
+            body += f", which {plan['unit']} loads again at every start."
+        elif plan["unit"]:
+            units = plan["unit"] + (" ip6tables.service" if plan["unit"] == "iptables.service" else "")
+            body += (f".\n\n[bold yellow]⚠️ {plan['unit']}, which loads them when the computer starts, isn't switched on "
+                     "(or not for IPv6 too): after a restart the rules are gone.[/bold yellow] Switch it on afterwards: "
+                     f"sudo systemctl enable {units}")
+        else:
+            body += (".\n\n[bold yellow]⚠️ Nothing on this computer loads that file when it starts: after a restart the "
+                     "rules are gone.[/bold yellow] To have them loaded, install 'iptables-persistent' (Debian / Ubuntu) "
+                     "or 'iptables-services' (Fedora / RHEL) first, then come back here. Saving now only keeps a copy.")
         if manager:
             body += (f"\n\n[bold red]⚠️ {manager} is active.[/bold red] Saving its rules with iptables-persistent too "
                      f"means both load rules at boot — duplicates and contradictions. Use {manager}'s own rules "
                      "instead unless you know you want this.")
-        if not shutil.which("netfilter-persistent"):
-            body += ("\n\nnetfilter-persistent isn't installed — install the 'iptables-persistent' package (Debian / "
-                     "Ubuntu) or 'iptables-services' (Fedora / RHEL) first; this saves to /etc/iptables/rules.v4 / "
-                     "rules.v6 either way.")
-        cmds = [["netfilter-persistent", "save"]] if shutil.which("netfilter-persistent") else \
-            [["sh", "-c", "mkdir -p /etc/iptables && iptables-save > /etc/iptables/rules.v4 && "
-                          "ip6tables-save > /etc/iptables/rules.v6"]]
         self._confirm("💾 Make iptables rules permanent?", body, "Save Rules",
-                      lambda: self._fw_run("iptables save", cmds), "error" if manager else "warning")
+                      lambda: self._fw_run("iptables save", plan["cmds"]), "error" if manager else "warning")
 
     # -- delete a rule (either kind)
     def _fw_delete(self, kind: str, preset: tuple | None = None, r: dict | None = None) -> None:

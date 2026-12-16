@@ -429,18 +429,36 @@
     def _act_undo(self, a: dict, link: dict) -> None:
         key, ident = link.get("key", ""), link.get("id", "")
         name = f"'{ident}'" if ident else f"the '{key.replace('_', ' ')}' setting"
+        added = link.get("change") == "added" and bool(ident) and isinstance(self.state.get(key), list)
+
+        def now() -> dict | None:
+            return next((j for j in self.state.get(key, []) if isinstance(j, dict) and _act_ident(_act_clean(j)) == ident), None)
+        if added and key == "mounts" and now() is not None:
+            self._remove_mount(now())     # (its service stays otherwise, and would be listed again at the next start)
+            return
 
         def go() -> None:
-            gone = next((j for j in self.state.get(key, []) if isinstance(j, dict) and _act_ident(_act_clean(j)) == ident), None) \
-                if link.get("change") == "added" and ident and isinstance(self.state.get(key), list) else None
-            ok, msg = activity_undo_entry(self.state, link)
+            gone = now() if added else None
+            if gone is None:
+                ok, msg = activity_undo_entry(self.state, link)
+                notes = [msg]
+            else:      # (what it runs goes first: a declined sudo or a failure leaves everything as it was)
+                ok, msg = activity_undo_entry({key: list(self.state[key])}, link)
+                if ok and (key in UNDO_ROOT_KEYS or gone.get("trigger") == "cron-root") and not self._prime_sudo():
+                    ok, msg = False, "It's run by root, so taking it away needs sudo, and it wasn't given. Nothing was changed."
+                elif ok:
+                    try:
+                        ok, note = undo_take_down(self.state, key, gone)
+                    except Exception as e:  # noqa: BLE001
+                        ok, note = False, str(e)
+                    notes, msg = [msg, note], msg if ok else f"{name} stays listed, because taking it away didn't work: {note}"
+                    if ok:
+                        self.state[key] = [j for j in self.state.get(key, []) if j is not gone]
             if not ok:
                 self._result("↩ Undo", False, msg)
                 return
             save_state(self.state)
-            notes = [msg]
-            job = next((j for j in self.state.get(key, []) if isinstance(j, dict) and
-                        _act_ident(_act_clean(j)) == ident), None) if ident and isinstance(self.state.get(key), list) else None
+            job = now() if ident and isinstance(self.state.get(key), list) else None
             try:
                 if job is not None and key == "restic_jobs":
                     ok2, m2 = self._regenerate_job("restic", job)
@@ -454,18 +472,6 @@
                 elif job is not None:
                     notes.append("Only the settings were put back — open it on its page and press Save (or "
                                  "Restart) so its service files match.")
-                elif link.get("change") == "added" and key in ("restic_jobs", "backup_jobs", "syncs", "mounts"):
-                    # (its script and timer too: they went on running, on no page any more)
-                    if gone is not None and key == "restic_jobs":
-                        remove_restic_job_files(gone["name"], gone)
-                    elif gone is not None and key == "backup_jobs":
-                        remove_backup_job_files(gone["engine"], gone["name"], gone)
-                    elif gone is not None and key == "syncs":
-                        done, left = take_down_sync_job(self.state, gone)
-                        if not done:
-                            notes.append("⚠️ " + "; ".join(left))
-                    notes.append("Its script and timer are removed too. The backups or copies it made stay." if key != "mounts" else
-                                 "Its settings are gone again; its mount service is still there — 🩺 Setup Doctor lists it.")
             except Exception as e:  # noqa: BLE001
                 notes.append(f"⚠️ Rewriting its files failed: {e}")
             log_activity("Undo", f"Undid: {a.get('what', '')}", "\n".join(notes))
@@ -473,9 +479,12 @@
             self._act_refresh()
             self._result("↩ Undo", True, "\n".join(notes))
         self._confirm("↩ Undo this change?",
-                      f"{a.get('what', '')}\n\nThis puts {name} back the way it was before that change "
-                      f"({time.strftime('%Y-%m-%d %H:%M', time.localtime(a.get('t', 0)))}). Later edits to it are "
-                      "replaced. Today's version is logged here too, so you can undo the undo.",
+                      f"{a.get('what', '')}\n\n" + (
+                          f"{name} wasn't there before that change, so it's taken away again: its settings, script, timer and stored "
+                          "password, where it has them. What it backed up, copied or took stays." if added else
+                          f"This puts {name} back the way it was before that change "
+                          f"({time.strftime('%Y-%m-%d %H:%M', time.localtime(a.get('t', 0)))}). Later edits to it are "
+                          "replaced. Today's version is logged here too, so you can undo the undo."),
                       "↩ Undo", go, variant="warning")
 
     def _act_clear(self) -> None:

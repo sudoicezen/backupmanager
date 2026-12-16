@@ -68,6 +68,7 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         files.append({"path": str(path), "what": what, "root": root, "unit": unit, "scope": scope,
                       "secret": secret, "main": main and not secret})
     run, cron, logs = [], [], ""
+    cron_unread = False
     sysd = Path("/etc/systemd/system")
     if kind in ("restic", "borg", "kopia", "tar"):
         name = job["name"]
@@ -77,9 +78,14 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service (runs the script)", unit=f"{base}.service",
           scope="user")
         f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
-        for r in restic_repos(job):
-            f(r.get("password_file") or RESTIC_SECRETS_DIR / f"{name}.pass",
-              f"repository password for {r['repo']}", secret=True)
+        if kind == "tar":
+            # (one passphrase for the whole job — and none at all when it isn't encrypted)
+            if job.get("encrypt") or job.get("password_file"):
+                f(job.get("password_file") or RESTIC_SECRETS_DIR / f"{name}.pass", "password of its encrypted archives", secret=True)
+        else:
+            for r in restic_repos(job):
+                f(r.get("password_file") or RESTIC_SECRETS_DIR / f"{name}.pass",
+                  f"repository password for {r['repo']}", secret=True)
         run = [f"systemctl --user start {base}.service      # run it now, like the timer does",
                f"bash {shlex.quote(str(script))}               # or run the script directly",
                f"systemctl --user list-timers {base}.timer     # when it runs next"]
@@ -107,12 +113,9 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
             f(sp, f"systemd {'system' if rt else 'user'} service (runs the script once)", root=rt, unit=sp.name, scope=sc)
             f(tp, f"systemd {'system' if rt else 'user'} timer (the schedule; catches up after a power cut)", root=rt,
               unit=tp.name, scope=sc)
-        for root in ((False, True) if sync_on_cron(job) else ()):
-            rc, out = _run_quiet((["sudo", "-n"] if root else []) + ["crontab", "-l"], timeout=10)
-            lines = out.splitlines() if rc == 0 else []
-            for i, l in enumerate(lines):
-                if job["id"] in l or (i and CRON_MARK + job["id"] in lines[i - 1]):
-                    cron.append(("root: " if root else "") + l)
+        if sync_on_cron(job):
+            lines, cron_unread = sync_cron_lines(job)
+            cron += [("root: " if trig == "cron-root" else "") + l for l in lines]
         run = [("sudo " if trig == "cron-root" else "") + f"bash {shlex.quote(str(script))}"]
         logs = str(sync_run_dirs(job)["log"]) + (f"   ·   journalctl --user -u {sync_unit_name(job)}"
                                                   if job.get("trigger") == "realtime" else "")
@@ -157,7 +160,24 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
     sudo_ok: list[bool] = []
     for x in files:
         x["exists"] = _file_there(x["path"], x["root"], sudo_ok)
-    return {"files": files, "cron": cron, "run": run, "logs": logs}
+    return {"files": files, "cron": cron, "cron_unread": cron_unread, "run": run, "logs": logs}
+
+
+def sync_cron_lines(job: dict) -> tuple[list[str], bool]:
+    """(a sync's own lines in the one crontab it runs from, couldn't that crontab be read?). Only its exact mark counts: 'photos'
+    never takes the line of 'photos-2', or one of yours that has that word in it."""
+    try:
+        ok, text = crontab_read(job.get("trigger") == "cron-root")
+    except (OSError, ValueError):      # (a crontab that isn't UTF-8)
+        return [], True
+    if not ok:
+        return [], shutil.which("crontab") is not None      # (no crontab program at all: then it really doesn't run)
+    mark, lines, out = CRON_MARK + str(job.get("id")), text.splitlines(), []
+    for i, l in enumerate(lines):
+        s = l.strip()
+        if s and s != mark and (s.endswith(mark) or (i and lines[i - 1].strip() == mark)):
+            out.append(l)
+    return out, False
 
 
 def _file_there(path: str, root: bool, sudo_ok: list[bool]) -> bool | None:
@@ -197,6 +217,8 @@ def artifacts_text(state: dict, kind: str, job: dict) -> str:
         for c in job["crumbs"]:
             here = crumb_read(c["path"])
             lines.append(f"  {'✅' if here and here.get('id') == c['id'] else '❓'} {c['role']}: {c['path']}")
+    if a["cron_unread"]:
+        lines += ["", "Cron line: not checked — that crontab couldn't be read just now."]
     if a["cron"]:
         lines += ["", "Crontab lines:"] + [f"  {c}" for c in a["cron"]]
     if a["run"]:
@@ -394,6 +416,36 @@ def merge_candidates(state: dict) -> list[dict]:
     return out
 
 
+def held_hand_over(a: dict, b: dict, repos: list[str] | None = None) -> None:
+    """The note of which destinations hold a backup set aside (many files were suddenly gone) goes along from job a to job b:
+    all of it (a merge; a's own stays, for when it's brought back), or only these repositories' (a split: moved). Without it
+    the script never lets those snapshots go, and the menu doesn't offer to."""
+    fa, fb = (RESTIC_LOGS_DIR / f".{j['name']}.held" for j in (a, b))
+
+    def lines(f: Path) -> list[str]:
+        try:
+            return f.read_text(errors="replace").split()
+        except OSError:
+            return []
+
+    def write(f: Path, have: list[str]) -> None:
+        tmp = f.with_name(f.name + ".new")
+        tmp.write_text("".join(x + "\n" for x in have))
+        os.replace(tmp, f)
+    mine, rest = lines(fa), []
+    if repos is not None:      # (the script's own key: the start of the address's md5)
+        want = {hashlib.md5(r.encode(), usedforsecurity=False).hexdigest()[:12] for r in repos}
+        rest, mine = [x for x in mine if x not in want], [x for x in mine if x in want]
+    if not mine:
+        return
+    write(fb, list(dict.fromkeys(lines(fb) + mine)))
+    if repos is not None:
+        if rest:
+            write(fa, rest)
+        else:
+            fa.unlink(missing_ok=True)
+
+
 # --- ✏️ rename a job: new name for its files and timers, same backups ---
 def job_tag(job: dict) -> str:
     """What a job's backups are filed under (restic tag, borg / tar archive prefix). Pinned at a rename, so
@@ -453,9 +505,12 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     job["name"] = new
     new_stem = job_stem(kind, job)
     # hooks (pre-backup steps, limits, unlock flags…), logs, Kopia's per-repository configs
+    # (names may have dots: "web" never takes the files of another job called "web.x")
+    others_stems = [s + "." for s in (job_stem(k2, j2) for k2, j2 in all_jobs(state) if j2 is not job) if s.startswith(old_stem + ".")]
     for d in (HOOKS_DIR,):
         for p in list(d.glob(f"{old_stem}.*")) if d.is_dir() else []:
-            p.rename(p.with_name(new_stem + p.name[len(old_stem):]))
+            if not p.name.startswith(tuple(others_stems)):
+                p.rename(p.with_name(new_stem + p.name[len(old_stem):]))
     log_dir, _s = _job_logs(kind, job)
     moved = 0
     for p in list(Path(log_dir).glob(f"{old}-*")) if Path(log_dir).is_dir() else []:
@@ -468,11 +523,13 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # rules THIS job added — without it the next run clears every ignore rule, yours too
     for p in list(Path(log_dir).glob(f".{old}.*")) if Path(log_dir).is_dir() else []:
         rest = p.name[len(old) + 2:]   # (only the records the scripts write — "web" never takes "web.x"'s)
-        if re.fullmatch(r"(files|copied|pruned|skips|skipped-folders|(copied|pruned|kopia-ignores|opened|had-files)\.[0-9a-f]{12})", rest):
+        if re.fullmatch(r"(files|copied|pruned|skips|skipped-folders|held|holds|(copied|pruned|kopia-ignores|opened|had-files)\.[0-9a-f]{12})", rest):
             p.rename(p.with_name(f".{new}.{rest}"))
     kd = CONFIG_DIR / "kopia"
     for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:
-        p.rename(p.with_name(new + p.name[len(old):]))
+        if not any(p.name.startswith(j2["name"] + "--") for k2, j2 in all_jobs(state)
+                   if k2 == "kopia" and j2 is not job and j2["name"].startswith(old + "--")):
+            p.rename(p.with_name(new + p.name[len(old):]))
     # what the app remembers about it
     sizes = state.get("repo_sizes") or {}
     if f"{kind}:{old}" in sizes:

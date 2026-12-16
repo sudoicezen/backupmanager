@@ -11,7 +11,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 - [The restore script looks at every folder before it turns a job on (decided 2026-12-16)](#the-restore-script-looks-at-every-folder-before-it-turns-a-job-on-decided-2026-12-16)
 - [The microscope review: what was decided while fixing it (decided 2026-12-15)](#the-microscope-review-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)](#ten-review-passes-7-and-9-odd-data-and-two-things-at-once-decided-2026-12-15)
-- [Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15 — planned)](#past-decisions-looked-at-again-safe-defaults-with-the-choice-shown-decided-2026-12-15--planned)
+- [Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15, built 2026-12-16)](#past-decisions-looked-at-again-safe-defaults-with-the-choice-shown-decided-2026-12-15-built-2026-12-16)
 - [When fixes go round in circles: choose, or let the user choose (decided 2026-12-15)](#when-fixes-go-round-in-circles-choose-or-let-the-user-choose-decided-2026-12-15)
 - [A sync waits up to 30 minutes for a server's answer (decided 2026-12-15)](#a-sync-waits-up-to-30-minutes-for-a-servers-answer-decided-2026-12-15)
 - [Round 7 of the review: what was decided while fixing it (decided 2026-12-15)](#round-7-of-the-review-what-was-decided-while-fixing-it-decided-2026-12-15)
@@ -160,7 +160,7 @@ config backups made from this version on: make a new one after updating.
 - **A destination that isn't a full path is refused only when it's new.** An existing one is named by the Doctor: changing
   it without asking could start an empty repository next to the real one.
 
-## Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15 — planned)
+## Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15, built 2026-12-16)
 
 An independent review went through the past decisions; the owner answered on the decisions page. The rule he set for
 all of them: **the recommended choice is the default, and the user can pick another** — on the page where that backup or
@@ -180,7 +180,17 @@ it costs.
 | Temporary files in a sync | skipped, and said on the form | — |
 | A new or changed command that root will run | shown, and asked about, before it's installed | — |
 
-All together in the next weekly release. Holds and kept copies made before it stay as they are.
+Built for the release after 2026.12.16.1 (settings format 44). Holds and kept copies made before it stay as they are.
+
+Decided while building it:
+- **"No limit" for the number of deletions means no limit by share either**, unless that's chosen too: people who said 0 meant it.
+- **A mirror held for its deletions also says how many files would be replaced**, and one yes covers only what the window showed. A run you approved counts
+  again: more changed meanwhile, it asks again.
+- **"Most files changed" is said once**, then monthly while every run is like that (a folder of nightly dumps).
+- **A real-time sync's reminder comes from the daily check**: it runs only when something changes.
+- **What root agreed to run is remembered in root's own file**, never in your settings. Commands root ran before this count as agreed. Cancel saves nothing.
+- **Hard links, ACLs and extended attributes (rsync -H -A -X, tar --acls --xattrs --sparse):** on for new jobs between Linux disks, off for existing jobs
+  and wherever a share or a FAT stick is involved. Given up: rsync uses more memory on folders with millions of files.
 
 ## When fixes go round in circles: choose, or let the user choose (decided 2026-12-15)
 

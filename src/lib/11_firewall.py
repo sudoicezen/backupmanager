@@ -94,6 +94,10 @@ STATE_JOB_LISTS = ("syncs", "restic_jobs", "backup_jobs", "backrest_jobs", "repl
                    "mounts", "cfgbak_jobs", "monitors", "ssh_hosts", "rehearsals", "pbs_jobs", "discovered_sync_units")
 
 
+# (by name, never "everything that starts with keep_": keep_low is a choice in words, and was made a number at every load)
+KEEP_COUNTS = ("keep_last", "keep_hourly", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_deleted_days")
+
+
 def _job_repair(k: str, j: dict) -> tuple[str, list[str]]:
     """One job's fields: (why it can't be used at all or "", the fields put right). A damaged "keep" number becomes
     "keep everything" — a guess there would delete backups."""
@@ -130,7 +134,7 @@ def _job_repair(k: str, j: dict) -> tuple[str, list[str]]:
     if "excludes" in j and not isinstance(j["excludes"], (str, list)):
         j["excludes"] = [] if k == "backrest_jobs" else ""
         fixed.append("excludes")
-    for f in [f for f in j if f.startswith("keep_")]:
+    for f in [f for f in KEEP_COUNTS if f in j]:
         try:
             int(j[f] if j[f] != "" else 0)
         except (TypeError, ValueError, OverflowError):

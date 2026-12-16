@@ -10,8 +10,10 @@ echo "CPUS=$(grep -c ^processor /proc/cpuinfo)"
 echo "CPU=$C1 $C2"
 awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{sub(":", "", $1); print "MEM_" $1 "=" $2}' /proc/meminfo
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout 8"
-$T df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1{print "DISK=" $6 "|" $2 "|" $3}' \
-  || $T df -P -k 2>/dev/null | awk 'NR>1 && $1 ~ /^\//{print "DISK=" $6 "|" $2 "|" $3}'
+# (busybox's df knows no -l and -x, and says nothing then: the plain one, real disks only. A squashfs system image is always 100% full)
+D=$($T df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null)
+[ -n "$D" ] || D=$($T df -P -k 2>/dev/null | awk 'm{if ($3 == "squashfs") sq[$2] = 1; next} FNR == 1 || $1 ~ /^\// && !($6 in sq)' m=1 /proc/mounts m=0 -)
+echo "$D" | awk 'NR>1{print "DISK=" $6 "|" $2 "|" $3}'
 echo "$N1" | sed 's/^/NET1=/'
 echo "$N2" | sed 's/^/NET2=/'
 if command -v nvidia-smi >/dev/null 2>&1; then
@@ -95,6 +97,8 @@ def fetch_health(h: dict | None) -> dict:
         return {"error": str(e)}
     if h is not None and res.returncode == 255:
         err = res.stderr.lower()
+        if "identification has changed" in err:      # (written out: an older backupmanager this add-on works with has no ssh_key_changed)
+            return {"error": "⚠️ its host key changed"}
         return {"error": "needs a key login (password hosts can't be polled)"
                 if ("permission denied" in err or "password" in err or "publickey" in err) else "unreachable"}
     data = parse_health(res.stdout)

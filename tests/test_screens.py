@@ -7153,7 +7153,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     assert "--ask-password=false" in sync and "RCLONE_RC_USER=bm" in sync
     assert '"Copy":false "Move":false' in sync and "features-$(printf" in sync     # (only a real "can't" turns them off)
     src = (BM.Path(__file__).resolve().parents[1] / "src" / "lib" / "17_snapshots_engines.py").read_text()
-    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 6 and "$BM_GPG_NC" in src
+    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 7 and "$BM_GPG_NC" in src
     # the outbox: a note that reached some services is tried again on the others only
     calls = []
 

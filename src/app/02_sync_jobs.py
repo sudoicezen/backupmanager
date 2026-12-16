@@ -304,6 +304,18 @@
                     lambda: self._save_sync_job({**res, "_root_ok": True, "create_marker": create_marker}, existing),
                     "warning")
                 return
+        cmds_ok = list(res.get("_root_cmds") or [])
+        if res.get("trigger") == "cron-root" and not cmds_ok:
+            # (an id of its own for a new job: it has none yet)
+            probe = {**(existing or {}), **res, "id": (existing or {}).get("id") or "new"}
+            cmds = root_commands_new("sync", probe)
+            if cmds:
+                self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], lambda: self._save_sync_job(
+                    {**res, "_root_cmds": cmds, "create_marker": create_marker}, existing),
+                    lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its pre-sync steps, "
+                                         "or let it run as you instead of as root."))
+                return
+        res.pop("_root_cmds", None)
         places_ok_now = bool(res.pop("_places_ok", False))
         if res.get("trigger") == "cron-root" and res.get("root_reads_user") and not places_ok_now:
             changed = sync_place_changes(self.state, {**(existing or {}), **res, "id": (existing or {}).get("id", "")})
@@ -341,25 +353,15 @@
         if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
             SYNC_PLACES_OK.add(job["id"])
         save_state(self.state)
-        def start() -> None:
-            self.set_status(f"⏳ Saving sync job {job['id']}…")
-            self._sync_save_worker(job, old, create_marker, note)
-        cmds = root_commands_new("sync", job)
-        if cmds:
-            def without() -> None:      # (declined: the job is saved without them)
-                job["pre_steps"] = [x for x in job.get("pre_steps") or [] if str(x.get("command") or "").strip() not in cmds]
-                save_state(self.state)
-                start()
-            self._root_commands_ask([("sync", job, cmds)], start, without)
-            return
-        start()
+        ROOT_CMDS_OK.update((job_stem("sync", job), c) for c in cmds_ok)
+        self.set_status(f"⏳ Saving sync job {job['id']}…")
+        self._sync_save_worker(job, old, create_marker, note)
 
     @work(thread=True, group="sync-save")
     def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:
         marker_errs = []
-        ok_h, msg_h = install_pre_hook("sync", job)
-        if not ok_h:
-            note += f" ⚠️ its steps weren't written: {msg_h}"
+        root = _root_hook("sync", job)
+        ok_h, msg_h = (True, "") if root else install_pre_hook("sync", job)
         if create_marker:
             for loc in [job["source"]] + sync_dests(job):
                 # Path 1 of a one-way / copy job is never created: a mistyped or missing source folder must stop
@@ -369,6 +371,10 @@
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)
+        if ok and root:      # (root's steps only once the job itself went through: refused, root goes on with the old ones)
+            ok_h, msg_h = install_pre_hook("sync", job)
+        if not ok_h:
+            note += f" ⚠️ its steps weren't written: {msg_h}"
         if ok and old:
             # (a destination dropped or changed, or a mode change: those places' kept copies have no run to clear them)
             gone = set(sync_kept_locations(old)) - set(sync_kept_locations(job))
@@ -378,7 +384,8 @@
             # refused before anything changed: the job keeps running the way it did, so it's shown that way too
             job.clear()
             job.update(old)
-            install_pre_hook("sync", job)   # (its steps were already rewritten for the new settings: put back)
+            if not root:
+                install_pre_hook("sync", job)   # (its steps were already rewritten for the new settings: put back)
             msg += " — nothing was changed; the job still runs as before."
         cron_warn = sync_on_cron(job) and not cron_daemon_running()
         too_old = job_tool_problem("sync", job)
@@ -695,6 +702,9 @@
                     "(more than the mirror's limit, or everything — its source is empty but for its .sync marker: "
                     "that's why it stopped). Check first that they vanished from "
                     f"{job['source']} on purpose: if not, put them back there and press ▶ Sync now instead.")
+            if h.get("changed"):
+                what += (f"\n\n[bold red]And {h['changed']} of the {h['total']} files there would be REPLACED: most of {escape_markup(job['source'])} changed at "
+                         "the same time.[/bold red] Ransomware encrypting files looks like this: open a few of them first.")
         elif h["kind"] == "mirrorchanged":
             what = (f"{h['changed']} of the {h['total']} files in {h['dest']} would be REPLACED, because most of {job['source']} changed "
                     "since the last run. Ransomware encrypting files looks like this — open a few of them in "
@@ -729,7 +739,7 @@
                 return
             log_activity("Sync", f"Approved the held deletions of {job.get('label') or job['id']}", h["kind"])
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
-            self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""))
+            self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""), allow_changed=int(h.get("changed") or 0))
         self._confirm("🔀 Approve the two-way baseline?" if h["kind"] == "join" else
                       "✏️ Approve copying every changed file?" if h["kind"] in ("allchanged", "manychanged", "mirrorchanged") else
                       "🗑 Approve the deletions?", what,
@@ -1087,7 +1097,7 @@
     # --- ONE-SHOT MANUAL SYNC & RESTIC WORKERS ---
     @work(group="sync-now")
     async def trigger_manual_sync(self, job: dict, force_resync: bool = False, allow_deletes: int = 0,
-                                  allow_dest: str = "", bring: tuple[int, str] | None = None, after=None) -> None:
+                                  allow_dest: str = "", allow_changed: int = 0, bring: tuple[int, str] | None = None, after=None) -> None:
         """bring: (side, stamp) — ↩ first make that side the same as the other. after(exit code or None): when it ended."""
         script = sync_run_script(self.state, job)
 
@@ -1106,7 +1116,7 @@
             script = sync_run_script(self.state, job)
         cmd = [str(script)] + (["--bring-back", str(bring[0]), bring[1], allow_dest] if bring else
                                ["--resync"] if force_resync else
-                               ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest] if allow_deletes else [])
+                               ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest, str(allow_changed)] if allow_deletes else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd
         arrow = "<->" if job.get("mode") == "bisync" else "->"

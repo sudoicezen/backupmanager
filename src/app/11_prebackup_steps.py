@@ -222,7 +222,8 @@
 
     def _root_commands_ask(self, found: list[tuple[str, dict, list[str]]], go, otherwise=None) -> None:
         """Commands of yours that root would start running: shown as they are, and installed only when you say so."""
-        text = "\n\n".join(f"{j.get('label') or j.get('plan_id') or j.get('name') or j.get('id')}:\n{root_commands_text(cmds)}" for _k, j, cmds in found)
+        name = lambda j: str(j.get("label") or j.get("plan_id") or j.get("name") or j.get("id"))  # noqa: E731
+        text = "\n\n".join(f"{shown_exactly(name(j))}:\n{root_commands_text(cmds, markup=True)}" for _k, j, cmds in found)
 
         def yes() -> None:
             for k, j, cmds in found:
@@ -264,6 +265,8 @@
                   ("🖥 Back up a virtual machine consistently (pause / shut down / live snapshot)…", "vm"),
                   ("🗄 Restore one of its database dumps…", "dbrestore"),
                   ("➕ Add a command", "cmd")]
+        if not draft_cb and _root_hook(kind, job) and root_commands(kind, job):
+            items.append(("🔐 What root runs here — check it, and say yes to what's new", "rootcmds"))
         if steps:
             items.append(("🗑 Remove a step", "remove"))
         items.append(("⚙ If a step fails: " + ("skip the backup" if job.get("pre_strict") else "back up anyway, and warn")
@@ -276,8 +279,12 @@
             else:
                 if _root_hook(kind, job) and not self._prime_sudo():
                     return
-                if root_commands_new(kind, job):
-                    self._root_commands_ask([(kind, job, root_commands_new(kind, job))], lambda: saved(msg, reopen))
+                new = root_commands_new(kind, job)
+                if new:
+                    def without() -> None:      # (declined: not left in the list as if root ran it)
+                        job["pre_steps"] = [x for x in job.get("pre_steps") or [] if str(x.get("command") or "").strip() not in new]
+                        saved("Left out: root doesn't run it, and it's no longer a step of this job.", reopen)
+                    self._root_commands_ask([(kind, job, new)], lambda: saved(msg, reopen), without)
                     return
                 ok, out = install_pre_hook(kind, job)
                 save_state(self.state)
@@ -296,6 +303,13 @@
                 job["pre_strict"] = not job.get("pre_strict")
                 saved("Saved: " + ("backups are skipped when a step fails." if job["pre_strict"] else
                                    "backups run even if a step fails."))
+            elif a == "rootcmds":
+                if self._prime_sudo():
+                    if root_commands_new(kind, job):
+                        saved("Root runs these steps now.")
+                    else:
+                        self._show_text("🔐 What root runs here", "You agreed to these, and root runs them before each run:\n\n" +
+                                        root_commands_text(root_commands(kind, job)))
             elif a == "detect":
                 self._presteps_detect(kind, job, saved)
             elif a == "db":

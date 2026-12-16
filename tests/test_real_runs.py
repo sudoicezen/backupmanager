@@ -5501,3 +5501,108 @@ def test_root_runs_only_commands_you_agreed_to(tmp_path, monkeypatch):
     files[p] = "\n".join(x for x in text.splitlines() if not x.startswith(BM.ROOT_CMD_MARK)) + "\n"
     assert BM.root_commands_new("sync", job) == ["systemctl stop"]
     assert BM.root_commands_new("sync", {**job, "trigger": "manual"}) == []        # (yours, run as you)
+
+
+@pytest.mark.parametrize("tool", ["rclone", "rsync"])
+def test_one_yes_never_lets_the_other_through(tmp_path, tool):
+    """Review of the upgrades, 3, 9, 11: approving the deletions of a mirror also copied 70 encrypted files over, unseen; "most files changed" came at
+    every run; rsync's folders counted as files."""
+    if not shutil.which(tool):
+        pytest.skip(f"needs {tool}")
+    job, src, dst, run = _mirror(tmp_path, n=100, tool=tool, change_mode="hold", max_delete=25)
+    assert run()[0].returncode == 0
+    files = sorted(src.glob("f*"))
+    for f in files[:30]:
+        f.unlink()
+    for f in files[30:]:
+        f.write_text("encrypted, and longer than before " * 3)
+    r, _said = run()
+    h = BM.sync_hold(job)
+    assert r.returncode != 0 and (h["kind"], h["n"], h["changed"]) == ("deletes", 30, 70), h
+    r, _said = run("--allow-deletes", "30", str(dst))             # (a yes to the deletions alone)
+    h = BM.sync_hold(job)
+    assert r.returncode != 0 and h["kind"] == "mirrorchanged" and len(list(dst.glob("f*"))) == 100 and "file 99" in (dst / "f 099.txt").read_text(), h
+    r, _said = run("--allow-deletes", "30", str(dst), "70")       # (to both, as the window showed them)
+    assert r.returncode == 0 and len(list(dst.glob("f*"))) == 70 and "encrypted" in (dst / "f 099.txt").read_text()
+    for k in range(3):      # (a folder that's always rewritten: said once)
+        for f in files[30:]:
+            f.write_text(f"night {k} " * (k + 9))
+        r, said = run(change_mode="warn")
+        assert r.returncode == 0 and ("Most files" in said) == (k == 0), (k, said)
+    assert "Most files" not in run()[1]
+    for f in files[30:]:
+        f.write_text("again " * 40)
+    assert "Most files" in run()[1], "after a normal run it's news again"
+    if tool == "rsync":
+        for i in range(12):
+            (src / f"d{i}/empty").mkdir(parents=True)
+            (src / f"d{i}/x").write_text("x")
+        assert run()[0].returncode == 0
+        for i in range(12):
+            shutil.rmtree(src / f"d{i}")
+        for f in files[30:50]:
+            f.unlink()
+        r, _said = run(max_delete_pct=25, max_delete="")
+        assert r.returncode != 0 and "32 of the 82 files" in "".join(p.read_text() for p in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log"))
+
+
+def test_backup_jobs_can_tell_about_a_stall():
+    """Review of the upgrades, 2: the watchdog was started before the alert function existed: the log said it, nobody was told."""
+    for eng in ("restic", "borg", "kopia", "tar"):
+        job = {"name": f"wd-{eng}", "engine": eng, "repo": "/tmp/r", "source": "/tmp", "sources": ["/tmp"], "password_file": "/tmp/p", "schedule": "manual"}
+        st = {"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}}
+        (BM.generate_restic_backup_files if eng == "restic" else BM.generate_engine_backup_files)(job, st)
+        t = BM.backup_script_path(eng, job["name"]).read_text()
+        assert t.count("\nbm_watchdog log_line") == 1 and t.index("\nnotify_discord() {") < t.index("\nbm_watchdog log_line"), eng
+
+
+def test_kept_copies_on_a_server_one_login(tmp_path):
+    """Review of the upgrades, 10: making room on an SSH server logged in twice per day of keeping, and said copies had gone when none had."""
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "ssh").write_text(f'#!/bin/bash\necho x >> {tmp_path}/logins\nwhile [[ "$1" == -* ]]; do shift 2; done\nshift\ncd {tmp_path}; exec bash -c "$*"\n')
+    (b / "df").write_text('#!/bin/bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/my disk 100000000 97000000 3000000 97% /srv/a b"\n')
+    for f in b.iterdir():
+        f.chmod(0o755)
+    import datetime
+    body = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "srv", "source": "/a", "dest": "me@nas:/x", "tool": "rsync", "mode": "oneway", "trigger": "manual"})
+    fn = body[body.index('KEEP_DAYS="'):body.index("bm_keep_setup() {")]
+    k = tmp_path / "back up/.backupmanager-kept"
+    for d in range(12):
+        (k / f"{datetime.date.today() - datetime.timedelta(days=d)}_010101").mkdir(parents=True)
+    (k / "2020-01-01_010101-abcdef").mkdir()          # (another job's)
+    (k / "notes").mkdir()
+    sc = 'JOB_ID=srv; BISYNC_STATE_DIR=/tmp; log_msg() { echo "LOG $*"; }\n' + fn + f'\nKEEP_DAYS=30\nbm_kept_make_room "back up/.backupmanager-kept" me@nas\n'
+    r = subprocess.run(["bash", "-c", sc], capture_output=True, text=True, env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
+    left = sorted(p.name for p in k.iterdir())
+    assert len(left) == 10 and "notes" in left and "2020-01-01_010101-abcdef" in left and "4 of the oldest" in r.stdout, (r, left)
+    assert len((tmp_path / "logins").read_text().split()) == 2
+    r = subprocess.run(["bash", "-c", sc], capture_output=True, text=True, env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
+    assert "LOG" not in r.stdout, r.stdout
+
+
+def test_restic_release_by_hand_leaves_nothing(tmp_path):
+    """Review of the upgrades, 8, 13: a hold taken off by hand left its day behind, and restic kept that snapshot for ever; the menu still offered it."""
+    if not shutil.which("restic"):
+        pytest.skip("needs restic")
+    src = tmp_path / "s"
+    src.mkdir()
+    (src / "a").write_text("a")
+    BM.ensure_sync_marker(str(src))
+    pf = tmp_path / "pw"
+    pf.write_text("pw\n")
+    job = {"name": "byhand", "repo": str(tmp_path / "r"), "source": str(src), "sources": [str(src)], "password_file": str(pf), "schedule": "manual",
+           "keep_daily": 1, "keep_weekly": 0, "keep_monthly": 0, "alert": "off"}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}})
+    sc = ["bash", str(BM.SCRIPTS_DIR / "restic-backup-byhand.sh")]
+    e = {**os.environ, "RESTIC_PASSWORD": "pw", "RESTIC_REPOSITORY": job["repo"]}
+    tags = lambda: [sorted(x["tags"]) for x in json.loads(subprocess.run(["restic", "snapshots", "--json"], env=e, capture_output=True, text=True).stdout)]  # noqa: E731
+    subprocess.run(sc, check=True, capture_output=True)
+    subprocess.run(["restic", "tag", "--add", "bm-until-20990101", "--add", "bm-until-20980101", "latest"], env=e, check=True, capture_output=True)
+    (BM.RESTIC_LOGS_DIR / ".byhand.held").write_text("")
+    r = subprocess.run(sc, capture_output=True, text=True)
+    assert r.returncode == 0 and all(t == ["backupmanager", "byhand"] for t in tags()) and len(tags()) == 1, (tags(), r.stdout[-900:])
+    assert not BM.held_backups(job)
+    subprocess.run(["restic", "tag", "--add", "bm-held", "latest"], env=e, check=True, capture_output=True)      # (from before: no day on it)
+    (BM.RESTIC_LOGS_DIR / ".byhand.held").write_text("")
+    assert subprocess.run(sc, capture_output=True).returncode == 0 and BM.held_backups(job) and any("bm-held" in t for t in tags())

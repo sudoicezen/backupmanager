@@ -554,7 +554,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         if j.get("pre_steps"):   # (a Backrest plan's are root's: only here with sudo — see above)
             ok, _m = _try_files(f"steps of {j.get('name') or j.get('id')}", install_pre_hook, kind, j)
             if not ok:
-                notes.append(f"⚠️ {_m}")
+                notes.append(f"{'🔐' if ROOT_CMDS_REFUSED in _m else '⚠️'} {_m}")
     for j in state.get("syncs", []):
         root = j.get("trigger") == "cron-root"
         if root and not root_ok:
@@ -562,7 +562,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         if j.get("pre_steps") or root:
             ok, _m = _try_files(f"steps of {j.get('name') or j.get('id')}", install_pre_hook, "sync", j)   # a root-cron sync's steps move to a root-owned file
             if not ok:
-                notes.append(f"⚠️ {_m}")
+                notes.append(f"{'🔐' if ROOT_CMDS_REFUSED in _m else '⚠️'} {_m}")
     if any(m.get("enabled", True) for m in state.get("monitors", [])):
         if "uptime" not in NS_LOADED and module_file("uptime")[0]:
             load_namespace_module("uptime")

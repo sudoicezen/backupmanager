@@ -173,5 +173,32 @@ def root_commands_all_new(state: dict) -> list[tuple[str, dict, list[str]]]:
     return out
 
 
-def root_commands_text(cmds: list[str]) -> str:
-    return "\n\n".join(f"    {c}" for c in cmds)
+def shown_exactly(text: str, markup: bool = True) -> str:
+    """Your own words in a window, exactly as they are: nothing in them can style or hide a part, and what can't be seen (a line break,
+    a control or text-direction character) is written out."""
+    out = "".join("⏎\n      " if c == "\n" else c if c.isprintable() else f"‹U+{ord(c):04X}›" for c in str(text))
+    # (a backslash right before a bracket would undo the escape: the two are kept apart by a character of no width)
+    return out.replace("\\[", "\\\u2060[").replace("[", "\\[") if markup else out
+
+
+def root_commands_text(cmds: list[str], markup: bool = False) -> str:
+    return "\n\n".join("    " + shown_exactly(c, markup) for c in cmds)
+
+
+ROOT_CMDS_REFUSED = "root would run a command you haven't agreed to yet"
+
+
+def sync_reminders(state: dict) -> list[str]:
+    """A real-time sync that waits for your answer runs again only when something changes: its reminder comes from the daily check.
+    (Scheduled ones say it themselves.) The syncs to name now; each counted as said."""
+    out = []
+    for j in state.get("syncs") or []:
+        if not isinstance(j, dict) or j.get("trigger") != "realtime" or j.get("paused") or not adv_value(j, "remind_days"):
+            continue
+        wait = syncs_waiting({"syncs": [j]})
+        for f in sorted(Path(sync_run_dirs(j)["status"]).glob(f"{j['id']}.asked.*")) if wait else []:
+            with contextlib.suppress(OSError):
+                if time.time() - f.stat().st_mtime > adv_value(j, "remind_days") * 86400 - 3600:
+                    os.utime(f)
+                    out += [w for w in wait if w not in out]
+    return out

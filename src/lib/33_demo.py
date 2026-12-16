@@ -618,6 +618,11 @@ def run_health_alerts() -> int:
         except Exception as e:  # noqa: BLE001
             print(f"sync space check: {e}", file=sys.stderr)
     anomaly_alerts(state)
+    with contextlib.suppress(Exception):
+        wait = sync_reminders(state)
+        if wait:
+            send_notifications(state, f"✋ A sync still waits for your answer on {host}", "Nothing is copied until you decide (Enter on it, in the app):\n" +
+                               "\n".join(f"⚠️ {x}" for x in wait), source="Sync reminder")
     # (the day it's due, or the first day after it that this computer is on: switched off on Mondays, it never came)
     if cfg.get("digest") and report_due("digest", cfg):
         text, nbad = everything_report(state)

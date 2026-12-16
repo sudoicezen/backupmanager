@@ -380,7 +380,6 @@ log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
 {WATCHDOG_BASH}
-bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 {NET_MOUNTS_BASH}
 {WHY_BASH}
 SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}; SKIP_KEY={shlex.quote(unit_base)}   # 📄 what a run didn't back up, and why
@@ -443,6 +442,7 @@ notify_discord() {{
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }}]
 }}
+bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving). Started here: it knows only the functions defined above, and it has to be able to tell you
 EOF
 )
     bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)

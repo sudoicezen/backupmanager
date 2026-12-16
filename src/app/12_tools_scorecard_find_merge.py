@@ -1066,10 +1066,24 @@
                 self._result("🔀 Merged", True,
                              f"'{keep['name']}' now backs up to {len(restic_repos(keep))} destinations; "
                              f"'{other['name']}' is in Removed Jobs.\n\n{plan}")
-            self._confirm(f"🔀 Merge '{other['name']}' into '{keep['name']}'?", plan, "🔀 Merge", do,
+
+            def first() -> None:
+                found = self._merge_root_commands(kind, keep, [other])
+                self._root_commands_ask(found, do) if found else do()
+            self._confirm(f"🔀 Merge '{other['name']}' into '{keep['name']}'?", plan, "🔀 Merge", first,
                           variant="warning")
         self.push_screen(FormModal(f"🔀 Merge {kind} jobs '{a['name']}' and '{b['name']}'", fields, "Next ›",
                                    "primary"), go)
+
+    def _merge_root_commands(self, kind: str, keep: dict, others: list[dict]) -> list[tuple[str, dict, list[str]]]:
+        """The folded-in jobs' commands root doesn't run under this one yet: asked about before the merge, never left out of it unsaid."""
+        if kind not in ("sync", "backrest"):
+            return []
+        both = {**keep, "pre_steps": [x for j in (keep, *others) for x in j.get("pre_steps") or []]}
+        if not root_commands(kind, both) or not self._prime_sudo():
+            return []
+        new = root_commands_new(kind, both)
+        return [(kind, both, new)] if new else []
 
     def _merge_apply(self, kind: str, keep: dict, other: dict, schedule: str, excl: str, mode: str) -> tuple[bool, str]:
         """Fold one backup job into another: settings, files, timers. Rolls back if the files can't be written."""
@@ -1217,13 +1231,15 @@
                                     ok, msg = False, ("root's schedule for it couldn't be taken down, so nothing was "
                                                       "merged: " + "; ".join(gone))
                                 else:
-                                    install_pre_hook("sync", keep)
+                                    okh, mh = install_pre_hook("sync", keep)
+                                    if not okh:
+                                        msg = f"its steps weren't written: {mh}"
                             else:
                                 keep.clear()
                                 keep.update(old)
                                 apply_sync_job(self.state, keep)
                             res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
-                                       + ("" if ok else f": {msg}"))
+                                       + ("" if ok and "steps weren't" not in msg else f": {msg}"))
                             continue
                         dk = {repo_key(u) for u in job_dest_uris(g["kind"], keep)}
                         if dk & {repo_key(u) for u in job_dest_uris(g["kind"], o)}:
@@ -1240,7 +1256,10 @@
                 bl = merge_blockers(self.state)
                 self._result("🔀 Merge all", all(not r.startswith("❌") for r in res), "\n".join(res) + (
                     "\n\nStill separate, though they back up the same folders:\n" + "\n".join(bl) if bl else ""))
-            self._confirm(f"🔀 Merge {len(groups)} group(s)?", body, "🔀 Merge them all", do, variant="warning")
+            def first() -> None:
+                found = [x for g, keep, others, _s in plans for x in self._merge_root_commands(g["kind"], keep, others)]
+                self._root_commands_ask(found, do) if found else do()
+            self._confirm(f"🔀 Merge {len(groups)} group(s)?", body, "🔀 Merge them all", first, variant="warning")
         self.push_screen(FormModal("🔀 Merge all duplicate jobs", fields, "Next ›", "primary"), go)
 
     def _merge_sync_dialog(self, a: dict, b: dict) -> None:
@@ -1290,11 +1309,15 @@
                     self._result("🔀 Merge", False, f"Nothing changed — root's schedule for '{sync_name(other)}' "
                                  "couldn't be taken down:\n" + "\n".join(gone))
                     return
-                install_pre_hook("sync", keep)
+                okh, mh = install_pre_hook("sync", keep)
                 save_state(self.state)
                 self.refresh_all()
-                self._result("🔀 Merged", True, plan)
-            self._confirm(f"🔀 Merge sync '{sync_name(other)}' into '{sync_name(keep)}'?", plan, "🔀 Merge", do,
+                self._result("🔀 Merged", okh, plan + ("" if okh else f"\n\n⚠️ Its steps weren't written: {mh}"))
+
+            def first() -> None:
+                found = self._merge_root_commands("sync", keep, [other])
+                self._root_commands_ask(found, do) if found else do()
+            self._confirm(f"🔀 Merge sync '{sync_name(other)}' into '{sync_name(keep)}'?", plan, "🔀 Merge", first,
                           variant="warning")
         self.push_screen(FormModal(f"🔀 Merge syncs '{sync_name(a)}' and '{sync_name(b)}'", fields, "Next ›",
                                    "primary"), go)

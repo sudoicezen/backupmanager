@@ -333,6 +333,19 @@ def dest_path_problem(repo: str) -> str | None:
     return f"'{repo}' isn't a full path — use one starting with / (or ~), or a remote like name:folder."
 
 
+def kopia_address_problem(repo: str) -> str | None:
+    """Kopia takes a folder or an rclone remote: user@nas:/folder, ssh://… and restic's sftp:user@nas:… were saved as
+    folders, and every run failed."""
+    r = (repo or "").strip()
+    if not r or os.path.isabs(os.path.expanduser(r)):
+        return None
+    if not re.match(r"(rclone:)?sftp:(//|[^/]*@)", r) and (is_rclone_remote(r) or (
+            r.startswith("rclone:") and is_rclone_remote(r[len("rclone:"):]))):
+        return None
+    return (f"Kopia can't use '{repo}'. Give a full path, or an rclone remote like name:folder. For another computer over SSH: "
+            "add it as an SFTP remote in rclone first, then use that remote's name.")
+
+
 def sources_problem(paths: list[str]) -> str | None:
     if not paths:
         return "Add at least one folder to back up."
@@ -761,6 +774,12 @@ repo_ready() {{
 backup_current() {{
     local NETX=() M
     while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
+    # (Borg leaves out only the repository it writes to: this job's other ones were saved into it, whole, at every run)
+    while IFS= read -r M; do
+        [[ -n "$M" ]] || continue
+        log_line "Left out (this job's own repository): $M"
+        NETX+=(--exclude "pp:$M")
+    done < <(bm_dests_inside "${{SOURCE_DIRS[@]}}")
     # (its name is this second: two runs in the same one — Backup Now right after a timer's on a fast computer — made the second fail)
     if borg list --lock-wait 600 --short --glob-archives "$PREFIX-$(date +%Y-%m-%dT%H:%M)*" "$BORG_REPO" 2>/dev/null | grep -qF -- "$(date +%Y-%m-%dT%H:%M:%S)"; then sleep 1.1; fi
     # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
@@ -814,27 +833,46 @@ def _empty_dir(p: str) -> bool:
         return False
 
 
+def _kopia_connected_to(cfg: Path, repo: str) -> bool | None:
+    """Does this Kopia connection file lead to that repository (its address is written in it)? None: there's none, or it
+    can't be read."""
+    # (~ and // are the same place: taken for another one, the run and the app looked for different connection files)
+    same = lambda p: os.path.normpath(os.path.expanduser(p))  # noqa: E731
+    where = same(repo[len("rclone:"):] if repo.startswith("rclone:") else repo)
+    try:
+        conf = json.loads(cfg.read_text())["storage"]["config"]
+        return where in [same(v) for v in conf.values() if isinstance(v, str) and v]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def kopia_config_path(job: dict, repo: str) -> Path:
     """Kopia keeps one connection file per repository. The main one is named after its repository too: a job whose
     destination changed then has no connection to the old one and connects to the new one (with its password) —
     before, `kopia repository status` found the old connection and every backup, check and restore quietly went on
     to the old repository."""
-    kd = CONFIG_DIR / "kopia"
-    if repo != job.get("repo"):
-        return kd / f"{job['name']}--{slugify(repo, 'repo')}.config"
     import hashlib
-    path = kd / f"{job['name']}--main-{hashlib.sha256(repo.encode()).hexdigest()[:12]}.config"
+    kd = CONFIG_DIR / "kopia"
+    h = hashlib.sha256(repo.encode()).hexdigest()[:12]
+    if repo != job.get("repo"):
+        # (named after the address, cut to 48 letters: two long ones that start the same got ONE connection — the second
+        # place never got a backup, and every run said it did. The first keeps the plain name, the others add the hash)
+        slug = slugify(repo, "repo")
+        plain = kd / f"{job['name']}--{slug}.config"
+        same = [r["repo"] for r in job.get("extra_repos") or [] if r.get("repo") and slugify(r["repo"], "repo") == slug]
+        if (same and same[0] != repo) or _kopia_connected_to(plain, repo) is False:
+            return kd / f"{job['name']}--{slug}-{h}.config"
+        return plain
+    path = kd / f"{job['name']}--main-{h}.config"
     legacy = kd / f"{job['name']}.config"
-    if not path.exists() and legacy.is_file():
-        # (from before: kept under the new name only if it's a connection to this very repository — its path is
-        # written inside it; otherwise left alone, and the job connects afresh)
+    if not path.exists() and _kopia_connected_to(legacy, repo):
+        # (from before: kept under the new name only if it's a connection to this very repository; otherwise left alone,
+        # and the job connects afresh)
         try:
-            where = repo[len("rclone:"):] if repo.startswith("rclone:") else repo
-            if json.dumps(where) in legacy.read_text():   # (the whole quoted path: /x/kopia is not /x/kopia-old)
-                legacy.rename(path)
-                pw = Path(str(legacy) + ".kopia-password")   # (kopia keeps its password next to it)
-                if pw.exists():
-                    pw.rename(Path(str(path) + ".kopia-password"))
+            legacy.rename(path)
+            pw = Path(str(legacy) + ".kopia-password")   # (kopia keeps its password next to it)
+            if pw.exists():
+                pw.rename(Path(str(path) + ".kopia-password"))
         except OSError:
             pass
     return path
@@ -930,7 +968,7 @@ repo_ready() {{
 }}
 
 backup_current() {{
-    local S M R OLD NOW
+    local S M R OLD EVER WAS FIRST FOREIGN NOW
     local -a NETS=()
     mapfile -t NETS < <(net_mount_note; bm_dests_inside "${{SOURCE_DIRS[@]}}")   # (and its own repositories)
     # (Kopia thins old snapshots by itself right after making one: with the folders EMPTY (deleted by mistake?) the
@@ -951,7 +989,13 @@ backup_current() {{
             --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1
         # ignore rules: only the ones this job added are changed (rules you set yourself in kopia stay); one
         # taken out of the job is removed again, so nothing stays left out by mistake
-        OLD="$LOG_DIR/.{slug}.kopia-ignores.$(printf '%s' "$S" | md5sum | cut -c1-12)"
+        # (what was set is noted for each destination: Kopia keeps its rules inside each repository. One note for all of
+        # them made a rule taken out of the job go from the first destination only. EVER, the note from before, is kept as
+        # everything this job ever set: what a destination without a note of its own may still hold)
+        OLD="$LOG_DIR/.{slug}.kopia-ignores.$(printf '%s|%s' "$TARGET_NAME" "$S" | md5sum | cut -c1-12)"
+        EVER="$LOG_DIR/.{slug}.kopia-ignores.$(printf '%s' "$S" | md5sum | cut -c1-12)"
+        FIRST=1; WAS=/dev/null
+        if [[ -f "$OLD" ]]; then WAS="$OLD"; FIRST=0; elif [[ -f "$EVER" ]]; then WAS="$EVER"; fi
         NOW=$(mktemp)
         {{ printf '%s\\n' {" ".join(chr(34) + _bash_dq(ex) + chr(34) for ex in excludes) or "''"}
            # (rules for this one folder: a full path the job leaves out, inside it)
@@ -964,15 +1008,29 @@ backup_current() {{
            done
         }} | sed '/^$/d' | LC_ALL=C sort -u > "$NOW"
         KOK=1
-        if [[ -f "$OLD" ]]; then
+        if [[ "$WAS" != /dev/null ]]; then
             while IFS= read -r R; do kopia policy set "$S" --remove-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
-                < <(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$OLD") "$NOW")
+                < <(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$WAS") "$NOW")
         else
             kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1 || KOK=0   # (first run since .113: all ours)
         fi
         while IFS= read -r R; do kopia policy set "$S" --add-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
+        # (rules that aren't this job's — yours, or ones an earlier version left in this destination — stay, but they're
+        # said: what they leave out isn't in the backup. In the log at every run, in the alert the first time)
+        FOREIGN=$(kopia policy show --json "$S" 2>/dev/null | python3 -I -c 'import json, sys
+try: have = (json.load(sys.stdin).get("files") or {{}}).get("ignore") or []
+except (ValueError, AttributeError): have = []
+ours = set(open(sys.argv[1], encoding="utf-8", errors="surrogateescape").read().split("\\n"))
+print(", ".join(repr(x) for x in have if x not in ours))' "$NOW" 2>/dev/null)
+        if [[ -n "$FOREIGN" ]]; then
+            log_line "NOTE: Kopia also leaves these out of $S on $TARGET_NAME, by rules this job didn't set: $FOREIGN"
+            (( FIRST )) && NOTES+=$'\n'"⚠️ $TARGET_NAME: Kopia also leaves these out of $S, by rules this job doesn't have: $FOREIGN. Yours? Then all is well (this is said once). If not, take each one out: kopia --config-file='$KOPIA_CONFIG_PATH' policy set '$S' --remove-ignore='THE RULE'"
+        fi
         # (remembered only when Kopia took every change — else the next run tries again)
-        if (( KOK )); then mv -f -- "$NOW" "$OLD"; else rm -f -- "$NOW"; fi
+        if (( KOK )); then
+            {{ cat -- "$EVER" "$NOW" 2>/dev/null; :; }} | LC_ALL=C sort -u > "$EVER.new" && mv -f -- "$EVER.new" "$EVER" || rm -f -- "$EVER.new"
+            mv -f -- "$NOW" "$OLD"
+        else rm -f -- "$NOW"; fi
     done
     local KSEG KRC
     KSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
@@ -1004,6 +1062,31 @@ restore_current() {{ kopia snapshot restore "$1" "$2"; }}
 """ + _engine_driver("Kopia", "snapshots")
 
 
+def tar_slash_excludes(excludes: list[str], srcs: list[str], top: str) -> tuple[list[str], list[str]]:
+    """Excludes with a / at the end (node_modules/, as .gitignore has it) as tar takes them: (match anywhere, match from the
+    archive's top). tar matches nothing with that / there, so the folder was in every archive. Just cut off, such a
+    pattern took more than it said: data/ in a job for …/data matched the job's own folder (an empty archive), */ matched
+    everything, .*/ files like .env too."""
+    free, fixed = [], []
+    for ex in excludes:
+        x = ex.rstrip("/")
+        if x == ex or x.startswith("/"):
+            free += [x] if x else []
+            continue
+        if not re.sub(r"[*?/]", "", x) and "*" in x:     # (*/ : every folder there is — nobody's backup should be that)
+            continue
+        tail = "/*" if re.search(r"[*?\[]", x) else ""    # (with a wildcard: what's in such folders, never files of that name)
+        names = [s[len(top):].strip("/").split("/") for s in srcs]
+        if any(fnmatch.fnmatchcase("/".join(n[i:j]), x) for n in names for i in range(len(n)) for j in range(i + 1, len(n) + 1)):
+            inner = re.sub(r"^(\*\*/)+", "", x)
+            for n in names:
+                lit = re.sub(r"([\[\]*?\\])", r"\\\1", "/".join(n))
+                fixed += [f"{lit}/{inner}{tail}", f"{lit}/*/{inner}{tail}"]
+        else:
+            free.append(x + tail)
+    return free, fixed
+
+
 def _tar_script_body(job: dict) -> str:
     slug = job["name"]
     comp = job.get("compression", "zstd")
@@ -1011,16 +1094,16 @@ def _tar_script_body(job: dict) -> str:
     ext, comp_cmd, _ = TAR_COMPRESSION.get(comp, TAR_COMPRESSION["zstd"])
     encrypt = bool(job.get("encrypt"))
     full_ext = f".tar{ext}{'.gpg' if encrypt else ''}"
-    excludes = excl_list(job.get("excludes", ""))
     # (a full path inside a folder it backs up: as tar sees it — from the archive's top, anchored. Given as it was, it
     # matched nothing, and what you left out was in every archive)
     srcs = [os.path.expanduser(s).rstrip("/") for s in job_sources(job)]
     top = os.path.dirname(srcs[0]).rstrip("/") if len(srcs) == 1 else ""
+    excludes, inside = tar_slash_excludes(excl_list(job.get("excludes", "")), srcs, top)
     full = [ex for ex in excludes if any(ex.startswith(s + "/") for s in srcs)]
     flag = lambda x: '--exclude="' + _bash_dq(x) + '"'  # noqa: E731
     exclude_flags = " ".join([flag(ex) for ex in excludes if ex not in full] +
-                             (["--anchored", *(flag(ex[len(top) + 1:].rstrip("/")) for ex in full), "--no-anchored"]
-                              if full else []))
+                             (["--anchored", *(flag(ex[len(top) + 1:].rstrip("/")) for ex in full), *map(flag, inside), "--no-anchored"]
+                              if full or inside else []))
     repos = restic_repos(job)
     dests = [r["repo"] for r in repos]
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in destination keeps its old job's file names
@@ -1186,7 +1269,10 @@ prune_current() {{
         done
         # (only what was really deleted leaves the list — a listing that failed here must never empty it)
         if (( ${{#DEL[@]}} )); then
-            grep -vFxf <(printf '%s\n' "${{DEL[@]}}") "$ML" > "$ML.new" 2>/dev/null; mv -f "$ML.new" "$ML" 2>/dev/null
+            # (grep: 1 = none left, fine; 2 = couldn't write it, a full disk: the old list stays. Swapped for the cut one,
+            # what had fallen off it was never removed again)
+            grep -vFxf <(printf '%s\n' "${{DEL[@]}}") "$ML" > "$ML.new" 2>/dev/null
+            if (( $? < 2 )); then mv -f "$ML.new" "$ML" 2>/dev/null; else rm -f "$ML.new"; log_line "WARNING: couldn't write $ML (is its disk full?) - the old list is kept"; fi
         fi
     fi
     return $BAD
@@ -1197,6 +1283,13 @@ others_fix() {{ :; }}
 made_list() {{   # this computer's own list of the archives it made in this destination (tar names don't say who)
     # (by the archives' name prefix: a renamed job keeps its old prefix — and with it, its list)
     echo "$LOG_DIR/.$PREFIX.made.$(printf '%s' "$DEST" | md5sum | cut -c1-12)"
+}}
+note_made() {{   # note_made NAME → on that list; a full disk: said (an archive that isn't on it is never removed)
+    local ML; ML=$(made_list)
+    {{ [[ ! -s "$ML" || -z "$(tail -c 1 -- "$ML")" ]] || echo >> "$ML"; }} 2>/dev/null   # (a line cut off by a full disk: ended first)
+    {{ echo "$1" >> "$ML"; }} 2>/dev/null && return 0
+    log_line "WARNING: couldn't add $1 to $ML (is its disk full?) - retention won't remove that archive"
+    NOTES+=$'\n'"⚠️ $TARGET_NAME: $1 was made, but couldn't be added to this computer's list of archives (is the disk with $LOG_DIR full?) - it will never be removed automatically: delete it by hand when you no longer need it."
 }}
 list_current() {{ list_archives; }}
 restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -p{tar_extra} -C "$2"; }}
@@ -1243,6 +1336,12 @@ backup_current() {{
         KEPT+=("$X")
     done
     TAR_ARGS=("${{KEPT[@]}}")
+    for X in "${{TAR_ARGS[@]}}"; do
+        if [[ "$X" == --add-file= ]]; then     # (/ itself has no name for tar: the archive was empty, and "made")
+            log_line "ERROR: a tar job can't back up / itself - choose the folders in it (/etc, /home, ...) in the job's settings"
+            return 1
+        fi
+    done
     umask 077   # (archives hold copies of private files — ~/.ssh, .env: readable by you only, like restic's and borg's)
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
@@ -1263,11 +1362,11 @@ backup_current() {{
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
-            cp -- "$BUILT_TARGET" "$TARGET.partial" && bm_flush "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
+            cp -- "$BUILT_TARGET" "$TARGET.partial" && bm_flush "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ note_made "$NAME"; BACKUP_NOTE="copied $NAME"; return 0; }}
         elif command -v rclone >/dev/null 2>&1; then
             # (--timeout: how long the server may take to answer after the upload — one archive holds everything)
             rclone copyto --timeout=30m "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
-                rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
+                rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ note_made "$NAME"; BACKUP_NOTE="copied $NAME"; return 0; }}
         fi
         log_line "Copying failed — making the archive for $DEST from the folders instead."
     fi
@@ -1284,15 +1383,15 @@ backup_current() {{
         RCS=("${{PIPESTATUS[@]}}")
     fi
     # (a folder itself that tar couldn't find: with --ignore-failed-read that's an empty archive and "fine")
-    local GONE="" A
+    local GONE="" NOTHERE=0 A
     for A in "${{TAR_ARGS[@]}}"; do
-        [[ "$A" == --add-file=* ]] && grep -qF -- "tar: ${{A#--add-file=}}: Warning: Cannot stat" "$TAR_ERR" && GONE="${{A#--add-file=}}"
+        [[ "$A" == --add-file=* ]] && grep -qF -- "tar: ${{A#--add-file=}}: Warning: Cannot stat" "$TAR_ERR" && {{ GONE="${{A#--add-file=}}"; NOTHERE=1; }}
     done
     cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"   # (unreadable files: named after the run, like restic / borg)
     TAR_RC=${{RCS[0]}}
     PIPE_FAIL=0
     for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
-    if [[ -n "$GONE" ]]; then
+    if (( NOTHERE )); then
         log_line "ERROR: $TAR_BASE/$GONE couldn't be opened - no archive kept"
         if is_remote; then rclone deletefile "$TARGET.partial" >/dev/null 2>&1; else rm -f -- "$TARGET.partial"; fi
         return 1
@@ -1321,7 +1420,7 @@ backup_current() {{
         mv -- "$TARGET.partial" "$TARGET" 2>>"$RUN_LOG" || {{ log_line "ERROR: couldn't rename $TARGET.partial"; rm -f -- "$TARGET.partial"; return 1; }}
     fi
     [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
-    echo "$NAME" >> "$(made_list)"   # (one this computer made: the only kind its retention removes)
+    note_made "$NAME"   # (one this computer made: the only kind its retention removes)
     BACKUP_NOTE="created $NAME"
     (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE ⚠️ (some files changed while archiving)"
     return 0
@@ -1468,8 +1567,18 @@ def _last_line(text: str) -> str:
     return lines[-1][:200] if lines else "unknown error"
 
 
-def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool = False) -> tuple[str, str]:
-    """Look at a backup location before a job is saved.
+def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool = False, prefix: str = "") -> tuple[str, str]:
+    """Look at a backup location before a job is saved (_probe_repository says what comes back). One you may not read
+    is an answer too ("error"): it ended the app, and the password was in what that printed."""
+    try:
+        return _probe_repository(kind, repo, password, encrypt, prefix)
+    except OSError as e:
+        return "error", f"You can't read {e.filename or repo} ({e.strerror or type(e).__name__})"
+
+
+def _probe_repository(kind: str, repo: str, password: str | None, encrypt: bool, prefix: str) -> tuple[str, str]:
+    """`prefix`: what this job's archives are called (tar) — several jobs may keep theirs in one folder, each with a
+    password of its own, so only this job's are tried.
 
     Returns (state, detail) where state is one of:
       ok       repository exists and the password unlocks it
@@ -1530,7 +1639,9 @@ def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool =
         if repo.startswith("rclone:"):
             args = ["rclone", f"--remote-path={repo[len('rclone:'):]}"]
         else:
-            if not Path(os.path.expanduser(repo)).exists():
+            try:     # (os.stat, not exists(): that says "no" for a folder you may not look into)
+                os.stat(os.path.expanduser(repo))
+            except FileNotFoundError:
                 return "missing", ""
             args = ["filesystem", f"--path={os.path.expanduser(repo)}"]
         with tempfile.TemporaryDirectory(prefix="backupmanager-kopia-probe-") as td:
@@ -1562,16 +1673,25 @@ def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool =
                 return ("missing", "") if "not found" in low else ("error", _last_line(out))
             names = out.splitlines()
         else:
-            d = Path(os.path.expanduser(repo))
-            names = [p.name for p in d.iterdir()] if d.is_dir() else []
+            try:
+                names = os.listdir(os.path.expanduser(repo))
+            except FileNotFoundError:
+                names = []
         encrypted = sorted(n.strip() for n in names if re.search(r"\.tar(\.[a-z0-9]+)?\.gpg$", n.strip()))
-        if not encrypted:
-            return "missing", ""
+        others, check = [], ""
+        if prefix:
+            mine = re.compile(re.escape(prefix) + r"-\d{4}-\d\d-\d\d_")
+            others = [n for n in encrypted if not mine.match(n)]
+            encrypted = [n for n in encrypted if mine.match(n)]
+            check = next((n.strip() for n in names if n.strip() == f"{prefix}.pwcheck.gpg"), "")     # (what its runs go by)
+        if not encrypted and not check:
+            return "missing", (f"there are {len(others)} encrypted archive(s) there, but none named {prefix}-… "
+                               f"(the newest one: {others[-1]})" if others else "")
         if not tested:
             return "exists", f"{len(encrypted)} encrypted archive(s)"
         if not shutil.which("gpg"):
             return "skipped", "gpg is not installed, so the password couldn't be tested"
-        newest = encrypted[-1]
+        newest = check or encrypted[-1]
         if is_rclone_remote(repo):
             try:
                 head = subprocess.run(["rclone", "cat", "--head", "65536", join_location(repo, newest)],
@@ -1581,6 +1701,8 @@ def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool =
         else:
             with open(Path(os.path.expanduser(repo)) / newest, "rb") as fh:
                 head = fh.read(65536)
+        if not head:
+            return "error", f"couldn't read {newest} there"
         with tempfile.NamedTemporaryFile("w", delete=False) as pf:
             pf.write(pw)
             pass_path = pf.name

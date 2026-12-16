@@ -464,6 +464,8 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
     """Restore N random files from the newest backup in every destination into a temporary folder and compare each
     with the live file. Exit 0 = everything restored everywhere (and matched where the live file hasn't changed)."""
     state = load_state()
+    write = log
+    log = lambda s: write(s.encode("utf-8", "backslashreplace").decode())  # noqa: E731  (a name that isn't UTF-8 ended the drill, unsaid)
     job, ctxs = _drill_ctxs(state, kind, name)
     if not job:
         log(f"No {kind} job called {name}.")
@@ -476,25 +478,40 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
         log("=== RESULT: 0 identical, 0 changed since the backup, 1 failed ===")
         return 1
     tot_ok = tot_changed = tot_bad = 0
-    summary, failed = [], []
+    summary, failed, untested = [], [], []
     for i, ctx in enumerate(ctxs, 1):
         if len(ctxs) > 1:
             log(f"\n--- destination {i}/{len(ctxs)}: {ctx['repo']}")
-        ok, changed, bad = _drill_one(ctx, n_files, max_mb, log)
+        try:
+            ok, changed, bad = _drill_one(ctx, n_files, max_mb, log)
+        except Exception as e:  # noqa: BLE001  (a listing that took too long ended the whole drill: no result, no alert)
+            ctx["why"] = (f"a step took over {int(e.timeout / 60)} minutes, so it couldn't be tested"
+                          if isinstance(e, subprocess.TimeoutExpired) else f"the drill stopped: {type(e).__name__}")
+            log(f"❌ {ctx['why']} ({str(e)[-200:]})")
+            ok, changed, bad = 0, 0, 1
         tot_ok, tot_changed, tot_bad = tot_ok + ok, tot_changed + changed, tot_bad + bad
         line = f"{'❌' if bad else '✅'} {ctx['repo']}: {ok} identical, {changed} changed since the backup, {bad} failed"
+        if not ok + changed + bad:      # (nothing tested isn't a test that passed, and no damaged backup either)
+            why = ctx.get("why") or "nothing could be tested"
+            line = f"⚠️ {ctx['repo']}: not tested — {why}"
+            untested.append(f"{ctx['repo']} ({why})")
         summary.append(line)
         if bad:
             failed.append(ctx["repo"] + (f" ({ctx['why']})" if ctx.get("why") else ""))
     if len(ctxs) > 1:
         log("\n" + "\n".join(summary))
-    log(f"=== RESULT: {tot_ok} identical, {tot_changed} changed since the backup, {tot_bad} failed ===")
-    if tot_bad and job.get("alert") != "off":    # (where this job's alerts go — its channel, its services)
-        send_notifications(state, f"❌ Restore drill failed — {title} on {socket.gethostname()}",
-                           "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.",
+    none = not tot_ok + tot_changed + tot_bad
+    log("=== RESULT: not tested: " + "; ".join(untested) + " ===" if none else
+        f"=== RESULT: {tot_ok} identical, {tot_changed} changed since the backup, {tot_bad} failed ===")
+    if failed or untested:
+        text = ". ".join((["Couldn't restore correctly from: " + ", ".join(failed)] if failed else []) +
+                         (["Not tested: " + ", ".join(untested)] if untested else []))
+    if (failed or untested) and job.get("alert") != "off":    # (where this job's alerts go — its channel, its services)
+        send_notifications(state, (f"❌ Restore drill failed — {title}" if failed else f"⚠️ Restore drill couldn't test — {title}") +
+                           f" on {socket.gethostname()}", text + ". See the drill log.", color=None if failed else 15105570,
                            source="Restore drill", detail=f"{name} on {socket.gethostname()}",
                            webhook=job_webhook(state, job), extras=job_extras(state, job))
-    return 1 if tot_bad else 0
+    return 1 if tot_bad or none else 0
 
 
 REPO_BUSY_RE = re.compile(r"already locked|Failed to create/acquire the lock", re.I)
@@ -532,9 +549,32 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
                     c = json.loads(Path(cfg).read_text())
                     c.setdefault("caching", {})["cacheDirectory"] = os.path.join(kd, "cache")
                     Path(kd, "c.config").write_text(json.dumps(c))
+                    was = ctx
                     ctx = {**ctx, "fresh": True, "envd": {**ctx["envd"], "KOPIA_CONFIG_PATH": os.path.join(kd, "c.config")}}
-                    return _drill_files(ctx, snap, n_files, max_mb, log)
+                    res = _drill_files(ctx, snap, n_files, max_mb, log)
+                    was.update({"why": ctx["why"]} if ctx.get("why") else {})
+                    return res
     return _drill_files(ctx, snap, n_files, max_mb, log)
+
+
+def _drill_no_room(td: str, size: int, out: str = "") -> bool:
+    """The test folder's disk is too small for this file (or just filled up): says nothing about the backup."""
+    if re.search(r"no space left on device|disk quota exceeded", out or "", re.I):
+        return True
+    try:
+        return shutil.disk_usage(td).free < size + size // 20 + 2**18
+    except OSError:
+        return False
+
+
+def _drill_tidy(tgt: str) -> None:
+    """A restored file goes as soon as it's compared: twenty big ones filled a small /tmp, and the rest "failed"."""
+    for d, ds, _f in os.walk(tgt):      # (restored folders may be read-only)
+        for x in ds:
+            if not os.path.islink(os.path.join(d, x)):
+                with contextlib.suppress(OSError):
+                    os.chmod(os.path.join(d, x), 0o700)
+    shutil.rmtree(tgt, ignore_errors=True)
 
 
 def _drill_files(ctx: dict, snap: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int]:
@@ -543,20 +583,30 @@ def _drill_files(ctx: dict, snap: dict, n_files: int, max_mb: int, log) -> tuple
     files: list[dict] = []
     if ctx["kind"] == "restic":
         rc, out = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", snap["id"]), timeout=3600)
-        every = [n for n in restic_json_lines(out) if n.get("type") == "file" and int(n.get("size") or 0) > 0]
-        files = [n for n in every if int(n["size"]) <= max_mb * 2**20 and "\ufffd" not in n.get("path", "")]
+        every = [n for n in restic_json_lines(out) if n.get("type") == "file" and int(n.get("size") or 0) > 0 and
+                 "\ufffd" not in n.get("path", "")]
+        files = [n for n in every if int(n["size"]) <= max_mb * 2**20]
         if not files and every:      # (a folder of films: one that's bigger than the limit is better than a false alarm)
             files = sorted(every, key=lambda n: int(n["size"]))[:1]
     else:
         roots = snap.get("paths") or ["/"]
         tries = 0
         seen = set()
+        big: dict | None = None      # (only files over the limit: the smallest of them, as restic has it)
+        odd = False
+        # (Borg lists a name that isn't UTF-8 with ? in it, and can't be asked for it: a false alarm)
+        nameable = lambda p: ctx["kind"] != "borg" or not re.search("[?\ufffd\udc80-\udcff]", p) or os.path.lexists(_drill_live_path(ctx, p))  # noqa: E731
         while len(files) < n_files * 3 and tries < n_files * 12:
             tries += 1
             cur = random.choice(roots)
             for _depth in range(12):
                 kids, _e = snap_ls(ctx, snap, cur)
-                fs = [k for k in kids if k.get("type") == "file" and 0 < int(k.get("size") or 0) <= max_mb * 2**20]
+                fs = [k for k in kids if k.get("type") == "file" and int(k.get("size") or 0) > 0]
+                if any(not nameable(k["path"]) for k in fs):
+                    fs, odd = [k for k in fs if nameable(k["path"])], True
+                big = min([k for k in fs if int(k["size"]) > max_mb * 2**20] + ([big] if big else []),
+                          key=lambda k: int(k["size"]), default=None)
+                fs = [k for k in fs if int(k["size"]) <= max_mb * 2**20]
                 ds = [k for k in kids if k.get("type") == "dir"]
                 if fs and (not ds or random.random() < 0.5):
                     f = random.choice(fs)
@@ -567,6 +617,12 @@ def _drill_files(ctx: dict, snap: dict, n_files: int, max_mb: int, log) -> tuple
                 if not ds:
                     break
                 cur = random.choice(ds)["path"]
+        if not files and big:
+            files = [big]
+        if not files and odd:
+            ctx["why"] = "only files whose names aren't UTF-8 were found, and Borg can't restore those one by one"
+            log(f"⚠️ Not tested: {ctx['why']}.")
+            return 0, 0, 0
     if not files:
         log("❌ No files to test in the newest backup.")
         return 0, 0, 1
@@ -579,12 +635,18 @@ def _drill_files(ctx: dict, snap: dict, n_files: int, max_mb: int, log) -> tuple
         # root's drills use root's own drill script, made when the plan is saved)
         log("❌ This drill needs root — run it from the plan's own drill (🧪 on the Backrest page), not as your user.")
         return 0, 0, 1
-    ok = changed = bad = 0
+    ok = changed = bad = no_room = 0
     with tempfile.TemporaryDirectory(prefix="bm-drill-") as td:
         os.chmod(td, 0o755 if sudo else 0o700)
-        for f in pick:
-            p = f["path"]
-            tgt = os.path.join(td, f"f{ok + changed + bad}")
+        for n, f in enumerate(pick):
+            p, size = f["path"], int(f.get("size") or 0)
+            if n:
+                _drill_tidy(os.path.join(td, f"f{n - 1}"))
+            if _drill_no_room(td, size):
+                no_room += 1
+                log(f"  ⏭ {p} — not tested: not enough free room in {os.path.dirname(td)} ({_format_bytes(float(size))} needed)")
+                continue
+            tgt = os.path.join(td, f"f{n}")
             os.makedirs(tgt, exist_ok=True)
             if ctx["kind"] == "restic":
                 rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", restic_literal(p),
@@ -600,6 +662,10 @@ def _drill_files(ctx: dict, snap: dict, n_files: int, max_mb: int, log) -> tuple
             restored = os.path.join(tgt, p.lstrip("/")) if ctx["kind"] != "tar" else \
                 os.path.join(tgt, tar_snap_base(ctx, snap["id"]).lstrip("/"), os.path.relpath(p, tar_snap_base(ctx, snap["id"])))
             h_rest = _sha256_file(restored, sudo)
+            if rc != 0 and _drill_no_room(td, 0, out):
+                no_room += 1
+                log(f"  ⏭ {p} — not tested: {os.path.dirname(td)} filled up")
+                continue
             if rc != 0 or h_rest is None:
                 bad += 1
                 log(f"  ❌ couldn't restore {p}: {(out or '').strip()[-160:]}")
@@ -623,6 +689,8 @@ def _drill_files(ctx: dict, snap: dict, n_files: int, max_mb: int, log) -> tuple
                     log(f"  ❌ {p} — restored copy differs from the unchanged live file!")
         if sudo:
             subprocess.run(["sudo", "-n", "rm", "-rf", td], capture_output=True)
+    if no_room and not ok + changed + bad:
+        ctx["why"] = f"not enough free room in {os.path.dirname(td)} for a file to test"
     return ok, changed, bad
 
 
@@ -637,6 +705,7 @@ BR_DRILL_PY = r'''#!/usr/bin/env python3
 # backupmanager, and it never touches anything of your user's (an alert goes into the outbox for you to send on).
 import datetime, hashlib, json, os, random, re, shutil, socket, stat, subprocess, sys, tempfile, time
 CFG = json.loads(@@CFG@@)
+COULDNT = "⚠️ Restore drill couldn't test"
 
 
 def log(s):
@@ -686,6 +755,16 @@ def live_path(maps, p):
     return p
 
 
+def no_room(td, size, out=""):
+    # (the test folder's disk is too small for this file, or just filled up: says nothing about the backup)
+    if re.search("no space left on device|disk quota exceeded", out or "", re.I):
+        return True
+    try:
+        return shutil.disk_usage(td).free < size + size // 20 + 2 ** 18
+    except OSError:
+        return False
+
+
 def one(d):
     cmd = d["cmd"]
     for n in range(31):   # (in use — a check or a clean-up holds it: waited for, half an hour at most; not a failed restore)
@@ -730,16 +809,26 @@ def one(d):
         snap_time = datetime.datetime.fromisoformat(m.group(1) + z).timestamp()
     except (ValueError, AttributeError):
         snap_time = 0.0
-    ok = changed = bad = 0
+    ok = changed = bad = full = 0
     td = tempfile.mkdtemp(prefix="bm-drill-")
     try:
-        for f in pick:
-            p = f["path"]
-            tgt = os.path.join(td, f"f{ok + changed + bad}")
+        for n, f in enumerate(pick):
+            p, size = f["path"], int(f.get("size") or 0)
+            if n:      # (a restored file goes as soon as it's compared: twenty big ones filled a small /tmp, and the rest "failed")
+                shutil.rmtree(os.path.join(td, f"f{n - 1}"), ignore_errors=True)
+            if no_room(td, size):
+                full += 1
+                log(f"  ⏭ {p} — not tested: not enough free room in {os.path.dirname(td)} ({size // 2 ** 20 + 1} MB needed)")
+                continue
+            tgt = os.path.join(td, f"f{n}")
             os.makedirs(tgt, exist_ok=True)
             lit = re.sub(r"([\[\]*?\\])", r"\\\1", p)   # a real name for --include: [ ] * ? \ match themselves
             rc, out = run(cmd + ["restore", snap["id"], "--target", tgt, "--include", lit, *restic_selinux_skip()], 1800)
             h_rest = sha(os.path.join(tgt, p.lstrip("/")))
+            if rc != 0 and no_room(td, 0, out):
+                full += 1
+                log(f"  ⏭ {p} — not tested: {os.path.dirname(td)} filled up")
+                continue
             if rc != 0 or h_rest is None:
                 bad += 1
                 log(f"  ❌ couldn't restore {p}: {(out or '').strip()[-160:]}")
@@ -762,17 +851,21 @@ def one(d):
                 log(f"  ❌ {p} — restored copy differs from the unchanged live file!")
     finally:
         shutil.rmtree(td, ignore_errors=True)
+    if full and not ok + changed + bad:
+        d["why"] = f"not enough free room in {os.path.dirname(td)} for a file to test"
     return ok, changed, bad
 
 
-def alert(failed, fine=False):
+def alert(failed, untested, fine=False):
     """A note in the 📮 outbox (root-owned, readable by your group only): your backupmanager sends it on as you."""
     o = CFG["outbox"]
     if not os.path.isdir(o["dir"]) or os.path.islink(o["dir"]):
         return
     host = socket.gethostname()
-    note = {"title": f"❌ Restore drill failed — {CFG['title']} on {host}", "color": "15158332",
-            "detail": "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.",
+    note = {"title": f"{'❌ Restore drill failed' if failed else COULDNT} — {CFG['title']} on {host}",
+            "color": "15158332" if failed else "15105570",
+            "detail": ". ".join((["Couldn't restore correctly from: " + ", ".join(failed)] if failed else []) +
+                                (["Not tested: " + ", ".join(untested)] if untested else [])) + ". See the drill log.",
             "checkin": "", "kind": "drill", "job": CFG["name"], "source": "Restore drill", "time": str(int(time.time()))}
     if fine:      # (says nothing; the repeat rule starts over: "alert once" never reported a later failure)
         note.update(title="", color="", detail="", checkin="fine")
@@ -796,21 +889,31 @@ def main():
         log("=== RESULT: 0 identical, 0 changed since the backup, 1 failed ===")
         return 1
     tot = [0, 0, 0]
-    summary, failed = [], []
+    summary, failed, untested = [], [], []
     for i, d in enumerate(dests, 1):
         if len(dests) > 1:
             log(f"\n--- destination {i}/{len(dests)}: {d['show']}")
-        res = one(d)
+        try:
+            res = one(d)
+        except Exception as e:     # (the result and the alert still go out, and the next destination is tried)
+            d["why"] = f"the drill stopped: {type(e).__name__}"
+            log(f"❌ {d['why']} ({ascii(str(e))[-200:]})")
+            res = 0, 0, 1
         tot = [a + b for a, b in zip(tot, res)]
+        if not any(res):      # (nothing tested isn't a test that passed, and no damaged backup either)
+            untested.append(f"{d['show']} ({d.get('why') or 'nothing could be tested'})")
+            summary.append(f"⚠️ {d['show']}: not tested — {d.get('why') or 'nothing could be tested'}")
+            continue
         summary.append(f"{'❌' if res[2] else '✅'} {d['show']}: {res[0]} identical, {res[1]} changed since the "
                        f"backup, {res[2]} failed")
         if res[2]:
             failed.append(d["show"] + (f" ({d['why']})" if d.get("why") else ""))
     if len(dests) > 1:
         log("\n" + "\n".join(summary))
-    log(f"=== RESULT: {tot[0]} identical, {tot[1]} changed since the backup, {tot[2]} failed ===")
-    alert(failed, fine=not tot[2])
-    return 1 if tot[2] else 0
+    log(f"=== RESULT: {tot[0]} identical, {tot[1]} changed since the backup, {tot[2]} failed ===" if any(tot) else
+        "=== RESULT: not tested: " + "; ".join(untested) + " ===")
+    alert(failed, untested, fine=not failed and not untested)
+    return 1 if tot[2] or not any(tot) else 0
 
 
 sys.exit(main())
@@ -912,7 +1015,7 @@ def last_drill_result(kind: str, job: dict) -> str:
     m = re.search(r"RESULT: (\d+) identical, (\d+) changed since the backup, (\d+) failed", t)
     when = time.strftime("%m-%d", time.localtime(logs[-1].stat().st_mtime))
     if not m:
-        return f"drill {when}: unfinished"
+        return f"drill {when}: " + ("⚠️ not tested" if "=== RESULT: not tested" in t else "unfinished")
     return (f"drill {when}: ✅ {int(m.group(1)) + int(m.group(2))} restored" if m.group(3) == "0"
             else f"drill {when}: ❌ {m.group(3)} failed")
 

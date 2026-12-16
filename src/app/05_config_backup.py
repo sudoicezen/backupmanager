@@ -1474,6 +1474,8 @@
                 return "That's already one of this job's destinations."
             if dest_path_problem(repo):
                 return dest_path_problem(repo)
+            if kind == "kopia" and kopia_address_problem(repo):
+                return kopia_address_problem(repo)
             if kind == "borg" and (is_rclone_remote(repo) or repo.startswith("rclone:")):
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")
@@ -1491,6 +1493,11 @@
                 return
             prefix = "" if kind == "restic" else f"{kind}-"
             secret_name = f"{prefix}{job['name']}--{slugify(repo, 'dest')}"
+            # (never the file another of its places uses: two long addresses that start the same got one, and a password
+            # typed for the second locked the job out of the first)
+            used = {os.path.expanduser(r.get("password_file") or "") for r in restic_repos(job)}
+            if str(RESTIC_SECRETS_DIR / f"{secret_name}.pass") in used:
+                secret_name += "-" + hashlib.sha256(repo.encode()).hexdigest()[:12]
 
             def save(mark_import: bool, force_new: bool) -> None:
                 imported = False if force_new else (mark_import or bool(v.get("import")))

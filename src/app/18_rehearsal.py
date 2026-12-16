@@ -156,7 +156,9 @@
                 problems.append(f"ℹ️ {src['label']}: a Backrest plan can't be restored from scratch inside the VM yet - its files are "
                                 "restored on this computer and copied in instead.")
             items = dr_plan_items(entries, src["paths"], skip, threshold,
-                                  {os.path.dirname(dr_unmap(st["file"], maps)) for st in plan["stacks"]})
+                                  {os.path.dirname(dr_unmap(st["file"], maps)) for st in plan["stacks"]},
+                                  # (with a newer restic the names go in a list, not on a command line)
+                                  20000 if ctx["kind"] == "restic" and restic_version() >= (0, 17, 0) else 2000)
             for it in items:
                 it.update(src=si, target=dr_target(it["path"], maps), overlay=True)
                 if plan["mode"] == "full" and it["action"] == "share":
@@ -313,15 +315,28 @@
             except OSError as e:
                 self._result("🚑 Recovery rehearsal", False, f"Couldn't write {d}: {e.strerror or e}")
                 return
-            rs = [x for x in self.state.get("rehearsals") or [] if x.get("dir") != str(d)]
+            rs, olds = [], []
+            for x in self.state.get("rehearsals") or []:
+                (olds if os.path.realpath(x.get("dir", "")) == os.path.realpath(d) else rs).append(x)
             rec = {"name": plan["name"], "dir": str(d), "from": [s["label"] for s in plan["sources"]],
                    "created": time.time()}
+            # (its monthly run goes on with the new plan, and the page says so — the last result doesn't: this plan isn't
+            # proven yet. The timer is looked at too: a version before this one forgot it here while it kept running)
+            said = ""
+            if any(x.get("monthly") for x in olds) or \
+                    (SYSTEMD_USER_DIR / f"{dr_timer_unit(dr_slug(plan['name']))}.timer").exists():
+                if plan["mode"] == "scratch":
+                    install_dr_timer(rec, False)
+                    said = " Its monthly run is turned off: a from-scratch rehearsal needs you."
+                else:
+                    rec["monthly"] = True
+                    said = " It still runs every month."
             rs.append(rec)
             self.state["rehearsals"] = rs
             save_state(self.state)
             log_activity("Rehearsal", f"Recovery rehearsal planned: {plan['name']} ({d})")
             self._dr_show()
-            self._menu_fns(f"🚑 {plan['name']} is planned — its scripts are in {d}", [
+            self._menu_fns(f"🚑 {plan['name']} is planned — its scripts are in {d}.{said}", [
                 ("▶ Run it now (builds the VM, restores, starts, checks — asks for sudo)", lambda: self._dr_run(rec)),
                 ("📖 What it will do", lambda: self._show_text("🚑 " + plan["name"], (d / "README.md").read_text())),
                 ("Later", lambda: None)])
@@ -415,12 +430,24 @@
         r = r or self._dr_pick()
         if not r:
             return
+        if not (Path(r["dir"]) / "rehearse.sh").is_file():
+            self._result("🧹 End the rehearsal", False, self._dr_left_text(r) + "\n\nTo take it off the list: 🗑 Remove this rehearsal.")
+            return
         self._confirm(f"🧹 End the rehearsal '{r['name']}'?",
                       "Removes the rehearsal VM and its disk, closes the read-only views of your backups and deletes the "
                       "restored copies on this computer (they hold copies of your passwords). Your backups, your real "
                       "folders and the plan stay — run it again any time.", "🧹 End it",
                       lambda: (self._run_terminal_steps([lab_cmd(["bash", str(Path(r["dir"]) / "rehearse.sh"), "down"])]),
                                self._dr_show()), variant="warning")
+
+    def _dr_left_text(self, r: dict) -> str:
+        """A rehearsal whose scripts were deleted by hand can't be ended from here: what may still be there, by name."""
+        n = "bmdr-" + dr_slug(r.get("name", ""))
+        return (f"Its scripts are gone ({r['dir']}/rehearse.sh), so it can't be ended from here. If it was running, these may "
+                f"still be there — they hold copies of your data and passwords:\n\n  • the virtual machine {n} (virsh -c "
+                f"qemu:///system list --all)\n  • its disks: files or ZFS volumes named {n} and {n}-data, where you chose to put "
+                f"them\n  • the restored files in /var/tmp/{n}. First look for views of your backups still open in it (findmnt | grep "
+                f"{n}) and close those (sudo umount <path>), then delete it")
 
     def _dr_row_menu(self) -> list:
         r = self._table_row("dr-table", getattr(self, "dr_items", []))
@@ -456,18 +483,30 @@
             else:
                 apply()
 
-        def remove() -> None:
-            ok = self._run_terminal_steps([lab_cmd(["bash", str(Path(r["dir"]) / "rehearse.sh"), "down"])])
-            install_dr_timer(r, False)
-            if not ok:   # (something's left — restored files, a disk: the folder and record stay to end it again)
-                self._result("🧹 Remove the rehearsal", False, "Not everything could be removed (see the terminal "
-                             "output). The rehearsal stays listed — choose 🧹 End it / Remove again once it can be.")
-                self._dr_show()
-                return
-            shutil.rmtree(r["dir"], ignore_errors=True)
+        def forget() -> None:
+            if (Path(r["dir"]) / "rehearse.sh").is_file():      # (else: not a rehearsal's folder any more — left alone)
+                shutil.rmtree(r["dir"], ignore_errors=True)
             self.state["rehearsals"] = [x for x in self.state.get("rehearsals") or [] if x is not r]
             save_state(self.state)
             self._dr_show()
+
+        def remove() -> None:
+            if not (Path(r["dir"]) / "rehearse.sh").is_file():      # (deleted by hand: nothing here can end it any more)
+                self._confirm(f"🗑 Take '{r['name']}' off the list?", self._dr_left_text(r) + ".\n\nTaking it off the list turns its "
+                              "monthly run off and deletes nothing else.", "Take it off",
+                              lambda: (install_dr_timer(r, False), forget()), variant="warning")
+                return
+            ok = self._run_terminal_steps([lab_cmd(["bash", str(Path(r["dir"]) / "rehearse.sh"), "down"])])
+            was = r.pop("monthly", False)
+            install_dr_timer(r, False)
+            save_state(self.state)
+            if not ok:   # (something's left — restored files, a disk: the folder and record stay to end it again)
+                self._result("🧹 Remove the rehearsal", False, "Not everything could be removed (see the terminal "
+                             "output). The rehearsal stays listed — choose 🧹 End it / Remove again once it can be." +
+                             (" Its monthly run is turned off." if was else ""))
+                self._dr_show()
+                return
+            forget()
         return [("▶ Run it now", lambda: self._dr_run(r)), ("📄 The last recovery report", lambda: self._dr_report(r)),
                 ("🖥 Log in to the VM", lambda: self._dr_ssh(r)),
                 ("🧹 End it (remove the VM and the restored files)", lambda: self._dr_down(r)),

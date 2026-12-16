@@ -215,23 +215,48 @@ BMPRUNE
         done
     fi
 }
-bm_kept_low_space() {   # bm_kept_low_space FOLDER → true when its disk has less than 10% free (then nothing is kept,
-    # and what was kept before today is cleared: kept copies must never be what fills a disk). Remotes: not known here.
-    local P="$1" U
-    while [[ -n "$P" && ! -e "$P" ]]; do P=$(dirname -- "$P"); done
-    [[ "$P" == /* ]] || return 1
-    # (asked for by name: a device called "//nas/My Share" moved the columns, its disk read as full, and every kept copy went)
-    U=$(df --output=pcent -- "$P" 2>/dev/null | tail -n 1 | tr -dc 0-9)
-    [[ "$U" =~ ^[0-9]+$ ]] && (( U >= 90 ))
+KEEP_LOW="@@KEEP_LOW@@"   # room: oldest go first, the last 7 days stay (less than 10% AND less than 50 GB free) | clear: all at once (less than 10%) | never
+bm_kept_low_space() {   # bm_kept_low_space FOLDER [user@host] → true when its disk is getting full. Cloud remotes: not known here.
+    local P="$1" U A Q
+    [[ "$KEEP_LOW" == never ]] && return 1
+    if [[ -n "${2:-}" ]]; then      # (rsync over SSH: asked there. No answer: not low, nothing is cleared for that)
+        Q=$(printf '%s' "$P" | sed "s/'/'\\\\''/g")
+        read -r _ _ A U < <(ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q'" 2>/dev/null <<'BMDF' | grep -oE '[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+%' | tail -n 1
+p=$1; while [ -n "$p" ] && [ ! -e "$p" ]; do case "$p" in */*) p=${p%/*} ;; *) p=. ;; esac; done
+df -Pk -- "${p:-/}"
+BMDF
+)
+        [[ "$A" =~ ^[0-9]+$ ]] && A=$((A * 1024))
+    else
+        while [[ -n "$P" && ! -e "$P" ]]; do P=$(dirname -- "$P"); done
+        [[ "$P" == /* ]] || return 1
+        # (asked for by name: a device called "//nas/My Share" moved the columns, its disk read as full, and every kept copy went)
+        read -r A U < <(df -B1 --output=avail,pcent -- "$P" 2>/dev/null | tail -n 1)
+    fi
+    U="${U//[^0-9]/}"
+    [[ "$U" =~ ^[0-9]+$ && "$A" =~ ^[0-9]+$ ]] && (( U >= 90 )) || return 1
+    [[ "$KEEP_LOW" == clear ]] || (( A < 53687091200 ))     # (10% of a big disk is still plenty)
+}
+bm_kept_make_room() {   # bm_kept_make_room FOLDER [user@host] — the oldest day goes first, until there's room; the last 7 days stay
+    local d FIRST=""
+    for (( d = ${KEEP_DAYS:-14} - 1; d >= 7; d-- )); do
+        bm_kept_low_space "$1" "${2:-}" || break
+        FIRST=$d; KEEP_DAYS=$d bm_kept_prune "$1" "${2:-}"
+    done
+    [[ -n "$FIRST" ]] && log_msg "Note: the disk of ${2:+$2:}$1 is getting full - kept copies older than $FIRST days were cleared early (the last 7 days always stay)"
+    return 0
 }
 bm_kept_tidy() {   # bm_kept_tidy FOLDER [user@host] — at the start of a one-way / copy run, whether it goes on or is
-    # held: what's past its days goes, and on a disk with less than 10% free everything before today (KI3, KI4)
+    # held: what's past its days goes; on a disk that's getting full, as the job says (KEEP_LOW)
     [[ -n "${1:-}" ]] || return 0
-    if [[ "$1" == /* ]] && bm_kept_low_space "$1"; then KEEP_DAYS=0 bm_kept_prune "$1"; else bm_kept_prune "$1" "${2:-}"; fi
+    [[ "$1" == /* || -n "${2:-}" ]] || { bm_kept_prune "$1"; return; }
+    if [[ "$KEEP_LOW" == clear ]] && bm_kept_low_space "$1" "${2:-}"; then KEEP_DAYS=0 bm_kept_prune "$1" "${2:-}"
+    else bm_kept_prune "$1" "${2:-}"; [[ "$KEEP_LOW" == room ]] && bm_kept_make_room "$1" "${2:-}"; fi
+    return 0
 }
 bm_keep_setup() {   # sets KEEPM (rclone's --backup-dir), KDM (this run's folder) and KROOT (where kept folders are)
     KEEPM=(); KROOT=$(bm_kept_root "$DEST"); KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)")
-    if [[ -n "$KDM" ]] && bm_kept_low_space "$KDM"; then
+    if [[ -n "$KDM" && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KDM"; then
         log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
         KDM=""; KEEP_DAYS=0 bm_kept_prune "$KROOT"
     fi
@@ -268,6 +293,9 @@ SETTLE_SECONDS=@@SETTLE@@
 MAX_WAIT_SECONDS=@@MAXWAIT@@
 BISYNC_POLL_SECONDS=@@POLL@@
 MAX_CONCURRENT_JOBS=@@JOBS@@
+MAX_PCT=@@MAXPCT@@        # …or more than this share (%) of the files there, from 20 files on (0 = only the number)
+CHG_MODE="@@CHG_MODE@@"   # more than half of a mirror's files changed at once: warn (copied, and said) | hold (stops and asks) | off
+REMIND_DAYS=@@REMIND@@    # a sync that waits for your answer says so again after this many days (0 = once)
 MAX_DELETE=@@MAXDEL@@   # a mirror stops before deleting more than this many files in Path 2 (0 = no limit)
 STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
@@ -937,7 +965,7 @@ sync_worker() {
             # proxy in front, took over a minute for 9 GB and more. At 1m rclone called each a failure and sent the
             # whole file again, up to 30 times, and never finished. A server that's gone is noticed by --contimeout
             # and the system's own connection checks, not by this)
-            --timeout=30m
+            --timeout=@@SLOW@@m
             --contimeout=30s@@BWLIMIT_RCLONE@@
             --retries=3
             --low-level-retries=10
@@ -1022,11 +1050,25 @@ sync_worker() {
                 fi
             done
         }
+        # a run that waits for your answer: said the first time, then again every REMIND_DAYS days while it still waits
+        local ASKED="${STATUS_FILE%.last}.asked.${PAIR_HASH:0:12}"
+        ask_again() {   # → true when it was said already, and it isn't time for a reminder
+            if [[ -e "$ASKED" ]] && { (( REMIND_DAYS == 0 )) || [[ -z "$(find "$ASKED" -mmin +$(( REMIND_DAYS * 1440 - 60 )) 2>/dev/null)" ]]; }; then return 0; fi
+            local FIRST=0; [[ -e "$ASKED" ]] || FIRST=1
+            : > "$ASKED"; give_back "$ASKED"
+            (( FIRST )) && [[ "${1:-}" == seen ]]      # (said by an older version: the days count from now)
+        }
+        bm_mostly_changed() {   # CHANGED OF — copied all the same, and said
+            [[ "$CHG_MODE" == warn && "$SYNC_MODE" == oneway ]] && (( $1 >= 20 && $1 * 2 > $2 )) || return 0
+            log_msg "WARNING: $1 of the $2 files in $DEST are replaced by this run - most of $SOURCE changed at once"
+            bm_warn "✏️ Most files of a mirror changed at once" "Sync $JOB_ID: $1 of the $2 files in $DEST are being replaced, because most of $SOURCE changed since the last run. If that wasn't you (ransomware looks like this), pause the sync and open a few files. $( (( ${KEEP_DAYS:-0} > 0 )) && echo "The versions from before are kept in .backupmanager-kept for $KEEP_DAYS days." || echo "Keeping replaced files is switched off for this job.")"
+        }
         hold() {   # hold "what" "message": nothing was changed; you decide in backupmanager
             printf '%s\n%s\n' "$1" "$DEST" > "$HOLD"; give_back "$HOLD"
             log_msg "ERROR: $2"
             echo "ERROR: $2" >> "$RUN_LOG"
-            [[ "${WAS_HELD%% *}" == "${1%% *}" ]] && QUIET_ALERT=1   # (held again for the same reason: no new alert)
+            # (held again for the same reason: a reminder after some days, not one per run)
+            if [[ "${WAS_HELD%% *}" == "${1%% *}" ]]; then ask_again seen && QUIET_ALERT=1; else : > "$ASKED"; give_back "$ASKED"; fi
             EXIT_CODE=7
         }
         if [[ "$SYNC_TOOL" == "rsync" ]]; then
@@ -1039,7 +1081,7 @@ sync_worker() {
             # never mirrored away)
             local RSX=(@@RSYNC_BUILTIN_EXCL@@
                        "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
-            local ROPTS=(-a --timeout=600@@BWLIMIT_RSYNC@@ --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
+            local ROPTS=(-a --timeout=600@@BWLIMIT_RSYNC@@ --partial-dir=.rsync-partial --human-readable --itemize-changes --stats@@RSYNC_EXTRA@@
                          "${RSX[@]}")
             # (kept copies: past their days they go now — before any hold, failed run or not, keeping on or off — and on a
             # disk with less than 10% free everything before today; KI3, KI4)
@@ -1054,7 +1096,7 @@ sync_worker() {
             # (only for a path with a space: -s also stops the other side from expanding ~ in a path)
             [[ -n "$RSV" && "$SOURCE$DEST" == *" "* && "$(printf '%s\n' "$RSV" 3.2.4 | sort -V | head -n 1)" != 3.2.4 ]] && ROPTS+=(-s)
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
-            local NDEL=0 EMPTIED_SRC=0 DRC=0
+            local NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0
             if [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 0 )); then
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
                 # that many and stops, and an emptied source must be caught however few files would go
@@ -1067,6 +1109,11 @@ sync_worker() {
                 # is still good, and rsync itself deletes nothing in a run with read errors)
                 (( DRC == 23 || DRC == 24 )) && DRC=0   # ("skipping file deletion" comes with 23: no other exit trusted)
                 (( DRC != 0 )) && tail -n 20 -- "$DRYF" > "$RUN_LOG.count"   # (rsync's own reason, for the log)
+                # (how many files are there, and how many of them this run would replace: what it reads, less what's new, plus what goes)
+                DCH=$(grep -E '^[<>]f' "$DRYF" | grep -vc '^[<>]f+++')
+                DT=$(sed -nE 's/^Number of files:.*reg: ([0-9.,]+).*/\1/p' "$DRYF" | tr -dc 0-9)
+                local DNEW; DNEW=$(sed -nE 's/^Number of created files:.*reg: ([0-9.,]+).*/\1/p' "$DRYF" | tr -dc 0-9)
+                DT=$(( ${DT:-0} - ${DNEW:-0} + NDEL ))
                 rm -f "$DRYF"
                 (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few —
@@ -1094,7 +1141,12 @@ sync_worker() {
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
             elif (( MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+            elif (( MAX_PCT > 0 && NDEL >= 20 && DT > 0 && NDEL * 100 > DT * MAX_PCT )); then
+                hold "deletes $NDEL" "$NDEL of the $DT files in $DEST would be deleted (more than $MAX_PCT%) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+            elif [[ "$CHG_MODE" == hold ]] && (( DCH >= 20 && DCH * 2 > DT )); then
+                hold "mirrorchanged $DCH $DT $NDEL" "$DCH of the $DT files in $DEST would be replaced: most of $SOURCE changed at once - nothing was copied. Ransomware looks like this: open a few files first. If it's right, approve it in backupmanager."
             else
+                bm_mostly_changed "$DCH" "$DT"
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
                 # (what it deletes or overwrites there is moved into .backupmanager-kept/<date> inside it — a
                 # relative folder is read from the destination, on a server too — and kept KEEP_DAYS days)
@@ -1104,7 +1156,7 @@ sync_worker() {
                 # every run — copied again, and kept again)
                 case "$(stat -f -c %T "$DEST" 2>/dev/null)" in msdos|vfat|exfat|fat) ROPTS+=(--modify-window=1) ;; esac
                 local KEEPR=()
-                if [[ -n "$KDM" && "$KDM" == /* ]] && bm_kept_low_space "$KDM"; then
+                if [[ -n "$KDM" && "$KDM" == /* && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KDM"; then
                     log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
                     KDM=""; KEEP_DAYS=0 bm_kept_prune "$KPR"
                 fi
@@ -1143,8 +1195,9 @@ sync_worker() {
             if [ $EXIT_CODE -ne 0 ]; then
                 log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE): $(bm_why "$RUN_LOG")"
                 grep -iE "error|failed|denied" "$RUN_LOG" | tail -n 3 >&2
-                send_discord_error "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
+                [[ "${QUIET_ALERT:-0}" == 1 ]] || send_discord_error "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
             else
+                rm -f -- "$ASKED"
                 log_msg "Finished rsync $SOURCE -> $DEST"
                 send_discord_success "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$RUN_LOG"
                 bm_skip_clear "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SOURCE" "$DEST" | md5sum | cut -c1-8)"
@@ -1237,8 +1290,8 @@ sync_worker() {
                 # (the job's days — 0: off for normal runs; a baseline rebuild still keeps the copy it settles, cleared
                 # at the next run. A side's disk with less than 10% free: nothing kept at all, earlier copies cleared)
                 local KDAYS="${KEEP_DAYS:-30}" KLOW=0
-                for KN in "$KD1" "$KD2"; do [[ -n "$KN" ]] && bm_kept_low_space "$KN" && KLOW=1; done
-                if (( KLOW )); then
+                for KN in "$KD1" "$KD2"; do [[ "$KN" == /* ]] && bm_kept_low_space "$KN" && KLOW=1; done
+                if (( KLOW )) && [[ "$KEEP_LOW" == clear ]]; then
                     log_msg "Note: a side's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
                     KDAYS=0; KD1=""; KD2=""
                 fi
@@ -1251,8 +1304,9 @@ sync_worker() {
                     [[ -n "$KD1" ]] && KEEPRUN+=(--backup-dir1 "$KD1")
                     [[ -n "$KD2" ]] && KEEPRUN+=(--backup-dir2 "$KD2")
                 fi
-                local CUT KR KB
-                CUT=$(date -d "$KDAYS days ago" +%Y-%m-%d 2>/dev/null)
+                local CUT KR KB KTRY="$KDAYS"
+                while :; do      # (a side's disk is getting full: the oldest day goes first, until there's room; the last 7 days stay)
+                CUT=$(date -d "$KTRY days ago" +%Y-%m-%d 2>/dev/null)
                 # (and where .160 kept a local side's copies — with the job's state — until they're all gone)
                 for KR in "$KP1" "$KP2" "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path1" \
                           "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path2"; do
@@ -1272,6 +1326,11 @@ sync_worker() {
                         done
                     fi
                 done
+                    (( KLOW && KTRY > 7 )) && [[ "$KEEP_LOW" == room ]] || break
+                    KLOW=0; for KN in "$KP1" "$KP2"; do [[ "$KN" == /* ]] && bm_kept_low_space "$KN" && KLOW=1; done
+                    (( KLOW )) && KTRY=$((KTRY - 1)) || break
+                done
+                (( KTRY < KDAYS )) && log_msg "Note: a side's disk is getting full - kept copies older than $KTRY days were cleared early (the last 7 days always stay)"
                 # (and the folders "apply the deletion" / "bring them back" made inside each side — deleted-<date>,
                 # replaced-<date>: the same days, and cleared at once on a disk with less than 10% free; the owner,
                 # 2026-12-15)
@@ -1280,7 +1339,7 @@ sync_worker() {
                     KS="${KS%/}"
                     [[ "$KS" == *: ]] && KR="${KS}.backupmanager-kept" || KR="$KS/.backupmanager-kept"
                     KC="$CUT"
-                    [[ "$KR" == /* ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
+                    [[ "$KR" == /* && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
                     [[ -n "$KC" ]] || continue
                     if [[ "$KR" == /* ]]; then
                         # (root deletes only inside a root-only folder: a side that's yours is left as it is)
@@ -1435,7 +1494,7 @@ sync_worker() {
                                 echo "ERROR: Path $GONE isn't there (no .sync marker)" >> "$RUN_LOG"
                             elif [[ -n "$GONE" ]]; then
                                 printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
-                                [[ "$WAS_HELD" == "$GONE" ]] && QUIET_ALERT=1   # (said once - not again on every check)
+                                if [[ "$WAS_HELD" == "$GONE" ]]; then ask_again seen && QUIET_ALERT=1; else : > "$ASKED"; give_back "$ASKED"; fi
                                 echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
                                 log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
                             else
@@ -1511,7 +1570,7 @@ sync_worker() {
             bm_keep_after copy
         else
             bm_kept_tidy "$(bm_kept_root "$DEST")"   # (before any hold: a held run clears old copies too)
-            local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0
+            local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0
             if (( ALLOWED == 0 )); then
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
                 # that many and stops, and an emptied source must be caught however few files would go
@@ -1523,6 +1582,15 @@ sync_worker() {
                 # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
                 grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
                 (( DRC != 0 )) && tail -n 20 -- "$DRY" > "$RUN_LOG.count"   # (rclone's own reason, for the log)
+                # (from 20 files on: how many are there now, and how many of those this run would replace. Not listed: only the number counts)
+                if (( DRC == 0 && (NDEL >= 20 || $(grep -c "Skipped copy as --dry-run" "$DRY") >= 20) )) && { (( MAX_PCT > 0 )) || [[ "$CHG_MODE" != off ]]; }; then
+                    local DL; DL=$(mktemp)
+                    if rclone lsf -R --files-only "$DEST" --timeout=@@SLOW@@m "${SYNC_EXCL[@]}" > "$DL" 2>/dev/null; then
+                        DT=$(grep -c '' "$DL")
+                        DCH=$(LC_ALL=C comm -12 <(sed -nE 's/^.* NOTICE *: (.*): Skipped copy as --dry-run.*/\1/p' "$DRY" | LC_ALL=C sort) <(LC_ALL=C sort "$DL") | grep -c '')
+                    fi
+                    rm -f "$DL"
+                fi
                 rm -f "$DRY"
                 (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
@@ -1548,7 +1616,12 @@ sync_worker() {
                 hold "deletes $NDEL" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
             elif (( MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+            elif (( MAX_PCT > 0 && NDEL >= 20 && DT > 0 && NDEL * 100 > DT * MAX_PCT )); then
+                hold "deletes $NDEL" "$NDEL of the $DT files in $DEST would be deleted (more than $MAX_PCT%) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+            elif [[ "$CHG_MODE" == hold ]] && (( DCH >= 20 && DCH * 2 > DT )); then
+                hold "mirrorchanged $DCH $DT $NDEL" "$DCH of the $DT files in $DEST would be replaced: most of $SOURCE changed at once - nothing was copied. Ransomware looks like this: open a few files first. If it's right, approve it in backupmanager."
             else
+                bm_mostly_changed "$DCH" "$DT"
                 bm_keep_setup
                 log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
                 @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
@@ -1579,6 +1652,7 @@ sync_worker() {
                 keep_private "$SOURCE" "$DEST"
                 [[ "$SYNC_MODE" == bisync ]] && keep_private "$DEST" "$SOURCE"
             fi
+            rm -f -- "$ASKED"
             log_msg "Finished syncing ($SYNC_MODE) $SOURCE <-> $DEST"
             send_discord_success "$SOURCE" "$DEST" "$SYNC_MODE" "$RUN_LOG"
             bm_skip_clear "$SKIP_DIR" "sync-$JOB_ID-$(printf '%s>%s' "$SOURCE" "$DEST" | md5sum | cut -c1-8)"   # (it read everything: its 📄 reports go)
@@ -2844,6 +2918,12 @@ def render_sync_script(state: dict, job: dict) -> str:
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
+        "MAXPCT": str(adv_value(job, "max_delete_pct", state)),
+        "CHG_MODE": adv_value(job, "change_mode", state),
+        "REMIND": str(adv_value(job, "remind_days", state)),
+        "KEEP_LOW": adv_value(job, "keep_low", state),
+        "SLOW": str(adv_value(job, "slow_minutes", state)),
+        "RSYNC_EXTRA": " -H -A -X" if job.get("keep_extra") and job.get("tool") == "rsync" else "",
         "WRITE_WAIT": str(max(1, int(state.get("sync_write_wait_min", 60)))),
         "MC_PCT": str(max(0, min(100, int(job.get("change_hold_pct", state.get("sync_change_hold_pct", 30)) or 0)))),
         **sync_bwlimit_vals(job),
@@ -3682,6 +3762,9 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "join", "dest": dest}
         if what[:1] == ["allchanged"]:   # (every file changed on one side: rclone's own stop)
             return {"kind": "allchanged", "dest": dest}
+        if what[:1] == ["mirrorchanged"]:   # (most files of a mirror changed at once, and the job is set to stop for that)
+            nums = [int(x) for x in what[1:4] if x.isdecimal()] + [0, 0, 0]
+            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": max(1, nums[2])}
         if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
             nums = [int(x) for x in what[1:4] if x.isdecimal()]
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,

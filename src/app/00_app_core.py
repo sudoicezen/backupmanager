@@ -1097,7 +1097,7 @@ class BackupManagerApp(App):
             self._result("🔄 Job files from an older version", clean, " ".join(notes) + (
                 "" if clean else "\n\nNot everything went through — 🩺 Setup Doctor › 🔄 Rewrite All Job Files tries "
                 "again (sudo is needed for root jobs)."))
-        self.run_worker(work, thread=True, group="format-rewrite")
+        self._root_commands_first(root and root_ok, lambda: self.run_worker(work, thread=True, group="format-rewrite"))
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)

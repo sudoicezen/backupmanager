@@ -761,6 +761,8 @@ repo_ready() {{
 backup_current() {{
     local NETX=() M
     while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
+    # (its name is this second: two runs in the same one — Backup Now right after a timer's on a fast computer — made the second fail)
+    if borg list --lock-wait 600 --short --glob-archives "$PREFIX-$(date +%Y-%m-%dT%H:%M)*" "$BORG_REPO" 2>/dev/null | grep -qF -- "$(date +%Y-%m-%dT%H:%M:%S)"; then sleep 1.1; fi
     # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
     # after borg's default of one second)
     borg create --lock-wait 600 --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
@@ -1005,6 +1007,7 @@ restore_current() {{ kopia snapshot restore "$1" "$2"; }}
 def _tar_script_body(job: dict) -> str:
     slug = job["name"]
     comp = job.get("compression", "zstd")
+    tar_extra = " --acls --xattrs --sparse" if job.get("keep_extra") else ""   # (hard links are always kept by tar)
     ext, comp_cmd, _ = TAR_COMPRESSION.get(comp, TAR_COMPRESSION["zstd"])
     encrypt = bool(job.get("encrypt"))
     full_ext = f".tar{ext}{'.gpg' if encrypt else ''}"
@@ -1196,7 +1199,7 @@ made_list() {{   # this computer's own list of the archives it made in this dest
     echo "$LOG_DIR/.$PREFIX.made.$(printf '%s' "$DEST" | md5sum | cut -c1-12)"
 }}
 list_current() {{ list_archives; }}
-restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -p -C "$2"; }}
+restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -p{tar_extra} -C "$2"; }}
 test_current() {{ ( set -o pipefail; fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -t | wc -l ); }}
 
 # One folder: stored as <name>/... (as before). Several: stored by full path (home/you/Photos/...),
@@ -1271,12 +1274,12 @@ backup_current() {{
     TAR_ERR=$(mktemp)
     # (tar's messages in English, its file names as they are: what it left out is read from those words — in German every run was "✅")
     if is_remote; then
-        LANGUAGE= LC_ALL=C.UTF-8 tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        LANGUAGE= LC_ALL=C.UTF-8 tar --ignore-failed-read{tar_extra} {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | $COMPRESS_CMD | encrypt_stream | rclone rcat --timeout=30m "$TARGET.partial" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
         # (the writing side's errors — a read-only or full disk — in the run's log: the reason shown, not a bare "failed")
-        LANGUAGE= LC_ALL=C.UTF-8 tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        LANGUAGE= LC_ALL=C.UTF-8 tar --ignore-failed-read{tar_extra} {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | {{ $COMPRESS_CMD; }} 2>>"$RUN_LOG" | {{ encrypt_stream > "$TARGET.partial"; }} 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     fi

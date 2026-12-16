@@ -110,6 +110,10 @@
             lim["auto_unlock"] = bool(v.get("auto_unlock"))
 
             def put_in() -> tuple[bool, str]:
+                cmds = root_commands_new("backrest", new)
+                if cmds:
+                    self._root_commands_ask([("backrest", new, cmds)], put_in)
+                    return False, "waiting for your answer about what root runs"
                 ok, msg = install_br_job(new, None)
                 if not ok:
                     self.set_status(f"❌ {msg} — nothing was changed")

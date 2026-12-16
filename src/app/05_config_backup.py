@@ -1321,6 +1321,22 @@
             return generate_restic_backup_files(job, self.state)
         return generate_engine_backup_files(job, self.state)
 
+    def _release_held(self, job: dict) -> None:
+        """🔓 A backup set aside when many files were suddenly gone: cleaned up like the others again."""
+        script = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh"
+
+        def go() -> None:
+            def done(res: tuple[int, str]) -> None:
+                rc, out = res
+                self._result("🔓 Release the backup", rc == 0, "It's treated like every other backup again: the next clean-up may remove it, by your "
+                             "keep numbers." if rc == 0 else "It's still set aside. " + "\n".join(out.strip().splitlines()[-4:]))
+                self.refresh_all()
+            self._in_background(lambda: _run_quiet([str(script), "--release-held"], timeout=3600), done, "⏳ Releasing the backup that was set aside…")
+        self._confirm("🔓 Release the backup set aside?",
+                      f"Many files of '{job['name']}' were suddenly gone, so the backup from before was set aside: cleaning up never removes it. "
+                      "Release it only when you know the files went on purpose, or you have them back. Nothing is deleted now.",
+                      "Release It", go, variant="warning")
+
     def _skipped_folders_menu(self, kind: str, job: dict) -> None:
         """📂 A folder of the job that its runs skip for now: what to do about it, one by one."""
         gone = skipped_folders(kind, job)

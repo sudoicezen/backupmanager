@@ -808,6 +808,9 @@ def sync_merge_notes(a: dict, b: dict) -> list[str]:
         out.append("It holds back when many files changed as the stricter of the two did.")
     if (a.get("bwlimit") or 0) != (b.get("bwlimit") or 0):
         out.append(f"The speed limit of '{sync_name(a)}' counts for both ({a.get('bwlimit') or 'none'}).")
+    for k in ADV_SYNC:
+        if adv_value(a, k) != adv_value(b, k):
+            out.append(f"{ADV_CHOICES[k][0]}: the more careful choice of the two.")
     for k, what in (("alert", "Its alerts go where"), ("snap_view", "It reads from a snapshot or not as")):
         if a.get(k) != b.get(k):
             out.append(f"{what} '{sync_name(a)}' says.")
@@ -829,6 +832,13 @@ def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
             a["change_hold_pct"] = min(both)
         elif ha not in (None, "") and not int(ha):      # (off here, the app's default there)
             a.pop("change_hold_pct", None)
+    careful = {"max_delete_pct": [25, 50, 0], "change_mode": ["hold", "warn", "off"], "remind_days": [1, 7, 0], "keep_low": ["never", "room", "clear"],
+               "slow_minutes": [180, 60, 30, 10]}
+    for k, order in careful.items():
+        x, y = adv_value(a, k), adv_value(b, k)
+        if x != y:
+            a[k] = min((x, y), key=order.index)
+    a["keep_extra"] = bool(a.get("keep_extra")) and bool(b.get("keep_extra"))     # (the other place may not be able to hold them)
     set_sync_dests(a, sync_dests(a) + [d for d in sync_dests(b) if d not in sync_dests(a)])
     if trigger_from is b:
         for k in ("trigger", "schedule", "settle_seconds", "max_wait_seconds", "scheduler"):

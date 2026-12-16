@@ -464,6 +464,7 @@ class ResticJobModal(EscModal):   # → dict | None
         src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
+        self.adv = {k: src[k] for k in ("hold_days",) if k in src}     # (⚙️ Advanced…)
         self.known: dict[str, str] = dict(src.get("extra_known") or {})      # repository picked from 'already in use' → its password file
 
     def compose(self) -> ComposeResult:
@@ -582,6 +583,10 @@ class ResticJobModal(EscModal):   # → dict | None
                 yield Label(presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]), id="r-presteps-status",
                             classes="inline-chk")
 
+            with Horizontal(classes="toolbar"):
+                yield Button("⚙️ Advanced…", id="r-advanced")
+                yield Label(adv_summary(self.adv, "restic", {}), id="r-adv-status", classes="inline-chk")
+
             with Horizontal(classes="modal-buttons"):
                 yield Button("Save & Initialize Backup Job", variant="success", id="save")
                 yield Button("Cancel", id="cancel")
@@ -619,6 +624,13 @@ class ResticJobModal(EscModal):   # → dict | None
                     ta = self.query_one("#r-extra", TextArea)
                     ta.text = "\n".join([x for x in ta.text.splitlines() if x.strip()] + [loc])
             self.app._pick_backup_location("restic", name, picked, {x for x in have if x})  # type: ignore[attr-defined]
+            return
+        if event.button.id == "r-advanced":
+            def chosen(v: dict | None) -> None:
+                if v is not None:
+                    self.adv.update(adv_from(v))
+                    self.query_one("#r-adv-status", Label).update(adv_summary(self.adv, "restic", {}))
+            self.app.push_screen(FormModal("⚙️ Advanced", adv_fields(self.adv, "restic", {}), "Use These", "primary", adv_problem), chosen)
             return
         if event.button.id == "r-presteps":
             draft = {"name": self.query_one("#r-name", Input).value.strip() or "new-job",
@@ -742,6 +754,7 @@ class ResticJobModal(EscModal):   # → dict | None
                 "auto_unlock": self.query_one("#r-unlock", Checkbox).value,
                 "pre_steps": self.draft["pre_steps"],
                 "pre_strict": self.draft["pre_strict"],
+                "adv": dict(self.adv),
                 "extra_new": [] if self.existing else [
                     x.strip() if ":" in x else os.path.expanduser(x.strip())
                     for x in self.query_one("#r-extra", TextArea).text.splitlines() if x.strip() and x.strip() != repo],

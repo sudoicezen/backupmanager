@@ -421,7 +421,7 @@
             notes = rewrite_all_job_files(self.state, root_ok)
             self.call_from_thread(self._result, "🔔 Notifications", True, prefix + " ".join(notes) +
                                   "\n\nEvery job now sends to the webhook chosen on 📋 Who Alerts Where.")
-        self.run_worker(work_, thread=True, group="notify-apply")
+        self._root_commands_first(root_ok, lambda: self.run_worker(work_, thread=True, group="notify-apply"))
 
     def _doctor_rewrite_all(self) -> None:
         """🩺 Setup Doctor › 🔄 Rewrite All Job Files."""
@@ -438,7 +438,7 @@
                 self.call_from_thread(self._result, "🔄 Rewrite All Job Files",
                                       not any(x.startswith("⚠️") for x in notes), " ".join(notes))
                 self.call_from_thread(self._doctor_run)
-            self.run_worker(work_, thread=True, group="doctor-rewrite")
+            self._root_commands_first(root_ok, lambda: self.run_worker(work_, thread=True, group="doctor-rewrite"))
         self._confirm("🔄 Rewrite all job files?",
                       "Writes every job's script, timer, check, restore-drill timer and limits file again from its "
                       "current settings. Do this after updating backupmanager (so fixes reach your existing jobs) or "

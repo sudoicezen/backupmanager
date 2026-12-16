@@ -299,6 +299,22 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
     done | sort -u
 }
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
+bm_release_held() {   # bm_release_held "TAGS" due|all → how many were released (nothing for none); due: only those whose day has passed
+    local T L ID U N=0 BAD=0
+    for T in $1; do
+        L=$(restic --no-lock snapshots --tag "$T,bm-held" "${BM_HOSTF[@]}" --json 2>>"${RUN_LOG:-/dev/null}") || { BAD=1; continue; }
+        while read -r ID U; do
+            [[ -n "$ID" ]] || continue
+            if restic "${RL[@]}" tag --remove bm-held ${U:+--remove "$U"} "$ID" >>"${RUN_LOG:-/dev/null}" 2>&1; then N=$((N + 1)); else BAD=1; fi
+        done < <(python3 -I -c 'import json, re, sys
+for x in json.load(sys.stdin) or []:
+    u = [t for t in x.get("tags") or [] if re.fullmatch(r"bm-until-[0-9]{8}", t)]
+    if sys.argv[1] == "all" or (u and max(u)[9:] < sys.argv[2]):
+        print(x["id"], u[0] if u else "")' "$2" "$(date +%Y%m%d)" <<<"$L")
+    done
+    (( N )) && echo "$N"
+    return $BAD
+}
 bm_last2() {   # bm_last2 TAG → this computer's two newest snapshots of the tag (older first), whatever folders each had
     # (by the moment each was made — compared as times, not text: an autumn clock change would misorder text)
     restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -I -c 'import json, re, sys
@@ -595,6 +611,7 @@ ENV_FILES=({env_list})   # per repository: a private file with its login (e.g. y
 MODES=({_bash_array(modes)})   # backup = read the folders; copy = restic copy from repository 1
 ENABLED=({" ".join("0" if r.get("disabled") else "1" for r in repos)})   # 0 = switched off in backupmanager (✏️ Edit)
 REPO_TAGS=({_bash_array(rtags)})
+HELD_DAYS={adv_value(job, "hold_days")}   # the backup from before many files vanished is kept this many days (0 = until you release it, -1 = only that run's clean-up is skipped)
 DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
 PRUNE_TAGS=({_bash_array(ptags)})
 KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly hourly last, per repository
@@ -814,8 +831,21 @@ if [[ "$1" == "--restore" ]]; then
     exit $?
 fi
 
+HELD_F="$LOG_DIR/.{slug}.held" HOLDS_F="$LOG_DIR/.{slug}.holds"   # (a backup is set aside; how many runs in a row)
 {crumb_bash("restic", job)}
 {SOURCES_BASH}
+if [[ "$1" == "--release-held" ]]; then   # the backups set aside when many files disappeared: thinned like the others again
+    RC_ALL=0
+    RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
+    for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+        [[ "${{ENABLED[$i]:-1}}" == 1 && "${{APPEND_ONLY[$i]:-0}}" != 1 ]] || continue
+        use_repo "$i"
+        if HN=$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" all); then log_line "Released in ${{REPOS[$i]}}: ${{HN:-0}} snapshot(s) that had been set aside"
+        else log_line "ERROR: couldn't release the snapshots set aside in ${{REPOS[$i]}} ($(tail -n 1 "$RUN_LOG" | cut -c1-200))"; RC_ALL=1; fi
+    done
+    (( RC_ALL )) || rm -f -- "$HELD_F" "$HOLDS_F"
+    exit $RC_ALL
+fi
 if [[ "$1" == "--prune-only" ]]; then
     bm_prune_refused "{slug}" && exit 1
     RC_ALL=0
@@ -1018,18 +1048,35 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         if (( ${{#_S[@]}} == 2 )); then
             _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
             if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
-                # (the backup from before it is kept for good — tagged bm-held, which every retention here keeps — until
-                # you release it: the next run would otherwise compare with today's (without the files), see nothing
-                # missing, and remove it)
-                HOLD_PRUNE=1; HELD0="${{_S[0]}}"
-                # (a held snapshot that's itself a copy: its copies elsewhere carry ITS original)
-                HELD0_ORIG=$(restic --no-lock snapshots --json "$HELD0" 2>/dev/null | grep -oE '"original": *"[0-9a-f]+"' | head -n 1 | grep -oE '[0-9a-f]{{16,}}')
-                if restic "${{RL[@]}}" tag --add bm-held "${{_S[0]}}" >>"$RUN_LOG" 2>&1; then
-                    log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and the snapshot from before them is kept (marked bm-held; marking gives it a new id) until you release it: restic tag --tag bm-held --remove bm-held"
+                # (the backup from before it is kept — tagged bm-held, which every retention here keeps — for HELD_DAYS days or until you
+                # release it: the next run would otherwise compare with today's (without the files), see nothing missing, and remove it)
+                HOLDS=$(( $(cat "$HOLDS_F" 2>/dev/null || echo 0) + 1 )); echo "$HOLDS" > "$HOLDS_F"
+                HELDSAY="Nothing is removed this run."
+                if (( HOLDS > 3 )); then
+                    # (a folder that always loses many files: held at every run, the repository would only ever grow)
+                    HELDSAY="It's the ${{HOLDS}}th run in a row where that many are gone, so it looks like how this folder works: old backups are cleaned up again as usual. The ones set aside before stay."
+                    log_line "WARNING: $_RM files that were in the previous backup are gone now, for the ${{HOLDS}}th run in a row - old backups are thinned again as usual"
+                elif (( HELD_DAYS < 0 )); then
+                    HOLD_PRUNE=1
+                    log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run; later runs thin as usual (this job's own choice)"
                 else
-                    log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run; snapshot ${{_S[0]}} (from before) couldn't be marked to keep, so later runs may thin it: restore what you need now, or run: restic tag --add bm-held ${{_S[0]}}"
+                    HOLD_PRUNE=1; HELD0="${{_S[0]}}"
+                    # (a held snapshot that's itself a copy: its copies elsewhere carry ITS original)
+                    HELD0_ORIG=$(restic --no-lock snapshots --json "$HELD0" 2>/dev/null | grep -oE '"original": *"[0-9a-f]+"' | head -n 1 | grep -oE '[0-9a-f]{{16,}}')
+                    HTAG=(--add bm-held); HELDSAY="That snapshot is kept until you release it"
+                    (( HELD_DAYS > 0 )) && {{ HTAG+=(--add "bm-until-$(date -d "$HELD_DAYS days" +%Y%m%d)"); HELDSAY="That snapshot is kept for $HELD_DAYS days"; }}
+                    HELDSAY+=" (Enter on the job › 🔓 Release it, when you're sure)."
+                    if restic "${{RL[@]}}" tag "${{HTAG[@]}}" "${{_S[0]}}" >>"$RUN_LOG" 2>&1; then
+                        : > "$HELD_F"
+                        log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and the snapshot from before them is set aside (marked bm-held; marking gives it a new id). $HELDSAY"
+                    else
+                        HELDSAY="It couldn't be marked to keep: restore what you need now."
+                        log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run; snapshot ${{_S[0]}} (from before) couldn't be marked to keep, so later runs may thin it: restore what you need now, or run: restic tag --add bm-held ${{_S[0]}}"
+                    fi
                 fi
-                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}}). That snapshot is kept until you release it (restic tag --tag bm-held --remove bm-held)."
+                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}}). $HELDSAY"
+            else
+                rm -f -- "$HOLDS_F"
             fi
         fi
     fi
@@ -1041,11 +1088,15 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         else
             HID=$(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}" | head -n 1)
         fi
-        if [[ -n "$HID" ]] && restic "${{RL[@]}}" tag --add bm-held "$HID" >>"$RUN_LOG" 2>&1; then
+        if [[ -n "$HID" ]] && restic "${{RL[@]}}" tag "${{HTAG[@]}}" "$HID" >>"$RUN_LOG" 2>&1; then
             log_line "Kept in ${{REPOS[$i]}} too: the snapshot from before the files disappeared (marked bm-held) - release it with: restic -r ${{REPOS[$i]}} tag --tag bm-held --remove bm-held"
         else
             log_line "WARNING: couldn't mark the snapshot from before the files disappeared in ${{REPOS[$i]}} - nothing is removed this run, but later runs may thin it there: restore what you need now"
         fi
+    fi
+    # (set aside long enough: thinned like the others again. Only those with a day on them — older ones wait for you)
+    if [[ -f "$HELD_F" && "${{APPEND_ONLY[$i]:-0}}" != 1 ]]; then
+        HN=$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" due); [[ -n "$HN" ]] && log_line "Released in ${{REPOS[$i]}}: $HN snapshot(s) that had been set aside for $HELD_DAYS days after many files disappeared"
     fi
     read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")

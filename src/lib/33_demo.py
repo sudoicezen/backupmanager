@@ -622,6 +622,10 @@ def run_health_alerts() -> int:
     if cfg.get("digest") and report_due("digest", cfg):
         text, nbad = everything_report(state)
         with contextlib.suppress(Exception):
+            wait = syncs_waiting(state)
+            if wait:
+                text, nbad = text + "\n\nSyncs that wait for your answer (nothing is copied until then):\n" + "\n".join(f"⚠️ {x}" for x in wait), nbad + len(wait)
+        with contextlib.suppress(Exception):
             late = sync_overdue(state)
             if late:
                 text, nbad = text + "\n\nSyncs that didn't run in time:\n" + "\n".join(f"⚠️ {x}" for x in late), nbad + len(late)

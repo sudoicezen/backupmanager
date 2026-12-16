@@ -475,7 +475,7 @@ class Tar:
         if s.dir.startswith("rclone:"): s.dir = s.dir[7:]
         s.pf = saved(real(r.get("password_file") or j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass"))
         s.base = os.path.dirname(s.src[0].rstrip("/")) if len(s.src) == 1 else "/"
-        s.far = not local(s.dir)
+        s.far, s.extra = not local(s.dir), "--acls --xattrs " if j.get("keep_extra") else ""
     def snaps(s, src, frm):
         names = call(["rclone", "lsf", "--files-only", s.dir]).decode(errors="surrogateescape").splitlines() if s.far else os.listdir(s.dir) if os.path.isdir(s.dir) else None
         if names is None: raise No(f"{s.dir} isn't there")
@@ -499,7 +499,7 @@ class Tar:
         fd, lst = tempfile.mkstemp(dir=W)
         with os.fdopen(fd, "wb") as fh: fh.write(b"".join(os.fsencode(os.path.join(rel, m) if m else rel) + b"\0" for m in miss or [""]))
         deep = len([x for x in rel.split("/") if x not in ("", ".")])
-        s.read(sid, f"tar -x -p {'--skip-old-files ' if miss else ''}--no-wildcards --strip-components={deep} -C {shlex.quote(to)} --null -T {shlex.quote(lst)}")
+        s.read(sid, f"tar -x -p {s.extra}{'--skip-old-files ' if miss else ''}--no-wildcards --strip-components={deep} -C {shlex.quote(to)} --null -T {shlex.quote(lst)}")
 ENGINE = {"restic": Restic, "borg": Borg, "kopia": Kopia, "tar": Tar, "backrest": Backrest}
 def sources(j):
     return [real(x) for x in (j.get("sources") or [j.get("source", "")]) if x]

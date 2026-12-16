@@ -220,6 +220,29 @@
         install_pre_hook(kind, job)
         save_state(self.state)
 
+    def _root_commands_ask(self, found: list[tuple[str, dict, list[str]]], go, otherwise=None) -> None:
+        """Commands of yours that root would start running: shown as they are, and installed only when you say so."""
+        text = "\n\n".join(f"{j.get('label') or j.get('plan_id') or j.get('name') or j.get('id')}:\n{root_commands_text(cmds)}" for _k, j, cmds in found)
+
+        def yes() -> None:
+            for k, j, cmds in found:
+                ROOT_CMDS_OK.update((job_stem(k, j), c) for c in cmds)
+            log_activity("Root", f"Agreed to {sum(len(c) for _k, _j, c in found)} command(s) root runs before a job", text[:500])
+            go()
+        self._confirm("🔐 Root will run this",
+                      "This job runs as root, so these commands of its steps can change anything on this computer:\n\n" + text +
+                      "\n\nAre they yours, and do you know what they do? If you didn't add them, cancel: something else may have put them "
+                      "in your settings.", "Let Root Run It", yes, variant="error", **({"on_cancel": otherwise} if otherwise else {}))
+
+    def _root_commands_first(self, root_ok: bool, go) -> None:
+        """Before every job's files are written again: commands root doesn't run yet (a restored or copied setup) are shown once, all together.
+        Declined: the rest is written, and those steps are named."""
+        found = root_commands_all_new(self.state) if root_ok else []
+        if found:
+            self._root_commands_ask(found, go, go)
+        else:
+            go()
+
     def _presteps_dialog(self, kind: str, job: dict, draft_cb=None) -> None:
         """A small menu: test, detect databases, add / remove steps, what happens when a step fails.
         With draft_cb (opened from an add / edit form) nothing is written until that form is saved."""
@@ -251,7 +274,10 @@
                 draft_cb()
                 self.set_status("✅ " + (msg or "Updated.") + " Saved with the job when you press Save.")
             else:
-                if kind == "backrest" and not self._prime_sudo():
+                if _root_hook(kind, job) and not self._prime_sudo():
+                    return
+                if root_commands_new(kind, job):
+                    self._root_commands_ask([(kind, job, root_commands_new(kind, job))], lambda: saved(msg, reopen))
                     return
                 ok, out = install_pre_hook(kind, job)
                 save_state(self.state)
@@ -549,7 +575,7 @@
 
     def _presteps_add_cmd(self, kind: str, job: dict, saved) -> None:
         fields = [{"kind": "input", "id": "cmd", "label": "Command (runs with bash; "
-                                                         + ("as root" if kind == "backrest" else "as you") + "):",
+                                                         + ("as root" if _root_hook(kind, {"trigger": "manual", "id": "new", **job}) else "as you") + "):",
                    "value": "", "placeholder": "e.g. docker stop paperless"},
                   {"kind": "input", "id": "label", "label": "Short description (optional):", "value": ""}]
 

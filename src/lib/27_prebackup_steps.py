@@ -655,7 +655,13 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
             return True, "No pre-backup steps."
         if kind == "backrest" and (bad := br_plan_problem(job)):
             return False, bad
-        ok, err = _sudo_install_file(pre_hook_script(steps, "docker" if shutil.which("docker") else "podman"),
+        new = root_commands_new(kind, job)
+        if new:
+            # (never quietly: your settings file is yours, so anything running as you could have put it there)
+            return False, ("root would run a command you haven't agreed to yet:\n" + root_commands_text(new) +
+                           "\nOpen the job's steps (Enter on it › 🗄️) and save them: you're asked then.")
+        agreed = "".join(f"\n{ROOT_CMD_MARK}{root_cmd_id(c)}" for c in root_commands(kind, job))
+        ok, err = _sudo_install_file(pre_hook_script(steps, "docker" if shutil.which("docker") else "podman").rstrip("\n") + agreed + "\n",
                                      path, "0700")
         if ok:
             if job.get("pre_strict"):

@@ -341,13 +341,25 @@
         if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
             SYNC_PLACES_OK.add(job["id"])
         save_state(self.state)
-        self.set_status(f"⏳ Saving sync job {job['id']}…")
-        self._sync_save_worker(job, old, create_marker, note)
+        def start() -> None:
+            self.set_status(f"⏳ Saving sync job {job['id']}…")
+            self._sync_save_worker(job, old, create_marker, note)
+        cmds = root_commands_new("sync", job)
+        if cmds:
+            def without() -> None:      # (declined: the job is saved without them)
+                job["pre_steps"] = [x for x in job.get("pre_steps") or [] if str(x.get("command") or "").strip() not in cmds]
+                save_state(self.state)
+                start()
+            self._root_commands_ask([("sync", job, cmds)], start, without)
+            return
+        start()
 
     @work(thread=True, group="sync-save")
     def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:
         marker_errs = []
-        install_pre_hook("sync", job)
+        ok_h, msg_h = install_pre_hook("sync", job)
+        if not ok_h:
+            note += f" ⚠️ its steps weren't written: {msg_h}"
         if create_marker:
             for loc in [job["source"]] + sync_dests(job):
                 # Path 1 of a one-way / copy job is never created: a mistyped or missing source folder must stop
@@ -612,7 +624,8 @@
             text = ("What this sync deleted or replaced, kept in dated folders "
                     + (f"for {kd} days — each run clears what's older by itself" if kd else
                        "— keeping is off for this job: its next run clears them")
-                    + f" (and at once when that disk has less than 10% free). {len(folders)} folder(s), {size}:\n\n"
+                    + {"room": " (the oldest go earlier when that disk is getting full; the last 7 days stay)", "clear": " (and at once when that disk has "
+                       "less than 10% free)"}.get(adv_value(job, "keep_low"), "") + f". {len(folders)} folder(s), {size}:\n\n"
                     + "\n".join(f"  {f['path']}" for f in folders))
             self._confirm(f"🗂 {len(folders)} kept folder(s)", text + "\n\nDelete them all now? What's in them is "
                           "gone for good.", f"Delete All {len(folders)} Now",
@@ -682,6 +695,11 @@
                     "(more than the mirror's limit, or everything — its source is empty but for its .sync marker: "
                     "that's why it stopped). Check first that they vanished from "
                     f"{job['source']} on purpose: if not, put them back there and press ▶ Sync now instead.")
+        elif h["kind"] == "mirrorchanged":
+            what = (f"{h['changed']} of the {h['total']} files in {h['dest']} would be REPLACED, because most of {job['source']} changed "
+                    "since the last run. Ransomware encrypting files looks like this — open a few of them in "
+                    f"{job['source']} first. If the change is right (you re-tagged or converted many files), approving copies it "
+                    "across once; the versions from before go into a dated .backupmanager-kept folder, " + kept + ".")
         elif h["kind"] == "allchanged":
             what = (f"Every file in one side of {job['source']} ⇄ {h['dest']} changed since the last run, so rclone "
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
@@ -713,7 +731,7 @@
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
             self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""))
         self._confirm("🔀 Approve the two-way baseline?" if h["kind"] == "join" else
-                      "✏️ Approve copying every changed file?" if h["kind"] in ("allchanged", "manychanged") else
+                      "✏️ Approve copying every changed file?" if h["kind"] in ("allchanged", "manychanged", "mirrorchanged") else
                       "🗑 Approve the deletions?", what,
                       "Approve — Run It Once", go, variant="error")
 

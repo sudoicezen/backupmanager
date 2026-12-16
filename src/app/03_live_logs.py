@@ -404,6 +404,7 @@
             "password_file": str(pass_path),
             "timer_enabled": True,
             "import_existing": bool(res.get("import_existing")),
+            **(res.get("adv") or {}),
         }
         previous = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
         if previous is None:

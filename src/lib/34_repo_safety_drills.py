@@ -157,6 +157,7 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
     (
         set +e +u; trap - EXIT INT TERM
         me=$BASHPID last="" idle=0 told=0
+        slow0="" slowr=0 slowc=0 slowt=0 slowsaid=0 hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
         # the job's WORK steps: descendants with no children of their own that aren't its own plumbing (the shell
         # and its subshells, the log's tee, waiting on a lock or a timer — the 📸 view holder is a sleep)
         # every descendant that isn't the job's own plumbing (the shell and its subshells, the log's tee, waiting on
@@ -174,14 +175,32 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
             sleep "$tick" & wait $!
             steps=$(work)
             [[ -n "$steps" ]] && grep -q ' 1 ' <<<"$steps" || { idle=0; last=""; continue; }   # (only waiting)
-            sig=""
+            sig="" run="" sumr=0 sumc=0
             # progress = reading (files, network replies) or computing, by ANY of them (a busy parent counts); a hung
             # tool may still WRITE (progress lines, keepalives), so writes don't count
             while read -r p leaf c; do
                 io=$(awk '/^rchar:/ { print $2 }' "/proc/$p/io" 2>/dev/null)
                 cpu=$(awk '{ sub(/.*\) /, ""); print $12 + $13 }' "/proc/$p/stat" 2>/dev/null)
                 sig+="$p:$(started "$p"):${io:-?}:${cpu:-?} "
+                run+="$p:$(started "$p") "; sumr=$(( sumr + ${io:-0} )); sumc=$(( sumc + ${cpu:-0} ))
             done <<<"$steps"
+            # almost stopped: the same programs, and less than 5 MB read and 10 seconds computed in all that time. Told once, never stopped
+            if [[ "$run" != "$slow0" ]]; then slow0="$run"; slowr=$sumr; slowc=$sumc; slowt=0
+            else
+                slowt=$((slowt + tick))
+                if (( slowt >= limit )); then
+                    if (( ! slowsaid && sumr > slowr && sumr - slowr < 5242880 && sumc - slowc < 10 * hz )); then
+                        slowsaid=1
+                        names=$(awk '$2 == 1 { print $3 }' <<<"$steps" | sort -u | tr '\n' ' ')
+                        txt="It's still running, but in the last $min minutes it moved almost nothing (${names% }: $(( (sumr - slowr) / 1024 )) KB read). A very slow server, network or disk? It isn't stopped."
+                        "$logf" "WARNING: almost no progress for $min minutes - $txt"
+                        if declare -F bm_warn >/dev/null; then bm_warn "🐢 A job has almost stopped moving" "${JOB_ID:+Sync $JOB_ID: }$txt"
+                        elif declare -F notify_discord >/dev/null; then notify_discord "🐢 A job has almost stopped moving" 15105570 "$txt"
+                        elif declare -F bm_outbox >/dev/null; then bm_outbox "🐢 A job has almost stopped moving" 15105570 "$txt"; fi
+                    fi
+                    slowr=$sumr; slowc=$sumc; slowt=0
+                fi
+            fi
             if [[ "$sig" != "$last" ]]; then last="$sig"; idle=0; told=0; continue; fi
             idle=$((idle + tick))
             (( idle < limit )) && continue

@@ -13,6 +13,7 @@ lib/11_firewall.py	# --- SHARED HELPERS: settings file, systemctl, clipboard, (t
 lib/12_zfs_btrfs_ssh_remotes.py	# --- ZFS SCANNING & MANAGEMENT HELPERS ---
 lib/13_mounts_telemetry_generators.py	# --- STALE & DUPLICATE MOUNT SCANNER, CLEANER & ROOT-CAUSE DIAGNOSTICS ---
 lib/14_sync_jobs.py	# --- SYNC JOBS: one script per job, run manually, in real time (systemd) or from cron ---
+lib/14b_job_advanced.py	# --- ADVANCED CHOICES: the safe one is the default, the others behind ⚙️ Advanced… on the job's own form ---
 lib/15_markers_breadcrumbs.py	# --- .sync MARKER IDENTITY ---
 lib/16_restic_scripts.py	# --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
 lib/17_snapshots_engines.py	# --- SNAPSHOTS, EXTRA BACKUP ENGINES (BORG / KOPIA / TAR), CLONEZILLA & DISCOVERY ---

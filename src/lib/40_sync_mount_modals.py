@@ -24,6 +24,7 @@ class SyncJobModal(EscModal):   # → dict | None
         src = {**self.prefill, **(existing or {})}
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
+        self.adv = {k: src[k] for k in (*ADV_SYNC, "max_delete", "keep_extra") if k in src}     # (⚙️ Advanced…)
         # rclone jobs are added on the rclone page and rsync jobs on the rsync page: each only offers its own options
         self.tool = "rsync" if src.get("tool") == "rsync" else "rclone"
 
@@ -94,7 +95,8 @@ class SyncJobModal(EscModal):   # → dict | None
             yield Label("[bold]Skip these[/bold] — one per line: a name (node_modules), a path from the top of Path 1 "
                         "(/Videos/raw) or a pattern (*.iso); '# …' after it is a note. Skipped files are left "
                         "alone on both sides: never copied, never deleted. Network / cloud drives mounted inside "
-                        "are always left out.", classes="hint")
+                        "are always left out, and so are temporary files: *.tmp, *.part, *.partial, *.crdownload, names ending in ~, Office and "
+                        "editor locks.", classes="hint")
             skip = TextArea("\n".join(s.get("skip") or []), id="s-skip")
             skip.styles.height = 6
             yield skip
@@ -142,8 +144,9 @@ class SyncJobModal(EscModal):   # → dict | None
                              value=str(kd), allow_blank=False, id="s-keepdays")
             yield Label("Moved into a dated folder (.backupmanager-kept — every sync leaves it alone; one-way / copy: "
                         "inside Path 2, two-way: beside each side): a source emptied by mistake or files encrypted by "
-                        "ransomware can't take the other side's copies with them. Cleared after that many days — and "
-                        "nothing is kept while that disk has less than 10% free.", classes="check-hint")
+                        "ransomware can't take the other side's copies with them. Cleared after that many days, the oldest earlier when that "
+                        "disk is getting full. On cloud storage they count towards what you pay for: a file replaced every day for "
+                        "14 days is there 14 times.", classes="check-hint")
             yield Checkbox("📸 Sync from a snapshot (ZFS)", value=bool(s.get("snap_view")), id="s-snapview")
             yield Label("Root's schedule, one-way or copy, from a folder on ZFS: every file from one moment (the "
                         "snapshot is removed afterwards). If one can't be taken, the live files are synced and the "
@@ -162,6 +165,10 @@ class SyncJobModal(EscModal):   # → dict | None
             yield Label(af[2]["label"])
             yield Select(af[2]["options"], value=af[2]["value"], allow_blank=False, id="s-alert-repeat")
             yield Label("The ones set up on the Notifications page.", classes="check-hint")
+            yield Label("\n[bold]How careful it is[/bold]")
+            with Horizontal(classes="toolbar"):
+                yield Button("⚙️ Advanced…", id="s-advanced")
+                yield Label(adv_summary({**self.adv, "mode": mode, "tool": self.tool}, "sync", self._app_state()), id="s-adv-status", classes="inline-chk")
             yield Checkbox("Create the .sync safety markers now", value=True, id="s-marker")
             yield Label("Puts a .sync file in Path 1 and Path 2. A job only runs when BOTH sides have one — "
                         "this protects against syncing an unmounted drive or the wrong folder.", classes="check-hint")
@@ -361,6 +368,20 @@ class SyncJobModal(EscModal):   # → dict | None
         if bid == "s-skip-suggest":
             self._suggest_skips()
             return
+        if bid == "s-advanced":
+            mv = self.query_one("#s-mode", Select).value
+            now = {**self.adv, "mode": "oneway" if sel_empty(mv) else str(mv), "tool": self.tool}
+            if self.tool == "rsync" and not self.existing and "keep_extra" not in self.adv:
+                ev = self.query_one("#s-extra", Input).value
+                now["keep_extra"] = keeps_extra([self._location("src"), self._location("dst")] + [x.strip() for x in ev.split(",") if x.strip()])
+
+            def chosen(v: dict | None) -> None:
+                if v is not None:
+                    self.adv.update(adv_from(v))
+                    self.query_one("#s-adv-status", Label).update(adv_summary({**now, **self.adv}, "sync", self._app_state()))
+            self.app.push_screen(FormModal("⚙️ Advanced — how careful this sync is", adv_fields(now, "sync", self._app_state()), "Use These", "primary",
+                                           adv_problem), chosen)
+            return
         if bid == "s-presteps":
             mv, tv = self.query_one("#s-mode", Select).value, self.query_one("#s-trigger", Select).value
             sv = self.query_one("#s-sched", Select).value
@@ -533,7 +554,10 @@ class SyncJobModal(EscModal):   # → dict | None
             **timing,
             "pre_steps": self.draft["pre_steps"],
             "pre_strict": self.draft["pre_strict"],
+            **self.adv,
         }
+        if tool == "rsync" and not self.existing and "keep_extra" not in self.adv:     # (a new job between two Linux disks keeps everything)
+            res["keep_extra"] = keeps_extra(locs)
         if res["pre_steps"]:
             why = sync_presteps_problem(res)
             if why:

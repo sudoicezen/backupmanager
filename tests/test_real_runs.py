@@ -8,6 +8,7 @@ import hashlib
 import json
 import asyncio
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -17,6 +18,13 @@ import pytest
 from conftest import load_bm
 
 BM = load_bm()
+
+
+def needs_two_way() -> None:
+    """Two-way syncs need rclone 1.66+ (the app says so too; Debian's and Ubuntu's own packages are older)."""
+    m = re.search(r"v(\d+)\.(\d+)", subprocess.run(["rclone", "version"], capture_output=True, text=True).stdout) if shutil.which("rclone") else None
+    if not m or (int(m.group(1)), int(m.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+")
 
 
 @pytest.fixture()
@@ -1855,7 +1863,8 @@ def test_pass4_restores_bring_back_the_right_thing(home, tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             BM.snap_restore_cmd(ctxs[0], snap, str(src.parent), "/", True)
         assert BM._drill_one(ctxs[0], 2, 50, lambda s: None)[2] == 0
-    assert ran
+    if not ran:
+        pytest.skip("none of restic, Borg and Kopia is installed")
     # a damaged archive
     import gzip
     import tarfile
@@ -3331,6 +3340,7 @@ def test_tar_leaves_another_computers_half_written_archive(home):
 def test_two_way_sync_locks_both_sides(home, tmp_path):
     """Pass 9: the lock that makes computers take turns was only put in Path 2. With the shared folder as Path 1 it was
     never seen: both synced at once. Another computer's lock in EITHER side now makes this run wait its turn."""
+    needs_two_way()
     if not shutil.which("rclone"):
         pytest.skip("rclone isn't installed")
     import time
@@ -3475,6 +3485,7 @@ def test_bringing_files_back_never_deletes_the_good_copies(home, tmp_path, keep)
     """Microscope S1 (critical): ↩ "Bring the files back" ran beside the job. A run starting meanwhile — or after it was cut
     off — took the files not back yet for deleted, and deleted the good copies on the other side. Now it's the job's own
     run: another one waits its turn, and after a cut-off the next run finishes it first. Real rclone."""
+    needs_two_way()
     import signal
     import time
     if not shutil.which("rclone"):
@@ -3514,6 +3525,7 @@ def test_bringing_files_back_never_deletes_the_good_copies(home, tmp_path, keep)
 def test_two_way_where_nothing_can_be_kept_beside(home, tmp_path):
     """Microscope S2: a remote folder inside one you can't write in: the kept-copies folder failed in the middle of the run, so
     a deleted file came back ("ok") and the first edit stopped the sync for good."""
+    needs_two_way()
     import time
     if not shutil.which("rclone") or os.geteuid() == 0:
         pytest.skip("rclone isn't installed (or root: nothing is read-only)")
@@ -3550,6 +3562,7 @@ def test_two_way_where_nothing_can_be_kept_beside(home, tmp_path):
 def test_two_way_after_copy_mode_deletes_nothing(home, tmp_path):
     """Microscope S9, S7: files deleted while the job was in Copy mode ("never deletes") were deleted on the other side by its
     first two-way run. And a lock dated in the future (a computer whose clock was ahead) blocked the pair for as long."""
+    needs_two_way()
     import time
     if not shutil.which("rclone"):
         pytest.skip("rclone isn't installed")
@@ -4703,6 +4716,7 @@ def test_tar_in_another_language_says_what_it_left_out(tmp_path):
 
 def test_two_way_baseline_compares_in_any_language(tmp_path):
     """Microscope UL-2: in en_US a differing file could be missed before a two-way baseline, and the old copy replaced the good one."""
+    needs_two_way()
     if not shutil.which("rclone") or "en_US.utf8" not in subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout:
         pytest.skip("needs rclone and en_US")
     store, side = tmp_path / "store", tmp_path / "local"
@@ -4729,7 +4743,8 @@ def test_two_way_baseline_compares_in_any_language(tmp_path):
         os.environ.pop("RCLONE_CONFIG", None) if old is None else os.environ.update(RCLONE_CONFIG=old)
     r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300, env=env)
     assert subprocess.run(["rclone", "cat", "vault:trip"], env=env, capture_output=True, text=True).stdout == "N", (r.stdout + r.stderr)[-1200:]
-    assert (BM.sync_hold(job) or {}).get("kind") == "join"
+    assert (BM.sync_hold(job) or {}).get("kind") == "join", (r.returncode, (r.stdout + r.stderr)[-1500:], "".join(
+        x.read_text()[-2500:] for x in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log")))
 
 
 def test_kept_copies_on_a_disk_with_a_space_in_its_name(tmp_path):
@@ -4897,6 +4912,7 @@ say "🛑 wrong or missing drive" 15105570 "/mnt/c: not there" 1
 def _kit_setup(tmp_path):
     """A pretend computer for the standalone restore script, run whole: its own HOME, real restic / rclone, and stand-ins for systemctl,
     sudo, crontab and loginctl that only write down what they were asked."""
+    needs_two_way()
     import tarfile
     if not shutil.which("restic") or not shutil.which("rclone"):
         pytest.skip("needs restic and rclone")
@@ -4907,7 +4923,7 @@ def _kit_setup(tmp_path):
     (b / "systemctl").write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/asked\ncase "$*" in *is-enabled*) exit 1;; esac\nexit 0\n')
     (b / "sudo").write_text('#!/bin/bash\nexec "$@"\n')
     (b / "loginctl").write_text("#!/bin/bash\nexit 0\n")
-    for n in ("inotifywait", "apt-get", "dnf", "pacman", "zypper"):      # (never installs anything here)
+    for n in ("inotifywait", "apt-get", "dnf", "pacman", "zypper", "curl"):      # (never installs anything here)
         (b / n).write_text("#!/bin/bash\nexit 0\n")
     (b / "crontab").write_text(f'#!/bin/bash\nif [ "$1" = -l ]; then cat {tmp_path}/tab 2>/dev/null || {{ echo "no crontab for x" >&2; exit 1; }}; else cat > {tmp_path}/tab; fi\n')
     for f in b.iterdir():
@@ -5256,3 +5272,232 @@ def test_kit_leaves_the_crontab_alone_when_it_cant_write_it(tmp_path):
     (tmp_path / "nopw").unlink()
     run('cron_set root "# backupmanager-sync:r" "9 9 * * * x.sh # backupmanager-sync:r"')
     assert (tmp_path / "root").read_text() == "2 2 * * * roots\n9 9 * * * x.sh # backupmanager-sync:r\n"
+
+
+def _mirror(tmp_path, n=40, **k):
+    """A mirror job with its script, run for real: (source, destination, run())."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    for d in (src, dst):
+        d.mkdir()
+        BM.ensure_sync_marker(str(d))
+    for i in range(n):
+        (src / f"f {i:03}.txt").write_text(f"file {i}\n" * 3)
+    job = {"id": "up-" + hashlib.md5(str(tmp_path).encode()).hexdigest()[:6], "label": "up", "source": str(src), "dest": str(dst), "mode": "oneway",
+           "trigger": "manual", "tool": "rclone", **k}
+    sc = tmp_path / "s.sh"
+
+    def run(*a, env=None, **change):
+        job.update(change)
+        sc.write_text(BM.render_sync_script({"syncs": [job], "mounts": []}, job).replace("\nsend_discord_error() {", "\nsend_discord_error_() {", 1).replace(
+            "\nbm_warn() {", f"\nsend_discord_error() {{ echo \"ERR $4\" >> {tmp_path}/said; }}\nbm_warn() {{ echo \"WARN $1 | $2\" >> {tmp_path}/said; return; ", 1))
+        r = subprocess.run(["bash", str(sc), *a], capture_output=True, text=True, env={**os.environ, **(env or {})}, timeout=200)
+        said = (tmp_path / "said").read_text() if (tmp_path / "said").exists() else ""
+        (tmp_path / "said").unlink(missing_ok=True)
+        return r, said
+    return job, src, dst, run
+
+
+@pytest.mark.parametrize("tool", ["rclone", "rsync"])
+def test_mirror_stops_by_share_and_says_mostly_changed(tmp_path, tool):
+    """Upgrades: a mirror also stops when more than half of its files would go (the number alone let 1000 of 1001 through); most files changed at
+    once is said, or stops when chosen."""
+    if not shutil.which(tool):
+        pytest.skip(f"needs {tool}")
+    job, src, dst, run = _mirror(tmp_path, tool=tool)
+    r, said = run()
+    assert r.returncode == 0 and not said and len(list(dst.glob("f*"))) == 40, (r, said)
+    for i in range(15):
+        (src / f"f {i:03}.txt").unlink()
+    r, said = run()                                        # 15 of 40: under 20 files and under half
+    assert r.returncode == 0 and len(list(dst.glob("f*"))) == 25, (r, said)
+    for i in range(15, 36):
+        (src / f"f {i:03}.txt").unlink()
+    r, said = run()                                        # 21 of 25
+    assert r.returncode != 0 and "ERR" in said and len(list(dst.glob("f*"))) == 25, (r, said)
+    h = BM.sync_hold(job)
+    assert h and h["kind"] == "deletes" and h["n"] == 21 and "21 files" in BM.syncs_waiting({"syncs": [job]})[0]
+    r, said = run()
+    assert "ERR" not in said, "said once, not at every run"
+    asked = next(Path(BM.sync_run_dirs(job)["status"]).glob(f"{job['id']}.asked.*"))
+    os.utime(asked, (time.time() - 8 * 86400,) * 2)
+    r, said = run()
+    assert "ERR" in said, "a week later it's said again"
+    r, said = run()
+    assert "ERR" not in said
+    os.utime(asked, (time.time() - 80 * 86400,) * 2)
+    assert "ERR" not in run(remind_days=0)[1]
+    r, said = run("--allow-deletes", "21", str(dst), remind_days=7)
+    assert r.returncode == 0 and len(list(dst.glob("f*"))) == 4 and not asked.exists() and not BM.sync_hold(job), (r, said)
+    # most files changed
+    for i in range(50):
+        (src / f"g {i}.txt").write_text("one\n")
+    assert run()[0].returncode == 0
+    for i in range(40):
+        (src / f"g {i}.txt").write_text("two and longer\n")
+    r, said = run(change_mode="hold")
+    assert r.returncode != 0 and (dst / "g 1.txt").read_text() == "one\n" and BM.sync_hold(job)["kind"] == "mirrorchanged", (r, said)
+    r, said = run(change_mode="warn")
+    assert r.returncode == 0 and "Most files of a mirror" in said and "40 of the 54" in said and (dst / "g 1.txt").read_text().startswith("two"), (r, said)
+    kept = list((dst / ".backupmanager-kept").rglob("g 1.txt"))
+    assert kept and kept[0].read_text() == "one\n"
+    # only the number, when that's chosen; no limit at all stays no limit
+    assert BM.adv_value({"max_delete": 0}, "max_delete_pct", {}) == 0 and BM.adv_value({"max_delete_pct": "50"}, "max_delete_pct", {}) == 50
+    for f in src.glob("g*"):
+        f.unlink()
+    r, said = run(max_delete_pct=0, change_mode="off")
+    assert r.returncode == 0 and len(list(dst.glob("f*"))) == 4 and not list(dst.glob("g*")), (r, said)
+
+
+def test_kept_copies_make_room_oldest_first(tmp_path):
+    """Upgrades: on a nearly full disk every kept copy went at once, also yesterday's. Now the oldest go first and the last 7 days stay — and 10% of
+    a big disk isn't "nearly full"."""
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "df").write_text(f'#!/bin/bash\nN=$(ls -d {tmp_path}/dst/.backupmanager-kept/20* 2>/dev/null | wc -l)\n'
+                          f'echo "Avail Use%"; cat {tmp_path}/free 2>/dev/null | sed "s/N/$N/" | while read -r a u n; do (( n > 0 && N <= n )) && echo "900000000000 50%" || echo "$a $u"; done\n')
+    (b / "df").chmod(0o755)
+    import datetime
+    job, src, dst, run = _mirror(tmp_path, n=3)
+    kept = dst / ".backupmanager-kept"
+
+    def fill():
+        shutil.rmtree(kept, ignore_errors=True)
+        for d in range(0, 14):
+            (kept / f"{datetime.date.today() - datetime.timedelta(days=d)}_010101" / "x").mkdir(parents=True)
+    env = {"PATH": f"{b}:{os.environ['PATH']}"}
+    left = lambda: sorted(p.name[:10] for p in kept.iterdir())   # noqa: E731
+    day = lambda d: str(datetime.date.today() - datetime.timedelta(days=d))   # noqa: E731
+    sc = lambda **k: run(**k)[0]  # noqa: E731, F841
+    body = BM.render_sync_script({"syncs": [job], "mounts": []}, job)
+    assert 'export PATH="' in body
+
+    def go(free, **k):
+        fill()
+        (tmp_path / "free").write_text(free + "\n")
+        job.update(k)
+        s = tmp_path / "t.sh"
+        t = BM.render_sync_script({"syncs": [job], "mounts": []}, job)
+        s.write_text(t.replace('umask 022\n', f'export PATH="{b}:$PATH"\numask 022\n', 1))
+        r = subprocess.run(["bash", str(s)], capture_output=True, text=True, env={**os.environ, **env}, timeout=120)
+        assert r.returncode == 0, r
+        return left()
+    assert len(go("60000000000 95% 0")) == 14                               # (60 GB free: plenty)
+    got = go("9000000000 95% 10")
+    assert got[0] == day(9) and day(0) in got, got                          # (the oldest went, until there was room)
+    got = go("9000000000 95% 0")
+    assert got[0] == day(7) and len(got) == 8, got                          # (never the last 7 days)
+    assert go("9000000000 95% 0", keep_low="clear") in ([], [day(0)])
+    assert len(go("9000000000 95% 0", keep_low="never")) == 14
+
+
+def test_restic_hold_ends_after_30_days_and_thins_after_three(tmp_path):
+    """Upgrades: the backup set aside when many files vanish is kept 30 days (it was for ever); a folder that always loses many files is thinned again
+    after three holds; it can be released from the app."""
+    src = tmp_path / "s"
+    src.mkdir()
+    BM.ensure_sync_marker(str(src))
+    pf = tmp_path / "pw"
+    pf.write_text("pw\n")
+    job = {"name": "hold30", "repo": str(tmp_path / "r"), "source": str(src), "sources": [str(src)], "password_file": str(pf), "schedule": "manual",
+           "keep_daily": 1, "keep_weekly": 0, "keep_monthly": 0, "delete_alert": 10, "alert": "off"}
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}}
+
+    def run(*a):
+        BM.generate_restic_backup_files(job, st)
+        r = subprocess.run(["bash", str(BM.SCRIPTS_DIR / "restic-backup-hold30.sh"), *a], capture_output=True, text=True, timeout=240)
+        assert r.returncode == 0, r.stdout[-2500:] + r.stderr[-800:]
+        return r.stdout
+
+    def snaps():
+        r = subprocess.run(["restic", "-r", job["repo"], "snapshots", "--json"], env={**os.environ, "RESTIC_PASSWORD": "pw"}, capture_output=True, text=True)
+        return json.loads(r.stdout)
+    held = lambda: [x for x in snaps() if "bm-held" in (x.get("tags") or [])]  # noqa: E731
+
+    def churn(k):
+        for f in src.glob("*.dat"):
+            f.unlink()
+        for i in range(20):
+            (src / f"{k}-{i}.dat").write_text(f"{k} {i}")
+    churn(0)
+    run()
+    assert not BM.held_backups(job)
+    for k in (1, 2, 3):
+        churn(k)
+        out = run()
+        assert "set aside" in out, out[-1500:]
+    until = [t for x in held() for t in x["tags"] if t.startswith("bm-until-")]
+    day = (__import__("datetime").date.today() + __import__("datetime").timedelta(days=30)).strftime("%Y%m%d")
+    assert len(held()) == 3 and set(until) == {f"bm-until-{day}"} and BM.held_backups(job)
+    churn(4)
+    out = run()
+    assert "4th run in a row" in out and "thinned again" in out and len(held()) == 3, out[-1500:]
+    # one whose day has passed is released by the next run; one without a day (from before) waits for you
+    e = {**os.environ, "RESTIC_PASSWORD": "pw"}
+    a, c = held()[0]["id"], held()[1]["id"]
+    subprocess.run(["restic", "-r", job["repo"], "tag", "--remove", f"bm-until-{day}", "--add", "bm-until-20200101", a], env=e, check=True, capture_output=True)
+    subprocess.run(["restic", "-r", job["repo"], "tag", "--remove", f"bm-until-{day}", c], env=e, check=True, capture_output=True)
+    out = run()
+    assert "Released in" in out and len(held()) == 2 and not any("bm-until-20200101" in (x.get("tags") or []) for x in snaps()), out[-1500:]
+    out = run("--release-held")
+    assert not held() and not BM.held_backups(job) and all(sorted(x["tags"]) == ["backupmanager", "hold30"] for x in snaps()), (out[-900:], [x["tags"] for x in snaps()])
+
+
+def test_extra_details_survive_rsync_and_tar(tmp_path):
+    """Upgrades: hard links, ACLs and extended attributes, when chosen."""
+    if not all(shutil.which(x) for x in ("rsync", "setfacl", "setfattr")) or not BM.keeps_extra([str(tmp_path)]):
+        pytest.skip("needs setfacl, setfattr and a Linux file system")
+    job, src, dst, run = _mirror(tmp_path, n=2, tool="rsync", keep_extra=True)
+    f = src / "f 000.txt"
+    os.link(f, src / "hard")
+    subprocess.run(["setfattr", "-n", "user.note", "-v", "hello", str(f)], check=True)
+    subprocess.run(["setfacl", "-m", "u:nobody:r", str(f)], check=True)
+    assert run()[0].returncode == 0
+    look = lambda p: (os.getxattr(p, "user.note"), "nobody" in subprocess.run(["getfacl", str(p)], capture_output=True, text=True).stdout)  # noqa: E731
+    assert look(dst / f.name) == (b"hello", True) and os.stat(dst / "hard").st_ino == os.stat(dst / f.name).st_ino
+    t = {"name": "xt", "engine": "tar", "source": str(src), "sources": [str(src)], "repo": str(tmp_path / "bk"), "schedule": "manual", "keep_last": 3,
+         "compression": "gzip", "keep_extra": True}
+    (tmp_path / "bk").mkdir()
+    BM.generate_engine_backup_files(t, {"restic_jobs": [], "backup_jobs": [t], "backrest_jobs": [], "syncs": [], "notify": {}})
+    sc = BM.backup_script_path("tar", "xt")
+    _run(sc)
+    arch = next((tmp_path / "bk").glob("xt-*")).name
+    (tmp_path / "out").mkdir()
+    r = subprocess.run(["bash", str(sc), "--restore", arch, str(tmp_path / "out")], capture_output=True, text=True)
+    assert r.returncode == 0 and look(tmp_path / "out/src" / f.name) == (b"hello", True), r
+
+
+def test_almost_stopped_is_said_once_and_never_stopped(tmp_path):
+    """Upgrades: a job that crawls (a few bytes a minute) looked busy for ever."""
+    s = tmp_path / "w.sh"
+    crawl = tmp_path / "crawl"
+    crawl.write_text("#!/usr/bin/env python3\nimport time\nfor i in range(14):\n    open('/etc/hostname').read(); time.sleep(1)\nprint('finished')\n")
+    crawl.chmod(0o755)
+    s.write_text("#!/bin/bash\n" + BM.WATCHDOG_BASH + f'\nnotify_discord() {{ echo "$1 | $3" >> {tmp_path}/said; }}\nlog() {{ echo "$*" >> {tmp_path}/log; }}\n'
+                 f'BM_WATCHDOG_TICK=1 BM_WATCHDOG_SECS=4\nbm_watchdog log\n{crawl}\n')
+    r = subprocess.run(["bash", str(s)], capture_output=True, text=True, timeout=60)
+    assert "finished" in r.stdout and (tmp_path / "said").read_text().count("almost stopped") == 1, (r, (tmp_path / "log").read_text() if (tmp_path / "log").exists() else "")
+
+
+def test_root_runs_only_commands_you_agreed_to(tmp_path, monkeypatch):
+    """Upgrades: a command in your settings went straight into root's script. Now it's shown first, and root's own file remembers what you agreed to."""
+    files = {}
+    monkeypatch.setattr(BM, "_sudo_install_file", lambda text, dest, mode: (files.__setitem__(str(dest), text), (True, ""))[1])
+    monkeypatch.setattr(BM, "read_bytes_maybe_root", lambda p: files[p].encode() if p in files else None)
+    monkeypatch.setattr(BM.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    BM.ROOT_CMDS_OK.clear()
+    job = {"id": "r1", "trigger": "cron-root", "source": "/a", "dest": "/b", "pre_steps": [{"type": "command", "command": "systemctl stop app"}]}
+    ok, msg = BM.install_pre_hook("sync", job)
+    assert not ok and "systemctl stop app" in msg and not files
+    BM.ROOT_CMDS_OK.add((BM.job_stem("sync", job), "systemctl stop app"))
+    ok, msg = BM.install_pre_hook("sync", job)
+    text = next(iter(files.values()))
+    assert ok and "systemctl stop app" in text
+    BM.ROOT_CMDS_OK.clear()
+    assert BM.install_pre_hook("sync", job)[0], "already running it: not asked again"
+    job["pre_steps"].append({"type": "command", "command": "systemctl stop"})      # (a part of one agreed to isn't agreed to)
+    assert BM.root_commands_new("sync", job) == ["systemctl stop"] and not BM.install_pre_hook("sync", job)[0]
+    # a file from before this was asked
+    p = next(iter(files))
+    files[p] = "\n".join(x for x in text.splitlines() if not x.startswith(BM.ROOT_CMD_MARK)) + "\n"
+    assert BM.root_commands_new("sync", job) == ["systemctl stop"]
+    assert BM.root_commands_new("sync", {**job, "trigger": "manual"}) == []        # (yours, run as you)

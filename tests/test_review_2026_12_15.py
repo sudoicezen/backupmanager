@@ -1928,7 +1928,7 @@ def test_doctor_small_things(tmp_path, monkeypatch, capsys):
         f.unlink()
     fields = [{"id": "port", "kind": "input", "_opt": {"Name": "port"}, "_default": ""},
               {"id": "pass", "kind": "input", "_opt": {"Name": "pass", "IsPassword": True}, "_default": ""}]
-    fn = next(v for k, v in vars(BM).items() if callable(v) and "_expand" in getattr(v, "__code__", type("", (), {"co_consts": ()})).co_consts)
+    fn = BM.rclone_collect
     args = fn(fields, {"port": "", "pass": ""}, {"port": "2222", "pass": "x"})
     assert args == ["port="], args
 
@@ -2059,4 +2059,106 @@ def test_damaged_settings_are_said_once_and_never_over_a_window():
         finally:
             f.unlink()
             mark.unlink(missing_ok=True)
+    _in_app(check)
+
+
+def test_advanced_choices_in_the_forms():
+    """Upgrades: the recommended choice is the default, others behind ⚙️ Advanced…, kept with the job, and nothing changes when it isn't opened."""
+    async def check(app, pilot):
+        got = []
+        job = {"id": "s1", "label": "L", "source": "/tmp/a", "dest": "/tmp/b", "dests": ["/tmp/b"], "mode": "oneway", "tool": "rclone", "trigger": "manual",
+               "remind_days": 1, "change_hold_pct": 40}
+        m = BM.SyncJobModal(existing=dict(job), remotes=[])
+        app.push_screen(m, got.append)
+        await pilot.pause(0.4)
+        assert "waits for your answer" in str(m.query_one("#s-adv-status", BM.Label).render())
+        m.query_one("#s-advanced", BM.Button).press()
+        await pilot.pause(0.5)
+        f = app.screen
+        assert isinstance(f, BM.FormModal)
+        v = f.collect()
+        assert v["adv_remind_days"] == "1" and v["adv_max_delete_pct"] == "50" and v["adv_change_mode"] == "warn" and v["adv_keep_low"] == "room"
+        assert BM.adv_problem({"adv_max_delete": "many"}) and not BM.adv_problem({"adv_max_delete": ""})
+        f.dismiss({**v, "adv_change_mode": "hold", "adv_max_delete": "200", "adv_slow_minutes": "60"})
+        await pilot.pause(0.4)
+        assert m.adv["change_mode"] == "hold" and m.adv["max_delete"] == 200 and m.adv["slow_minutes"] == 60 and m.adv["remind_days"] == 1
+        m.query_one("#save", BM.Button).press()
+        await pilot.pause(0.5)
+        assert got and got[0]["change_mode"] == "hold" and got[0]["max_delete"] == 200 and got[0]["remind_days"] == 1, got
+        s = BM.render_sync_script({"syncs": [], "mounts": []}, {**job, **got[0]})
+        assert 'CHG_MODE="hold"' in s and "MAX_DELETE=200 " in s and "REMIND_DAYS=1 " in s and "--timeout=60m" in s and "MAX_PCT=50 " in s and "@@" not in s
+        r = BM.ResticJobModal(existing={"name": "x", "repo": "/r", "sources": ["/tmp"], "password_file": "/tmp/p", "hold_days": 0})
+        app.push_screen(r, lambda v: None)
+        await pilot.pause(0.5)
+        r.query_one("#r-advanced", BM.Button).press()
+        await pilot.pause(0.5)
+        assert app.screen.collect()["adv_hold_days"] == "0"
+        app.screen.dismiss({"adv_hold_days": "-1"})
+        await pilot.pause(0.3)
+        assert r.adv == {"hold_days": -1}
+    _in_app(check)
+    # only what means something for the job, and nothing odd from an imported setting
+    assert BM.adv_keys({"mode": "copy"}, "sync") == ["keep_low", "slow_minutes"] and "slow_minutes" not in BM.adv_keys({"mode": "oneway", "tool": "rsync"}, "sync")
+    assert BM.adv_value({"keep_low": "$(reboot)"}, "keep_low") == "room" and BM.adv_value({"remind_days": True}, "remind_days") == 7
+    # merged: the more careful of the two
+    a = {"id": "a", "source": "/a", "dest": "/b", "dests": ["/b"], "remind_days": 0, "keep_low": "clear", "keep_extra": True}
+    b = {"id": "b", "source": "/a", "dest": "/c", "dests": ["/c"], "change_mode": "hold", "max_delete_pct": 25}
+    said = " ".join(BM.sync_merge_notes(a, b))
+    BM.merge_syncs(a, b, a)
+    assert (a["remind_days"], a["keep_low"], a["change_mode"], a["max_delete_pct"], a["keep_extra"]) == (7, "room", "hold", 25, False) and "more careful" in said
+
+
+def test_root_question_before_everything_is_written(monkeypatch):
+    """Upgrades: a restored setup's commands for root are shown once, all together; declined, the rest is written all the same."""
+    async def asked(app, pilot):      # (a start-up window that came late lies on top: away with it)
+        for _ in range(40):
+            if any(isinstance(x, BM.AgreeModal) for x in app.screen_stack):
+                break
+            await pilot.pause(0.1)
+        while not isinstance(app.screen, BM.AgreeModal):
+            app.pop_screen()
+            await pilot.pause(0.1)
+        return app.screen
+
+    async def check(app, pilot):
+        monkeypatch.setattr(BM, "read_bytes_maybe_root", lambda p: None)
+        BM.ROOT_CMDS_OK.clear()
+        app.state["syncs"] = [{"id": "r1", "label": "Root one", "source": "/a", "dest": "/b", "trigger": "cron-root", "mode": "copy",
+                               "pre_steps": [{"type": "command", "command": "echo [bold]hi"}]}]
+        ran = []
+        app._root_commands_first(True, lambda: ran.append(1))
+        box = await asked(app, pilot)
+        assert not ran
+        box.dismiss(False)
+        await pilot.pause(0.3)
+        assert ran == [1] and not BM.ROOT_CMDS_OK
+        app._root_commands_first(True, lambda: ran.append(2))
+        (await asked(app, pilot)).dismiss(True)
+        await pilot.pause(0.3)
+        assert ran == [1, 2] and BM.ROOT_CMDS_OK
+        app._root_commands_first(True, lambda: ran.append(3))
+        await pilot.pause(0.2)
+        assert ran[-1] == 3
+        BM.ROOT_CMDS_OK.clear()
+        app.state["syncs"] = []
+    _in_app(check)
+
+
+def test_weekly_summary_names_syncs_that_wait():
+    """Upgrades: a sync that waits for your answer is in the weekly summary, and a mirror held for its changes has its own approval."""
+    async def check(app, pilot):
+        j = {"id": "wait1", "label": "Photos", "source": "/a", "dest": "/b", "dests": ["/b"], "mode": "oneway", "trigger": "manual"}
+        d = BM.sync_run_dirs(j)["status"]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "wait1.held.abc").write_text("mirrorchanged 90 100 3\n/b\n")
+        assert BM.syncs_waiting({"syncs": [j, {**j, "paused": True}]}) == ["Photos: 90 files would be replaced in /b"]
+        ran = []
+        app.trigger_manual_sync = lambda job, **k: ran.append(k)
+        app._sync_hold_apply(j)
+        await pilot.pause(0.4)
+        assert isinstance(app.screen, BM.AgreeModal)
+        app.screen.dismiss(True)
+        await pilot.pause(0.3)
+        assert ran and ran[0]["allow_deletes"] == 3 and ran[0]["allow_dest"] == "/b"
+        (d / "wait1.held.abc").unlink()
     _in_app(check)

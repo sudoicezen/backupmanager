@@ -846,6 +846,8 @@
                       if hold["kind"] == "allchanged"
                       else f"✏️ {hold.get('changed', 'Many')} files changed or deleted on one side (ransomware?) — check, "
                       "then approve copying it across…" if hold["kind"] == "manychanged"
+                      else f"✏️ {hold.get('changed', 'Most')} files of this mirror changed at once (ransomware?) — check, then approve replacing them…"
+                      if hold["kind"] == "mirrorchanged"
                       else "🗑 Many files were deleted on one side — approve copying that across once…"),
                      "__sync:hold-apply")]
             if hold["kind"] == "toomany":
@@ -1018,6 +1020,8 @@
                 items.append(("", "🔑 Password & keys…", "__pw"))
             if made[0] in ("restic", "borg", "kopia", "tar") and skipped_folders(*made):     # (only while there is one)
                 items.append(("run", f"📂 Skipped folders ({len(skipped_folders(*made))})…", "__skipped"))
+            if made[0] == "restic" and held_backups(made[1]):
+                items.append(("run", "🔓 Release the backup set aside (many files were gone)…", "__release"))
         # 🧩 what add-ons add to this menu (the page's ≡ Actions, or this row's menu)
         addon_items = self._addon_entries(self._addon_where(pid, from_row, table_id)) if LOCAL_PLUGINS else []
         if row_only:
@@ -1107,6 +1111,10 @@
                 return
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])
+                return
+            if bid == "__release":
+                if made:
+                    self._release_held(made[1])
                 return
             if bid == "__skipped":
                 if made:

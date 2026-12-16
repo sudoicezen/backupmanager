@@ -63,6 +63,10 @@
                 {"kind": "checkbox", "id": "encrypt",
                  "label": "Encrypt archives with GPG (AES-256, uses the password below)",
                  "value": j.get("encrypt", False)},
+                {"kind": "checkbox", "id": "keep_extra", "value": bool(j.get("keep_extra", not editing and not j)),
+                 "label": "Keep ACLs and extended attributes, and store sparse files small (tar --acls --xattrs --sparse)"},
+                {"kind": "note", "value": "[dim]Hard links are always kept. Only folders on a Linux disk have these; unpacking needs GNU tar, "
+                                          "which every Linux system has.[/dim]"},
             ]
         fields += [
             {"kind": "textarea", "id": "excludes",
@@ -199,6 +203,7 @@
             job["keep_last"] = int(v["keep_last"])
         if engine == "tar":
             job["compression"] = v.get("compression", "zstd")
+            job["keep_extra"] = bool(v.get("keep_extra")) and all(keeps_extra([x]) for x in job_sources(job))   # (never asked of a share or a FAT stick)
             job["encrypt"] = bool(v.get("encrypt"))
 
         jobs = self.state.setdefault("backup_jobs", [])

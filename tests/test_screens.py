@@ -7778,6 +7778,8 @@ async def test_first_backup_guide_own_google_client_id(bm, monkeypatch):
     monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: f"/usr/bin/{n}")
     monkeypatch.setattr(bm, "get_rclone_remotes_detailed", lambda: [])
     put, ran = {}, []
+    monkeypatch.setenv("DISPLAY", ":0")          # (a screen, so rclone opens the browser itself)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
     monkeypatch.setattr(bm, "rclone_conf_put", lambda name, values, rtype="": (put.update(name=name, values=values,
                                                                                          rtype=rtype), (True, ""))[1])
     real = bm.subprocess.run

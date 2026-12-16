@@ -88,7 +88,9 @@ def excl_text(items) -> str:
 # Format 41 (review of 2026-12-15): a mirror's "source emptied" check uses the sync's own exclude list; "keep all" on
 # restic < 0.16; the scheduled restic check finds its address; copy destinations thinned by repository 1's host; Kopia
 # keeps every snapshot on a run whose source is empty.
-SETTINGS_FORMAT = 43
+# Format 44 (after 2026.12.16.1): the advanced choices (a mirror stops by share too, kept copies make room oldest first, reminders), restic's
+# 30-day hold, and a word when a job has almost stopped moving.
+SETTINGS_FORMAT = 44
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

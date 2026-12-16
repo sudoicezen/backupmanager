@@ -40,6 +40,8 @@ def render() -> dict[str, str]:
     fake_g = grp.struct_group(("alex", "x", 1000, []))
     grp.getgrgid = lambda gid: fake_g
     shutil.which = lambda name, *a, **k: f"/usr/bin/{name}"
+    isdir = os.path.isdir               # (the sample's /data: on some computers there is one)
+    os.path.isdir = lambda p: False if str(p) == "/data" else isdir(p)
     sys.argv = ["x", "--bootstrapped"]
     import importlib.util
     spec = importlib.util.spec_from_file_location("bm_fp", REPO / "backupmanager.py")

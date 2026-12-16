@@ -281,10 +281,10 @@
                          f"{q(rep.get('password_file') or p['job'].get('password_file', ''))}"]
                 if rep.get("env_file"):
                     fetch.append(f"set -a; . {q(os.path.expanduser(rep['env_file']))}; set +a")
-                filt = (f" --tag {q(rep.get('tag') or job_tag(p['job']))} --host \"$(hostname)\""
+                filt = (f" --tag {q(rep.get('tag') or job_tag(p['job']))} --host " + (q(rep["host"]) if rep.get("host") else "\"$(hostname)\"")
                         if snap == "latest" else "")
                 fetch += [f"restic restore {q(snap)}{filt} --target \"$R\" " +
-                          " ".join(f"--include {q(x)}" for x in disks + bases + [xml])]
+                          " ".join(f"--include {q(restic_literal(x))}" for x in disks + bases + [xml])]
             text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch, bases)
             SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
             path = SCRIPTS_DIR / f"restore-vm-{sanitize_slug(r['name']) or 'vm'}.sh"

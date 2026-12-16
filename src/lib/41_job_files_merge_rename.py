@@ -14,6 +14,17 @@ def all_jobs(state: dict) -> list[tuple[str, dict]]:
             [("cfgbak", j) for j in state.get("cfgbak_jobs", [])])
 
 
+def current_job(state: dict, kind: str, job: dict) -> dict | None:
+    """The job a window, a menu or an old list of findings means, as it is in the settings NOW (every edit puts a new object there, and it
+    may be removed). None: not there any more. What isn't a job of a list is given back as it is."""
+    key = "id" if kind == "sync" else "name"
+    if kind not in ("restic", "borg", "kopia", "tar", "backrest", "sync", "mount", "snapshot", "cfgbak") or not isinstance(job, dict) or \
+            not job.get(key):
+        return job
+    mine = [j for k, j in all_jobs(state) if k == kind and j.get(key) == job.get(key) and (kind != "snapshot" or j.get("fs") == job.get("fs"))]
+    return next((j for j in mine if j is job), mine[0] if mine else None)
+
+
 def taken_job_names(state: dict, but: dict | None = None) -> set[str]:
     """Every name a job already uses — a new or renamed job must pick another. (Sync jobs are known by 'id',
     Backrest plans by 'plan_id' and 'name', the rest by 'name'.) but: leave this job out (a rename: its own names
@@ -199,9 +210,14 @@ def artifacts_text(state: dict, kind: str, job: dict) -> str:
 
 def _gen_db() -> dict:
     try:
-        return json.loads(GENERATED_DB.read_text())
+        db = json.loads(GENERATED_DB.read_text())
     except (OSError, ValueError):
-        return {"hashes": {}, "pinned": {}}
+        db = None
+    db = db if isinstance(db, dict) else {}      # (a damaged one stopped every start)
+    for k in ("hashes", "pinned"):
+        if not isinstance(db.get(k), dict):
+            db[k] = {}
+    return db
 
 
 def _gen_save(db: dict) -> None:
@@ -415,8 +431,16 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     for t in targets:
         pf = t.get("password_file") or ""
         p = Path(os.path.expanduser(pf)) if pf else None
-        if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(old):
-            np = p.with_name(new + p.name[len(old):])
+        pre = f"{kind}-" if p and p.name.startswith(f"{kind}-{old}") else ""      # (Borg, Kopia, tar: "kopia-NAME.pass")
+        if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(pre + old):
+            rest = p.name[len(pre + old):]
+            np = p.with_name(pre + new + rest)
+            # (only its own: "web" took web3's file too, and one that another job was pointed at)
+            others = [r2 for k2, j2 in all_jobs(state) if j2 is not job and k2 in ("restic", "borg", "kopia", "tar")
+                      for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == str(p)]
+            if others or not re.match(r"(\.pass|--|-\d|-[a-z]+-)", rest):
+                notes.append(f"password file kept as it is: {p}" + (" (another job uses it too)" if others else ""))
+                continue
             if not np.exists():
                 # (copied, not moved: cut off before the settings were saved, they named a file that was gone — and
                 # saving the job again then made up a NEW password)
@@ -444,7 +468,7 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # rules THIS job added — without it the next run clears every ignore rule, yours too
     for p in list(Path(log_dir).glob(f".{old}.*")) if Path(log_dir).is_dir() else []:
         rest = p.name[len(old) + 2:]   # (only the records the scripts write — "web" never takes "web.x"'s)
-        if re.fullmatch(r"(files|copied|pruned|skips|(copied|pruned|kopia-ignores)\.[0-9a-f]{12})", rest):
+        if re.fullmatch(r"(files|copied|pruned|skips|skipped-folders|(copied|pruned|kopia-ignores|opened|had-files)\.[0-9a-f]{12})", rest):
             p.rename(p.with_name(f".{new}.{rest}"))
     kd = CONFIG_DIR / "kopia"
     for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:

@@ -77,7 +77,7 @@ def vm_storage_options(name: str) -> list[dict]:
         rc, txt = _run_quiet(["zfs", "list", "-H", "-p", "-o", "name,avail", "-d", "0"], timeout=20)
         for line in txt.splitlines() if rc == 0 else []:
             p = line.split("\t")
-            if len(p) == 2 and p[1].isdigit():
+            if len(p) == 2 and p[1].isdecimal():
                 out.append({"kind": "zvol", "where": f"{p[0]}/{name}", "free": int(p[1]),
                             "label": f"🧊 ZFS pool {p[0]}: a zvol per disk, tuned for VMs — {human_size(int(p[1]))} "
                                      f"free (removing = zfs destroy {p[0]}/{name})"})

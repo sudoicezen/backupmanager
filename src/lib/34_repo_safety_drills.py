@@ -48,6 +48,7 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
     if lim.get("battery"):
         lines += ["    BAT=0; AC=0",
                   "    for d in /sys/class/power_supply/*; do",
+                  "        [[ \"$(cat \"$d/scope\" 2>/dev/null)\" == Device ]] && continue   # (a mouse's or headset's battery)",
                   "        [[ \"$(cat \"$d/type\" 2>/dev/null)\" == Battery ]] && BAT=1",
                   "        [[ \"$(cat \"$d/type\" 2>/dev/null)\" =~ ^(Mains|USB)$ && \"$(cat \"$d/online\" 2>/dev/null)\" == 1 ]] && AC=1",
                   "    done",
@@ -99,7 +100,9 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
 
 # the restic() wrapper's test: before each destination's backup — and its 'restic copy' (a destination that gets
 # copies of the first one's snapshots) — remove stale locks, once per repository
-RESTIC_UNLOCK_IF = ('    if [[ ( "$1" == backup || "$1" == copy ) && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; '
+RESTIC_UNLOCK_IF = ('    local _a _w=""; for _a in "$@"; do [[ "$_a" == backup || "$_a" == copy ]] && { _w=1; break; }; done   '
+                    '# (options may come first)\n'
+                    '    if [[ -n "$_w" && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; '
                     'then   # always unlock')
 def install_limits(kind: str, job: dict) -> tuple[bool, str]:
     lim = job.get("limits") or {}
@@ -244,7 +247,7 @@ for line in open("/proc/stat"):
 me = os.getuid()
 others = False                                         # a restic running anywhere here (containers too)
 for d in os.listdir("/proc"):
-    if d.isdigit() and int(d) != os.getpid():
+    if d.isdecimal() and int(d) != os.getpid():
         try:
             if open("/proc/%s/comm" % d).read().strip() != "restic":
                 continue
@@ -272,7 +275,7 @@ def restic_locks_left_bash(restic_cmd: str = "restic") -> str:
             "command -v python3 >/dev/null 2>&1 || exit 1; for id in $ids; do j=$(" + restic_cmd +
             " --no-lock cat lock \"$id\" 2>/dev/null) || exit 1; "
             # (read first: a restic still writing into the pipe would count as "a restic is running")
-            "printf '%s' \"$j\" | python3 -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) + " || exit 1; done; "
+            "printf '%s' \"$j\" | python3 -I -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) + " || exit 1; done; "
             # (once more right before the unlock: a lock taken meanwhile — another run starting — means no unlock)
             "[ \"$(" + restic_cmd + " --no-lock list locks 2>/dev/null)\" = \"$ids\" ] )")
 
@@ -311,7 +314,7 @@ def borg_lock_ours_bash(repo_expr: str = '"$BORG_REPO"') -> str:
     used). Only readable for a repository in a folder here; borg itself already clears its own stale locks (same
     computer), so a lock from anywhere else — another computer sharing the repository, a server — is never broken."""
     # (borg names a lock's owner BORG_HOST_ID, else "<full host name>@<node number>" — compared whole)
-    return ("python3 -c 'import json,os,sys,socket,uuid\n"
+    return ("python3 -I -c 'import json,os,sys,socket,uuid\n"
             "d=json.load(open(sys.argv[1]+\"/lock.roster\"))\n"
             "h={x[0] for v in d.values() for x in (v or [])}\n"
             "n=str(uuid.getnode())\n"
@@ -428,7 +431,9 @@ def _sha256_file(path: str, sudo: bool) -> str | None:
         return out.split()[0] if rc == 0 and out.split() else None
     try:
         h = hashlib.sha256()
-        with open(path, "rb") as fh:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as fh:     # (a pipe in its place: never waited for)
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
@@ -493,7 +498,6 @@ def _drill_list(ctx: dict, log, waits: int = 30) -> tuple[list[dict] | None, str
 
 def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int]:
     """One destination: (identical, changed since the backup, failed). Can't list or find files = 1 failure."""
-    import random
     snaps, err = _drill_list(ctx, log)
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
@@ -501,9 +505,29 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
     snap = snaps[0]
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
     files: list[dict] = []
+    if ctx["kind"] == "kopia":      # (its cache holds what was read before: a drill must read the repository)
+        cfg = (ctx.get("envd") or {}).get("KOPIA_CONFIG_PATH")
+        if cfg and os.path.exists(cfg) and not ctx.get("fresh"):
+            with tempfile.TemporaryDirectory(prefix="bm-drill-kopia-") as kd:
+                with contextlib.suppress(OSError, ValueError):
+                    c = json.loads(Path(cfg).read_text())
+                    c.setdefault("caching", {})["cacheDirectory"] = os.path.join(kd, "cache")
+                    Path(kd, "c.config").write_text(json.dumps(c))
+                    ctx = {**ctx, "fresh": True, "envd": {**ctx["envd"], "KOPIA_CONFIG_PATH": os.path.join(kd, "c.config")}}
+                    return _drill_files(ctx, snap, n_files, max_mb, log)
+    return _drill_files(ctx, snap, n_files, max_mb, log)
+
+
+def _drill_files(ctx: dict, snap: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int]:
+    """Pick, restore and compare: (identical, changed since the backup, failed)."""
+    import random
+    files: list[dict] = []
     if ctx["kind"] == "restic":
         rc, out = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", snap["id"]), timeout=3600)
-        files = [n for n in restic_json_lines(out) if n.get("type") == "file" and 0 < int(n.get("size") or 0) <= max_mb * 2**20]
+        every = [n for n in restic_json_lines(out) if n.get("type") == "file" and int(n.get("size") or 0) > 0]
+        files = [n for n in every if int(n["size"]) <= max_mb * 2**20 and "\ufffd" not in n.get("path", "")]
+        if not files and every:      # (a folder of films: one that's bigger than the limit is better than a false alarm)
+            files = sorted(every, key=lambda n: int(n["size"]))[:1]
     else:
         roots = snap.get("paths") or ["/"]
         tries = 0
@@ -568,7 +592,8 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
                 log(f"  ✅ {p}")
             else:
                 try:
-                    mt = os.stat(live).st_mtime if not sudo else float(_run_quiet(["sudo", "-n", "stat", "-c", "%Y", live])[1] or 0)
+                    # (replaced by a sync or a copy that keeps the old date: its change time says so)
+                    mt = max(os.stat(live).st_mtime, os.stat(live).st_ctime) if not sudo else float(_run_quiet(["sudo", "-n", "stat", "-c", "%Y", live])[1] or 0)
                 except (OSError, ValueError):
                     mt = 0
                 if h_live is None or (snap_time and mt > snap_time - 60):
@@ -670,8 +695,11 @@ def one(d):
             n = json.loads(line) if line.strip().startswith("{") else {}
         except ValueError:
             continue
-        if n.get("type") == "file" and 0 < int(n.get("size") or 0) <= CFG["max_mb"] * 2 ** 20:
+        # (a name that isn't UTF-8 can't be asked for by name: not picked)
+        if n.get("type") == "file" and int(n.get("size") or 0) > 0 and not re.search("[\ufffd\udc80-\udcff]", n.get("path", "")):
             files.append(n)
+    small = [n for n in files if int(n.get("size") or 0) <= CFG["max_mb"] * 2 ** 20]
+    files = small or sorted(files, key=lambda n: int(n.get("size") or 0))[:1]      # (only big ones: the smallest of them)
     if not files:
         log("❌ No files to test in the newest backup.")
         return 0, 0, 1
@@ -704,7 +732,7 @@ def one(d):
                 log(f"  ✅ {p}")
                 continue
             try:
-                mt = os.stat(live).st_mtime
+                mt = max(os.stat(live).st_mtime, os.stat(live).st_ctime)      # (replaced by a sync with an older date: changed all the same)
             except OSError:
                 mt = 0
             if h_live is None or (snap_time and mt > snap_time - 60):
@@ -823,7 +851,7 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
         cmd = f"/bin/sh -c 'mkdir -p {log_dir} && {py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} {out}"
     svc = f"[Unit]\nDescription=backupmanager: restore drill ({job['name']})\nAfter=network-online.target\n\n" \
           f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={cmd}\n"
-    tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={d.get('schedule') or '*-*-15 04:10:00'}\n" \
+    tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(d.get('schedule') or '*-*-15 04:10:00')}\n" \
           "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
     if kind == "backrest":
         _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
@@ -1037,6 +1065,7 @@ def remove_job_side_files(kind: str, job: dict, files: list[Path] | None = None)
     root = kind == "backrest"
     if files is None:
         files, _u = job_side_paths(kind, job)
+    crumbs_forget(kind, job)
     for base in (check_unit_base(kind, job), drill_unit_base(kind, job)):
         if root:
             subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)

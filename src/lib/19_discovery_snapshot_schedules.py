@@ -38,7 +38,7 @@ def source_location(source: str, path: str) -> str:
         return p if os.path.isabs(p) else str(HOME / p)
     if is_rclone_remote(path):
         return path  # a full remote:path was typed; use it as-is
-    return join_location(source, path.strip("/"))
+    return source + remote_path(path) if source.endswith(":") else join_location(source, path.strip("/"))
 
 
 def list_subfolders(source: str, path: str) -> tuple[list[str], str]:
@@ -114,7 +114,7 @@ def parse_ssh_targets(text: str, default_user: str = "", default_port: str = "22
             host, port = m.group(1), m.group(2) or default_port
         elif hostport.count(":") == 1:
             h, _, p = hostport.partition(":")
-            if p.isdigit():
+            if p.isdecimal():
                 host, port = h, p
         t = {"user": user or default_user, "host": host, "port": str(port)}
         key = (t["user"], t["host"], t["port"])
@@ -594,7 +594,7 @@ KEEP={keep}
 MAX_DAYS={days}
 TIERS="{snapshot_tiers(job)}"   # tiered rotation: hourly,daily,weekly,monthly ('' = keep the newest KEEP)
 {outbox_bash("snapshot", job['name'], "Snapshot schedule")}
-snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
+snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(uname -n)" 15158332 "$1" fail; exit 1; }}
 if [[ "$1" != "--prune-only" ]]; then
     SNAP="$DS@${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
     zfs snapshot {rflag} "$SNAP" || snap_fail "Snapshot of $DS failed"
@@ -634,7 +634,7 @@ MAX_DAYS={days}
 TIERS="{snapshot_tiers(job)}"   # tiered rotation: hourly,daily,weekly,monthly ('' = keep the newest KEEP)
 {ROOT_DIR_GUARD_BASH}
 {outbox_bash("snapshot", job['name'], "Snapshot schedule")}
-snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
+snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(uname -n)" 15158332 "$1" fail; exit 1; }}
 # from here on: names inside it only (./…), never a path through others' folders
 bm_enter_root_dir "$DEST" 755 || snap_fail "Can't use $DEST safely: it must be a folder only root can change (see the log)"
 if [[ "$1" != "--prune-only" ]]; then
@@ -738,7 +738,7 @@ ExecStart=/bin/bash {script_dest}
 Description=Schedule for backupmanager {what}
 
 [Timer]
-OnCalendar={job['schedule']}
+OnCalendar={oncal_days_out(job['schedule'])}
 Persistent=true
 RandomizedDelaySec=1m
 

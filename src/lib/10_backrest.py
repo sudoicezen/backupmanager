@@ -61,6 +61,12 @@ def read_root_file(path: str) -> tuple[str, str]:
         return "", f"{path}: {e.strerror or e}"
 
 
+def oncal_days_out(cal: str) -> str:
+    """"Every N days" written as the days themselves (01,22): for "1/22" systemd finds no next run after some dates in time zones
+    with summer time (seen with 255: none after February 2027), and the timer would stop for good."""
+    return re.sub(r"(?<=-)0?1/(\d+)(?= |$)", lambda m: ",".join(f"{d:02d}" for d in range(1, 32, max(1, int(m.group(1))))), cal or "")
+
+
 def cron_to_oncalendar(cron: str) -> str | None:
     """Standard 5-field cron → systemd OnCalendar (numbers, *, lists, ranges, */n). None if unsupported."""
     short = {"@hourly": "hourly", "@daily": "daily", "@midnight": "daily", "@weekly": "weekly", "@monthly": "monthly",
@@ -117,7 +123,7 @@ def cron_to_oncalendar(cron: str) -> str | None:
     mo = "1/" + mo[2:] if mo.startswith("0/") else mo
     if m.startswith("0/"):
         m = f"00/{m[2:]}"
-    return f"{dpart}*-{mo}-{d} {h}:{m}:00"
+    return oncal_days_out(f"{dpart}*-{mo}-{d} {h}:{m}:00")
 
 
 def oncalendar_ok(cal: str) -> bool | None:
@@ -334,6 +340,7 @@ def br_script(job: dict) -> str:
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   # (the real folders: each still where it was when the plan was saved — not a link to /root or /etc)
+                  # (one that leads elsewhere stops it; one that isn't there was left out above)
                   '        bm_same_place "${SAVED[@]}" || exit 22\n'
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
@@ -406,7 +413,8 @@ use_dest() {{   # the repository, password and settings of destination N
 notify() {{   # notify TITLE COLOR [DETAIL] [REPORT]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
     local C=""
     case "$2" in 3066993) C=ok ;; 15158332) C=fail ;; esac
-    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C" "${{4:-}}"
+    [[ "$1" == *"finished with warnings"* ]] && C=ok      # (it ran: an outside monitor called it "missing" for as long as a folder was away)
+    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(uname -n)" "$2" "${{3:-}}" "$C" "${{4:-}}"
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 bm_last_snap() {{   # the newest snapshot of this destination's plan (its host and tags), or nothing
@@ -498,10 +506,10 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
-RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(hostname)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
+RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(uname -n)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
-    use_dest "$D"
+    use_dest "$D"; GONE=()
     WHERE="$PLAN → $(repo_show)"
     [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $WHERE"
     if [ "$ON" != 1 ]; then
@@ -513,6 +521,13 @@ for D in $(seq 0 $((NDEST - 1))); do
     # (continue from the plan's newest snapshot: with a folder added, restic's own pick — same folders — finds none
     # and would read everything again; this way only the new folder is read)
     export BM_PARENT; BM_PARENT=$(bm_last_snap)
+    # (a folder that isn't there is skipped, the others are backed up. Worked out HERE, never inside the block below: what is set on
+    # the left of a pipe is lost — the skip was then said as "✅", and the old snapshots holding that folder were removed)
+    if [ "$REAL" = 1 ]; then
+        GOP=(); GOS=(); for P in "${{PATHS[@]}}"; do if [ -d "$P" ] || [ -f "$P" ]; then GOP+=("$P"); else GONE+=("$P"); fi; done
+        for P in "${{SAVED[@]}}"; do [ -e "${{P%%::*}}" ] && GOS+=("$P"); done
+        [ ${{#GOP[@]}} -gt 0 ] && {{ PATHS=("${{GOP[@]}}"); SAVED=("${{GOS[@]}}"); }}
+    fi
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}
@@ -546,11 +561,27 @@ for D in $(seq 0 $((NDEST - 1))); do
             [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
         done
     fi
-    if [ "$SRC_EMPTY" = 1 ]; then
+    # (skipped, or not there at the place its container path stands for: the snapshot is made without it, and the old ones hold
+    # its last good copy)
+    if [ "$REAL" != 1 ]; then for S in "${{EMPTYCHK[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
+    # (empty now, with files at an earlier run, while others still have theirs: a drive that isn't mounted looks just like that)
+    HADNOTE=""
+    if [ "$SRC_EMPTY" != 1 ]; then for S in "${{EMPTYCHK[@]}}"; do
+        [ -d "$S" ] || continue
+        HN="{BR_CACHE_DIR}/.had-files-{hashlib.sha256(str(job['name']).encode()).hexdigest()[:12]}-$(printf '%s' "$S" | md5sum | cut -c1-12)"
+        if [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then : > "$HN" 2>/dev/null
+        elif [ -e "$HN" ]; then GONE+=("$S (empty now, it had files before)"); HADNOTE="$HADNOTE $HN"; fi
+    done; fi
+    if [ ${{#GONE[@]}} -gt 0 ]; then
+        echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. Old snapshots were NOT thinned: they hold its last good copy${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
+    elif [ "$SRC_EMPTY" = 1 ]; then
         echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
     elif [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
         echo "--- retention: ${{KEEP[*]}} ---"
-        if ! restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}"; then
+        ODD=$(restic "${{FLAGS[@]}}" --no-lock snapshots --json --host "$HOST" --tag "$FIRST_TAG" 2>/dev/null | bm_clock_odd)
+        if [ -n "$ODD" ]; then
+            echo "      🕰 snapshot ${{ODD%% *}} is dated ${{ODD#* }}, later than now ($(date '+%Y-%m-%d %H:%M')): old snapshots were NOT thinned (cleaning up by date would delete the wrong ones). Is this computer's clock right? If it is, remove just that one: restic forget ${{ODD%% *}} - or wait until that date has passed" >> "$RES"; RES_RC=3
+        elif ! restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}"; then
             echo "      ⚠️ retention (removing old snapshots) failed" >> "$RES"; RES_RC=3
         fi
     else
@@ -944,7 +975,7 @@ ExecStart=/bin/bash {script_dest}
 Description=Schedule for backupmanager Backrest plan '{job['plan_id']}'
 
 [Timer]
-OnCalendar={timer}
+OnCalendar={oncal_days_out(timer)}
 Persistent=true
 RandomizedDelaySec=2m
 
@@ -1090,7 +1121,7 @@ def _boot_id() -> str:
 def trash_keep_setting(state: dict) -> str:
     """'30' (days), '0' (until I delete them) or 'N' (until the computer restarts)."""
     k = str(state.get("trash_keep", state.get("trash_days", 30))).strip().upper()
-    return k if k == "N" or k.isdigit() else "30"
+    return k if k == "N" or k.isdecimal() else "30"
 
 
 ACTIVITY_LOG = CONFIG_DIR / "activity.log"                 # one JSON line per change made with this tool
@@ -1372,7 +1403,9 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
         "On first start it offers to install the tools it needs (rclone, restic, borg …).",
         "If you made a config backup (🛟 Backups › Config Backup & Restore), restore it first — that brings back "
         "every job, remote and setting in one go. Config backups:"] +
-        [f"  • '{j.get('name', '?')}' → {j.get('dest') or j.get('remote') or j.get('target') or '?'}"
+        [f"  • '{j.get('name', '?')}' → " + (", ".join(cfgbak_dest_label(d) for d in j.get("dests") or [] if isinstance(d, dict))
+                                           or "(no destination — edit it)") + (" — encrypted: its passphrase isn't on this sheet"
+                                                                               if j.get("encrypt") else "")
          for j in state.get("cfgbak_jobs", [])] +
         ([] if state.get("cfgbak_jobs") else ["  • none scheduled — add one, this sheet is the fallback"])))
     remotes = get_rclone_remotes_detailed()
@@ -1564,7 +1597,7 @@ def trash_purge(keep: str) -> int:
     n, boot, btime = 0, _boot_id(), _boot_time()
     for m in trash_items():
         old = (keep == "N" and m.get("boot_id") != boot) or \
-              (keep.isdigit() and int(keep) > 0 and time.time() - m.get("when", 0) > int(keep) * 86400)
+              (keep.isdecimal() and int(keep) > 0 and time.time() - m.get("when", 0) > int(keep) * 86400)
         if old:
             shutil.rmtree(m["dir"], ignore_errors=True)
             n += 1
@@ -1775,7 +1808,17 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
             state[lst_key].remove(entry)      # (not listed as restored: the deleted copy stays, to try again)
             return False, notes + more
         notes += more
-    units = m.get("units", [])
+    # (its script written again by this version: the old one lacks every fix since — one of them deleted every backup of a job with all
+    # its keep numbers at 0)
+    fresh = True
+    if kind in ("restic", "borg", "kopia", "tar"):
+        try:
+            fresh, msg = (generate_restic_backup_files if kind == "restic" else generate_engine_backup_files)(entry, state)
+        except OSError as e:
+            fresh, msg = False, e.strerror or str(e)
+        notes.append("✅ its script was written again by this version" if fresh else
+                     f"⚠️ its script couldn't be written again ({msg}): its timer stays off. Open ✏️ Edit and save it once.")
+    units = m.get("units", []) if fresh else []
     if any(u["scope"] == "user" for u in units):
         run_systemctl_user("daemon-reload")
     for u in units:
@@ -1944,7 +1987,7 @@ def local_users() -> list[tuple[str, int, int]]:
     try:
         for line in Path("/etc/passwd").read_text().splitlines():
             f = line.split(":")
-            if len(f) >= 7 and f[2].isdigit() and 1000 <= int(f[2]) < 60000 and not f[6].endswith(("nologin", "false")):
+            if len(f) >= 7 and f[2].isdecimal() and 1000 <= int(f[2]) < 60000 and not f[6].endswith(("nologin", "false")):
                 users.append((f[0], int(f[2]), int(f[3])))
     except OSError:
         pass

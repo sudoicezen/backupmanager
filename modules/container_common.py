@@ -204,8 +204,10 @@ def container_data_paths(info: dict) -> list[str]:
         src = m.get("Source") or ""
         if not src or any(src == x or src.startswith(x + "/") for x in skip) or src.endswith(".sock"):
             continue
-        if m.get("Type") not in ("bind", "volume") or re.fullmatch(r"[0-9a-f]{64}", m.get("Name") or ""):
-            continue            # (anonymous volumes are throw-away caches the image recreates)
+        if m.get("Type") not in ("bind", "volume"):
+            continue
+        # (unnamed volumes too: a database started without -v keeps everything in one. Some hold only a cache — a little
+        # more to back up, never a database left out)
         out.append(src)
     out = sorted(set(out))
     # drop paths inside another one in the list
@@ -256,8 +258,7 @@ def compose_from_inspect(info: dict, img: dict) -> tuple[str, str]:
         if m.get("Type") == "bind":
             vols.append(f"{m.get('Source')}:{dst}{ro}")
         elif m.get("Type") == "volume" and m.get("Name"):
-            if re.fullmatch(r"[0-9a-f]{64}", m["Name"]):
-                continue            # anonymous volume: the image makes a new one
+            # (an unnamed one by its ID: left out, the new container started on an empty one — a database gone)
             vols.append(f"{m['Name']}:{dst}{ro}")
             named.append(m["Name"])
     if vols:
@@ -358,7 +359,10 @@ def stacks_from(containers: list[dict]) -> list[dict]:
         d = d if isinstance(d, str) and d.startswith("/") and "\n" not in d else ""
         # (as full paths: podman-compose writes them relative to the folder — compose.yaml → <folder>/compose.yaml)
         files = [os.path.join(d, f) for f in (x.strip() for x in str(lab.get(
-                 "com.docker.compose.project.config_files", "")).split(",")) if f and d and _inside(os.path.join(d, f), d)]
+                 "com.docker.compose.project.config_files", "")).split(",")) if f and d and "\n" not in f and
+                 (_inside(os.path.join(d, f), d) or f.endswith((".yml", ".yaml")))]
+        # (also the ones outside the folder, or links: left out, the stack was started again without what they hold — its
+        # volumes, its ports, whole services. Only DELETING keeps to the folder: see _delete_form)
         s = st.setdefault(proj, {"name": proj, "dir": d, "files": ",".join(files), "containers": [], "running": 0})
         s["containers"].append(c)
         s["running"] += c["state"] == "running"
@@ -1005,8 +1009,31 @@ def write_text(path: str, text: str, private: bool = False) -> tuple[bool, str]:
     existed = os.path.exists(path)
     try:
         if existed:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(text)
+            # (written beside it first, then put into place: on a full disk the compose file itself was cut off)
+            import shutil
+            real = os.path.realpath(path)
+            st = os.stat(real)
+            part = f"{real}.bm-part"
+            if st.st_uid != os.geteuid() or not os.access(os.path.dirname(real), os.W_OK):
+                # (somebody else's file, or no new file can be made beside it: in place, so its owner stays)
+                with open(real, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                return True, ""
+            try:
+                with open(part, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                shutil.copymode(real, part)
+                if st.st_gid != os.stat(part).st_gid:
+                    os.chown(part, -1, st.st_gid)
+                os.replace(part, real)
+            except OSError:
+                try:
+                    os.unlink(part)
+                except OSError:
+                    pass
+                raise
         else:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if private else 0o644)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1228,8 +1255,9 @@ class ComposeEditor(bm.ModalScreen):
                     fh.write(c)
                 with open(ef, "w", encoding="utf-8") as fh:
                     fh.write(e)
+                pod = any(os.path.basename(c) == "podman-compose" for c in eng.compose)
                 cmd = list(eng.compose) + ["-p", self.stack["name"]]
-                if self.stack.get("dir"):
+                if self.stack.get("dir") and not pod:      # (podman-compose has no such option: run from the folder)
                     cmd += ["--project-directory", self.stack["dir"]]
                 for f in self.others:
                     cmd += ["-f", cf if f == self.cpath else f]
@@ -1237,7 +1265,8 @@ class ComposeEditor(bm.ModalScreen):
                     cmd += ["-f", cf]
                 cmd += ["--env-file", ef, "config"] + (["--quiet"] if eng.name == "docker" else [])
                 try:
-                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                                       cwd=self.stack["dir"] if pod and os.path.isdir(self.stack.get("dir") or "") else None)
                     ok, msg = r.returncode == 0, (r.stderr or "").strip() if r.returncode == 0 else \
                         ((r.stderr or "") + (r.stdout or "")).strip()
                 except subprocess.TimeoutExpired:
@@ -1558,7 +1587,7 @@ class Page:
             self.app.call_from_thread(self.app._show_text, title, out.strip() or "(nothing)")
         self.app.run_worker(work, thread=True, group=f"{self.p}-text")
 
-    def _compose(self, s: dict, *args: str) -> list[str] | None:
+    def _compose(self, s: dict, *args: str, lost_ok: bool = False) -> list[str] | None:
         if not self.eng.compose:
             self.app._result("Compose", False, f"Neither '{self.eng.name} compose' nor '{self.eng.name}-compose' is "
                                                "installed, so stacks can't be managed from here.")
@@ -1566,6 +1595,12 @@ class Page:
         if s["dir"] and any(os.path.basename(c) == "podman-compose" for c in self.eng.compose):
             # (podman-compose has no --project-directory: run from the stack's folder — the move's own way)
             return self._podman_up_cmd(s, list(self.eng.compose), *args)
+        gone = [x for x in s["files"].split(",") if x and not os.path.exists(x)]
+        if gone and not lost_ok and os.path.isdir(s["dir"] or "/nonexistent"):      # (a restore brings the lost file back)
+            self.app._result("🧩 " + s["name"], False, f"This stack is made of several compose files, and not all are there: "
+                             f"{', '.join(gone)}. Without them it would start again with parts missing (volumes, ports, whole "
+                             "services), so nothing was done. Put them back, or start it by hand.")
+            return None
         cmd = list(self.eng.compose) + ["-p", s["name"]]
         if s["dir"]:
             cmd += ["--project-directory", s["dir"]]
@@ -2025,7 +2060,15 @@ class Page:
                 return
             folder = os.path.expanduser(v["folder"])
             if v["switch"]:
-                rm = self.eng.base + ["rm", "-f", c["name"]]
+                rc_i, how = self.eng.run("inspect", "-f", "{{.HostConfig.AutoRemove}}", c["name"])
+                if rc_i != 0 or how.strip() == "true":
+                    self.app._result("🧩 To compose", False, f"{c['name']} removes itself — and its unnamed volumes — the moment "
+                                     "it stops (--rm), or couldn't be asked. Make the stack without switching over, copy its "
+                                     "data, then change over by hand." if rc_i == 0 else f"Couldn't ask about {c['name']}.")
+                    return
+                # (stopped first, so it can finish writing; rm -f is a kill)
+                rm = ["sh", "-c", shlex.join(self.eng.base + ["stop", c["name"]]) + " && " +
+                      shlex.join(self.eng.base + ["rm", c["name"]])]
                 if find_compose_file(folder):
                     self.app._result("🧩 To compose", False, f"{folder} already has a compose file.")
                     return
@@ -2097,11 +2140,17 @@ class Page:
         if not stacks or not self.eng.compose:
             self.app._result("⬆ Update", True, "No running stacks." if self.eng.compose else "Compose isn't installed.")
             return
-        cmds = []
+        cmds, going = [], []
         for s in stacks:
             pull, up = self._compose(s, "pull"), self._compose(s, "up", "-d")
+            if not pull or not up:      # (its compose file is gone: said above; the others go on)
+                continue
+            going.append(s)
             cmds.append(f"echo {shlex.quote('>>> ' + s['name'])} && {shlex.join(pull)} && {shlex.join(up)} || "
                         f"echo {shlex.quote('❌ ' + s['name'] + ' failed')}")
+        if not going:
+            return
+        stacks = going
         self.app._confirm(f"⬆ Update {len(stacks)} stack(s)?", "Pulls newer images for every running stack and "
                           "recreates the containers whose image changed (a short restart each):\n\n"
                           + "\n".join(f"• {s['name']}" for s in stacks), "Update All",
@@ -2354,9 +2403,13 @@ class Page:
     def restore_volume(self, name: str) -> None:
         def work() -> None:
             mp, _u = self._vol_mount(name)
-            rc, out = self.eng.run("ps", "-a", "--filter", f"volume={name}", "--filter", "status=running",
-                                   "--format", "{{.Names}}")
-            running = out.split() if rc == 0 else []
+            rc, out = self.eng.run("ps", "-a", "--filter", f"volume={name}", "--filter", "status=running", "--filter",
+                                   "status=paused", "--filter", "status=restarting", "--format", "{{.Names}}")
+            if rc != 0:      # (no answer isn't "nobody uses it")
+                self.app.call_from_thread(self.app._result, "📥 " + name, False, "Couldn't ask which containers use it — "
+                                          "nothing was changed.")
+                return
+            running = out.split()
             self.app.call_from_thread(self._restore_form, name, mp, running)
         self.app.run_worker(work, thread=True, group=f"{self.p}-op")
 
@@ -2368,8 +2421,10 @@ class Page:
             self.app._result("📥 " + name, False, f"Stop the containers using it first: {', '.join(running)} "
                              "(Actions › Containers › Stop several).")
             return
-        default_dir = (self.app.state.get("compose_backup_dest") or {}).get("folder") or \
-            str(bm.HOME / "backupmanager-compose-backups")
+        last = self.app.state.get("compose_backup_dest") or {}
+        # (only a folder of this computer: a cloud's was used as if it were here)
+        default_dir = last.get("folder") if os.path.isabs(str(last.get("folder") or "")) and \
+            (last.get("source") or last.get("src") or bm.LOCAL_SOURCE) == bm.LOCAL_SOURCE else str(bm.HOME / "backupmanager-compose-backups")
         fields = [
             {"kind": "note", "value": f"Puts a tarball made with 💾 Back up (to a tarball) back into {name} "
                                       f"({mp}). Needs sudo — the files keep their original owners."},
@@ -2378,6 +2433,8 @@ class Page:
             {"kind": "input", "id": "pw", "label": "Passphrase (only for .gpg files):", "password": True},
             {"kind": "checkbox", "id": "wipe", "value": True,
              "label": "Empty the volume first — otherwise files not in the backup stay"},
+            {"kind": "checkbox", "id": "keep", "value": True,
+             "label": "Keep what's in it now, as a tarball next to your other ones"},
         ]
 
         def go(v) -> None:
@@ -2403,10 +2460,19 @@ list=$(mktemp); trap 'rm -f "$list"' EXIT
 {src} | tar {dec} -t > "$list" 2>/dev/null || {{ echo "❌ Couldn't read the whole tarball (damaged, cut off, or a wrong passphrase?) — the volume wasn't touched"; exit 1; }}
 first=$(head -n 1 "$list")
 [ -n "$first" ] || {{ echo "❌ The tarball is empty — the volume wasn't touched"; exit 1; }}
+# (whose data is it? This volume's folder when it's in there; else the one folder everything is in. Anything else — compose
+# files, several folders, one of another volume — emptied the volume, put the wrong files in and said it went well)
+own=$(grep -m1 -E {shlex.quote("(^|/)volumes/" + re.escape(name) + "/(_data/)?$")} "$list" || true)
+[ -n "$own" ] && first="$own"
+case "$first" in */) ;; *) echo "❌ This tarball holds files, not one volume's folder ($first) — the volume wasn't touched"; exit 1 ;; esac
+if [ -z "$own" ] && awk -v f="$first" 'index($0, f) != 1 {{ bad=1; exit }} END {{ exit !bad }}' "$list"; then
+    echo "❌ This tarball holds several folders, and none is this volume's — the volume wasn't touched. In it:"; cut -d/ -f1-6 "$list" | sort -u | head -n 10; exit 1
+fi
 strip=$(printf '%s' "${{first%/}}" | awk -F/ '{{print NF}}')
+{('S=' + shlex.quote(os.path.join(default_dir, f'volume-{name}-before-restore-')) + '$(date +%Y%m%d-%H%M%S).tar.gz; mkdir -p ' + shlex.quote(default_dir) + '; ( umask 077; sudo -n tar -C ' + mpq + ' -czf - . > "$S" ) || { echo "❌ Could not save what is in it now — the volume was not touched"; rm -f "$S"; exit 1; }; echo ">>> What was in it is kept in $S"') if v.get('keep', True) else ':'}
 echo ">>> The tarball holds $first — restoring its contents into "{mpq}
 {'sudo -n find ' + mpq + ' -mindepth 1 -delete && echo ">>> Emptied the volume"' if v['wipe'] else ':'}
-{src} | sudo -n tar {dec} -x -p --numeric-owner --strip-components="$strip" -C {mpq} || {{ echo "❌ restore failed"; exit 1; }}
+{src} | sudo -n tar {dec} -x -p --numeric-owner --strip-components="$strip" -C {mpq} "$first" || {{ echo "❌ restore failed"; exit 1; }}
 echo ">>> ✅ Restored {name} — start its containers again."
 """
             env = dict(os.environ)
@@ -2496,7 +2562,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
                     ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                     ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
                     ("♻ Restore the whole stack from a backup…", lambda: self._managed(s, "Restore", lambda: self.app._stack_restore(
-                        s, list(self.eng.base), self._compose(s) or []))),
+                        s, list(self.eng.base), self._compose(s, lost_ok=True) or []))),
                     ("✖ Forget (remove from this list — files aren't touched)", lambda: self._forget(s)),
                     ("🗑 Delete this stack…", lambda: self._managed(s, "Delete", lambda: self.delete_stack(s)))]
         return mv + [("▶ Up (start / create everything)", lambda: self._managed(s, "Start", lambda: self._stack_cmd(
@@ -2504,7 +2570,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                 ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
                 ("♻ Restore the whole stack from a backup…", lambda: self._managed(s, "Restore", lambda: self.app._stack_restore(
-                    s, list(self.eng.base), self._compose(s) or []))),
+                    s, list(self.eng.base), self._compose(s, lost_ok=True) or []))),
                 ("🔁 Restart", lambda: self._stack_cmd(s, f"🔁 Restarting {nm}", "restart")),
                 ("⬆ Update: pull newer images & recreate", lambda: self._managed(s, "Update", lambda: self._stack_update(s))),
                 ("📜 Logs (last 200 lines per service)", lambda: self._stack_text(s, "logs", "--tail", "200", "-t")),
@@ -2811,6 +2877,17 @@ echo ">>> ✅ Restored {name} — start its containers again."
                                  f"{', '.join(COMPOSE_NAMES)}). ➕ New Stack creates one.")
                 return
             name = re.sub(r"[^a-z0-9_-]", "", os.path.basename(folder.rstrip("/")).lower()) or "stack"
+            # (the name its own file gives it — Immich's does: under another one, compose makes new, empty volumes)
+            own = re.search(r"(?m)^name:\s*[\"']?([a-z0-9][a-z0-9_-]*)[\"']?\s*(#.*)?$", read_text(f)[0] or "")
+            if own:
+                name = own.group(1)
+            taken = next((x for x in self.stacks if x["name"] == name and x.get("dir") and
+                          os.path.realpath(x["dir"]) != os.path.realpath(folder)), None)
+            if taken:      # (Save & Apply would have replaced that one's containers)
+                self.app._result("📂 Open", False, f"There's already a stack called '{name}', in {taken['dir']}. Two stacks of one "
+                                 f"name replace each other's containers: rename this folder, or write another name: line at the "
+                                 f"top of {f}.")
+                return
             s = next((x for x in self.stacks if x["dir"] == folder), None)
             if not s:
                 self._remember(name, folder, f)
@@ -3072,6 +3149,8 @@ echo ">>> ✅ Restored {name} — start its containers again."
                     pass
             if os.path.exists(dst) or os.path.islink(dst):
                 why.append(f"{dst} exists already.")
+            if self._share_folder(s):
+                why.append(f"{', '.join(self._share_folder(s))} use(s) the same folder: it would be moved from under them.")
             if self._inside(root, src):
                 why.append("The stacks folder is inside this stack's folder.")
             try:
@@ -3326,6 +3405,8 @@ echo ">>> ✅ Restored {name} — start its containers again."
         def validate(v) -> str | None:
             if not re.match(r"^[a-z0-9][a-z0-9_-]*$", v["name"]):
                 return "Use lower-case letters, digits, - and _ (start with a letter or digit)."
+            if v["name"] in self._known() or any(x.get("name") == v["name"] for x in self.stacks):
+                return f"A stack called {v['name']} exists already: starting this one would replace its containers. Choose another name."
             if not os.path.isabs(os.path.expanduser(v["parent"])):
                 return "The folder must be a full path."
             return None
@@ -3463,7 +3544,8 @@ echo ">>> ✅ Restored {name} — start its containers again."
                     "_new": True, "name": bm.sanitize_slug(f"{label}-compose"), "source": paths[0], "sources": paths,
                     "pre_steps": [], "schedule": "*-*-* 02:30:00"},
                     notice="Prefilled with the compose stack's files — pick the repository and Save." +
-                           (" Some files are only readable by root: a scheduled job runs as root, so that's fine."
+                           (" ⚠️ Some of these files only root may read, and this job runs as you: it would leave them out. Give "
+                            "yourself the right to read them first, or use a tarball made with sudo instead."
                             if needs_root else "")),
                     lambda r: r and self.app._save_restic_entry(r))
             elif how.startswith("new-"):
@@ -3665,11 +3747,19 @@ rm -f "$out"
             self.app.call_from_thread(self._delete_form, s, vols, size)
         self.app.run_worker(work, thread=True, group=f"{self.p}-op")
 
+    def _share_folder(self, s: dict) -> list[str]:
+        """Other stacks whose folder is this one's too (one.yml and two.yml side by side)."""
+        me = os.path.realpath(s.get("dir") or "/nonexistent")
+        return [x["name"] for x in self.stacks if x["name"] != s["name"] and x.get("dir") and os.path.realpath(x["dir"]) == me]
+
     def _folder_ok_to_delete(self, d: str) -> str:
         """'' when the folder may be deleted, otherwise why not."""
         if not d or not os.path.isabs(d):
             return "its folder isn't known"
         rp = os.path.realpath(d)
+        here = [x["name"] for x in self.stacks if x.get("dir") and os.path.realpath(x["dir"]) == rp]
+        if len(here) > 1:
+            return f"{len(here)} stacks share it ({', '.join(here)})"
         inside = mounts_inside(rp)
         if inside:      # (rm -rf goes into them: a NAS share or disk mounted in a stack's folder was emptied too)
             return (f"another disk or share is mounted inside it ({', '.join(inside[:3])}) and would be emptied too — "
@@ -3692,7 +3782,7 @@ rm -f "$out"
     def _delete_form(self, s: dict, vols: list[str], size: str) -> None:
         files = [f for f in self._stack_files(s) if s.get("dir") and _inside(f, s["dir"])]   # (only its own folder's)
         env = os.path.join(s["dir"], ".env") if s.get("dir") else ""
-        if env and os.path.exists(env):
+        if env and os.path.exists(env) and not self._share_folder(s):     # (another stack's too: it stays)
             files.append(env)
         folder_problem = self._folder_ok_to_delete(s.get("dir", ""))
         running = sum(1 for c in s.get("containers", []) if c.get("state") == "running")
@@ -3737,6 +3827,10 @@ rm -f "$out"
             kept = bm.trash_save("stack", {"name": s["name"], "engine": self.eng.name, "dir": s.get("dir", ""),
                                            "files": ",".join(self._stack_files(s)),
                                            "data_deleted": whole or rm_vols}, files)
+            if files and not kept and bm._TRASH_STATE.get("trash_enabled", True):
+                self.app._result("🗑 Delete", False, "The copy of its compose file(s) and .env couldn't be made (is the disk "
+                                 "full?) — nothing was deleted.")
+                return
             down = self._compose(s, "down", "--remove-orphans", *(["-v"] if rm_vols else [])) if self.eng.compose else None
             label = f"label=com.docker.compose.project={s['name']}"
             base = shlex.join(self.eng.base)
@@ -3745,6 +3839,9 @@ rm -f "$out"
                         f"[ -z \"$ids\" ] || {base} rm -f $ids")
             lines.append(f"{shlex.join(down)} || {{ echo '(compose down failed — removing its containers directly)'; "
                          f"{fallback}; }}" if down else fallback)
+            # (still there? Then nothing of it is deleted: the files went, the containers ran on, and it said "deleted")
+            lines.append(f"left=$({base} ps -aq --filter {shlex.quote(label)}) && [ -z \"$left\" ] || {{ echo '!!! Its containers "
+                         "could not be removed — its files are still there. See the lines above.'; exit 1; }")
             if rm_vols and vols:
                 lines.append(f"{base} volume rm {' '.join(shlex.quote(x) for x in vols)} 2>/dev/null; true")
             if whole:

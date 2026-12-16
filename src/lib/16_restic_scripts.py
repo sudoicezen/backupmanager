@@ -14,18 +14,97 @@ def new_secret_file(folder, base: str, ext: str) -> tuple[int, str]:
             continue
     raise OSError(f"no free file name for {stem}{ext} in {folder}")
 
-def src_empty_bash() -> str:
-    """One "source emptied" check for every engine (restic, Borg, Kopia, tar) — written once, so no engine is without
-    it (review of 2026-12-15: syncs, Kopia and restic each missed theirs in turn). Sets SRC_EMPTY=1 when every
-    source holds nothing but its .sync marker and breadcrumb."""
-    return ("# (every source empty but its .sync marker and breadcrumb — deleted by mistake, or by ransomware: the backup\n"
-            "# is still made, but old backups are NOT thinned this run — keeping only the last few would push out every\n"
-            "# good copy)\n"
-            "SRC_EMPTY=1\n"
-            'for S in "${SOURCE_DIRS[@]}"; do\n'
-            '    [[ -n "$(find "$S" -mindepth 1 \\( -type d \\( "${SRC_EMPTY_PRUNE[@]:--false}" \\) -prune \\) -o '
-            '\\( "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit \\) 2>/dev/null)" ]] && SRC_EMPTY=0\n'
-            "done")
+# 📂 The job's folders, each looked at like a destination (the owner, 2026-12-15): one that isn't there — its drive
+# unplugged, a share away, its .sync marker gone, suddenly empty — is skipped, and the others are backed up; one missing
+# folder used to stop the whole job. Written once, for restic, Borg, Kopia and tar. While one is skipped nothing old is
+# removed (a backup without it would push out its last good copies), and it's said once, then weekly, then when it's back.
+SOURCES_BASH = r"""
+bm_src_empty() {   # bm_src_empty FOLDER → true when it holds nothing but its .sync marker, breadcrumb and what the job leaves out
+    # (what isn't backed up isn't a file of yours here: the job's own repository in that folder, a network drive)
+    if [[ -z "${SRC_NOT[*]:-}" ]]; then
+        local M
+        SRC_NOT=("${SRC_EMPTY_PRUNE[@]:--false}")
+        while IFS= read -r M; do [[ -n "$M" ]] && SRC_NOT+=(-o -path "$(bm_literal "$M")"); done \
+            < <(bm_dests_inside "${SOURCE_DIRS[@]%/}"; bm_net_mounts "${SOURCE_DIRS[@]%/}")
+    fi
+    [[ -z "$(find "${1%/}/" -mindepth 1 \( -type d \( "${SRC_NOT[@]}" \) -prune \) -o \( "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit \) 2>/dev/null)" ]]
+}
+bm_src_note() { echo "$LOG_DIR/.$SRC_JOB.had-files.$(printf '%s' "$1" | md5sum | cut -c1-12)"; }   # it had files at an earlier run
+bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the folders to back up now; SRC_SKIPPED: the others
+    local ENGINE="$1" k S WHY BACK="" SAY="" OLD="" OUT=""
+    local -a GO=() IDS=() WHYS=() EMPTY=() BAD=() NOW=()
+    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
+    for k in "${!SOURCE_DIRS[@]}"; do
+        S="${SOURCE_DIRS[$k]}"; WHY=""
+        if [[ ! -d "$S" ]]; then WHY="Source directory $S does not exist - is its drive or share away?"
+        elif [[ -L "${S%/}" ]]; then   # (a link is saved as a link: the backup would be empty, and marked ✅)
+            WHY="$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)"
+        elif ! check_marker "$S"; then WHY="$S: $MARKER_INFO"
+        elif ! crumb_guard source "$S" "${CRUMB_SRC_IDS[$k]:-}"; then WHY="$CRUMB_INFO"
+        fi
+        if [[ -n "$WHY" ]]; then BAD+=("$S"); WHYS+=("$WHY"); continue; fi
+        if bm_src_empty "$S"; then EMPTY+=("$k"); else : > "$(bm_src_note "$S")"; fi
+        GO+=("$k")
+    done
+    if (( ${#GO[@]} == 0 )); then
+        for WHY in "${WHYS[@]}"; do log_line "ERROR: $WHY"; done
+        log_line "ABORTED: nothing backed up - none of this job's folders can be backed up"
+        notify_discord "🛑 $ENGINE Backup Aborted (no folder to back up)" 15158332 "$(printf '%s\n' "${WHYS[@]}")"
+        exit 1
+    fi
+    # (empty now, files at an earlier run, and the others still have theirs: an unmounted drive often looks just like this)
+    if (( ${#EMPTY[@]} == ${#GO[@]} )); then
+        # (every one is empty — deleted by mistake, or by ransomware: the backup is still made, but old ones are NOT thinned:
+        # keeping only the last few would push out every good copy)
+        SRC_EMPTY=1
+    else
+        for k in "${EMPTY[@]}"; do
+            S="${SOURCE_DIRS[$k]}"
+            [[ -e "$(bm_src_note "$S")" ]] || continue
+            BAD+=("$S"); WHYS+=("$S is empty, and had files at an earlier run - a drive that isn't mounted, or deleted by mistake?")
+            OUT+=" $k "
+        done
+    fi
+    for k in "${GO[@]}"; do
+        [[ "$OUT" == *" $k "* ]] || { NOW+=("${SOURCE_DIRS[$k]}"); IDS+=("${CRUMB_SRC_IDS[$k]:-}"); }
+    done
+    SOURCE_DIRS=("${NOW[@]}"); CRUMB_SRC_IDS=("${IDS[@]}"); SRC_SKIPPED=("${BAD[@]}")
+    for WHY in "${WHYS[@]}"; do log_line "SKIPPED this folder: $WHY"; done
+    [[ -f "$SRC_STATE" ]] && OLD=$(cat -- "$SRC_STATE")
+    SRC_SAME=0; [[ "$OLD" == "$(printf '%s\n' "${BAD[@]}")" ]] && SRC_SAME=1     # (the same folders as last time: the two backups compare)
+    while IFS= read -r S; do
+        # (one taken out of the job meanwhile isn't "back")
+        [[ -n "$S" ]] && ! printf '%s\n' "${BAD[@]}" | grep -qxF -- "$S" && printf '%s\n' "${SOURCE_DIRS[@]}" | grep -qxF -- "$S" && BACK+="$S"$'\n'
+    done <<< "$OLD"
+    while IFS= read -r S; do
+        [[ -n "$S" ]] && ! grep -qxF -- "$S" <<< "$OLD" && SAY=1
+    done < <(printf '%s\n' "${BAD[@]}")
+    if (( ${#BAD[@]} )); then
+        # (one path per line; written when the list changes and when it's said again: its date is when it was last said)
+        [[ -z "$SAY" && -n "$(find "$SRC_STATE" -mmin +10080 2>/dev/null)" ]] && SAY=1
+        if [[ -n "$SAY" || -n "$BACK" ]]; then printf '%s\n' "${BAD[@]}" > "$SRC_STATE"
+        elif [[ "$SRC_SAME" != 1 ]]; then      # (one taken out of the job: the list changes, the day it was said doesn't)
+            printf '%s\n' "${BAD[@]}" > "$SRC_STATE.new" && touch -r "$SRC_STATE" "$SRC_STATE.new" && mv -f "$SRC_STATE.new" "$SRC_STATE"
+        fi
+        BM_GOT=""
+        [[ -n "$SAY" ]] && notify_discord "📂 $ENGINE: ${#BAD[@]} folder(s) skipped" 15105570 "$(printf '%s\n' "${WHYS[@]}")"$'\n\n'"The other ${#NOW[@]} folder(s) of this job are backed up as usual. Until it's back, no old backup is removed, so its last good copies stay (that uses more space). Not coming back, or meant to be empty? Enter on the job › 📂 Skipped folders."
+        # (nobody got it: said again at the next run, not in a week)
+        [[ -n "$SAY" && "$BM_GOT" == 0 ]] && touch -d '8 days ago' "$SRC_STATE" 2>/dev/null
+    else
+        rm -f -- "$SRC_STATE"
+    fi
+    if [[ -n "$BACK" ]]; then
+        log_line "Back again: $(paste -sd ',' <<< "${BACK%$'\n'}")"
+        BM_FORCE=1 notify_discord "✅ $ENGINE: folder(s) back" 15105570 "${BACK}Backed up again with the others from this run on.$( (( ${#BAD[@]} )) || echo " Old backups are cleaned up again too.")"
+    fi
+    return 0
+}
+bm_prune_refused() {   # JOB → true (and said) while a folder of the job is skipped: its last good copies are in the old ones
+    [[ -s "$LOG_DIR/.$1.skipped-folders" ]] || return 1
+    log_line "NOT thinned: this job skips $(paste -sd ',' "$LOG_DIR/.$1.skipped-folders") for now - the old backups hold its last good copies. Enter on the job › 📂 Skipped folders to decide."
+    return 0
+}
+"""
 
 
 def src_empty_skip_bash(job: dict, engine: str = "restic") -> str:
@@ -72,6 +151,47 @@ def keep_old_password(p: Path, new: str) -> None:
         p.with_name(p.name + ".changed").write_text(str(keep) + "\n")
         log_activity("Passwords", f"Password for {p.name} changed — the old one kept as {keep.name} (backups made "
                      "before still need it)")
+
+
+def forget_job_notes(logs: Path, name: str) -> None:
+    """A NEW job never inherits what a removed one of that name remembered: "this repository opened before" refused it at every run."""
+    for pat in ("opened.*", "had-files.*", "pruned.*", "skipped-folders", "files", "copied*"):
+        for f in Path(logs).glob(f".{glob_escape(name)}.{pat}") if Path(logs).is_dir() else []:
+            with contextlib.suppress(OSError):
+                f.unlink()
+
+
+def free_secret_slug(state: dict, slug: str, kind: str, name: str) -> str:
+    """The name for a job's password file — never one another job's password is in (a renamed job may still use the old name's: a new
+    password written there locked it out of its backups)."""
+    used = {os.path.expanduser(str(r.get("password_file") or "")) for k in ("restic_jobs", "backup_jobs") for j in state.get(k) or []
+            if not (j.get("name") == name and (j.get("engine") or "restic") == kind) for r in [j, *(j.get("extra_repos") or [])]}
+    out, n = slug, 2
+    while str(RESTIC_SECRETS_DIR / f"{out}.pass") in used:
+        out, n = f"{slug}-{n}", n + 1
+    return out
+
+
+def glob_escape(s: str) -> str:
+    return re.sub(r"([*?[])", r"[\1]", s)
+
+
+def password_file_problem(path: str) -> str | None:
+    """Can this be a job's password file? (Only root may open it, or it's a folder: the app ended, or every run failed.)"""
+    p = Path(os.path.expanduser((path or "").strip()))
+    if not (path or "").strip():
+        return None
+    if not p.is_absolute():
+        return "Password file: type a full path (starting with /)."
+    try:
+        if p.is_dir():
+            return f"{p} is a folder — name the password file in it."
+        if p.exists():
+            return None if os.access(p, os.R_OK) else f"You can't read {p}: only another user (root?) may. Choose a file of yours."
+        up = next((x for x in p.parents if x.exists()), Path("/"))
+        return None if os.access(up, os.W_OK | os.X_OK) else f"{p} doesn't exist, and you can't write in {up}."
+    except OSError as e:
+        return f"You can't use {p}: {e.strerror or e}."
 
 
 def ensure_restic_password_file(
@@ -181,7 +301,7 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
 bm_last2() {   # bm_last2 TAG → this computer's two newest snapshots of the tag (older first), whatever folders each had
     # (by the moment each was made — compared as times, not text: an autumn clock change would misorder text)
-    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -c 'import json, re, sys
+    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -I -c 'import json, re, sys
 from datetime import datetime
 def when(x):
     try:
@@ -190,6 +310,28 @@ def when(x):
         return 0
 s = sorted(json.load(sys.stdin) or [], key=when)
 print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
+}
+bm_clock_odd() {   # stdin: the tool's own JSON list → the newest one dated after now (10 minutes' grace), as "id date"; else nothing
+    # (a clock that was ahead for a while, or is behind now: "keep the newest" then keeps the wrong ones, and each new backup was
+    # deleted in the run that made it, with a tick)
+    python3 -I -c 'import json, re, sys, time
+from datetime import datetime
+best = (0, "", "")
+def walk(v):
+    global best
+    if isinstance(v, list):
+        for x in v: walk(x)
+    elif isinstance(v, dict):
+        t = str(v.get("time") or v.get("startTime") or v.get("start") or "")
+        m = re.match(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:[.]\d+)?(Z|[+-]\d\d:\d\d)?", t)
+        if m:
+            z = (m.group(3) or "").replace("Z", "+00:00")
+            e = datetime.fromisoformat(m.group(1) + "T" + m.group(2) + z).timestamp()
+            if e > best[0]: best = (e, str(v.get("short_id") or v.get("archive") or v.get("id") or "")[:60], m.group(1) + " " + m.group(2))
+        for k in ("archives", "snapshots"): walk(v.get(k))
+try: walk(json.load(sys.stdin))
+except ValueError: pass
+if best[0] > time.time() + 600: print(best[1], best[2])' 2>/dev/null
 }
 bm_keep_none() {   # true when every "keep" number is 0 (or empty): that's no rule at all — everything is kept. restic itself
     # says so only without --keep-tag; with it, it removed EVERY snapshot that isn't held (pass 3 of 2026-12-15)
@@ -327,7 +469,7 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
     {
         echo "backupmanager - what was NOT backed up, and why"
         echo "Job:      $W"
-        echo "Computer: $(hostname) - $(date '+%Y-%m-%d %H:%M')"
+        echo "Computer: $(uname -n) - $(date '+%Y-%m-%d %H:%M')"
         echo "The backup itself was made: everything else is in it. $BM_SKIP_N item(s) are not:"
         for C in denied ioerr missing changed gone other; do
             S=$(printf '%s\n' "$ITEMS" | awk -F '\t' -v c="$C" '$1 == c')
@@ -489,7 +631,7 @@ bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stoppe
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | tail -c 6000 | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi
@@ -508,7 +650,7 @@ notify_discord() {{
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
     local SAFE_REPO=$(json_escape "$(printf '%s' "${{RESTIC_REPOSITORY:-${{REPOS[*]}}}}" | bm_hide_pw)")
-    local HOST=$(hostname)
+    local HOST=$(uname -n)
     local PAYLOAD
     PAYLOAD=$(cat <<EOF
 {{
@@ -571,18 +713,26 @@ ensure_repo() {{
     local MODE="$1" CHECK RC
     CHECK=$(restic --no-lock cat config 2>&1 >/dev/null)   # (only looking: a leftover lock never says "can't open")
     RC=$?
-    (( RC == 0 )) && return 0
+    local SEEN_OK="$LOG_DIR/.{slug}.opened.$(printf '%s' "$RESTIC_REPOSITORY" | md5sum | cut -c1-12)"
+    (( RC == 0 )) && {{ : > "$SEEN_OK"; return 0; }}
     # (restic adds "Is there a repository at the following location" to every failure: a server that's off, a password
     # file that's gone — never "Initializing new repository" then, as if the backups had vanished)
-    if grep -qiE "dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|Resolving password|wrong password|subprocess ssh|unable to start the sftp" <<< "$CHECK"; then
-        log_line "ERROR: can't open $(bm_hide_pw <<< "$RESTIC_REPOSITORY"): $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
+    if grep -qiE "dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|Resolving password|wrong password|could not resolve|connection closed|kex_exchange|host key verification failed|not found in known_hosts|unexpected eof|unable to start the sftp" <<< "$CHECK"; then
+        log_line "ERROR: can't open $(bm_hide_pw <<< "$RESTIC_REPOSITORY"): $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
         [[ -n "$MODE" ]] && return 1
-        notify_discord "❌ Restic: the repository can't be reached" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | tail -n 2 | cut -c1-400). The backups in it aren't touched."
+        notify_discord "❌ Restic: the repository can't be reached" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | cut -c1-400). The backups in it aren't touched."
         return 1
     fi
     if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
         if [[ -n "$MODE" || "$ALLOW_INIT" != "1" ]]; then
             log_line "Repository $RESTIC_REPOSITORY has not been initialised yet (run a backup first)."
+            return 1
+        fi
+        # (it opened at an earlier run: a disk that isn't mounted on the server, not a reason for a new, empty one)
+        if [[ -e "$SEEN_OK" ]]; then
+            local WHERE; WHERE=$(bm_hide_pw <<< "$RESTIC_REPOSITORY")
+            log_line "ERROR: the repository at $WHERE is gone: it was there at an earlier run. Not making a new one - not backed up. Is its disk mounted (on the server too)? If you removed it on purpose: rm '$SEEN_OK'"
+            notify_discord "🛑 Restic repository gone" 15158332 "$WHERE opened at an earlier run and now holds no repository - nothing was backed up there, and no new one was made. Is its disk mounted (on the server too)? If you removed it on purpose: rm '$SEEN_OK'"
             return 1
         fi
         log_line "Initializing new Restic repository at $RESTIC_REPOSITORY..."
@@ -591,6 +741,7 @@ ensure_repo() {{
             notify_discord "⚠️ Restic Init Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
             return 1
         fi
+        : > "$SEEN_OK"
         return 0
     fi
     log_line "ERROR: cannot open repository $RESTIC_REPOSITORY (exit $RC): $CHECK"
@@ -612,7 +763,7 @@ if [[ $NOLOCK == 0 ]] && ! flock -n 200; then
     SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
     echo "$SK" > "$LOG_DIR/.{slug}.skips"
     (( SK == 3 )) && notify_discord "⚠️ Backup Skipped 3 Times in a Row" 15105570 "Each run found an earlier one still going - it may be stuck. Look at Active / Running jobs (or stop it there)."
-    [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
+    [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" || "${{1:-}}" == --prune-only ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
 [[ $NOLOCK == 1 ]] || rm -f "$LOG_DIR/.{slug}.skips"
@@ -656,7 +807,7 @@ if [[ "$1" == "--restore" ]]; then
     # (none of this job's in it — an imported one: the newest of all)
     MINE=()
     if [[ "$2" == latest ]]; then
-        MINE=(--tag "${{REPO_TAGS[$IDX]}}" --host "${{HOSTS[$IDX]:-$(hostname)}}")
+        MINE=(--tag "${{REPO_TAGS[$IDX]}}" --host "${{HOSTS[$IDX]:-$(uname -n)}}")
         restic snapshots --json "${{MINE[@]}}" 2>/dev/null | grep -q '"id"' || MINE=()
     fi
     restic restore "$2" "${{MINE[@]}}" --target "$3"
@@ -664,7 +815,9 @@ if [[ "$1" == "--restore" ]]; then
 fi
 
 {crumb_bash("restic", job)}
+{SOURCES_BASH}
 if [[ "$1" == "--prune-only" ]]; then
+    bm_prune_refused "{slug}" && exit 1
     RC_ALL=0
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         if [[ "${{ENABLED[$i]:-1}}" != 1 || "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
@@ -689,40 +842,28 @@ if [[ "$1" == "--prune-only" ]]; then
         RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
         PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
         PRC=0
+        # (of the very tags that are thinned: a copy holds the first destination's snapshots, under that one's tag)
+        ODT=(); for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do ODT+=(--tag "$T"); done
+        ODD=$(restic --no-lock snapshots "${{ODT[@]}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)
+        if [[ -n "$ODD" ]]; then
+            log_line "NOT thinned: snapshot ${{ODD%% *}} on $RESTIC_REPOSITORY is dated ${{ODD#* }}, later than now - check this computer's clock; if it's right, remove that one first: restic forget ${{ODD%% *}}"
+            RC_ALL=1
+            continue
+        fi
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRC=1
+            restic "${{RL[@]}}" forget --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRC=1
         done
+        # (its own step: "forget --prune" frees space only when that very call removed a snapshot — after the daily runs had
+        # removed them all, it freed nothing and said done)
+        (( PRC )) || restic "${{RL[@]}}" prune >>"$RUN_LOG" 2>&1 || PRC=1
         (( PRC )) && RC_ALL=1 || touch "$PF"     # (pruned now: the weekly one starts counting from here)
     done
     exit $RC_ALL
 fi
 
 {marker_check_bash()}
-# Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
-for S in "${{SOURCE_DIRS[@]}}"; do
-    if [[ ! -d "$S" ]]; then
-        log_line "ERROR: Source directory $S does not exist."
-        notify_discord "⚠️ Restic Backup Failed" 15158332 "Source directory $S does not exist."
-        exit 1
-    fi
-    if [[ -L "${{S%/}}" ]]; then   # (restic saves a link as a link: the backup would be empty, and marked ✅)
-        log_line "ERROR: $S is a link (to $(readlink -f -- "$S")) - a backup of it would hold only the link, not the files. Edit the job: use the folder it points to."
-        notify_discord "⚠️ Restic Backup Failed" 15158332 "$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)."
-        exit 1
-    fi
-    if ! check_marker "$S"; then
-        log_line "ABORTED: $S: $MARKER_INFO"
-        notify_discord "🛑 Restic Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
-        exit 1
-    fi
-done
-for (( k = 0; k < ${{#SOURCE_DIRS[@]}}; k++ )); do
-    if ! crumb_guard source "${{SOURCE_DIRS[$k]}}" "${{CRUMB_SRC_IDS[$k]:-}}"; then
-        log_line "ABORTED: nothing backed up — $CRUMB_INFO"
-        notify_discord "🛑 Restic Backup Aborted (source missing?)" 15105570 "$CRUMB_INFO"
-        exit 1
-    fi
-done
+{src_empty_skip_bash(job)}
+bm_sources Restic "{slug}"
 
 {pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
 OK_REPOS=()
@@ -734,11 +875,9 @@ WARN_NOTES=""
 RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
 # a folder or repository on a Samba / Windows share: restic's own advice for its "interrupted system call" errors
 for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
-    [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
+    [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null | tail -n 1)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
 HOLD_PRUNE=0   # (many files gone: no destination removes anything this run — see below)
-{src_empty_skip_bash(job)}
-{src_empty_bash()}
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it
     # (unplugged, can't open, switched off) leaves it cleared, so the next copy catches up on everything)
@@ -819,10 +958,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             fi
             if [[ "$FROM" == *://*@* ]]; then
                 # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
-                RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
+                RESTIC_FROM_REPOSITORY="$FROM" restic "${{RL[@]}}" copy --from-password-file "${{PASS_FILES[0]}}" \
                     --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
             else
-                restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
+                restic "${{RL[@]}}" copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
             fi
         )
         CRC=$?; (( CRC == 0 )) && touch "$CPOK"; ( exit "$CRC" )   # (its exit status goes on to BACKUP_RC below)
@@ -867,12 +1006,15 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     # (the expected size: how many files it read, against the last runs — once per run, from the first destination)
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
+    (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
-    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
+    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 && (${{#SRC_SKIPPED[@]}} == 0 || ${{SRC_SAME:-0}} == 1) )); then
         # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware) — looked at BEFORE
         # the retention below: it removed the earlier backup of the same day first, and with it, files made and
         # wiped since (the check then compared with yesterday's). When it fires, nothing is removed this time.
         mapfile -t _S < <(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}")
+        # (one dated in the future is always "the newest": nothing to compare this run with)
+        [[ -n "$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)" ]] && _S=()
         if (( ${{#_S[@]}} == 2 )); then
             _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
             if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
@@ -895,7 +1037,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # destination's own snapshot, or its copy of the held one — or its next runs would thin it away)
     if (( HOLD_PRUNE )) && [[ -n "${{HELD0:-}}" ]] && (( ${{#OK_REPOS[@]}} > 0 )); then
         if [[ "${{MODES[$i]}}" == copy ]]; then
-            HID=$(restic --no-lock snapshots --json 2>/dev/null | python3 -c 'import json,sys; o=[a for a in sys.argv[1:] if a]; print(next((x.get("short_id") or x["id"][:8] for x in json.load(sys.stdin) if any(str(x.get("original") or "").startswith(a) for a in o)), ""))' "$HELD0" "${{HELD0_ORIG:-}}" 2>/dev/null)
+            HID=$(restic --no-lock snapshots --json 2>/dev/null | python3 -I -c 'import json,sys; o=[a for a in sys.argv[1:] if a]; print(next((x.get("short_id") or x["id"][:8] for x in json.load(sys.stdin) if any(str(x.get("original") or "").startswith(a) for a in o)), ""))' "$HELD0" "${{HELD0_ORIG:-}}" 2>/dev/null)
         else
             HID=$(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}" | head -n 1)
         fi
@@ -915,12 +1057,25 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     elif (( HOLD_PRUNE )); then
         log_line "Retention held this run: many files disappeared (the snapshot from before them stays, tagged bm-held)."
         PT=""
+    elif (( ${{#SRC_SKIPPED[@]}} )); then
+        log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old snapshots hold their last good copies."
+        PT=""
     elif [[ "$SRC_EMPTY" == 1 ]]; then
         log_line "WARNING: the folders being backed up are EMPTY (only their .sync marker left) - old snapshots on $RESTIC_REPOSITORY were kept, not thinned"
         WARN_NOTES+=$'\\n'"⚠️ ${{REPOS[$i]}}: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old snapshots were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
         PT=""
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."
+    fi
+    if [[ -n "$PT" ]]; then
+        # (of the very tags that are thinned: a copy holds the first destination's snapshots, under that one's tag)
+        ODT=(); for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do ODT+=(--tag "$T"); done
+        ODD=$(restic --no-lock snapshots "${{ODT[@]}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)
+        if [[ -n "$ODD" ]]; then
+            log_line "WARNING: snapshot ${{ODD%% *}} on $RESTIC_REPOSITORY is dated ${{ODD#* }}, later than now ($(date '+%Y-%m-%d %H:%M')) - old snapshots were kept, not thinned"
+            WARN_NOTES+=$'\n'"🕰 ${{REPOS[$i]}}: a backup there is dated ${{ODD#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that backup was made: remove just that one - restic forget ${{ODD%% *}} - or leave it, and cleaning up starts again once that date has passed."
+            PT=""
+        fi
     fi
     if [[ -n "$PT" ]] && bm_keep_none "$KD" "$KW" "$KM" "$KY" "$KH" "$KL"; then
         log_line "Every keep number is 0: no rule, so every snapshot is kept (set how many to keep in ✏️ Edit)."
@@ -931,14 +1086,14 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # which snapshots to keep: every run; freeing their space (prune — reads and rewrites the repository's packs:
     # slow, and on cloud storage it costs downloads): once a week
     PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
-    PRUNE=(--prune); [[ -f "$PF" && -n "$(find "$PF" -mmin -10080 2>/dev/null)" ]] && PRUNE=()
+    PRUNE=(prune); [[ -f "$PF" && -n "$(find "$PF" -mmin -10080 2>/dev/null)" ]] && PRUNE=()
     # (again before removing old snapshots: right after a power cut a leftover lock may still have been too fresh,
     # or another user's restic just starting, when this run began — rather than waiting 10 minutes on it)
     if bm_locks_ours_and_old; then
         UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi
     for T in $PT; do
-        restic "${{RL[@]}}" forget "${{PRUNE[@]}}" \\
+        restic "${{RL[@]}}" forget \\
             --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held \\
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
@@ -956,12 +1111,16 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         PRUNE_RC=0
         PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
         for T in $PT; do
-            restic "${{RL[@]}}" forget "${{PRUNE[@]}}" --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" \\
+            restic "${{RL[@]}}" forget --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
                 --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done
     fi
-    (( PRUNE_RC == 0 && ${{#PRUNE[@]}} )) && [[ -n "$PT" ]] && touch "$PF"
+    # (the week's clean-up is a step of its own, and counts as done only when IT went through: see --prune-only)
+    if (( PRUNE_RC == 0 && ${{#PRUNE[@]}} )) && [[ -n "$PT" ]]; then
+        PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
+        if restic "${{RL[@]}}" prune >>"$RUN_LOG" 2>&1; then touch "$PF"; else PRUNE_RC=$?; fi
+    fi
     if (( PRUNE_RC != 0 )); then
         log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: old snapshots weren't removed (retention failed: $(bm_why "$RUN_LOG" "$PSEG")) - it keeps growing until that's fixed"
@@ -1009,11 +1168,17 @@ if [[ -n "$WARN_NOTES" ]]; then   # (made, but not all of it: its own ⚠️ —
     BM_GATE_DONE=1 notify_discord "⚠️ Restic Backup Completed with Warnings" 15105570 "$SUMMARY"
     exit 0
 fi
+if (( ${{#SRC_SKIPPED[@]}} )); then     # (said when it began, and weekly — here it's a run that did what it could)
+    SUMMARY+=$'\\n'"📂 skipped for now: $(printf '%s, ' "${{SRC_SKIPPED[@]}}" | sed 's/, $//')"
+    log_line "Completed Restic backup '{slug}' with warnings: $SUMMARY"
+    notify_discord "✅ Restic Backup Completed (${{#SRC_SKIPPED[@]}} folder(s) skipped)" 3066993 "$SUMMARY"
+    exit 0
+fi
 log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
-    swap_in_script(script_path, script_content, 0o755)
+    swap_in_script(script_path, script_content)     # (yours only: an address may hold a login)
 
     service_content = f"""[Unit]
 Description=Restic Encrypted Backup ({slug})
@@ -1033,7 +1198,7 @@ StandardError=journal
 Description=Scheduled Restic Backup Timer ({slug})
 
 [Timer]
-OnCalendar={schedule}
+OnCalendar={oncal_days_out(schedule)}
 Persistent=true
 RandomizedDelaySec=2m
 

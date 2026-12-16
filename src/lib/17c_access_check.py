@@ -25,7 +25,8 @@ for P in "$@"; do
             -o \( ! -type d ! -type l ! -readable -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' \) 2>/dev/null | head -n __LIMIT__
         # (a file: read is enough — rsync / rclone write a new copy and rename it, which needs the FOLDER writable)
     fi
-    [ "${PIPESTATUS[0]}" = 124 ] && echo "@TIMEOUT $D"
+    # ($PIPESTATUS = its first number. Not in braces: systemd, which runs this, replaces those with nothing)
+    [ "$PIPESTATUS" = 124 ] && echo "@TIMEOUT $D"
 done
 exit 0
 '''.replace("__SECS__", str(ACCESS_SCAN_SECS)).replace("__LIMIT__", str(ACCESS_SCAN_LIMIT))
@@ -77,7 +78,7 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
         return res
     for line in out.splitlines():
         if line.startswith("@ID "):
-            nums = [int(x) for x in line[4:].split() if x.isdigit()]
+            nums = [int(x) for x in line[4:].split() if x.isdecimal()]
             if nums:
                 res["uid"], res["gids"] = nums[0], nums[1:]
         elif line.startswith(("@R ", "@W ")):

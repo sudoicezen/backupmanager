@@ -155,7 +155,9 @@
                 return "What to mount, mount point and type are all required."
             if not (v["file"].startswith("/") or v["file"] in ("none", "swap")):
                 return "The mount point must be an absolute path (or 'none' for swap)."
-            if not v["dump"].isdigit() or not v["pass"].isdigit():
+            if re.search(r"\s", v["type"].strip()):
+                return "The filesystem type is one word (ext4, btrfs, cifs…)."
+            if not v["dump"].isdecimal() or not v["pass"].isdecimal():
                 return "Dump and fsck order are numbers."
             if system and not v.get("sure"):
                 return "Tick the confirmation box to change a system entry."

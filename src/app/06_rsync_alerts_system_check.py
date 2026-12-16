@@ -243,7 +243,7 @@
 
     def _osa_collect(self) -> dict | None:
         disk = self.query_one("#osa-disk", Input).value.strip() or "0"
-        if not disk.isdigit() or not 0 <= int(disk) <= 100:
+        if not disk.isdecimal() or not 0 <= int(disk) <= 100:
             self.set_status("Disk threshold must be a number from 0 to 100.")
             return None
         return {"enabled": self.query_one("#osa-enabled", Checkbox).value,

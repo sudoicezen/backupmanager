@@ -98,6 +98,7 @@ def rclone_conf_put(name: str, values: dict[str, tuple[str, bool]], rtype: str =
     lines = lines[:start + 1] + body + ([""] if end < len(lines) else []) + lines[end:]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        path = Path(os.path.realpath(path))      # (a linked one, dotfiles: the file it leads to, the link stays)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".rclone-conf-")
         with os.fdopen(fd, "w") as fh:
             fh.write("\n".join(lines).rstrip("\n") + "\n")
@@ -231,7 +232,7 @@ def repo_processes(repos: set[str]) -> list[dict]:
     out = []
     want = {_norm_repo(r) for r in repos}
     for d in Path("/proc").iterdir():
-        if not d.name.isdigit():
+        if not d.name.isdecimal():
             continue
         try:
             argv = (d / "cmdline").read_bytes().split(b"\0")
@@ -317,7 +318,8 @@ def stop_busy(state: dict, items: list[dict], hard: bool = False) -> None:
     for b in items:
         pid = b.get("pid")
         if not pid and b.get("task"):
-            pid = TaskProc(*b["task"][:1], b["task"][1].get("start")).pid
+            task = TaskProc(*b["task"][:1], b["task"][1].get("start"))
+            pid = task.pid if task.returncode is None else None
         if b.get("unit") and not pid:
             u = b["unit"]
             _run_quiet((["sudo", "-n", "systemctl"] if u.get("system") else ["systemctl", "--user"]) +

@@ -4,6 +4,7 @@
 FLEET_PROBE = r"""
 echo "HOST=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)"
 echo "NOW=$(date +%s)"
+echo "UP=$(cut -d. -f1 /proc/uptime 2>/dev/null)"
 V=""
 for f in "$HOME/backupmanager/backupmanager.py" "$HOME/Downloads/backupmanager/backupmanager.py" \
          "$HOME/.local/bin/backupmanager" /opt/backupmanager/backupmanager.py "$(command -v backupmanager 2>/dev/null)"; do
@@ -40,28 +41,30 @@ def _fleet_kind(unit: str) -> str:
 
 
 def parse_fleet(out: str) -> dict:
-    d: dict = {"units": [], "disks": [], "failed": 0, "version": "", "configured": False, "host": "", "now": 0}
+    d: dict = {"units": [], "disks": [], "failed": 0, "version": "", "configured": False, "host": "", "now": 0, "up": 0}
     for line in out.splitlines():
         k, _, v = line.partition("=")
         if k == "HOST":
             d["host"] = v.strip()
         elif k == "NOW":
-            d["now"] = int(v or 0) if v.strip().isdigit() else 0
+            d["now"] = int(v or 0) if v.strip().isdecimal() else 0
+        elif k == "UP":
+            d["up"] = int(v) if v.strip().isdecimal() else 0
         elif k == "BMVER":
             d["version"] = v.strip()
         elif k == "BMCFG":
             d["configured"] = True
         elif k.startswith("FAILED_"):
-            d["failed"] += int(v) if v.strip().isdigit() else 0
+            d["failed"] += int(v) if v.strip().isdecimal() else 0
         elif k == "DISK":
             mp, _, pct = v.rpartition("|")
-            if pct.isdigit():
+            if pct.isdecimal():
                 d["disks"].append((mp, int(pct)))
         elif k == "UNIT":
             scope, unit, ts, rest = (v.split("|", 3) + ["", "", "", ""])[:4]
             props = dict(x.split("=", 1) for x in rest.split("|") if "=" in x)
             d["units"].append({"scope": scope, "unit": unit, "kind": _fleet_kind(unit),
-                               "end": int(ts) if ts.isdigit() else 0, "active": props.get("ActiveState", ""),
+                               "end": int(ts) if ts.isdecimal() else 0, "active": props.get("ActiveState", ""),
                                "result": props.get("Result", ""), "status": props.get("ExecMainStatus", "")})
     return d
 
@@ -77,12 +80,17 @@ def fleet_summary(d: dict) -> dict:
     newest = max(ends) if ends else 0
     oldest = min(ends) if ends else 0
     stale = [u for u in backups if u["kind"] == "backup" and u["end"] and now - u["end"] > FLEET_STALE_DAYS * 86400]
+    # (no end time: it hasn't finished once since that computer started — it counted as neither old nor failed: "all good")
+    never = [u for u in backups if u["kind"] == "backup" and not u["end"] and u["active"] not in ("active", "activating", "failed")]
     full = [(m, p) for m, p in d["disks"] if p >= 90]
     why = []
     if bad:
         why.append(f"{len(bad)} job(s) failed")
     if stale:
         why.append(f"{len(stale)} backup(s) older than {FLEET_STALE_DAYS} days")
+    if never and (d.get("up", 0) > FLEET_STALE_DAYS * 86400 or len(never) == len([u for u in backups if u["kind"] == "backup"])):
+        days = d.get("up", 0) // 86400
+        why.append(f"{len(never)} backup(s) haven't run since it started" + (f" ({days} days ago)" if days else ""))
     if mounts_down:
         why.append(f"{len(mounts_down)} mount(s) down")
     if full:
@@ -106,6 +114,8 @@ def fetch_fleet(h: dict | None) -> dict:
         return {"error": str(e)}
     if h is not None and res.returncode == 255:
         err = res.stderr.lower()
+        if ssh_key_changed(err):
+            return {"error": "⚠️ its host key changed — reinstalled? If not, look at it before you log in"}
         return {"error": "needs a key login (set it up on the SSH page)"
                 if ("permission denied" in err or "password" in err or "publickey" in err) else "unreachable"}
     d = parse_fleet(res.stdout)

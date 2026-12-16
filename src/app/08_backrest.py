@@ -46,11 +46,13 @@
                 tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
                 live[key] = self._live_text(progress_percent(tail), progress_detail(tail))
         out = []
+        states = unit_states([f"restic-backup-{j['name']}.{x}" for j in self.state.get("restic_jobs", []) for x in ("timer", "service")])
+        roots = unit_states([f"{br_unit_base(j)}.timer" for j in self.state.get("backrest_jobs", []) if j.get("schedule")], user=False)
         for rj in self.state.get("restic_jobs", []):
             if f"restic:{rj['name']}" in live:
                 out.append(live[f"restic:{rj['name']}"])
                 continue
-            tstat = get_restic_timer_status(rj["name"])
+            tstat = get_restic_timer_status(rj["name"], states)
             if tstat["svc_active"] == "activating":
                 out.append("⚡ backing up…")
             elif rj.get("schedule", "manual").lower() == "manual" or not tstat["installed"]:
@@ -65,7 +67,8 @@
             elif not j.get("schedule"):
                 out.append("○ Manual only (root)")
             else:
-                out.append("● active (root)" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off (root)")
+                out.append("● active (root)" if (roots[u].get("ActiveState") == "active" if (u := f"{br_unit_base(j)}.timer") in roots else
+                                                 run_systemctl_system_active(u)) else "○ off (root)")
         return out
 
     def _render_restic_table(self) -> None:

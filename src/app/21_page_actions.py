@@ -59,7 +59,7 @@
             if len(br_dests(job)) > 1 and not any(v.get(f"dest{i}") for i in range(len(br_dests(job)))):
                 return "Keep at least one destination switched on (or turn the plan's timer off instead)."
             for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly", "keep-monthly", "keep-yearly"):
-                if not (v.get(k) or "0").isdigit():
+                if not (v.get(k) or "0").isdecimal():
                     return "Retention values must be whole numbers."
             maps, err = parse_mappings(v["maps"])
             if err:

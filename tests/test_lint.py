@@ -83,3 +83,21 @@ def test_the_lint_test_catches_a_variable_read_before_it_is_set():
     code = "def f(c):\n    name = c\n    def go(v):\n        if v:\n            name = make(name)\n    return go\n" \
            "def make(x):\n    return x\n"
     assert any(isinstance(m, M.UndefinedLocal) for m in _check(code, "x.py"))
+
+
+def test_no_invalid_escapes():
+    """A "\\1" or "\\(" in a Python string that isn't raw never reaches the script it's written for: Python makes a control character
+    of it, or only warns (a sed line in the rest-server setup could never match)."""
+    import ast
+    import warnings
+    root = Path(__file__).resolve().parents[1]
+    for f in [root / "backupmanager.py", *sorted((root / "modules").glob("*.py"))]:
+        src = f.read_text()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SyntaxWarning)
+            warnings.simplefilter("error", DeprecationWarning)
+            tree = ast.parse(src, str(f))
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) > 200:
+                bad = [c for c in n.value if ord(c) < 32 and c not in "\n\t\r\x1b"]
+                assert not bad, f"{f.name}:{n.lineno}: control character {bad[:3]!r} in a long text — a backslash that needs doubling?"

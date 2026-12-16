@@ -43,7 +43,7 @@ lib/36_themes_navigation.py	# --- THEMES ---
 lib/37_snapshot_browser_find_exclude.py	# --- snapshot browser backends: restic, borg, kopia, tar ---
 lib/38_crypt_locks.py	# --- 🔐 rclone crypt: an encrypted folder on top of a cloud remote ---
 lib/39_db_restore_backup_modals.py	# --- 🗄 Put a database dump back (the other half of the pre-backup dump steps) ---
-lib/40_sync_mount_modals.py	class SyncJobModal(ModalScreen[dict | None]):
+lib/40_sync_mount_modals.py	class SyncJobModal(EscModal):   # → dict | None
 lib/41_job_files_merge_rename.py	# --- MAIN TUI APP ---
 lib/41_file_history.py	# --- 🗂 CHANGED FILES: originals & earlier versions of every file backupmanager changes ---
 lib/42_debug.py	# --- 🐞 DEBUG MODE & REPORT: what was done, as one text file — with everything personal taken out ---

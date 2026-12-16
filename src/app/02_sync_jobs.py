@@ -103,7 +103,7 @@
         if res.get("snap_view") and (res.get("trigger") != "cron-root" or
                                      res.get("mode", "oneway") not in ("oneway", "copy")):
             # (every save — else a 📸 sync switched to two-way or your own crontab would quietly read live files)
-            return ("📸 Sync from a snapshot needs a one-way or copy job on root's schedule (🔒 root cron): taking a "
+            return ("📸 Sync from a snapshot needs a one-way or copy job on root's schedule (🔒 as root): taking a "
                     "snapshot needs root, and a two-way sync writes back into the folder. Untick 📸, or keep those.")
         if res.get("snap_view") and (not (editing or {}).get("snap_view") or (editing or {}).get("source") != res["source"]):
             why = snapview_problem([res["source"]], [d for d in sync_dests(res) if d.startswith("/")])
@@ -450,7 +450,9 @@
                       f"makes {here} the same as {other} again (where the files are still as they were). Every file on "
                       f"{here} that's replaced or removed is MOVED into a hidden .backupmanager-kept/replaced-{stamp} "
                       "folder there — nothing is destroyed. If it was ransomware: clean this computer first (or it "
-                      "starts again), and check your backups too.", "Bring Them Back", go, "error")
+                      "starts again), and check your backups too.", "Bring Them Back", go, "error",
+                      footer=f"Nothing is deleted at once: what's replaced is kept {sync_keep_days(job) or 1} day(s) in "
+                             ".backupmanager-kept, then cleared.")
 
     def _sync_emptied_apply(self, job: dict) -> None:
         gone = sync_emptied(job)
@@ -501,10 +503,12 @@
             self.run_worker(work, thread=True, group="sync-emptied")
         self._confirm(f"🗑 Everything in {here} was deleted", f"Since the last sync every file in {here} was deleted. "
                       f"Two-way sync doesn't copy that on its own. Apply it: the files on {other} are MOVED into a "
-                      f"hidden .backupmanager-kept/deleted-{stamp} folder there (not synced, not destroyed — you can "
-                      "get them back from it). Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
+                      f"hidden .backupmanager-kept/deleted-{stamp} folder there, kept for {sync_keep_days(job) or 1} "
+                      "day(s) and then DELETED. Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
                       "folder)? Cancel and choose ↩ bring them back instead.", "Delete Them There Too", go,
-                      variant="warning")
+                      # (three presses of Enter did this: the first line of the menu, the button in focus, no "I agree")
+                      variant="error", footer=f"[bold red]After {sync_keep_days(job) or 1} day(s) these files are gone from both "
+                      "sides.[/bold red] Until then they can be taken back out of that folder.")
 
     def _sync_preview(self, res: dict, existing: dict | None) -> None:
         # (shown while it runs — on a big folder it takes minutes; nothing is saved until it's done and you've seen it)

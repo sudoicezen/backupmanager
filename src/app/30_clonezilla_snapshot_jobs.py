@@ -85,16 +85,26 @@
         ocs = "/home/partimag"
         q = shlex.quote
         lines = [f"sudo mkdir -p {ocs} || exit 1"]
-        mounted = False
+        mounted = remote = False
         if loc.rstrip("/") != ocs:
             mounted = True
             lines.append(f'if findmnt -rn {ocs} >/dev/null; then echo "{ocs} is already a mount point — unmount it first."; exit 1; fi')
             if is_rclone_remote(loc):
-                lines.append(f"sudo rclone mount {q(loc)} {ocs} --config {q(rclone_config_path())} "
-                             f"--vfs-cache-mode writes --daemon || {{ echo 'Could not mount {loc}'; exit 1; }}")
+                remote = True
+                # (a copy of your rclone settings for root: rclone writes the file again when a login is refreshed, and yours
+                # then belonged to root, closed to your own backups)
+                lines += [f"RNAME={q(loc.split(':', 1)[0])}", f"CONF={q(str(rclone_config_path()))}", f"CACHE={CLONEZILLA_CACHE}",
+                          "RC_DIR=$(sudo mktemp -d /run/bm-clonezilla.XXXXXX) || exit 1",
+                          "trap 'sudo rm -rf -- \"$RC_DIR\"' EXIT",
+                          'sudo install -m 600 "$CONF" "$RC_DIR/rclone.conf" && sudo cp "$RC_DIR/rclone.conf" "$RC_DIR/before" || exit 1',
+                          'sudo install -d -m 700 "$CACHE" || exit 1',
+                          f'sudo rclone mount {q(loc)} {ocs} --config "$RC_DIR/rclone.conf" --cache-dir "$CACHE" '
+                          f"--vfs-cache-mode writes --daemon || {{ echo {q('Could not mount ' + loc)}; exit 1; }}"]
             else:
-                lines.append(f"sudo mount --bind {q(loc)} {ocs} || {{ echo 'Could not bind-mount {loc}'; exit 1; }}")
+                lines.append(f"sudo mount --bind {q(loc)} {ocs} || {{ echo {q('Could not bind-mount ' + loc)}; exit 1; }}")
         lines += ["sudo clonezilla", "RC=$?"]
+        if remote:
+            lines.append(CLONEZILLA_UPLOAD_BASH)
         if mounted:
             lines.append(f"sudo umount {ocs} 2>/dev/null || sudo umount -l {ocs}")
         lines.append("exit $RC")
@@ -102,7 +112,9 @@
             print(f"\n>>> Clonezilla with image location {loc}\n")
             res = subprocess.run(["bash", "-c", "\n".join(lines)])
             input("\nPress Enter to return to Backup Manager...")
-        self.set_status("✅ Clonezilla session ended." if res.returncode == 0 else f"⚠️ Clonezilla exited with {res.returncode}.")
+        self.set_status("✅ Clonezilla session ended." if res.returncode == 0 else
+                        "⚠️ The image is NOT fully uploaded yet — it's still in /home/partimag; don't shut down before it's done."
+                        if res.returncode == 75 else f"⚠️ Clonezilla exited with {res.returncode}.")
         self.refresh_clonezilla()
 
     # --- ZFS snapshots ---
@@ -318,8 +330,15 @@
                 sink = f"rclone rcat --timeout=30m {shlex.quote(dest)}"
             else:
                 dest = os.path.expanduser(dest)
-                Path(dest).parent.mkdir(parents=True, exist_ok=True)
-                sink = f"cat > {shlex.quote(dest)}"
+                if os.path.exists(dest):
+                    self._result(f"📤 Send {snap_id}", False, f"{dest} exists already. Choose another name: it would be replaced.")
+                    return
+                try:
+                    Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                except OSError as e:
+                    self._result(f"📤 Send {snap_id}", False, f"Can't write there: {e.strerror or e}")
+                    return
+                sink = f"(umask 077; cat > {shlex.quote(dest)})"      # (a whole dataset: for your eyes only)
             cmd = f"sudo {src_cmd} | zstd -T0 -c | {sink}"
             with self.suspend():
                 print(f"\n>>> {cmd}\n")
@@ -497,8 +516,12 @@
         def apply(new: dict) -> None:
             if not self._prime_sudo():
                 return
+            was = copy.deepcopy(j)
             j.update(new)
             ok, msg = generate_snapshot_job(j)
+            if not ok:       # (its script still has the old numbers: so does the list)
+                j.clear()
+                j.update(was)
             save_state(self.state)
             self._refresh_snapshot_schedules(fs)
             self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
@@ -687,6 +710,10 @@
                 # the timer and on/off switches as you set them (not "on" again for a paused job)
                 "timer_enabled": res.get("timer_enabled", (existing or {}).get("timer_enabled", True)),
                 "dest_on": res.get("dest_on"),
+                # (the form opened again with "Also back up to" empty: saved like that, that place was never backed up)
+                "extra_new": res.get("extra_new") or [], "extra_known": res.get("extra_known") or {},
+                **{k: res.get(k, (existing or {}).get(k)) for k in ("keep_hourly", "keep_last", "converted_from")
+                   if k in res or k in (existing or {})},
             }
 
             def handle(again: dict | None) -> None:

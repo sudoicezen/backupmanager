@@ -1,5 +1,30 @@
 # --- MODALS ---
-class ZfsCreateModal(ModalScreen[dict | None]):
+class EscModal(ModalScreen):
+    """A window that Esc closes like its Cancel button — asking once when something in it was changed."""
+    BINDINGS = [Binding("escape", "esc_cancel", "Cancel", show=False)]
+    CANCEL_IDS = ("cancel", "close", "cp-cancel", "rd-close", "ns-close", "lm-cancel")
+
+    def _esc_values(self) -> list:
+        # (the folder lists are text areas; a job's steps are kept beside the form)
+        return [w.value for w in self.query("Input, Select, Checkbox")] + [w.text for w in self.query(TextArea)] + \
+            [json.dumps(getattr(self, "draft", None), default=str)]
+
+    def on_mount(self) -> None:      # (what was in it when it opened; a window's own on_mount runs as well)
+        self._esc_start = self._esc_values()      # (at once: what's typed before the first refresh still counts)
+
+    def action_esc_cancel(self) -> None:
+        now = self._esc_values()
+        if now != getattr(self, "_esc_start", now) and getattr(self, "_esc_asked", None) != now:
+            self._esc_asked = now
+            self.set_timer(4, lambda: setattr(self, "_esc_asked", None))
+            self.app.notify("Press Esc again to close without saving.", timeout=4)
+            return
+        btn = next((b for b in self.query(Button) if b.id in self.CANCEL_IDS), None)
+        if btn is not None:
+            btn.press()
+
+
+class ZfsCreateModal(EscModal):   # → dict | None
     def __init__(self, pool_names: list[str]):
         super().__init__()
         self.pool_names = pool_names
@@ -66,7 +91,7 @@ class ZfsCreateModal(ModalScreen[dict | None]):
             })
 
 
-class ZfsEditTuneModal(ModalScreen[dict | None]):
+class ZfsEditTuneModal(EscModal):   # → dict | None
     # Properties that don't exist on zvols, and ones fixed at creation time.
     FILESYSTEM_ONLY = {"recordsize", "atime", "mountpoint"}
     READ_ONLY_AFTER_CREATE = {"volblocksize"}
@@ -163,7 +188,7 @@ class ZfsEditTuneModal(ModalScreen[dict | None]):
         self.dismiss(props)
 
 
-class BtrfsCreateSubvolModal(ModalScreen[dict | None]):
+class BtrfsCreateSubvolModal(EscModal):   # → dict | None
     def __init__(self, mount_roots: list[str]):
         super().__init__()
         self.mount_roots = mount_roots
@@ -200,7 +225,7 @@ class BtrfsCreateSubvolModal(ModalScreen[dict | None]):
             })
 
 
-class BtrfsEditTuneModal(ModalScreen[dict | None]):
+class BtrfsEditTuneModal(EscModal):   # → dict | None
     def __init__(self, target_path: str):
         super().__init__()
         self.target_path = target_path
@@ -268,7 +293,7 @@ class BtrfsEditTuneModal(ModalScreen[dict | None]):
         })
 
 
-class RemoteRemovalModal(ModalScreen[str | None]):
+class RemoteRemovalModal(EscModal):   # → str | None
     def __init__(self, deps: dict):
         super().__init__()
         self.deps = deps
@@ -345,7 +370,7 @@ class RemoteRemovalModal(ModalScreen[str | None]):
             self.dismiss(None)
 
 
-class SshKeyWizardModal(ModalScreen[dict | None]):
+class SshKeyWizardModal(EscModal):   # → dict | None
     def __init__(self, existing_keys: list[dict], target: str = "", port: str = "22"):
         super().__init__()
         self.existing_keys = existing_keys
@@ -421,7 +446,7 @@ class SshKeyWizardModal(ModalScreen[dict | None]):
         })
 
 
-class ResticJobModal(ModalScreen[dict | None]):
+class ResticJobModal(EscModal):   # → dict | None
     SCHEDULE_PRESETS = [
         ("Daily at 2:00 AM (*-*-* 02:00:00)", "*-*-* 02:00:00"),
         ("Hourly (hourly)", "hourly"),
@@ -439,7 +464,7 @@ class ResticJobModal(ModalScreen[dict | None]):
         src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
-        self.known: dict[str, str] = {}      # repository picked from 'already in use' → its password file
+        self.known: dict[str, str] = dict(src.get("extra_known") or {})      # repository picked from 'already in use' → its password file
 
     def compose(self) -> ComposeResult:
         j = self.prefill or self.existing or {}
@@ -475,7 +500,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             if not self.existing:
                 yield Label("Also back up to (optional — the same folders go to each place, every run; each keeps "
                             "its own history, and one that fails doesn't stop the others):")
-                yield TextArea("", id="r-extra", classes="form-paths")
+                yield TextArea("\n".join(j.get("extra_new") or []), id="r-extra", classes="form-paths")
                 with Horizontal(classes="toolbar"):
                     yield Button("➕ Add Another Destination…", id="r-extra-pick")
                     yield Label("[dim]One per line. More can be added later: 🗂️ Destinations.[/dim]",
@@ -639,6 +664,10 @@ class ResticJobModal(ModalScreen[dict | None]):
             return
         more = [] if self.existing else [x.strip() for x in self.query_one("#r-extra", TextArea).text.splitlines()]
         # (an existing job's own address isn't refused: changing its schedule must stay possible — the Doctor says it)
+        keys = [repo_key(x) for x in [repo, *more] if x]
+        if len(set(keys)) < len(keys):
+            self.app.notify("Two of the destinations are the same place (written another way).", severity="error", timeout=10)
+            return
         news = [x for x in [repo, *more] if x and x != (self.existing or {}).get("repo")]
         why = next((w for w in map(dest_path_problem, news) if w), None) or oncalendar_problem(schedule)
         if why:
@@ -647,6 +676,10 @@ class ResticJobModal(ModalScreen[dict | None]):
         excludes = excl_text(self.query_one("#r-excludes", TextArea).text.splitlines())
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value
+        why = password_file_problem(custom_pass_file)
+        if why:
+            self.app.notify(why, severity="error", timeout=12)
+            return
         create_marker = self.query_one("#r-marker", Checkbox).value
         import_existing = self.query_one("#r-import", Checkbox).value
 
@@ -716,7 +749,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             })
 
 
-class ResticDestinationsModal(ModalScreen[dict | None]):
+class ResticDestinationsModal(EscModal):   # → dict | None
     """Lists a backup job's destinations (Restic/Borg/Kopia repositories or Tar folders/remotes).
 
     Returns {"action": "add"} / {"action": "remove", "index": i}.

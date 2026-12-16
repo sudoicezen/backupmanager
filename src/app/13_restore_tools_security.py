@@ -113,34 +113,9 @@
         def go(v: dict | None) -> None:
             if not v:
                 return
-            q = shlex.quote
-            cl = " ".join(q(x) for x in cli)
             folder = os.path.expanduser(st.get("folder") or "~")
-            # a dump cut short (the connection dropped) would drop the databases and then load only part of them
-            lines = ["set -o pipefail",
-                     f"gzip -t {q(dump)} 2>/dev/null || {{ echo '!!! The dump is damaged or incomplete — nothing was "
-                     "changed.'; exit 1; }}"]
-            if v.get("safety"):
-                user = st.get("user") or ("postgres" if st["type"] == "postgres" else "root")
-                if st["type"] == "postgres":
-                    dump_cmd = f"{cl} exec {q(c)} pg_dumpall --clean --if-exists --username={q(user)}"
-                else:
-                    dump_cmd = (f"{cl} exec {q(c)} sh -c " + q('D=$(command -v mariadb-dump || command -v mysqldump); '
-                                'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --all-databases '
-                                '--single-transaction -uroot'))
-                safe = f"{folder}/{dump_prefix(c)}-before-restore-$(date +%Y-%m-%d_%H%M%S).sql.gz"
-                lines += [f"mkdir -p {q(folder)}", f'S="{safe}"', f'echo "Saving the current database to $S"',
-                          f'{dump_cmd} | gzip > "$S" || {{ echo "!!! The safety dump failed — stopping here."; exit 1; }}']
-            if v.get("stop") and sib:
-                lines += [f"echo 'Stopping {', '.join(sib)}'", f"{cl} stop {' '.join(q(x) for x in sib)}"]
-            lines += [f"echo 'Loading the dump into {c}…'", db_load_bash(cli, c, st["type"], st.get("user") or "", dump)
-                      + " || RC=$?"]
-            if v.get("stop") and sib:
-                lines += [f"echo 'Starting {', '.join(sib)} again'", f"{cl} start {' '.join(q(x) for x in sib)}"]
-            if fetch:
-                lines.append(f"rm -f {q(dump)}")
-            lines.append('exit "${RC:-0}"')
-            cmds = ([fetch] if fetch else []) + [["bash", "-c", "\n".join(lines)]]
+            script = db_restore_script(st, cli, dump, bool(v.get("safety")), sib if v.get("stop") else [], bool(fetch))
+            cmds = ([fetch] if fetch else []) + [["bash", "-c", script]]
 
             def run() -> None:
                 ok = self._run_terminal_steps(cmds, f"🗄 Restoring {c} from {label}")
@@ -233,6 +208,18 @@
             return None
         covered = [as_backed_up(f) for f in folders if as_backed_up(f)]
         missing = [f for f in folders if not as_backed_up(f)]
+        # (is it really in THIS backup? One made before the folder was added to the job: restic restores nothing for it, and ends "fine")
+        for f in list(covered):
+            nodes, err = snap_ls(ctx, snap, f)
+            if nodes is None:      # (couldn't look isn't "not in it": the stack would start with that folder as it is now)
+                self.call_from_thread(self._result, "♻ Restore the stack", False, f"Couldn't look into that backup for {f}: "
+                                      f"{(err or 'no answer').strip()[-200:]}\n\nNothing was changed. Try again.")
+                return
+            if not nodes:
+                up, _e = snap_ls(ctx, snap, os.path.dirname(f.rstrip("/")) or "/")
+                if not any(n.get("path", "").rstrip("/") == f.rstrip("/") for n in up or []):
+                    covered.remove(f)
+                    missing.append(f)
         names = {c["name"]: c.get("labels", {}).get("com.docker.compose.service", "") for c in s.get("containers") or []}
         dbs = []
         for k, j, st in db_dump_steps(self.state):
@@ -254,9 +241,15 @@
             return
         cmp = " ".join(q(x) for x in compose)
         cl = " ".join(q(x) for x in cli)
+        lost = [compose[k + 1] for k, x in enumerate(compose[:-1]) if x == "-f" and not os.path.exists(compose[k + 1])]
+        proj = compose[compose.index("-p") + 1] if "-p" in compose[:-1] else s["name"]
+        down = f"{cmp} down"
+        if lost:      # (compose can't stop it without its file — the very thing that's being brought back: by its label then)
+            down = (f"(IDS=$({cl} ps -aq --filter label=com.docker.compose.project={q(proj)}) && "
+                    f"{{ [ -z \"$IDS\" ] || {{ {cl} stop $IDS && {cl} rm $IDS; }}; }})")
         lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'",
                  # still running (a hung container, no permission): restoring under a live database can damage it
-                 f"{cmp} down || {{ echo " + q(f"❌ Couldn't stop {s['name']} — nothing was restored.") + "; exit 1; }"]
+                 f"{down} || {{ echo " + q(f"❌ Couldn't stop {s['name']} — nothing was restored.") + "; exit 1; }"]
         # files only half restored (no permission on a database folder, disk full…): the stack stays stopped —
         # starting a database on a mix of old and new files can damage it
         stop = (" || { echo " + q(f"❌ Restoring the files failed — {s['name']} stays stopped (its folders may be half "
@@ -695,9 +688,9 @@
                              "If Backrest still runs this repository, change its password there too. ") +
                             "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one.")
             # the password file: keep the old one (private) and write the new one
-            shared = [j2["name"] for k2, j2 in all_jobs(self.state) if k2 in ("restic", "borg", "kopia")
+            shared = [j2["name"] for k2, j2 in all_jobs(self.state) if k2 in ("restic", "borg", "kopia", "tar")
                       for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == pf
-                      and r2["repo"] != r["repo"]]
+                      and (r2["repo"] != r["repo"] or k2 == "tar")]     # (an encrypted tar job keeps the old one)
             target = pf
             fd2 = None
             if shared:   # another repository uses the same file with the old password: give this one its own file

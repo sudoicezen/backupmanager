@@ -368,7 +368,7 @@
             self._rec_refresh()
         if view_id == "view-activity":
             self._act_refresh()
-        if view_id == "view-doctor" and getattr(self, "_doctor_rows", None) is None:
+        if view_id == "view-doctor":      # (at every opening: an old list offered fixes for jobs as they were then)
             self._doctor_run()
         if view_id == "view-findfile":
             self._ff_show()
@@ -743,7 +743,8 @@
 
     @work(group="repo-repair")
     async def _repair_run(self, kind: str, job: dict, step: int, do_check: bool) -> None:
-        ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+        # (a merged plan: each of its repositories — only the first was repaired, and "the check passed" said for all)
+        ctxs = [self._restic_ctx_for_br(d) for d in br_dests(job)] if kind == "backrest" else \
             [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
         if step == 3:
             args = ["repair", "snapshots", "--forget"]
@@ -1022,7 +1023,7 @@
         ]
 
         def validate(v: dict) -> str | None:
-            if "percent" in v and (not v["percent"].strip().isdigit() or int(v["percent"]) > 100):
+            if "percent" in v and (not v["percent"].strip().isdecimal() or int(v["percent"]) > 100):
                 return "Use a percentage from 0 to 100."
             if v["action"] == "schedule" and (not v["sched-custom"].strip() or v["sched-custom"].lower() == "manual"):
                 return "Enter a schedule."
@@ -1041,6 +1042,9 @@
                 c["enabled"], c["schedule"] = True, v["sched-custom"].strip()
             elif v["action"] == "off":
                 c["enabled"] = False
+            elif c.get("enabled") and v["sched-custom"].strip() not in ("", c.get("schedule") or CHECK_DEFAULT_SCHEDULE):
+                self.notify("The check starts now. Its new schedule was NOT saved: choose 'on a schedule' for that.",
+                            severity="warning", timeout=10)
             ok, msg, script = install_check(kind, job, self.state)
             save_state(self.state)
             if v["action"] != "run":

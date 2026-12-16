@@ -168,7 +168,7 @@
 
             self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src,
                                                 "" if src != LOCAL_SOURCE else str(HOME),
-                                                title="📂 The folder holding the config backups", show_files=True), chosen)
+                                                title="📂 The folder holding the config backups", rooted=False, show_files=True), chosen)
 
         self.push_screen(FormModal("📂 Look for Backups Elsewhere", [
             {"kind": "note", "value": "The list already covers ~/backupmanager-config-backups and every schedule's "
@@ -206,7 +206,7 @@
 
             start = chosen.get(src, default_folder(src) if src == LOCAL_SOURCE else "")
             self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src, start,
-                                                title="📂 Save the config backup in…", show_files=True), picked)
+                                                title="📂 Save the config backup in…", show_files=True, rooted=False), picked)
 
         fields: list[dict] = [
             {"kind": "select", "id": "src", "label": "Save to:", "options": src_opts, "value": LOCAL_SOURCE},
@@ -238,8 +238,6 @@
                                                 "a USB drive is safer.[/dim]"})
 
         def validate(v: dict) -> str | None:
-            if v["dest"] == "__other__" and not os.path.isabs(os.path.expanduser(v.get("other", "").strip())):
-                return "Type the full path of the other folder (starting with /)."
             if not any(v.get(f"cat-{c}") for c in counts):
                 return "Pick at least one thing to back up."
             if v["encrypt"] == "gpg":
@@ -289,6 +287,9 @@
         self._cfgbak_list_archives()
         self.push_screen(ResticSnapshotsModal("Config Backup Saved", "\n".join([
             f"Saved {msg} to:", f"  {where}", "",
+            *(["⚠️ NOT in it — password files that jobs use from outside backupmanager's own folder. Keep a copy of them too, or those "
+               "backups can't be opened on a new computer:", *[f"  • {x}" for x in cfgbak_not_in_it(self.state)], ""]
+              if cfgbak_not_in_it(self.state) else []),
             "🔒 Encrypted with your passphrase." if encrypted else
             "⚠️ NOT encrypted — it contains passwords and private keys. Store it somewhere safe.",
             "",
@@ -461,10 +462,12 @@
             self.call_from_thread(self.set_status, f"♻️ {msg}")
 
         # Every file is written first; units are re-enabled only after that (inside apply_config_restore).
+        # (the settings as they were, taken now: any save of this window while files are put back mixes the restored ones in)
+        before = copy.deepcopy(self.state)
         rep = apply_config_restore(plan, cats, keep_bak, reenable, progress)
-        self.call_from_thread(self._cfgbak_restored, rep, cats, note)
+        self.call_from_thread(self._cfgbak_restored, rep, cats, note, before, reenable)
 
-    def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
+    def _cfgbak_restored(self, rep: dict, cats: set[str], note: str, before: dict | None = None, reenable: bool = True) -> None:
         # (the programs the timers run are written now from this running version — bm-alert.py over the archive's
         # older copy, backupmanager.py's copy (never in an archive) — so restored jobs send their alerts at once)
         install_alert_helper()
@@ -476,12 +479,23 @@
                 self.state.get(k) for k in ("restic_jobs", "backup_jobs", "backrest_jobs", "syncs")):
             install_job_script_copy()
         if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
-            self.state = cfgbak_keep_local_trust(cfgbak_keep_secrets(load_state(), self.state), self.state)
+            before = self.state if before is None else before
+            self.state = cfgbak_keep_local_trust(cfgbak_keep_secrets(load_state(), before), before)
+            # (jobs made after that backup: their scripts and timers went on running while the app didn't know them any more)
+            kept = cfgbak_keep_newer_jobs(self.state, before)
+            if kept:
+                rep["skipped_enable"].append("kept, because they aren't in that backup (remove the ones you don't want): " + ", ".join(kept))
             save_state(self.state)
             self.set_timer(3.0, lambda: self._settings_format_check(after_restore=True))
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
+            off = []
             for j in jobs:
+                # ("Turn back on…" unticked: what didn't run here before doesn't start either — paused, ready to be resumed)
+                if not reenable and j.get("trigger") in ("realtime", "cron-user") and not j.get("paused") and \
+                        not any(x.get("id") == j.get("id") and not x.get("paused") for x in before.get("syncs") or []):
+                    j["paused"] = True
+                    off.append(sync_name(j))
                 if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab"):
                     continue
                 ok, msg = apply_sync_job(self.state, j, dict(j))
@@ -489,6 +503,8 @@
                     rep["enable_failed"].append(f"sync job {j['id']}: {msg}")
                 elif j.get("trigger") in ("realtime", "cron-user") and not j.get("paused"):
                     rep["enabled"].append(f"sync job {j['id']} ({SYNC_TRIGGER_SHORT[j['trigger']]})")
+            if off:
+                rep["skipped_enable"].append("paused, as you chose not to turn things on (Enter on it › ▶ Resume): " + ", ".join(off))
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
                 rep["skipped_enable"].append("root-scheduled sync jobs: open each one with Edit and Save "
                                              "to reinstall it (needs sudo)")
@@ -620,6 +636,10 @@
             counts[e["cat"]] = counts.get(e["cat"], 0) + 1
         cur_cats = set(cur.get("cats", [])) if cur else None
         remotes = [r["name"] for r in self.remotes_list]
+        # (one rclone doesn't list now — a locked config, a time-out — keeps its box: without it, saving dropped the copy there, unsaid)
+        unlisted = list(dict.fromkeys(d["source"] for d in (cur or {}).get("dests", [])
+                                      if d["source"] != LOCAL_SOURCE and d["source"] not in remotes))
+        remotes += unlisted
         cur_remote = {d["source"]: d["folder"] for d in (cur or {}).get("dests", []) if d["source"] != LOCAL_SOURCE}
         cur_local = [d["folder"] for d in (cur or {}).get("dests", []) if d["source"] == LOCAL_SOURCE]
         fields: list[dict] = [
@@ -676,12 +696,13 @@
                         pass
 
                 self.push_screen(FolderBrowserModal(r, r, base_for[r],
-                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?", show_files=True),
+                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?", rooted=False, show_files=True),
                                  chosen)
             return press
 
         for i, r in enumerate(remotes):
-            fields.append({"kind": "checkbox", "id": f"rem-{i}", "label": f"☁️ {r}", "value": r in cur_remote})
+            fields.append({"kind": "checkbox", "id": f"rem-{i}", "label": f"☁️ {r}" + (
+                "  ⚠️ not in your rclone config now" if r in unlisted else ""), "value": r in cur_remote})
             fields.append({"kind": "button", "id": f"rb-{i}", "label": "📂 Choose library / folder…",
                            "status": f"→ {where(r)}", "on_press": browse(i, r)})
         fields += [
@@ -731,6 +752,10 @@
         def collect(v: dict) -> list[dict]:
             dests = [{"source": r, "folder": "/".join(x for x in (base_for[r], CFGBAK_REMOTE_FOLDER) if x)}
                      for i, r in enumerate(remotes) if v.get(f"rem-{i}")]
+            # (a second folder on the same remote has no box of its own: it stays as long as that remote does)
+            dests += [dict(d) for d in (cur or {}).get("dests", []) if d["source"] != LOCAL_SOURCE and d["folder"] != cur_remote.get(d["source"])
+                      and any(x["source"] == d["source"] for x in dests)]
+            was = {d["folder"]: d.get("mount") or "" for d in (cur or {}).get("dests", []) if d["source"] == LOCAL_SOURCE}
             first = ""
             if mode == "local" and v.get("primary", "").strip():
                 first = os.path.expanduser(v["primary"].strip())
@@ -739,11 +764,11 @@
             if first:
                 if first == str(CFGBAK_DEFAULT_DIR):
                     CFGBAK_DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
-                dests.insert(0, {"source": LOCAL_SOURCE, "folder": first, "mount": cfgbak_dest_mount(first)})
+                dests.insert(0, {"source": LOCAL_SOURCE, "folder": first, "mount": cfgbak_dest_mount(first) or was.get(first, "")})
             for f in v.get("local") or []:
                 f = os.path.expanduser(f.strip())
                 if f and f != first:
-                    dests.append({"source": LOCAL_SOURCE, "folder": f, "mount": cfgbak_dest_mount(f)})
+                    dests.append({"source": LOCAL_SOURCE, "folder": f, "mount": cfgbak_dest_mount(f) or was.get(f, "")})      # (its drive may be out right now)
             return dests
 
         def validate(v: dict) -> str | None:
@@ -822,8 +847,9 @@
                         v["_drop"] = where_
                     elif f["fix"] == "theirs":
                         for j in {id(j): j for j, _d in shared}.values():
-                            j["dests"] = [d for d in j["dests"] if cfgbak_dest_label(d) not in where_]
-                            if j["dests"]:
+                            left = [d for d in j["dests"] if cfgbak_dest_label(d) not in where_]
+                            if left:
+                                j["dests"] = left
                                 write_cfgbak_job_units(j)
                             else:
                                 self._result(f"Schedule '{j['name']}'", False, f"'{j['name']}' had no other "
@@ -1295,6 +1321,58 @@
             return generate_restic_backup_files(job, self.state)
         return generate_engine_backup_files(job, self.state)
 
+    def _skipped_folders_menu(self, kind: str, job: dict) -> None:
+        """📂 A folder of the job that its runs skip for now: what to do about it, one by one."""
+        gone = skipped_folders(kind, job)
+        if not gone:
+            self.set_status("No folder of this job is skipped now.")
+            return
+
+        def decide(path: str) -> None:
+            def take_out() -> None:
+                left = [s for s in job_sources(job) if s.rstrip("/") != path.rstrip("/")]
+                if not left:
+                    self._result("📂 Skipped folders", False, "It's this job's only folder — remove the job instead.")
+                    return
+                was = {k: copy.deepcopy(job.get(k)) for k in ("source", "sources")}
+                job["sources"], job["source"] = left, left[0]
+                ok, msg = self._regenerate_job(kind, job)
+                if not ok:
+                    job.update(was)
+                    back, _m = self._regenerate_job(kind, job)      # (its script may be written already, without the folder)
+                    self._result("📂 Skipped folders", False, f"It couldn't be taken out: {msg}\n\n" + (
+                        "The job is as it was." if back else "⚠️ Check the job: open ✏️ Edit and save it once."))
+                    return
+                skipped_folder_done(kind, job, path)
+                save_state(self.state)
+                self.refresh_all()
+                self._result("📂 Taken out", True, f"{path} isn't part of '{job['name']}' any more. Old backups are cleaned up "
+                             "again as you set it, so the ones that still hold this folder go one by one: restore "
+                             "what you need from them first (♻️ Get a File Back).")
+
+            def meant() -> None:
+                skipped_folder_done(kind, job, path)
+                self._result("📂 Meant to be empty", True, f"{path} is backed up as it is from the next run on: empty. As soon "
+                             "as it has files again, they're backed up too. Old backups are cleaned up again.")
+            empty = os.path.isdir(path) and not os.path.islink(path)
+            self._menu_fns(f"📂 {path}\n" + ("It's there, but empty, or its .sync marker is missing." if empty else "It isn't "
+                           "there: is its drive or share away?") + " Its runs skip it, the job's other folders are backed up, "
+                           "and no old backup is removed, so its last good copies stay. It's picked up again by itself as "
+                           "soon as it's back.", [
+                               ("⏳ Leave it like this (nothing to do)", lambda: None),
+                               *([("✅ It's meant to be empty", lambda: self._confirm(
+                                   "Meant to be empty?", f"From the next run on {path} is backed up empty, and old backups are "
+                                   "cleaned up again: after a while none holds its earlier files any more.", "Yes, it's empty "
+                                   "on purpose", meant, "error"))] if empty else []),
+                               ("➖ Take it out of this job…", lambda: self._confirm(
+                                   "Take it out of this job?", f"{path} isn't backed up by '{job['name']}' any more, and old "
+                                   "backups are cleaned up again: after a while none holds it any more. Files on this computer "
+                                   "aren't touched.", "Take It Out", take_out, "error"))])
+        if len(gone) == 1:
+            decide(gone[0])
+        else:
+            self._menu_fns("📂 Which folder?", [(p, lambda p=p: decide(p)) for p in gone])
+
     def _open_destinations(self, kind: str, job: dict) -> None:
         def handle(v: dict | None) -> None:
             if not v:
@@ -1306,6 +1384,12 @@
                 idx = v["index"] - 1
                 if 0 <= idx < len(extra):
                     removed = extra.pop(idx)
+                    pref = job.get("restore_pref")      # ("restore from" goes by number: 1 = the main one)
+                    if isinstance(pref, int) and pref == idx + 2:
+                        job.pop("restore_pref", None)
+                        job.pop("restore_pref_always", None)
+                    elif isinstance(pref, int) and pref > idx + 2:
+                        job["restore_pref"] = pref - 1
                     if all(r.get("disabled") for r in restic_repos(job)):
                         job["disabled"] = False   # what's left must not be all switched off (nothing would run)
                     save_state(self.state)
@@ -1370,7 +1454,7 @@
             repo = clean(v)
             if not repo:
                 return f"Enter (or pick) a {what} location."
-            if repo in taken:
+            if repo in taken or repo_key(repo) in {repo_key(x) for x in taken}:
                 return "That's already one of this job's destinations."
             if dest_path_problem(repo):
                 return dest_path_problem(repo)

@@ -274,10 +274,9 @@
                             br_msgs.append(f"✅ renamed in {conf}")
                         else:
                             br_msgs.append(f"❌ {conf}: {bmsg}")
-                carry = True
-            if not carry:
-                self._result(f"{'Renamed' if how == 'rename' else 'Copied'} {name}:", True,
-                             f"{'Renamed' if how == 'rename' else 'Copied'} {name}: → {new}:" +
+            if not carry:      # (unticked: only what was asked for, also when it was renamed in Backrest's config)
+                self._result(f"{'Renamed' if how == 'rename' else 'Copied'} {name}:", not any(x.startswith("❌") for x in br_msgs),
+                             f"{'Renamed' if how == 'rename' else 'Copied'} {name}: → {new}:" + "".join("\n" + x for x in br_msgs) +
                              ("\n\nNothing else used it." if how == "rename" and not uses else ""))
                 return
             self.set_status(f"✅ Renamed {name} → {new}. Updating everything that uses it…")
@@ -477,6 +476,13 @@
         with self.suspend():
             print(f"\n>>> {shlex.join(shown)}\n", flush=True)
             rc = subprocess.run(cmd).returncode
+            if rc == 0 and oauth and not has_browser and not rclone_signed_in(name):
+                print("\nNo browser on this screen, so nobody signed in yet. Answer 'n' to \"Use web browser to automatically "
+                      "authenticate\": rclone shows a line to run on a computer that has one, and asks for what it prints.\n", flush=True)
+                subprocess.run(["rclone", "config", "reconnect", f"{name}:"])
+                if not rclone_signed_in(name):
+                    print(f"\n⚠️ '{name}' is made, but not signed in: backups to it fail until you do "
+                          f"(rclone config reconnect {name}:).")
             if rc == 0:
                 print(f"\n✅ Remote '{name}' created.")
             else:

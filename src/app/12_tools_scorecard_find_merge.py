@@ -342,7 +342,7 @@
         def validate(v: dict) -> str | None:
             if not v["pat"].strip():
                 return "Type what to look for."
-            if not v["n"].strip().isdigit() or int(v["n"]) < 1:
+            if not v["n"].strip().isdecimal() or int(v["n"]) < 1:
                 return "N must be 1 or more."
             return None
 
@@ -1195,16 +1195,18 @@
                              "".join(f"\n     {n}" for n in notes) +
                              "\n     → " + "\n       ".join(dests))
             body = ("\n\n".join(lines) + "\n\nThe jobs that are folded in are removed — their timers turned off, "
-                    "a copy kept in Removed Jobs (↩ Bring Back a Removed Job brings any back). Nothing at any destination "
-                    "is touched.")
+                    "a copy kept in Removed Jobs (↩ Bring Back a Removed Job brings any back). The merge itself touches "
+                    "nothing at any destination.")
 
             def do() -> None:
                 res = []
                 for g, keep, others, sched in plans:
+                    # (a sync that only ran by hand, listed first, stopped a nightly one)
+                    best = sync_most_often(g["jobs"]) if g["kind"] == "sync" else None
                     for o in others:
                         if g["kind"] == "sync":
                             old = json.loads(json.dumps(keep))
-                            merge_syncs(keep, o, keep)
+                            merge_syncs(keep, o, o if o is best else keep)
                             ok, msg = apply_sync_job(self.state, keep, old)
                             if ok:
                                 taken, gone = take_down_sync_job(self.state, o)
@@ -1267,7 +1269,8 @@
             plan = (f"'{sync_name(keep)}' keeps running and copies {keep.get('source')} to:\n" +
                     "\n".join(f"  • {d}" for d in dests) + f"\n\nRuns: {trig(when)}\nPre-sync steps: both syncs' steps."
                     f"\n\n'{sync_name(other)}' is removed (a copy goes to Removed Jobs). The .sync safety markers "
-                    "at each destination stay valid. Nothing at any destination is touched.")
+                    "at each destination stay valid. Nothing at any destination is touched by the merge itself."
+                    + "".join("\n• " + x for x in sync_merge_notes(keep, other)))
 
             def do() -> None:
                 old = json.loads(json.dumps(keep))

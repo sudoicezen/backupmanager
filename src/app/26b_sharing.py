@@ -162,10 +162,11 @@
     def _smb_apply_plan(self, shares: list[dict], new_share: dict | None, open_fw: bool, label_se: bool,
                         fw: str, chmod: bool = False) -> tuple[list[list[str]], list[str], str]:
         """(steps, temp files to delete afterwards, error). Validates with testparm first."""
-        try:
-            cur_conf = SMB_CONF.read_text() if SMB_CONF.exists() else None
-        except OSError:
-            cur_conf = None
+        # (one that only root may read was taken for "there's none", and a nearly empty one written over it)
+        raw = read_bytes_maybe_root(str(SMB_CONF))
+        if raw is None and (SMB_CONF.exists() or not os.access(SMB_CONF.parent, os.X_OK) and SMB_CONF.parent.exists()):
+            return [], [], f"{SMB_CONF} couldn't be read, so nothing was changed (it would have been replaced)."
+        cur_conf = raw.decode(errors="surrogateescape") if raw is not None else None
         need_guest = any(sh.get("guest") or sh.get("anon_ro") for sh in shares)
         new_conf = smb_conf_with_include(cur_conf, need_guest)
         shares_text = smb_shares_conf(shares)
@@ -266,7 +267,14 @@
             ok = self._run_terminal_steps(steps, f"Setting up the SMB share '{share['name']}'…")
             for t in for_cleanup:
                 os.unlink(t)
-            if ok:
+            live = not ok and (read_bytes_maybe_root(str(SMB_SHARES_CONF)) or b"").decode(errors="replace") == smb_shares_conf(shares)
+            if live:      # (its configuration is in place: it IS shared, whatever failed after that — "wasn't changed" was said)
+                self.state["smb_shares"] = shares
+                save_state(self.state)
+                self._result("📤 Share a folder (SMB)", False, f"'{share['name']}' is set up, but a later step failed (see the terminal "
+                             "output): a Samba password, the firewall, or Samba itself. ✏️ Edit it and Apply again to redo those, or "
+                             "🗑 stop sharing it.")
+            elif ok:
                 self.state["smb_shares"] = shares
                 save_state(self.state)
                 self.set_status(f"✅ Sharing {share['path']} as '{share['name']}'. Use 🔗 How to Connect for the address.")
@@ -437,6 +445,8 @@
                  ("Anonymous READ & WRITE: everyone acts as this folder's owner (simplest on a home network)", "all"),
                  ("Trust remote root (no_root_squash) — only for machines you fully trust", "none")]},
         ]
+        fields.append({"kind": "checkbox", "id": "keys_ok", "value": False,
+                       "label": "Only for a folder holding my keys (like my home folder): I understand the machines let in can read them"})
         fields += firewall_fields(fw, "NFS", "TCP 2049")
         others = {e["path"] for e in self.state.get("nfs_exports", []) if e is not existing}
 
@@ -448,9 +458,14 @@
             bad = share_path_problem(v["path"][0])
             if bad:
                 return bad
-            wide = any(c.split("(")[0] in ("*", "0.0.0.0/0", "::/0") or "*" in c.split("(")[0] or
-                       re.search(r"/(\d+)$", c.split("(")[0]) and int(re.search(r"/(\d+)$", c.split("(")[0]).group(1)) < 24
-                       for c in v["clients"].split())
+            if v["squash"] in ("all", "anon_ro") and share_exposes_secrets(v["path"][0]):
+                # (anonymous: whoever connects reads it, acting as you — on your home network too)
+                return (f"Not anonymously: {share_exposes_secrets(v['path'][0])}. Every machine let in could read your keys. Share a "
+                        "folder inside it instead, or pick the first choice (remote root becomes 'nobody').")
+            if share_exposes_secrets(v["path"][0]) and not v.get("keys_ok"):
+                return (f"{share_exposes_secrets(v['path'][0])}. NFS believes the user number a machine tells it: anyone on a machine "
+                        "let in can read your keys. Share a folder inside it, or tick 'I understand' below.")
+            wide = nfs_clients_wide(v["clients"])
             if wide and share_exposes_secrets(v["path"][0]):
                 return (f"Not to a whole network: {share_exposes_secrets(v['path'][0])}. Name the machines that may "
                         "connect, or export a folder inside it.")
@@ -539,7 +554,13 @@
             ok = self._run_terminal_steps(steps, f"Exporting {ex['path']} over NFS…")
             for t in tmps:
                 os.unlink(t)
-            if ok:
+            live = not ok and (read_bytes_maybe_root(str(NFS_EXPORTS_FILE)) or b"").decode(errors="replace") == nfs_exports_text(exports)
+            if live:
+                self.state["nfs_exports"] = exports
+                save_state(self.state)
+                self._result("📤 Share a folder (NFS)", False, f"{ex['path']} IS shared, but a later step failed (see the terminal output), "
+                             "like the firewall rule. ✏️ Edit it and Apply again, or stop sharing it.")
+            elif ok:
                 self.state["nfs_exports"] = exports
                 save_state(self.state)
                 self.set_status(f"✅ {ex['path']} is shared over NFS. 🔗 How to Connect shows the mount command.")

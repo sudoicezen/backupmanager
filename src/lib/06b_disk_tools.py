@@ -3,7 +3,7 @@ def partition_path(disk: str, n: int) -> str:
     """Kernel name of partition n: sda→sda1, nvme0n1→nvme0n1p1, zd0→zd0p1, /dev/zvol/x/y→/dev/zvol/x/y-part1."""
     if disk.startswith("/dev/zvol/") or disk.startswith("/dev/disk/"):
         return f"{disk}-part{n}"
-    return f"{disk}p{n}" if disk[-1].isdigit() else f"{disk}{n}"
+    return f"{disk}p{n}" if disk[-1].isdecimal() else f"{disk}{n}"
 
 
 def parted_free_space(disk: str) -> tuple[str, list[tuple[float, float]], list[dict], str]:
@@ -16,7 +16,7 @@ def parted_free_space(disk: str) -> tuple[str, list[tuple[float, float]], list[d
         f = line.rstrip(";").split(":")
         if len(f) >= 6 and f[0].startswith("/dev/"):
             table = f[5]
-        elif len(f) >= 5 and f[0].isdigit():
+        elif len(f) >= 5 and f[0].isdecimal():
             start, end = float(f[1].rstrip("MiB")), float(f[2].rstrip("MiB"))
             if f[4] == "free":
                 if end - start >= 2:

@@ -26,10 +26,31 @@ def share_exposes_secrets(path: str) -> str | None:
     home = os.path.realpath(str(HOME))
     if p == "/home" or p == home or home.startswith(p.rstrip("/") + "/"):
         return f"it holds your home folder ({home}) — your SSH keys and saved passwords are in it"
+    # (the secret folder itself, one inside it, or the one that holds it: ~/.ssh and ~/.config passed)
+    for s in [os.path.join(home, x) for x in (".ssh", ".config/backupmanager", ".config/rclone", ".gnupg")] + \
+            ["/etc/backupmanager", "/var/lib/backupmanager", "/root", "/etc/ssh"]:
+        r = os.path.realpath(s)
+        if p == r or p.startswith(r + "/") or r.startswith(p.rstrip("/") + "/"):
+            return f"{s} is in it, or it's inside that folder (keys or saved passwords)"
     for sub in (".ssh", ".config/backupmanager", ".config/rclone", ".gnupg"):
         if os.path.exists(os.path.join(p, sub)):
             return f"it holds {sub} (keys or saved passwords)"
     return None
+
+
+def nfs_clients_wide(clients: str) -> bool:
+    """Is a whole network let in (wider than a /24)? "192.168.0.0/255.255.0.0" is one too."""
+    for c in clients.split():
+        c = c.split("(")[0]
+        if "*" in c:
+            return True
+        try:
+            n = ipaddress.ip_network(c, strict=False)
+        except ValueError:
+            continue
+        if n.prefixlen < (24 if n.version == 4 else 64):
+            return True
+    return False
 
 
 def _ini_safe(s: str) -> str:
@@ -303,7 +324,10 @@ def selinux_label_steps(path: str, setype: str) -> list[list[str]]:
             pre = [["sudo", pm, "install", "-y", "policycoreutils-python-utils"]]
         else:
             return [["sudo", "chcon", "-R", "-t", setype, path]]
-    return pre + [["sudo", "semanage", "fcontext", "-a", "-t", setype, f"{path}(/.*)?"],
+    # (-a fails when the label is there already — every later edit of a share stopped here; the path is a pattern: "." means any)
+    pat = re.sub(r"([.+*?^$()\[\]{}|\\])", r"\\\1", path) + "(/.*)?"
+    q = shlex.join(["-t", setype, pat])
+    return pre + [["sudo", "sh", "-c", f"semanage fcontext -a {q} 2>/dev/null || semanage fcontext -m {q}"],
                   ["sudo", "restorecon", "-R", path]]
 
 

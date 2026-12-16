@@ -504,9 +504,17 @@ def verify_release(data: bytes, name: str, signers: list[str], ref: str | None =
     signature must come from that same one (a push in between would otherwise look like a bad signature)."""
     try:
         sums = _http_get(_update_url(SUMS_NAME, ref), timeout=20, max_bytes=65536)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         sums = None
+        # (only "there is none" — a server in trouble isn't that: its checksums couldn't be looked at)
+        if getattr(e, "code", None) != 404 and not isinstance(getattr(e, "reason", e), FileNotFoundError):
+            return "bad", (f"The published checksums couldn't be read ({getattr(e, 'code', None) or type(e).__name__}) — try again in a few "
+                           "minutes.")
     if sums is None:
+        # (a connection that ended early gives a shorter program, which may even start: the whole file ends as it was written)
+        # (its start-up lines are the last thing in it; test_the_program_ends_with_its_start_up_lines keeps them there)
+        if name == "backupmanager.py" and b"app = BackupManagerApp()" not in data[-3000:]:
+            return "bad", "The download is incomplete — not installed. Try again."
         return ("bad" if signers else "unsigned"), "No signed checksums (SHA256SUMS) are published for this version."
     want = next((ln.split()[0] for ln in sums.decode("utf-8", "replace").splitlines()
                  if len(ln.split()) == 2 and ln.split()[1].lstrip("*") == name), "")
@@ -585,7 +593,7 @@ def autostart_status() -> dict:
     found = {"mode": "off", "ask": False, "files": []}
     for f in autostart_rc_files():
         try:
-            t = f.read_text()
+            t = f.read_text(errors="surrogateescape")      # (one odd letter in there ended the app at every start)
         except OSError:
             continue
         if AUTOSTART_BEGIN in t:
@@ -596,12 +604,29 @@ def autostart_status() -> dict:
     return found
 
 
+def write_rc(f: Path, text: str) -> None:
+    """Your shell's start file, swapped in whole (on a full disk it was cut off half-way), as it was: its link, its mode."""
+    real = Path(os.path.realpath(f))
+    fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix=f".{real.name}-bm-")
+    try:
+        with os.fdopen(fd, "w", errors="surrogateescape") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, real.stat().st_mode & 0o7777 if real.exists() else 0o644)
+        os.replace(tmp, real)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
     """Write (or remove, mode='off') the block in ~/.bashrc / ~/.zshrc. The old file is kept as *.bak-backupmanager."""
     done = []
     for f in autostart_rc_files():
         try:
-            t = f.read_text() if f.exists() else ""
+            t = f.read_text(errors="surrogateescape") if f.exists() else ""
         except OSError as e:
             return False, f"Couldn't read {f}: {e.strerror}"
         if AUTOSTART_BEGIN in t:
@@ -622,7 +647,7 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
             bak = f.with_name(f.name + ".bak-backupmanager")
             if f.exists() and not bak.exists():   # your file from before backupmanager first changed it
                 shutil.copy2(f, bak)
-            f.write_text(t)
+            write_rc(f, t)
         except OSError as e:
             return False, f"Couldn't write {f}: {e.strerror}"
         done.append(str(f))
@@ -650,7 +675,7 @@ def autostart_refresh(script: str, keep_script: bool = False) -> bool:
     if keep_script:   # the copy named in our own block (only there: the rest of the file is yours)
         for f in st["files"]:
             try:
-                t = Path(f).read_text()
+                t = Path(f).read_text(errors="surrogateescape")
                 block = t[t.index(AUTOSTART_BEGIN):t.find(AUTOSTART_END, t.index(AUTOSTART_BEGIN))]
             except (OSError, ValueError):
                 continue
@@ -666,7 +691,7 @@ def autostart_refresh(script: str, keep_script: bool = False) -> bool:
     want = autostart_block(st["mode"], st["ask"], script)
     for f in st["files"]:
         try:
-            t = Path(f).read_text()
+            t = Path(f).read_text(errors="surrogateescape")
         except OSError:
             continue
         i = t.index(AUTOSTART_BEGIN)
@@ -711,7 +736,7 @@ def _ensure_path_line() -> list[str]:
     done = []
     for f in autostart_rc_files():
         try:
-            t = f.read_text() if f.exists() else ""
+            t = f.read_text(errors="surrogateescape") if f.exists() else ""
         except OSError:
             continue
         if PATH_BEGIN in t:
@@ -721,7 +746,7 @@ def _ensure_path_line() -> list[str]:
                  f"{PATH_END}\n")
         try:
             fh_keep(f, "before adding the backupmanager command to PATH", t)
-            f.write_text(t.rstrip("\n") + ("\n\n" if t.strip() else "") + block)
+            write_rc(f, t.rstrip("\n") + ("\n\n" if t.strip() else "") + block)
             done.append(str(f))
         except OSError:
             pass

@@ -101,7 +101,7 @@ def ssh_ports() -> list[str]:
         if rc == 0 and "ActiveState=active" in out:
             ports += re.findall(r":(\d+) \(Stream\)", out)
     conn = (os.environ.get("SSH_CONNECTION") or "").split()
-    if len(conn) == 4 and conn[3].isdigit():
+    if len(conn) == 4 and conn[3].isdecimal():
         ports.append(conn[3])
     return list(dict.fromkeys(ports))
 
@@ -121,7 +121,7 @@ def rule_blocks_ssh(port: str, proto: str, src: str, ports: list[str], client: s
     pt = (port or "").strip()
     if re.fullmatch(r"\d{1,5}(:\d{1,5})?", pt):
         lo, _, hi = pt.partition(":")
-        hit = any(int(lo) <= int(p) <= int(hi or lo) for p in ports if str(p).isdigit())
+        hit = any(int(lo) <= int(p) <= int(hi or lo) for p in ports if str(p).isdecimal())
     else:
         hit = pt.lower() in ("ssh", "openssh")
     if not hit:
@@ -167,7 +167,7 @@ def session_ssh_ports(r: dict) -> list[str]:
     """The SSH ports to protect: the ones read from sshd, else the one this SSH session came in on (from
     SSH_CONNECTION — never a guess, and nothing run on the screen's thread)."""
     parts = (os.environ.get("SSH_CONNECTION") or "").split()
-    here = [parts[3]] if len(parts) >= 4 and parts[3].isdigit() else []
+    here = [parts[3]] if len(parts) >= 4 and parts[3].isdecimal() else []
     return list(dict.fromkeys([*(r.get("ssh_ports") or []), *here]))
 
 
@@ -300,6 +300,17 @@ def fw_revert_path() -> Path:
     return Path("/var/lib/backupmanager") / f"fw-revert-{os.getuid()}.sh"
 
 
+FW_EMPTY_RULES = "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n"
+
+
+def fw_revert_boot_unit() -> str:
+    """The undo also at the next start: locked out, people switch the computer off and on — the timer was gone then, and the new
+    rules came back for good. It does nothing once the undo script is gone (kept, or undone)."""
+    return ("[Unit]\nDescription=backupmanager: undo a firewall change that wasn't confirmed\n"
+            f"ConditionPathExists={fw_revert_path()}\nAfter=ufw.service nftables.service netfilter-persistent.service docker.service local-fs.target\n\n"
+            f"[Service]\nType=oneshot\nExecStart=/bin/bash {fw_revert_path()} boot\n\n[Install]\nWantedBy=multi-user.target\n")
+
+
 def fw_revert_script(backup_dir: str | Path, ufw: bool) -> str:
     """A root script that puts the firewall back exactly as it was before a change made over SSH — run by a timer
     a few minutes later unless you say "keep". The rules saved before the change are written inside it, so root
@@ -309,7 +320,7 @@ def fw_revert_script(backup_dir: str | Path, ufw: bool) -> str:
     lines = ["#!/usr/bin/env bash",
              "# backupmanager: undo a firewall change made over SSH that wasn't confirmed in time (you may have",
              "# been cut off). Puts back the rules saved just before the change. Remove this file to cancel.",
-             "set -u", outbox_bash("firewall", "", "Firewall")]
+             "set -u", "BAD=''", outbox_bash("firewall", "", "Firewall")]
 
     def here(text: str) -> str:
         tag = "BM_RULES_" + _s.token_hex(6)
@@ -321,21 +332,34 @@ def fw_revert_script(backup_dir: str | Path, ufw: bool) -> str:
                 continue
             lines.append(f"cat > {shlex.quote(dest)} {here(f.read_text(errors='replace'))}")
         lines.append("if grep -q '^ENABLED=no' /etc/ufw/ufw.conf 2>/dev/null; then ufw --force disable; "
-                     "else ufw --force enable; fi   # (enable also reloads an active ufw)")
+                     # (enable does nothing on a firewall that's on already: the old rules were back in the files, and the
+                     # new ones went on shutting you out)
+                     "else ufw --force enable && ufw reload; fi || BAD=1")
     else:
         for name, tool in (("iptables.rules", "iptables-restore"), ("ip6tables.rules", "ip6tables-restore")):
             if (d / name).is_file():
-                lines.append(f"{tool} {here((d / name).read_text(errors='replace'))}")
+                # (no rules at all before: iptables-save writes nothing, and putting "nothing" back changed nothing)
+                text = (d / name).read_text(errors="replace")
+                lines.append(f"{tool} {here(text if '*filter' in text else text + FW_EMPTY_RULES)}")
+                lines.append("[ $? = 0 ] || BAD=1")     # (on a line of its own: nothing may follow the rules' end mark)
     lines += ['logger -t backupmanager "firewall change undone: it was not confirmed in time" 2>/dev/null',
               'case "${1:-timeout}" in',
               '  now) WHY="you chose Undo now" ;;',
               '  failed) WHY="the change itself failed part-way" ;;',
+              '  boot) WHY="this computer was started again before it was confirmed" ;;',
               '  *) WHY="it was not confirmed within ' + str(FW_REVERT_MINUTES) + ' minutes (the SSH session may have '
               'been cut off)" ;;',
               'esac',
-              'bm_outbox "🛡 Firewall change undone" 15105570 "A firewall change made over SSH was undone — $WHY. '
+              'if [ -n "$BAD" ]; then',
+              '  bm_outbox "🛡 Firewall change NOT fully undone" 15158332 "A firewall change made over SSH was to be undone ($WHY), but '
+              'loading the rules from before failed. Look at the firewall on this computer itself (its screen, not SSH)." ""',
+              'else',
+              '  bm_outbox "🛡 Firewall change undone" 15105570 "A firewall change made over SSH was undone — $WHY. '
               'The rules from just before it are back." ""   # (an alert only: no check-in)',
-              f"rm -f -- {shlex.quote(str(fw_revert_path()))}"]
+              'fi',
+              f"rm -f -- {shlex.quote(str(fw_revert_path()))}",
+              f"systemctl disable {fw_revert_unit()}-boot.service >/dev/null 2>&1; rm -f -- /etc/systemd/system/{fw_revert_unit()}-boot.service",
+              '[ -z "$BAD" ]']
     return "\n".join(lines) + "\n"
 
 
@@ -356,6 +380,11 @@ def fw_revert_arm(backup_dir: str | Path, ufw: bool) -> tuple[bool, str]:
     rc, out = _run_quiet(["sudo", "-n", "systemd-run", f"--unit={fw_revert_unit()}",
                           f"--on-active={FW_REVERT_MINUTES * 60}", "--timer-property=AccuracySec=1s",
                           "/bin/bash", str(fw_revert_path())], timeout=30)
+    if rc == 0:      # (and at the next start, should this computer be switched off before the timer runs)
+        okb, errb = _sudo_install_file(fw_revert_boot_unit(), Path(f"/etc/systemd/system/{fw_revert_unit()}-boot.service"), "0644")
+        if okb:
+            _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
+            _run_quiet(["sudo", "-n", "systemctl", "enable", f"{fw_revert_unit()}-boot.service"], timeout=30)
     return rc == 0, out.strip()
 
 
@@ -370,7 +399,10 @@ def fw_revert_disarm(undo_now: bool = False) -> tuple[bool, str]:
         rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
         if rc != 0:
             return False, f"the automatic undo couldn't be stopped ({out.strip()[-200:]}) — it still runs"
+    # (the script first: without it the one for the next start does nothing, whatever happens to the rest)
     _run_quiet(["sudo", "-n", "rm", "-f", "--", str(fw_revert_path())], timeout=20)
+    _run_quiet(["sudo", "-n", "systemctl", "disable", f"{fw_revert_unit()}-boot.service"], timeout=20)
+    _run_quiet(["sudo", "-n", "rm", "-f", "--", f"/etc/systemd/system/{fw_revert_unit()}-boot.service"], timeout=20)
     return rc == 0, out.strip()
 
 

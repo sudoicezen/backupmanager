@@ -12,7 +12,7 @@ def vm_inventory(uri: str = VM_URI) -> list[dict]:
     if rc != 0:
         return []
     vms = []
-    for name in [x for x in out.split() if x]:
+    for name in [x.strip() for x in out.splitlines() if x.strip()]:     # (a name may have spaces)
         _rc, state = _run_quiet(["virsh", "-c", uri, "domstate", name], timeout=15)
         rc2, bl = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
         bases = vm_backing_files(uri, name)
@@ -107,6 +107,12 @@ def vm_status(state: dict, vm: dict) -> tuple[str, str, list[dict]]:
     if not prot:
         return "❗", "not backed up", prot
     disks = vm["disks"]
+    if not disks:      # (none known isn't "all of them are in the job")
+        return "⚠️", "its disks aren't files this page can see (a storage pool volume, a network disk, or libvirt didn't " \
+                     "answer): check that the job has them", prot
+    if any(str(d["path"]).endswith(".bm-backup") for d in disks):
+        return "⚠️", "it runs on the snapshot of a backup that was cut off: its newest data is in a *.bm-backup file, which " \
+                     "backups leave out. Merge it back: virsh blockcommit (see the job's log)", prot
     if any(d["type"] == "block" for d in disks):
         return "⚠️", "a disk is a block device (zvol / LVM) — files-based backups can't read it; use ZFS " \
                      "snapshots + replication", prot
@@ -190,7 +196,10 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
     L.append(f'[[ -f "$R"{q(xml)} ]] || {{ echo "Missing: $R{xml} (the VM definition) — restore it first."; exit 1; }}')
     L += ["", "# 3. The VM must be off",
           # (anything but "shut off" — running, paused, shutting down: its disks may still be written)
-          'ST=$($V domstate "$VM" 2>/dev/null || true)',
+          # (no answer isn't "no such machine": its disk was replaced while it ran)
+          'ALL=$($V list --all --name) || { echo "libvirt does not answer — nothing was changed."; exit 1; }',
+          'ST=""; if grep -qxF -- "$VM" <<< "$ALL"; then',
+          '    ST=$($V domstate "$VM") || { echo "Could not ask whether $VM is running — nothing was changed."; exit 1; }', "fi",
           'if [[ -n "$ST" && "$ST" != "shut off" ]]; then',
           '    ask "$VM is $ST. Shut it down now?" || exit 1',
           '    $V shutdown "$VM"; for i in $(seq 1 60); do [[ "$($V domstate "$VM")" == "shut off" ]] && break; sleep 3; done',
@@ -216,6 +225,11 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
                   f'    sudo mkdir -p {q(os.path.dirname(b))} && sudo cp --sparse=always "$R"{q(b)} {q(b)}', "fi"]
     L += ["", "# 5. Re-create the VM from its saved definition, and start it",
           f'ask "Define $VM from the saved definition?" && $V define "$R"{q(xml)}',
+          # (a machine that was suspended to disk goes on from its saved memory — over a disk that's now another one: damage)
+          'if $V dominfo "$VM" 2>/dev/null | grep -qiE "^managed save: *yes"; then',
+          '    echo "$VM was suspended: libvirt kept its memory from then, which does not fit the restored disk (it would damage it)."',
+          '    ask "Throw that saved memory away, so it starts fresh?" || { echo "Not started. Before you start it: $V managedsave-remove $VM"; exit 1; }',
+          '    $V managedsave-remove "$VM"', "fi",
           'ask "Start $VM now?" && $V start "$VM"',
           'echo "Done. When it works, delete the .before-restore-* files to free the space."', ""]
     return "\n".join(L)

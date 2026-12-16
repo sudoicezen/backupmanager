@@ -203,6 +203,12 @@
                                    "primary", validate), go)
 
     def _doctor_fix(self, kind: str, job: dict, act: str) -> None:
+        now = current_job(self.state, kind, job)
+        if now is None:      # (written again, it ran with no page showing it)
+            self._result("🩺 Setup Doctor", False, "That job isn't there any more, so nothing was done. The list is checked again.")
+            self._doctor_run()
+            return
+        job = now
         ok, msg = True, ""
         if act.startswith("merge:"):
             _m, mk, nm = act.split(":", 2)
@@ -425,6 +431,8 @@
         name = f"'{ident}'" if ident else f"the '{key.replace('_', ' ')}' setting"
 
         def go() -> None:
+            gone = next((j for j in self.state.get(key, []) if isinstance(j, dict) and _act_ident(_act_clean(j)) == ident), None) \
+                if link.get("change") == "added" and ident and isinstance(self.state.get(key), list) else None
             ok, msg = activity_undo_entry(self.state, link)
             if not ok:
                 self._result("↩ Undo", False, msg)
@@ -447,8 +455,17 @@
                     notes.append("Only the settings were put back — open it on its page and press Save (or "
                                  "Restart) so its service files match.")
                 elif link.get("change") == "added" and key in ("restic_jobs", "backup_jobs", "syncs", "mounts"):
-                    notes.append("Its settings are gone again; if it had a timer or service, remove that on its page "
-                                 "with the job still listed, or ignore the leftover file.")
+                    # (its script and timer too: they went on running, on no page any more)
+                    if gone is not None and key == "restic_jobs":
+                        remove_restic_job_files(gone["name"], gone)
+                    elif gone is not None and key == "backup_jobs":
+                        remove_backup_job_files(gone["engine"], gone["name"], gone)
+                    elif gone is not None and key == "syncs":
+                        done, left = take_down_sync_job(self.state, gone)
+                        if not done:
+                            notes.append("⚠️ " + "; ".join(left))
+                    notes.append("Its script and timer are removed too. The backups or copies it made stay." if key != "mounts" else
+                                 "Its settings are gone again; its mount service is still there — 🩺 Setup Doctor lists it.")
             except Exception as e:  # noqa: BLE001
                 notes.append(f"⚠️ Rewriting its files failed: {e}")
             log_activity("Undo", f"Undid: {a.get('what', '')}", "\n".join(notes))
@@ -891,7 +908,7 @@
         elif bid == "btn-trash-settings":
             def validate(v: dict) -> str | None:
                 k = v["keep"].strip().upper()
-                return None if k == "N" or (k.isdigit() and int(k) <= 3650) else \
+                return None if k == "N" or (k.isdecimal() and int(k) <= 3650) else \
                     "Type a number of days (1–3650), 0 to keep them until you delete them, or N."
 
             def save(v: dict | None) -> None:

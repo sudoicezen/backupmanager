@@ -150,13 +150,18 @@
                     if has_dump or dump_steps:
                         skip.add(st["dbdata_snap"])
                 plan["stacks"].append(st)
+            if plan["mode"] == "scratch" and kind == "backrest":
+                # (its repository is opened by root: the gateway can't serve it to the VM, and that only came out after the
+                # VM was built)
+                problems.append(f"ℹ️ {src['label']}: a Backrest plan can't be restored from scratch inside the VM yet - its files are "
+                                "restored on this computer and copied in instead.")
             items = dr_plan_items(entries, src["paths"], skip, threshold,
                                   {os.path.dirname(dr_unmap(st["file"], maps)) for st in plan["stacks"]})
             for it in items:
                 it.update(src=si, target=dr_target(it["path"], maps), overlay=True)
                 if plan["mode"] == "full" and it["action"] == "share":
                     it["action"] = "restore"
-                if plan["mode"] == "scratch" and kind in ("restic", "backrest") and it["action"] == "restore":
+                if plan["mode"] == "scratch" and kind == "restic" and it["action"] == "restore":
                     it["action"] = "scratch"
             plan["items"] += items
         dumps = [{"container": st_["container"], "type": st_["type"], "user": st_.get("user") or "",
@@ -215,7 +220,7 @@
                            "label": f"{it['target']}{' (its own files)' if it.get('files_only') else ''}  "
                                     f"{human_size(it['size'])}" + (f" — {it['why']}" if it.get("why") else ""),
                            "options": ([("🔑 you restore it in the VM", "scratch")] if plan["mode"] == "scratch" and
-                                       plan["sources"][it["src"]]["kind"] in ("restic", "backrest") else []) +
+                                       plan["sources"][it["src"]]["kind"] == "restic" else []) +
                                       [("📥 copy into the VM", "restore"), ("👁 share read-only", "share"),
                                        ("✖ leave out", "skip")]})
         if len(plan["items"]) > len(items):
@@ -288,6 +293,17 @@
         def write() -> None:
             d = Path(os.path.expanduser(v["dir"].strip()))
             py = app_python()
+            # (planned again with its disk somewhere else: only the OLD script knows where the first one's is — replaced first,
+            # that disk stayed, with your restored files on it, and "End it" said it was gone)
+            with contextlib.suppress(OSError, ValueError):
+                old = json.loads((d / "plan.json").read_text())
+                if (old.get("store"), old.get("store_kind")) != (plan.get("store"), plan.get("store_kind")) and \
+                        (d / "rehearse.sh").is_file():
+                    if not self._run_terminal_steps([lab_cmd(["bash", str(d / "rehearse.sh"), "down"])],
+                                                    "🧹 Ending the earlier rehearsal first (its disk is in another place)."):
+                        self._result("🚑 Recovery rehearsal", False, "The earlier rehearsal couldn't be ended, so nothing was changed. "
+                                     "Choose 🧹 End it, then plan again.")
+                        return
             try:
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)

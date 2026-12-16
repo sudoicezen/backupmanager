@@ -76,6 +76,43 @@ def stack_restore_folder_ok(path: str, stack_dir: str) -> bool:
     return not any(p == x or p.startswith(x + "/") for x in STACK_RESTORE_NEVER)
 
 
+def db_restore_script(st: dict, cli: list[str], dump: str, safety: bool, stop: list[str], fetched: bool) -> str:
+    """Load a dump into a database container: checked first, the database saved as it is now, its apps stopped meanwhile and
+    started again whatever happens. (Built here, where a test reads every form of it with bash: built in the page, one brace
+    too many made it a syntax error for a week — no dump could be restored.)"""
+    q = shlex.quote
+    c, cl = st["container"], " ".join(q(x) for x in cli)
+    folder = os.path.expanduser(st.get("folder") or "~")
+    # a dump cut short (the connection dropped) would drop the databases and then load only part of them
+    lines = ["set -o pipefail",
+             f"gzip -t {q(dump)} 2>/dev/null || {{ echo '!!! The dump is damaged or incomplete — nothing was changed.'; exit 1; }}"]
+    if safety:
+        user = st.get("user") or ("postgres" if st["type"] == "postgres" else "root")
+        if st["type"] == "postgres":
+            dump_cmd = f"{cl} exec {q(c)} pg_dumpall --clean --if-exists --username={q(user)}"
+        else:
+            # (as the step itself logs in: a database with only an app user refused root, and no dump could be restored with the safety copy)
+            who = ('MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --no-tablespaces --all-databases '
+                   '--single-transaction --routines --events -uroot') if user == "root" else (
+                'MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" exec "$D" --no-tablespaces --single-transaction --routines '
+                f'-u{shlex.quote(user)} --databases "${{MYSQL_DATABASE:-$MARIADB_DATABASE}}"')
+            dump_cmd = f"{cl} exec {q(c)} sh -c " + q('D=$(command -v mariadb-dump || command -v mysqldump); ' + who)
+        lines += [f"mkdir -p {q(folder)}", f"S={q(folder + '/' + dump_prefix(c) + '-before-restore-')}$(date +%Y-%m-%d_%H%M%S).sql.gz",
+                  'echo "Saving the current database to $S"',
+                  f'( umask 077; {dump_cmd} | gzip > "$S.part" ) && mv -- "$S.part" "$S" || {{ rm -f -- "$S.part"; echo "!!! The safety dump failed — stopping here."; exit 1; }}']
+    if stop:
+        names = " ".join(q(x) for x in stop)
+        # (started again also when this is stopped half-way: Ctrl-C, the terminal closed)
+        lines += [f"trap {q('echo Starting the app again; ' + cl + ' start ' + names)} EXIT", "trap 'exit 130' INT TERM HUP",
+                  f"echo {q('Stopping ' + ', '.join(stop))}",
+                  f"{cl} stop {names} || {{ echo '!!! The app could not be stopped — nothing was changed.'; exit 1; }}"]
+    lines += [f"echo {q('Loading the dump into ' + c + '…')}", db_load_bash(cli, c, st["type"], st.get("user") or "", dump) + " || RC=$?"]
+    if fetched:
+        lines.append(f"rm -f {q(dump)}")
+    lines.append('exit "${RC:-0}"')
+    return "\n".join(lines)
+
+
 def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: str) -> str:
     """Bash that loads a .sql.gz dump into a running database container. Postgres: the search_path fix first; it
     runs on past errors (a whole-server dump re-creates roles that exist — those are fine) but every OTHER error is
@@ -132,7 +169,14 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
         if rel is None:
             raise ValueError(f"{p} isn't in this backup — it holds {src}. Open that folder and restore from there.")
         dest = p if original else os.path.join(target, p.lstrip("/"))
-        flags = ["--no-overwrite-files"] if overwrite == "never" else []
+        if overwrite == "never":
+            # (Kopia stops at the first file that's there already: the missing ones after it never came back. It goes on with
+            # --ignore-errors — and then always ends "fine", so its own words decide: anything but "already exists" is a failure)
+            return ["bash", "-c", 'mkdir -p -- "$1" || exit 1; shift; O=$(mktemp) || exit 1; "$@" 2>&1 | tee "$O"; R=${PIPESTATUS[0]}; '
+                    'if grep -iE "error|fail|denied" "$O" | grep -v "^Restored " | grep -viq "already exist"; then R=1; fi; rm -f "$O"; exit $R', "bash",
+                    os.path.dirname(dest) or "/", "kopia", "snapshot", "restore", "--no-overwrite-files", "--ignore-errors",
+                    snap["root"] + rel, dest], env
+        flags: list[str] = []
         # (Kopia makes no folders for a single file: without them it failed, and every restore drill with it)
         return ["sh", "-c", 'mkdir -p -- "$1" && shift && exec "$@"', "sh", os.path.dirname(dest) or "/",
                 "kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
@@ -535,7 +579,7 @@ class SnapshotBrowserModal(ModalScreen[None]):
             if not v or not v["pat"].strip():
                 return
             self.status(f"🔎 Searching every snapshot for {v['pat'].strip()}…")
-            args = ["find", "--json", *self.ctx.get("filter", [])] + (["--ignore-case"] if v["icase"] else []) +                 [v["pat"].strip()]
+            args = ["find", "--json", *self.ctx.get("filter", [])] + (["--ignore-case"] if v["icase"] else []) + ["--", v["pat"].strip()]
 
             def work_() -> None:
                 rc, out = _run_quiet(restic_ctx_cmd(self.ctx, *args), timeout=3600)
@@ -886,7 +930,7 @@ class ResticSnapshotsModal(ModalScreen[None]):
         self.dismiss(None)
 
 
-class MountCrashDiagnosisModal(ModalScreen[None]):
+class MountCrashDiagnosisModal(EscModal):   # → None
     def __init__(self, diag: dict):
         super().__init__()
         self.diag = diag
@@ -922,7 +966,7 @@ class MountCrashDiagnosisModal(ModalScreen[None]):
         self.dismiss(None)
 
 
-class StaleMountsModal(ModalScreen[str | None]):
+class StaleMountsModal(EscModal):   # → str | None
     def __init__(self, report: dict):
         super().__init__()
         self.report = report
@@ -1101,7 +1145,7 @@ class DependencyModal(ModalScreen[list[list[str]] | None]):
             self.dismiss(None)
 
 
-class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
+class LostMarkersModal(EscModal):   # → list[tuple[str, bool]] | None
     """Lost / replaced .sync markers: what was recorded, what's there now, and an explicit choice."""
 
     def __init__(self, items: list[dict], overview: list[dict] | None = None, intro: str = "",
@@ -1189,7 +1233,7 @@ class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
         self.dismiss(chosen)
 
 
-class MountEditorModal(ModalScreen[dict | None]):
+class MountEditorModal(EscModal):   # → dict | None
     FIELD_IDS = {  # mount dict key -> Input id
         "cache_size": "m-cache", "cache_age": "m-cacheage", "dir_cache_time": "m-dircache",
         "poll_interval": "m-poll", "buffer_size": "m-buffer", "read_ahead": "m-readahead",
@@ -1420,9 +1464,12 @@ class MountEditorModal(ModalScreen[dict | None]):
 
         if event.button.id != "save":
             return
-        name = re.sub(r"[^A-Za-z0-9_-]+", "-", self.query_one("#m-name", Input).value.strip()).strip("-")
+        typed = self.query_one("#m-name", Input).value.strip()
+        name = re.sub(r"[^A-Za-z0-9_-]+", "-", typed).strip("-")
+        if self.existing and typed == self.existing.get("name"):
+            name = typed      # (as it is: "my.mount" became a second mount, "my-mount", on the same folder)
         remote_name = self._remote_value()
-        sub = self.query_one("#m-subpath", Input).value.strip().strip("/")
+        sub = remote_path(self.query_one("#m-subpath", Input).value)
         if is_rclone_remote(sub):  # a full remote:path was typed into the folder box
             remote_name, sub = split_remote_spec(sub)
         path = os.path.expanduser(self.query_one("#m-path", Input).value.strip())
@@ -1437,7 +1484,7 @@ class MountEditorModal(ModalScreen[dict | None]):
         vals["cache_size"] = vals["cache_size"] or "10G"
         vfs = self.query_one("#m-vfsmode", Select).value
         vals["vfs_cache_mode"] = "full" if sel_empty(vfs) else str(vfs)
-        if not vals["transfers"].isdigit():
+        if not vals["transfers"].isdecimal():
             self.app.notify("Parallel uploads must be a number.", severity="error")
             return
         preset_sel = self.query_one("#m-preset", Select).value
@@ -1464,7 +1511,7 @@ class MountEditorModal(ModalScreen[dict | None]):
         self.dismiss(result)
 
 
-class SyncAuditModal(ModalScreen[str | None]):
+class SyncAuditModal(EscModal):   # → str | None
     def __init__(self, state: dict):
         super().__init__()
         self.state = state

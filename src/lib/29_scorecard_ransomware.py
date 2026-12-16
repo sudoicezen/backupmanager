@@ -32,6 +32,20 @@ def _mount_of(path: str) -> tuple[str, str, str]:
     return best
 
 
+_DISKS_OF: dict[str, frozenset] = {}
+
+
+def disks_of(dev: str) -> frozenset:
+    """The real drives under a mounted device (a partition's disk, LVM's / RAID's members; a ZFS dataset: its pool)."""
+    if not dev.startswith("/dev/"):
+        return frozenset([dev.split("/")[0]]) if dev else frozenset()
+    if dev not in _DISKS_OF:
+        rc, out = _run_quiet(["lsblk", "-s", "-n", "-l", "-o", "NAME,TYPE", "--", dev], timeout=10)
+        _DISKS_OF[dev] = frozenset(f[0] for f in (ln.split() for ln in out.splitlines()) if len(f) == 2 and f[1] == "disk") \
+            if rc == 0 else frozenset()
+    return _DISKS_OF[dev]
+
+
 def copy_place(dest: str, source: str) -> str:
     """Where a backup copy lives, relative to its source: offsite · network · other-disk · same-disk."""
     d = (dest or "").strip()
@@ -44,7 +58,9 @@ def copy_place(dest: str, source: str) -> str:
     dst_dev, _m2, typ = _mount_of(d)
     if typ in NETWORK_FS:
         return "network"
-    return "other-disk" if dst_dev and dst_dev != src_dev else "same-disk"
+    if dst_dev and dst_dev != src_dev and not (disks_of(src_dev) & disks_of(dst_dev)):
+        return "other-disk"
+    return "same-disk"       # (also another partition of the same drive: it dies with it)
 
 
 def _log_time(kind: str, job: dict, prefix: str) -> float | None:
@@ -78,6 +94,10 @@ def cron_max_gap_days(expr: str) -> float | None:
     if mon != "*":
         return 366   # a month list like 1,7 can leave half a year between runs
     if dom != "*":
+        days = _cron_field_values(dom, 1, 31) if dow == "*" else None
+        if days:      # ("*/2" is every other day, not monthly: overdue was said after a month)
+            days = sorted(days)
+            return float(max([b - a for a, b in zip(days, days[1:])] + [days[0] + 31 - days[-1]]))
         return 31
     if dow != "*":
         return 7
@@ -93,8 +113,11 @@ def _sync_watcher_active(job: dict) -> bool:
 
 
 def _sync_last_ok(job: dict) -> float | None:
+    d = sync_run_dirs(job)["status"]
+    with contextlib.suppress(OSError, ValueError):      # (its last GOOD run: one "busy" since then read as "no recent copy")
+        return float((d / f"{job['id']}.ok").read_text().strip())
     try:
-        ts, st = (sync_run_dirs(job)["status"] / f"{job['id']}.last").read_text().strip().split("|")[:2]
+        ts, st = (d / f"{job['id']}.last").read_text().strip().split("|")[:2]
         return float(ts) if st == "ok" else None
     except (OSError, ValueError):
         return None

@@ -346,7 +346,7 @@
                 return "Type the other computer's name or IPv4 address (letters, digits, . and -)."
             if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", v["user"].strip() or ""):
                 return "Type your user name there (letters, digits, . _ -)."
-            if not v["port"].strip().isdigit():
+            if not v["port"].strip().isdecimal():
                 return "The port is a number (usually 22)."
             if not re.fullmatch(r"[A-Za-z0-9._/-]*", v["path"].strip()) or \
                     any(p in (".", "..") for p in v["path"].strip().split("/")):
@@ -368,7 +368,7 @@
         d = self._fb["dest"]
         base = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", d["port"], f"{d['user']}@{d['host']}"]
         # (logged in over SFTP: what the backups use — storage hosts allow nothing else, not even `true`)
-        rc, out = _run_quiet(["sftp", "-b", "-", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-P", d["port"],
+        rc, out = _run_quiet(["sftp", "-b", "-", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-P", d["port"],
                               f"{d['user']}@{d['host']}"], timeout=30, input="pwd\n")
         if rc != 0:
             self.call_from_thread(self._fb_ssh_no_key, out.strip().splitlines()[-1:] or [""])
@@ -575,6 +575,17 @@
                 print(f"\n>>> {shlex.join(cmd)}\n\nSign in to {label} in the page that opens, and allow rclone. "
                       "(No browser here? rclone shows what to run on a computer with one.)\n", flush=True)
                 rc = subprocess.run(cmd).returncode
+                if not has_browser and not rclone_signed_in(name):
+                    # (without a browser `config create` ends with "fine" and no sign-in at all: every backup then failed.
+                    # `reconnect` is the one that asks)
+                    if name not in [r.rstrip(":") for r in _quiet_out(["rclone", "listremotes"]).split()]:
+                        rclone_conf_put(name, {}, rtype=v["svc"])     # (OneDrive: nothing was kept)
+                    print("\nNo browser on this screen. Answer 'n' to \"Use web browser to automatically authenticate\": rclone then "
+                          "shows a line to run on a computer that has one, and asks for what it prints.\n", flush=True)
+                    rc = subprocess.run(["rclone", "config", "reconnect", f"{name}:"]).returncode
+                if rc == 0 and not rclone_signed_in(name):
+                    print("\n!!! No sign-in was saved.")
+                    rc = 1
                 try:
                     input("\nPress Enter to go back to backupmanager… ")
                 except EOFError:
@@ -606,8 +617,8 @@
 
             def chosen(path) -> None:
                 if path is not None:
-                    inp.value = path.strip("/")
-            self.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip("/"),
+                    inp.value = path
+            self.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip(),
                                                 title=f"☁️ Choose a folder on {remote.rstrip(':')} — a '{sub}' folder "
                                                       "is made inside it", show_files=True), chosen)
         prev = self._fb.get("dest") if (self._fb.get("dest") or {}).get("kind") == "remote" else {}
@@ -617,7 +628,7 @@
                    "value": prev.get("path", "backups")}]
 
         def ok(v: dict) -> None:
-            path = v["path"].strip().strip("/") or "backups"
+            path = remote_path(v["path"]) or "backups"
             self._fb["dest"] = {"kind": "remote", "remote": v["remote"], "path": path,
                                 "label": f"{v['remote']}:{path}"}
             self._fb_engine()
@@ -792,6 +803,8 @@
             excl += "," + str(x).replace(",", "?")
         if fb.get("home_all"):
             excl += ",.cache,.local/share/Trash,node_modules,.var/app/*/cache,Downloads/*.iso"
+        # (a folder that's a link, like Documents on a second disk: the folder it points to, for every tool)
+        fb["sources"], excl, _notes = resolve_link_sources(list(fb["sources"]), excl)
         _label, kd, kw, km = FB_KEEP[fb["when"]["keep"]]   # (plain archives: the last kd of them)
         own = fb["pw"].get("pw", "") if fb["pw"]["how"] == "own" else ""
         if engine == "restic":
@@ -926,7 +939,17 @@
         self.set_status("")
         got = [ln.strip() for ln in lines if ln.strip().startswith(("✅", "↻"))]
         partial = restic and rc == 3
-        if code == 0 and partial:
+        left = skipped_folders(engine, job)     # (a run that skips a folder ends well: "your backup works" was said without it)
+        if code == 0 and left:
+            self._menu_fns(
+                f"⚠️ The backup ran, but {len(left)} of your folders {'is' if len(left) == 1 else 'are'} NOT in it:\n"
+                + "\n".join(f"  • {x}" for x in left[:8]) + "\n\nThey were empty or couldn't be reached (a drive that isn't "
+                f"connected?). {len(got)} files from the other folders were restored and matched yours. Connect the drive and run the "
+                "job again: it takes them in by itself.",
+                [("📄 Show the log", lambda: self._switch_to_view("view-logs")),
+                 ("🛟 Show my Recovery Scorecard", lambda: self._switch_to_view("view-recovery")),
+                 ("✅ Done", lambda: None)])
+        elif code == 0 and partial:
             self._menu_fns(
                 f"⚠️ Your backup works — but it couldn't read everything.\n\n{len(got)} of its files were restored "
                 "and matched yours, but some files or folders couldn't be read, so they aren't in it. 📜 Logs › 📄 "

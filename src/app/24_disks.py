@@ -110,6 +110,7 @@
 
     def _disk_guarded(self, d: dict, title: str, what: str, extra: list[dict], button: str, go,
                       typed: bool = True, validate_extra=None) -> None:
+        erases = typed
         block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
         if block:
             self._show_text("Can't change a device that's in use", block)
@@ -124,6 +125,9 @@
                 {"kind": "checkbox", "id": "override", "value": False,
                  "label": "Override the protection — I have a backup and accept the risk"},
             ]
+        mounts = fstab_lines_of(d, getattr(self, "disk_rows", [])) if erases else []
+        if mounts:
+            fields += self._fstab_off_fields(mounts)
         if typed:
             fields.append({"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""})
 
@@ -135,7 +139,52 @@
             return validate_extra(v) if validate_extra else None
 
         self.push_screen(FormModal(title, fields, button, "error", validate),
-                         lambda v: (go(v) if self._disk_still_same(d) else None) if v else None)
+                         lambda v: self._disk_go(d, v, go, mounts) if v else None)
+
+    def _disk_go(self, d: dict, v: dict, go, mounts: list[dict]) -> None:
+        if not self._disk_still_same(d):
+            return
+        go(v)
+        if v.get("fstab_off"):
+            self._fstab_off_if_gone(mounts)
+
+    @staticmethod
+    def _fstab_off_fields(mounts: list[dict]) -> list[dict]:
+        hard = [e for e in mounts if not {"nofail", "noauto"} & set(e["options"].split(","))]
+        return [{"kind": "note", "value": "[yellow]⚠️ /etc/fstab mounts this at " + ", ".join(e["file"] for e in mounts) + ".[/yellow] "
+                 "Once it's erased, that line points to nothing" + (" — and the next start would stop in emergency mode, because the "
+                                                                    "line doesn't say 'nofail'." if hard else ".")},
+                {"kind": "checkbox", "id": "fstab_off", "value": True,
+                 "label": "Switch that line off afterwards (kept in the file; 📌 fstab can switch it on again)"}]
+
+    def _fstab_off_if_gone(self, mounts: list[dict]) -> None:
+        """After an erase: the fstab lines of what's gone are switched off. Only what is really gone — an erase that failed or was
+        stopped leaves its line alone."""
+        rows, err = list_block_devices()
+        if mounts and (err or not rows):      # (no answer isn't "gone": a good line was switched off, and the disk missing at the next start)
+            self._result("📌 fstab", False, "Couldn't look at the disks afterwards, so /etc/fstab wasn't changed. If the erase worked, switch "
+                         "off its line for " + ", ".join(e["file"] for e in mounts) + " before the next restart.")
+            return
+        ids = {x["path"]: x["uuid"] for x in rows}
+        gone = [e for e in mounts if ids.get(e["dev"], "") != e["dev_uuid"]]
+        base = read_fstab() if gone else None
+        if base is None:
+            if gone:
+                self._result("📌 fstab", False, "/etc/fstab couldn't be read. Switch off its line for "
+                             + ", ".join(e["file"] for e in gone) + " before the next restart.")
+            return
+        want, text = {(e["spec"], e["file"]) for e in gone}, base
+        found = [x for x in parse_fstab(base) if (x["spec"], x["file"]) in want and not x["disabled"]]
+        for e in sorted(found, key=lambda x: x["line"], reverse=True):
+            text = fstab_with(text, None, e["line"], disabled=True)
+        if found:
+            ok, msg = apply_fstab(text, base)
+            if not ok:
+                self._result("📌 fstab", False, "Its line couldn't be switched off: " + msg[:400] + "\n\nDo it on 📌 fstab before the next "
+                             "restart: " + ", ".join(e["file"] for e in found))
+            else:
+                log_activity("fstab", "Switched off after an erase: " + ", ".join(e["file"] for e in found))
+                self.notify("Switched off in /etc/fstab (what it mounted is erased): " + ", ".join(e["file"] for e in found), timeout=12)
 
     def _disk_still_same(self, d: dict) -> bool:
         """Right before a disk tool changes anything: the disks are read again — is the kernel name still the SAME
@@ -146,7 +195,7 @@
         why = None
         if not now:
             why = f"{d['path']} isn't there any more."
-        elif now["stable"] != d["stable"] or now["size"] != d["size"]:
+        elif now["stable"] != d["stable"] or now["size"] != d["size"] or (d.get("seq") and now.get("seq") != d["seq"]):
             why = (f"{d['path']} is a different drive now ({now['stable']}, {human_size(now['size'])}) — was it "
                    "unplugged and another one plugged in?")
         else:

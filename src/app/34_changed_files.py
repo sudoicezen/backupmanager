@@ -311,7 +311,7 @@
 
         def validate(v: dict) -> str | None:
             for k in ("orig_days", "copies_days"):
-                if not v[k].strip().isdigit() or not 1 <= int(v[k]) <= 36500:
+                if not v[k].strip().isdecimal() or not 1 <= int(v[k]) <= 36500:
                     return "Days must be a number from 1 to 36500."
             if (v["orig"] == "none" or v["copies"] == "none") and not v["risk"]:
                 return "You chose not to keep something — tick 'I understand the risk' to go on."
@@ -367,6 +367,8 @@
         if new_dir != old_dir and old_dir.is_dir() and not (new_dir.exists() and any(new_dir.iterdir())):
             try:
                 new_dir.parent.mkdir(parents=True, exist_ok=True)
+                if new_dir.is_dir():      # (empty, see above: moved INTO it, every kept version was gone from this page)
+                    new_dir.rmdir()
                 shutil.move(str(old_dir), str(new_dir))
                 moved = f"\nMoved the copies to {new_dir}."
             except OSError as e:

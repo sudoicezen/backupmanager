@@ -108,7 +108,7 @@ The uutils flag coverage is close to GNU but not complete. Guard any rare flag.
     **`--one-file-system`** [v] skips directories on a different filesystem from the command-line argument. Bind mounts
     of the *same* filesystem share the device number and are **not** skipped. (This is from the man page's wording and
     the mechanism; not tested here.)
-  - `--preserve-root=all` (coreutils ≥ 8.26 [m]) also refuses a command-line argument that is a mount point.
+  - `--preserve-root=all` (coreutils ≥ 8.30 [v]) also refuses a command-line argument that is a mount point.
   - Busybox `rm` has only `-i -f -r` [v]: no `--one-file-system`, no `--`-safety issues beyond POSIX.
 - **Safe:** `rm -rf --one-file-system -- "${dir:?}/${name:?}"`, after checking that `$dir` is the expected path
   (`realpath -e`) and, for root, that you `cd -P` into it first (the project's `ROOT_DIR_GUARD_BASH`). Always use `--`

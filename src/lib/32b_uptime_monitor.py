@@ -378,7 +378,7 @@ def discover_watchables(have: set) -> list[tuple[str, str, str]]:
             found += [("container", n, cli) for n in out.split() if rc == 0 and ("container", n) not in have]
     if shutil.which("virsh"):
         rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
-        found += [("vm", n, "") for n in out.split() if rc == 0 and ("vm", n) not in have]
+        found += [("vm", n, "") for n in map(str.strip, out.splitlines()) if n and rc == 0 and ("vm", n) not in have]
     return found
 
 
@@ -593,7 +593,7 @@ def container_ports() -> dict[int, str]:
             for binds in pb.values():
                 for b in binds or []:
                     hp = str((b or {}).get("HostPort") or "")
-                    if hp.isdigit():
+                    if hp.isdecimal():
                         out.setdefault(int(hp), f"container {name.lstrip('/')}" + (
                             "" if status == "running" else f" ({status} — it takes this port when it starts)"))
     return out

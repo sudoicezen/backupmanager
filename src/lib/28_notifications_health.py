@@ -5,7 +5,13 @@ NOTIFY_SECRETS = CONFIG_DIR / "notify-secrets.json"
 NOTIFY_DEFAULTS = {"desktop": False, "ntfy_url": "", "gotify_url": "", "email_to": "", "email_from": "", "smtp_host": "",
                    "smtp_port": 587, "smtp_user": "", "smtp_security": "starttls", "on_success": False,
                    "digest": True, "digest_day": "Mon", "stale_alerts": True, "stale_days": 2,
-                   "discord_levels": ["error", "warning", "success"], "anomaly_alerts": True, "anomaly_factor": 5}
+                   "discord_levels": ["error", "warning", "success"], "anomaly_alerts": True, "anomaly_factor": 5,
+                   # (the owner, 2026-12-15 — the safe choice first, the others behind ⚙️ Advanced…)
+                   "warn_repeat": "daily", "off_overdue": True, "space_repeat": "worse"}
+WARN_REPEATS = [("Once a day while it lasts (recommended)", "daily"), ("At every run", "always"),
+                ("Once, until it's gone and comes back", "once")]
+SPACE_REPEATS = [("When it gets worse, and once a week (recommended)", "worse"), ("Every day", "daily")]
+WARN_REPEAT_FILE = CONFIG_DIR / "warn-repeat"     # read by the scripts at run time; absent = once a day
 COLOR_OK = 3066993
 DISCORD_LEVELS_FILE = CONFIG_DIR / "discord-levels"   # read by the backup scripts at run time; absent = send all
 DISCORD_LEVELS = ("error", "warning", "success")
@@ -19,6 +25,11 @@ def discord_levels_bash(color_var: str) -> str:
             f'    if [ -f {f} ] && [ "${{BM_FORCE:-}}" != 1 ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
 
 
+def write_warn_repeat(how: str) -> None:
+    WARN_REPEAT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    WARN_REPEAT_FILE.write_text((how if how in ("daily", "always", "once") else "daily") + "\n")
+
+
 def write_discord_levels(levels: list[str]) -> None:
     DISCORD_LEVELS_FILE.parent.mkdir(parents=True, exist_ok=True)
     DISCORD_LEVELS_FILE.write_text(" ".join(levels) + "\n")
@@ -27,7 +38,7 @@ def write_discord_levels(levels: list[str]) -> None:
 
 BM_TAG_FN = r"""bm_tag() {   # adds which system sent the alert (Discord sender name + header line)
     command -v python3 >/dev/null 2>&1 || { printf '%s' "$1"; return; }
-    python3 -c 'import json,sys
+    python3 -I -c 'import json,sys
 try:
     p = json.loads(sys.argv[1])
 except Exception:
@@ -56,28 +67,36 @@ print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev
 }
 # (waking from sleep, the first alert goes out before the network is back: tried for about two minutes)
 bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM_ATTACH set (a report): the file attached
-    local P A T="" N
+    local P A T="" N CODE=""
     P=$(bm_tag "$1")
     A="${BM_ATTACH:-}"
     if [[ -n "$A" && -f "$A" && ! -L "$A" ]]; then
         N=$(basename -- "$A"); N=$(printf '%s' "$N" | tr -c 'A-Za-z0-9._-' '_')   # (no newline turned into _)
         if (( $(stat -c %s -- "$A" 2>/dev/null || echo 0) > 7000000 )); then   # (Discord's limit: ~8 MB a file)
             T=$(mktemp) || T=""
-            [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(hostname)" "$A"; } > "$T" && A="$T"
+            [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(uname -n)" "$A"; } > "$T" && A="$T"
         fi
-        curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
-            -F "files[0]=@$A;type=text/plain;filename=$N" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") <<<"$P" >/dev/null 2>&1
-        local DR=$?
+        CODE=$(curl -s -o /dev/null -w '%{http_code}' --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
+            -F "files[0]=@$A;type=text/plain;filename=$N" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") <<<"$P" 2>/dev/null)
         [[ -n "$T" ]] && rm -f -- "$T"
-        return $DR
+        bm_discord_took "$CODE"
+        return
     fi
-    curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") 2>/dev/null)   # (the address: not on curl's command line)
+    bm_discord_took "$CODE"
+}
+bm_discord_took() {   # bm_discord_took HTTP-CODE → 0 when Discord took it. A deleted webhook answers too: that counted as delivered
+    [[ "$1" == 2* ]] && return 0
+    local F="${XDG_CONFIG_HOME:-$HOME/.config}/backupmanager/alert-errors.log"
+    [[ -d "${F%/*}" ]] && printf '%s\t%s: discord: %s\n' "$(date +%s)" "${BM_SOURCE:-alert}" \
+        "$([[ "$1" == 000 || -z "$1" ]] && echo "can't reach Discord" || echo "Discord answered HTTP $1$([[ "$1" == 404 || "$1" == 401 ]] && echo " (the webhook was deleted?)")")" >> "$F" 2>/dev/null
+    return 1
 }"""
 
 
 def bm_tag_bash(source: str, detail: str) -> str:
     """The lines a generated script needs so its alerts carry their source."""
-    return (f'BM_SOURCE="{_bash_dq(source)}"\nBM_DETAIL="{_bash_dq(detail)} on $(hostname)"\n' + BM_TAG_FN + "\n")
+    return (f'BM_SOURCE="{_bash_dq(source)}"\nBM_DETAIL="{_bash_dq(detail)} on $(uname -n)"\n' + BM_TAG_FN + "\n")
 
 
 def save_notify_secrets(d: dict) -> None:
@@ -150,8 +169,13 @@ def checkin_cfg() -> dict:
 
 
 def checkin_slug(*parts: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "-", " ".join(p for p in parts if p).lower()).strip("-")
-    return s[:90] or "backupmanager"
+    text = " ".join(p for p in parts if p)
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:90]
+    # (letters that don't fit in an address — "Фото", "Музыка" — all came out the same: one's success hid the other's
+    # failure. Only such names get a mark of their own: every other address stays as it is)
+    if re.search(r"[^\x00-\x7f]", text):
+        s = (s[:80] + "-" + hashlib.md5(text.encode("utf-8", "replace")).hexdigest()[:6]).strip("-")
+    return s or "backupmanager"
 
 
 def checkin_script(c: dict) -> str:
@@ -162,9 +186,11 @@ def checkin_script(c: dict) -> str:
 MODE="$1"; SRC="$2"; NAME="$3"
 HOST=$(hostname -s 2>/dev/null || hostname)
 slug() {{ printf '%s' "$*" | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-90; }}
+mark() {{ LC_ALL=C grep -q '[^ -~]' <<< "$1" || {{ slug "$1"; return; }}      # (letters an address can't hold: a mark of its own)
+    local s; s="$(slug "$1" | cut -c1-80)-$(printf '%s' "$1" | md5sum | cut -c1-6)"; printf '%s' "${{s#-}}"; }}
 KIND={q(c['kind'])}; BASE={q(c['base'].rstrip('/'))}; KEY={q(c['key'])}
 URL_OK={q(c['url_ok'])}; URL_FAIL={q(c['url_fail'])}
-S=$(slug "$HOST $SRC $NAME")
+S=$(mark "$HOST $SRC${{NAME:+ $NAME}}")
 case "$KIND" in
   hc)  U="$BASE/$KEY/$S"; case "$MODE" in fail) U="$U/fail" ;; start) U="$U/start" ;; esac; U="$U?create=1" ;;
   url) [ "$MODE" = start ] && exit 0
@@ -221,19 +247,24 @@ def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's na
     """Bash for your scripts that report results themselves (syncs): ckin ok|fail. (Root's jobs check in through
     the 📮 outbox.)"""
     return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( "{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
-            f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
+            f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 200>&- ); return 0; }}   # bm-checkin (waited for: systemd ends what a timer leaves running)')
 
 
 ALERT_REPEATS = [("Once, then \"still failing\" every hour (recommended)", "hourly"),     # (label, value)
                  ("Once — then quiet until it works again", "once"), ("Every time it fails", "always")]
 
 
-def alert_gate_bash(key: str, policy: str = "hourly") -> str:
+def alert_gate_bash(key: str, policy: str = "hourly", root: bool = False) -> str:
     """Bash: bm_gate TITLE COLOR → 0 = send it (BM_GATE_TITLE set), 1 = not this time. The same failure alerts
     once, then (hourly) "still failing ×N" once an hour or (once) not again — and when it works again, one
     "✅ Recovered" (sent even where success messages are off: BM_FORCE). A sync to an offline NAS used to alert
     every few minutes — and Discord then blocks the channel, so other jobs' alerts were lost too."""
     pol = policy if policy in ("hourly", "once", "always") else "hourly"
+    # (root: nothing in your home folder is read or run. It passes every warning on; the 📮 outbox's delivery, which runs as you,
+    # applies your "once a day" and does the check-in)
+    how = "HOW=always" if root else f'HOW=$(cat -- "{_bash_dq(str(WARN_REPEAT_FILE))}" 2>/dev/null)'
+    ck = _bash_dq(str(CHECKIN_BIN))
+    ckin = ":" if root else (f'[[ -x "{ck}" ]] && "{ck}" ok "${{BM_SOURCE:-}}" "${{BM_DETAIL% on *}}" >/dev/null 2>&1 200>&-')
     return f"""BM_GATE_KEY={shlex.quote(re.sub(r"[^A-Za-z0-9_.-]", "_", key))}
 BM_GATE_POLICY={pol}
 bm_gate() {{   # bm_gate TITLE COLOR
@@ -245,7 +276,28 @@ bm_gate() {{   # bm_gate TITLE COLOR
     (( L > $(date +%s) )) && L=0   # (written while the clock was ahead: never "too soon" for hours)
     mkdir -p "$D" 2>/dev/null
     BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
-    BM_GATE_FILE="$F"; BM_GATE_PREV="$S $L $N"
+    BM_GATE_FILE="$F"; BM_GATE_PREV="$S $L $N"; BM_GATE_WARN=""
+    # (a warning that keeps coming back — old snapshots that can't go, a file nobody may read: once a day, or as you set it
+    # under Notifications › Advanced. Each kind on its own; gone with the next run that has none)
+    if [[ "$2" == 3066993 ]]; then rm -f -- "$D/warn-$BM_GATE_KEY-"* 2>/dev/null
+    elif [[ "$2" != 15158332 && "$1" != "✅"* ]] && [[ "$S" != fail || -z "${{BM_GATE_DONE:-}}" ]]; then
+        local W WL=0 HOW
+        # (what it's about counts too, not only its title: every warning of a run has the same one, and one unreadable file hid
+        # "the folders are EMPTY". Many files gone is never held back)
+        W="$D/warn-$BM_GATE_KEY-$(printf '%s %s' "$(printf '%s' "$1" | sed 's/[0-9][0-9]*/N/g')" "$(printf '%s' "${{DETAIL:-}}" | grep -oiE '{WARN_KINDS}' | tr '[:upper:]' '[:lower:]' | sort -u | tr '\n' ' ')$(printf '%s' "${{DETAIL:-}}" | grep -v '📄' | {{ if grep -qiE '{WARN_PLACES}' <<<"$1"; then cat; else grep -iE '{WARN_PLACES}'; fi; }} | grep -oE '(/|[A-Za-z0-9_.-]+:)[^ ,;)]+' | sed 's/[0-9][0-9]*/N/g; s/[:.]*$//' | sort -u | tr '\n' ' ')" | md5sum | cut -c1-12)"
+        {how}
+        [[ -f "$W" ]] && read -r WL < "$W"; [[ "$WL" =~ ^[0-9]+$ ]] && (( WL <= NOW )) || WL=0
+        if (( WL > 0 )) && [[ "$HOW" != always && "$1" != *gone* && "$1" != *EMPTY* ]] && {{ [[ "$HOW" == once ]] || (( NOW - WL < 82800 )); }}; then
+            # (not said again — but an outside monitor still hears that the run worked)
+            if [[ -n "${{BM_GATE_DONE:-}}" ]]; then
+                echo "ok $NOW 0" > "$F" 2>/dev/null
+                {ckin}
+            fi
+            return 1
+        fi
+        echo "$NOW" > "$W" 2>/dev/null; BM_GATE_WARN="$W"
+    elif [[ "$1" == "✅"* ]]; then BM_FORCE=1
+    fi
     # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
     # next failure, or turn the next success into "Recovered")
     if [[ -n "${{BM_GATE_DONE:-}}" ]]; then   # (a run that completed — with warnings: it worked, for this rule)
@@ -271,8 +323,11 @@ bm_gate() {{   # bm_gate TITLE COLOR
 }}
 bm_gate_sent() {{   # bm_gate_sent DISCORD — 0: Discord got it · 1: it didn't · none: no webhook. An alert that reached NOBODY
     # isn't counted: the next failure alerts as the first one, and "Recovered" is still said when it works again
+    BM_GOT=1
     [[ "${{BM_AR:-}}" == 0 || "$1" == 0 || -z "${{BM_GATE_PREV:-}}" ]] && return 0
     [[ "$1" == none && "${{BM_AR:-}}" != 4 ]] && return 0     # (nothing set up to send to)
+    BM_GOT=0
+    [[ -n "${{BM_GATE_WARN:-}}" ]] && {{ rm -f -- "$BM_GATE_WARN"; return 0; }}      # (a warning nobody got: said at the next run)
     echo "$BM_GATE_PREV" > "$BM_GATE_FILE" 2>/dev/null
     return 0
 }}"""
@@ -322,8 +377,10 @@ def job_log_files(kind: str, job: dict, limit: int = 40) -> list[Path]:
     """The job's run logs, newest first."""
     log_dir, slug = _job_logs(kind, job)
     try:
+        # (one dated in the future — the clock was ahead — was "the newest run" until that day, and hid every failure since)
+        late = time.time() + 86400
         return sorted((p for p in Path(log_dir).glob(f"{slug}-*.log") if job_log_name_ok(slug, p.name)),
-                      key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+                      key=lambda p: (p.stat().st_mtime <= late, p.stat().st_mtime), reverse=True)[:limit]
     except OSError:
         return []
 
@@ -331,8 +388,10 @@ def job_log_files(kind: str, job: dict, limit: int = 40) -> list[Path]:
 def backup_log_verdict(tail: str) -> bool | None:
     """From the end of a run's log: True = it worked, False = it failed, None = can't tell (still running,
     killed, or an old log format)."""
-    ok = ("Completed " in tail and " backup " in tail) or "=== done" in tail
-    bad = "finished with errors" in tail or "backup failed" in tail or "!!!" in tail
+    # (by the script's own lines — never a file name a tool mentions: "holiday!!!.jpg", unreadable, made a good run a failure)
+    mine = [ln for ln in tail.splitlines() if ln and not re.match(r"\s|/|error: |tar: |rsync: |E |\"", ln)]
+    ok = any(("Completed " in ln and " backup " in ln) or "=== done" in ln for ln in mine)
+    bad = any("finished with errors" in ln or "backup failed" in ln or ln.startswith("!!!") for ln in mine)
     return True if ok and not bad else (False if bad else None)
 
 
@@ -391,9 +450,36 @@ def skipped_reports_remove(key: str) -> None:
             f.unlink()
 
 
+def _skipped_file(kind: str, job: dict) -> Path:
+    return (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)) / f".{job['name']}.skipped-folders"
+
+
+def skipped_folders(kind: str, job: dict) -> list[str]:
+    """The job's folders its last run skipped (written by its script: see SOURCES_BASH)."""
+    try:
+        return [x for x in _skipped_file(kind, job).read_text(errors="surrogateescape").splitlines() if x]
+    except OSError:
+        return []
+
+
+def skipped_folder_done(kind: str, job: dict, path: str) -> None:
+    """You decided about a skipped folder: it's no longer "had files at an earlier run", nor on the list."""
+    f = _skipped_file(kind, job)
+    for p in {path, path.rstrip("/"), path.rstrip("/") + "/"}:
+        h = hashlib.md5(p.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+        with contextlib.suppress(OSError):
+            f.with_name(f".{job['name']}.had-files.{h}").unlink(missing_ok=True)
+    left = [x for x in skipped_folders(kind, job) if x != path]
+    with contextlib.suppress(OSError):
+        if left:
+            f.write_text("\n".join(left) + "\n", errors="surrogateescape")
+        else:
+            f.unlink(missing_ok=True)
+
+
 def last_backup_results(kind: str, job: dict) -> dict:
     """Newest run's result and the time of the newest successful run, read from the job's logs."""
-    logs = job_log_files(kind, job)
+    logs = job_log_files(kind, job, limit=2000)      # (it stops at the newest good one; 40 failures in a row read as "never worked")
     res = {"last_time": None, "last_ok": None, "last_success": None, "needs_repair": False, "warned": False}
     for i, lp in enumerate(logs):
         try:
@@ -453,7 +539,7 @@ def script_running_since(path: str) -> float | None:
     """When the running job script at this path started (by its timer, by hand, as root), or None when it isn't."""
     want = path.encode()
     for d in Path("/proc").iterdir():
-        if d.name.isdigit():
+        if d.name.isdecimal():
             with contextlib.suppress(OSError):
                 if want in (d / "cmdline").read_bytes().split(b"\0")[:4]:
                     return d.stat().st_mtime
@@ -466,12 +552,16 @@ def sync_overdue(state: dict) -> list[str]:
     without anyone being told.) Paused and manual ones never."""
     out, now = [], time.time()
     slack = max(0, int(notify_cfg(state).get("stale_days", 2)) - 1)
+    mute = not notify_cfg(state).get("off_overdue", True)     # ("Off" means nothing at all, if you chose that)
     for j in state.get("syncs", []):
+        if mute and j.get("alert") == "off":
+            continue
         trig, name = j.get("trigger"), j.get("label") or j.get("id")
         if j.get("paused") or trig not in ("cron-user", "cron-root", "realtime"):
             continue
         script = sync_run_script(state, j)
-        if script_running_since(str(script)) is not None and trig != "realtime":
+        runs = script_running_since(str(script))
+        if runs is not None and now - runs < 7 * 86400 and trig != "realtime":    # (a week: past that it may hang)
             continue
         try:
             ts, st = (sync_run_dirs(j)["status"] / f"{j['id']}.last").read_text().strip().split("|")[:2]
@@ -485,16 +575,76 @@ def sync_overdue(state: dict) -> list[str]:
         gap = cron_max_gap_days(j.get("schedule") or "")
         if gap is None:
             continue
-        if word != "ok":      # (it ran, but did it sync? Its last good run counts — known since 2026.12.15.4)
+        if word != "ok":      # (it ran, but did it sync? Its last good run counts — none known: since its script was written)
+            last = None
             with contextlib.suppress(OSError, ValueError, KeyError):
                 last = float((sync_run_dirs(j)["status"] / f"{j['id']}.ok").read_text())
+        if last and last > now + 86400:      # (the clock was ahead)
+            last = None
         try:    # (never ran: counted from when its script was written)
             since = last if last else script.stat().st_mtime
         except OSError:
             since = 0
         if now - since > (max(gap, 1) + slack) * 86400:
             out.append(f"{name} (sync): " + (f"last {'good ' if word != 'ok' else ''}run {fmt_age((now - last) / 86400)}" + (
-                f", it ended with '{word}'" if word and word != "ok" else "") if last else "hasn't run yet"))
+                f", it ended with '{word}'" if word and word != "ok" else "") if last else f"no good run known, the last one ended with '{word}'" if word else "hasn't run yet")
+                + (f" — one is still going, since {fmt_age((now - runs) / 86400)}" if runs is not None else ""))
+    # config backups: the one thing a rebuild needs, and nothing looked whether it still ran
+    for j in state.get("cfgbak_jobs", []):
+        days = expected_interval_days(j.get("schedule") or "manual") if j.get("name") else None
+        if days is None or j.get("timer_enabled") is False:
+            continue
+        try:
+            last = float(read_cfgbak_status(j).get("last_ok") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        last = last if last < now + 86400 else 0.0
+        try:    # (no good run known: counted from when its timer was written)
+            since = max(last, (SYSTEMD_USER_DIR / f"{cfgbak_unit_base(j)}.service").stat().st_mtime)
+        except OSError:
+            since = last
+        if now - since > (max(days, 1) + slack) * 86400:
+            out.append(f"{j['name']} (config backup): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
+                                                           "no good run known"))
+    for j in state.get("pbs_jobs", []):
+        days = expected_interval_days(j.get("schedule") or "manual") if j.get("name") else None
+        if days is None:
+            continue
+        try:
+            last = float(pbs_ok_file(j).read_text())
+        except (OSError, ValueError):
+            last = 0.0
+        last = last if last < now + 86400 else 0.0
+        try:
+            since = max(last, (SCRIPTS_DIR / f"{pbs_unit_base(j)}.sh").stat().st_mtime)
+        except OSError:
+            since = last
+        if now - since > (max(days, 1) + slack) * 86400:
+            out.append(f"{j['name']} (Proxmox backup): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
+                                                            "no good run known"))
+    # checks and drills: what proves that a backup can be read. One that ended "in use, not checked" every time counts as not run
+    for kind, j in all_jobs(state):
+        for what, unit, word in (("check", check_unit_base, r"RESULT: (all repositories OK|problems)"),
+                                 ("drill", drill_unit_base, r"RESULT: \d+ identical")):
+            c = j.get(what) if kind in ("restic", "borg", "kopia", "tar", "backrest") else None
+            if not isinstance(c, dict) or not c.get("enabled") or (mute and j.get("alert") == "off"):
+                continue
+            days = expected_interval_days(c.get("schedule") or CHECK_DEFAULT_SCHEDULE)
+            base = unit(kind, j)
+            stem = f"{what}-{job_stem(kind, j)}"
+            folder = BR_LOG_DIR if kind == "backrest" else RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
+            last = 0.0
+            try:
+                for p in Path(folder).glob(f"{stem}-*.log"):
+                    m = p.stat().st_mtime
+                    if job_log_name_ok(stem, p.name) and last < m < now + 86400 and re.search(word, p.read_text(errors="replace")[-4000:]):
+                        last = m
+                since = max(last, ((Path("/etc/systemd/system") if kind == "backrest" else SYSTEMD_USER_DIR) / f"{base}.timer").stat().st_mtime)
+            except OSError:
+                since = last
+            if days and now - since > (days + 3 + slack) * 86400:
+                out.append(f"{j.get('plan_id') or j['name']} (its {'repository check' if what == 'check' else 'restore drill'}): " +
+                           (f"last finished {fmt_age((now - last) / 86400)}" if last else "never finished"))
     # replications and snapshot schedules: root leaves a note after each good run; kept when it's delivered
     for kind, j, base in [("replication", j, rep_unit_base(j)) for j in state.get("replications", []) if j.get("name")] + \
             [("snapshot", j, snapshot_unit_base(j)) for j in state.get("snapshot_jobs", []) if j.get("name")]:
@@ -505,12 +655,14 @@ def sync_overdue(state: dict) -> list[str]:
             last = float(root_ok_file(kind, j["name"]).read_text())
         except (OSError, ValueError):
             last = None
+        if last and last > now + 86400:
+            last = None
         script = (ROOT_LIB_DIR if kind == "replication" else _snapshot_lib_dir(base)) / f"{base}.sh"
         try:    # (no good run known: counted from when its script was written)
             since = max(last or 0, script.stat().st_mtime)
         except OSError:
             since = last or 0
-        if now - since > (max(days, 1) + slack) * 86400 and script_running_since(str(script)) is None:
+        if now - since > (max(days, 1) + slack) * 86400 and now - (script_running_since(str(script)) or 0) > 7 * 86400:
             what = "replication" if kind == "replication" else "snapshot schedule"
             out.append(f"{j['name']} ({what}): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
                                                     "no good run known"))

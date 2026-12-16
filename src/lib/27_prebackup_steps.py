@@ -29,17 +29,39 @@ def pre_hook_path(kind: str, job: dict) -> Path:
     return HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
 
 
-RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c out\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        if [[ "$how" == -c ]]; then   # (an undo step: what it says goes to the log — a failure must be seen)\n            out=$("$cli" "$how" "$c" 2>&1) || echo "$(date): WARNING: undoing failed: $c"\n            [[ -n "$out" ]] && echo "$out"\n        else\n            "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n        fi\n    done < "$f"\n    rm -f "$f"\n}\n'
+RESUME_BASH = r"""bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure
+    local f="$1" how cli c out bad=""
+    [[ -n "$f" && -s "$f" ]] || return 0
+    while read -r how cli c; do
+        [[ -n "$c" ]] || continue
+        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi
+        if [[ "$how" == -c ]]; then   # (an undo step: what it says goes to the log — a failure must be seen)
+            out=$("$cli" "$how" "$c" 2>&1) || { echo "$(date): WARNING: undoing failed: $c"; bad+="undoing a step failed: ${out:-$c}"$'\n'; }
+            [[ -n "$out" ]] && echo "$out"
+        else
+            # (running and not paused already: nothing to do — a stop that failed was noted too)
+            [[ "$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)" == "true false" ]] && continue
+            for out in 2 5 10 0; do "$cli" "$how" "$c" >/dev/null 2>&1 && { out=ok; break; }; [[ "$out" == 0 ]] || sleep "${BM_RESUME_WAIT:-$out}"; done
+            [[ "$out" == ok ]] || { echo "$(date): WARNING: couldn't $how container $c — start it by hand"; bad+="container $c is still down: $cli $how $c"$'\n'; }
+        fi
+    done < "$f"
+    rm -f "$f"
+    # (it runs as the job ends, after its result went out: an app that stayed down, or a virtual machine left on its backup
+    # snapshot, was one line in a log)
+    if [[ -n "$bad" ]]; then
+        if declare -F notify_discord >/dev/null; then notify_discord "⚠️ Not back as it was after the backup" 15105570 "$bad" >/dev/null 2>&1
+        elif declare -F send_sync_warning >/dev/null; then send_sync_warning "Not back as it was after the sync" "$bad" >/dev/null 2>&1; fi
+    fi
+    return 0
+}
+"""
 
 
 def pre_hook_bash(hook: str) -> str:
     """The lines a backup script runs before backing up (only does something if the hook file exists)."""
     limits = hook[:-len(".pre.sh")] + ".limits.sh" if hook.endswith(".pre.sh") else hook + ".limits.sh"
     resume = RESUME_BASH.replace('echo "', 'echo >>"${RUN_LOG:-/dev/stderr}" "')
-    return f"""# Speed limits & run conditions — backupmanager: ≡ Actions → Limits & Conditions.
-LIMITS="{limits}"
-if [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi
-# Steps that run before the backup (database dumps…) — backupmanager: ≡ Actions → Pre-backup Steps.
+    return f"""# Steps that run before the backup (database dumps…) — backupmanager: ≡ Actions → Pre-backup Steps.
 PRE_HOOK="{hook}"
 # Containers a step stopped for a consistent copy are started again when this script ends, however it ends.
 {resume}_bm_prev_exit() {{ _BM_PREV_EXIT=$1; }}
@@ -47,9 +69,13 @@ _BM_PREV_EXIT=""; _BM_T="$(trap -p EXIT)"; [[ -n "$_BM_T" ]] && eval "_bm_prev_e
 trap 'bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume"; if [[ -s "${{PRE_HOOK%.pre.sh}}.after" ]]; then bash "${{PRE_HOOK%.pre.sh}}.after" >>"${{RUN_LOG:-/dev/null}}" 2>&1; rm -f "${{PRE_HOOK%.pre.sh}}.after"; fi; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
 [[ -z "$(trap -p TERM)" ]] && trap 'exit 143' TERM
 [[ -z "$(trap -p INT)" ]] && trap 'exit 130' INT
+# (after the lines above: a run these conditions skip still starts again what a killed one left stopped)
+# Speed limits & run conditions — backupmanager: ≡ Actions → Limits & Conditions.
+LIMITS="{limits}"
+if [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi
 if [[ -x "$PRE_HOOK" ]]; then
     log_line "Running pre-backup steps…"
-    if ! "$PRE_HOOK" >>"$RUN_LOG" 2>&1; then
+    if ! "$PRE_HOOK" >>"$RUN_LOG" 2>&1 200>&-; then      # (200: this job's lock - a program a step leaves running kept it)
         if [[ -f "${{PRE_HOOK%.sh}}.strict" ]]; then
             log_line "ABORTED: a pre-backup step failed (see the log)."
             notify_discord "🛑 Backup Aborted (pre-backup step failed)" 15158332 "$(tail -n 8 "$RUN_LOG")"
@@ -313,7 +339,7 @@ bm_in() {   # bm_in DIR CMD…
         echo "    others may write in $D: root won't write there — make it root's alone, or use another folder"; return 1
     else "$@"; fi
 }
-bm_put() { bm_in "$1" sh -c 'cat > "$1"' sh "$2"; }   # bm_put DIR FILE < data
+bm_put() { bm_in "$1" sh -c 'umask 077; cat > "$1"' sh "$2"; }   # bm_put DIR FILE < data
 bm_mkdir() {   # made as the owner of the nearest folder above it that exists
     [[ -d "$1" ]] && return 0
     local P="${1%/*}"
@@ -322,7 +348,8 @@ bm_mkdir() {   # made as the owner of the nearest folder above it that exists
 }
 bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay — this one's only (PREFIX<date>SUFFIX:
     # never another container's db-old-… for db-, never a before-restore safety copy)
-    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | tail -n +"$4" | while IFS= read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))"
+    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | while IFS= read -r f; do n=${f##*/}; n=${n#"$2"}; n=${n%"$3"}; [ "$n" \> "$5" ] || printf "%s\n" "$f"; done | tail -n +"$4" | while IFS= read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))" "$(date +%Y-%m-%d_%H%M%S)"     # (ones dated later than now, from a wrong clock, stay out of the count:
+    # they took every place, and each new dump went in the run that made it)
 }"""
 
 
@@ -363,12 +390,12 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 if u == "root":
                     inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
                              # (the password through MYSQL_PWD: never on the command line, where `ps` shows it)
-                             'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --all-databases '
+                             'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --no-tablespaces --all-databases '
                              '--single-transaction --routines --events -uroot')
                 else:   # an app user can only dump its own database
                     inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
                              'MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" '
-                             f'exec "$D" --single-transaction --routines -u{shlex.quote(u)} '
+                             f'exec "$D" --no-tablespaces --single-transaction --routines -u{shlex.quote(u)} '
                              '--databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
                 dump = f"{scli} exec {q(c)} sh -c " + q(inner)
             lines += [
@@ -389,11 +416,16 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             c_cli = scli
             for c in st.get("containers") or []:
                 lines += [
-                    f"if [[ \"$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>/dev/null)\" == \"true false\" ]]; then",
+                    # (no answer isn't "not running": its files were copied while it wrote them, and the run said ✅)
+                    f"CST=$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>&1) || {{ "
+                    f"echo \"    FAILED: couldn't ask {c_cli} about {_bash_dq(c)}: $CST\"; FAIL=1; CST=unknown; }}",
+                    "if [[ \"$CST\" == \"true false\" ]]; then",
                     f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {_bash_dq(c)} for a consistent copy\"",
-                    f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
+                    # (noted BEFORE: ended while "stop" waits, Docker finishes the stop all the same — and nobody knew to start it)
+                    f"    echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
+                    f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then :",
                     f"    else echo \"    FAILED: couldn't {how} {_bash_dq(c)}\"; FAIL=1; fi",
-                    "else",
+                    "elif [[ \"$CST\" != unknown ]]; then",
                     f"    echo \"$(date): container {_bash_dq(c)} isn't running — left as it is\"",
                     "fi"]
             lines.append("")
@@ -407,9 +439,14 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             if st["type"] == "sqlite":   # a consistent copy while the program keeps using the database
                 # read as the owner of the database's folder (as root, its -wal / -shm side files can't be aimed
                 # elsewhere by a link, and root never reads a file through a link someone put there)
-                copy = ("T=$(mktemp -d) || exit 1; python3 -c 'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); "
+                copy = ("T=$(mktemp -d) || exit 1; timeout 600 python3 -I -c 'import sqlite3,sys,urllib.parse as u; "
+                        # (never made anew: a database that was gone became an empty one, dumped as \"ok\" — and those pushed the
+                        # good dumps out. And ten minutes at most: one its program keeps locked was waited for for ever)
+                        "s=sqlite3.connect(\"file:\"+u.quote(sys.argv[1])+\"?mode=rw\",uri=True); "
+                        "n=s.execute(\"select count(*) from sqlite_master\").fetchone()[0]; "
+                        "n or sys.exit(\"the database has nothing in it - not dumped\"); "
                         "d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close()' \"$1\" \"$T/db\" && gzip -c \"$T/db\"; "
-                        "R=$?; rm -rf -- \"$T\"; exit $R")
+                        "R=$?; [ $R = 124 ] && echo \"    its program keeps it locked: given up after 10 minutes\" >&2;  rm -rf -- \"$T\"; exit $R")
                 make = (f"bm_in {q(os.path.dirname(st['path']) or '/')} sh -c {q(copy)} sh {q(st['path'])} | "
                         f"bm_put \"$OUT\" \"$F.part\"")
             elif st["type"] == "mongodb":
@@ -426,7 +463,11 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                          'exec mongodump --archive --gzip')
                 make = f"{c_cli} exec {q(st['container'])} sh -c {q(mongo)} | bm_put \"$OUT\" \"$F.part\""
             else:
-                make = (f"T=$(mktemp -d) && {c_cli} exec {q(st['container'])} redis-cli SAVE >/dev/null && "
+                # (redis-cli ends "fine" also when Redis refuses — no password given: the old dump.rdb went in as today's)
+                redis_save = (f"RA=$({c_cli} exec {q(st['container'])} sh -c " + q(
+                    'export REDISCLI_AUTH="${REDISCLI_AUTH:-${REDIS_PASSWORD:-$REDIS_PASS}}"; [ -n "$REDISCLI_AUTH" ] || unset REDISCLI_AUTH; '
+                    'exec redis-cli SAVE') + " 2>&1) && { [[ \"$RA\" == *OK ]] || { echo \"    Redis didn't save: $RA\"; false; }; }")
+                make = (f"T=$(mktemp -d) && {redis_save} && "
                         f"{c_cli} cp {q(st['container'] + ':' + st.get('rdb', '/data/dump.rdb'))} \"$T/rdb\" && "
                         f"gzip -c \"$T/rdb\" | bm_put \"$OUT\" \"$F.part\"; R=$?; rm -rf -- \"${{T:?}}\"; [ $R = 0 ]")
             lines += [
@@ -453,7 +494,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 f"    echo \"$(date): {_bash_dq(host)} is awake\"",
                 "else",
                 f"    echo \"$(date): waking {_bash_dq(host)} (Wake-on-LAN {_bash_dq(st['mac'])})\"",
-                "    python3 -c 'import socket,sys; m=bytes.fromhex(sys.argv[1].replace(\":\",\"\").replace(\"-\",\"\")); "
+                "    python3 -I -c 'import socket,sys; m=bytes.fromhex(sys.argv[1].replace(\":\",\"\").replace(\"-\",\"\")); "
                 "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
                 f"[s.sendto(b\"\\xff\"*6+m*16,(sys.argv[2],9)) for _ in range(3)]' {q(st['mac'])} {q(st.get('broadcast') or '255.255.255.255')}",
                 f"    for _i in $(seq 1 {max(1, wait // 5)}); do sleep 5; timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null && break; done",
@@ -479,6 +520,7 @@ VM_COMMIT_SH = r"""#!/usr/bin/env bash
 # the chain, into a shared base image if the VM's disk is built on one (linked clones, cloud images: every other VM
 # on that base would be damaged). Says what failed, and exits 1 then (the backup's log shows it).
 V="virsh -c $1"; vm=$2; rc=0
+L=$($V domblklist "$vm" --details) || { echo "$(date): WARNING: couldn't ask for $vm's disks — it may still run on its backup snapshot (*.bm-backup): see the Virtual machines page"; exit 1; }
 # (Type Device Target Source: the path is the rest of the line — it may have spaces)
 while read -r ty dev t ov; do
     [[ "$ty" == file && "$dev" == disk ]] || continue
@@ -489,7 +531,7 @@ while read -r ty dev t ov; do
         echo "$(date): WARNING: couldn't merge $vm's disk $t back ($out) — it keeps running on $ov. Run: virsh -c $1 blockcommit $vm $t --active --shallow --pivot"
         rc=1
     fi
-done < <($V domblklist "$vm" --details | tail -n +3)
+done < <(tail -n +3 <<< "$L")
 exit $rc
 """
 
@@ -509,8 +551,17 @@ def vm_step_bash(st: dict) -> list[str]:
               f"    echo \"    WARNING: {_bash_dq(vm)}'s definition not saved — it's on a backup snapshot (the last good copy is kept)\"",
               f"else bm_mkdir {q(out)} && {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
               f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\"; fi"]
-    L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
-          f'    echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"']
+    # (off, but still on the overlay of a backup that was cut off: its newest data is in that overlay, which the job leaves out)
+    # (no answer isn't "off": a running machine's disks were copied live, and the job said all was well)
+    L += [f"VMST=$({V} domstate {q(vm)} 2>&1)",
+          'if [[ "$VMST" == "shut off" || "$VMST" == crashed || "$VMST" == paused || "$VMST" == pmsuspended ]]; then',
+          f"    if {V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$'; then",
+          f'        echo "    FAILED: {_bash_dq(vm)} is off, but on the snapshot of a backup that was cut off: its newest data is in '
+          f'the *.bm-backup file. Start it, then merge it back: virsh -c {_bash_dq(uri)} blockcommit {_bash_dq(vm)} DISK --active '
+          '--shallow --pivot (the Virtual machines page shows its disks)"; FAIL=1',
+          f'    else echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"; fi',
+          'elif [[ "$VMST" != running ]]; then',
+          f'    echo "    FAILED: couldn\'t tell whether {_bash_dq(vm)} is running ($VMST) - its disks may be copied while they change"; FAIL=1']
     if mode == "pause":
         L += [f"elif {V} suspend {q(vm)} >/dev/null; then",
               f"    printf '%s\\n' {q('-c bash ' + V + ' resume ' + q(vm))} >> \"$RESUME\"; echo \"    paused\"",
@@ -629,6 +680,17 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
 CHECK_DEFAULT_SCHEDULE = "*-*-01 03:30:00"   # monthly, like Backrest's default
 
 
+KOPIA_FRESH_PY = ("import json,sys,os; c=json.load(open(sys.argv[1])); k=c.setdefault('caching',{}); "
+                  "k['cacheDirectory']=os.path.join(sys.argv[2],'cache'); json.dump(c,open(sys.argv[2]+'/c.config','w'))")
+
+
+def kopia_fresh_bash(config: str) -> str:
+    """Bash: $KF = a private folder with a copy of this Kopia connection that has an empty cache of its own (remove it
+    afterwards): what's read then really comes from the repository."""
+    return (f"KF=$(mktemp -d) && python3 -I -c {shlex.quote(KOPIA_FRESH_PY)} {shlex.quote(config)} \"$KF\" || "
+            f"{{ KF=${{KF:-$(mktemp -d)}}; cp -- {shlex.quote(config)} \"$KF/c.config\"; }}")
+
+
 def check_unit_base(kind: str, job: dict) -> str:
     return f"backupmanager-check-{job_stem(kind, job)}"
 
@@ -648,10 +710,11 @@ def check_script(kind: str, job: dict, state: dict) -> str:
               "notify() { local TITLE=\"$1\" COLOR=15158332 DETAIL=\"$2\"; " +
               notify_hook_line(job_extras(state, job), checkin=False) + "; "
               "[ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
-              "  curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST "
-              "-K <(printf 'url = \"%s\"\\n' \"$WEBHOOK\") "
-              "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
-              ">/dev/null 2>&1; }"])
+              # (made by a JSON writer: the detail holds the log's last lines — put in by hand, its line breaks made the
+              # message invalid, and the alert of a damaged repository never arrived)
+              "  DISCORD_WEBHOOK=\"$WEBHOOK\" bm_discord_post \"$(python3 -I -c 'import json,sys; "
+              "print(json.dumps({\"embeds\": [{\"title\": sys.argv[1][:250], \"description\": sys.argv[2][-3500:], \"color\": 15158332}]}))' "
+              "\"$TITLE\" \"$DETAIL\")\"; }"])
     head = [
         "#!/usr/bin/env bash",
         f"# backupmanager: repository check for {kind} job '{job['name']}'",
@@ -660,13 +723,14 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
         *alert,
+        rclone_pass_bash(root),      # (an encrypted rclone setup: without it, a check waited at a password question)
         "FAILED=(); BUSY=()",
         # (a backup or prune using the repository holds a lock: waited for, up to 30 minutes — restic 0.16+)
         "RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 30m)",
         # (a check that failed only because the repository was in use: "busy", never "PROBLEMS FOUND")
         # (only this repository's lines — L0 is where they start — and only the final give-up messages: restic says
         # "waiting for the lock" before it goes on to check, and borg uses the same words for a full or read-only disk)
-        "bm_locked() { sleep 1; tail -n +$((L0 + 1)) \"$LOG\" | grep -qE 'unable to create lock in backend|"
+        "bm_locked() { sleep 1; tail -n +$((L0 + 1)) \"$LOG\" | grep -qE 'repository is already locked|"
         "already locked, timeout expired|Failed to create/acquire the lock .*\\(timeout\\)'; }",
         f"echo \"=== $(date) — checking {kind} job '{job['name']}' ===\"",
     ]
@@ -729,8 +793,11 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         elif kind == "kopia":
             # (assignments in front of the command: the password never becomes a command-line argument)
             # (Kopia can end "fine" when it found errors (kopia #3605): its own words count too)
-            cmd = (f"KO=$(KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
-                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct} 2>&1); KR=$?; "
+            # (with a cache of its own, empty: Kopia kept what it had read before, so a repository whose every file was damaged
+            # afterwards still passed)
+            cmd = (kopia_fresh_bash(str(kopia_config_path(job, repo))) +
+                   f"; KO=$(KOPIA_CONFIG_PATH=\"$KF/c.config\" KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
+                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct} 2>&1); KR=$?; rm -rf -- \"${{KF:?}}\"; "
                    "printf '%s\\n' \"$KO\"; [ $KR -eq 0 ] && ! printf '%s\\n' \"$KO\" | "
                    "grep -qiE '^ERROR|found [1-9][0-9]* errors'")
         else:  # tar: unpack the newest archive into a temporary folder and count what's in it
@@ -742,6 +809,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             inner = (f'N=$(REPO_INDEX={idx} {sq} --list | grep -E "[.]tar" | sort | tail -n 1); '
                      f'[ -n "$N" ] || {{ echo "no archives"; exit 1; }}; '
                      f'echo "reading $N whole to test it…"; C=$(REPO_INDEX={idx} {sq} --test "$N") && '
+                     f'[ "${{C:-0}}" -gt 0 ] 2>/dev/null || {{ echo "!!! the newest archive ($N) is EMPTY: nothing is backed up in it"; exit 1; }}; '
                      f'echo "ok: $C entries readable"')
             cmd = f"bash -c {q(inner)}"   # (built in steps: Python before 3.12 allows no backslash inside {…})
         body += [cmd,
@@ -749,7 +817,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                  f"BUSY+=({q(show)}); else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; FAILED+=({q(show)}); fi"]
     tail = ["echo",
             "if [ ${#FAILED[@]} -gt 0 ]; then",
-            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}: the check stopped or found problems. If its server or drive was off, that is why - the last lines: $(tail -n 4 \"$LOG\" 2>/dev/null | cut -c1-500)\"",
+            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(uname -n)\" \"${{FAILED[*]}}: the check stopped or found problems. If its server or drive was off, that is why - the last lines: $(tail -n 4 \"$LOG\" 2>/dev/null | cut -c1-500)\"",
             "  echo \"=== RESULT: problems in ${FAILED[*]} ===\"; exit 1",
             "fi",
             "if [ ${#BUSY[@]} -gt 0 ]; then",
@@ -782,7 +850,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
             return False, err, script
         svc = f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n" \
               f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart=/bin/bash {script}\n"
-        tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n" \
+        tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(c.get('schedule') or CHECK_DEFAULT_SCHEDULE)}\n" \
               "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
         _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
         if c.get("enabled"):
@@ -803,7 +871,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
         f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n")
     timer = SYSTEMD_USER_DIR / f"{base}.timer"
     if c.get("enabled"):
-        timer.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n"
+        timer.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(c.get('schedule') or CHECK_DEFAULT_SCHEDULE)}\n"
                          "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n")
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")

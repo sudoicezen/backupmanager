@@ -125,7 +125,10 @@ def _bsrun(cmd, *a, **k):
 
 
 def _has_modern_textual(python_bin: str) -> bool:
-    res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    try:
+        res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    except OSError:      # (an empty or foreign python in there: made again)
+        return False
     if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
         if not sys.stdin.isatty():
             return True   # a timer (every minute, maybe offline): use it as it is — upgrading is for when you start it
@@ -155,7 +158,19 @@ def _try_build_venv() -> bool:
         return _build_venv()
 
 
+_VENV_WHY = ""       # why the last try failed: "venv" (Python's own part is missing), "net" (no download), "disk: …"
+
+
 def _build_venv() -> bool:
+    global _VENV_WHY
+    try:
+        return _build_venv_here()
+    except OSError as e:
+        _VENV_WHY = f"disk: {e.strerror or e}"
+        return False
+
+
+def _build_venv_here() -> bool:
     """Built beside the old one and swapped in only once it works: a rebuild that failed (offline, no pip) used to
     leave NO copy — the one it deleted first may still have worked for the timers."""
     base = _base_python()
@@ -165,13 +180,22 @@ def _build_venv() -> bool:
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
     res = _bsrun([base, "-m", "venv", str(new)], capture_output=True, text=True)
     new_py = new / "bin" / "python"
+    global _VENV_WHY
     if res.returncode != 0:
+        said = (res.stdout or "") + (res.stderr or "")
+        full = re.search(r"No space left on device|Read-only file system|Disk quota exceeded|Permission denied", said)
+        _VENV_WHY = f"disk: {full.group(0)}" if full else "venv"
         shutil.rmtree(new, ignore_errors=True)
         return False
     pip_res = _bsrun([str(new_py), "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC])
     # (checked directly: _has_modern_textual would wait for the lock this start already holds)
     if pip_res.returncode != 0 or _bsrun([str(new_py), "-c", _TEXTUAL_CHECK],
                                          capture_output=True).returncode not in (0, 3):
+        try:
+            room = shutil.disk_usage(new.parent).free > 60 << 20
+        except OSError:
+            room = True
+        _VENV_WHY = "net" if room else "disk: No space left on device"
         shutil.rmtree(new, ignore_errors=True)
         return False
     def _drop(p: Path) -> None:      # (a symlinked venv folder: the link is removed — rmtree won't, quietly)
@@ -243,6 +267,14 @@ def _bootstrap_textual() -> None:
     if _try_build_venv():
         _exec_in_venv()
 
+    if _VENV_WHY == "net" or _VENV_WHY.startswith("disk"):      # (not a missing package: none is offered)
+        print("Couldn't download 'textual' (the part that draws the screens). Is this computer online? Start backupmanager again when it is."
+              if _VENV_WHY == "net" else f"Couldn't write to {VENV_DIR.parent}: {_VENV_WHY[6:]}. Make room or fix that, then start again.",
+              file=sys.stderr)
+        if old_ok:
+            print("Using the older 'textual' that's installed (some screens may not work right).", flush=True)
+            return
+        sys.exit(1)
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
     venv_install: list[list[str]] = []
     if shutil.which("apt-get"):
@@ -351,7 +383,7 @@ import types
 import urllib.request
 from collections import deque
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -395,6 +427,14 @@ def sel_empty(v) -> bool:
     return type(v).__name__ == "NoSelection"
 
 
+def bm_plain(text: str) -> str:
+    """Without the app's own styling tags; everything else in brackets (a name) stays as it is."""
+    def drop(m) -> str:
+        w = m.group(1).replace("/", " ", 1).split() if m.group(1).strip().startswith("/") else m.group(1).split()
+        return "" if m.group(1).strip() == "/" or w and all(x in BM_TAG_WORDS for x in w) else m.group(0)
+    return _BM_TAG_RE.sub(drop, str(text)).replace("\\[", "[")
+
+
 def safe_markup(text: str) -> str:
     """Text for a markup widget (status line, toasts): the app's own styling tags ([bold], [red]…) stay; anything
     else in brackets — a path like [/srv/restic], a file "song [live].mp3", a name — shows as typed."""
@@ -423,9 +463,22 @@ def _bm_safe_content():
     # as plain text, wherever it appears.)
     act_re = re.compile(r"(?<!\\)\[(?=[^\[\]]*(?:@|\blink\b))")    # (anywhere in the tag: "[b @click=…]" too)
 
+    # (and any other words in brackets are text: a folder "/srv/Photos [old]" was shown as "/srv/Photos" — also by the window that
+    # asks whether to delete it. Textual's own $colours and #codes stay)
+    tag_re = re.compile(r"(?<!\\)\[([^\[\]]*)\]")
+
+    def keep(m) -> str:
+        name = m.group(1).strip().lstrip("/").strip()
+        if (not name and m.group(1).strip() == "/") or name and all(
+                w in BM_TAG_WORDS or w == "auto" or w[0] in "$#" or
+                re.fullmatch(r"\d{1,3}%|(?:ansi_|bright_)\w+|(?:rgb|hsl)a?\([\d.,%]+\)", w) for w in name.split()):
+            return m.group(0)
+        return "\\" + m.group(0)
+
     def from_markup(cls, markup, **variables):
         if isinstance(markup, str) and "[" in markup:
             markup = act_re.sub(r"\\[", markup)
+            markup = tag_re.sub(keep, markup)
         try:
             return orig(cls, markup, **variables)
         except MarkupError:

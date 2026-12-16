@@ -9,7 +9,7 @@ Both copy and sync folders; they're good at different things.
 | Where it copies | 70+ cloud services and protocols (Google Drive, OneDrive, S3, Seafile, SFTP, WebDAV…) plus local folders | Local folders, other disks, and other machines over **SSH** (`user@host:/path`) |
 | Two-way sync | ✅ `bisync` (Real-Time Sync & Jobs, mode Two-Way) | ❌ one direction only (mirror or copy) |
 | Changed files | Re-copies whole files | Sends only the **changed parts** of a file (delta transfer) — much faster for big files that change a little |
-| Linux details | Times and (with options) permissions; no hard links, owners or ACLs on most clouds | Keeps permissions, owners, times, symlinks, hard links (`-a`) — a true copy of a Linux folder |
+| Linux details | Times and (with options) permissions; no hard links, owners or ACLs on most clouds | Keeps permissions, owners, times and symlinks (`-a`). Not kept: hard links (they become separate files), ACLs and extended attributes |
 | Encryption / mounting | Can encrypt (crypt remotes) and mount remotes as folders | No; relies on SSH for encryption in transit |
 | Setup | An rclone remote per service | Nothing but SSH access (keys) to the other machine |
 
@@ -222,7 +222,7 @@ setup, so this is what keeps it trustworthy:
 **🔄 Rewrite All Job Files…** writes every job's script, timer, check, restore-drill timer and limits file again
 from its current settings. Run it after updating backupmanager, so fixes reach jobs you made earlier; it also
 removes leftovers (like the check and drill timers of Backrest plans merged into another). Backups aren't touched;
-files you edited by hand are kept as a copy. (The same thing as 🔔 Alerts › 🔄 Apply to All Jobs Now.)
+files you edited by hand are kept as a copy. (The same thing as 🔔 Notifications › 🔄 Apply to All Jobs Now.)
 
 **Enter** on a line to fix it, or to see **📄 what that job is made of** — every file, and how to run it by hand
 without backupmanager. The same 📄 is in every job's own menu (Enter on a job).
@@ -478,7 +478,7 @@ Where backupmanager sends news about your backups. Everything is set up here, on
   a webhook's address takes effect at once.
 - **ntfy** (ntfy.sh or your own server — phone push), **Gotify**, and **email** (any SMTP server).
 - Every backup failure (and, if you want, every success) goes to all of them — except for jobs where you
-  unticked *other services*. Sync jobs that run as root (root cron) send to Discord only.
+  unticked *other services*.
 - **Overdue-backup alerts**: once a day, any scheduled job whose last *successful* backup is older than expected
   (daily jobs: more than ~2 days) is reported — this catches a timer that silently stopped.
 - **Weekly summary**: every job's last success, repository check result and size.
@@ -595,7 +595,7 @@ Your backups and syncs are listed under them; something running shows on top.
 
 Your rclone **remotes** (cloud accounts, SFTP servers, …) and what uses each of them.
 
-- **Launch 'rclone config' Wizard** — rclone's own interactive setup to add/edit remotes. When it
+- **⚙️ Remote Setup…** — add a remote step by step, change one, or open rclone's own setup. When it
   finishes you're offered a scan for existing backups on any new remote.
 - **🗂️ Mount Selected Remote…** / **🔁 Sync Selected Remote…** — start a mount or a sync job for
   the highlighted remote; you type the path inside it.

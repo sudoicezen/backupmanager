@@ -10,7 +10,7 @@ made again from them); a database dump must be restored into the same Immich ver
 PLUGIN = {
     "id": "immich",
     "title": "Immich (photos)",
-    "version": "5",
+    "version": "6",
     "api": 1,
     "about": "Finds your running Immich, backs up its database (a dump before every backup) together with the "
              "photo folders that matter, its .env and compose file, and the Immich version — and explains how to "
@@ -45,7 +45,7 @@ def _containers(bm) -> list[dict]:
         for c in data:
             cfg = c.get("Config") or {}
             rows.append({"cli": cli, "name": (c.get("Name") or "").lstrip("/"), "image": cfg.get("Image") or "",
-                         "labels": cfg.get("Labels") or {}})
+                         "labels": cfg.get("Labels") or {}, "mounts": c.get("Mounts") or []})
     _CACHE.update(t=time.time(), rows=rows)
     return rows
 
@@ -85,7 +85,24 @@ def find_immich(bm) -> dict | None:
     return {"cli": srv["cli"], "server": srv["name"], "image": srv["image"], "db": db["name"] if db else "",
             "dir": wd, "upload": up, "db_user": env.get("DB_USERNAME", "postgres"),
             "db_name": env.get("DB_DATABASE_NAME", "immich"), "db_data": env.get("DB_DATA_LOCATION", ""),
-            "files": files}
+            "files": files, "external": _external(srv, up, wd)}
+
+
+def _external(srv: dict, up: str, wd: str) -> list:
+    """Photo folders of external libraries: mounted into Immich's server, but outside its own photo folder. They weren't in
+    the backup, and nothing said so (docs.immich.app › Features › Libraries)."""
+    import os
+    out = []
+    for m in srv.get("mounts") or []:
+        src, dst = str(m.get("Source") or ""), str(m.get("Destination") or "")
+        if m.get("Type") != "bind" or not os.path.isdir(src) or dst in ("/data", "/usr/src/app/upload") or \
+                src.startswith(("/etc", "/dev", "/proc", "/sys", "/run", "/var/run")):
+            continue
+        inside = lambda d: bool(d) and (src + "/").startswith(d.rstrip("/") + "/")  # noqa: E731
+        if not inside(up) and not inside(wd):
+            out.append(src)
+    out = sorted(set(out))
+    return [x for x in out if not any(x != y and (x + "/").startswith(y.rstrip("/") + "/") for y in out)]
 
 
 def backup_preset(bm, im: dict) -> dict:
@@ -98,6 +115,8 @@ def backup_preset(bm, im: dict) -> dict:
             if up and os.path.isdir(os.path.join(up, d))] or ([up] if up else [])
     # (backup scripts take folders: the compose folder holds docker-compose.yml and .env — and often the photos too)
     folders = ([wd] if wd and os.path.isdir(wd) else []) + [k for k in keep if not under(k, wd)]
+    ext = [x for x in im.get("external") or [] if not any(under(x, f) for f in folders)]
+    folders += ext
     if any(under(dumps, f) for f in folders):    # (Immich's folder is your home: the dumps are in it already)
         dumps_src: list = []
     else:
@@ -117,7 +136,9 @@ def backup_preset(bm, im: dict) -> dict:
         "pre_strict": True,
         "excludes": skip,
         "note": "Immich: its database (dumped before every backup), the photo folders that matter, its folder (with "
-                "its .env and compose file), and which Immich version made them.",
+                "its .env and compose file), and which Immich version made them."
+                + ("\n\n📁 Also its external libraries: " + ", ".join(ext) + ". Backed up elsewhere already? Take them out of the "
+                   "list of folders." if ext else ""),
         "pre_steps": [
             {"type": "postgres", "container": im["db"], "folder": dumps, "user": im["db_user"], "keep": 7,
              "cli": im["cli"],
@@ -399,7 +420,9 @@ def _create(app, cc, v, tag, compose, env, extra=None):
         app._result("🚀 Set up Immich", False, "Open the Docker page once, then try again.")
         return
     BM.log_activity("Immich", f"setting up Immich {tag} in {folder} (photos in {v['upload']})")
-    page._create_stack("immich", folder, compose, env, True)   # (writes them, .env readable by you only; ▶ up)
+    if not page._create_stack("immich", folder, compose, env, True):      # (said there why: "is starting" was shown all the same)
+        return
+    # (writes them, .env readable by you only; ▶ up)
     for name, text in (extra or {}).items():   # (hardware acceleration: there when you turn it on, as Immich says)
         try:
             with open(os.path.join(folder, name), "w", encoding="utf-8") as fh:
@@ -615,8 +638,15 @@ def doctor_rows(state: dict) -> list:
         return [{"sev": "❌", "job": "Immich", "problem": "Immich's backup was made by an older version and fails at "
                  "every run — nothing of Immich is being backed up", "fix": "🧩 Add-ons › Immich (photos) › 🔧 Repair "
                  "my Immich backup", "kind": "all", "ref": {}, "action": ""}]
-    if _protecting_jobs(state, im):
-        return []
+    jobs = _protecting_jobs(state, im)
+    if jobs:
+        # (any job counts: they may be backed up by one of their own)
+        have = [s.rstrip("/") for j in state.get("restic_jobs", []) + state.get("backup_jobs", []) + state.get("backrest_jobs", [])
+                for s in BM.job_sources(j) + list(BM.br_live_paths(j) if j in state.get("backrest_jobs", []) else [])]
+        left = [x for x in im.get("external") or [] if not any((x + "/").startswith(h + "/") for h in have)]
+        return [{"sev": "⚠️", "job": "Immich", "problem": "These photo folders (Immich external libraries) aren't in any backup: "
+                 + ", ".join(left), "fix": f"Enter on the job '{jobs[0].get('name', '?')}' › ✏️ Edit › add them to its folders",
+                 "kind": "all", "ref": {}, "action": ""}] if left else []
     return [{"sev": "⚠️", "job": "Immich", "problem": "Immich runs here, but no backup dumps its database (its photos "
              "can't be put back without it)", "fix": "🧩 Add-ons › Immich (photos) › 📸 Protect my Immich",
              "kind": "all", "ref": {}, "action": ""}]

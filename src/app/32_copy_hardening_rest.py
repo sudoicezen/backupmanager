@@ -369,8 +369,7 @@
             print(">>> Testing a brand-new key login…")
             q = shlex.quote
             rc, result = self._remote_run_batch(
-                h, f"if grep -q '^APPLIED=yes' {q(out)}; then touch {q(confirm)}; fi; "
-                   f"cat {q(out)}; rm -f {q(out)} {q(helper)} {q(new_conf)}")
+                h, harden_confirm_cmd(out, confirm, helper, new_conf))
             st = parse_harden_status(result)
             confirmed = rc == 0 and st["applied"]
             relogin_failed = rc != 0
@@ -410,6 +409,31 @@
                     ok_mark = "✅" if c["password"] == want else "⚠️ unexpected"
                     extra += (f"\n  {ok_mark} from {c['addr']} ({'listed' if inside else 'not listed'}): "
                               f"password {'allowed' if c['password'] == 'yes' else 'refused' if c['password'] == 'no' else c['password']}")
+            # (what's really in force, not what was written: a line above the Include in sshd_config wins, and it said "hardened" while
+            # passwords still worked)
+            eff = {k.lower(): " ".join(v).lower() for k, v in st["effective"].items()}
+            asked = {}
+            for ln in conf.splitlines():
+                if ln.strip().lower().startswith("match "):     # (from here on: only for some addresses)
+                    break
+                w = ln.split("#", 1)[0].split()
+                if len(w) >= 2:
+                    asked.setdefault(w[0].lower(), w[1].lower())
+            alike = {"without-password": "prohibit-password"}
+            wrong = [f"{k} is '{eff[k]}', not '{asked[k]}'" for k in ("passwordauthentication", "kbdinteractiveauthentication",
+                                                                     "permitrootlogin", "pubkeyauthentication")
+                     if k in asked and k in eff and alike.get(eff[k], eff[k]) != alike.get(asked[k], asked[k])]
+            if wrong:
+                for x in self.state.get("ssh_hosts", []):
+                    if (x["user"], x["host"], str(x["port"])) == key:
+                        x["hardening"]["not_in_force"] = wrong
+                save_state(self.state)
+                self._result(f"⚠️ NOT fully in force on {target}", False, "The settings were written, but the host's SSH server says: "
+                             + "; ".join(wrong) + ".\n\nThey're set earlier, in /etc/ssh/sshd_config itself (above its Include line) or "
+                             "in a file that comes first in /etc/ssh/sshd_config.d. The first one counts. Take that line out there, then "
+                             "apply the hardening again." + extra)
+                self.set_status(f"⚠️ {target}: hardening written, but not in force — see the message.")
+                return
             self.push_screen(ResticSnapshotsModal(
                 f"SSH hardening applied on {target}",
                 "Effective settings now:\n\n" + "\n".join(
@@ -831,10 +855,11 @@
             gone_items = held
         else:
             gone_items = []
-        held = ([(f"🗑 Everything in Path {gone} was deleted — delete it on the other side too (moved aside there, "
-                  "not destroyed)…", "__sync:emptied-apply"),
-                 (f"↩ Everything in Path {gone} was deleted — bring the files back from the other side",
-                  "__sync:emptied-back")] if gone else [])
+        # (bringing them back first: it's what loses nothing)
+        held = ([(f"↩ Everything in Path {gone} was deleted — bring the files back from the other side",
+                  "__sync:emptied-back"),
+                 (f"🗑 Everything in Path {gone} was deleted — delete it on the other side too "
+                  f"(kept there {sync_keep_days(job) or 1} day(s))…", "__sync:emptied-apply")] if gone else [])
         items = gone_items + held + [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
                  (("▶ Resume it (its watcher / schedule comes back)" if job.get("paused") else
                    "⏸ Pause it (keeps everything — runs only when you start it)"), "__sync:pause")]
@@ -991,6 +1016,8 @@
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
             if made[0] in ("borg", "kopia"):     # restic / Backrest: 🔑 Password & Keys… (above) does it
                 items.append(("", "🔑 Password & keys…", "__pw"))
+            if made[0] in ("restic", "borg", "kopia", "tar") and skipped_folders(*made):     # (only while there is one)
+                items.append(("run", f"📂 Skipped folders ({len(skipped_folders(*made))})…", "__skipped"))
         # 🧩 what add-ons add to this menu (the page's ≡ Actions, or this row's menu)
         addon_items = self._addon_entries(self._addon_where(pid, from_row, table_id)) if LOCAL_PLUGINS else []
         if row_only:
@@ -1032,8 +1059,15 @@
         items = items + [("", lbl, f"__addon:{i}") for i, (lbl, _f) in enumerate(addon_items)]
 
         def chosen(bid: str | None) -> None:
+            nonlocal made
             if not bid:
                 return
+            if made:      # (a save that ended meanwhile put a new object in the list: the old one was renamed, split…)
+                now = current_job(self.state, made[0], made[1])
+                if now is None:
+                    self._result("≡ Menu", False, "That job isn't there any more, so nothing was done.")
+                    return
+                made = (made[0], now)
             if bid.startswith("__addon:"):
                 fns = [f for _l, f in addon_items]      # (this menu's own — never another menu's)
                 i = int(bid[8:])
@@ -1073,6 +1107,10 @@
                 return
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])
+                return
+            if bid == "__skipped":
+                if made:
+                    self._skipped_folders_menu(*made)
                 return
             if bid == "__sync:pause":
                 self._sync_pause_toggle()
@@ -1119,7 +1157,24 @@
                 return
             b.post_message(Button.Pressed(b))
 
-        self.push_screen(ActionMenuModal([(lbl, bid) for _g, lbl, bid in items] + (extra or []), anchor, title), chosen)
+        opened = self._cursor_job(table_id) if from_row else None
+
+        def same_row(bid: str | None) -> None:
+            # (a save going on in the background can change the list under an open menu: it then acted on another job)
+            if bid and opened is not None and self._cursor_job(table_id) != opened:
+                self._result("≡ Menu", False, f"The list changed while this menu was open, so nothing was done. Pick {opened} again.")
+                return
+            chosen(bid)
+        self.push_screen(ActionMenuModal([(lbl, bid) for _g, lbl, bid in items] + (extra or []), anchor, title), same_row)
+
+    def _cursor_job(self, table_id: str) -> str | None:
+        """The name in the cursor's row, for the tables of jobs (others: None)."""
+        if table_id not in ("restic-table", "borg-table", "kopia-table", "tar-table", "syncs-table", "br-table"):
+            return None
+        with contextlib.suppress(Exception):
+            t = self.query_one(f"#{table_id}", DataTable)
+            return str(t.get_row_at(t.cursor_row)[0])
+        return None
 
     RESTIC_TO_BACKREST = {
         "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",
@@ -1324,7 +1379,7 @@
             if brj is not None:
                 target = self.RESTIC_TO_BACKREST[bid]
                 if not target:
-                    self.set_status("A plan migrated from Backrest backs up to one repository — use ✏️ Edit Selected Job.")
+                    self.set_status("A plan from Backrest keeps its destinations in ✏️ Edit this job.")
                 else:
                     self._handle_backrest_button(target, brj)
                 return
@@ -2040,18 +2095,20 @@
     def _handle_settings_button(self, bid: str) -> bool:
         """Buttons of the settings page; False when the button isn't one of them."""
         if bid == "btn-save-settings":
+            take_in_settings(self.state)
             try:
-                self.state["settle_seconds"] = int(self.query_one("#cfg-settle", Input).value)
-                self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
-                self.state["bisync_poll_seconds"] = int(self.query_one("#cfg-bisync-poll", Input).value)
-                self.state["max_concurrent_jobs"] = int(self.query_one("#cfg-jobs", Input).value)
+                # (all read before any is set: a refused Save had changed some already, and the next save kept them)
+                new = {k: int(self.query_one(f"#{i}", Input).value) for k, i in (
+                    ("settle_seconds", "cfg-settle"), ("max_wait_seconds", "cfg-maxwait"), ("bisync_poll_seconds", "cfg-bisync-poll"),
+                    ("max_concurrent_jobs", "cfg-jobs"))}
                 # an empty field means the default limit, not "no limit" (0 has to be typed on purpose)
                 md = self.query_one("#cfg-maxdel", Input).value.strip()
-                self.state["max_delete"] = max(0, int(md)) if md else SYNC_MAX_DELETE_DEFAULT
+                new["max_delete"] = int(md) if md else SYNC_MAX_DELETE_DEFAULT
+                if min(new.values()) < 0:
+                    raise ValueError
             except ValueError:
-                self.set_status("Error: Timers, poll interval, and job counts must be integers.")
+                self.set_status("Nothing was saved: use whole numbers here, 0 or more (like 30).")
                 return True
-            self.state["auto_fix_stale_mounts"] = self.query_one("#cfg-autofix-mounts", Checkbox).value
             new_dir = os.path.expanduser(self.query_one("#cfg-scripts-dir", Input).value.strip()) or str(SCRIPTS_DIR)
             if not os.path.isabs(new_dir):
                 self.set_status("Error: the sync scripts folder must be a full path (starting with /).")
@@ -2061,6 +2118,8 @@
             except OSError as e:
                 self.set_status(f"Error: can't use {new_dir}: {e.strerror or e}")
                 return True
+            self.state.update(new)
+            self.state["auto_fix_stale_mounts"] = self.query_one("#cfg-autofix-mounts", Checkbox).value
             self.state["sync_scripts_dir"] = new_dir if Path(new_dir) != SCRIPTS_DIR else ""
             save_state(self.state)
 

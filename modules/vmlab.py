@@ -106,7 +106,7 @@ def vm_storage_options(name: str) -> list[dict]:
         rc, txt = _run_quiet(["zfs", "list", "-H", "-p", "-o", "name,avail", "-d", "0"], timeout=20)
         for line in txt.splitlines() if rc == 0 else []:
             p = line.split("\t")
-            if len(p) == 2 and p[1].isdigit():
+            if len(p) == 2 and p[1].isdecimal():
                 out.append({"kind": "zvol", "where": f"{p[0]}/{name}", "free": int(p[1]),
                             "label": f"🧊 ZFS pool {p[0]}: a zvol per disk, tuned for VMs — {human_size(int(p[1]))} "
                                      f"free (removing = zfs destroy {p[0]}/{name})"})
@@ -323,6 +323,7 @@ def place_full():
                 binds.append(dest)
             else:
                 log(f"couldn't put {p} in place: {err2.strip()[-160:]}")
+                REPORT["notes"].append(f"couldn't put {p} in place: {err2.strip()[-160:]}")
             return
         for c in sorted(os.listdir(full)):
             place(rel + "/" + c)
@@ -393,10 +394,17 @@ def match_service(cfg, container):
     for n, s in (cfg.get("services") or {}).items():
         if s.get("container_name") == container:
             return n
+    # (with the project's name in front: many apps call their database "db", and each one got the others' dumps)
+    proj = cfg.get("name") or ""
     for n in cfg.get("services") or {}:
-        if container.endswith((f"-{n}-1", f"_{n}_1")) or container == n:
+        if container in (f"{proj}-{n}-1", f"{proj}_{n}_1") or \
+                not proj and (container.endswith((f"-{n}-1", f"_{n}_1")) or container == n):   # (an old docker compose: no name)
             return n
     return None
+
+
+def services_image(cfg, n):
+    return ((cfg.get("services") or {}).get(n) or {}).get("image") or ""
 
 
 def db_kind(image):
@@ -478,7 +486,7 @@ def db_tables(cid, kind, user, dbname=""):
             rc2, n, _e = run(["docker", "exec", cid, "psql", "-U", user or "postgres", "-d", d, "-Atc",
                               "select count(*) from information_schema.tables where table_schema not in "
                               "('pg_catalog','information_schema')"], timeout=60)
-            if rc2 == 0 and n.strip().isdigit():
+            if rc2 == 0 and n.strip().isdecimal():
                 out[d] = int(n.strip())
     elif kind == "mysql":
         inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot -N'
@@ -487,7 +495,7 @@ def db_tables(cid, kind, user, dbname=""):
         rc, txt, _e = run(["docker", "exec", "-i", cid, "sh", "-c", inner], timeout=60, inp=sql)
         for line in txt.splitlines() if rc == 0 else []:
             p = line.split()
-            if len(p) == 2 and p[1].isdigit():
+            if len(p) == 2 and p[1].isdecimal():
                 out[p[0]] = int(p[1])
     return out
 
@@ -579,6 +587,11 @@ def run_stack(st):
     if st.get("immich"):
         run_immich(st, cfg, svcs, res)
     else:
+        for n in svcs:
+            if DB_RE.search(services_image(cfg, n)) and not any(match_service(cfg, d.get("container", "")) == n
+                                                           for d in st.get("dumps") or []):
+                res["notes"].append(f"{n}: no database dump of it was found - it started with whatever database files the backup has, "
+                                    "which may be inconsistent (a dump: the job's Before & After steps)")
         for d in st.get("dumps") or []:
             svc = match_service(cfg, d.get("container", "")) or d.get("service")
             if not svc or svc not in svcs:
@@ -662,7 +675,8 @@ def run_immich(st, cfg, svcs, res):
     res["immich"] = im
     dumps = glob.glob(upload + "/backups/immich-db-backup-*.sql.gz") + glob.glob(upload + "/backups/*.sql.gz")
     for d in st.get("dumps") or []:
-        x = newest_dump(d)
+        # (Immich's own database only: the newest dump of ANY app was loaded as Immich's)
+        x = newest_dump(d) if svc_db and match_service(cfg, d.get("container", "")) == svc_db else ""
         if x:
             dumps.append(x)
     dumps = sorted(set(dumps), key=os.path.getmtime)
@@ -730,6 +744,9 @@ def run_immich(st, cfg, svcs, res):
                 im["missing_examples"] = [x[8:] for x in o.splitlines() if x.startswith("MISSING ")]
     if im["missing"]:
         res["ok"] = False
+    if not im["assets"]:      # (an empty library proves nothing: "0 photos - all files present")
+        res["ok"] = False
+        res["notes"].append("no photos or videos were found in Immich's database, so nothing is proven about them")
     if not im["ping"]:
         res["ok"] = False
         res["notes"].append("Immich's web server didn't answer /api/server/ping")
@@ -1261,7 +1278,7 @@ def dr_space(plan: dict) -> tuple[int, int | None, int, int | None]:
     kind, where = plan.get("store_kind") or "dir", plan.get("store") or "/var/lib/libvirt/images/bmdr"
     if kind == "zvol":
         rc, out = _run_quiet(["zfs", "list", "-H", "-p", "-o", "avail", where.split("/")[0]], timeout=20)
-        free = int(out.strip()) if rc == 0 and out.strip().isdigit() else None
+        free = int(out.strip()) if rc == 0 and out.strip().isdecimal() else None
     else:
         free = _free_at(where)
     if plan.get("mode") == "full":
@@ -1324,6 +1341,12 @@ wait_off() {
     $VIRSH destroy "$VM" >/dev/null 2>&1 || true
 }
 
+# (one at a time: a second run removed the first one's VM while it was working)
+only_one() {
+    exec 9>.lock
+    flock -n 9 || { echo "!!! This rehearsal is running already."; exit 75; }
+}
+
 down() {
     $VIRSH destroy "$VM" >/dev/null 2>&1 || true
     $VIRSH undefine "$VM" --nvram >/dev/null 2>&1 || $VIRSH undefine "$VM" >/dev/null 2>&1 || true
@@ -1350,7 +1373,7 @@ build() {
     for t in virsh virt-install virt-xml qemu-img curl ssh scp rsync; do
         command -v "$t" >/dev/null || die "missing: $t (see README.md)"
     done
-    VFS=$(command -v virtiofsd || ls /usr/libexec/virtiofsd /usr/lib/qemu/virtiofsd 2>/dev/null | head -1)
+    VFS=$(command -v virtiofsd || ls /usr/libexec/virtiofsd /usr/lib/virtiofsd /usr/lib/qemu/virtiofsd 2>/dev/null | head -1)
     [ -n "$VFS" ] || [ @@NSHARES@@ = 0 ] || die "virtiofsd is missing (sudo apt install virtiofsd / sudo dnf install virtiofsd) — it shares the big folders read-only"
     [ -f id_dr ] || ssh-keygen -q -t ed25519 -N "" -C "backupmanager-rehearsal" -f id_dr
     for n in bmdr-build bmdr-iso; do
@@ -1434,19 +1457,25 @@ images() {
 gateway_start() {   # read-only gateway to your real repositories + an ssh tunnel that brings it into the VM
     rm -f gateway.json gateway-stats.json
     G=("$BM_PY" "$BM" --dr-gateway "$PWD")
-    if grep -q '"kind": "backrest"' plan.json; then $SUDO -v || die "sudo is needed for Backrest plans"; G=($SUDO "${G[@]}"); fi
-    "${G[@]}" > gateway.log 2>&1 & echo $! > gateway.pid
+    # (as you, never through sudo: root's own settings are empty, and nothing was served)
+    "${G[@]}" > gateway.log 2>&1 9>&- & echo $! > gateway.pid
     for _ in $(seq 1 30); do [ -s gateway.json ] && break; sleep 1; done
     [ -s gateway.json ] || die "the read-only gateway didn't start (see gateway.log)"
     FW=$(python3 -c 'import json,sys; print(" ".join("-R %d:127.0.0.1:%d" % (v["vm_port"], v["host_port"]) for v in json.load(open(sys.argv[1])).values()))' gateway.json)
     # shellcheck disable=SC2086
-    ssh "${SSHO[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 $FW "dr@$IP" & echo $! > tunnel.pid
+    ssh "${SSHO[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 $FW "dr@$IP" 9>&- & echo $! > tunnel.pid
     sleep 2
 }
 
 gateway_stop() {
+    local P
     for f in tunnel.pid gateway.pid; do
-        [ -f "$f" ] && { kill "$(cat "$f")" 2>/dev/null || $SUDO kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; }
+        [ -f "$f" ] || continue
+        P=$(cat "$f")      # (after a restart that number can be another program's: only ours is stopped)
+        if [[ "$P" =~ ^[0-9]+$ ]] && tr '\0' ' ' < "/proc/$P/cmdline" 2>/dev/null | grep -qF -e "--dr-gateway $PWD" -e "-i id_dr "; then
+            kill "$P" 2>/dev/null
+        fi
+        rm -f "$f"
     done
     return 0
 }
@@ -1491,6 +1520,7 @@ run_inside() {
 
 case "${1:-all}" in
     all)
+        only_one
         rm -f timings.txt report.json report.txt images.txt
         if $VIRSH dominfo "$VM" >/dev/null 2>&1; then echo "An earlier rehearsal VM is still there — removing it first."; down; fi
         step "build the VM (Ubuntu + Docker — it reaches the internet only now, before anything of yours is in it)"; build
@@ -1637,7 +1667,7 @@ def dr_readonly_proxy(listen_port: int, upstream: str, stats: dict, auth: str = 
         def _refuse(self) -> None:
             stats["refused"] = stats.get("refused", 0) + 1
             n = self.headers.get("Content-Length")
-            if n and n.isdigit():
+            if n and n.isdecimal():
                 self.rfile.read(min(int(n), 1 << 20))
             body = b"read-only gateway: changing the repository isn't allowed in a rehearsal\n"
             self.send_response(403)
@@ -1841,6 +1871,7 @@ def dr_stage(folder: Path) -> int:
                 r = subprocess.run(["kopia", "restore", src["snap_id"] + p[len(base):], str(dst)], env=_ctx_env(ctx))
                 if r.returncode:
                     notes.append(f"⚠️ {src['label']}: kopia couldn't restore {p}")
+                    rc_all = 1
         maps = ctx.get("maps") or []
         for it in rest:
             for p in it.get("files_only") or [it["path"]]:
@@ -1970,7 +2001,9 @@ def dr_unstage(folder: Path) -> int:
                         break
     for pidf in stage.glob("mount*.pid"):
         with contextlib.suppress(OSError, ValueError, ProcessLookupError):
-            os.kill(int(pidf.read_text()), signal.SIGTERM)
+            pid = int(pidf.read_text())
+            if str(stage).encode() in Path(f"/proc/{pid}/cmdline").read_bytes():      # (only ours: the number may be another program's)
+                os.kill(pid, signal.SIGTERM)
     time.sleep(1)
     # (a view that couldn't be closed still shows a real copy inside the folder about to be deleted: nothing is
     # deleted then — said, to be closed by hand)
@@ -2020,6 +2053,16 @@ def dr_report_text(folder: Path) -> tuple[str, bool]:
     iso = rep.get("isolation") or {}
     ok = bool(iso.get("ok")) and all(s.get("ok") for s in stacks) and all(sh.get("ok") for sh in rep.get("shares") or []) \
         and all(r.get("ok") for r in (rep.get("scratch") or {}).values())
+    # (what didn't come back counts too: "Everything came back" was said after a restore that failed, or one never done)
+    need = {str(it.get("src")) for it in plan["items"] if it["action"] == "scratch"}
+    try:
+        no_img = any(x.startswith("missing ") for x in (folder / "images.txt").read_text().split("\n"))
+    except OSError:
+        no_img = False
+    ok = ok and need <= set(rep.get("scratch") or {}) and not failed and not no_img \
+        and not any(str(n).startswith("⚠️") for n in notes) \
+        and not any("couldn't be mounted" in str(n) or "couldn't put" in str(n) for n in rep.get("notes") or []) \
+        and bool(stacks or rep.get("shares") or need or any(it["action"] in ("restore", "share") for it in plan["items"]))
     L.append(("✅ Everything came back." if ok else "⚠️ It came back with problems — details below.") +
              (f"  Time to recover: {_fmt_dur(timings[-1][0])}" if timings else ""))
     if len(timings) > 1:
@@ -2125,30 +2168,59 @@ def run_dr_report(folder: Path) -> int:
     with os.fdopen(fd, "w") as fh:
         fh.write(text + "\n")
     print("\n" + text)
+    dr_note_result(folder, ok)
+    return 0 if ok else 1
+
+
+def dr_note_result(folder: Path, ok: bool) -> None:
     with contextlib.suppress(Exception):
         st = load_state()
         for r in st.get("rehearsals") or []:
             if r.get("dir") == str(folder):
                 r.update(last_run=time.time(), last_ok=ok)
         save_state(st)
-    return 0 if ok else 1
 
 
 def run_dr_auto(folder: Path) -> int:
     """The monthly rehearsal: all the way, then removed again; the report goes to 🔔 Notifications."""
     env = {**os.environ, "BM_UNATTENDED": "1"}
-    subprocess.run(["bash", str(folder / "rehearse.sh"), "all"], env=env, cwd=folder,
-                   stdout=open(folder / "last-run.log", "w"), stderr=subprocess.STDOUT)
+    log = folder / "last-run.log.new"
+    with open(log, "w") as fh:
+        rc = subprocess.run(["bash", str(folder / "rehearse.sh"), "all"], env=env, cwd=folder, stdout=fh, stderr=subprocess.STDOUT).returncode
+    with contextlib.suppress(OSError):      # (a rehearsal planned before answers with 1 and these words)
+        if "This rehearsal is running already" in log.read_text(errors="replace"):
+            rc = 75
+    if rc == 75:      # (you're in the middle of one: its VM was ended under you)
+        log.unlink(missing_ok=True)
+        print("This rehearsal is running already: the monthly one is left out this time.")
+        return 0
+    os.replace(log, folder / "last-run.log")
     text, ok = dr_report_text(folder)
     down = subprocess.run(["bash", str(folder / "rehearse.sh"), "down"], env=env, cwd=folder, capture_output=True,
                           text=True)
     if down.returncode != 0:   # (restored files or a disk left behind: said in the report, never silent)
         ok = False
         text += "\n\n⚠️ Ending it didn't finish: " + (down.stdout.strip().splitlines() or ["see rehearse.sh down"])[-1]
+    dr_note_result(folder, ok)     # (a run that stopped early wrote nothing: the page kept showing last month's ✅)
     state = load_state()
     send_notifications(state, f"🚑 Recovery rehearsal — {socket.gethostname()}" + ("" if ok else " (problems)"),
                        text[:3800], ok=ok, source="Recovery rehearsal")
     return 0 if ok else 1
+
+
+def run_dr_cleanup(folder: Path) -> int:
+    """After the monthly rehearsal's service ended, however it did: a run that was cut off is ended and said."""
+    if os.environ.get("SERVICE_RESULT", "success") in ("success", "exit-code"):
+        return 0       # (it got to its own end: removed and reported there)
+    down = subprocess.run(["bash", str(folder / "rehearse.sh"), "down"], env={**os.environ, "BM_UNATTENDED": "1"}, cwd=folder,
+                          capture_output=True, text=True)
+    dr_note_result(folder, False)
+    send_notifications(load_state(), f"🚑 Recovery rehearsal — {socket.gethostname()} (cut off)",
+                       "The monthly recovery rehearsal was stopped before it finished (its 6 hours were up, or this computer was shut "
+                       "down), so nothing is proven this month. " + ("What it had made was removed again." if down.returncode == 0 else
+                       "⚠️ What it made couldn't all be removed: choose 🧹 End it on the Recovery rehearsal page."),
+                       ok=False, source="Recovery rehearsal")
+    return 0
 
 
 def dr_timer_unit(slug: str) -> str:
@@ -2172,7 +2244,9 @@ def install_dr_timer(r: dict, on: bool) -> tuple[bool, str]:
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(
         f"[Unit]\nDescription=backupmanager: monthly recovery rehearsal {r['name']}\n\n"
         f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --dr-auto {shlex.quote(r['dir'])}\n"
-        "TimeoutStartSec=6h\n")
+        # (cut off — its time was up, a shutdown: the VM and the restored files stayed, unsaid)
+        f"ExecStopPost={py} {CFGBAK_JOB_BIN} --dr-cleanup {shlex.quote(r['dir'])}\n"
+        "TimeoutStartSec=6h\nTimeoutStopSec=15min\n")
     timer.write_text("[Unit]\nDescription=Monthly recovery rehearsal\n\n[Timer]\nOnCalendar=Sun *-*-01..07 03:23\n"
                      "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
     run_systemctl_user("daemon-reload")
@@ -2333,13 +2407,18 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     if has_dump or dump_steps:
                         skip.add(st["dbdata_snap"])
                 plan["stacks"].append(st)
+            if plan["mode"] == "scratch" and kind == "backrest":
+                # (its repository is opened by root: the gateway can't serve it to the VM, and that only came out after the
+                # VM was built)
+                problems.append(f"ℹ️ {src['label']}: a Backrest plan can't be restored from scratch inside the VM yet - its files are "
+                                "restored on this computer and copied in instead.")
             items = dr_plan_items(entries, src["paths"], skip, threshold,
                                   {os.path.dirname(dr_unmap(st["file"], maps)) for st in plan["stacks"]})
             for it in items:
                 it.update(src=si, target=dr_target(it["path"], maps), overlay=True)
                 if plan["mode"] == "full" and it["action"] == "share":
                     it["action"] = "restore"
-                if plan["mode"] == "scratch" and kind in ("restic", "backrest") and it["action"] == "restore":
+                if plan["mode"] == "scratch" and kind == "restic" and it["action"] == "restore":
                     it["action"] = "scratch"
             plan["items"] += items
         dumps = [{"container": st_["container"], "type": st_["type"], "user": st_.get("user") or "",
@@ -2398,7 +2477,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                            "label": f"{it['target']}{' (its own files)' if it.get('files_only') else ''}  "
                                     f"{human_size(it['size'])}" + (f" — {it['why']}" if it.get("why") else ""),
                            "options": ([("🔑 you restore it in the VM", "scratch")] if plan["mode"] == "scratch" and
-                                       plan["sources"][it["src"]]["kind"] in ("restic", "backrest") else []) +
+                                       plan["sources"][it["src"]]["kind"] == "restic" else []) +
                                       [("📥 copy into the VM", "restore"), ("👁 share read-only", "share"),
                                        ("✖ leave out", "skip")]})
         if len(plan["items"]) > len(items):
@@ -2471,6 +2550,17 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         def write() -> None:
             d = Path(os.path.expanduser(v["dir"].strip()))
             py = app_python()
+            # (planned again with its disk somewhere else: only the OLD script knows where the first one's is — replaced first,
+            # that disk stayed, with your restored files on it, and "End it" said it was gone)
+            with contextlib.suppress(OSError, ValueError):
+                old = json.loads((d / "plan.json").read_text())
+                if (old.get("store"), old.get("store_kind")) != (plan.get("store"), plan.get("store_kind")) and \
+                        (d / "rehearse.sh").is_file():
+                    if not self._run_terminal_steps([lab_cmd(["bash", str(d / "rehearse.sh"), "down"])],
+                                                    "🧹 Ending the earlier rehearsal first (its disk is in another place)."):
+                        self._result("🚑 Recovery rehearsal", False, "The earlier rehearsal couldn't be ended, so nothing was changed. "
+                                     "Choose 🧹 End it, then plan again.")
+                        return
             try:
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)

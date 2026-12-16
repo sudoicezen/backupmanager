@@ -10,7 +10,8 @@ REST_SERVER_SHA256 = {"amd64": "4c9c95bc079a0334e81fad379b19dc5c3353c71c2c88d652
 SERVER_SECRETS_DIR = CONFIG_DIR / "secrets"
 
 
-def rest_server_setup_sh(user: str, data: str, port: int, append_only: bool) -> str:
+def rest_server_setup_sh(user: str, data: str, port: int, append_only: bool, loosen: bool = False,
+                         relogin: bool = False) -> str:
     """Runs (as root, once) on the server: installs rest-server, a login for `user`, and a systemd service.
     The password comes from the file next to the script (deleted afterwards), never the command line."""
     q = shlex.quote
@@ -42,6 +43,31 @@ if ! command -v htpasswd >/dev/null 2>&1; then
         pacman -S --noconfirm apache >/dev/null 2>&1 || zypper -n install apache2-utils >/dev/null 2>&1 || true
 fi
 command -v htpasswd >/dev/null || {{ echo "htpasswd (apache2-utils / httpd-tools) is needed — install it and run again."; exit 1; }}
+# (a folder that's in use already stays as it is: taken over whole, every other user and service lost it — /home even locked
+# everybody out. The backups then go into a folder of their own inside it)
+if [ -d "$DATA" ] && [ ! -f "$DATA/.htpasswd" ] && [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
+    DATA="${{DATA%/}}/restic-rest-server"
+    echo "That folder is in use: the backups go into $DATA, a folder of their own inside it."
+fi
+# (one server for every computer that backs up here: a second setup never takes another folder or "append-only" away from the rest)
+UNIT=/etc/systemd/system/backupmanager-rest-server.service
+if [ -f "$UNIT" ]; then
+    OLD=$(sed -n 's/^ExecStart=.* --path \\([^ ]*\\) .*/\\1/p' "$UNIT")
+    if [ -n "$OLD" ] && [ "$OLD" != "${{DATA%/}}" ]; then
+        echo "This server already keeps its backups in $OLD: use that folder here too. Nothing was changed."; exit 1
+    fi
+    OLDP=$(sed -n 's/^ExecStart=.* --listen :\\([0-9]*\\).*/\\1/p' "$UNIT")
+    if [ -n "$OLDP" ] && [ "$OLDP" != "$PORT" ]; then
+        echo "This server already answers on port $OLDP, for every computer that uses it: use that one here too. Nothing was changed."; exit 1
+    fi
+    if grep -q -- '--append-only' "$UNIT"; then NOWAO=1; else NOWAO=0; fi
+    if [ "$NOWAO" != {'1' if append_only else '0'} ] && [ {'1' if loosen else '0'} = 0 ]; then
+        echo "Append-only is $([ "$NOWAO" = 1 ] && echo on || echo off) on this server, for every computer that uses it. Set it the same here, or tick that you want to change it for all. Nothing was changed."; exit 1
+    fi
+fi
+if [ -f "$DATA/.htpasswd" ] && grep -q "^$U:" "$DATA/.htpasswd" && [ {'1' if relogin else '0'} = 0 ]; then
+    echo "The login $U exists already on this server - another computer's? A new password would lock it out. Choose another name, or tick that it's yours. Nothing was changed."; exit 1
+fi
 id restic-rest >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d "$DATA" restic-rest
 mkdir -p "$DATA"; chown restic-rest: "$DATA"; chmod 700 "$DATA"
 touch "$DATA/.htpasswd"
@@ -82,19 +108,43 @@ def pbs_unit_base(job: dict) -> str:
     return f"backupmanager-pbs-{re.sub(r'[^A-Za-z0-9_.-]', '_', job['name'])}"
 
 
+def pbs_own_id(jobs: list[dict], job: dict) -> str:
+    """The name a job's backups are filed under, "" = the computer's. The server keeps its "last 7 days…" per name: two jobs
+    of one computer in one place shared it, and each one's clean-up removed the other's backups. The first keeps the
+    computer's name (its history stays); every later one gets its own."""
+    place = lambda j: (j.get("repository"), j.get("namespace") or "")  # noqa: E731
+    for j in jobs:
+        if j is job:
+            return ""
+        if place(j) == place(job):
+            return re.sub(r"[^A-Za-z0-9_.-]", "_", str(job.get("name") or "job"))
+    return ""
+
+
+def pbs_ok_file(job: dict) -> Path:
+    return CONFIG_DIR / "pbs-ok" / pbs_unit_base(job)
+
+
 def pbs_script(job: dict) -> str:
     q = shlex.quote
     py = app_python()
-    archives = " ".join(q(f"{re.sub(r'[^A-Za-z0-9_-]', '_', Path(p).name or 'root')}.pxar:{p}") for p in job["sources"])
+    names: list[str] = []
+    for p in job["sources"]:      # (two folders of the same name, /a/Photos and /b/Photos, need two archive names)
+        base = n = re.sub(r"[^A-Za-z0-9_-]", "_", Path(p).name or "root")
+        while n in names:
+            n = f"{base}-{int(n.rsplit('-', 1)[-1]) + 1 if re.fullmatch(re.escape(base) + r'-[0-9]+', n) else 2}"
+        names.append(n)
+    archives = " ".join(q(f"{n}.pxar:{p}") for n, p in zip(names, job["sources"]))
     k = job.get("keep", {})
     keep = " ".join(f"--keep-{n} {int(k[n])}" for n in ("daily", "weekly", "monthly") if k.get(n))
     return f"""#!/usr/bin/env bash
 # backupmanager: Proxmox Backup Server job '{job['name']}' — plain script, works without backupmanager.
 set -uo pipefail
 export PBS_REPOSITORY={q(job['repository'])}
+BACKUP_ID="$(uname -n)"{q('-' + job['backup_id']) if job.get('backup_id') else ''}   # what its backups are filed under on the server
 export PBS_PASSWORD_FILE={q(job['password_file'])}
 export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
-fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
+fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(uname -n)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
 echo "=== $(date) — backing up to $PBS_REPOSITORY"
 # (proxmox-backup-client never crosses into another filesystem by itself: a disk mounted inside a folder you picked
 # would be skipped without a word. Local disks inside them are included, as restic jobs do; network / cloud
@@ -109,12 +159,13 @@ while read -r M T; do
     done
 done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
 OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
-proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
+proxmox-backup-client backup {archives} --backup-id "$BACKUP_ID"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
 [ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
+mkdir -p {q(str(pbs_ok_file(job).parent))} && date +%s > {q(str(pbs_ok_file(job)))}   # (the daily check reads when it last worked)
 SKIPPED=$(grep -i "skip mount point" "$OUT" | head -n 20); rm -f "$OUT"
 [ -n "$SKIPPED" ] && echo "NOTE: left out (network / cloud / system mounts, not this computer's files): $SKIPPED"
-{f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
-{alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(hostname)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
+{f'proxmox-backup-client prune "host/$BACKUP_ID" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
+{alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(uname -n)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
 echo "=== done"
 """
 
@@ -139,7 +190,7 @@ def install_pbs_job(job: dict) -> tuple[bool, str]:
     tm = SYSTEMD_USER_DIR / f"{base}.timer"
     run_systemctl_user("daemon-reload")
     if job.get("schedule") and job["schedule"] != "manual":
-        tm.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"
+        tm.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(job['schedule'])}\n"
                       "Persistent=true\nRandomizedDelaySec=5m\n\n[Install]\nWantedBy=timers.target\n")
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", tm.name)

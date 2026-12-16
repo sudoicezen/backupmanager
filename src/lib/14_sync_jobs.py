@@ -220,7 +220,8 @@ bm_kept_low_space() {   # bm_kept_low_space FOLDER → true when its disk has le
     local P="$1" U
     while [[ -n "$P" && ! -e "$P" ]]; do P=$(dirname -- "$P"); done
     [[ "$P" == /* ]] || return 1
-    U=$(df -P -- "$P" 2>/dev/null | awk 'NR==2 {sub("%", "", $5); print $5}')
+    # (asked for by name: a device called "//nas/My Share" moved the columns, its disk read as full, and every kept copy went)
+    U=$(df --output=pcent -- "$P" 2>/dev/null | tail -n 1 | tr -dc 0-9)
     [[ "$U" =~ ^[0-9]+$ ]] && (( U >= 90 ))
 }
 bm_kept_tidy() {   # bm_kept_tidy FOLDER [user@host] — at the start of a one-way / copy run, whether it goes on or is
@@ -255,9 +256,8 @@ bm_keep_after() {   # bm_keep_after copy|sync [extra flags]: kept folders past t
 }
 # a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
 # — an earlier try's "too many deletes" must never be what decides the next step
-bm_bisync() { BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); local BR
-    # (rclone's own exit 7 — a critical stop, 1.69 and newer — is not this script's 7, "held for you to decide")
-    rclone bisync "$@"; BR=$?; (( BR == 7 )) && BR=107; return $BR; }
+# (rclone's own exit 7 — a critical stop, 1.69 and newer — is not this script's 7, "held for you to decide": 107)
+bm_bisync() { local BR; BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; BR=$?; (( BR == 7 )) && BR=107; return $BR; }
 bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
@@ -395,7 +395,7 @@ append_log_file() {
 
 json_escape() {
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | tail -c 6000 | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//'
     fi
@@ -472,7 +472,7 @@ hub_unlock() {   # DEST — only our own (the whole token)
 
 send_sync_warning() {   # TITLE TEXT [NAMES] — something worth knowing after a run that worked (Discord + the others)
     local HOST PAYLOAD D
-    HOST=$(hostname)
+    HOST=$(uname -n)
     send_extras "⚠️ $1 on $HOST" 15105570 "$2${3:+$'\n'$3}"
     # (the names in a code block: __init__.py or my_file.txt shown as typed, not as formatting)
     D="$2"; [[ -n "${3:-}" ]] && D="$D"$'\n'"\`\`\`"$'\n'"${3//\`/\'}"$'\n'"\`\`\`"
@@ -487,7 +487,7 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
     # nobody knew there were two versions now. The same file on both sides ("Files are equal") isn't one)
     # (rclone says it two ways: "Files are equal! Skipping: x" and "x: Files are equal but will copy anyway…")
     SAME=$( { sed -nE 's/.*Files are equal! Skipping: //p' "$L"; sed -nE 's/.*INFO +: (.+): Files are equal but will copy anyway.*/\1/p' "$L"; } 2>/dev/null | sort -u)
-    NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u | grep -vxF -- "$SAME" 2>/dev/null)
+    NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u | grep -vxFf <(printf '%s\n' "$SAME") 2>/dev/null)
     [[ -z "$SAME" ]] && NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u)
     N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
     if (( ${N:-0} > 0 )); then
@@ -537,9 +537,9 @@ post_to_discord() {
 # a warning of its own (not a failed run: the repeat rule isn't touched)
 bm_warn() {   # bm_warn TITLE TEXT
     local BM_GATE_PREV="" T
-    send_extras "$1 on $(hostname)" 15105570 "$2"
+    send_extras "$1 on $(uname -n)" 15105570 "$2"
     T=$(json_escape "$2")
-    post_to_discord "{\"username\": \"Sync Bot\", \"embeds\": [{\"title\": \"$(json_escape "$1") on $(hostname)\", \"color\": 15105570, \"description\": \"$T\"}]}"
+    post_to_discord "{\"username\": \"Sync Bot\", \"embeds\": [{\"title\": \"$(json_escape "$1") on $(uname -n)\", \"color\": 15105570, \"description\": \"$T\"}]}"
 }
 
 @@GATE@@
@@ -572,7 +572,7 @@ send_discord_error() {
         LAST_ERR+=" - and because of it nothing was removed in Path 2 this run (rclone's own safety: the mirror catches up once every file can be read)"
     log_msg "$LAST_ERR"
     bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
-    HOST=$(hostname)
+    HOST=$(uname -n)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
     LAST_ERR=$(json_escape "$LAST_ERR")
@@ -599,15 +599,18 @@ EOF
 send_discord_missing_marker() {
     local WHERE="$1" SIDE="$2" WHY
     WHY=$(json_escape "${3:-no .sync marker}")
-    # At most one alert per location per hour, even across restarts.
+    # At most one alert per location a day, even across restarts.
     local STAMP="$BISYNC_STATE_DIR/alerted_$(printf '%s' "$WHERE" | md5sum | awk '{print $1}')"
-    if [[ -f "$STAMP" ]] && (( $(date +%s) - $(stat -c %Y "$STAMP") < 3600 )); then
-        return
+    local HOW AGE; @@WARN_HOW@@      # (once a day, or as set under Notifications › Advanced)
+    if [[ -f "$STAMP" ]]; then
+        AGE=$(( $(date +%s) - $(stat -c %Y "$STAMP") ))
+        [[ "$HOW" == once ]] && (( AGE >= 0 && AGE < 2592000 )) && return
+        (( AGE >= 0 && AGE < $([[ "$HOW" == always ]] && echo 3600 || echo 82800) )) && return
     fi
     touch "$STAMP"
     give_back "$STAMP"
     local HOST PAYLOAD
-    HOST=$(hostname)
+    HOST=$(uname -n)
     send_extras "🛑 Sync Skipped: .sync marker problem on $HOST" 15105570 \
         "Job $JOB_ID didn't run because of the .sync safety marker in $SIDE ($WHERE): ${3:-no .sync marker}"
     PAYLOAD=$(cat <<EOF
@@ -633,7 +636,7 @@ send_discord_success() {
     local ITEMS TOTAL LIST SAFE HOST PAYLOAD
     local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"
     bm_gate "Sync" 3066993
-    [[ "$BM_FORCE" == 1 ]] && send_extras "✅ Recovered: sync $JOB_ID on $(hostname)" 3066993 \
+    [[ "$BM_FORCE" == 1 ]] && send_extras "✅ Recovered: sync $JOB_ID on $(uname -n)" 3066993 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"It works again."
     ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\2] \1/')
     if [[ -z "$ITEMS" && "$SYNC_TOOL" == rsync ]]; then   # rsync's --itemize-changes lines: >f… copied, *deleting
@@ -645,7 +648,7 @@ send_discord_success() {
     if [ "$TOTAL" -gt 15 ]; then
         LIST="${LIST}"$'\n'"...and $((TOTAL - 15)) more file(s)."
     fi
-    HOST=$(hostname)
+    HOST=$(uname -n)
     send_extras "✅ Sync Completed ($MODE, job $JOB_ID) on $HOST" 3066993 "$TOTAL file(s) changed:"$'\n'"$LIST"
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     SAFE=$(json_escape "$LIST")
@@ -790,7 +793,7 @@ bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own
 # pointed at system files. A side whose files have no real permissions (exFAT, NTFS, most Windows shares — every
 # file looks private there, or chmod does nothing) is never used as the model, and the log says so.)
 perm_real() {   # DIR — a filesystem with real permissions? (asked, nothing written: a source may be read-only)
-    case "$(findmnt -n -o FSTYPE --target "$1" 2>/dev/null)" in
+    case "$(findmnt -n -o FSTYPE --target "$1" 2>/dev/null | tail -n 1)" in
         vfat|exfat|msdos|ntfs|ntfs3|fuseblk|cifs|smb3) return 1 ;;
     esac
     return 0
@@ -1193,9 +1196,15 @@ sync_worker() {
                         log_msg "Couldn't list both sides to compare them before a two-way baseline - nothing was changed; the next run tries again."
                         rm -f "$A" "$B" "$D" "$E"; return 1
                     fi
-                    sort -o "$A" "$A"; sort -o "$B" "$B"
-                    join -t $'\t' "$A" "$B" | awk -F'\t' '$2 != $4 || substr($3, 1, 19) != substr($5, 1, 19) {print $1}' >> "$D"
-                    rm -f "$A" "$B"
+                    # (one order for all three, by the name alone: in other languages join dropped pairs, and a differing file was missed)
+                    local J; J=$(mktemp)
+                    if ! { LC_ALL=C sort -t $'\t' -k1,1 -o "$A" "$A" && LC_ALL=C sort -t $'\t' -k1,1 -o "$B" "$B" && \
+                           LC_ALL=C join -t $'\t' "$A" "$B" > "$J"; }; then
+                        log_msg "Couldn't compare both sides before a two-way baseline - nothing was changed; the next run tries again."
+                        rm -f "$A" "$B" "$D" "$E" "$J"; return 1
+                    fi
+                    < "$J" awk -F'\t' '$2 != $4 || substr($3, 1, 19) != substr($5, 1, 19) {print $1}' >> "$D"
+                    rm -f "$A" "$B" "$J"
                 fi
                 if [[ -s "$D" ]]; then
                     log_msg "These differ between $SOURCE and $DEST: $(sort -u "$D" | head -n 10 | paste -sd ',' | cut -c1-400)"
@@ -1324,7 +1333,7 @@ sync_worker() {
                 rclone sync "$BO" "$BH" "${OPTS[@]}" --backup-dir "$(if [[ "$BH" == *: ]]; then printf '%s' "$BH"; else printf '%s/' "${BH%/}"; fi).backupmanager-kept/replaced-$BT" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
                 if (( EXIT_CODE != 0 )); then
-                    log_msg "ERROR: bringing the files back to $BH didn't finish (exit $EXIT_CODE): $(bm_why "$RUN_LOG"). Nothing was synced; the next run goes on with it first."
+                    log_msg "ERROR: bringing the files back to $BH didn't finish (code $EXIT_CODE): $(bm_why "$RUN_LOG"). Nothing was synced; the next run goes on with it first."
                     append_log_file "$RUN_LOG"
                     send_discord_error "$SOURCE" "$DEST" "bringing files back" "$EXIT_CODE" "$RUN_LOG"
                     rm -f "$RUN_LOG"
@@ -1368,7 +1377,7 @@ sync_worker() {
                     # that was stopped part-way. Remove it and try again.
                     local LCK
                     LCK=$(bm_lastrun | grep -oiE "prior lock file found: [^ ]+\.lck" | tail -n 1 | sed -E 's/^prior lock file found: //I')
-                    if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $SOURCE " >/dev/null 2>&1; then
+                    if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $(printf '%s' "$SOURCE" | sed 's/[][\.*^$+?(){}|]/\\&/g') " >/dev/null 2>&1; then
                         log_msg "Removing stale bisync lock left by an interrupted run: $LCK"
                         rm -f "$LCK"
                         bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
@@ -1621,6 +1630,8 @@ run_job() {
         wait "$P"; PRC=$?
         (( PRC == 0 )) && continue
         (( PRC == 12 && RC != 0 )) && continue
+        # (a real error wins over "skipped" and "busy" of another destination)
+        [[ "$RC" != 0 && ! "$RC" =~ ^(3|4|12|13|14)$ && "$PRC" =~ ^(3|4|12|13|14)$ ]] && continue
         RC=$PRC
     done
     N=$(awk '{s += $1} END {print s + 0}' "$COUNT_FILE" 2>/dev/null)
@@ -2124,7 +2135,7 @@ def root_conf_problem(data: bytes) -> str | None:
             return None
     encrypted = rclone_conf_encrypted(data.decode("utf-8", "replace"))
     for ln in text.splitlines():
-        kv = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", ln)
+        kv = re.match(r"^\s*[\"'`]*([A-Za-z0-9_]+)[\"'`]*\s*[=:]\s*(.+?)\s*$", ln)     # (rclone reads "key: value" and quoted keys too)
         if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
             return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
                     "Use rclone's own SSH (key_file) for that remote, or run this job as you")
@@ -2157,7 +2168,7 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
         m = re.match(r"^\s*\[(.+)\]\s*$", ln)
         if m:   # (a short hash too: [a b] and [a_b] must never share a file)
             section = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1)) + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:6]
-        kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.+?)\s*$", ln)
+        kv = re.match(r"^(\s*[\"'`]*)([A-Za-z0-9_]+)([\"'`]*\s*[=:]\s*)(.+?)\s*$", ln)
         if kv and section:
             val = os.path.expanduser(kv.group(4))
             # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
@@ -2806,7 +2817,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "WATCH": sync_watch_sides(job),
         # (modtime stays in: where the place keeps file times, "the newer one wins" still works — rclone ignores
         # it with a warning where it doesn't)
-        "GATE": alert_gate_bash(f"sync-{job.get('id')}", job.get("alert_repeat", "hourly")),
+        # (root's script reads nothing of yours: see alert_gate_bash)
+        "WARN_HOW": "HOW=always" if root else f'HOW=$(cat -- "{_bash_dq(str(WARN_REPEAT_FILE))}" 2>/dev/null)',
+        "GATE": alert_gate_bash(f"sync-{job.get('id')}", job.get("alert_repeat", "hourly"), root=root),
         # (only a mirror into Drive: there, nothing on this side ever matches a shortcut, so it's what gets deleted —
         # a two-way job or a copy FROM Drive would instead see shortcut contents as gone and remove them here)
         "DRIVE_SKIP": "true" if job.get("mode", "oneway") == "oneway" and _sync_dest_is_drive(job) else "false",
@@ -2869,7 +2882,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "RCLONE_BUILTIN_EXCL",
+        safe = val if key in ("GATE", "WARN_HOW", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "RCLONE_BUILTIN_EXCL",
                                   "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "BWLIMIT_RCLONE",
                                   "BWLIMIT_RSYNC") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
@@ -3338,9 +3351,16 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         # (what a two-way sync knew is from before it was something else: files deleted meanwhile in Copy mode, which
         # promises to delete nothing, were deleted on the other side by its first two-way run. It starts afresh, which
         # never deletes; files that differ are shown to you first)
-        if job.get("mode") == "bisync" and job.get("trigger") != "cron-root":
+        if job.get("mode") == "bisync":
             for d in sync_dests(job):
                 h = hashlib.md5(f"{job['source']}|{d}".encode()).hexdigest()
+                if job.get("trigger") == "cron-root":      # (root keeps its own)
+                    r = subprocess.run(["sudo", "-n", "rm", "-f", "--", str(sync_run_dirs(job)["bisync"] / f"bisync_{h}.root.init")],
+                                       capture_output=True, text=True)
+                    if r.returncode:
+                        return False, ("couldn't reset what root's two-way sync knew from before (needs sudo). Not saved: its first run could "
+                                       "delete files on the other side.")
+                    continue
                 with contextlib.suppress(OSError, KeyError):
                     (sync_run_dirs(job)["bisync"] / f"bisync_{h}.init").unlink(missing_ok=True)
     if job.get("paused"):
@@ -3654,7 +3674,7 @@ def sync_hold(job: dict) -> dict | None:
             continue
         what = (lines[0] if lines else "").split()
         dest = lines[1] if len(lines) > 1 else (sync_dests(job) or [""])[0]
-        if what[:1] == ["deletes"] and len(what) > 1 and what[1].isdigit():
+        if what[:1] == ["deletes"] and len(what) > 1 and what[1].isdecimal():
             return {"kind": "deletes", "n": int(what[1]), "dest": dest}
         if what[:1] == ["toomany"]:
             return {"kind": "toomany", "dest": dest}
@@ -3663,7 +3683,7 @@ def sync_hold(job: dict) -> dict | None:
         if what[:1] == ["allchanged"]:   # (every file changed on one side: rclone's own stop)
             return {"kind": "allchanged", "dest": dest}
         if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
-            nums = [int(x) for x in what[1:4] if x.isdigit()]
+            nums = [int(x) for x in what[1:4] if x.isdecimal()]
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,
                     "total": nums[1] if len(nums) > 1 else 0, "side": nums[2] if len(nums) > 2 else 0}
     return None
@@ -3721,7 +3741,7 @@ def _proc_args() -> set[bytes] | None:
     try:
         out: set[bytes] = set()
         for d in os.listdir("/proc"):
-            if d.isdigit():
+            if d.isdecimal():
                 try:
                     with open(f"/proc/{d}/cmdline", "rb") as f:
                         out.update(f.read().split(b"\0"))
@@ -3759,7 +3779,7 @@ def sync_last_run(job: dict) -> str:
     if state == "running" and _sync_run_gone(job, when_ts):
         # (a power cut or a restart: the script never wrote its end — "running" would show until the next run)
         return f"⏹ {when} · stopped before it finished (the computer restarted or the run was ended) — the next run picks it up"
-    n = int(count) if count.isdigit() else 0
+    n = int(count) if count.isdecimal() else 0
     files = "no changes" if n == 0 else f"{n} file{'s' if n != 1 else ''} changed"
     m = re.fullmatch(r"sides=(\d+),(\d+)", detail or "")
     if m and state == "ok" and n:
@@ -3900,15 +3920,15 @@ def oncalendar_day_minutes(cal: str) -> set[int] | None:
                 out |= set(range(hi + 1))
             elif "/" in x:
                 a, _, s = x.partition("/")
-                if not (s.isdigit() and int(s) > 0 and (a.isdigit() or a == "*")):
+                if not (s.isdecimal() and int(s) > 0 and (a.isdecimal() or a == "*")):
                     return None
                 out |= set(range(0 if a == "*" else int(a), hi + 1, int(s)))
             elif ".." in x:
                 a, _, b = x.partition("..")
-                if not (a.isdigit() and b.isdigit()):
+                if not (a.isdecimal() and b.isdecimal()):
                     return None
                 out |= set(range(int(a), int(b) + 1))
-            elif x.isdigit() and int(x) <= hi:
+            elif x.isdecimal() and int(x) <= hi:
                 out.add(int(x))
             else:
                 return None
@@ -3969,7 +3989,7 @@ def schedule_shifted(state: dict, job: dict, kind: str = "sync") -> str | None:
     """The same schedule moved to a minute at least SCHEDULE_GAP_MIN away from its neighbours (only a schedule whose
     minute is a plain number, like '0 * * * *'), or None."""
     f = (job.get("schedule") or "").split()
-    if len(f) != 5 or not f[0].isdigit():
+    if len(f) != 5 or not f[0].isdecimal():
         return None
     for step in range(SCHEDULE_GAP_MIN, 60, SCHEDULE_GAP_MIN):
         cand = " ".join([str((int(f[0]) + step) % 60)] + f[1:])

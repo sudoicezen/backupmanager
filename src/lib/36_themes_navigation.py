@@ -336,8 +336,10 @@ class ActionMenuModal(ModalScreen[str | None]):
         longest = max([len(l) for l, _v in self.items] + [len(x) for x in self.title_text.splitlines()] + [24])
         with VerticalScroll(id="act-menu-box") as box:
             box.styles.width = min(longest + 12, 120)
+            box.styles.max_width = "100%"
             if self.open_at:
-                box.styles.margin = (self.open_at[1], 0, 0, self.open_at[0])
+                box.styles.margin = (self.open_at[1], 0, 0,      # (never past the right edge)
+                                     max(0, min(self.open_at[0], self.app.size.width - min(longest + 12, 120))))
             if self.title_text:
                 yield Label(self.title_text, classes="act-heading")
             for lbl, val in self.items:

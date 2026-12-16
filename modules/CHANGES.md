@@ -5,6 +5,9 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **10** (not released yet) — all of a stack's compose files are used, also ones outside its folder; stacks sharing a folder
+  are safe from each other's delete and move; unnamed volumes are data; a volume is restored only from its own data, and
+  what was in it is kept; deleting stops when the copy or taking it down failed.
 - **9** (not released yet) — deleting a stack's folder never goes into a disk or share mounted inside it.
 - **8** (2026-12-15) — the Podman page works with podman-compose (it has no --project-directory:
   run from the stack's folder; its relative compose file names are read as full paths); a move whose steps failed is
@@ -33,8 +36,17 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
   daemon!), a rollback that stopped at its first error, and compose not noticing a `docker update`.
 - **2** — the version in backupmanager 2026.12.10.254.
 
+## Firewall (`firewall`)
+
+- **2** (not released yet) — the automatic undo of a change made over SSH puts the old rules back for real (ufw that was on,
+  iptables that had none), also after a restart, and says "back" only when that worked.
+
 ## Other add-ons
 
+- **Partitioning & Secure Wipe 5** (not released yet) — A USB drive over 2 TiB gets a partition table that can hold it.
+- **Sharing 4** (not released yet) — Folders with your keys in them (~/.ssh, ~/.config, your home folder) can't be shared anonymously, over NFS either.
+- **Recovery rehearsal 4** (not released yet) — Each app gets only its own database dump, and "Everything came back" is said only when every restore and check worked.
+- **Backrest importer 8** (not released yet) — Freshly imported plans can be converted to a normal job; "every 22 days" schedules keep running.
 docker, podman, vmlab, wireguard, firewall, sharing, backrestimport, disktools, remotehealth, uptime: **1** — the
 versions in backupmanager 2026.12.10.254.
 
@@ -79,6 +91,9 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **7** (not released yet) — 📥 Import works (it showed the private key on the screen as the error); "only these users" routing
+  comes up; a deploy never replaces the host's own config, nor sends a network it is on itself into the tunnel; a new tunnel
+  never overwrites a config that's there.
 - **6** (2026-12-15) — setting a host up again through its own tunnel no longer cuts it off: what was installed is
   still there to be asked for after the connection is lost.
 - **5** (2026-12-15) — when a deploy's connection is lost, the host is asked which key it installed;

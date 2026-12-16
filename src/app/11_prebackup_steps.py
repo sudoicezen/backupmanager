@@ -95,7 +95,7 @@
                 return "This job already copies that database before each backup."
             if v["type"] != "sqlite" and not v["container"]:
                 return "Pick the container."
-            return None if v["keep"].strip().isdigit() else "Keep: a number."
+            return None if v["keep"].strip().isdecimal() else "Keep: a number."
 
         def go(v: dict | None) -> None:
             if not v:
@@ -120,7 +120,7 @@
             self._result("🖥 Virtual machines", False, "virsh (libvirt) isn't installed here.")
             return
         rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
-        vms = [x for x in out.split() if x] if rc == 0 else []
+        vms = [x.strip() for x in out.splitlines() if x.strip()] if rc == 0 else []
         if not vms:
             self._result("🖥 Virtual machines", False, "No virtual machines found (qemu:///system) — or you can't ask "
                          "libvirt as yourself (the libvirt group).")
@@ -191,7 +191,7 @@
                 return "The MAC address looks like aa:bb:cc:dd:ee:ff."
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["host"].strip()):
                 return "The machine's name or IP."
-            if not (v["port"].strip().isdigit() and v["wait"].strip().isdigit()):
+            if not (v["port"].strip().isdecimal() and v["wait"].strip().isdecimal()):
                 return "Port and wait are numbers."
             return None
 
@@ -387,7 +387,7 @@
                 for i in range(len(picked)):
                     if not os.path.isabs(os.path.expanduser(v[f"dir{i}"].strip() or "x")):
                         return "Use full paths for the dump folders (📂 Browse picks one)."
-                return None if v["keep"].strip().isdigit() and int(v["keep"]) >= 1 else "Keep at least 1 dump."
+                return None if v["keep"].strip().isdecimal() and int(v["keep"]) >= 1 else "Keep at least 1 dump."
 
             def where(v: dict | None) -> None:
                 if not v:
@@ -448,7 +448,7 @@
             f = os.path.expanduser(v["folder"].strip()).rstrip("/")
             if not os.path.isabs(f):
                 return "Use a full path for the dump folder."
-            if not v["keep"].strip().isdigit() or int(v["keep"]) < 1:
+            if not v["keep"].strip().isdecimal() or int(v["keep"]) < 1:
                 return "Keep at least 1 dump."
             return None
 

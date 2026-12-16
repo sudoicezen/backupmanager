@@ -14,7 +14,8 @@ MARKER_WORDS = {"ok": "OK", "missing": "no marker yet", "lost": "LOST", "replace
 
 def _marker_loc(location: str) -> str:
     # Same as bash "${P%/}": one trailing slash removed, so both sides hash the same string.
-    return location[:-1] if location.endswith("/") else location
+    # ("nas:/" is an SSH server's top folder, "nas:" your home there: that slash stays)
+    return location[:-1] if location.endswith("/") and not location.endswith(":/") else location
 
 
 def marker_key(location: str) -> str:
@@ -550,7 +551,7 @@ def reset_bisync_baselines(state: dict, location: str, errors: list[str] | None 
                 r = subprocess.run(["sudo", "-n", "sh", "-c",
                                     'n=0; for f; do if [ -e "$f" ]; then rm -f -- "$f" && n=$((n+1)); fi; done; '
                                     'echo "$n"', "sh", *map(str, files)], capture_output=True, text=True)
-                if r.returncode == 0 and r.stdout.strip().isdigit():
+                if r.returncode == 0 and r.stdout.strip().isdecimal():
                     n += int(r.stdout.strip())
                 elif errors is not None:
                     errors.append(f"{j.get('label') or j['id']}: couldn't reset its two-way baseline (needs sudo) "
@@ -569,7 +570,8 @@ MARKER_INFO=""
 marker_field() { sed -n "s/^$1=//p" | head -n 1 | tr -d '\r[:space:]'; }
 marker_pin_file() { printf '%s/%s' "$MARKER_PIN_DIR" "$(printf '%s' "$1" | sha256sum | cut -c1-16)"; }
 check_marker() {
-    local P="${1%/}" PINF PIN="" TEXT="" MID MF PRESENT=0 ERR="" RC
+    local P="$1" PINF PIN="" TEXT="" MID MF PRESENT=0 ERR="" RC
+    [[ "$P" == *:/ ]] || P="${P%/}"
     PINF=$(marker_pin_file "$P")
     PIN=$(bm_pin_read "$PINF" | marker_field id)
     MARKER_INFO=""
@@ -580,7 +582,7 @@ check_marker() {
         if [[ $RC -eq 0 ]]; then PRESENT=1
         elif [[ $RC -eq 255 ]]; then MARKER_INFO="couldn't check its .sync marker (${P%%:*} didn't answer over SSH)"; return 4; fi
     elif [[ "$P" =~ ^[^/:]+: ]]; then
-        if [[ "$P" == *: ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
+        if [[ "$P" == *: || "$P" == *:/ ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
         ERR=$(mktemp 2>/dev/null || echo /dev/null)
         if TEXT=$(rclone cat "$MF" 2>"$ERR"); then PRESENT=1
         elif [[ "$ERR" != /dev/null ]] && ! grep -qiE "object not found|directory not found|file not found|doesn't exist|does not exist|no such file" "$ERR"; then
@@ -653,7 +655,7 @@ pin_marker() {
 id=$MID
 created=$NOW
 generation=1
-host=$(hostname)
+host=$(uname -n)
 location=$P"
         if [[ "$P" =~ ^[^/:@]+@[^/:]+:/ ]]; then
             printf '%s\n' "$TEXT" | ssh -o BatchMode=yes -o ConnectTimeout=15 "${P%%:*}" \
@@ -688,7 +690,7 @@ location=$P"
     fi
     local REC
     REC=$(printf 'id=%s\ncreated=%s\ngeneration=1\nhost=%s\nlocation=%s\npinned=%s\n' \
-        "$MID" "${CREATED:-$NOW}" "$(hostname)" "$P" "$NOW")
+        "$MID" "${CREATED:-$NOW}" "$(uname -n)" "$P" "$NOW")
     if [[ "$MARKER_PIN_ROOT" == 1 ]]; then   # root's own folder: root writes it (a temporary name first)
         mkdir -p -m 755 "$MARKER_PIN_DIR" 2>/dev/null && printf '%s\n' "$REC" > "$PINF.tmp.$$" && chmod 644 "$PINF.tmp.$$" &&
             mv -f "$PINF.tmp.$$" "$PINF"
@@ -721,8 +723,9 @@ def crumb_read(folder: str) -> dict | None:
 def fs_identity(path: str) -> dict:
     """Which disk / pool / subvolume a folder is on — these survive renames and remounts."""
     out: dict = {}
-    rc, line = _run_quiet(["findmnt", "-n", "-o", "SOURCE,TARGET,FSTYPE,UUID,LABEL", "-T", path], timeout=10)
-    f = line.split() if rc == 0 else []
+    rc, line = _run_quiet(["findmnt", "-rn", "-o", "SOURCE,TARGET,FSTYPE,UUID,LABEL", "-T", path], timeout=10)
+    line = (line.strip().splitlines() or [""])[-1]      # (the top one; -r: a space in a name is written \\x20)
+    f = [re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m.group(1), 16)), x) for x in line.split(" ")] if rc == 0 else []
     if len(f) >= 3:
         out.update({"device": f[0], "mount_point": f[1], "fstype": f[2]})
         if len(f) >= 4 and f[3] not in ("", "-"):
@@ -828,7 +831,7 @@ CRUMB_STATE="@@STATE@@"
 CRUMB_INFO=""
 crumb_write() {   # crumb_write ROLE PATH ID
     printf '{\n  "backupmanager_crumb": 1,\n  "id": "%s",\n  "role": "%s",\n  "path": "%s",\n  "host": "%s",\n  "jobs": ["%s"],\n  "created": "%s"\n}\n' \
-        "$3" "$1" "$2" "$(hostname)" "@@JOB@@" "$(date +%Y-%m-%dT%H:%M:%S)" > "$2/$CRUMB_NAME" 2>/dev/null \
+        "$3" "$1" "$2" "$(uname -n)" "@@JOB@@" "$(date +%Y-%m-%dT%H:%M:%S)" > "$2/$CRUMB_NAME" 2>/dev/null \
         && mkdir -p "$CRUMB_STATE" && : > "$CRUMB_STATE/$3.seen"
 }
 crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (CRUMB_INFO says why)
@@ -852,6 +855,23 @@ crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (
     return 0
 }
 """
+
+
+def crumbs_forget(kind: str, job: dict) -> None:
+    """A removed job's destinations: "there must be a breadcrumb here" is forgotten for places no other job uses — a new
+    job for the same folder (its old repository deleted) was refused at every run."""
+    try:
+        st = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return
+    used = {c.get("id") for k in ("restic_jobs", "backup_jobs", "syncs", "backrest_jobs") for j in st.get(k) or []
+            if isinstance(j, dict) and not (j.get("name") == job.get("name") and j.get("engine", "restic") == job.get("engine", "restic")
+                                            and k in ("restic_jobs", "backup_jobs"))
+            for c in j.get("crumbs") or [] if isinstance(c, dict)}
+    for c in job.get("crumbs") or []:
+        if c.get("role") == "destination" and c.get("id") and c["id"] not in used:
+            with contextlib.suppress(OSError):
+                (CRUMB_STATE_DIR / f"{c['id']}.seen").unlink(missing_ok=True)
 
 
 def crumb_scan_roots() -> list[str]:

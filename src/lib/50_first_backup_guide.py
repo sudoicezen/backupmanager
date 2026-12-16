@@ -71,8 +71,7 @@ def fb_repo(engine: str, dest: dict, host: str, name: str = "my-files") -> str:
         if engine == "borg":
             return f"ssh://{dest['user']}@{dest['host']}:{dest.get('port') or 22}{'/' if absolute else '/./'}{path}/{sub}"
         return f"{dest['remote']}:{'/' if absolute else ''}{path}/{sub}"   # (kopia / tar: an rclone SFTP remote)
-    path = (dest.get("path") or "backups").strip("/")
-    loc = f"{dest['remote']}:{path}/{sub}"
+    loc = f"{dest['remote']}:{remote_child(dest.get('path') or 'backups', sub)}"
     return f"rclone:{loc}" if engine == "restic" else loc
 
 
@@ -300,11 +299,16 @@ def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[st
             os.makedirs(dumps, mode=0o700, exist_ok=True)
             if not any(_inside(dumps, x) for x in sources):
                 sources.append(dumps)
+        idle = [x for x in res.get("stopped", []) if x.split(": ", 1)[0].rstrip("/") == sdir or
+                x.split(": ", 1)[0].startswith(sdir + "/") or any(_inside(x.split(": ", 1)[0], s) for s in sources)]
         live = sorted({m for d in dbs for m in d.get("live_data") or []})
         note = (f"{item['name']}: its compose folder ({sdir})" + (f", {len(sources) - 1 - (dumps in sources)} data "
                 f"folder(s) you ticked" if len(sources) > 1 + (dumps in sources) else "") +
                 (f", and its database(s) {', '.join(d['name'] for d in dbs)} dumped before every backup" if dbs else
                  "") + ".")
+        if idle:
+            note += (" ⚠️ A database of it isn't running now, so no dump of it is set up: " + "; ".join(idle[:3]) + ". Start the app, "
+                     "then do this step again. (Its files alone often don't restore.)")
         if info["vols"]:
             note += (f" ⚠️ It also keeps data in named volume(s) ({', '.join(info['vols'])}) — in a folder only root "
                      "may open, so the files there aren't in this backup" + (" (its database is: dumped)" if dbs else

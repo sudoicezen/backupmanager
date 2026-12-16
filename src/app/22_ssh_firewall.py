@@ -499,6 +499,8 @@
 
     def _scp_run(self, h: dict, direction: str, src: str, dst: str, o: dict, existed: bool = True) -> None:
         t = self._scp_target(h)
+        if not h.get("alias") and ":" in str(h.get("host") or ""):      # (an IPv6 address: in brackets, or scp takes its first part as the host)
+            t = (f"{h['user']}@" if h.get("user") else "") + f"[{str(h['host']).strip('[]')}]"
         args = ["scp"] + self._scp_mux() + self._scp_args(h) + ["-r", "-q"]
         if o.get("preserve"):
             args.append("-p")
@@ -506,8 +508,14 @@
             args.append("-C")
         if o.get("limit"):
             args += ["-l", str(int(float(o["limit"]) * 8192))]     # scp counts Kbit/s
-        rsrc = f"{t}:{src}" if direction == "down" else src
-        rdst = f"{t}:{dst}" if direction == "up" else dst
+        # (scp before OpenSSH 9 hands the remote name to a shell there: a space broke it, and a name like $(…) was run)
+        ver = re.search(r"OpenSSH_(\d+)\.(\d+)", subprocess.run(["ssh", "-V"], capture_output=True, text=True).stderr or "")
+        v = (int(ver.group(1)), int(ver.group(2))) if ver else (9, 0)
+        far = self._rq if v < (9, 0) else str
+        if (8, 7) <= v < (9, 0):      # (there both ways exist, and which is the default depends on the distribution: the old one, said)
+            args.insert(1, "-O")
+        rsrc = f"{t}:{far(src)}" if direction == "down" else src
+        rdst = f"{t}:{far(dst)}" if direction == "up" else dst
         args += [rsrc, rdst]
         name = os.path.basename(src.rstrip("/")) or src
         target = os.path.join(dst, name) if direction == "down" else f"{dst.rstrip('/')}/{name}"

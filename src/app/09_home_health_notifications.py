@@ -194,7 +194,7 @@
                         return "URLs start with https:// (or http://)."
                 if not v["url_ok"].strip():
                     return "Give at least the URL to call on success."
-            if not v["minutes"].strip().isdigit() or not 1 <= int(v["minutes"]) <= 1440:
+            if not v["minutes"].strip().isdecimal() or not 1 <= int(v["minutes"]) <= 1440:
                 return "Heartbeat: 1 to 1440 minutes."
             return None
 
@@ -247,8 +247,31 @@
                      f"Updated {n_sync - len(notes)} sync job(s) and {n_br} Backrest plan(s)." +
                      ("\n" + "\n".join(notes) if notes else ""))
 
+    def _notify_advanced(self, adv: dict) -> None:
+        """⚙️ Advanced…, from Notifications › Configure: the recommended choices are already set; each other one with what it
+        costs. Kept with the form: nothing is saved until you save that."""
+        def keep(v: dict | None) -> None:
+            if v:
+                adv.update(warn_repeat=v["warn_repeat"], off_overdue=v["off_overdue"] == "yes", space_repeat=v["space_repeat"])
+                self.set_status("⚙️ Advanced: changed here — saved with the form.")
+        self.push_screen(FormModal("⚙️ Advanced — how often you're told", [
+            {"kind": "select", "id": "warn_repeat", "label": "A warning that keeps coming back (a sync's drive isn't plugged in, "
+             "old snapshots can't be removed…):", "options": WARN_REPEATS,
+             "value": adv.get("warn_repeat") if adv.get("warn_repeat") in {v for _l, v in WARN_REPEATS} else "daily"},
+            {"kind": "note", "value": "[dim]At every run: an hourly job can send 24 a day. Once: you could forget that it's still "
+                                      "there. Failures aren't warnings: each job has its own 'When it keeps failing'.[/dim]"},
+            {"kind": "select", "id": "off_overdue", "label": "A job whose alerts are 'Off' stops running altogether:",
+             "options": [("Tell me all the same (recommended)", "yes"), ("Say nothing at all", "no")],
+             "value": "yes" if adv.get("off_overdue", True) else "no"},
+            {"kind": "note", "value": "[dim]Nothing at all: if its timer or script goes, nobody tells you that it isn't backed up "
+                                      "any more.[/dim]"},
+            {"kind": "select", "id": "space_repeat", "label": "A disk that's nearly full, or fills up soon:",
+             "options": SPACE_REPEATS, "value": "daily" if adv.get("space_repeat") == "daily" else "worse"},
+        ], "Keep These", "primary"), keep)
+
     def _notify_config(self) -> None:
         cfg, sec = notify_cfg(self.state), notify_secrets()
+        adv = {x: cfg.get(x) for x in ("warn_repeat", "off_overdue", "space_repeat")}
         days = [("Monday", "Mon"), ("Tuesday", "Tue"), ("Wednesday", "Wed"), ("Thursday", "Thu"), ("Friday", "Fri"),
                 ("Saturday", "Sat"), ("Sunday", "Sun")]
         fields = [
@@ -323,6 +346,10 @@
             {"kind": "select", "id": "digest_day", "label": "Summary day:", "value": cfg["digest_day"], "options": days},
             {"kind": "checkbox", "id": "monthly", "value": bool(cfg.get("monthly")),
              "label": "Monthly report on the 1st (runs, failures, sizes, drills per job)"},
+            {"kind": "note", "value": "[dim]How often a warning repeats, what 'Off' means for a job, and when a disk that's getting "
+                                      "full is said: ⚙️ Advanced… at the bottom.[/dim]"},
+            {"kind": "button", "id": "adv", "label": "⚙️ Advanced…", "footer": True,
+             "on_press": lambda m: self._notify_advanced(adv)},
         ]
 
         def validate(v: dict) -> str | None:
@@ -332,7 +359,7 @@
             for k in ("ntfy_url", "gotify_url"):
                 if v[k].strip() and not v[k].strip().startswith(("https://", "http://")):
                     return f"{k.split('_')[0]} URL must start with https:// or http://"
-            if not v["smtp_port"].strip().isdigit() or not v["stale_days"].strip().isdigit():
+            if not v["smtp_port"].strip().isdecimal() or not v["stale_days"].strip().isdecimal():
                 return "Port and days must be numbers."
             if not re.match(r"^\d+(\.\d+)?$", v.get("anomaly_factor", "5").strip()) or float(v["anomaly_factor"]) < 2:
                 return "'Far more' is a number, at least 2."
@@ -357,11 +384,12 @@
                        discord_levels=[x for x in DISCORD_LEVELS if v.get(f"dl_{x}")],
                        anomaly_alerts=bool(v.get("anomaly_alerts")),
                        anomaly_factor=float(v.get("anomaly_factor") or 5),
-                       channels=discord_channels(self.state), default_channel=v.get("default_channel", ""))
+                       channels=discord_channels(self.state), default_channel=v.get("default_channel", ""), **adv)
             self.state["notify"] = {**(self.state.get("notify") or {}), **new}
             _remember_state(self.state)
             write_default_channel_file(self.state)     # jobs on 'the default' read it: no script rewrite needed
             write_discord_levels(new["discord_levels"])
+            write_warn_repeat(str(new.get("warn_repeat") or "daily"))
             sec2 = dict(sec)
             for k in ("ntfy_token", "gotify_token", "smtp_pass"):
                 if v[k]:
@@ -574,10 +602,33 @@
         self.set_status("🧪 Sending a test everywhere alerts go…")
 
         def work_() -> None:
-            errs = send_notifications(self.state, f"🧪 Test from backupmanager on {socket.gethostname()}",
-                                      "If you can read this, notifications work.", ok=True, source="Test")
-            self.call_from_thread(self._show_text, "🧪 Test notifications",
-                                  "Sent to every configured webhook and service." if not errs else "Problems:\n" + "\n".join(errs))
+            # (every webhook by its name, and what isn't complete: "Sent to every configured webhook and service" was also said when
+            # nothing was set up)
+            lines, sent = [], 0
+            title = f"🧪 Test from backupmanager on {socket.gethostname()}"
+            chans = discord_channels(self.state)
+            for c in chans:
+                rep: dict = {}
+                errs = send_notifications(self.state, title, f"If you can read this, the Discord webhook '{c}' works.", ok=True,
+                                          source="Test", webhook=channel_url(c), extras=False, report=rep)
+                sent += rep.get("sent", 0)
+                lines.append(f"{'✅' if rep.get('sent') and not errs else '❌'} Discord '{c}'" + (": " + "; ".join(errs) if errs else
+                             "" if rep.get("sent") else ": it has no address"))
+            rep = {}
+            errs = send_notifications(self.state, title, "If you can read this, notifications work.", ok=True, source="Test", discord=False,
+                                      report=rep)
+            sent += rep.get("sent", 0)
+            if rep.get("sent"):
+                lines.append(f"✅ {rep['sent']} other service(s): check that each of them got it")
+            lines += ["❌ " + e for e in errs]
+            cfg, sec = notify_cfg(self.state), notify_secrets()
+            if bool(cfg.get("email_to")) != bool(cfg.get("smtp_host")):
+                lines.append("⚠️ Email isn't complete: it needs both the address to send to and the mail server. Nothing was sent by email.")
+            if bool(cfg.get("gotify_url")) != bool(sec.get("gotify_token")):
+                lines.append("⚠️ Gotify isn't complete: it needs both its address and an app token. Nothing was sent there.")
+            if not sent and not lines:
+                lines.append("⚠️ Nothing is set up yet, so no alert can reach you. Add a Discord webhook, ntfy, email… on this page.")
+            self.call_from_thread(self._show_text, "🧪 Test notifications", "\n".join(lines))
 
         self.run_worker(work_, thread=True, group="notify")
 

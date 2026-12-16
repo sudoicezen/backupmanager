@@ -52,6 +52,28 @@ def ssh_loc_run(spec: str, command: str, input_text: str | None = None, timeout:
         return 127, "", str(e)
 
 
+def put_in_place(items: list, new, same) -> None:
+    """Replace the item `same` finds (any others it finds go), or add it at the end."""
+    at = next((i for i, x in enumerate(items) if same(x)), None)
+    items[:] = [x for i, x in enumerate(items) if i == at or not same(x)]
+    if at is None:
+        items.append(new)
+    else:
+        items[at] = new
+
+
+def remote_path(path: str) -> str:
+    """A folder on a remote as typed, only tidied. A leading / stays: on an SSH server nas:/srv/photos and nas:srv/photos are two
+    folders (the second one is in your home folder there). It was dropped, and an edited sync went to the other one."""
+    path = (path or "").strip()
+    return ("/" if path.startswith("/") else "") + path.strip("/")
+
+
+def remote_child(folder: str, name: str) -> str:
+    folder = remote_path(folder)
+    return f"{folder.rstrip('/')}/{name}" if folder else name
+
+
 def join_location(base: str, rel: str) -> str:
     rel = rel.strip("/")
     if not rel:
@@ -129,12 +151,16 @@ def backup_logs_dir(engine: str) -> Path:
     return SCRIPTS_DIR / "logs" / f"{engine}-backup"
 
 
-def get_unit_timer_status(unit_base: str) -> dict:
+def get_unit_timer_status(unit_base: str, states: dict | None = None) -> dict:
     timer_name = f"{unit_base}.timer"
     service_name = f"{unit_base}.service"
-    _, timer_active = run_systemctl_user("is-active", timer_name)
-    _, timer_enabled = run_systemctl_user("is-enabled", timer_name)
-    _, svc_active = run_systemctl_user("is-active", service_name)
+    if states and timer_name in states and service_name in states:
+        timer_active, svc_active = states[timer_name].get("ActiveState", ""), states[service_name].get("ActiveState", "")
+        timer_enabled = states[timer_name].get("UnitFileState", "")
+    else:
+        _, timer_active = run_systemctl_user("is-active", timer_name)
+        _, timer_enabled = run_systemctl_user("is-enabled", timer_name)
+        _, svc_active = run_systemctl_user("is-active", service_name)
     return {
         "installed": (SYSTEMD_USER_DIR / timer_name).exists(),
         "timer_name": timer_name,
@@ -178,7 +204,7 @@ StandardError=journal
 Description=Schedule for {description}
 
 [Timer]
-OnCalendar={schedule}
+OnCalendar={oncal_days_out(schedule)}
 Persistent=true
 RandomizedDelaySec=2m
 
@@ -241,6 +267,36 @@ def parse_source_lines(text: str) -> list[str]:
         if p not in out:
             out.append(p)
     return out
+
+
+CLONEZILLA_CACHE = "/var/cache/backupmanager-clonezilla"
+# After Clonezilla wrote to a cloud remote: rclone uploads in the background, and unmounting ends it — the image never arrived,
+# and "✅" was said. Its cache marks every file not uploaded yet ("Dirty"): wait until none is left.
+CLONEZILLA_UPLOAD_BASH = r"""
+bm_left() { sudo grep -rlsE '"Dirty": *true' "$CACHE/vfsMeta/${RNAME:-}" 2>/dev/null | wc -l; }      # (this remote's only)
+STOP=''; OFF=''; trap 'STOP=1' INT
+N=$(bm_left)
+[ "$N" -gt 0 ] && echo && echo ">>> Uploading the image: this can take hours. (Ctrl+C: stop waiting, and leave it uploading.)"
+while [ "$N" -gt 0 ] && [ -z "$STOP" ]; do
+    findmnt -rn /home/partimag >/dev/null || { echo "!!! The upload stopped: the remote isn't mounted any more."; OFF=1; break; }
+    printf '\r    %s file(s) left…   ' "$N"; sleep 5; N=$(bm_left)
+done
+trap - INT
+if [ "$N" -gt 0 ]; then
+    echo; echo "!!! $N file(s) are NOT uploaded yet. They are safe in $CACHE."
+    if [ -n "$OFF" ]; then echo "    Start Clonezilla here again with the same remote: the upload goes on from there."
+    else echo "    /home/partimag stays mounted, so the upload goes on. When it's done: sudo umount /home/partimag"; fi
+    trap - EXIT     # (the running mount still needs its settings)
+    exit 75
+fi
+echo; echo ">>> Everything is uploaded."
+# (a login refreshed meanwhile: back into your own settings, unless those changed too)
+if ! sudo cmp -s "$RC_DIR/before" "$RC_DIR/rclone.conf" && sudo cmp -s "$RC_DIR/before" "$CONF"; then
+    REALCONF=$(readlink -f -- "$CONF")      # (beside it, then swapped: emptied first, a full disk took every login)
+    ( umask 077; sudo cat "$RC_DIR/rclone.conf" > "$REALCONF.bm-new" ) && cmp -s <(sudo cat "$RC_DIR/rclone.conf") "$REALCONF.bm-new" && \
+        mv -f -- "$REALCONF.bm-new" "$REALCONF" || rm -f -- "$REALCONF.bm-new"
+fi
+"""
 
 
 def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], str, list[str]]:
@@ -339,17 +395,20 @@ opened_before() {{
     notify_discord "🛑 {engine_label} repository gone" 15158332 "$TARGET_NAME opened at an earlier run and now holds no repository - nothing was backed up there, and no new one was made. Is its disk mounted (on the server too)? If you removed it on purpose: rm '$(opened_note)'"
     return 0
 }}
+BM_MODE="${{1:-}}"     # (--list, --restore, --test, --prune-only: not a backup run)
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
-        [[ -n "$M" ]] && log_line "Left out (a network / cloud mount, not this computer's files): $M" >&2 &&
-            printf '%s\\n' "$M"
+        [[ -n "$M" ]] || continue
+        # (only in a backup: listing or testing archives made a log of its own with it, which counted as the job's newest run)
+        [[ "${{BM_MODE:-}}" == --* ]] || log_line "Left out (a network / cloud mount, not this computer's files): $M" >&2
+        printf '%s\\n' "$M"
     done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
 }}
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | tail -c 6000 | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi
@@ -367,7 +426,7 @@ notify_discord() {{
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
     local SAFE_TGT=$(json_escape "$TARGET_DISPLAY")
-    local HOST=$(hostname)
+    local HOST=$(uname -n)
     local PAYLOAD
     PAYLOAD=$(cat <<EOF
 {{
@@ -425,36 +484,7 @@ bm_log_tidy "$LOG_DIR" "check-{unit_base}-{LOG_DATE_GLOB}.log" 400   # (its chec
 bm_log_tidy "$LOG_DIR" "drill-{unit_base}-{LOG_DATE_GLOB}.log" 400
 
 {marker_check_bash()}
-require_source() {{
-    # Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
-    local S
-    for S in "${{SOURCE_DIRS[@]}}"; do
-        if [[ ! -d "$S" ]]; then
-            log_line "ERROR: Source directory $S does not exist."
-            notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "Source directory $S does not exist."
-            exit 1
-        fi
-        if [[ -L "${{S%/}}" ]]; then   # (a link is saved as a link: the backup would be empty, and marked ✅)
-            log_line "ERROR: $S is a link (to $(readlink -f -- "$S")) - a backup of it would hold only the link, not the files. Edit the job: use the folder it points to."
-            notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)."
-            exit 1
-        fi
-        if ! check_marker "$S"; then
-            log_line "ABORTED: $S: $MARKER_INFO"
-            notify_discord "🛑 {engine_label} Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
-            exit 1
-        fi
-    done
-    local k
-    for (( k = 0; k < ${{#SOURCE_DIRS[@]}}; k++ )); do
-        if ! crumb_guard source "${{SOURCE_DIRS[$k]}}" "${{CRUMB_SRC_IDS[$k]:-}}"; then
-            log_line "ABORTED: nothing backed up — $CRUMB_INFO"
-            notify_discord "🛑 {engine_label} Backup Aborted (source missing?)" 15105570 "$CRUMB_INFO"
-            exit 1
-        fi
-    done
-}}
-
+{SOURCES_BASH}
 restore_args_or_die() {{
     if [[ -z "$1" || -z "$2" ]]; then
         echo "usage: $0 --restore ID TARGET_DIR"
@@ -500,6 +530,7 @@ case "$1" in
         exit $?
         ;;
     --prune-only)
+        [[ "{label}" != Kopia ]] && bm_prune_refused "$JOB_SLUG" && exit 1
         RC_ALL=0
         for (( i = 0; i < N_REPOS; i++ )); do
             use_repo "$i"
@@ -513,6 +544,13 @@ case "$1" in
                 RC_ALL=1
                 continue
             fi
+            # (as the nightly run asks: by date, the good ones would go and the wrong one stay)
+            ODD=$(clock_odd)
+            if [[ -n "$ODD" ]]; then
+                log_line "NOT thinned: ${{ODD%% *}} on $TARGET_NAME is dated ${{ODD#* }}, later than now ($(date '+%Y-%m-%d %H:%M')) - check this computer's clock; if it's right, delete just that one first"
+                RC_ALL=1
+                continue
+            fi
             log_line "Running manual prune for '$JOB_SLUG' on $TARGET_NAME..."
             prune_current || RC_ALL=1
         done
@@ -520,13 +558,12 @@ case "$1" in
         ;;
 esac
 
-require_source
+bm_sources {label} "$JOB_SLUG"
 
 {pre_hook_bash(str(HOOKS_DIR) + '/$(basename "$0" .sh).pre.sh')}
 OK_REPOS=()
 FAILED_REPOS=()
 NOTES=""
-{src_empty_bash()}
 for (( i = 0; i < N_REPOS; i++ )); do
     use_repo "$i"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
@@ -556,11 +593,17 @@ for (( i = 0; i < N_REPOS; i++ )); do
         NOTES+=$'\n'"⚠️ $TARGET_NAME: $UNREAD"
     # (the expected size — Borg says how many files it read; once per run, from the first destination)
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'Number of files: [0-9]+' | tail -n 1 | grep -oE '[0-9]+')
+    (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
-    if [[ "$SRC_EMPTY" == 1 ]]; then
+    if (( ${{#SRC_SKIPPED[@]}} )) && [[ "{label}" != Kopia ]]; then    # (Kopia keeps a history of its own for each folder)
+        log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old {kind_word} hold their last good copies."
+    elif [[ "$SRC_EMPTY" == 1 ]]; then
         log_line "WARNING: the source has no files left (only its .sync marker) - old {kind_word} on $TARGET_NAME were kept, not thinned"
         NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old {kind_word} were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
+    elif ODD=$(clock_odd) && [[ -n "$ODD" ]]; then
+        log_line "WARNING: ${{ODD%% *}} on $TARGET_NAME is dated ${{ODD#* }}, later than now - old {kind_word} were kept, not thinned"
+        NOTES+=$'\n'"🕰 $TARGET_NAME: a backup there (${{ODD%% *}}) is dated ${{ODD#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that one was made: delete just that one, or leave it - cleaning up starts again once that date has passed."
     elif OTHERS=$(others_here) && [[ -n "$OTHERS" ]]; then
         # (another computer keeps {kind_word} under the same names here — two computers with a job called "home"
         # on one NAS: each one's retention deleted the other's)
@@ -606,10 +649,16 @@ if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a war
     BM_GATE_DONE=1 notify_discord "⚠️ {label} Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
     exit 0
 fi
-if [[ -n "$NOTES" ]] && grep -qE '⚠️|📄|warning|changed while|couldn.t be read' <<<"$NOTES"; then
+if [[ -n "$NOTES" ]] && grep -qE '⚠️|🕰|📄|warning|changed while|couldn.t be read' <<<"$NOTES"; then
     # (made, but not all of it: its own ⚠️ — never inside a ✅ that may be switched off)
     log_line "Completed {label} backup '$JOB_SLUG' with warnings: $SUMMARY"
     BM_GATE_DONE=1 notify_discord "⚠️ {label} Backup Completed with Warnings" 15105570 "$SUMMARY"
+    exit 0
+fi
+if (( ${{#SRC_SKIPPED[@]}} )); then     # (said when it began, and weekly — here it's a run that did what it could)
+    SUMMARY+=$'\\n'"📂 skipped for now: $(printf '%s, ' "${{SRC_SKIPPED[@]}}" | sed 's/, $//')"
+    log_line "Completed {label} backup '$JOB_SLUG' with warnings: $SUMMARY"
+    notify_discord "✅ {label} Backup Completed (${{#SRC_SKIPPED[@]}} folder(s) skipped)" 3066993 "$SUMMARY"
     exit 0
 fi
 log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
@@ -737,6 +786,7 @@ prune_current() {{
 }}
 
 BORG_GLOB_SUFFIX='-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'   # (exactly what retention prunes)
+clock_odd() {{ borg list --lock-wait 600 --json --last 1 --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" "$BORG_REPO" 2>/dev/null | bm_clock_odd; }}
 others_here() {{   # the other computers whose archives carry this job's names (borg records each archive's host)
     local H ME OUT OWN; ME=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null); ME=${{ME%%.*}}
     # (names this computer had before — renamed, reinstalled: marked as its own, see others_fix)
@@ -885,6 +935,13 @@ backup_current() {{
     # empty snapshot would push the good ones out — so this run keeps every one; the next normal run sets it back)
     local KL={1 if any(int(job.get(k, d) or 0) for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0))) else 999999}   # (every keep number 0: no rule, so all are kept)
     [[ "$SRC_EMPTY" == 1 ]] && KL=999999
+    # (one dated later than now — the clock was, or is, wrong: every one is kept until that's past)
+    for S in "${{SOURCE_DIRS[@]}}"; do
+        M=$(kopia snapshot list --json "$S" 2>/dev/null | bm_clock_odd); [[ -n "$M" ]] || continue
+        KL=999999
+        log_line "WARNING: a snapshot of $S on $TARGET_NAME is dated ${{M#* }}, later than now - old snapshots are kept, not thinned"
+        NOTES+=$'\n'"🕰 $TARGET_NAME: a snapshot of $S (${{M%% *}}) is dated ${{M#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that one was made: delete just that one (kopia snapshot delete ${{M%% *}} --delete), or leave it - cleaning up starts again once that date has passed."
+    done
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
         kopia policy set "$S" --keep-latest "$KL" --keep-hourly 0 \\
             --keep-daily {_kopia_keep(job.get('keep_daily', 7))} --keep-weekly {_kopia_keep(job.get('keep_weekly', 4))} \\
@@ -928,6 +985,7 @@ backup_current() {{
     return $KRC
 }}
 
+clock_odd() {{ :; }}     # (kopia thins as it makes a snapshot: looked at before, in backup_current)
 others_here() {{ :; }}   # (kopia keeps each computer's snapshots apart by itself: user@host)
 others_fix() {{ :; }}
 prune_current() {{
@@ -1130,6 +1188,7 @@ prune_current() {{
     fi
     return $BAD
 }}
+clock_odd() {{ :; }}     # (tar: by the order they were made, never by date)
 others_here() {{ :; }}   # (tar: retention only ever removes what THIS computer made — see made_list)
 others_fix() {{ :; }}
 made_list() {{   # this computer's own list of the archives it made in this destination (tar names don't say who)
@@ -1161,7 +1220,7 @@ while IFS= read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); d
 OWNX=()
 while IFS= read -r M; do
     [[ -n "$M" ]] || continue
-    log_line "Left out (this job's own archives): $M"
+    [[ "${{BM_MODE:-}}" == --* ]] || log_line "Left out (this job's own archives): $M" >&2
     R="${{M#"$TAR_BASE"}}"; R=$(bm_literal "${{R#/}}")
     for P in "${{PREFIXES[@]}}"; do OWNX+=(--exclude="$R/$(bm_literal "$P")-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.t*"); done
 done < <(bm_dests_inside "${{SOURCE_DIRS[@]}}")
@@ -1175,9 +1234,19 @@ STAMP=$(date +%Y-%m-%d_%H-%M-%S)
 bm_flush() {{ sync -- "$1" 2>/dev/null || sync; }}   # (a file to disk; old coreutils: everything)
 backup_current() {{
     local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
+    local -a KEPT=(); local X
+    for X in "${{TAR_ARGS[@]}}"; do
+        for R in "${{SRC_SKIPPED[@]}}"; do R="${{R%/}}"; [[ "$X" == "--add-file=${{R#/}}" ]] && continue 2; done
+        KEPT+=("$X")
+    done
+    TAR_ARGS=("${{KEPT[@]}}")
     umask 077   # (archives hold copies of private files — ~/.ssh, .env: readable by you only, like restic's and borg's)
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
+    # (two runs within one second: never over the archive the first one made)
+    while ! is_remote && [[ -e "$TARGET" ]]; do
+        sleep 1; NAME="$PREFIX-$(date +%Y-%m-%d_%H-%M-%S)$EXT"; TARGET=$(dest_path "$NAME")
+    done
     # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
     # (only the one THIS computer left: another computer with a job of this name may be writing its own right now —
     # it was deleted under it, and that backup failed. Its name is noted before it's written)
@@ -1200,13 +1269,14 @@ backup_current() {{
         log_line "Copying failed — making the archive for $DEST from the folders instead."
     fi
     TAR_ERR=$(mktemp)
+    # (tar's messages in English, its file names as they are: what it left out is read from those words — in German every run was "✅")
     if is_remote; then
-        tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        LANGUAGE= LC_ALL=C.UTF-8 tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | $COMPRESS_CMD | encrypt_stream | rclone rcat --timeout=30m "$TARGET.partial" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
         # (the writing side's errors — a read-only or full disk — in the run's log: the reason shown, not a bare "failed")
-        tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        LANGUAGE= LC_ALL=C.UTF-8 tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | {{ $COMPRESS_CMD; }} 2>>"$RUN_LOG" | {{ encrypt_stream > "$TARGET.partial"; }} 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     fi
@@ -1374,8 +1444,8 @@ def read_password_file(path: str) -> str | None:
 
 def _probe_run(cmd: list[str], env: dict, data: bytes | None = None) -> tuple[int, str]:
     try:
-        res = subprocess.run(
-            cmd, env=env, input=data, stdin=None if data is not None else subprocess.DEVNULL,
+        res = subprocess.run(      # (in English: "bad session key" is looked for in its answer)
+            cmd, env={**env, "LC_ALL": "C", "LANGUAGE": ""}, input=data, stdin=None if data is not None else subprocess.DEVNULL,
             capture_output=True, timeout=PROBE_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
@@ -1414,6 +1484,12 @@ def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool =
         low = out.lower()
         if rc == 0:
             return "ok", ""
+        # (restic asks "Is there a repository…" after every failure: a server that's off isn't "nothing there" — the job
+        # was saved as a new one, with a made-up password)
+        if rc != 10 and re.search(r"dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|"
+                                  r"context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|"
+                                  r"could not resolve|connection closed|kex_exchange|host key verification failed|not found in known_hosts|unexpected eof|unable to start the sftp", low):
+            return "error", next((ln.strip()[:200] for ln in out.splitlines() if ln.strip()), "unknown error")
         if rc == 10 or "does not exist" in low or "is there a repository" in low:
             return "missing", ""
         if rc == 12 or "wrong password" in low or "no key found" in low:

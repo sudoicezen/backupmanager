@@ -114,7 +114,7 @@ if __name__ == "__main__":
             sys.exit(watch_module_missing(load_state(), "the status web page", outbox=False))
         sys.exit(run_status_web())
     for _flag, _fn in (("--dr-stage", "dr_stage"), ("--dr-unstage", "dr_unstage"), ("--dr-report", "run_dr_report"),
-                       ("--dr-auto", "run_dr_auto"), ("--dr-gateway", "run_dr_gateway")):
+                       ("--dr-auto", "run_dr_auto"), ("--dr-gateway", "run_dr_gateway"), ("--dr-cleanup", "run_dr_cleanup")):
         if _flag in sys.argv[1:]:
             if "vmlab" not in NS_LOADED:
                 print(f"❌ {_flag} needs the {MODULE_INDEX['vmlab']['title']} module: turn on 🧩 Plugins › "
@@ -126,7 +126,7 @@ if __name__ == "__main__":
     if "--ai-explain-monitor" in sys.argv[1:]:   # (retired in .241: an older version's monitor may still call it)
         sys.exit(0)
     if "--deliver-outbox" in sys.argv[1:]:   # the outbox service (runs as you): send on what root's jobs reported
-        deliver_outbox(load_state())
+        deliver_outbox(load_state(), budget=240)
         sys.exit(0)
     if "--health-alerts" in sys.argv[1:]:
         sys.exit(run_health_alerts())
@@ -149,7 +149,7 @@ if __name__ == "__main__":
             _hook = None
             if os.environ.get("BM_DISCORD") == "1":   # (sent here: the message types ticked for Discord apply)
                 _lv = notify_cfg(_st).get("discord_levels")
-                _kind = _color_level(int(_a[1]) if _a[1].isdigit() else 15158332)
+                _kind = _color_level(int(_a[1]) if _a[1].isdecimal() else 15158332)
                 _hook = default_webhook(_st) if (_kind in (["error", "warning", "success"] if _lv is None else _lv)
                                                  or os.environ.get("BM_FORCE") == "1") else ""
             send_notifications(_st, _a[0], _a[2], ok=_ok, discord=os.environ.get("BM_DISCORD") == "1",

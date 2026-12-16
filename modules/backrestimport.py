@@ -74,6 +74,9 @@ def schedule_hours(cal: str) -> int | None:
     m = re.fullmatch(r"\*-\*-01/(\d+) 02:00:00", cal or "")
     if m:
         return 24 * int(m.group(1))
+    m = re.fullmatch(r"\*-\*-(\d\d(?:,\d\d)+) 02:00:00", cal or "")
+    if m:       # (the days written out: how far apart they are on average)
+        return 730 // len(m.group(1).split(","))
     m = re.fullmatch(r"\*-\*-\* 00/(\d+):00:00", cal or "")
     return int(m.group(1)) if m else None
 
@@ -98,17 +101,19 @@ def backrest_schedule(plan: dict) -> tuple[str, str]:
         n = _int_or(sch.get("maxFrequencyDays"))
         if n == 1:
             cal, note = "daily", "every day"
-        elif n <= 31:
-            cal, note = f"*-*-01/{n} 02:00:00", f"every {n} days (counted from each month's 1st)"
+        elif n < 28:
+            cal, note = oncal_days_out(f"*-*-01/{n} 02:00:00"), f"every {n} days (counted from each month's 1st)"
+        elif n <= 31:      # ("1/30" is the 31st AND the 1st: twice in a row, then nothing for a month)
+            cal, note = "monthly", f"every {n} days in Backrest — monthly here"
         else:
             cal, note = "monthly", f"every {n} days in Backrest — monthly here (more often: keeps more, never less)"
     elif _int_or(sch.get("maxFrequencyHours")) > 0:
         n = _int_or(sch.get("maxFrequencyHours"))
         if n <= 23:
             cal, note = f"*-*-* 00/{n}:00:00", f"every {n} hour(s)"
-        elif n % 24 == 0 and n // 24 <= 31:
+        elif n % 24 == 0 and n // 24 < 28:
             d = n // 24
-            cal, note = ("daily" if d == 1 else f"*-*-01/{d} 02:00:00"), f"every {n} hours (every {d} day(s))"
+            cal, note = ("daily" if d == 1 else oncal_days_out(f"*-*-01/{d} 02:00:00")), f"every {n} hours (every {d} day(s))"
         else:
             cal, note = "daily", f"every {n} hours in Backrest — daily here (more often: keeps more, never less)"
     elif sch.get("clock") == "CLOCK_LAST_RUN_TIME":
@@ -382,9 +387,10 @@ def br_convert_blockers(job: dict, state: dict) -> list[str]:
         if d.get("iexcludes"):
             out.append(f"{d['plan_id']}: case-insensitive excludes ({', '.join(d['iexcludes'][:3])}) - a normal job "
                        "doesn't have them yet. Turn them into normal excludes in ✏️ Edit first.")
-        if br_split_flags(d.get("flags")) or br_split_flags(d.get("repo_flags")):
-            out.append(f"{d['plan_id']}: Backrest's own restic options "
-                       f"({' '.join(br_split_flags(d.get('flags')) + br_split_flags(d.get('repo_flags')))[:80]}) - a "
+        # (--exclude-caches: every import gets it, and a normal job always has it itself)
+        own = [x for x in br_split_flags(d.get("flags")) + br_split_flags(d.get("repo_flags")) if x != "--exclude-caches"]
+        if own:
+            out.append(f"{d['plan_id']}: Backrest's own restic options ({' '.join(own)[:80]}) - a "
                        "normal job doesn't carry them. Keep it as a plan.")
         uri = str(d.get("uri") or "")
         if uri.startswith("rclone:") and shutil.which("rclone"):

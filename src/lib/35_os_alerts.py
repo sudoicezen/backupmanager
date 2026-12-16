@@ -15,8 +15,18 @@ CHECK_UNITS=@@UNITS@@
 DISK_PCT=@@DISK@@
 CHECK_ZFS=@@ZFS@@
 IGNORE_RE="@@IGNORE@@"
-HOST=$(hostname)
+HOST=$(uname -n)
 mkdir -p "$STATE_DIR"
+REAL_STATE="$STATE_DIR"
+if [[ "${1:-}" != "--dry-run" ]]; then
+    # (what was seen counts only once it was said: worked out on a copy, put in place when at least one service took it. A
+    # pool that broke while the internet was away was never reported)
+    STATE_DIR=$(mktemp -d "$REAL_STATE/.new-XXXXXX") || exit 1
+    trap 'rm -rf -- "$STATE_DIR"' EXIT
+    find "$REAL_STATE" -maxdepth 1 -type f -exec cp -a -- {} "$STATE_DIR"/ \; 2>/dev/null
+    find "$REAL_STATE" -maxdepth 1 -name '.new-*' -type d -mmin +120 -exec rm -rf -- {} + 2>/dev/null
+fi
+said() { find "$STATE_DIR" -maxdepth 1 -type f -exec cp -a -- {} "$REAL_STATE"/ \; ; [[ -e "$STATE_DIR/zfs.sig" ]] || rm -f "$REAL_STATE/zfs.sig"; }
 if [[ "${1:-}" == "--dry-run" ]]; then
     # a preview works on a copy of what's been seen: it must never use up what the timer will report
     PREVIEW=$(mktemp -d)
@@ -58,12 +68,13 @@ if [[ "$CHECK_UNITS" == 1 ]]; then
 fi
 
 if [[ "$DISK_PCT" -gt 0 ]]; then
-    FULL=$(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk -v t="$DISK_PCT" \
-        'NR>1 { gsub("%","",$5); if ($5+0 >= t) print $6 " is " $5 "% full" }')
+    # (its own columns: a share with a space in its name moved them; a share that's gone never holds this up)
+    FULL=$(timeout 60 df --output=pcent,target -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk -v t="$DISK_PCT" \
+        'NR>1 { p=$1; sub("%","",p); sub(/^ *[^ ]+ /,""); if (p+0 >= t) print $0 " is " p "% full" }')
     TODAY=$(date +%F)
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
-        KEY=$(echo "$line" | md5sum | cut -c1-12)
+        KEY=$(echo "${line% is *}" | md5sum | cut -c1-12)
         if [[ "$(cat "$STATE_DIR/disk-$KEY" 2>/dev/null)" != "$TODAY" ]]; then   # once a day per disk
             add "**Disk almost full:** $line"
             echo "$TODAY" > "$STATE_DIR/disk-$KEY"
@@ -92,14 +103,19 @@ if [[ "$1" == "--dry-run" ]]; then
     printf '%s\n' "${MSG[@]:-Nothing to report.}"
     exit 0
 fi
-[[ ${#MSG[@]} -eq 0 ]] && exit 0
+[[ ${#MSG[@]} -eq 0 ]] && { said; exit 0; }
+GOT=0
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
-    PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-    curl -fsS --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
+    PAYLOAD=$(python3 -I -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
+    curl -fsS --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null && GOT=1
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
 @@EXTRAS@@@@ALERT@@
+[[ "${BM_AR:-}" == 0 || ( -z "$WEBHOOK" && "${BM_AR:-}" == 5 ) ]] && GOT=1
+[[ "$1" == "--test" ]] && { (( GOT )); exit; }
+(( GOT )) && { said; exit 0; }
+echo "Nobody could be told (no service took it) - tried again at the next check"
 exit 0
 """
 
@@ -273,7 +289,7 @@ def alert_choice_label(state: dict, job: dict) -> str:
 def alert_options(state: dict) -> list[tuple[str, str]]:
     d = default_channel(state)
     return ([(f"Use the universal webhook ({repr(d) if d else 'none set up yet'})", ""),
-             ("🔕 Off — no alerts for this job at all (overrides the global settings)", "off")]
+             ("🔕 Off — no alerts for this job (only when it stops running at all: Notifications › Advanced)", "off")]
             + [(f"💬 Its own webhook: '{c}'", c) for c in discord_channels(state) if c != d])
 
 
@@ -380,6 +396,9 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
         n += ok
         if not ok:
             notes.append(f"⚠️ {_m}")
+    for j in state.get("pbs_jobs", []):   # (two that shared one name on the server: the later one gets its own)
+        if not j.get("backup_id") and (own := pbs_own_id(state["pbs_jobs"], j)):
+            j["backup_id"] = own
     for j in state.get("pbs_jobs", []):   # (never rewritten before: disks mounted inside their folders were skipped)
         ok, _m = each(f"Proxmox job {j.get('name')}", install_pbs_job, j)
         n += ok
@@ -503,6 +522,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     Files edited by hand are kept as a copy (or put back, if you chose to keep yours)."""
     # a source folder that's a link: its scripts now refuse it (a backup of a link holds no files) — the folder it
     # points to instead, said in the notes (before the scripts are written, so they're written with it)
+    take_in_settings(state)
     link_notes = []
     for j in state.get("restic_jobs", []) + state.get("backup_jobs", []):
         srcs = j.get("sources") or ([j["source"]] if j.get("source") else [])

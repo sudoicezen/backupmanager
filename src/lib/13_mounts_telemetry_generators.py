@@ -176,7 +176,11 @@ def scan_stale_and_conflicting_mounts(state: dict) -> dict:
                 content = unit_file.read_text(errors="replace")
             except Exception:
                 continue
-            if "rclone" in content and "mount" in content:
+            # (only one that mounts the same folder as a mount of yours: any other was called "conflicting" too, and the window's
+            # button switched it off)
+            if "rclone" in content and "mount" in content and any(
+                    re.search(r"(?<![\w./-])" + re.escape(m["mount_point"].rstrip("/")) + r"/?(?![\w./-])", content)
+                    for m in state.get("mounts", []) if m.get("scope", "user") == "user" and m["mount_point"].rstrip("/")):
                 status = run_systemctl_system_status(unit_file.name)
                 if status in ("active", "activating", "restarting"):
                     conflicting_system_units.append(unit_file.name)
@@ -361,7 +365,7 @@ def get_active_sync_jobs() -> list[dict]:
         clk_tck = 100
 
     for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
+        if not entry.name.isdecimal():
             continue
         pid = int(entry.name)
         try:
@@ -1085,7 +1089,7 @@ def split_remote_spec(spec: str) -> tuple[str, str]:
     if ":" not in spec:
         return "", spec
     name, _, sub = spec.partition(":")
-    return name + ":", sub.strip("/")
+    return name + ":", remote_path(sub)
 
 
 def safe_unit_slug(text: str, fallback: str = "mount") -> str:

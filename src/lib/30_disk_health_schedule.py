@@ -130,6 +130,7 @@ def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, 
 
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
+export LC_ALL=C   # (numbers as 1,234: other languages write 1.234, and a worn disk wasn't reported)
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
 {outbox_bash("disk-health", "", "Disk health")}
 STATE=/var/lib/backupmanager; mkdir -p "$STATE"
@@ -213,7 +214,7 @@ if command -v btrfs >/dev/null; then
     # (one per filesystem: by its UUID — or by its path, when findmnt has no UUID for it)
 fi
 SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
-[ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(hostname).") && SIG=test
+[ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(uname -n).") && SIG=test
 [ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
 # (healthy again after a problem: said once, so the repeat rule starts over — the next problem is reported)
 [ ${{#MSG[@]}} -eq 0 ] && {{ [ -f "$STATE/disk-health.sig" ] && bm_outbox "" "" "" ok; rm -f "$STATE/disk-health.sig"; exit 0; }}
@@ -222,7 +223,7 @@ TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
 # handed to your backupmanager (📮 outbox): it sends it on as you — Discord and the other services — and keeps
 # trying for two days if they can't be reached
-bm_outbox "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" && SENT=1
+bm_outbox "🩺 Disk health problem on $(uname -n)" 15158332 "$TEXT" && SENT=1
 # remembered once it's handed over (not handed over — no outbox yet: tried again tomorrow)
 # (a test never replaces what was last reported: a real problem isn't sent again because of it)
 if [ "$SENT" = 1 ]; then [ "$SIG" = test ] || echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi

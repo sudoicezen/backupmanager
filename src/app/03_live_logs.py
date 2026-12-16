@@ -185,7 +185,8 @@
         if event.select.id == "disc-remote":
             self._on_discovery_source_changed(str(event.value))
         elif event.select.id == "disc-filter":
-            self._render_discovery_rows()
+            with contextlib.suppress(NoMatches):     # (its first value can arrive while the app is closing)
+                self._render_discovery_rows()
         elif event.select.id == "cfgbak-source":
             inp = self.query_one("#cfgbak-folder", Input)
             src_ = str(event.value)
@@ -313,7 +314,8 @@
 
     def _save_mount_entry(self, res: dict) -> None:
         old = next((m for m in self.state["mounts"] if m["name"] == res["name"]), None)
-        unit_path = generate_mount_service(res)
+        unit_path = generate_mount_service(res)     # (it tidies the name: the old entry goes, whatever it was called)
+        self.state["mounts"] = [m for m in self.state["mounts"] if m is not old]
         notes: list[str] = []
         if old and old.get("unit_name") and old["unit_name"] != unit_path.name:
             # The discovered unit had a different filename (or was a system unit). Leaving it
@@ -377,8 +379,12 @@
             self.notify("🔗 " + n, timeout=12)
         self._prepare_backup_sources(sources, res.get("create_marker", True))
 
-        pass_path = ensure_restic_password_file(
-            res["name"],
+        # (the box emptied, nothing typed, the same repository: the job keeps the file it has, also when another job uses it too)
+        was = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        keep = was and not res.get("custom_pass_file") and not res.get("raw_pass") and was.get("password_file") and \
+            repo_key(was.get("repo", "")) == repo_key(res["repo"])
+        pass_path = Path(os.path.expanduser(was["password_file"])) if keep else ensure_restic_password_file(
+            free_secret_slug(self.state, res["name"], "restic", res["name"]),
             custom_pass_file=res.get("custom_pass_file", ""),
             raw_password=res.get("raw_pass", ""),
             generate_if_missing=not res.get("import_existing"),
@@ -400,6 +406,8 @@
             "import_existing": bool(res.get("import_existing")),
         }
         previous = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        if previous is None:
+            forget_job_notes(RESTIC_LOGS_DIR, res["name"])
         created = previous.get("created") if previous else int(time.time())   # ("just created", not "overdue")
         if created:
             job_entry["created"] = created
@@ -472,10 +480,8 @@
                                                           generate_if_missing=True))
             job_entry.setdefault("extra_repos", []).append({"repo": loc, "password_file": pw,
                                                             "import_existing": bool(known)})
-        self.state["restic_jobs"] = [
-            j for j in self.state.get("restic_jobs", []) if j["name"] != res["name"]
-        ]
-        self.state["restic_jobs"].append(job_entry)
+        # (in its place in the list: moved to the end, the cursor stood on another job, and the next key acted on that one)
+        put_in_place(self.state.setdefault("restic_jobs", []), job_entry, lambda j: j["name"] == res["name"])
         save_state(self.state)
 
         ok, msg = generate_restic_backup_files(job_entry, self.state)

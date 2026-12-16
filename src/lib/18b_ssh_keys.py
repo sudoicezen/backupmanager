@@ -285,7 +285,7 @@ chmod 700 "$h/.ssh"; chmod 600 "$f"
 command -v restorecon >/dev/null 2>&1 && restorecon -R "$h/.ssh"
 echo
 echo "Next, back on the computer that has the key: log in with"
-ip=$(hostname -I 2>/dev/null | awk '{{print $1}}'); [ -n "$ip" ] || ip=$(hostname)
+ip=$(hostname -I 2>/dev/null | awk '{{print $1}}'); [ -n "$ip" ] || ip=$(uname -n)
 echo "    ssh $me@$ip"
 echo "If it still asks for a password or says 'Permission denied (publickey)': on this computer, run"
 echo "    sudo journalctl -u ssh -u sshd -n 20"

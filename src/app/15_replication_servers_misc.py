@@ -89,7 +89,7 @@
                 return "There's already a replication with that name."
             if not v["source"].strip() or not v["target"].strip():
                 return "Fill in what to replicate and where."
-            if not v["keep"].strip().isdigit() or int(v["keep"]) < 2:
+            if not v["keep"].strip().isdecimal() or int(v["keep"]) < 2:
                 return "Keep at least 2 (the last one is what the next run builds on)."
             for what, x in (("What to replicate", v["source"].strip()), ("Where to", v["target"].strip())):
                 why = rep_name_chars_problem(x)
@@ -173,17 +173,24 @@
             {"kind": "input", "id": "user", "label": "Login name (one per computer):",
              "value": socket.gethostname().split(".")[0]},
             {"kind": "checkbox", "id": "ao", "value": True, "label": "Append-only (recommended)"},
+            {"kind": "checkbox", "id": "loosen", "value": False,
+             "label": "The server is set the other way now: change append-only for EVERY computer that uses it"},
+            {"kind": "checkbox", "id": "relogin", "value": False,
+             "label": "That login name exists there and is this computer's: give it a new password"},
             {"kind": "select", "id": "job", "label": "Add it as a destination of:", "value": "",
              "options": [("(no job — just set up the server)", "")] + [(j["name"], j["name"]) for j in jobs]},
         ]
 
         def validate(v: dict) -> str | None:
-            if not v["port"].strip().isdigit():
+            if not v["port"].strip().isdecimal():
                 return "The port is a number."
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["user"].strip()):
                 return "Login name: letters, digits, - _ . only."
             if not v["data"].startswith("/") or re.search(r"[\s'\"$`]", v["data"]):
                 return "Data folder: a full path without spaces."
+            if os.path.normpath(v["data"]) in ("/", "/home", "/root", "/etc", "/usr", "/var", "/srv", "/opt", "/mnt", "/media", "/boot",
+                                               "/tmp", "/run", "/lib", "/bin", "/sbin", "/dev", "/proc", "/sys"):
+                return "That folder belongs to the system: name one inside it, like /srv/restic."
             return None
 
         def go(v: dict | None) -> None:
@@ -194,7 +201,7 @@
             pw = secrets.token_urlsafe()
             ssh = ["-i", os.path.expanduser(h["key_file"]), "-o", "StrictHostKeyChecking=accept-new"]
             tmpd = tempfile.mkdtemp(prefix="bm-rest-")
-            (Path(tmpd) / "setup.sh").write_text(rest_server_setup_sh(user, data, port, ao))
+            (Path(tmpd) / "setup.sh").write_text(rest_server_setup_sh(user, data, port, ao, bool(v.get("loosen")), bool(v.get("relogin"))))
             pwf = Path(tmpd) / "pw"
             pwf.write_text(pw + "\n")
             pwf.chmod(0o600)
@@ -213,7 +220,7 @@
                 return
             SERVER_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
             os.chmod(SERVER_SECRETS_DIR, 0o700)
-            envf = SERVER_SECRETS_DIR / f"rest-{h['host']}-{port}.env"
+            envf = SERVER_SECRETS_DIR / f"rest-{h['host']}-{port}-{user}.env"
             fd = os.open(envf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(rest_server_env_text(user, pw, h["host"], port))
@@ -386,6 +393,9 @@
                    "sources": parse_source_lines(v["src"]),
                    "schedule": v["schedule"],
                    "keep": dict(zip(("daily", "weekly", "monthly"), kd)) if kd else {}}
+            own = pbs_own_id([*self.state.get("pbs_jobs", []), job], job)
+            if own:
+                job["backup_id"] = own
             ok, msg = install_pbs_job(job)
             self.state.setdefault("pbs_jobs", []).append(job)
             save_state(self.state)

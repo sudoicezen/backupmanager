@@ -150,6 +150,7 @@ def place_full():
                 binds.append(dest)
             else:
                 log(f"couldn't put {p} in place: {err2.strip()[-160:]}")
+                REPORT["notes"].append(f"couldn't put {p} in place: {err2.strip()[-160:]}")
             return
         for c in sorted(os.listdir(full)):
             place(rel + "/" + c)
@@ -220,10 +221,17 @@ def match_service(cfg, container):
     for n, s in (cfg.get("services") or {}).items():
         if s.get("container_name") == container:
             return n
+    # (with the project's name in front: many apps call their database "db", and each one got the others' dumps)
+    proj = cfg.get("name") or ""
     for n in cfg.get("services") or {}:
-        if container.endswith((f"-{n}-1", f"_{n}_1")) or container == n:
+        if container in (f"{proj}-{n}-1", f"{proj}_{n}_1") or \
+                not proj and (container.endswith((f"-{n}-1", f"_{n}_1")) or container == n):   # (an old docker compose: no name)
             return n
     return None
+
+
+def services_image(cfg, n):
+    return ((cfg.get("services") or {}).get(n) or {}).get("image") or ""
 
 
 def db_kind(image):
@@ -305,7 +313,7 @@ def db_tables(cid, kind, user, dbname=""):
             rc2, n, _e = run(["docker", "exec", cid, "psql", "-U", user or "postgres", "-d", d, "-Atc",
                               "select count(*) from information_schema.tables where table_schema not in "
                               "('pg_catalog','information_schema')"], timeout=60)
-            if rc2 == 0 and n.strip().isdigit():
+            if rc2 == 0 and n.strip().isdecimal():
                 out[d] = int(n.strip())
     elif kind == "mysql":
         inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot -N'
@@ -314,7 +322,7 @@ def db_tables(cid, kind, user, dbname=""):
         rc, txt, _e = run(["docker", "exec", "-i", cid, "sh", "-c", inner], timeout=60, inp=sql)
         for line in txt.splitlines() if rc == 0 else []:
             p = line.split()
-            if len(p) == 2 and p[1].isdigit():
+            if len(p) == 2 and p[1].isdecimal():
                 out[p[0]] = int(p[1])
     return out
 
@@ -406,6 +414,11 @@ def run_stack(st):
     if st.get("immich"):
         run_immich(st, cfg, svcs, res)
     else:
+        for n in svcs:
+            if DB_RE.search(services_image(cfg, n)) and not any(match_service(cfg, d.get("container", "")) == n
+                                                           for d in st.get("dumps") or []):
+                res["notes"].append(f"{n}: no database dump of it was found - it started with whatever database files the backup has, "
+                                    "which may be inconsistent (a dump: the job's Before & After steps)")
         for d in st.get("dumps") or []:
             svc = match_service(cfg, d.get("container", "")) or d.get("service")
             if not svc or svc not in svcs:
@@ -489,7 +502,8 @@ def run_immich(st, cfg, svcs, res):
     res["immich"] = im
     dumps = glob.glob(upload + "/backups/immich-db-backup-*.sql.gz") + glob.glob(upload + "/backups/*.sql.gz")
     for d in st.get("dumps") or []:
-        x = newest_dump(d)
+        # (Immich's own database only: the newest dump of ANY app was loaded as Immich's)
+        x = newest_dump(d) if svc_db and match_service(cfg, d.get("container", "")) == svc_db else ""
         if x:
             dumps.append(x)
     dumps = sorted(set(dumps), key=os.path.getmtime)
@@ -557,6 +571,9 @@ def run_immich(st, cfg, svcs, res):
                 im["missing_examples"] = [x[8:] for x in o.splitlines() if x.startswith("MISSING ")]
     if im["missing"]:
         res["ok"] = False
+    if not im["assets"]:      # (an empty library proves nothing: "0 photos - all files present")
+        res["ok"] = False
+        res["notes"].append("no photos or videos were found in Immich's database, so nothing is proven about them")
     if not im["ping"]:
         res["ok"] = False
         res["notes"].append("Immich's web server didn't answer /api/server/ping")
@@ -1088,7 +1105,7 @@ def dr_space(plan: dict) -> tuple[int, int | None, int, int | None]:
     kind, where = plan.get("store_kind") or "dir", plan.get("store") or "/var/lib/libvirt/images/bmdr"
     if kind == "zvol":
         rc, out = _run_quiet(["zfs", "list", "-H", "-p", "-o", "avail", where.split("/")[0]], timeout=20)
-        free = int(out.strip()) if rc == 0 and out.strip().isdigit() else None
+        free = int(out.strip()) if rc == 0 and out.strip().isdecimal() else None
     else:
         free = _free_at(where)
     if plan.get("mode") == "full":
@@ -1151,6 +1168,12 @@ wait_off() {
     $VIRSH destroy "$VM" >/dev/null 2>&1 || true
 }
 
+# (one at a time: a second run removed the first one's VM while it was working)
+only_one() {
+    exec 9>.lock
+    flock -n 9 || { echo "!!! This rehearsal is running already."; exit 75; }
+}
+
 down() {
     $VIRSH destroy "$VM" >/dev/null 2>&1 || true
     $VIRSH undefine "$VM" --nvram >/dev/null 2>&1 || $VIRSH undefine "$VM" >/dev/null 2>&1 || true
@@ -1177,7 +1200,7 @@ build() {
     for t in virsh virt-install virt-xml qemu-img curl ssh scp rsync; do
         command -v "$t" >/dev/null || die "missing: $t (see README.md)"
     done
-    VFS=$(command -v virtiofsd || ls /usr/libexec/virtiofsd /usr/lib/qemu/virtiofsd 2>/dev/null | head -1)
+    VFS=$(command -v virtiofsd || ls /usr/libexec/virtiofsd /usr/lib/virtiofsd /usr/lib/qemu/virtiofsd 2>/dev/null | head -1)
     [ -n "$VFS" ] || [ @@NSHARES@@ = 0 ] || die "virtiofsd is missing (sudo apt install virtiofsd / sudo dnf install virtiofsd) — it shares the big folders read-only"
     [ -f id_dr ] || ssh-keygen -q -t ed25519 -N "" -C "backupmanager-rehearsal" -f id_dr
     for n in bmdr-build bmdr-iso; do
@@ -1261,19 +1284,25 @@ images() {
 gateway_start() {   # read-only gateway to your real repositories + an ssh tunnel that brings it into the VM
     rm -f gateway.json gateway-stats.json
     G=("$BM_PY" "$BM" --dr-gateway "$PWD")
-    if grep -q '"kind": "backrest"' plan.json; then $SUDO -v || die "sudo is needed for Backrest plans"; G=($SUDO "${G[@]}"); fi
-    "${G[@]}" > gateway.log 2>&1 & echo $! > gateway.pid
+    # (as you, never through sudo: root's own settings are empty, and nothing was served)
+    "${G[@]}" > gateway.log 2>&1 9>&- & echo $! > gateway.pid
     for _ in $(seq 1 30); do [ -s gateway.json ] && break; sleep 1; done
     [ -s gateway.json ] || die "the read-only gateway didn't start (see gateway.log)"
     FW=$(python3 -c 'import json,sys; print(" ".join("-R %d:127.0.0.1:%d" % (v["vm_port"], v["host_port"]) for v in json.load(open(sys.argv[1])).values()))' gateway.json)
     # shellcheck disable=SC2086
-    ssh "${SSHO[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 $FW "dr@$IP" & echo $! > tunnel.pid
+    ssh "${SSHO[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 $FW "dr@$IP" 9>&- & echo $! > tunnel.pid
     sleep 2
 }
 
 gateway_stop() {
+    local P
     for f in tunnel.pid gateway.pid; do
-        [ -f "$f" ] && { kill "$(cat "$f")" 2>/dev/null || $SUDO kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; }
+        [ -f "$f" ] || continue
+        P=$(cat "$f")      # (after a restart that number can be another program's: only ours is stopped)
+        if [[ "$P" =~ ^[0-9]+$ ]] && tr '\0' ' ' < "/proc/$P/cmdline" 2>/dev/null | grep -qF -e "--dr-gateway $PWD" -e "-i id_dr "; then
+            kill "$P" 2>/dev/null
+        fi
+        rm -f "$f"
     done
     return 0
 }
@@ -1318,6 +1347,7 @@ run_inside() {
 
 case "${1:-all}" in
     all)
+        only_one
         rm -f timings.txt report.json report.txt images.txt
         if $VIRSH dominfo "$VM" >/dev/null 2>&1; then echo "An earlier rehearsal VM is still there — removing it first."; down; fi
         step "build the VM (Ubuntu + Docker — it reaches the internet only now, before anything of yours is in it)"; build

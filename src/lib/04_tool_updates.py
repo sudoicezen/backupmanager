@@ -17,7 +17,7 @@ TOOL_CHECK_INTERVAL = 24 * 3600
 
 def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
         return r.stdout if r.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -39,11 +39,27 @@ subprocess.run = _run_without_terminal
 
 
 
+_TIMEOUT_TOOL: bool | None = None
+
+
+def _has_timeout() -> bool:
+    global _TIMEOUT_TOOL
+    if _TIMEOUT_TOOL is None:
+        _TIMEOUT_TOOL = bool(shutil.which("timeout"))
+    return _TIMEOUT_TOOL
+
+
 def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
+    run, limit = cmd, timeout
+    if cmd[:2] == ["sudo", "-n"] and len(cmd) > 2 and not cmd[2].startswith("-") and "=" not in cmd[2] and _has_timeout():
+        # (root's command can't be stopped from here: the time limit did nothing, and the app waited for it. Root's own "timeout" can)
+        run, limit = ["sudo", "-n", "timeout", "-k", "5", str(max(1, int(timeout))), *cmd[2:]], timeout + 10
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input,
+        res = subprocess.run(run, capture_output=True, text=True, errors="replace", timeout=limit, input=input,
                              env={**os.environ, "LC_ALL": "C", **(env or {})})
         out = res.stdout + ("\n" + res.stderr if res.returncode else "")
+        if run is not cmd and res.returncode in (124, 137):
+            out += f"\nstopped after {int(timeout)} seconds: it took too long"
         if _DEBUG_HOOK:
             _DEBUG_HOOK(cmd, res.returncode, out if res.returncode else "")
         return res.returncode, out
@@ -72,7 +88,7 @@ def _segments_cmp(a: str, b: str) -> int:
     """Fallback package-version compare (epoch, then digit/letter runs), roughly rpm/dpkg order."""
     def split(v: str):
         ep, _, rest = v.partition(":") if re.match(r"^\d+:", v) else ("0", "", v)
-        return [int(ep)] + [int(x) if x.isdigit() else x for x in re.findall(r"\d+|[a-zA-Z]+", rest)]
+        return [int(ep)] + [int(x) if x.isdecimal() else x for x in re.findall(r"\d+|[a-zA-Z]+", rest)]
     x, y = split(a), split(b)
     for i, j in zip(x, y):
         if i == j:
@@ -269,7 +285,7 @@ def upstream_latest(tool: str, cache: dict | None = None) -> str:
         return ""
     if cache is not None:
         hit = cache.get(tool)
-        if hit and time.time() - hit[1] < TOOL_CHECK_INTERVAL:
+        if hit and 0 <= time.time() - hit[1] < TOOL_CHECK_INTERVAL:
             return hit[0]
     try:
         data = json.loads(_http_get(f"https://api.github.com/repos/{repo}/releases/latest", timeout=10))
@@ -319,7 +335,7 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
                               "machine using that repository has restic 0.14 or newer — older versions can't read "
                               "version 2 repositories."))
     elif tool == "borg":
-        if target and target >= (2, 0):
+        if (cand or target) and (cand or target) >= (2, 0):      # (what would be installed, not what exists upstream)
             notes.append(("block", "Borg 2 is a breaking release: it can't use Borg 1.x repositories (they must be "
                                    "copied over with `borg transfer`) and its commands changed. backupmanager's "
                                    "scripts are written for Borg 1.2–1.4, so stay on 1.x: " + {

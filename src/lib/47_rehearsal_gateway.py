@@ -81,7 +81,7 @@ def dr_readonly_proxy(listen_port: int, upstream: str, stats: dict, auth: str = 
         def _refuse(self) -> None:
             stats["refused"] = stats.get("refused", 0) + 1
             n = self.headers.get("Content-Length")
-            if n and n.isdigit():
+            if n and n.isdecimal():
                 self.rfile.read(min(int(n), 1 << 20))
             body = b"read-only gateway: changing the repository isn't allowed in a rehearsal\n"
             self.send_response(403)
@@ -285,6 +285,7 @@ def dr_stage(folder: Path) -> int:
                 r = subprocess.run(["kopia", "restore", src["snap_id"] + p[len(base):], str(dst)], env=_ctx_env(ctx))
                 if r.returncode:
                     notes.append(f"⚠️ {src['label']}: kopia couldn't restore {p}")
+                    rc_all = 1
         maps = ctx.get("maps") or []
         for it in rest:
             for p in it.get("files_only") or [it["path"]]:
@@ -414,7 +415,9 @@ def dr_unstage(folder: Path) -> int:
                         break
     for pidf in stage.glob("mount*.pid"):
         with contextlib.suppress(OSError, ValueError, ProcessLookupError):
-            os.kill(int(pidf.read_text()), signal.SIGTERM)
+            pid = int(pidf.read_text())
+            if str(stage).encode() in Path(f"/proc/{pid}/cmdline").read_bytes():      # (only ours: the number may be another program's)
+                os.kill(pid, signal.SIGTERM)
     time.sleep(1)
     # (a view that couldn't be closed still shows a real copy inside the folder about to be deleted: nothing is
     # deleted then — said, to be closed by hand)
@@ -464,6 +467,16 @@ def dr_report_text(folder: Path) -> tuple[str, bool]:
     iso = rep.get("isolation") or {}
     ok = bool(iso.get("ok")) and all(s.get("ok") for s in stacks) and all(sh.get("ok") for sh in rep.get("shares") or []) \
         and all(r.get("ok") for r in (rep.get("scratch") or {}).values())
+    # (what didn't come back counts too: "Everything came back" was said after a restore that failed, or one never done)
+    need = {str(it.get("src")) for it in plan["items"] if it["action"] == "scratch"}
+    try:
+        no_img = any(x.startswith("missing ") for x in (folder / "images.txt").read_text().split("\n"))
+    except OSError:
+        no_img = False
+    ok = ok and need <= set(rep.get("scratch") or {}) and not failed and not no_img \
+        and not any(str(n).startswith("⚠️") for n in notes) \
+        and not any("couldn't be mounted" in str(n) or "couldn't put" in str(n) for n in rep.get("notes") or []) \
+        and bool(stacks or rep.get("shares") or need or any(it["action"] in ("restore", "share") for it in plan["items"]))
     L.append(("✅ Everything came back." if ok else "⚠️ It came back with problems — details below.") +
              (f"  Time to recover: {_fmt_dur(timings[-1][0])}" if timings else ""))
     if len(timings) > 1:
@@ -569,30 +582,59 @@ def run_dr_report(folder: Path) -> int:
     with os.fdopen(fd, "w") as fh:
         fh.write(text + "\n")
     print("\n" + text)
+    dr_note_result(folder, ok)
+    return 0 if ok else 1
+
+
+def dr_note_result(folder: Path, ok: bool) -> None:
     with contextlib.suppress(Exception):
         st = load_state()
         for r in st.get("rehearsals") or []:
             if r.get("dir") == str(folder):
                 r.update(last_run=time.time(), last_ok=ok)
         save_state(st)
-    return 0 if ok else 1
 
 
 def run_dr_auto(folder: Path) -> int:
     """The monthly rehearsal: all the way, then removed again; the report goes to 🔔 Notifications."""
     env = {**os.environ, "BM_UNATTENDED": "1"}
-    subprocess.run(["bash", str(folder / "rehearse.sh"), "all"], env=env, cwd=folder,
-                   stdout=open(folder / "last-run.log", "w"), stderr=subprocess.STDOUT)
+    log = folder / "last-run.log.new"
+    with open(log, "w") as fh:
+        rc = subprocess.run(["bash", str(folder / "rehearse.sh"), "all"], env=env, cwd=folder, stdout=fh, stderr=subprocess.STDOUT).returncode
+    with contextlib.suppress(OSError):      # (a rehearsal planned before answers with 1 and these words)
+        if "This rehearsal is running already" in log.read_text(errors="replace"):
+            rc = 75
+    if rc == 75:      # (you're in the middle of one: its VM was ended under you)
+        log.unlink(missing_ok=True)
+        print("This rehearsal is running already: the monthly one is left out this time.")
+        return 0
+    os.replace(log, folder / "last-run.log")
     text, ok = dr_report_text(folder)
     down = subprocess.run(["bash", str(folder / "rehearse.sh"), "down"], env=env, cwd=folder, capture_output=True,
                           text=True)
     if down.returncode != 0:   # (restored files or a disk left behind: said in the report, never silent)
         ok = False
         text += "\n\n⚠️ Ending it didn't finish: " + (down.stdout.strip().splitlines() or ["see rehearse.sh down"])[-1]
+    dr_note_result(folder, ok)     # (a run that stopped early wrote nothing: the page kept showing last month's ✅)
     state = load_state()
     send_notifications(state, f"🚑 Recovery rehearsal — {socket.gethostname()}" + ("" if ok else " (problems)"),
                        text[:3800], ok=ok, source="Recovery rehearsal")
     return 0 if ok else 1
+
+
+def run_dr_cleanup(folder: Path) -> int:
+    """After the monthly rehearsal's service ended, however it did: a run that was cut off is ended and said."""
+    if os.environ.get("SERVICE_RESULT", "success") in ("success", "exit-code"):
+        return 0       # (it got to its own end: removed and reported there)
+    down = subprocess.run(["bash", str(folder / "rehearse.sh"), "down"], env={**os.environ, "BM_UNATTENDED": "1"}, cwd=folder,
+                          capture_output=True, text=True)
+    dr_note_result(folder, False)
+    send_notifications(load_state(), f"🚑 Recovery rehearsal — {socket.gethostname()} (cut off)",
+                       "The monthly recovery rehearsal was stopped before it finished (its 6 hours were up, or this computer was shut "
+                       "down), so nothing is proven this month. " + ("What it had made was removed again." if down.returncode == 0 else
+                       "⚠️ What it made couldn't all be removed: choose 🧹 End it on the Recovery rehearsal page."),
+                       ok=False, source="Recovery rehearsal")
+    return 0
 
 
 def dr_timer_unit(slug: str) -> str:
@@ -616,7 +658,9 @@ def install_dr_timer(r: dict, on: bool) -> tuple[bool, str]:
     (SYSTEMD_USER_DIR / f"{base}.service").write_text(
         f"[Unit]\nDescription=backupmanager: monthly recovery rehearsal {r['name']}\n\n"
         f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --dr-auto {shlex.quote(r['dir'])}\n"
-        "TimeoutStartSec=6h\n")
+        # (cut off — its time was up, a shutdown: the VM and the restored files stayed, unsaid)
+        f"ExecStopPost={py} {CFGBAK_JOB_BIN} --dr-cleanup {shlex.quote(r['dir'])}\n"
+        "TimeoutStartSec=6h\nTimeoutStopSec=15min\n")
     timer.write_text("[Unit]\nDescription=Monthly recovery rehearsal\n\n[Timer]\nOnCalendar=Sun *-*-01..07 03:23\n"
                      "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
     run_systemctl_user("daemon-reload")

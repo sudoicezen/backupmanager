@@ -169,7 +169,7 @@ def zpool_members(status_text: str) -> list[tuple[str, str, bool]]:
         if not m:
             continue
         was = re.search(r"was (/dev/\S+)", m.group(3))
-        if m.group(1).isdigit() and not was:
+        if m.group(1).isdecimal() and not was:
             continue
         out.append((m.group(1) if not was else f"{m.group(1)}|{was.group(1)}", m.group(2), vdev_kind is not None))
     return sorted(out, key=lambda x: x[1] == "ONLINE")
@@ -489,7 +489,7 @@ def _run_maybe_sudo(cmd: list[str]) -> subprocess.CompletedProcess:
     The app primes sudo credentials (sudo -v, outside the TUI) before calling helpers
     that use this, so `sudo -n` never blocks on a hidden password prompt.
     """
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", "LANGUAGE": ""})
     if res.returncode == 0:
         return res
     err = (res.stderr or res.stdout).lower()
@@ -577,21 +577,18 @@ def set_btrfs_subvolume_mountpoint(
     if persist_fstab:
         uuid = _fs_uuid_for_device(device)
         source = f"UUID={uuid}" if uuid else device
-        fstab_line = f"{source}  {mp_path}  btrfs  {full_opts}  0  0\n"
+        # (saved like every other entry: checked, escaped, never joined to the file's last line — and with nofail, or a drive
+        # that's unplugged stops the next start)
+        opts = full_opts if {"nofail", "noauto"} & set(full_opts.split(",")) else full_opts + ",nofail"
         try:
-            existing = Path("/etc/fstab").read_text(errors="replace")
-            already = any(
-                len(ln.split()) >= 2 and ln.split()[1] == str(mp_path)
-                for ln in existing.splitlines() if not ln.lstrip().startswith("#")
-            )
-            if not already:
-                helper_cmd = (
-                    f"cp /etc/fstab /etc/fstab.bak.backupmanager && "
-                    f"printf '%s' {shlex.quote(fstab_line)} >> /etc/fstab"
-                )
-                f_res = subprocess.run(["sudo", "-n", "sh", "-c", helper_cmd], capture_output=True, text=True)
-                if f_res.returncode != 0:
-                    return True, f"Mounted at '{mp_path}', but /etc/fstab update failed: {(f_res.stderr or f_res.stdout).strip()}"
+            base = read_fstab()
+            if base is None:
+                return True, f"Mounted at '{mp_path}', but /etc/fstab couldn't be read, so it isn't mounted at the next start."
+            if not any(e["file"] == str(mp_path) and not e["disabled"] for e in parse_fstab(base)):
+                good, msg = apply_fstab(fstab_with(base, {"spec": source, "file": str(mp_path), "type": "btrfs", "options": opts,
+                                                          "dump": "0", "pass": "0", "label": ""}), base)
+                if not good:
+                    return True, f"Mounted at '{mp_path}', but /etc/fstab wasn't changed: {msg[:400]}"
         except Exception as e:
             return True, f"Mounted at '{mp_path}', but could not update /etc/fstab: {e}"
 
@@ -698,7 +695,8 @@ def find_remote_dependents(state: dict, remote_name: str) -> dict:
 # --- renaming an rclone remote: carry every job, mount and script over to the new name ---
 def _remote_ref_re(old: str) -> re.Pattern:
     # 'old:' at the start of a location, after a comma / space / quote, or after 'rclone:' (restic repositories)
-    return re.compile(r"(?<![\w.@-])" + re.escape(old) + r":")
+    # (never restic's own "sftp:HOST:": that's a computer's name, which a remote may share)
+    return re.compile(r"(?<![\w.@-])(?<!sftp:)" + re.escape(old) + r":")
 
 
 def _rename_in(obj, rx: re.Pattern, new: str):

@@ -258,7 +258,7 @@
                 return "You're connected over SSH — leaving SSH out would lock you out. Tick it."
             if v["ssh"] and not ports:
                 given = [x.strip() for x in (v.get("ssh_port_in") or "").split(",") if x.strip()]
-                if not given or not all(x.isdigit() and 0 < int(x) < 65536 for x in given):
+                if not given or not all(x.isdecimal() and 0 < int(x) < 65536 for x in given):
                     return "Type the port(s) SSH listens on (e.g. 22) — guessing wrong would lock you out."
             return None
 
@@ -335,12 +335,13 @@
             if not v:
                 return
             pt, src = v["port"].strip(), v["src"].strip()
-            cmd = ["ufw", v["action"]]
-            if src or pt.replace(":", "").isdigit():
-                if v["proto"] != "any" and pt.replace(":", "").isdigit():
+            # (the first rule that fits wins: a "deny" added at the end did nothing when the port was open already)
+            cmd = ["ufw"] + (["prepend"] if v["action"] != "allow" else []) + [v["action"]]
+            if src or pt.replace(":", "").isdecimal():
+                if v["proto"] != "any" and pt.replace(":", "").isdecimal():
                     cmd += ["proto", v["proto"]]
                 cmd += ["from", src or "any", "to", "any"]
-                cmd += ["port", pt] if pt.replace(":", "").isdigit() else ["app", pt]
+                cmd += ["port", pt] if pt.replace(":", "").isdecimal() else ["app", pt]
             else:
                 cmd.append(pt)
             if v["comment"].strip():
@@ -606,15 +607,33 @@
                 if not files:
                     self._result("🕘 Restore", False, "That backup has no ufw files.")
                     return
-                cmds = [["install", "-m", "640", str(f), "/" + f.name.replace("_", "/", 2)] for f in files] + \
-                       [["ufw", "reload"]]
+                cmds = [["install", "-m", "644" if f.name in ("etc_ufw_ufw.conf", "etc_default_ufw") else "640", str(f), "/" + f.name.replace("_", "/", 2)] for f in files]
+                # (a copy made while ufw was off says so: "reload" then did nothing, and the next start had no firewall)
+                off = next((bool(re.search(r"^ENABLED=no", f.read_text(errors="replace"), re.M)) for f in files
+                            if f.name == "etc_ufw_ufw.conf"), False)
+                try:
+                    on_now = "ENABLED=yes" in Path("/etc/ufw/ufw.conf").read_text(errors="replace")
+                except OSError:
+                    on_now = True
+                if off and not on_now:
+                    pass           # (off then, off now: its rules are in the files, for when you switch it on)
+                elif off and v.get("ufw_off"):
+                    cmds.append(["ufw", "--force", "disable"])
+                else:
+                    cmds += [["ufw", "--force", "enable"], ["ufw", "reload"]]
             else:
                 if not (d / "iptables.rules").exists():
                     self._result("🕘 Restore", False, "That backup has no iptables rules.")
                     return
-                cmds = [["iptables-restore", str(d / "iptables.rules")]]
+                def load(tool: str, f: Path) -> list[str]:      # (a copy with no rules at all means "everything open")
+                    if "*filter" in f.read_text(errors="replace"):
+                        return [tool, str(f)]
+                    return ["sh", "-c", f"{{ cat {shlex.quote(str(f))}; printf %s {shlex.quote(FW_EMPTY_RULES)}; }} | {tool}"]
+                cmds = [load("iptables-restore", d / "iptables.rules")]
                 if (d / "ip6tables.rules").exists():
-                    cmds.append(["ip6tables-restore", str(d / "ip6tables.rules")])
+                    cmds.append(load("ip6tables-restore", d / "ip6tables.rules"))
             self._fw_run("restore", cmds)
+        fields.append({"kind": "checkbox", "id": "ufw_off", "value": False,
+                       "label": "If that copy was made while ufw was off: switch ufw off too (unticked: its rules, and ufw stays on)"})
         self.push_screen(FormModal("🕘 Restore firewall rules", fields, "Restore", "warning", validate, agree=True), go)
 

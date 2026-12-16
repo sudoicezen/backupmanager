@@ -125,7 +125,10 @@ def _bsrun(cmd, *a, **k):
 
 
 def _has_modern_textual(python_bin: str) -> bool:
-    res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    try:
+        res = _bsrun([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    except OSError:      # (an empty or foreign python in there: made again)
+        return False
     if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
         if not sys.stdin.isatty():
             return True   # a timer (every minute, maybe offline): use it as it is — upgrading is for when you start it
@@ -155,7 +158,19 @@ def _try_build_venv() -> bool:
         return _build_venv()
 
 
+_VENV_WHY = ""       # why the last try failed: "venv" (Python's own part is missing), "net" (no download), "disk: …"
+
+
 def _build_venv() -> bool:
+    global _VENV_WHY
+    try:
+        return _build_venv_here()
+    except OSError as e:
+        _VENV_WHY = f"disk: {e.strerror or e}"
+        return False
+
+
+def _build_venv_here() -> bool:
     """Built beside the old one and swapped in only once it works: a rebuild that failed (offline, no pip) used to
     leave NO copy — the one it deleted first may still have worked for the timers."""
     base = _base_python()
@@ -165,13 +180,22 @@ def _build_venv() -> bool:
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
     res = _bsrun([base, "-m", "venv", str(new)], capture_output=True, text=True)
     new_py = new / "bin" / "python"
+    global _VENV_WHY
     if res.returncode != 0:
+        said = (res.stdout or "") + (res.stderr or "")
+        full = re.search(r"No space left on device|Read-only file system|Disk quota exceeded|Permission denied", said)
+        _VENV_WHY = f"disk: {full.group(0)}" if full else "venv"
         shutil.rmtree(new, ignore_errors=True)
         return False
     pip_res = _bsrun([str(new_py), "-m", "pip", "install", "--quiet", "--upgrade", TEXTUAL_SPEC])
     # (checked directly: _has_modern_textual would wait for the lock this start already holds)
     if pip_res.returncode != 0 or _bsrun([str(new_py), "-c", _TEXTUAL_CHECK],
                                          capture_output=True).returncode not in (0, 3):
+        try:
+            room = shutil.disk_usage(new.parent).free > 60 << 20
+        except OSError:
+            room = True
+        _VENV_WHY = "net" if room else "disk: No space left on device"
         shutil.rmtree(new, ignore_errors=True)
         return False
     def _drop(p: Path) -> None:      # (a symlinked venv folder: the link is removed — rmtree won't, quietly)
@@ -243,6 +267,14 @@ def _bootstrap_textual() -> None:
     if _try_build_venv():
         _exec_in_venv()
 
+    if _VENV_WHY == "net" or _VENV_WHY.startswith("disk"):      # (not a missing package: none is offered)
+        print("Couldn't download 'textual' (the part that draws the screens). Is this computer online? Start backupmanager again when it is."
+              if _VENV_WHY == "net" else f"Couldn't write to {VENV_DIR.parent}: {_VENV_WHY[6:]}. Make room or fix that, then start again.",
+              file=sys.stderr)
+        if old_ok:
+            print("Using the older 'textual' that's installed (some screens may not work right).", flush=True)
+            return
+        sys.exit(1)
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
     venv_install: list[list[str]] = []
     if shutil.which("apt-get"):
@@ -351,7 +383,7 @@ import types
 import urllib.request
 from collections import deque
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -395,6 +427,14 @@ def sel_empty(v) -> bool:
     return type(v).__name__ == "NoSelection"
 
 
+def bm_plain(text: str) -> str:
+    """Without the app's own styling tags; everything else in brackets (a name) stays as it is."""
+    def drop(m) -> str:
+        w = m.group(1).replace("/", " ", 1).split() if m.group(1).strip().startswith("/") else m.group(1).split()
+        return "" if m.group(1).strip() == "/" or w and all(x in BM_TAG_WORDS for x in w) else m.group(0)
+    return _BM_TAG_RE.sub(drop, str(text)).replace("\\[", "[")
+
+
 def safe_markup(text: str) -> str:
     """Text for a markup widget (status line, toasts): the app's own styling tags ([bold], [red]…) stay; anything
     else in brackets — a path like [/srv/restic], a file "song [live].mp3", a name — shows as typed."""
@@ -423,9 +463,22 @@ def _bm_safe_content():
     # as plain text, wherever it appears.)
     act_re = re.compile(r"(?<!\\)\[(?=[^\[\]]*(?:@|\blink\b))")    # (anywhere in the tag: "[b @click=…]" too)
 
+    # (and any other words in brackets are text: a folder "/srv/Photos [old]" was shown as "/srv/Photos" — also by the window that
+    # asks whether to delete it. Textual's own $colours and #codes stay)
+    tag_re = re.compile(r"(?<!\\)\[([^\[\]]*)\]")
+
+    def keep(m) -> str:
+        name = m.group(1).strip().lstrip("/").strip()
+        if (not name and m.group(1).strip() == "/") or name and all(
+                w in BM_TAG_WORDS or w == "auto" or w[0] in "$#" or
+                re.fullmatch(r"\d{1,3}%|(?:ansi_|bright_)\w+|(?:rgb|hsl)a?\([\d.,%]+\)", w) for w in name.split()):
+            return m.group(0)
+        return "\\" + m.group(0)
+
     def from_markup(cls, markup, **variables):
         if isinstance(markup, str) and "[" in markup:
             markup = act_re.sub(r"\\[", markup)
+            markup = tag_re.sub(keep, markup)
         try:
             return orig(cls, markup, **variables)
         except MarkupError:
@@ -1649,7 +1702,7 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
             steps.append([*prefix, *repo_pkgs])
         if any(m["id"] == "cron" for m in missing) and shutil.which("systemctl"):
             steps.append(["sudo", "systemctl", "enable", "--now", CRON_SERVICE.get(family, "cron")])
-        if any(m["id"] == "docker" for m in missing) and shutil.which("systemctl"):
+        if any(m["id"] == "docker" for m in missing) and shutil.which("systemctl") and any("docker" in p for p in repo_pkgs):
             steps.append(["sudo", "systemctl", "enable", "--now", "docker"])
             steps.append(["sudo", "usermod", "-aG", "docker", os.environ.get("USER") or getpass_user()])
             notes.append("⚠️ The last step adds you to the 'docker' group, so Docker works without sudo. That group "
@@ -1933,7 +1986,7 @@ TOOL_CHECK_INTERVAL = 24 * 3600
 
 def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
         return r.stdout if r.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -1955,11 +2008,27 @@ subprocess.run = _run_without_terminal
 
 
 
+_TIMEOUT_TOOL: bool | None = None
+
+
+def _has_timeout() -> bool:
+    global _TIMEOUT_TOOL
+    if _TIMEOUT_TOOL is None:
+        _TIMEOUT_TOOL = bool(shutil.which("timeout"))
+    return _TIMEOUT_TOOL
+
+
 def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
+    run, limit = cmd, timeout
+    if cmd[:2] == ["sudo", "-n"] and len(cmd) > 2 and not cmd[2].startswith("-") and "=" not in cmd[2] and _has_timeout():
+        # (root's command can't be stopped from here: the time limit did nothing, and the app waited for it. Root's own "timeout" can)
+        run, limit = ["sudo", "-n", "timeout", "-k", "5", str(max(1, int(timeout))), *cmd[2:]], timeout + 10
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input,
+        res = subprocess.run(run, capture_output=True, text=True, errors="replace", timeout=limit, input=input,
                              env={**os.environ, "LC_ALL": "C", **(env or {})})
         out = res.stdout + ("\n" + res.stderr if res.returncode else "")
+        if run is not cmd and res.returncode in (124, 137):
+            out += f"\nstopped after {int(timeout)} seconds: it took too long"
         if _DEBUG_HOOK:
             _DEBUG_HOOK(cmd, res.returncode, out if res.returncode else "")
         return res.returncode, out
@@ -1988,7 +2057,7 @@ def _segments_cmp(a: str, b: str) -> int:
     """Fallback package-version compare (epoch, then digit/letter runs), roughly rpm/dpkg order."""
     def split(v: str):
         ep, _, rest = v.partition(":") if re.match(r"^\d+:", v) else ("0", "", v)
-        return [int(ep)] + [int(x) if x.isdigit() else x for x in re.findall(r"\d+|[a-zA-Z]+", rest)]
+        return [int(ep)] + [int(x) if x.isdecimal() else x for x in re.findall(r"\d+|[a-zA-Z]+", rest)]
     x, y = split(a), split(b)
     for i, j in zip(x, y):
         if i == j:
@@ -2185,7 +2254,7 @@ def upstream_latest(tool: str, cache: dict | None = None) -> str:
         return ""
     if cache is not None:
         hit = cache.get(tool)
-        if hit and time.time() - hit[1] < TOOL_CHECK_INTERVAL:
+        if hit and 0 <= time.time() - hit[1] < TOOL_CHECK_INTERVAL:
             return hit[0]
     try:
         data = json.loads(_http_get(f"https://api.github.com/repos/{repo}/releases/latest", timeout=10))
@@ -2235,7 +2304,7 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
                               "machine using that repository has restic 0.14 or newer — older versions can't read "
                               "version 2 repositories."))
     elif tool == "borg":
-        if target and target >= (2, 0):
+        if (cand or target) and (cand or target) >= (2, 0):      # (what would be installed, not what exists upstream)
             notes.append(("block", "Borg 2 is a breaking release: it can't use Borg 1.x repositories (they must be "
                                    "copied over with `borg transfer`) and its commands changed. backupmanager's "
                                    "scripts are written for Borg 1.2–1.4, so stay on 1.x: " + {
@@ -2498,8 +2567,14 @@ def parse_fstab(text: str) -> list[dict]:
     return out
 
 
+def fstab_options(opts: str) -> str:
+    """Options as fstab needs them: no spaces ("defaults, nofail" lost its nofail, and the disk became one the computer waits
+    for at every start)."""
+    return re.sub(r"\s*,[\s,]*", ",", (opts or "").strip()).strip(",").replace(" ", "\\040").replace("\t", "\\011")
+
+
 def fstab_line(e: dict) -> str:
-    return "\t".join([fstab_escape(e["spec"]), fstab_escape(e["file"]), e["type"], e.get("options") or "defaults",
+    return "\t".join([fstab_escape(e["spec"]), fstab_escape(e["file"]), e["type"].strip(), fstab_options(e.get("options")) or "defaults",
                       str(e.get("dump", "0")), str(e.get("pass", "0"))])
 
 
@@ -2551,16 +2626,21 @@ def mounted_targets() -> dict[str, str]:
 
 def _findmnt_verify(text: str) -> tuple[set[str], str]:
     """(errors keyed by mount point, full report) for an fstab text."""
-    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".fstab") as tmp:
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".fstab", errors="surrogateescape") as tmp:
         tmp.write(text)
         path = tmp.name
     try:
         rc, out = _run_quiet(["findmnt", "--verify", "--verbose", "--tab-file", path], timeout=30)
     finally:
         os.unlink(path)
-    errors, target = set(), ""
+    errors, target, bad = set(), "", 0
     for ln in out.splitlines():
-        if ln and not ln[0].isspace() and "[" not in ln:
+        if re.search(r"parse error at line \d+", ln):
+            # (first: it starts in the first column too, and was taken for a mount point's name — a line nobody can read was saved
+            # as "checked". Counted, without the line's number: an edit above an old one moves it)
+            bad += 1
+            errors.add(f"a line that can't be read (parse error, number {bad} in the file)")
+        elif ln and not ln[0].isspace() and "[" not in ln:
             target = ln.strip()
         elif "[E]" in ln:
             errors.add(f"{target}: {ln.strip()}")
@@ -2576,7 +2656,9 @@ def fstab_verify(text: str, baseline: str | None = None) -> tuple[bool, str]:
     if not shutil.which("findmnt"):
         return True, "findmnt not available — skipped the check."
     errors, report = _findmnt_verify(text)
-    errors = {e for e in errors if "No such file" not in e and "target does not exist" not in e}
+    errors = {e for e in errors if "No such file" not in e and "target does not exist" not in e
+              # (a disk that's away: asked about on its own, see fstab_source_problem — here "I agree" couldn't overrule it)
+              and "unreachable on boot required source" not in e}
     if baseline is not None:
         old, _ = _findmnt_verify(baseline)
         errors -= old
@@ -2587,7 +2669,7 @@ def fstab_verify(text: str, baseline: str | None = None) -> tuple[bool, str]:
 
 def fstab_source_problem(e: dict) -> str | None:
     """A local disk entry that would hang the next boot: its device isn't there and it has no nofail."""
-    opts = e["options"].split(",")
+    opts = fstab_options(e["options"]).split(",")
     if e["type"] in NETWORK_FS or e["type"] in ("swap", "tmpfs", "proc", "sysfs", "devpts", "none") \
             or "nofail" in opts or "noauto" in opts or "bind" in opts:
         return None
@@ -2614,9 +2696,9 @@ def fstab_backups() -> list[Path]:
 def read_fstab() -> str | None:
     """/etc/fstab's text (with sudo when it's not readable by you — some hardened systems); None = couldn't read."""
     try:
-        return FSTAB_PATH.read_text()
+        return FSTAB_PATH.read_text(errors="surrogateescape")      # (an odd letter in an old comment)
     except OSError:
-        r = subprocess.run(["sudo", "-n", "cat", str(FSTAB_PATH)], capture_output=True, text=True)
+        r = subprocess.run(["sudo", "-n", "cat", str(FSTAB_PATH)], capture_output=True, text=True, errors="surrogateescape")
         return r.stdout if r.returncode == 0 else None
 
 
@@ -2645,7 +2727,7 @@ def apply_fstab(new_text: str, based_on: str | None = None, whole_file: bool = F
     if not ok:
         return False, "findmnt found errors, nothing was changed:\n" + report
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    ok, err = _sudo_install_bytes(new_text.encode(), FSTAB_PATH, 0o644, keep_bak=f".bak-backupmanager-{stamp}")
+    ok, err = _sudo_install_bytes(new_text.encode(errors="surrogateescape"), FSTAB_PATH, 0o644, keep_bak=f".bak-backupmanager-{stamp}")
     if not ok:
         return False, f"Couldn't write /etc/fstab: {err}"
     for old in fstab_backups()[10:]:
@@ -2721,7 +2803,9 @@ def mount_entry_now(e: dict) -> tuple[bool, str]:
         if rc != 0:
             hint = mount_hint(e["type"], out)
             return False, out.strip() + (f" — likely: {hint}" if hint else "")
-    if os.path.ismount(target):
+    # (with "on first access" the folder itself is a mount already — systemd's, waiting: the server being off read as "Mounted")
+    now = mounted_targets()
+    if next((now[k] for k in (target.rstrip("/") or "/", os.path.realpath(target)) if k in now), "autofs") != "autofs":
         return True, f"Mounted {e['spec']} at {target}."
     return False, f"{target} isn't mounted (check Live Logs / `journalctl -b` for the mount unit)."
 
@@ -2812,6 +2896,28 @@ def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None,
     return kpath, "kernel"
 
 
+def fstab_lines_of(d: dict, rows: list[dict]) -> list[dict]:
+    """The fstab lines (switched on) that mount this device or a partition on it, however they name it. Each also says which
+    device that is, and its UUID now."""
+    devs = [x for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"]] or [d]
+    try:
+        entries = [e for e in parse_fstab(read_fstab() or "") if not e["disabled"]]
+    except OSError:
+        return []
+    out = []
+    for e in entries:
+        key, _, val = e["spec"].partition("=")
+        val = val.strip('"')
+        for x in devs:
+            if key == "UUID" and val and val.lower() == (x.get("uuid") or "").lower() or \
+                    key == "LABEL" and val and val == x.get("label") or \
+                    key in ("PARTUUID", "PARTLABEL") and os.path.realpath(f"/dev/disk/by-{key.lower()}/{val}") == x["path"] or \
+                    e["spec"].startswith("/dev/") and os.path.realpath(e["spec"]) in (x["path"], os.path.realpath(x.get("stable") or "/-")):
+                out.append({**e, "dev": x["path"], "dev_uuid": x.get("uuid") or ""})
+                break
+    return out
+
+
 def list_block_devices() -> tuple[list[dict], str]:
     """Every disk, partition, LVM volume, RAID and zvol, flattened with depth (children follow their parent)."""
     if not shutil.which("lsblk"):
@@ -2869,6 +2975,7 @@ def list_block_devices() -> tuple[list[dict], str]:
                 "mounts": mps, "model": (n.get("model") or "").strip(), "serial": (n.get("serial") or "").strip(),
                 "parent": parent, "removable": bool(n.get("rm")), "ro": bool(n.get("ro")),
                 "tran": n.get("tran") or "", "depth": depth, "stable": stable, "stable_kind": kind,
+                "seq": disk_seq(kname) or disk_seq(parent),
                 "children": [c.get("kname") or c.get("name") for c in n.get("children") or []],
             })
             walk(n.get("children") or [], depth + 1, kname, portable)
@@ -2899,7 +3006,8 @@ def protected_devices() -> dict[str, str]:
         args += ["-T", mp] if mp == str(HOME) else ["--mountpoint", mp]
         rc, o = _run_quiet(args, timeout=10)
         if rc == 0 and o.strip():
-            f = o.split()
+            # (mounted "on first access": systemd's own line comes first, the real mount last)
+            f = o.strip().splitlines()[-1].split()
             srcs.append((re.sub(r"\[.*\]$", "", f[0]), f[1] if len(f) > 1 else "", why))
     try:
         for line in Path("/proc/swaps").read_text().splitlines()[1:]:
@@ -3006,15 +3114,28 @@ def partition_number(path: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def disk_seq(dev: str) -> str:
+    """The number Linux gives a disk each time it's plugged in (5.15+): tells two identical sticks apart. "" = unknown."""
+    try:
+        return (Path("/sys/class/block") / dev.rsplit("/", 1)[-1] / "diskseq").read_text().strip() if dev else ""
+    except OSError:
+        return ""
+
+
 def same_disk_guard(d: dict) -> list[list[str]]:
     """A first step before anything destructive: the drive's own name must still lead to the same /dev/sdX — after a
     SHA-256 check that took minutes, or a drive swapped while the form was open, nothing is written."""
     st = str(d.get("stable") or "")
-    if not st.startswith("/dev/disk/"):
-        return []
     q = shlex.quote
+    seq = []
+    if d.get("seq"):      # (no name of its own, or one it shares with another stick: was it plugged in again since?)
+        disk = (d["path"] if disk_seq(d["path"]) else d.get("parent") or d["path"]).rsplit("/", 1)[-1]
+        gone = f"❌ {d['path']} was unplugged or swapped - nothing was written."
+        seq = [["sh", "-c", f'[ "$(cat /sys/class/block/{q(disk)}/diskseq 2>/dev/null)" = {q(d["seq"])} ] || {{ echo {q(gone)}; exit 1; }}']]
+    if not st.startswith("/dev/disk/"):
+        return seq
     msg = f"❌ {st} is no longer {d['path']} (the drive was unplugged or swapped) - nothing was written."
-    return [["sh", "-c", f'[ "$(readlink -f {q(st)})" = {q(d["path"])} ] || {{ echo {q(msg)}; exit 1; }}']]
+    return [["sh", "-c", f'[ "$(readlink -f {q(st)})" = {q(d["path"])} ] || {{ echo {q(msg)}; exit 1; }}'], *seq]
 
 
 def wipe_all_steps(target, fresh: bool = False) -> list[list[str]]:
@@ -3106,13 +3227,13 @@ def mkfs_command(fstype: str, dev: str, label: str = "") -> list[str]:
     if fstype in ("ext4", "ext3", "ext2"):
         cmd += ["-F"] + (["-L", label[:16]] if label else [])
     elif fstype in ("xfs", "btrfs"):
-        cmd += ["-f"] + (["-L", label[:12 if fstype == "xfs" else 255]] if label else [])
+        cmd += ["-f"] + (["-L", label.encode()[:12 if fstype == "xfs" else 255].decode(errors="ignore")] if label else [])
     elif fstype == "vfat":
-        cmd += ["-F", "32"] + (["-n", label[:11].upper()] if label else [])
+        cmd += ["-F", "32"] + (["-n", lab] if (lab := re.sub(r"[^A-Za-z0-9 _-]", "", label)[:11].strip().upper()) else [])
     elif fstype == "exfat":
-        cmd += (["-L", label[:15]] if label else [])
+        cmd += (["-L", label[:11]] if label else [])
     elif fstype == "ntfs":
-        cmd += ["-f"] + (["-L", label[:32]] if label else [])
+        cmd += ["-f", "-F"] + (["-L", label[:32]] if label else [])      # (-F: a whole disk, without partitions)
     return cmd + [dev]
 
 
@@ -3186,12 +3307,12 @@ def nobody_group() -> str:
 def perm_owner_problem(user: str, group: str) -> str | None:
     import grp
     import pwd
-    if user and not user.isdigit():
+    if user and not user.isdecimal():
         try:
             pwd.getpwnam(user)
         except KeyError:
             return f"There's no user called '{user}' on this computer (a number like 1000 also works)."
-    if group and not group.isdigit():
+    if group and not group.isdecimal():
         try:
             grp.getgrnam(group)
         except KeyError:
@@ -3330,6 +3451,7 @@ def sync_target_guard(loc: str) -> str | None:
 FLEET_PROBE = r"""
 echo "HOST=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)"
 echo "NOW=$(date +%s)"
+echo "UP=$(cut -d. -f1 /proc/uptime 2>/dev/null)"
 V=""
 for f in "$HOME/backupmanager/backupmanager.py" "$HOME/Downloads/backupmanager/backupmanager.py" \
          "$HOME/.local/bin/backupmanager" /opt/backupmanager/backupmanager.py "$(command -v backupmanager 2>/dev/null)"; do
@@ -3366,28 +3488,30 @@ def _fleet_kind(unit: str) -> str:
 
 
 def parse_fleet(out: str) -> dict:
-    d: dict = {"units": [], "disks": [], "failed": 0, "version": "", "configured": False, "host": "", "now": 0}
+    d: dict = {"units": [], "disks": [], "failed": 0, "version": "", "configured": False, "host": "", "now": 0, "up": 0}
     for line in out.splitlines():
         k, _, v = line.partition("=")
         if k == "HOST":
             d["host"] = v.strip()
         elif k == "NOW":
-            d["now"] = int(v or 0) if v.strip().isdigit() else 0
+            d["now"] = int(v or 0) if v.strip().isdecimal() else 0
+        elif k == "UP":
+            d["up"] = int(v) if v.strip().isdecimal() else 0
         elif k == "BMVER":
             d["version"] = v.strip()
         elif k == "BMCFG":
             d["configured"] = True
         elif k.startswith("FAILED_"):
-            d["failed"] += int(v) if v.strip().isdigit() else 0
+            d["failed"] += int(v) if v.strip().isdecimal() else 0
         elif k == "DISK":
             mp, _, pct = v.rpartition("|")
-            if pct.isdigit():
+            if pct.isdecimal():
                 d["disks"].append((mp, int(pct)))
         elif k == "UNIT":
             scope, unit, ts, rest = (v.split("|", 3) + ["", "", "", ""])[:4]
             props = dict(x.split("=", 1) for x in rest.split("|") if "=" in x)
             d["units"].append({"scope": scope, "unit": unit, "kind": _fleet_kind(unit),
-                               "end": int(ts) if ts.isdigit() else 0, "active": props.get("ActiveState", ""),
+                               "end": int(ts) if ts.isdecimal() else 0, "active": props.get("ActiveState", ""),
                                "result": props.get("Result", ""), "status": props.get("ExecMainStatus", "")})
     return d
 
@@ -3403,12 +3527,17 @@ def fleet_summary(d: dict) -> dict:
     newest = max(ends) if ends else 0
     oldest = min(ends) if ends else 0
     stale = [u for u in backups if u["kind"] == "backup" and u["end"] and now - u["end"] > FLEET_STALE_DAYS * 86400]
+    # (no end time: it hasn't finished once since that computer started — it counted as neither old nor failed: "all good")
+    never = [u for u in backups if u["kind"] == "backup" and not u["end"] and u["active"] not in ("active", "activating", "failed")]
     full = [(m, p) for m, p in d["disks"] if p >= 90]
     why = []
     if bad:
         why.append(f"{len(bad)} job(s) failed")
     if stale:
         why.append(f"{len(stale)} backup(s) older than {FLEET_STALE_DAYS} days")
+    if never and (d.get("up", 0) > FLEET_STALE_DAYS * 86400 or len(never) == len([u for u in backups if u["kind"] == "backup"])):
+        days = d.get("up", 0) // 86400
+        why.append(f"{len(never)} backup(s) haven't run since it started" + (f" ({days} days ago)" if days else ""))
     if mounts_down:
         why.append(f"{len(mounts_down)} mount(s) down")
     if full:
@@ -3432,6 +3561,8 @@ def fetch_fleet(h: dict | None) -> dict:
         return {"error": str(e)}
     if h is not None and res.returncode == 255:
         err = res.stderr.lower()
+        if ssh_key_changed(err):
+            return {"error": "⚠️ its host key changed — reinstalled? If not, look at it before you log in"}
         return {"error": "needs a key login (set it up on the SSH page)"
                 if ("permission denied" in err or "password" in err or "publickey" in err) else "unreachable"}
     d = parse_fleet(res.stdout)
@@ -3560,6 +3691,8 @@ def rclone_collect(fields: list[dict], values: dict, current: dict | None = None
         else:
             sv = (v or "").strip() if isinstance(v, str) else str(v or "")
             if f["kind"] == "input" and not sv:
+                if current.get(name) not in (None, "") and not f["_opt"].get("IsPassword") and not f["_opt"].get("Sensitive"):
+                    args.append(f"{name}=")      # (emptied on purpose: it stayed as it was, and "nothing changed" was said)
                 continue
             if f.get("_expand") and sv.startswith("~"):
                 sv = os.path.expanduser(sv)      # a full path: jobs that run as root must find the same file
@@ -3579,7 +3712,7 @@ def zpool_protection(pool: str) -> tuple[str | None, str | None]:
     for mp, why in targets.items():
         args = ["findmnt", "-n", "-o", "SOURCE,FSTYPE"] + (["-T", mp] if mp == str(HOME) else ["--mountpoint", mp])
         rc, out = _run_quiet(args, timeout=10)
-        f = out.split()
+        f = (out.strip().splitlines() or [""])[-1].split()      # (the top mount: "on first access" has systemd's own line before it)
         if rc == 0 and len(f) >= 2 and f[1] == "zfs" and f[0].split("/")[0] == pool:
             if mp == "/":
                 return f"{pool} holds the running system (/) — it can't be removed while the computer runs from it.", None
@@ -3694,6 +3827,12 @@ def read_root_file(path: str) -> tuple[str, str]:
         return "", f"{path}: {e.strerror or e}"
 
 
+def oncal_days_out(cal: str) -> str:
+    """"Every N days" written as the days themselves (01,22): for "1/22" systemd finds no next run after some dates in time zones
+    with summer time (seen with 255: none after February 2027), and the timer would stop for good."""
+    return re.sub(r"(?<=-)0?1/(\d+)(?= |$)", lambda m: ",".join(f"{d:02d}" for d in range(1, 32, max(1, int(m.group(1))))), cal or "")
+
+
 def cron_to_oncalendar(cron: str) -> str | None:
     """Standard 5-field cron → systemd OnCalendar (numbers, *, lists, ranges, */n). None if unsupported."""
     short = {"@hourly": "hourly", "@daily": "daily", "@midnight": "daily", "@weekly": "weekly", "@monthly": "monthly",
@@ -3750,7 +3889,7 @@ def cron_to_oncalendar(cron: str) -> str | None:
     mo = "1/" + mo[2:] if mo.startswith("0/") else mo
     if m.startswith("0/"):
         m = f"00/{m[2:]}"
-    return f"{dpart}*-{mo}-{d} {h}:{m}:00"
+    return oncal_days_out(f"{dpart}*-{mo}-{d} {h}:{m}:00")
 
 
 def oncalendar_ok(cal: str) -> bool | None:
@@ -3967,6 +4106,7 @@ def br_script(job: dict) -> str:
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   # (the real folders: each still where it was when the plan was saved — not a link to /root or /etc)
+                  # (one that leads elsewhere stops it; one that isn't there was left out above)
                   '        bm_same_place "${SAVED[@]}" || exit 22\n'
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
                   '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
@@ -4039,7 +4179,8 @@ use_dest() {{   # the repository, password and settings of destination N
 notify() {{   # notify TITLE COLOR [DETAIL] [REPORT]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
     local C=""
     case "$2" in 3066993) C=ok ;; 15158332) C=fail ;; esac
-    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C" "${{4:-}}"
+    [[ "$1" == *"finished with warnings"* ]] && C=ok      # (it ran: an outside monitor called it "missing" for as long as a folder was away)
+    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(uname -n)" "$2" "${{3:-}}" "$C" "${{4:-}}"
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 bm_last_snap() {{   # the newest snapshot of this destination's plan (its host and tags), or nothing
@@ -4131,10 +4272,10 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
-RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(hostname)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
+RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(uname -n)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
-    use_dest "$D"
+    use_dest "$D"; GONE=()
     WHERE="$PLAN → $(repo_show)"
     [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $WHERE"
     if [ "$ON" != 1 ]; then
@@ -4146,6 +4287,13 @@ for D in $(seq 0 $((NDEST - 1))); do
     # (continue from the plan's newest snapshot: with a folder added, restic's own pick — same folders — finds none
     # and would read everything again; this way only the new folder is read)
     export BM_PARENT; BM_PARENT=$(bm_last_snap)
+    # (a folder that isn't there is skipped, the others are backed up. Worked out HERE, never inside the block below: what is set on
+    # the left of a pipe is lost — the skip was then said as "✅", and the old snapshots holding that folder were removed)
+    if [ "$REAL" = 1 ]; then
+        GOP=(); GOS=(); for P in "${{PATHS[@]}}"; do if [ -d "$P" ] || [ -f "$P" ]; then GOP+=("$P"); else GONE+=("$P"); fi; done
+        for P in "${{SAVED[@]}}"; do [ -e "${{P%%::*}}" ] && GOS+=("$P"); done
+        [ ${{#GOP[@]}} -gt 0 ] && {{ PATHS=("${{GOP[@]}}"); SAVED=("${{GOS[@]}}"); }}
+    fi
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}
@@ -4179,11 +4327,27 @@ for D in $(seq 0 $((NDEST - 1))); do
             [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
         done
     fi
-    if [ "$SRC_EMPTY" = 1 ]; then
+    # (skipped, or not there at the place its container path stands for: the snapshot is made without it, and the old ones hold
+    # its last good copy)
+    if [ "$REAL" != 1 ]; then for S in "${{EMPTYCHK[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
+    # (empty now, with files at an earlier run, while others still have theirs: a drive that isn't mounted looks just like that)
+    HADNOTE=""
+    if [ "$SRC_EMPTY" != 1 ]; then for S in "${{EMPTYCHK[@]}}"; do
+        [ -d "$S" ] || continue
+        HN="{BR_CACHE_DIR}/.had-files-{hashlib.sha256(str(job['name']).encode()).hexdigest()[:12]}-$(printf '%s' "$S" | md5sum | cut -c1-12)"
+        if [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then : > "$HN" 2>/dev/null
+        elif [ -e "$HN" ]; then GONE+=("$S (empty now, it had files before)"); HADNOTE="$HADNOTE $HN"; fi
+    done; fi
+    if [ ${{#GONE[@]}} -gt 0 ]; then
+        echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. Old snapshots were NOT thinned: they hold its last good copy${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
+    elif [ "$SRC_EMPTY" = 1 ]; then
         echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
     elif [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
         echo "--- retention: ${{KEEP[*]}} ---"
-        if ! restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}"; then
+        ODD=$(restic "${{FLAGS[@]}}" --no-lock snapshots --json --host "$HOST" --tag "$FIRST_TAG" 2>/dev/null | bm_clock_odd)
+        if [ -n "$ODD" ]; then
+            echo "      🕰 snapshot ${{ODD%% *}} is dated ${{ODD#* }}, later than now ($(date '+%Y-%m-%d %H:%M')): old snapshots were NOT thinned (cleaning up by date would delete the wrong ones). Is this computer's clock right? If it is, remove just that one: restic forget ${{ODD%% *}} - or wait until that date has passed" >> "$RES"; RES_RC=3
+        elif ! restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}"; then
             echo "      ⚠️ retention (removing old snapshots) failed" >> "$RES"; RES_RC=3
         fi
     else
@@ -4577,7 +4741,7 @@ ExecStart=/bin/bash {script_dest}
 Description=Schedule for backupmanager Backrest plan '{job['plan_id']}'
 
 [Timer]
-OnCalendar={timer}
+OnCalendar={oncal_days_out(timer)}
 Persistent=true
 RandomizedDelaySec=2m
 
@@ -4723,7 +4887,7 @@ def _boot_id() -> str:
 def trash_keep_setting(state: dict) -> str:
     """'30' (days), '0' (until I delete them) or 'N' (until the computer restarts)."""
     k = str(state.get("trash_keep", state.get("trash_days", 30))).strip().upper()
-    return k if k == "N" or k.isdigit() else "30"
+    return k if k == "N" or k.isdecimal() else "30"
 
 
 ACTIVITY_LOG = CONFIG_DIR / "activity.log"                 # one JSON line per change made with this tool
@@ -5005,7 +5169,9 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
         "On first start it offers to install the tools it needs (rclone, restic, borg …).",
         "If you made a config backup (🛟 Backups › Config Backup & Restore), restore it first — that brings back "
         "every job, remote and setting in one go. Config backups:"] +
-        [f"  • '{j.get('name', '?')}' → {j.get('dest') or j.get('remote') or j.get('target') or '?'}"
+        [f"  • '{j.get('name', '?')}' → " + (", ".join(cfgbak_dest_label(d) for d in j.get("dests") or [] if isinstance(d, dict))
+                                           or "(no destination — edit it)") + (" — encrypted: its passphrase isn't on this sheet"
+                                                                               if j.get("encrypt") else "")
          for j in state.get("cfgbak_jobs", [])] +
         ([] if state.get("cfgbak_jobs") else ["  • none scheduled — add one, this sheet is the fallback"])))
     remotes = get_rclone_remotes_detailed()
@@ -5197,7 +5363,7 @@ def trash_purge(keep: str) -> int:
     n, boot, btime = 0, _boot_id(), _boot_time()
     for m in trash_items():
         old = (keep == "N" and m.get("boot_id") != boot) or \
-              (keep.isdigit() and int(keep) > 0 and time.time() - m.get("when", 0) > int(keep) * 86400)
+              (keep.isdecimal() and int(keep) > 0 and time.time() - m.get("when", 0) > int(keep) * 86400)
         if old:
             shutil.rmtree(m["dir"], ignore_errors=True)
             n += 1
@@ -5408,7 +5574,17 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
             state[lst_key].remove(entry)      # (not listed as restored: the deleted copy stays, to try again)
             return False, notes + more
         notes += more
-    units = m.get("units", [])
+    # (its script written again by this version: the old one lacks every fix since — one of them deleted every backup of a job with all
+    # its keep numbers at 0)
+    fresh = True
+    if kind in ("restic", "borg", "kopia", "tar"):
+        try:
+            fresh, msg = (generate_restic_backup_files if kind == "restic" else generate_engine_backup_files)(entry, state)
+        except OSError as e:
+            fresh, msg = False, e.strerror or str(e)
+        notes.append("✅ its script was written again by this version" if fresh else
+                     f"⚠️ its script couldn't be written again ({msg}): its timer stays off. Open ✏️ Edit and save it once.")
+    units = m.get("units", []) if fresh else []
     if any(u["scope"] == "user" for u in units):
         run_systemctl_user("daemon-reload")
     for u in units:
@@ -5577,7 +5753,7 @@ def local_users() -> list[tuple[str, int, int]]:
     try:
         for line in Path("/etc/passwd").read_text().splitlines():
             f = line.split(":")
-            if len(f) >= 7 and f[2].isdigit() and 1000 <= int(f[2]) < 60000 and not f[6].endswith(("nologin", "false")):
+            if len(f) >= 7 and f[2].isdecimal() and 1000 <= int(f[2]) < 60000 and not f[6].endswith(("nologin", "false")):
                 users.append((f[0], int(f[2]), int(f[3])))
     except OSError:
         pass
@@ -5885,8 +6061,11 @@ def state_repair_types(data: dict) -> list[str]:
             if why or put:
                 fixed.append(f"{k}: {j.get('label') or j.get('name') or j.get('id') or '?'} ({why or ', '.join(put)})")
     if fixed:
-        with contextlib.suppress(Exception):
-            log_activity("Settings", "Damaged parts of the settings file were set back to empty", ", ".join(fixed))
+        with contextlib.suppress(Exception):      # (said once, not at every read: the every-minute monitor filled the activity log with it)
+            mark, said = CONFIG_DIR / ".repaired", hashlib.md5("|".join(fixed).encode("utf-8", "replace")).hexdigest()
+            if not mark.exists() or mark.read_text() != said:
+                mark.write_text(said)
+                log_activity("Settings", "Damaged parts of the settings file were set back to empty", ", ".join(fixed))
     return fixed
 
 
@@ -6102,6 +6281,18 @@ def save_state(state: dict) -> None:
                 lk.close()
 
 
+def take_in_settings(state: dict) -> None:
+    """What another window saved meanwhile, taken in before work over all jobs: a job removed there was written and switched on again."""
+    with contextlib.suppress(OSError, ValueError):
+        text = STATE_FILE.read_text()
+        base = _state_base(state)
+        if base and text != base[0]:
+            theirs = json.loads(text)
+            if isinstance(theirs, dict):
+                _take_in_place(state, merge_settings(base[1], json.loads(json.dumps(state)), theirs))
+                _state_base_set(state, text)
+
+
 def _save_state_locked(state: dict) -> None:
     try:
         old_text = STATE_FILE.read_text() if STATE_FILE.exists() else ""
@@ -6208,15 +6399,32 @@ def run_systemctl_system_status(unit: str) -> str:
         return "unknown"
 
 
-def get_restic_timer_status(slug: str) -> dict:
+def unit_states(units: list[str], user: bool = True) -> dict[str, dict]:
+    """The state of many units in one go: {unit: {"ActiveState", "UnitFileState"}}. (One systemctl per job stopped the screen for
+    seconds with many jobs.)"""
+    out: dict[str, dict] = {}
+    for i in range(0, len(units), 150):
+        rc, text = _run_quiet(["systemctl", *(["--user"] if user else []), "show", "-p", "Id,ActiveState,UnitFileState", "--",
+                               *units[i:i + 150]], timeout=30)
+        for b in text.split("\n\n") if rc == 0 else []:
+            d = dict(ln.split("=", 1) for ln in b.splitlines() if "=" in ln)
+            if d.get("Id"):
+                out[d["Id"]] = d
+    return out
+
+
+def get_restic_timer_status(slug: str, states: dict | None = None) -> dict:
     timer_name = f"restic-backup-{slug}.timer"
     service_name = f"restic-backup-{slug}.service"
     timer_path = SYSTEMD_USER_DIR / timer_name
     installed = timer_path.exists()
     # (one systemctl call, not three: this runs for every job each time the page is refreshed)
-    _ok, out = run_systemctl_user("show", "-p", "ActiveState,UnitFileState", "--", timer_name, service_name)
-    blocks = [dict(line.split("=", 1) for line in b.splitlines() if "=" in line) for b in out.split("\n\n")]
-    tm, sv = (blocks + [{}, {}])[:2]
+    if states and timer_name in states and service_name in states:
+        tm, sv = states[timer_name], states[service_name]
+    else:
+        _ok, out = run_systemctl_user("show", "-p", "ActiveState,UnitFileState", "--", timer_name, service_name)
+        blocks = [dict(line.split("=", 1) for line in b.splitlines() if "=" in line) for b in out.split("\n\n")]
+        tm, sv = (blocks + [{}, {}])[:2]
     timer_active, timer_enabled = tm.get("ActiveState", ""), tm.get("UnitFileState", "")
     svc_active = sv.get("ActiveState", "")
     return {
@@ -6467,7 +6675,7 @@ def zpool_members(status_text: str) -> list[tuple[str, str, bool]]:
         if not m:
             continue
         was = re.search(r"was (/dev/\S+)", m.group(3))
-        if m.group(1).isdigit() and not was:
+        if m.group(1).isdecimal() and not was:
             continue
         out.append((m.group(1) if not was else f"{m.group(1)}|{was.group(1)}", m.group(2), vdev_kind is not None))
     return sorted(out, key=lambda x: x[1] == "ONLINE")
@@ -6787,7 +6995,7 @@ def _run_maybe_sudo(cmd: list[str]) -> subprocess.CompletedProcess:
     The app primes sudo credentials (sudo -v, outside the TUI) before calling helpers
     that use this, so `sudo -n` never blocks on a hidden password prompt.
     """
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", "LANGUAGE": ""})
     if res.returncode == 0:
         return res
     err = (res.stderr or res.stdout).lower()
@@ -6875,21 +7083,18 @@ def set_btrfs_subvolume_mountpoint(
     if persist_fstab:
         uuid = _fs_uuid_for_device(device)
         source = f"UUID={uuid}" if uuid else device
-        fstab_line = f"{source}  {mp_path}  btrfs  {full_opts}  0  0\n"
+        # (saved like every other entry: checked, escaped, never joined to the file's last line — and with nofail, or a drive
+        # that's unplugged stops the next start)
+        opts = full_opts if {"nofail", "noauto"} & set(full_opts.split(",")) else full_opts + ",nofail"
         try:
-            existing = Path("/etc/fstab").read_text(errors="replace")
-            already = any(
-                len(ln.split()) >= 2 and ln.split()[1] == str(mp_path)
-                for ln in existing.splitlines() if not ln.lstrip().startswith("#")
-            )
-            if not already:
-                helper_cmd = (
-                    f"cp /etc/fstab /etc/fstab.bak.backupmanager && "
-                    f"printf '%s' {shlex.quote(fstab_line)} >> /etc/fstab"
-                )
-                f_res = subprocess.run(["sudo", "-n", "sh", "-c", helper_cmd], capture_output=True, text=True)
-                if f_res.returncode != 0:
-                    return True, f"Mounted at '{mp_path}', but /etc/fstab update failed: {(f_res.stderr or f_res.stdout).strip()}"
+            base = read_fstab()
+            if base is None:
+                return True, f"Mounted at '{mp_path}', but /etc/fstab couldn't be read, so it isn't mounted at the next start."
+            if not any(e["file"] == str(mp_path) and not e["disabled"] for e in parse_fstab(base)):
+                good, msg = apply_fstab(fstab_with(base, {"spec": source, "file": str(mp_path), "type": "btrfs", "options": opts,
+                                                          "dump": "0", "pass": "0", "label": ""}), base)
+                if not good:
+                    return True, f"Mounted at '{mp_path}', but /etc/fstab wasn't changed: {msg[:400]}"
         except Exception as e:
             return True, f"Mounted at '{mp_path}', but could not update /etc/fstab: {e}"
 
@@ -6996,7 +7201,8 @@ def find_remote_dependents(state: dict, remote_name: str) -> dict:
 # --- renaming an rclone remote: carry every job, mount and script over to the new name ---
 def _remote_ref_re(old: str) -> re.Pattern:
     # 'old:' at the start of a location, after a comma / space / quote, or after 'rclone:' (restic repositories)
-    return re.compile(r"(?<![\w.@-])" + re.escape(old) + r":")
+    # (never restic's own "sftp:HOST:": that's a computer's name, which a remote may share)
+    return re.compile(r"(?<![\w.@-])(?<!sftp:)" + re.escape(old) + r":")
 
 
 def _rename_in(obj, rx: re.Pattern, new: str):
@@ -7624,7 +7830,11 @@ def scan_stale_and_conflicting_mounts(state: dict) -> dict:
                 content = unit_file.read_text(errors="replace")
             except Exception:
                 continue
-            if "rclone" in content and "mount" in content:
+            # (only one that mounts the same folder as a mount of yours: any other was called "conflicting" too, and the window's
+            # button switched it off)
+            if "rclone" in content and "mount" in content and any(
+                    re.search(r"(?<![\w./-])" + re.escape(m["mount_point"].rstrip("/")) + r"/?(?![\w./-])", content)
+                    for m in state.get("mounts", []) if m.get("scope", "user") == "user" and m["mount_point"].rstrip("/")):
                 status = run_systemctl_system_status(unit_file.name)
                 if status in ("active", "activating", "restarting"):
                     conflicting_system_units.append(unit_file.name)
@@ -7809,7 +8019,7 @@ def get_active_sync_jobs() -> list[dict]:
         clk_tck = 100
 
     for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
+        if not entry.name.isdecimal():
             continue
         pid = int(entry.name)
         try:
@@ -8533,7 +8743,7 @@ def split_remote_spec(spec: str) -> tuple[str, str]:
     if ":" not in spec:
         return "", spec
     name, _, sub = spec.partition(":")
-    return name + ":", sub.strip("/")
+    return name + ":", remote_path(sub)
 
 
 def safe_unit_slug(text: str, fallback: str = "mount") -> str:
@@ -8876,7 +9086,8 @@ bm_kept_low_space() {   # bm_kept_low_space FOLDER → true when its disk has le
     local P="$1" U
     while [[ -n "$P" && ! -e "$P" ]]; do P=$(dirname -- "$P"); done
     [[ "$P" == /* ]] || return 1
-    U=$(df -P -- "$P" 2>/dev/null | awk 'NR==2 {sub("%", "", $5); print $5}')
+    # (asked for by name: a device called "//nas/My Share" moved the columns, its disk read as full, and every kept copy went)
+    U=$(df --output=pcent -- "$P" 2>/dev/null | tail -n 1 | tr -dc 0-9)
     [[ "$U" =~ ^[0-9]+$ ]] && (( U >= 90 ))
 }
 bm_kept_tidy() {   # bm_kept_tidy FOLDER [user@host] — at the start of a one-way / copy run, whether it goes on or is
@@ -8911,9 +9122,8 @@ bm_keep_after() {   # bm_keep_after copy|sync [extra flags]: kept folders past t
 }
 # a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
 # — an earlier try's "too many deletes" must never be what decides the next step
-bm_bisync() { BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); local BR
-    # (rclone's own exit 7 — a critical stop, 1.69 and newer — is not this script's 7, "held for you to decide")
-    rclone bisync "$@"; BR=$?; (( BR == 7 )) && BR=107; return $BR; }
+# (rclone's own exit 7 — a critical stop, 1.69 and newer — is not this script's 7, "held for you to decide": 107)
+bm_bisync() { local BR; BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; BR=$?; (( BR == 7 )) && BR=107; return $BR; }
 bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
@@ -9051,7 +9261,7 @@ append_log_file() {
 
 json_escape() {
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | tail -c 6000 | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//'
     fi
@@ -9128,7 +9338,7 @@ hub_unlock() {   # DEST — only our own (the whole token)
 
 send_sync_warning() {   # TITLE TEXT [NAMES] — something worth knowing after a run that worked (Discord + the others)
     local HOST PAYLOAD D
-    HOST=$(hostname)
+    HOST=$(uname -n)
     send_extras "⚠️ $1 on $HOST" 15105570 "$2${3:+$'\n'$3}"
     # (the names in a code block: __init__.py or my_file.txt shown as typed, not as formatting)
     D="$2"; [[ -n "${3:-}" ]] && D="$D"$'\n'"\`\`\`"$'\n'"${3//\`/\'}"$'\n'"\`\`\`"
@@ -9143,7 +9353,7 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
     # nobody knew there were two versions now. The same file on both sides ("Files are equal") isn't one)
     # (rclone says it two ways: "Files are equal! Skipping: x" and "x: Files are equal but will copy anyway…")
     SAME=$( { sed -nE 's/.*Files are equal! Skipping: //p' "$L"; sed -nE 's/.*INFO +: (.+): Files are equal but will copy anyway.*/\1/p' "$L"; } 2>/dev/null | sort -u)
-    NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u | grep -vxF -- "$SAME" 2>/dev/null)
+    NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u | grep -vxFf <(printf '%s\n' "$SAME") 2>/dev/null)
     [[ -z "$SAME" ]] && NAMES=$(sed -nE 's/.*New or changed in both paths +- +//p' "$L" 2>/dev/null | sort -u)
     N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
     if (( ${N:-0} > 0 )); then
@@ -9193,9 +9403,9 @@ post_to_discord() {
 # a warning of its own (not a failed run: the repeat rule isn't touched)
 bm_warn() {   # bm_warn TITLE TEXT
     local BM_GATE_PREV="" T
-    send_extras "$1 on $(hostname)" 15105570 "$2"
+    send_extras "$1 on $(uname -n)" 15105570 "$2"
     T=$(json_escape "$2")
-    post_to_discord "{\"username\": \"Sync Bot\", \"embeds\": [{\"title\": \"$(json_escape "$1") on $(hostname)\", \"color\": 15105570, \"description\": \"$T\"}]}"
+    post_to_discord "{\"username\": \"Sync Bot\", \"embeds\": [{\"title\": \"$(json_escape "$1") on $(uname -n)\", \"color\": 15105570, \"description\": \"$T\"}]}"
 }
 
 @@GATE@@
@@ -9228,7 +9438,7 @@ send_discord_error() {
         LAST_ERR+=" - and because of it nothing was removed in Path 2 this run (rclone's own safety: the mirror catches up once every file can be read)"
     log_msg "$LAST_ERR"
     bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
-    HOST=$(hostname)
+    HOST=$(uname -n)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
     LAST_ERR=$(json_escape "$LAST_ERR")
@@ -9255,15 +9465,18 @@ EOF
 send_discord_missing_marker() {
     local WHERE="$1" SIDE="$2" WHY
     WHY=$(json_escape "${3:-no .sync marker}")
-    # At most one alert per location per hour, even across restarts.
+    # At most one alert per location a day, even across restarts.
     local STAMP="$BISYNC_STATE_DIR/alerted_$(printf '%s' "$WHERE" | md5sum | awk '{print $1}')"
-    if [[ -f "$STAMP" ]] && (( $(date +%s) - $(stat -c %Y "$STAMP") < 3600 )); then
-        return
+    local HOW AGE; @@WARN_HOW@@      # (once a day, or as set under Notifications › Advanced)
+    if [[ -f "$STAMP" ]]; then
+        AGE=$(( $(date +%s) - $(stat -c %Y "$STAMP") ))
+        [[ "$HOW" == once ]] && (( AGE >= 0 && AGE < 2592000 )) && return
+        (( AGE >= 0 && AGE < $([[ "$HOW" == always ]] && echo 3600 || echo 82800) )) && return
     fi
     touch "$STAMP"
     give_back "$STAMP"
     local HOST PAYLOAD
-    HOST=$(hostname)
+    HOST=$(uname -n)
     send_extras "🛑 Sync Skipped: .sync marker problem on $HOST" 15105570 \
         "Job $JOB_ID didn't run because of the .sync safety marker in $SIDE ($WHERE): ${3:-no .sync marker}"
     PAYLOAD=$(cat <<EOF
@@ -9289,7 +9502,7 @@ send_discord_success() {
     local ITEMS TOTAL LIST SAFE HOST PAYLOAD
     local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"
     bm_gate "Sync" 3066993
-    [[ "$BM_FORCE" == 1 ]] && send_extras "✅ Recovered: sync $JOB_ID on $(hostname)" 3066993 \
+    [[ "$BM_FORCE" == 1 ]] && send_extras "✅ Recovered: sync $JOB_ID on $(uname -n)" 3066993 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"It works again."
     ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\2] \1/')
     if [[ -z "$ITEMS" && "$SYNC_TOOL" == rsync ]]; then   # rsync's --itemize-changes lines: >f… copied, *deleting
@@ -9301,7 +9514,7 @@ send_discord_success() {
     if [ "$TOTAL" -gt 15 ]; then
         LIST="${LIST}"$'\n'"...and $((TOTAL - 15)) more file(s)."
     fi
-    HOST=$(hostname)
+    HOST=$(uname -n)
     send_extras "✅ Sync Completed ($MODE, job $JOB_ID) on $HOST" 3066993 "$TOTAL file(s) changed:"$'\n'"$LIST"
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     SAFE=$(json_escape "$LIST")
@@ -9446,7 +9659,7 @@ bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own
 # pointed at system files. A side whose files have no real permissions (exFAT, NTFS, most Windows shares — every
 # file looks private there, or chmod does nothing) is never used as the model, and the log says so.)
 perm_real() {   # DIR — a filesystem with real permissions? (asked, nothing written: a source may be read-only)
-    case "$(findmnt -n -o FSTYPE --target "$1" 2>/dev/null)" in
+    case "$(findmnt -n -o FSTYPE --target "$1" 2>/dev/null | tail -n 1)" in
         vfat|exfat|msdos|ntfs|ntfs3|fuseblk|cifs|smb3) return 1 ;;
     esac
     return 0
@@ -9849,9 +10062,15 @@ sync_worker() {
                         log_msg "Couldn't list both sides to compare them before a two-way baseline - nothing was changed; the next run tries again."
                         rm -f "$A" "$B" "$D" "$E"; return 1
                     fi
-                    sort -o "$A" "$A"; sort -o "$B" "$B"
-                    join -t $'\t' "$A" "$B" | awk -F'\t' '$2 != $4 || substr($3, 1, 19) != substr($5, 1, 19) {print $1}' >> "$D"
-                    rm -f "$A" "$B"
+                    # (one order for all three, by the name alone: in other languages join dropped pairs, and a differing file was missed)
+                    local J; J=$(mktemp)
+                    if ! { LC_ALL=C sort -t $'\t' -k1,1 -o "$A" "$A" && LC_ALL=C sort -t $'\t' -k1,1 -o "$B" "$B" && \
+                           LC_ALL=C join -t $'\t' "$A" "$B" > "$J"; }; then
+                        log_msg "Couldn't compare both sides before a two-way baseline - nothing was changed; the next run tries again."
+                        rm -f "$A" "$B" "$D" "$E" "$J"; return 1
+                    fi
+                    < "$J" awk -F'\t' '$2 != $4 || substr($3, 1, 19) != substr($5, 1, 19) {print $1}' >> "$D"
+                    rm -f "$A" "$B" "$J"
                 fi
                 if [[ -s "$D" ]]; then
                     log_msg "These differ between $SOURCE and $DEST: $(sort -u "$D" | head -n 10 | paste -sd ',' | cut -c1-400)"
@@ -9980,7 +10199,7 @@ sync_worker() {
                 rclone sync "$BO" "$BH" "${OPTS[@]}" --backup-dir "$(if [[ "$BH" == *: ]]; then printf '%s' "$BH"; else printf '%s/' "${BH%/}"; fi).backupmanager-kept/replaced-$BT" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
                 if (( EXIT_CODE != 0 )); then
-                    log_msg "ERROR: bringing the files back to $BH didn't finish (exit $EXIT_CODE): $(bm_why "$RUN_LOG"). Nothing was synced; the next run goes on with it first."
+                    log_msg "ERROR: bringing the files back to $BH didn't finish (code $EXIT_CODE): $(bm_why "$RUN_LOG"). Nothing was synced; the next run goes on with it first."
                     append_log_file "$RUN_LOG"
                     send_discord_error "$SOURCE" "$DEST" "bringing files back" "$EXIT_CODE" "$RUN_LOG"
                     rm -f "$RUN_LOG"
@@ -10024,7 +10243,7 @@ sync_worker() {
                     # that was stopped part-way. Remove it and try again.
                     local LCK
                     LCK=$(bm_lastrun | grep -oiE "prior lock file found: [^ ]+\.lck" | tail -n 1 | sed -E 's/^prior lock file found: //I')
-                    if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $SOURCE " >/dev/null 2>&1; then
+                    if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $(printf '%s' "$SOURCE" | sed 's/[][\.*^$+?(){}|]/\\&/g') " >/dev/null 2>&1; then
                         log_msg "Removing stale bisync lock left by an interrupted run: $LCK"
                         rm -f "$LCK"
                         bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
@@ -10277,6 +10496,8 @@ run_job() {
         wait "$P"; PRC=$?
         (( PRC == 0 )) && continue
         (( PRC == 12 && RC != 0 )) && continue
+        # (a real error wins over "skipped" and "busy" of another destination)
+        [[ "$RC" != 0 && ! "$RC" =~ ^(3|4|12|13|14)$ && "$PRC" =~ ^(3|4|12|13|14)$ ]] && continue
         RC=$PRC
     done
     N=$(awk '{s += $1} END {print s + 0}' "$COUNT_FILE" 2>/dev/null)
@@ -10780,7 +11001,7 @@ def root_conf_problem(data: bytes) -> str | None:
             return None
     encrypted = rclone_conf_encrypted(data.decode("utf-8", "replace"))
     for ln in text.splitlines():
-        kv = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", ln)
+        kv = re.match(r"^\s*[\"'`]*([A-Za-z0-9_]+)[\"'`]*\s*[=:]\s*(.+?)\s*$", ln)     # (rclone reads "key: value" and quoted keys too)
         if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
             return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
                     "Use rclone's own SSH (key_file) for that remote, or run this job as you")
@@ -10813,7 +11034,7 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
         m = re.match(r"^\s*\[(.+)\]\s*$", ln)
         if m:   # (a short hash too: [a b] and [a_b] must never share a file)
             section = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1)) + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:6]
-        kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.+?)\s*$", ln)
+        kv = re.match(r"^(\s*[\"'`]*)([A-Za-z0-9_]+)([\"'`]*\s*[=:]\s*)(.+?)\s*$", ln)
         if kv and section:
             val = os.path.expanduser(kv.group(4))
             # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
@@ -11462,7 +11683,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "WATCH": sync_watch_sides(job),
         # (modtime stays in: where the place keeps file times, "the newer one wins" still works — rclone ignores
         # it with a warning where it doesn't)
-        "GATE": alert_gate_bash(f"sync-{job.get('id')}", job.get("alert_repeat", "hourly")),
+        # (root's script reads nothing of yours: see alert_gate_bash)
+        "WARN_HOW": "HOW=always" if root else f'HOW=$(cat -- "{_bash_dq(str(WARN_REPEAT_FILE))}" 2>/dev/null)',
+        "GATE": alert_gate_bash(f"sync-{job.get('id')}", job.get("alert_repeat", "hourly"), root=root),
         # (only a mirror into Drive: there, nothing on this side ever matches a shortcut, so it's what gets deleted —
         # a two-way job or a copy FROM Drive would instead see shortcut contents as gone and remove them here)
         "DRIVE_SKIP": "true" if job.get("mode", "oneway") == "oneway" and _sync_dest_is_drive(job) else "false",
@@ -11525,7 +11748,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "RCLONE_BUILTIN_EXCL",
+        safe = val if key in ("GATE", "WARN_HOW", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "RCLONE_BUILTIN_EXCL",
                                   "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "BWLIMIT_RCLONE",
                                   "BWLIMIT_RSYNC") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
@@ -11994,9 +12217,16 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         # (what a two-way sync knew is from before it was something else: files deleted meanwhile in Copy mode, which
         # promises to delete nothing, were deleted on the other side by its first two-way run. It starts afresh, which
         # never deletes; files that differ are shown to you first)
-        if job.get("mode") == "bisync" and job.get("trigger") != "cron-root":
+        if job.get("mode") == "bisync":
             for d in sync_dests(job):
                 h = hashlib.md5(f"{job['source']}|{d}".encode()).hexdigest()
+                if job.get("trigger") == "cron-root":      # (root keeps its own)
+                    r = subprocess.run(["sudo", "-n", "rm", "-f", "--", str(sync_run_dirs(job)["bisync"] / f"bisync_{h}.root.init")],
+                                       capture_output=True, text=True)
+                    if r.returncode:
+                        return False, ("couldn't reset what root's two-way sync knew from before (needs sudo). Not saved: its first run could "
+                                       "delete files on the other side.")
+                    continue
                 with contextlib.suppress(OSError, KeyError):
                     (sync_run_dirs(job)["bisync"] / f"bisync_{h}.init").unlink(missing_ok=True)
     if job.get("paused"):
@@ -12310,7 +12540,7 @@ def sync_hold(job: dict) -> dict | None:
             continue
         what = (lines[0] if lines else "").split()
         dest = lines[1] if len(lines) > 1 else (sync_dests(job) or [""])[0]
-        if what[:1] == ["deletes"] and len(what) > 1 and what[1].isdigit():
+        if what[:1] == ["deletes"] and len(what) > 1 and what[1].isdecimal():
             return {"kind": "deletes", "n": int(what[1]), "dest": dest}
         if what[:1] == ["toomany"]:
             return {"kind": "toomany", "dest": dest}
@@ -12319,7 +12549,7 @@ def sync_hold(job: dict) -> dict | None:
         if what[:1] == ["allchanged"]:   # (every file changed on one side: rclone's own stop)
             return {"kind": "allchanged", "dest": dest}
         if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
-            nums = [int(x) for x in what[1:4] if x.isdigit()]
+            nums = [int(x) for x in what[1:4] if x.isdecimal()]
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,
                     "total": nums[1] if len(nums) > 1 else 0, "side": nums[2] if len(nums) > 2 else 0}
     return None
@@ -12377,7 +12607,7 @@ def _proc_args() -> set[bytes] | None:
     try:
         out: set[bytes] = set()
         for d in os.listdir("/proc"):
-            if d.isdigit():
+            if d.isdecimal():
                 try:
                     with open(f"/proc/{d}/cmdline", "rb") as f:
                         out.update(f.read().split(b"\0"))
@@ -12415,7 +12645,7 @@ def sync_last_run(job: dict) -> str:
     if state == "running" and _sync_run_gone(job, when_ts):
         # (a power cut or a restart: the script never wrote its end — "running" would show until the next run)
         return f"⏹ {when} · stopped before it finished (the computer restarted or the run was ended) — the next run picks it up"
-    n = int(count) if count.isdigit() else 0
+    n = int(count) if count.isdecimal() else 0
     files = "no changes" if n == 0 else f"{n} file{'s' if n != 1 else ''} changed"
     m = re.fullmatch(r"sides=(\d+),(\d+)", detail or "")
     if m and state == "ok" and n:
@@ -12556,15 +12786,15 @@ def oncalendar_day_minutes(cal: str) -> set[int] | None:
                 out |= set(range(hi + 1))
             elif "/" in x:
                 a, _, s = x.partition("/")
-                if not (s.isdigit() and int(s) > 0 and (a.isdigit() or a == "*")):
+                if not (s.isdecimal() and int(s) > 0 and (a.isdecimal() or a == "*")):
                     return None
                 out |= set(range(0 if a == "*" else int(a), hi + 1, int(s)))
             elif ".." in x:
                 a, _, b = x.partition("..")
-                if not (a.isdigit() and b.isdigit()):
+                if not (a.isdecimal() and b.isdecimal()):
                     return None
                 out |= set(range(int(a), int(b) + 1))
-            elif x.isdigit() and int(x) <= hi:
+            elif x.isdecimal() and int(x) <= hi:
                 out.add(int(x))
             else:
                 return None
@@ -12625,7 +12855,7 @@ def schedule_shifted(state: dict, job: dict, kind: str = "sync") -> str | None:
     """The same schedule moved to a minute at least SCHEDULE_GAP_MIN away from its neighbours (only a schedule whose
     minute is a plain number, like '0 * * * *'), or None."""
     f = (job.get("schedule") or "").split()
-    if len(f) != 5 or not f[0].isdigit():
+    if len(f) != 5 or not f[0].isdecimal():
         return None
     for step in range(SCHEDULE_GAP_MIN, 60, SCHEDULE_GAP_MIN):
         cand = " ".join([str((int(f[0]) + step) % 60)] + f[1:])
@@ -12700,7 +12930,8 @@ MARKER_WORDS = {"ok": "OK", "missing": "no marker yet", "lost": "LOST", "replace
 
 def _marker_loc(location: str) -> str:
     # Same as bash "${P%/}": one trailing slash removed, so both sides hash the same string.
-    return location[:-1] if location.endswith("/") else location
+    # ("nas:/" is an SSH server's top folder, "nas:" your home there: that slash stays)
+    return location[:-1] if location.endswith("/") and not location.endswith(":/") else location
 
 
 def marker_key(location: str) -> str:
@@ -13236,7 +13467,7 @@ def reset_bisync_baselines(state: dict, location: str, errors: list[str] | None 
                 r = subprocess.run(["sudo", "-n", "sh", "-c",
                                     'n=0; for f; do if [ -e "$f" ]; then rm -f -- "$f" && n=$((n+1)); fi; done; '
                                     'echo "$n"', "sh", *map(str, files)], capture_output=True, text=True)
-                if r.returncode == 0 and r.stdout.strip().isdigit():
+                if r.returncode == 0 and r.stdout.strip().isdecimal():
                     n += int(r.stdout.strip())
                 elif errors is not None:
                     errors.append(f"{j.get('label') or j['id']}: couldn't reset its two-way baseline (needs sudo) "
@@ -13255,7 +13486,8 @@ MARKER_INFO=""
 marker_field() { sed -n "s/^$1=//p" | head -n 1 | tr -d '\r[:space:]'; }
 marker_pin_file() { printf '%s/%s' "$MARKER_PIN_DIR" "$(printf '%s' "$1" | sha256sum | cut -c1-16)"; }
 check_marker() {
-    local P="${1%/}" PINF PIN="" TEXT="" MID MF PRESENT=0 ERR="" RC
+    local P="$1" PINF PIN="" TEXT="" MID MF PRESENT=0 ERR="" RC
+    [[ "$P" == *:/ ]] || P="${P%/}"
     PINF=$(marker_pin_file "$P")
     PIN=$(bm_pin_read "$PINF" | marker_field id)
     MARKER_INFO=""
@@ -13266,7 +13498,7 @@ check_marker() {
         if [[ $RC -eq 0 ]]; then PRESENT=1
         elif [[ $RC -eq 255 ]]; then MARKER_INFO="couldn't check its .sync marker (${P%%:*} didn't answer over SSH)"; return 4; fi
     elif [[ "$P" =~ ^[^/:]+: ]]; then
-        if [[ "$P" == *: ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
+        if [[ "$P" == *: || "$P" == *:/ ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
         ERR=$(mktemp 2>/dev/null || echo /dev/null)
         if TEXT=$(rclone cat "$MF" 2>"$ERR"); then PRESENT=1
         elif [[ "$ERR" != /dev/null ]] && ! grep -qiE "object not found|directory not found|file not found|doesn't exist|does not exist|no such file" "$ERR"; then
@@ -13339,7 +13571,7 @@ pin_marker() {
 id=$MID
 created=$NOW
 generation=1
-host=$(hostname)
+host=$(uname -n)
 location=$P"
         if [[ "$P" =~ ^[^/:@]+@[^/:]+:/ ]]; then
             printf '%s\n' "$TEXT" | ssh -o BatchMode=yes -o ConnectTimeout=15 "${P%%:*}" \
@@ -13374,7 +13606,7 @@ location=$P"
     fi
     local REC
     REC=$(printf 'id=%s\ncreated=%s\ngeneration=1\nhost=%s\nlocation=%s\npinned=%s\n' \
-        "$MID" "${CREATED:-$NOW}" "$(hostname)" "$P" "$NOW")
+        "$MID" "${CREATED:-$NOW}" "$(uname -n)" "$P" "$NOW")
     if [[ "$MARKER_PIN_ROOT" == 1 ]]; then   # root's own folder: root writes it (a temporary name first)
         mkdir -p -m 755 "$MARKER_PIN_DIR" 2>/dev/null && printf '%s\n' "$REC" > "$PINF.tmp.$$" && chmod 644 "$PINF.tmp.$$" &&
             mv -f "$PINF.tmp.$$" "$PINF"
@@ -13407,8 +13639,9 @@ def crumb_read(folder: str) -> dict | None:
 def fs_identity(path: str) -> dict:
     """Which disk / pool / subvolume a folder is on — these survive renames and remounts."""
     out: dict = {}
-    rc, line = _run_quiet(["findmnt", "-n", "-o", "SOURCE,TARGET,FSTYPE,UUID,LABEL", "-T", path], timeout=10)
-    f = line.split() if rc == 0 else []
+    rc, line = _run_quiet(["findmnt", "-rn", "-o", "SOURCE,TARGET,FSTYPE,UUID,LABEL", "-T", path], timeout=10)
+    line = (line.strip().splitlines() or [""])[-1]      # (the top one; -r: a space in a name is written \\x20)
+    f = [re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m.group(1), 16)), x) for x in line.split(" ")] if rc == 0 else []
     if len(f) >= 3:
         out.update({"device": f[0], "mount_point": f[1], "fstype": f[2]})
         if len(f) >= 4 and f[3] not in ("", "-"):
@@ -13514,7 +13747,7 @@ CRUMB_STATE="@@STATE@@"
 CRUMB_INFO=""
 crumb_write() {   # crumb_write ROLE PATH ID
     printf '{\n  "backupmanager_crumb": 1,\n  "id": "%s",\n  "role": "%s",\n  "path": "%s",\n  "host": "%s",\n  "jobs": ["%s"],\n  "created": "%s"\n}\n' \
-        "$3" "$1" "$2" "$(hostname)" "@@JOB@@" "$(date +%Y-%m-%dT%H:%M:%S)" > "$2/$CRUMB_NAME" 2>/dev/null \
+        "$3" "$1" "$2" "$(uname -n)" "@@JOB@@" "$(date +%Y-%m-%dT%H:%M:%S)" > "$2/$CRUMB_NAME" 2>/dev/null \
         && mkdir -p "$CRUMB_STATE" && : > "$CRUMB_STATE/$3.seen"
 }
 crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (CRUMB_INFO says why)
@@ -13538,6 +13771,23 @@ crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (
     return 0
 }
 """
+
+
+def crumbs_forget(kind: str, job: dict) -> None:
+    """A removed job's destinations: "there must be a breadcrumb here" is forgotten for places no other job uses — a new
+    job for the same folder (its old repository deleted) was refused at every run."""
+    try:
+        st = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return
+    used = {c.get("id") for k in ("restic_jobs", "backup_jobs", "syncs", "backrest_jobs") for j in st.get(k) or []
+            if isinstance(j, dict) and not (j.get("name") == job.get("name") and j.get("engine", "restic") == job.get("engine", "restic")
+                                            and k in ("restic_jobs", "backup_jobs"))
+            for c in j.get("crumbs") or [] if isinstance(c, dict)}
+    for c in job.get("crumbs") or []:
+        if c.get("role") == "destination" and c.get("id") and c["id"] not in used:
+            with contextlib.suppress(OSError):
+                (CRUMB_STATE_DIR / f"{c['id']}.seen").unlink(missing_ok=True)
 
 
 def crumb_scan_roots() -> list[str]:
@@ -13738,18 +13988,97 @@ def new_secret_file(folder, base: str, ext: str) -> tuple[int, str]:
             continue
     raise OSError(f"no free file name for {stem}{ext} in {folder}")
 
-def src_empty_bash() -> str:
-    """One "source emptied" check for every engine (restic, Borg, Kopia, tar) — written once, so no engine is without
-    it (review of 2026-12-15: syncs, Kopia and restic each missed theirs in turn). Sets SRC_EMPTY=1 when every
-    source holds nothing but its .sync marker and breadcrumb."""
-    return ("# (every source empty but its .sync marker and breadcrumb — deleted by mistake, or by ransomware: the backup\n"
-            "# is still made, but old backups are NOT thinned this run — keeping only the last few would push out every\n"
-            "# good copy)\n"
-            "SRC_EMPTY=1\n"
-            'for S in "${SOURCE_DIRS[@]}"; do\n'
-            '    [[ -n "$(find "$S" -mindepth 1 \\( -type d \\( "${SRC_EMPTY_PRUNE[@]:--false}" \\) -prune \\) -o '
-            '\\( "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit \\) 2>/dev/null)" ]] && SRC_EMPTY=0\n'
-            "done")
+# 📂 The job's folders, each looked at like a destination (the owner, 2026-12-15): one that isn't there — its drive
+# unplugged, a share away, its .sync marker gone, suddenly empty — is skipped, and the others are backed up; one missing
+# folder used to stop the whole job. Written once, for restic, Borg, Kopia and tar. While one is skipped nothing old is
+# removed (a backup without it would push out its last good copies), and it's said once, then weekly, then when it's back.
+SOURCES_BASH = r"""
+bm_src_empty() {   # bm_src_empty FOLDER → true when it holds nothing but its .sync marker, breadcrumb and what the job leaves out
+    # (what isn't backed up isn't a file of yours here: the job's own repository in that folder, a network drive)
+    if [[ -z "${SRC_NOT[*]:-}" ]]; then
+        local M
+        SRC_NOT=("${SRC_EMPTY_PRUNE[@]:--false}")
+        while IFS= read -r M; do [[ -n "$M" ]] && SRC_NOT+=(-o -path "$(bm_literal "$M")"); done \
+            < <(bm_dests_inside "${SOURCE_DIRS[@]%/}"; bm_net_mounts "${SOURCE_DIRS[@]%/}")
+    fi
+    [[ -z "$(find "${1%/}/" -mindepth 1 \( -type d \( "${SRC_NOT[@]}" \) -prune \) -o \( "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit \) 2>/dev/null)" ]]
+}
+bm_src_note() { echo "$LOG_DIR/.$SRC_JOB.had-files.$(printf '%s' "$1" | md5sum | cut -c1-12)"; }   # it had files at an earlier run
+bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the folders to back up now; SRC_SKIPPED: the others
+    local ENGINE="$1" k S WHY BACK="" SAY="" OLD="" OUT=""
+    local -a GO=() IDS=() WHYS=() EMPTY=() BAD=() NOW=()
+    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
+    for k in "${!SOURCE_DIRS[@]}"; do
+        S="${SOURCE_DIRS[$k]}"; WHY=""
+        if [[ ! -d "$S" ]]; then WHY="Source directory $S does not exist - is its drive or share away?"
+        elif [[ -L "${S%/}" ]]; then   # (a link is saved as a link: the backup would be empty, and marked ✅)
+            WHY="$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)"
+        elif ! check_marker "$S"; then WHY="$S: $MARKER_INFO"
+        elif ! crumb_guard source "$S" "${CRUMB_SRC_IDS[$k]:-}"; then WHY="$CRUMB_INFO"
+        fi
+        if [[ -n "$WHY" ]]; then BAD+=("$S"); WHYS+=("$WHY"); continue; fi
+        if bm_src_empty "$S"; then EMPTY+=("$k"); else : > "$(bm_src_note "$S")"; fi
+        GO+=("$k")
+    done
+    if (( ${#GO[@]} == 0 )); then
+        for WHY in "${WHYS[@]}"; do log_line "ERROR: $WHY"; done
+        log_line "ABORTED: nothing backed up - none of this job's folders can be backed up"
+        notify_discord "🛑 $ENGINE Backup Aborted (no folder to back up)" 15158332 "$(printf '%s\n' "${WHYS[@]}")"
+        exit 1
+    fi
+    # (empty now, files at an earlier run, and the others still have theirs: an unmounted drive often looks just like this)
+    if (( ${#EMPTY[@]} == ${#GO[@]} )); then
+        # (every one is empty — deleted by mistake, or by ransomware: the backup is still made, but old ones are NOT thinned:
+        # keeping only the last few would push out every good copy)
+        SRC_EMPTY=1
+    else
+        for k in "${EMPTY[@]}"; do
+            S="${SOURCE_DIRS[$k]}"
+            [[ -e "$(bm_src_note "$S")" ]] || continue
+            BAD+=("$S"); WHYS+=("$S is empty, and had files at an earlier run - a drive that isn't mounted, or deleted by mistake?")
+            OUT+=" $k "
+        done
+    fi
+    for k in "${GO[@]}"; do
+        [[ "$OUT" == *" $k "* ]] || { NOW+=("${SOURCE_DIRS[$k]}"); IDS+=("${CRUMB_SRC_IDS[$k]:-}"); }
+    done
+    SOURCE_DIRS=("${NOW[@]}"); CRUMB_SRC_IDS=("${IDS[@]}"); SRC_SKIPPED=("${BAD[@]}")
+    for WHY in "${WHYS[@]}"; do log_line "SKIPPED this folder: $WHY"; done
+    [[ -f "$SRC_STATE" ]] && OLD=$(cat -- "$SRC_STATE")
+    SRC_SAME=0; [[ "$OLD" == "$(printf '%s\n' "${BAD[@]}")" ]] && SRC_SAME=1     # (the same folders as last time: the two backups compare)
+    while IFS= read -r S; do
+        # (one taken out of the job meanwhile isn't "back")
+        [[ -n "$S" ]] && ! printf '%s\n' "${BAD[@]}" | grep -qxF -- "$S" && printf '%s\n' "${SOURCE_DIRS[@]}" | grep -qxF -- "$S" && BACK+="$S"$'\n'
+    done <<< "$OLD"
+    while IFS= read -r S; do
+        [[ -n "$S" ]] && ! grep -qxF -- "$S" <<< "$OLD" && SAY=1
+    done < <(printf '%s\n' "${BAD[@]}")
+    if (( ${#BAD[@]} )); then
+        # (one path per line; written when the list changes and when it's said again: its date is when it was last said)
+        [[ -z "$SAY" && -n "$(find "$SRC_STATE" -mmin +10080 2>/dev/null)" ]] && SAY=1
+        if [[ -n "$SAY" || -n "$BACK" ]]; then printf '%s\n' "${BAD[@]}" > "$SRC_STATE"
+        elif [[ "$SRC_SAME" != 1 ]]; then      # (one taken out of the job: the list changes, the day it was said doesn't)
+            printf '%s\n' "${BAD[@]}" > "$SRC_STATE.new" && touch -r "$SRC_STATE" "$SRC_STATE.new" && mv -f "$SRC_STATE.new" "$SRC_STATE"
+        fi
+        BM_GOT=""
+        [[ -n "$SAY" ]] && notify_discord "📂 $ENGINE: ${#BAD[@]} folder(s) skipped" 15105570 "$(printf '%s\n' "${WHYS[@]}")"$'\n\n'"The other ${#NOW[@]} folder(s) of this job are backed up as usual. Until it's back, no old backup is removed, so its last good copies stay (that uses more space). Not coming back, or meant to be empty? Enter on the job › 📂 Skipped folders."
+        # (nobody got it: said again at the next run, not in a week)
+        [[ -n "$SAY" && "$BM_GOT" == 0 ]] && touch -d '8 days ago' "$SRC_STATE" 2>/dev/null
+    else
+        rm -f -- "$SRC_STATE"
+    fi
+    if [[ -n "$BACK" ]]; then
+        log_line "Back again: $(paste -sd ',' <<< "${BACK%$'\n'}")"
+        BM_FORCE=1 notify_discord "✅ $ENGINE: folder(s) back" 15105570 "${BACK}Backed up again with the others from this run on.$( (( ${#BAD[@]} )) || echo " Old backups are cleaned up again too.")"
+    fi
+    return 0
+}
+bm_prune_refused() {   # JOB → true (and said) while a folder of the job is skipped: its last good copies are in the old ones
+    [[ -s "$LOG_DIR/.$1.skipped-folders" ]] || return 1
+    log_line "NOT thinned: this job skips $(paste -sd ',' "$LOG_DIR/.$1.skipped-folders") for now - the old backups hold its last good copies. Enter on the job › 📂 Skipped folders to decide."
+    return 0
+}
+"""
 
 
 def src_empty_skip_bash(job: dict, engine: str = "restic") -> str:
@@ -13796,6 +14125,47 @@ def keep_old_password(p: Path, new: str) -> None:
         p.with_name(p.name + ".changed").write_text(str(keep) + "\n")
         log_activity("Passwords", f"Password for {p.name} changed — the old one kept as {keep.name} (backups made "
                      "before still need it)")
+
+
+def forget_job_notes(logs: Path, name: str) -> None:
+    """A NEW job never inherits what a removed one of that name remembered: "this repository opened before" refused it at every run."""
+    for pat in ("opened.*", "had-files.*", "pruned.*", "skipped-folders", "files", "copied*"):
+        for f in Path(logs).glob(f".{glob_escape(name)}.{pat}") if Path(logs).is_dir() else []:
+            with contextlib.suppress(OSError):
+                f.unlink()
+
+
+def free_secret_slug(state: dict, slug: str, kind: str, name: str) -> str:
+    """The name for a job's password file — never one another job's password is in (a renamed job may still use the old name's: a new
+    password written there locked it out of its backups)."""
+    used = {os.path.expanduser(str(r.get("password_file") or "")) for k in ("restic_jobs", "backup_jobs") for j in state.get(k) or []
+            if not (j.get("name") == name and (j.get("engine") or "restic") == kind) for r in [j, *(j.get("extra_repos") or [])]}
+    out, n = slug, 2
+    while str(RESTIC_SECRETS_DIR / f"{out}.pass") in used:
+        out, n = f"{slug}-{n}", n + 1
+    return out
+
+
+def glob_escape(s: str) -> str:
+    return re.sub(r"([*?[])", r"[\1]", s)
+
+
+def password_file_problem(path: str) -> str | None:
+    """Can this be a job's password file? (Only root may open it, or it's a folder: the app ended, or every run failed.)"""
+    p = Path(os.path.expanduser((path or "").strip()))
+    if not (path or "").strip():
+        return None
+    if not p.is_absolute():
+        return "Password file: type a full path (starting with /)."
+    try:
+        if p.is_dir():
+            return f"{p} is a folder — name the password file in it."
+        if p.exists():
+            return None if os.access(p, os.R_OK) else f"You can't read {p}: only another user (root?) may. Choose a file of yours."
+        up = next((x for x in p.parents if x.exists()), Path("/"))
+        return None if os.access(up, os.W_OK | os.X_OK) else f"{p} doesn't exist, and you can't write in {up}."
+    except OSError as e:
+        return f"You can't use {p}: {e.strerror or e}."
 
 
 def ensure_restic_password_file(
@@ -13905,7 +14275,7 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
 bm_last2() {   # bm_last2 TAG → this computer's two newest snapshots of the tag (older first), whatever folders each had
     # (by the moment each was made — compared as times, not text: an autumn clock change would misorder text)
-    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -c 'import json, re, sys
+    restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -I -c 'import json, re, sys
 from datetime import datetime
 def when(x):
     try:
@@ -13914,6 +14284,28 @@ def when(x):
         return 0
 s = sorted(json.load(sys.stdin) or [], key=when)
 print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
+}
+bm_clock_odd() {   # stdin: the tool's own JSON list → the newest one dated after now (10 minutes' grace), as "id date"; else nothing
+    # (a clock that was ahead for a while, or is behind now: "keep the newest" then keeps the wrong ones, and each new backup was
+    # deleted in the run that made it, with a tick)
+    python3 -I -c 'import json, re, sys, time
+from datetime import datetime
+best = (0, "", "")
+def walk(v):
+    global best
+    if isinstance(v, list):
+        for x in v: walk(x)
+    elif isinstance(v, dict):
+        t = str(v.get("time") or v.get("startTime") or v.get("start") or "")
+        m = re.match(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:[.]\d+)?(Z|[+-]\d\d:\d\d)?", t)
+        if m:
+            z = (m.group(3) or "").replace("Z", "+00:00")
+            e = datetime.fromisoformat(m.group(1) + "T" + m.group(2) + z).timestamp()
+            if e > best[0]: best = (e, str(v.get("short_id") or v.get("archive") or v.get("id") or "")[:60], m.group(1) + " " + m.group(2))
+        for k in ("archives", "snapshots"): walk(v.get(k))
+try: walk(json.load(sys.stdin))
+except ValueError: pass
+if best[0] > time.time() + 600: print(best[1], best[2])' 2>/dev/null
 }
 bm_keep_none() {   # true when every "keep" number is 0 (or empty): that's no rule at all — everything is kept. restic itself
     # says so only without --keep-tag; with it, it removed EVERY snapshot that isn't held (pass 3 of 2026-12-15)
@@ -14051,7 +14443,7 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
     {
         echo "backupmanager - what was NOT backed up, and why"
         echo "Job:      $W"
-        echo "Computer: $(hostname) - $(date '+%Y-%m-%d %H:%M')"
+        echo "Computer: $(uname -n) - $(date '+%Y-%m-%d %H:%M')"
         echo "The backup itself was made: everything else is in it. $BM_SKIP_N item(s) are not:"
         for C in denied ioerr missing changed gone other; do
             S=$(printf '%s\n' "$ITEMS" | awk -F '\t' -v c="$C" '$1 == c')
@@ -14213,7 +14605,7 @@ bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stoppe
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | tail -c 6000 | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi
@@ -14232,7 +14624,7 @@ notify_discord() {{
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
     local SAFE_REPO=$(json_escape "$(printf '%s' "${{RESTIC_REPOSITORY:-${{REPOS[*]}}}}" | bm_hide_pw)")
-    local HOST=$(hostname)
+    local HOST=$(uname -n)
     local PAYLOAD
     PAYLOAD=$(cat <<EOF
 {{
@@ -14295,18 +14687,26 @@ ensure_repo() {{
     local MODE="$1" CHECK RC
     CHECK=$(restic --no-lock cat config 2>&1 >/dev/null)   # (only looking: a leftover lock never says "can't open")
     RC=$?
-    (( RC == 0 )) && return 0
+    local SEEN_OK="$LOG_DIR/.{slug}.opened.$(printf '%s' "$RESTIC_REPOSITORY" | md5sum | cut -c1-12)"
+    (( RC == 0 )) && {{ : > "$SEEN_OK"; return 0; }}
     # (restic adds "Is there a repository at the following location" to every failure: a server that's off, a password
     # file that's gone — never "Initializing new repository" then, as if the backups had vanished)
-    if grep -qiE "dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|Resolving password|wrong password|subprocess ssh|unable to start the sftp" <<< "$CHECK"; then
-        log_line "ERROR: can't open $(bm_hide_pw <<< "$RESTIC_REPOSITORY"): $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
+    if grep -qiE "dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|Resolving password|wrong password|could not resolve|connection closed|kex_exchange|host key verification failed|not found in known_hosts|unexpected eof|unable to start the sftp" <<< "$CHECK"; then
+        log_line "ERROR: can't open $(bm_hide_pw <<< "$RESTIC_REPOSITORY"): $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
         [[ -n "$MODE" ]] && return 1
-        notify_discord "❌ Restic: the repository can't be reached" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | tail -n 2 | cut -c1-400). The backups in it aren't touched."
+        notify_discord "❌ Restic: the repository can't be reached" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | cut -c1-400). The backups in it aren't touched."
         return 1
     fi
     if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
         if [[ -n "$MODE" || "$ALLOW_INIT" != "1" ]]; then
             log_line "Repository $RESTIC_REPOSITORY has not been initialised yet (run a backup first)."
+            return 1
+        fi
+        # (it opened at an earlier run: a disk that isn't mounted on the server, not a reason for a new, empty one)
+        if [[ -e "$SEEN_OK" ]]; then
+            local WHERE; WHERE=$(bm_hide_pw <<< "$RESTIC_REPOSITORY")
+            log_line "ERROR: the repository at $WHERE is gone: it was there at an earlier run. Not making a new one - not backed up. Is its disk mounted (on the server too)? If you removed it on purpose: rm '$SEEN_OK'"
+            notify_discord "🛑 Restic repository gone" 15158332 "$WHERE opened at an earlier run and now holds no repository - nothing was backed up there, and no new one was made. Is its disk mounted (on the server too)? If you removed it on purpose: rm '$SEEN_OK'"
             return 1
         fi
         log_line "Initializing new Restic repository at $RESTIC_REPOSITORY..."
@@ -14315,6 +14715,7 @@ ensure_repo() {{
             notify_discord "⚠️ Restic Init Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
             return 1
         fi
+        : > "$SEEN_OK"
         return 0
     fi
     log_line "ERROR: cannot open repository $RESTIC_REPOSITORY (exit $RC): $CHECK"
@@ -14336,7 +14737,7 @@ if [[ $NOLOCK == 0 ]] && ! flock -n 200; then
     SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
     echo "$SK" > "$LOG_DIR/.{slug}.skips"
     (( SK == 3 )) && notify_discord "⚠️ Backup Skipped 3 Times in a Row" 15105570 "Each run found an earlier one still going - it may be stuck. Look at Active / Running jobs (or stop it there)."
-    [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
+    [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" || "${{1:-}}" == --prune-only ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
 [[ $NOLOCK == 1 ]] || rm -f "$LOG_DIR/.{slug}.skips"
@@ -14380,7 +14781,7 @@ if [[ "$1" == "--restore" ]]; then
     # (none of this job's in it — an imported one: the newest of all)
     MINE=()
     if [[ "$2" == latest ]]; then
-        MINE=(--tag "${{REPO_TAGS[$IDX]}}" --host "${{HOSTS[$IDX]:-$(hostname)}}")
+        MINE=(--tag "${{REPO_TAGS[$IDX]}}" --host "${{HOSTS[$IDX]:-$(uname -n)}}")
         restic snapshots --json "${{MINE[@]}}" 2>/dev/null | grep -q '"id"' || MINE=()
     fi
     restic restore "$2" "${{MINE[@]}}" --target "$3"
@@ -14388,7 +14789,9 @@ if [[ "$1" == "--restore" ]]; then
 fi
 
 {crumb_bash("restic", job)}
+{SOURCES_BASH}
 if [[ "$1" == "--prune-only" ]]; then
+    bm_prune_refused "{slug}" && exit 1
     RC_ALL=0
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         if [[ "${{ENABLED[$i]:-1}}" != 1 || "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
@@ -14413,40 +14816,28 @@ if [[ "$1" == "--prune-only" ]]; then
         RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
         PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
         PRC=0
+        # (of the very tags that are thinned: a copy holds the first destination's snapshots, under that one's tag)
+        ODT=(); for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do ODT+=(--tag "$T"); done
+        ODD=$(restic --no-lock snapshots "${{ODT[@]}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)
+        if [[ -n "$ODD" ]]; then
+            log_line "NOT thinned: snapshot ${{ODD%% *}} on $RESTIC_REPOSITORY is dated ${{ODD#* }}, later than now - check this computer's clock; if it's right, remove that one first: restic forget ${{ODD%% *}}"
+            RC_ALL=1
+            continue
+        fi
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic "${{RL[@]}}" forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRC=1
+            restic "${{RL[@]}}" forget --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRC=1
         done
+        # (its own step: "forget --prune" frees space only when that very call removed a snapshot — after the daily runs had
+        # removed them all, it freed nothing and said done)
+        (( PRC )) || restic "${{RL[@]}}" prune >>"$RUN_LOG" 2>&1 || PRC=1
         (( PRC )) && RC_ALL=1 || touch "$PF"     # (pruned now: the weekly one starts counting from here)
     done
     exit $RC_ALL
 fi
 
 {marker_check_bash()}
-# Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
-for S in "${{SOURCE_DIRS[@]}}"; do
-    if [[ ! -d "$S" ]]; then
-        log_line "ERROR: Source directory $S does not exist."
-        notify_discord "⚠️ Restic Backup Failed" 15158332 "Source directory $S does not exist."
-        exit 1
-    fi
-    if [[ -L "${{S%/}}" ]]; then   # (restic saves a link as a link: the backup would be empty, and marked ✅)
-        log_line "ERROR: $S is a link (to $(readlink -f -- "$S")) - a backup of it would hold only the link, not the files. Edit the job: use the folder it points to."
-        notify_discord "⚠️ Restic Backup Failed" 15158332 "$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)."
-        exit 1
-    fi
-    if ! check_marker "$S"; then
-        log_line "ABORTED: $S: $MARKER_INFO"
-        notify_discord "🛑 Restic Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
-        exit 1
-    fi
-done
-for (( k = 0; k < ${{#SOURCE_DIRS[@]}}; k++ )); do
-    if ! crumb_guard source "${{SOURCE_DIRS[$k]}}" "${{CRUMB_SRC_IDS[$k]:-}}"; then
-        log_line "ABORTED: nothing backed up — $CRUMB_INFO"
-        notify_discord "🛑 Restic Backup Aborted (source missing?)" 15105570 "$CRUMB_INFO"
-        exit 1
-    fi
-done
+{src_empty_skip_bash(job)}
+bm_sources Restic "{slug}"
 
 {pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
 OK_REPOS=()
@@ -14458,11 +14849,9 @@ WARN_NOTES=""
 RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
 # a folder or repository on a Samba / Windows share: restic's own advice for its "interrupted system call" errors
 for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
-    [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
+    [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null | tail -n 1)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
 HOLD_PRUNE=0   # (many files gone: no destination removes anything this run — see below)
-{src_empty_skip_bash(job)}
-{src_empty_bash()}
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it
     # (unplugged, can't open, switched off) leaves it cleared, so the next copy catches up on everything)
@@ -14543,10 +14932,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             fi
             if [[ "$FROM" == *://*@* ]]; then
                 # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
-                RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
+                RESTIC_FROM_REPOSITORY="$FROM" restic "${{RL[@]}}" copy --from-password-file "${{PASS_FILES[0]}}" \
                     --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
             else
-                restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
+                restic "${{RL[@]}}" copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
             fi
         )
         CRC=$?; (( CRC == 0 )) && touch "$CPOK"; ( exit "$CRC" )   # (its exit status goes on to BACKUP_RC below)
@@ -14591,12 +14980,15 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     # (the expected size: how many files it read, against the last runs — once per run, from the first destination)
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
+    (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
-    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
+    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 && (${{#SRC_SKIPPED[@]}} == 0 || ${{SRC_SAME:-0}} == 1) )); then
         # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware) — looked at BEFORE
         # the retention below: it removed the earlier backup of the same day first, and with it, files made and
         # wiped since (the check then compared with yesterday's). When it fires, nothing is removed this time.
         mapfile -t _S < <(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}")
+        # (one dated in the future is always "the newest": nothing to compare this run with)
+        [[ -n "$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)" ]] && _S=()
         if (( ${{#_S[@]}} == 2 )); then
             _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
             if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
@@ -14619,7 +15011,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # destination's own snapshot, or its copy of the held one — or its next runs would thin it away)
     if (( HOLD_PRUNE )) && [[ -n "${{HELD0:-}}" ]] && (( ${{#OK_REPOS[@]}} > 0 )); then
         if [[ "${{MODES[$i]}}" == copy ]]; then
-            HID=$(restic --no-lock snapshots --json 2>/dev/null | python3 -c 'import json,sys; o=[a for a in sys.argv[1:] if a]; print(next((x.get("short_id") or x["id"][:8] for x in json.load(sys.stdin) if any(str(x.get("original") or "").startswith(a) for a in o)), ""))' "$HELD0" "${{HELD0_ORIG:-}}" 2>/dev/null)
+            HID=$(restic --no-lock snapshots --json 2>/dev/null | python3 -I -c 'import json,sys; o=[a for a in sys.argv[1:] if a]; print(next((x.get("short_id") or x["id"][:8] for x in json.load(sys.stdin) if any(str(x.get("original") or "").startswith(a) for a in o)), ""))' "$HELD0" "${{HELD0_ORIG:-}}" 2>/dev/null)
         else
             HID=$(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}" | head -n 1)
         fi
@@ -14639,12 +15031,25 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     elif (( HOLD_PRUNE )); then
         log_line "Retention held this run: many files disappeared (the snapshot from before them stays, tagged bm-held)."
         PT=""
+    elif (( ${{#SRC_SKIPPED[@]}} )); then
+        log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old snapshots hold their last good copies."
+        PT=""
     elif [[ "$SRC_EMPTY" == 1 ]]; then
         log_line "WARNING: the folders being backed up are EMPTY (only their .sync marker left) - old snapshots on $RESTIC_REPOSITORY were kept, not thinned"
         WARN_NOTES+=$'\\n'"⚠️ ${{REPOS[$i]}}: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old snapshots were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
         PT=""
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."
+    fi
+    if [[ -n "$PT" ]]; then
+        # (of the very tags that are thinned: a copy holds the first destination's snapshots, under that one's tag)
+        ODT=(); for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do ODT+=(--tag "$T"); done
+        ODD=$(restic --no-lock snapshots "${{ODT[@]}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)
+        if [[ -n "$ODD" ]]; then
+            log_line "WARNING: snapshot ${{ODD%% *}} on $RESTIC_REPOSITORY is dated ${{ODD#* }}, later than now ($(date '+%Y-%m-%d %H:%M')) - old snapshots were kept, not thinned"
+            WARN_NOTES+=$'\n'"🕰 ${{REPOS[$i]}}: a backup there is dated ${{ODD#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that backup was made: remove just that one - restic forget ${{ODD%% *}} - or leave it, and cleaning up starts again once that date has passed."
+            PT=""
+        fi
     fi
     if [[ -n "$PT" ]] && bm_keep_none "$KD" "$KW" "$KM" "$KY" "$KH" "$KL"; then
         log_line "Every keep number is 0: no rule, so every snapshot is kept (set how many to keep in ✏️ Edit)."
@@ -14655,14 +15060,14 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # which snapshots to keep: every run; freeing their space (prune — reads and rewrites the repository's packs:
     # slow, and on cloud storage it costs downloads): once a week
     PF="$LOG_DIR/.{slug}.pruned.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
-    PRUNE=(--prune); [[ -f "$PF" && -n "$(find "$PF" -mmin -10080 2>/dev/null)" ]] && PRUNE=()
+    PRUNE=(prune); [[ -f "$PF" && -n "$(find "$PF" -mmin -10080 2>/dev/null)" ]] && PRUNE=()
     # (again before removing old snapshots: right after a power cut a leftover lock may still have been too fresh,
     # or another user's restic just starting, when this run began — rather than waiting 10 minutes on it)
     if bm_locks_ours_and_old; then
         UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
     fi
     for T in $PT; do
-        restic "${{RL[@]}}" forget "${{PRUNE[@]}}" \\
+        restic "${{RL[@]}}" forget \\
             --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held \\
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
@@ -14680,12 +15085,16 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         PRUNE_RC=0
         PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
         for T in $PT; do
-            restic "${{RL[@]}}" forget "${{PRUNE[@]}}" --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" \\
+            restic "${{RL[@]}}" forget --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-tag bm-held --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
                 --keep-yearly "$(bm_k "${{KY:-0}}")" "${{KEEPX[@]}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done
     fi
-    (( PRUNE_RC == 0 && ${{#PRUNE[@]}} )) && [[ -n "$PT" ]] && touch "$PF"
+    # (the week's clean-up is a step of its own, and counts as done only when IT went through: see --prune-only)
+    if (( PRUNE_RC == 0 && ${{#PRUNE[@]}} )) && [[ -n "$PT" ]]; then
+        PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
+        if restic "${{RL[@]}}" prune >>"$RUN_LOG" 2>&1; then touch "$PF"; else PRUNE_RC=$?; fi
+    fi
     if (( PRUNE_RC != 0 )); then
         log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: old snapshots weren't removed (retention failed: $(bm_why "$RUN_LOG" "$PSEG")) - it keeps growing until that's fixed"
@@ -14733,11 +15142,17 @@ if [[ -n "$WARN_NOTES" ]]; then   # (made, but not all of it: its own ⚠️ —
     BM_GATE_DONE=1 notify_discord "⚠️ Restic Backup Completed with Warnings" 15105570 "$SUMMARY"
     exit 0
 fi
+if (( ${{#SRC_SKIPPED[@]}} )); then     # (said when it began, and weekly — here it's a run that did what it could)
+    SUMMARY+=$'\\n'"📂 skipped for now: $(printf '%s, ' "${{SRC_SKIPPED[@]}}" | sed 's/, $//')"
+    log_line "Completed Restic backup '{slug}' with warnings: $SUMMARY"
+    notify_discord "✅ Restic Backup Completed (${{#SRC_SKIPPED[@]}} folder(s) skipped)" 3066993 "$SUMMARY"
+    exit 0
+fi
 log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
-    swap_in_script(script_path, script_content, 0o755)
+    swap_in_script(script_path, script_content)     # (yours only: an address may hold a login)
 
     service_content = f"""[Unit]
 Description=Restic Encrypted Backup ({slug})
@@ -14757,7 +15172,7 @@ StandardError=journal
 Description=Scheduled Restic Backup Timer ({slug})
 
 [Timer]
-OnCalendar={schedule}
+OnCalendar={oncal_days_out(schedule)}
 Persistent=true
 RandomizedDelaySec=2m
 
@@ -14860,6 +15275,28 @@ def ssh_loc_run(spec: str, command: str, input_text: str | None = None, timeout:
         return 127, "", str(e)
 
 
+def put_in_place(items: list, new, same) -> None:
+    """Replace the item `same` finds (any others it finds go), or add it at the end."""
+    at = next((i for i, x in enumerate(items) if same(x)), None)
+    items[:] = [x for i, x in enumerate(items) if i == at or not same(x)]
+    if at is None:
+        items.append(new)
+    else:
+        items[at] = new
+
+
+def remote_path(path: str) -> str:
+    """A folder on a remote as typed, only tidied. A leading / stays: on an SSH server nas:/srv/photos and nas:srv/photos are two
+    folders (the second one is in your home folder there). It was dropped, and an edited sync went to the other one."""
+    path = (path or "").strip()
+    return ("/" if path.startswith("/") else "") + path.strip("/")
+
+
+def remote_child(folder: str, name: str) -> str:
+    folder = remote_path(folder)
+    return f"{folder.rstrip('/')}/{name}" if folder else name
+
+
 def join_location(base: str, rel: str) -> str:
     rel = rel.strip("/")
     if not rel:
@@ -14937,12 +15374,16 @@ def backup_logs_dir(engine: str) -> Path:
     return SCRIPTS_DIR / "logs" / f"{engine}-backup"
 
 
-def get_unit_timer_status(unit_base: str) -> dict:
+def get_unit_timer_status(unit_base: str, states: dict | None = None) -> dict:
     timer_name = f"{unit_base}.timer"
     service_name = f"{unit_base}.service"
-    _, timer_active = run_systemctl_user("is-active", timer_name)
-    _, timer_enabled = run_systemctl_user("is-enabled", timer_name)
-    _, svc_active = run_systemctl_user("is-active", service_name)
+    if states and timer_name in states and service_name in states:
+        timer_active, svc_active = states[timer_name].get("ActiveState", ""), states[service_name].get("ActiveState", "")
+        timer_enabled = states[timer_name].get("UnitFileState", "")
+    else:
+        _, timer_active = run_systemctl_user("is-active", timer_name)
+        _, timer_enabled = run_systemctl_user("is-enabled", timer_name)
+        _, svc_active = run_systemctl_user("is-active", service_name)
     return {
         "installed": (SYSTEMD_USER_DIR / timer_name).exists(),
         "timer_name": timer_name,
@@ -14986,7 +15427,7 @@ StandardError=journal
 Description=Schedule for {description}
 
 [Timer]
-OnCalendar={schedule}
+OnCalendar={oncal_days_out(schedule)}
 Persistent=true
 RandomizedDelaySec=2m
 
@@ -15049,6 +15490,36 @@ def parse_source_lines(text: str) -> list[str]:
         if p not in out:
             out.append(p)
     return out
+
+
+CLONEZILLA_CACHE = "/var/cache/backupmanager-clonezilla"
+# After Clonezilla wrote to a cloud remote: rclone uploads in the background, and unmounting ends it — the image never arrived,
+# and "✅" was said. Its cache marks every file not uploaded yet ("Dirty"): wait until none is left.
+CLONEZILLA_UPLOAD_BASH = r"""
+bm_left() { sudo grep -rlsE '"Dirty": *true' "$CACHE/vfsMeta/${RNAME:-}" 2>/dev/null | wc -l; }      # (this remote's only)
+STOP=''; OFF=''; trap 'STOP=1' INT
+N=$(bm_left)
+[ "$N" -gt 0 ] && echo && echo ">>> Uploading the image: this can take hours. (Ctrl+C: stop waiting, and leave it uploading.)"
+while [ "$N" -gt 0 ] && [ -z "$STOP" ]; do
+    findmnt -rn /home/partimag >/dev/null || { echo "!!! The upload stopped: the remote isn't mounted any more."; OFF=1; break; }
+    printf '\r    %s file(s) left…   ' "$N"; sleep 5; N=$(bm_left)
+done
+trap - INT
+if [ "$N" -gt 0 ]; then
+    echo; echo "!!! $N file(s) are NOT uploaded yet. They are safe in $CACHE."
+    if [ -n "$OFF" ]; then echo "    Start Clonezilla here again with the same remote: the upload goes on from there."
+    else echo "    /home/partimag stays mounted, so the upload goes on. When it's done: sudo umount /home/partimag"; fi
+    trap - EXIT     # (the running mount still needs its settings)
+    exit 75
+fi
+echo; echo ">>> Everything is uploaded."
+# (a login refreshed meanwhile: back into your own settings, unless those changed too)
+if ! sudo cmp -s "$RC_DIR/before" "$RC_DIR/rclone.conf" && sudo cmp -s "$RC_DIR/before" "$CONF"; then
+    REALCONF=$(readlink -f -- "$CONF")      # (beside it, then swapped: emptied first, a full disk took every login)
+    ( umask 077; sudo cat "$RC_DIR/rclone.conf" > "$REALCONF.bm-new" ) && cmp -s <(sudo cat "$RC_DIR/rclone.conf") "$REALCONF.bm-new" && \
+        mv -f -- "$REALCONF.bm-new" "$REALCONF" || rm -f -- "$REALCONF.bm-new"
+fi
+"""
 
 
 def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], str, list[str]]:
@@ -15147,17 +15618,20 @@ opened_before() {{
     notify_discord "🛑 {engine_label} repository gone" 15158332 "$TARGET_NAME opened at an earlier run and now holds no repository - nothing was backed up there, and no new one was made. Is its disk mounted (on the server too)? If you removed it on purpose: rm '$(opened_note)'"
     return 0
 }}
+BM_MODE="${{1:-}}"     # (--list, --restore, --test, --prune-only: not a backup run)
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
-        [[ -n "$M" ]] && log_line "Left out (a network / cloud mount, not this computer's files): $M" >&2 &&
-            printf '%s\\n' "$M"
+        [[ -n "$M" ]] || continue
+        # (only in a backup: listing or testing archives made a log of its own with it, which counted as the job's newest run)
+        [[ "${{BM_MODE:-}}" == --* ]] || log_line "Left out (a network / cloud mount, not this computer's files): $M" >&2
+        printf '%s\\n' "$M"
     done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
 }}
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | tail -c 6000 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
+        printf '%s' "$1" | tail -c 6000 | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | tail -c 6000 | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi
@@ -15175,7 +15649,7 @@ notify_discord() {{
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
     local SAFE_TGT=$(json_escape "$TARGET_DISPLAY")
-    local HOST=$(hostname)
+    local HOST=$(uname -n)
     local PAYLOAD
     PAYLOAD=$(cat <<EOF
 {{
@@ -15233,36 +15707,7 @@ bm_log_tidy "$LOG_DIR" "check-{unit_base}-{LOG_DATE_GLOB}.log" 400   # (its chec
 bm_log_tidy "$LOG_DIR" "drill-{unit_base}-{LOG_DATE_GLOB}.log" 400
 
 {marker_check_bash()}
-require_source() {{
-    # Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
-    local S
-    for S in "${{SOURCE_DIRS[@]}}"; do
-        if [[ ! -d "$S" ]]; then
-            log_line "ERROR: Source directory $S does not exist."
-            notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "Source directory $S does not exist."
-            exit 1
-        fi
-        if [[ -L "${{S%/}}" ]]; then   # (a link is saved as a link: the backup would be empty, and marked ✅)
-            log_line "ERROR: $S is a link (to $(readlink -f -- "$S")) - a backup of it would hold only the link, not the files. Edit the job: use the folder it points to."
-            notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)."
-            exit 1
-        fi
-        if ! check_marker "$S"; then
-            log_line "ABORTED: $S: $MARKER_INFO"
-            notify_discord "🛑 {engine_label} Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
-            exit 1
-        fi
-    done
-    local k
-    for (( k = 0; k < ${{#SOURCE_DIRS[@]}}; k++ )); do
-        if ! crumb_guard source "${{SOURCE_DIRS[$k]}}" "${{CRUMB_SRC_IDS[$k]:-}}"; then
-            log_line "ABORTED: nothing backed up — $CRUMB_INFO"
-            notify_discord "🛑 {engine_label} Backup Aborted (source missing?)" 15105570 "$CRUMB_INFO"
-            exit 1
-        fi
-    done
-}}
-
+{SOURCES_BASH}
 restore_args_or_die() {{
     if [[ -z "$1" || -z "$2" ]]; then
         echo "usage: $0 --restore ID TARGET_DIR"
@@ -15308,6 +15753,7 @@ case "$1" in
         exit $?
         ;;
     --prune-only)
+        [[ "{label}" != Kopia ]] && bm_prune_refused "$JOB_SLUG" && exit 1
         RC_ALL=0
         for (( i = 0; i < N_REPOS; i++ )); do
             use_repo "$i"
@@ -15321,6 +15767,13 @@ case "$1" in
                 RC_ALL=1
                 continue
             fi
+            # (as the nightly run asks: by date, the good ones would go and the wrong one stay)
+            ODD=$(clock_odd)
+            if [[ -n "$ODD" ]]; then
+                log_line "NOT thinned: ${{ODD%% *}} on $TARGET_NAME is dated ${{ODD#* }}, later than now ($(date '+%Y-%m-%d %H:%M')) - check this computer's clock; if it's right, delete just that one first"
+                RC_ALL=1
+                continue
+            fi
             log_line "Running manual prune for '$JOB_SLUG' on $TARGET_NAME..."
             prune_current || RC_ALL=1
         done
@@ -15328,13 +15781,12 @@ case "$1" in
         ;;
 esac
 
-require_source
+bm_sources {label} "$JOB_SLUG"
 
 {pre_hook_bash(str(HOOKS_DIR) + '/$(basename "$0" .sh).pre.sh')}
 OK_REPOS=()
 FAILED_REPOS=()
 NOTES=""
-{src_empty_bash()}
 for (( i = 0; i < N_REPOS; i++ )); do
     use_repo "$i"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
@@ -15364,11 +15816,17 @@ for (( i = 0; i < N_REPOS; i++ )); do
         NOTES+=$'\n'"⚠️ $TARGET_NAME: $UNREAD"
     # (the expected size — Borg says how many files it read; once per run, from the first destination)
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'Number of files: [0-9]+' | tail -n 1 | grep -oE '[0-9]+')
+    (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
-    if [[ "$SRC_EMPTY" == 1 ]]; then
+    if (( ${{#SRC_SKIPPED[@]}} )) && [[ "{label}" != Kopia ]]; then    # (Kopia keeps a history of its own for each folder)
+        log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old {kind_word} hold their last good copies."
+    elif [[ "$SRC_EMPTY" == 1 ]]; then
         log_line "WARNING: the source has no files left (only its .sync marker) - old {kind_word} on $TARGET_NAME were kept, not thinned"
         NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old {kind_word} were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
+    elif ODD=$(clock_odd) && [[ -n "$ODD" ]]; then
+        log_line "WARNING: ${{ODD%% *}} on $TARGET_NAME is dated ${{ODD#* }}, later than now - old {kind_word} were kept, not thinned"
+        NOTES+=$'\n'"🕰 $TARGET_NAME: a backup there (${{ODD%% *}}) is dated ${{ODD#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that one was made: delete just that one, or leave it - cleaning up starts again once that date has passed."
     elif OTHERS=$(others_here) && [[ -n "$OTHERS" ]]; then
         # (another computer keeps {kind_word} under the same names here — two computers with a job called "home"
         # on one NAS: each one's retention deleted the other's)
@@ -15414,10 +15872,16 @@ if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a war
     BM_GATE_DONE=1 notify_discord "⚠️ {label} Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
     exit 0
 fi
-if [[ -n "$NOTES" ]] && grep -qE '⚠️|📄|warning|changed while|couldn.t be read' <<<"$NOTES"; then
+if [[ -n "$NOTES" ]] && grep -qE '⚠️|🕰|📄|warning|changed while|couldn.t be read' <<<"$NOTES"; then
     # (made, but not all of it: its own ⚠️ — never inside a ✅ that may be switched off)
     log_line "Completed {label} backup '$JOB_SLUG' with warnings: $SUMMARY"
     BM_GATE_DONE=1 notify_discord "⚠️ {label} Backup Completed with Warnings" 15105570 "$SUMMARY"
+    exit 0
+fi
+if (( ${{#SRC_SKIPPED[@]}} )); then     # (said when it began, and weekly — here it's a run that did what it could)
+    SUMMARY+=$'\\n'"📂 skipped for now: $(printf '%s, ' "${{SRC_SKIPPED[@]}}" | sed 's/, $//')"
+    log_line "Completed {label} backup '$JOB_SLUG' with warnings: $SUMMARY"
+    notify_discord "✅ {label} Backup Completed (${{#SRC_SKIPPED[@]}} folder(s) skipped)" 3066993 "$SUMMARY"
     exit 0
 fi
 log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
@@ -15545,6 +16009,7 @@ prune_current() {{
 }}
 
 BORG_GLOB_SUFFIX='-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'   # (exactly what retention prunes)
+clock_odd() {{ borg list --lock-wait 600 --json --last 1 --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" "$BORG_REPO" 2>/dev/null | bm_clock_odd; }}
 others_here() {{   # the other computers whose archives carry this job's names (borg records each archive's host)
     local H ME OUT OWN; ME=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null); ME=${{ME%%.*}}
     # (names this computer had before — renamed, reinstalled: marked as its own, see others_fix)
@@ -15693,6 +16158,13 @@ backup_current() {{
     # empty snapshot would push the good ones out — so this run keeps every one; the next normal run sets it back)
     local KL={1 if any(int(job.get(k, d) or 0) for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0))) else 999999}   # (every keep number 0: no rule, so all are kept)
     [[ "$SRC_EMPTY" == 1 ]] && KL=999999
+    # (one dated later than now — the clock was, or is, wrong: every one is kept until that's past)
+    for S in "${{SOURCE_DIRS[@]}}"; do
+        M=$(kopia snapshot list --json "$S" 2>/dev/null | bm_clock_odd); [[ -n "$M" ]] || continue
+        KL=999999
+        log_line "WARNING: a snapshot of $S on $TARGET_NAME is dated ${{M#* }}, later than now - old snapshots are kept, not thinned"
+        NOTES+=$'\n'"🕰 $TARGET_NAME: a snapshot of $S (${{M%% *}}) is dated ${{M#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that one was made: delete just that one (kopia snapshot delete ${{M%% *}} --delete), or leave it - cleaning up starts again once that date has passed."
+    done
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
         kopia policy set "$S" --keep-latest "$KL" --keep-hourly 0 \\
             --keep-daily {_kopia_keep(job.get('keep_daily', 7))} --keep-weekly {_kopia_keep(job.get('keep_weekly', 4))} \\
@@ -15736,6 +16208,7 @@ backup_current() {{
     return $KRC
 }}
 
+clock_odd() {{ :; }}     # (kopia thins as it makes a snapshot: looked at before, in backup_current)
 others_here() {{ :; }}   # (kopia keeps each computer's snapshots apart by itself: user@host)
 others_fix() {{ :; }}
 prune_current() {{
@@ -15938,6 +16411,7 @@ prune_current() {{
     fi
     return $BAD
 }}
+clock_odd() {{ :; }}     # (tar: by the order they were made, never by date)
 others_here() {{ :; }}   # (tar: retention only ever removes what THIS computer made — see made_list)
 others_fix() {{ :; }}
 made_list() {{   # this computer's own list of the archives it made in this destination (tar names don't say who)
@@ -15969,7 +16443,7 @@ while IFS= read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); d
 OWNX=()
 while IFS= read -r M; do
     [[ -n "$M" ]] || continue
-    log_line "Left out (this job's own archives): $M"
+    [[ "${{BM_MODE:-}}" == --* ]] || log_line "Left out (this job's own archives): $M" >&2
     R="${{M#"$TAR_BASE"}}"; R=$(bm_literal "${{R#/}}")
     for P in "${{PREFIXES[@]}}"; do OWNX+=(--exclude="$R/$(bm_literal "$P")-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.t*"); done
 done < <(bm_dests_inside "${{SOURCE_DIRS[@]}}")
@@ -15983,9 +16457,19 @@ STAMP=$(date +%Y-%m-%d_%H-%M-%S)
 bm_flush() {{ sync -- "$1" 2>/dev/null || sync; }}   # (a file to disk; old coreutils: everything)
 backup_current() {{
     local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
+    local -a KEPT=(); local X
+    for X in "${{TAR_ARGS[@]}}"; do
+        for R in "${{SRC_SKIPPED[@]}}"; do R="${{R%/}}"; [[ "$X" == "--add-file=${{R#/}}" ]] && continue 2; done
+        KEPT+=("$X")
+    done
+    TAR_ARGS=("${{KEPT[@]}}")
     umask 077   # (archives hold copies of private files — ~/.ssh, .env: readable by you only, like restic's and borg's)
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
+    # (two runs within one second: never over the archive the first one made)
+    while ! is_remote && [[ -e "$TARGET" ]]; do
+        sleep 1; NAME="$PREFIX-$(date +%Y-%m-%d_%H-%M-%S)$EXT"; TARGET=$(dest_path "$NAME")
+    done
     # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
     # (only the one THIS computer left: another computer with a job of this name may be writing its own right now —
     # it was deleted under it, and that backup failed. Its name is noted before it's written)
@@ -16008,13 +16492,14 @@ backup_current() {{
         log_line "Copying failed — making the archive for $DEST from the folders instead."
     fi
     TAR_ERR=$(mktemp)
+    # (tar's messages in English, its file names as they are: what it left out is read from those words — in German every run was "✅")
     if is_remote; then
-        tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        LANGUAGE= LC_ALL=C.UTF-8 tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | $COMPRESS_CMD | encrypt_stream | rclone rcat --timeout=30m "$TARGET.partial" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
         # (the writing side's errors — a read-only or full disk — in the run's log: the reason shown, not a bare "failed")
-        tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        LANGUAGE= LC_ALL=C.UTF-8 tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | {{ $COMPRESS_CMD; }} 2>>"$RUN_LOG" | {{ encrypt_stream > "$TARGET.partial"; }} 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     fi
@@ -16182,8 +16667,8 @@ def read_password_file(path: str) -> str | None:
 
 def _probe_run(cmd: list[str], env: dict, data: bytes | None = None) -> tuple[int, str]:
     try:
-        res = subprocess.run(
-            cmd, env=env, input=data, stdin=None if data is not None else subprocess.DEVNULL,
+        res = subprocess.run(      # (in English: "bad session key" is looked for in its answer)
+            cmd, env={**env, "LC_ALL": "C", "LANGUAGE": ""}, input=data, stdin=None if data is not None else subprocess.DEVNULL,
             capture_output=True, timeout=PROBE_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
@@ -16222,6 +16707,12 @@ def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool =
         low = out.lower()
         if rc == 0:
             return "ok", ""
+        # (restic asks "Is there a repository…" after every failure: a server that's off isn't "nothing there" — the job
+        # was saved as a new one, with a made-up password)
+        if rc != 10 and re.search(r"dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|"
+                                  r"context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|"
+                                  r"could not resolve|connection closed|kex_exchange|host key verification failed|not found in known_hosts|unexpected eof|unable to start the sftp", low):
+            return "error", next((ln.strip()[:200] for ln in out.splitlines() if ln.strip()), "unknown error")
         if rc == 10 or "does not exist" in low or "is there a repository" in low:
             return "missing", ""
         if rc == 12 or "wrong password" in low or "no key found" in low:
@@ -16352,8 +16843,8 @@ _bm_view_start() {
     for S in "$@"; do
         S=$(realpath -m -- "$S"); S="${S%/}"
         [[ -d "$S" ]] || { BM_VIEW_WHY="$S isn't there"; return 1; }
-        FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null)
-        MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null)
+        FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null | tail -n 1); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null | tail -n 1)
+        MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null | tail -n 1)
         # (a folder not on ZFS is read live, as without 📸 — said in the log; only when NONE is on ZFS is there nothing
         # to freeze)
         if [[ "$FS" != zfs ]]; then BM_VIEW_LIVE+="${BM_VIEW_LIVE:+, }$S"; continue; fi
@@ -16759,7 +17250,8 @@ for P in "$@"; do
             -o \( ! -type d ! -type l ! -readable -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' \) 2>/dev/null | head -n __LIMIT__
         # (a file: read is enough — rsync / rclone write a new copy and rename it, which needs the FOLDER writable)
     fi
-    [ "${PIPESTATUS[0]}" = 124 ] && echo "@TIMEOUT $D"
+    # ($PIPESTATUS = its first number. Not in braces: systemd, which runs this, replaces those with nothing)
+    [ "$PIPESTATUS" = 124 ] && echo "@TIMEOUT $D"
 done
 exit 0
 '''.replace("__SECS__", str(ACCESS_SCAN_SECS)).replace("__LIMIT__", str(ACCESS_SCAN_LIMIT))
@@ -16811,7 +17303,7 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
         return res
     for line in out.splitlines():
         if line.startswith("@ID "):
-            nums = [int(x) for x in line[4:].split() if x.isdigit()]
+            nums = [int(x) for x in line[4:].split() if x.isdecimal()]
             if nums:
                 res["uid"], res["gids"] = nums[0], nums[1:]
         elif line.startswith(("@R ", "@W ")):
@@ -17073,7 +17565,7 @@ def local_ipv4_networks() -> list[dict]:
 def parse_ports(text: str) -> list[int]:
     ports = []
     for part in re.split(r"[,\s]+", text.strip()):
-        if part.isdigit() and 0 < int(part) < 65536:
+        if part.isdecimal() and 0 < int(part) < 65536:
             ports.append(int(part))
     return list(dict.fromkeys(ports)) or [22]
 
@@ -17211,6 +17703,15 @@ reload_sshd() {
     service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || rc-service sshd reload 2>/dev/null
 }
 
+same() {   # two files alike (cmp isn't on every small server: it read as "is the disk full?")
+    [ -f "$1" ] && [ -f "$2" ] || return 1
+    if command -v cmp >/dev/null 2>&1; then cmp -s "$1" "$2"; else [ "$(cksum < "$1")" = "$(cksum < "$2")" ]; fi
+}
+
+to_disk() {   # written out now, not in half a minute (an older sync takes no file names: then everything)
+    for f in "$@"; do [ -e "$f" ] || continue; sync "$f" 2>/dev/null || { sync; return 0; }; done
+}
+
 show_effective() {
     "$SSHD" -T 2>/dev/null | grep -Ei '^(port|passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication|allowusers|denyusers|allowgroups|denygroups|maxauthtries|logingracetime|x11forwarding) ' | sed 's/^/EFFECTIVE /'
 }
@@ -17231,25 +17732,50 @@ apply)
     mkdir -p "$DROPIN_DIR" "$STATE_DIR" || die "cannot create $DROPIN_DIR"
     cp "$0" "$STATE_DIR/sshd-helper.sh"
     RESTORE="$STATE_DIR/restore-$TOKEN.sh"
+    [ -L "$MAIN" ] && MAIN=$(readlink -f "$MAIN")      # (a link into a dotfiles folder stays one)
     [ -f "$MAIN" ] || has_include || die "$MAIN doesn't exist and no Include of sshd_config.d was found — not changing it"
+    # (an earlier try still waiting to be undone: undone now - its wait went on, and took these settings away again later, while the app
+    # said "hardened". One that was confirmed stays)
+    for R in "$STATE_DIR"/restore-*.sh; do
+        [ -f "$R" ] || continue
+        T=${R##*/restore-}; T=${T%.sh}
+        if [ -f "/tmp/backupmanager-ssh-confirm-$T" ]; then rm -f "$R" "/etc/systemd/system/backupmanager-ssh-rollback-boot-$T.service" "/etc/systemd/system/multi-user.target.wants/backupmanager-ssh-rollback-boot-$T.service"
+        else sh "$R" >/dev/null 2>&1; rm -f "$R"; fi
+    done
+    # (every copy is checked before anything is touched: on a full disk they were empty, and sshd_config was emptied with them)
     ADDED=0
+    if [ -f "$DROPIN" ]; then
+        cp -p "$DROPIN" "$DROPIN.bak-$STAMP" && same "$DROPIN" "$DROPIN.bak-$STAMP" || { rm -f "$DROPIN.bak-$STAMP"; die "couldn't make a copy of $DROPIN (is the disk full?) - nothing was changed"; }
+    fi
+    if ! has_include; then
+        cp -p "$MAIN" "$MAIN.bak-backupmanager-$STAMP" && same "$MAIN" "$MAIN.bak-backupmanager-$STAMP" && cp -p "$MAIN" "$MAIN.bm-new" && \
+            { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$MAIN"; } > "$MAIN.bm-new" && [ "$(tail -n +2 "$MAIN.bm-new" | cksum)" = "$(cksum < "$MAIN")" ] || {
+            rm -f "$MAIN.bm-new" "$MAIN.bak-backupmanager-$STAMP"; die "couldn't make a copy of $MAIN (is the disk full?) - nothing was changed"; }
+        ADDED=1
+    fi
     {
         echo '#!/bin/sh'
-        if [ -f "$DROPIN" ]; then
-            cp -p "$DROPIN" "$DROPIN.bak-$STAMP"
-            echo "mv -f '$DROPIN.bak-$STAMP' '$DROPIN'"
-        else
-            echo "rm -f '$DROPIN'"
-        fi
-        if ! has_include; then
-            cp -p "$MAIN" "$MAIN.bak-backupmanager-$STAMP"
-            { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$MAIN.bak-backupmanager-$STAMP"; } > "$MAIN"
-            echo "cp -p '$MAIN.bak-backupmanager-$STAMP' '$MAIN'"
-            ADDED=1
-        fi
-        echo "sh '$STATE_DIR/sshd-helper.sh' reload"
+        if [ -f "$DROPIN" ]; then echo "mv -f '$DROPIN.bak-$STAMP' '$DROPIN'"; else echo "rm -f '$DROPIN'"; fi
+        [ "$ADDED" = 1 ] && echo "cp -p '$MAIN.bak-backupmanager-$STAMP' '$MAIN'"
+        echo "rm -f '$STATE_DIR/restore-$TOKEN.sh' /etc/systemd/system/multi-user.target.wants/backupmanager-ssh-rollback-boot-$TOKEN.service /etc/systemd/system/backupmanager-ssh-rollback-boot-$TOKEN.service"
+        # (at a start sshd comes after this, with the old settings: asked to reload then, it and this would wait for each other)
+        echo "[ \"\$1\" = boot ] || sh '$STATE_DIR/sshd-helper.sh' reload"
         echo "echo 'backupmanager: SSH hardening was rolled back'"
     } > "$RESTORE"
+    if ! sh -n "$RESTORE" 2>/dev/null || ! tail -n 1 "$RESTORE" 2>/dev/null | grep -q "rolled back" || ! same "$0" "$STATE_DIR/sshd-helper.sh"; then
+        rm -f "$RESTORE" "$MAIN.bm-new"; die "couldn't write the undo (is the disk full?) - nothing was changed"
+    fi
+    # (also at the next start: locked out, people switch the server off and on - the wait below was gone then, and the new
+    # settings stayed for good. It does nothing once the restore script is gone: confirmed, or done)
+    BOOT=/etc/systemd/system/backupmanager-ssh-rollback-boot-$TOKEN.service
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        printf '[Unit]\nDescription=backupmanager: undo SSH settings that were not confirmed\nConditionPathExists=%s\nBefore=ssh.service sshd.service\nAfter=local-fs.target\n\n[Service]\nType=oneshot\nTimeoutStartSec=30\nExecStart=/bin/sh %s boot\n\n[Install]\nWantedBy=multi-user.target\n' "$RESTORE" "$RESTORE" > "$BOOT" 2>/dev/null
+        systemctl daemon-reload >/dev/null 2>&1; systemctl enable "$(basename "$BOOT")" >/dev/null 2>&1
+    fi
+    # (on the disk before the new settings are: after a power cut these files were there but empty, and nothing was undone)
+    to_disk "$RESTORE" "$STATE_DIR/sshd-helper.sh" "$DROPIN.bak-$STAMP" "$MAIN.bak-backupmanager-$STAMP" "$BOOT" "$STATE_DIR" "$DROPIN_DIR" /etc/systemd/system /etc/systemd/system/multi-user.target.wants
+    [ "$ADDED" = 1 ] && to_disk "$MAIN.bm-new"
+    if [ "$ADDED" = 1 ]; then mv -f "$MAIN.bm-new" "$MAIN" || { rm -f "$RESTORE" "$MAIN.bm-new"; die "could not write $MAIN - nothing was changed"; }; fi
     install -m 0644 "$NEW" "$DROPIN" || { sh "$RESTORE" >/dev/null 2>&1; die "could not write $DROPIN"; }
     # Fedora/RHEL: sshd only reads files carrying the etc_t label.
     command -v restorecon >/dev/null 2>&1 && restorecon -F "$DROPIN" "$MAIN" 2>/dev/null
@@ -17259,7 +17785,8 @@ apply)
     fi
     CONFIRM="/tmp/backupmanager-ssh-confirm-$TOKEN"
     TMPFILES="/tmp/backupmanager-sshd-helper-$TOKEN.sh /tmp/backupmanager-sshd-new-$TOKEN.conf /tmp/backupmanager-sshd-out-$TOKEN.txt"
-    WATCH="sleep $WAIT; if [ -f '$CONFIRM' ]; then rm -f '$CONFIRM' '$RESTORE'; else sh '$RESTORE'; fi; rm -f $TMPFILES"
+    # (looked at every second: confirmed, then restarted within the wait, the new settings were undone all the same)
+    WATCH="i=0; while [ \$i -lt $WAIT ] && [ ! -f '$CONFIRM' ] && [ -f '$RESTORE' ]; do sleep 1; i=\$((i+1)); done; [ -f '$RESTORE' ] || exit 0; if [ -f '$CONFIRM' ]; then rm -f '$CONFIRM' '$RESTORE'; systemctl disable $(basename "$BOOT") >/dev/null 2>&1; rm -f '$BOOT'; else sh '$RESTORE'; fi; rm -f $TMPFILES"
     if command -v systemd-run >/dev/null 2>&1 && \
        systemd-run --quiet --unit="backupmanager-ssh-rollback-$TOKEN" /bin/sh -c "$WATCH" 2>/dev/null; then
         echo "ROLLBACK=armed (systemd, ${WAIT}s)"
@@ -17267,6 +17794,7 @@ apply)
         setsid /bin/sh -c "$WATCH" >/dev/null 2>&1 </dev/null &
         echo "ROLLBACK=armed (background, ${WAIT}s)"
     fi
+    to_disk "$DROPIN" "$MAIN" "$DROPIN_DIR" "$SSH_ETC"
     if ! reload_sshd; then
         sh "$RESTORE" >/dev/null 2>&1
         die "could not reload sshd; the old settings were restored"
@@ -17305,6 +17833,14 @@ esac
 '''
 
 HARDEN_ROLLBACK_SECONDS = 120
+
+
+def harden_confirm_cmd(out: str, confirm: str, helper: str, new_conf: str) -> str:
+    """What a brand-new login runs on the host: says what was applied, and confirms it. (Read FIRST: the host's own wait sees the confirm
+    within a second and clears these files — every success then read as "nothing was changed".)"""
+    q = shlex.quote
+    return (f"cat {q(out)}; if grep -q '^APPLIED=yes' {q(out)}; then touch {q(confirm)}; sleep 2; fi; "
+            f"rm -f {q(out)} {q(helper)} {q(new_conf)}")
 
 
 def ssh_config_hosts(path: Path | None = None) -> list[dict]:
@@ -17405,7 +17941,7 @@ targets = [home / ".bashrc"]
 if (home / ".zshrc").exists() or shell == "zsh":
     targets.append(home / ".zshrc")
 for f in targets:
-    old = f.read_text() if f.exists() else ""
+    old = f.read_text(errors="surrogateescape") if f.exists() else ""
     new = pat.sub("", old).rstrip("\n")
     if mode != "remove":
         new = (new + "\n\n" if new else "") + block
@@ -17414,8 +17950,8 @@ for f in targets:
     if new != old:
         bak = f.with_name(f.name + ".bak-backupmanager")
         if f.exists() and not bak.exists():
-            bak.write_text(old)
-        f.write_text(new)
+            bak.write_text(old, errors="surrogateescape")
+        f.write_text(new, errors="surrogateescape")
         print(f"BM_EDITED={f}")
 if mode != "remove" and add_cmd and script.exists():
     if link.is_file() and not link.is_symlink() and "# backupmanager's launcher" in link.read_text(errors="replace"):
@@ -17542,6 +18078,18 @@ def remote_status_text(info: dict | None) -> str:
     return f"{v} ✅{login}"
 
 
+def ssh_key_changed(err: str) -> bool:
+    return "identification has changed" in (err or "").lower()
+
+
+def ssh_key_changed_text(who: str) -> str:
+    """The one sign of another computer answering in its place: it was called "unreachable", or "set up a key"."""
+    host = who.rsplit("@", 1)[-1]
+    return (f"⚠️ {who} answers with ANOTHER host key than before. If you reinstalled that computer, that's why: forget the old one "
+            f"(ssh-keygen -R {shlex.quote(host)}) and connect again. If you didn't, something else may be answering in its place: "
+            "don't type a password there, and look at that computer itself first.")
+
+
 def probe_remote_batch(h: dict) -> dict:
     """Key-based (non-interactive) probe for the hosts table; never prompts."""
     try:
@@ -17553,6 +18101,8 @@ def probe_remote_batch(h: dict) -> dict:
         return {"error": "ssh missing"}
     if res.returncode == 255:
         err = res.stderr.lower()
+        if ssh_key_changed(err):
+            return {"error": "⚠️ its host key changed"}
         if "permission denied" in err or "password" in err or "publickey" in err:
             return {"error": "needs password/key"}
         return {"error": "unreachable"}
@@ -17579,8 +18129,8 @@ def ssh_key_login_problem(user: str, host: str, port: str | int = 22, key_file: 
     args = ["ssh", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
             "-o", "PreferredAuthentications=publickey", "-o", "ControlMaster=no", "-o", "ControlPath=none",
             "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
-    if not alias:
-        args += ["-p", str(port or 22)]
+    if not alias and port:      # (an address that names no port: ~/.ssh/config may know one — "-p 22" overruled it)
+        args += ["-p", str(port)]
     if key_file:
         args += ["-i", os.path.expanduser(key_file)]
     args += [who, "true"]
@@ -17591,6 +18141,8 @@ def ssh_key_login_problem(user: str, host: str, port: str | int = 22, key_file: 
     if r.returncode == 0:
         _SSH_KEY_OK[ck] = time.time()
         return None
+    if ssh_key_changed(r.stderr or ""):
+        return ssh_key_changed_text(who)
     err = (r.stderr or "").strip().splitlines()[-1:] or [""]
     if re.search(r"permission denied|no more authentication|publickey", err[0], re.I) or not err[0]:
         return f"🔒 {who} doesn't accept an SSH key from you yet (it would need a password). {SSH_KEY_SETUP_HINT}"
@@ -17608,6 +18160,14 @@ def rclone_remote_settings(name: str) -> dict[str, str]:
     return conf
 
 
+def rclone_signed_in(name: str) -> bool:
+    """A cloud remote that has its login (the token a sign-in leaves). An encrypted rclone config can't be looked into here:
+    then it's asked whether the remote answers."""
+    if rclone_remote_settings(name).get("token", "").strip() not in ("", "{}"):
+        return True
+    return _run_quiet(["rclone", "lsf", "--max-depth", "1", f"{name.rstrip(':')}:"], timeout=60)[0] == 0
+
+
 def ssh_policy_problem(locations: list[str]) -> str | None:
     """Mounts, syncs and backups may only use SSH / SFTP with a key. Returns the first problem, or None."""
     for loc in locations:
@@ -17616,13 +18176,13 @@ def ssh_policy_problem(locations: list[str]) -> str | None:
             continue
         target = None
         if is_ssh_location(loc):                                        # rsync: user@host:/path
-            target = (loc.split("@", 1)[0], loc.split("@", 1)[1].split(":", 1)[0], 22, "")
+            target = (loc.split("@", 1)[0], loc.split("@", 1)[1].split(":", 1)[0], "", "")
         m = re.match(r"^sftp:(?://)?(?:([^@/]+)@)?([^:/]+)(?::(\d+))?[:/]", loc)   # restic sftp:
         if m:
-            target = (m.group(1) or "", m.group(2), m.group(3) or 22, "")
+            target = (m.group(1) or "", m.group(2), m.group(3) or "", "")
         m = re.match(r"^ssh://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?/", loc)              # borg ssh://
         if m:
-            target = (m.group(1) or "", m.group(2), m.group(3) or 22, "")
+            target = (m.group(1) or "", m.group(2), m.group(3) or "", "")
         rm = re.match(r"^(?:rclone:)?([^/:\s][^:]*):", loc)
         if target is None and rm and (is_rclone_remote(loc) or loc.startswith("rclone:")):
             conf = rclone_remote_settings(rm.group(1))
@@ -18222,7 +18782,7 @@ chmod 700 "$h/.ssh"; chmod 600 "$f"
 command -v restorecon >/dev/null 2>&1 && restorecon -R "$h/.ssh"
 echo
 echo "Next, back on the computer that has the key: log in with"
-ip=$(hostname -I 2>/dev/null | awk '{{print $1}}'); [ -n "$ip" ] || ip=$(hostname)
+ip=$(hostname -I 2>/dev/null | awk '{{print $1}}'); [ -n "$ip" ] || ip=$(uname -n)
 echo "    ssh $me@$ip"
 echo "If it still asks for a password or says 'Permission denied (publickey)': on this computer, run"
 echo "    sudo journalctl -u ssh -u sshd -n 20"
@@ -18349,7 +18909,7 @@ def source_location(source: str, path: str) -> str:
         return p if os.path.isabs(p) else str(HOME / p)
     if is_rclone_remote(path):
         return path  # a full remote:path was typed; use it as-is
-    return join_location(source, path.strip("/"))
+    return source + remote_path(path) if source.endswith(":") else join_location(source, path.strip("/"))
 
 
 def list_subfolders(source: str, path: str) -> tuple[list[str], str]:
@@ -18425,7 +18985,7 @@ def parse_ssh_targets(text: str, default_user: str = "", default_port: str = "22
             host, port = m.group(1), m.group(2) or default_port
         elif hostport.count(":") == 1:
             h, _, p = hostport.partition(":")
-            if p.isdigit():
+            if p.isdecimal():
                 host, port = h, p
         t = {"user": user or default_user, "host": host, "port": str(port)}
         key = (t["user"], t["host"], t["port"])
@@ -18905,7 +19465,7 @@ KEEP={keep}
 MAX_DAYS={days}
 TIERS="{snapshot_tiers(job)}"   # tiered rotation: hourly,daily,weekly,monthly ('' = keep the newest KEEP)
 {outbox_bash("snapshot", job['name'], "Snapshot schedule")}
-snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
+snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(uname -n)" 15158332 "$1" fail; exit 1; }}
 if [[ "$1" != "--prune-only" ]]; then
     SNAP="$DS@${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
     zfs snapshot {rflag} "$SNAP" || snap_fail "Snapshot of $DS failed"
@@ -18945,7 +19505,7 @@ MAX_DAYS={days}
 TIERS="{snapshot_tiers(job)}"   # tiered rotation: hourly,daily,weekly,monthly ('' = keep the newest KEEP)
 {ROOT_DIR_GUARD_BASH}
 {outbox_bash("snapshot", job['name'], "Snapshot schedule")}
-snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
+snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(uname -n)" 15158332 "$1" fail; exit 1; }}
 # from here on: names inside it only (./…), never a path through others' folders
 bm_enter_root_dir "$DEST" 755 || snap_fail "Can't use $DEST safely: it must be a folder only root can change (see the log)"
 if [[ "$1" != "--prune-only" ]]; then
@@ -19049,7 +19609,7 @@ ExecStart=/bin/bash {script_dest}
 Description=Schedule for backupmanager {what}
 
 [Timer]
-OnCalendar={job['schedule']}
+OnCalendar={oncal_days_out(job['schedule'])}
 Persistent=true
 RandomizedDelaySec=1m
 
@@ -19138,7 +19698,7 @@ fail() {{
     echo "REPLICATION FAILED: $*"
     # (ZFS) the snapshot this run made never got there: removed, so failed runs don't pile up and pin deleted data
     [ -n "$SNAP_MADE" ] && zfs destroy "$SNAP_MADE" >/dev/null 2>&1
-    bm_outbox "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" fail   # sent on as you (📮 outbox)
+    bm_outbox "❌ Replication {job['name']} failed on $(uname -n)" 15158332 "$*" fail   # sent on as you (📮 outbox)
     exit 1
 }}
 echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
@@ -19176,7 +19736,7 @@ token_ok() {{
     [[ "$TN" == "$SRC@{REP_PREFIX}-"* && -n "$TG" ]] || return 1
     LG=$(zfs get -Hp -o value guid "$TN" 2>/dev/null) || return 1
     command -v python3 >/dev/null 2>&1 || return 1      # (guids are 64-bit: compared exactly, never by shell arithmetic)
-    python3 -c 'import sys; sys.exit(0 if int(sys.argv[1], 0) == int(sys.argv[2], 0) else 1)' "$TG" "$LG" || return 1
+    python3 -I -c 'import sys; sys.exit(0 if int(sys.argv[1], 0) == int(sys.argv[2], 0) else 1)' "$TG" "$LG" || return 1
     E=$(zfs get -H -o value encryption "$SRC" 2>/dev/null)
     if [ -n "$E" ] && [ "$E" != off ] && [ "$E" != - ]; then
         printf '%s\n' "$INFO" | grep -qE '^[[:space:]]*rawok' || return 1
@@ -19496,7 +20056,7 @@ def install_replication(job: dict) -> tuple[bool, str]:
               f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart=/bin/bash {script}\n",
               Path(f"/etc/systemd/system/{base}.service"), "0644")]
     if job.get("schedule") and job["schedule"] != "manual":
-        steps.append((f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"
+        steps.append((f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(job['schedule'])}\n"
                       "Persistent=true\nRandomizedDelaySec=2m\n\n[Install]\nWantedBy=timers.target\n",
                       Path(f"/etc/systemd/system/{base}.timer"), "0644"))
     for content, dest, mode in steps:
@@ -19546,7 +20106,8 @@ REST_SERVER_SHA256 = {"amd64": "4c9c95bc079a0334e81fad379b19dc5c3353c71c2c88d652
 SERVER_SECRETS_DIR = CONFIG_DIR / "secrets"
 
 
-def rest_server_setup_sh(user: str, data: str, port: int, append_only: bool) -> str:
+def rest_server_setup_sh(user: str, data: str, port: int, append_only: bool, loosen: bool = False,
+                         relogin: bool = False) -> str:
     """Runs (as root, once) on the server: installs rest-server, a login for `user`, and a systemd service.
     The password comes from the file next to the script (deleted afterwards), never the command line."""
     q = shlex.quote
@@ -19578,6 +20139,31 @@ if ! command -v htpasswd >/dev/null 2>&1; then
         pacman -S --noconfirm apache >/dev/null 2>&1 || zypper -n install apache2-utils >/dev/null 2>&1 || true
 fi
 command -v htpasswd >/dev/null || {{ echo "htpasswd (apache2-utils / httpd-tools) is needed — install it and run again."; exit 1; }}
+# (a folder that's in use already stays as it is: taken over whole, every other user and service lost it — /home even locked
+# everybody out. The backups then go into a folder of their own inside it)
+if [ -d "$DATA" ] && [ ! -f "$DATA/.htpasswd" ] && [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
+    DATA="${{DATA%/}}/restic-rest-server"
+    echo "That folder is in use: the backups go into $DATA, a folder of their own inside it."
+fi
+# (one server for every computer that backs up here: a second setup never takes another folder or "append-only" away from the rest)
+UNIT=/etc/systemd/system/backupmanager-rest-server.service
+if [ -f "$UNIT" ]; then
+    OLD=$(sed -n 's/^ExecStart=.* --path \\([^ ]*\\) .*/\\1/p' "$UNIT")
+    if [ -n "$OLD" ] && [ "$OLD" != "${{DATA%/}}" ]; then
+        echo "This server already keeps its backups in $OLD: use that folder here too. Nothing was changed."; exit 1
+    fi
+    OLDP=$(sed -n 's/^ExecStart=.* --listen :\\([0-9]*\\).*/\\1/p' "$UNIT")
+    if [ -n "$OLDP" ] && [ "$OLDP" != "$PORT" ]; then
+        echo "This server already answers on port $OLDP, for every computer that uses it: use that one here too. Nothing was changed."; exit 1
+    fi
+    if grep -q -- '--append-only' "$UNIT"; then NOWAO=1; else NOWAO=0; fi
+    if [ "$NOWAO" != {'1' if append_only else '0'} ] && [ {'1' if loosen else '0'} = 0 ]; then
+        echo "Append-only is $([ "$NOWAO" = 1 ] && echo on || echo off) on this server, for every computer that uses it. Set it the same here, or tick that you want to change it for all. Nothing was changed."; exit 1
+    fi
+fi
+if [ -f "$DATA/.htpasswd" ] && grep -q "^$U:" "$DATA/.htpasswd" && [ {'1' if relogin else '0'} = 0 ]; then
+    echo "The login $U exists already on this server - another computer's? A new password would lock it out. Choose another name, or tick that it's yours. Nothing was changed."; exit 1
+fi
 id restic-rest >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d "$DATA" restic-rest
 mkdir -p "$DATA"; chown restic-rest: "$DATA"; chmod 700 "$DATA"
 touch "$DATA/.htpasswd"
@@ -19618,19 +20204,43 @@ def pbs_unit_base(job: dict) -> str:
     return f"backupmanager-pbs-{re.sub(r'[^A-Za-z0-9_.-]', '_', job['name'])}"
 
 
+def pbs_own_id(jobs: list[dict], job: dict) -> str:
+    """The name a job's backups are filed under, "" = the computer's. The server keeps its "last 7 days…" per name: two jobs
+    of one computer in one place shared it, and each one's clean-up removed the other's backups. The first keeps the
+    computer's name (its history stays); every later one gets its own."""
+    place = lambda j: (j.get("repository"), j.get("namespace") or "")  # noqa: E731
+    for j in jobs:
+        if j is job:
+            return ""
+        if place(j) == place(job):
+            return re.sub(r"[^A-Za-z0-9_.-]", "_", str(job.get("name") or "job"))
+    return ""
+
+
+def pbs_ok_file(job: dict) -> Path:
+    return CONFIG_DIR / "pbs-ok" / pbs_unit_base(job)
+
+
 def pbs_script(job: dict) -> str:
     q = shlex.quote
     py = app_python()
-    archives = " ".join(q(f"{re.sub(r'[^A-Za-z0-9_-]', '_', Path(p).name or 'root')}.pxar:{p}") for p in job["sources"])
+    names: list[str] = []
+    for p in job["sources"]:      # (two folders of the same name, /a/Photos and /b/Photos, need two archive names)
+        base = n = re.sub(r"[^A-Za-z0-9_-]", "_", Path(p).name or "root")
+        while n in names:
+            n = f"{base}-{int(n.rsplit('-', 1)[-1]) + 1 if re.fullmatch(re.escape(base) + r'-[0-9]+', n) else 2}"
+        names.append(n)
+    archives = " ".join(q(f"{n}.pxar:{p}") for n, p in zip(names, job["sources"]))
     k = job.get("keep", {})
     keep = " ".join(f"--keep-{n} {int(k[n])}" for n in ("daily", "weekly", "monthly") if k.get(n))
     return f"""#!/usr/bin/env bash
 # backupmanager: Proxmox Backup Server job '{job['name']}' — plain script, works without backupmanager.
 set -uo pipefail
 export PBS_REPOSITORY={q(job['repository'])}
+BACKUP_ID="$(uname -n)"{q('-' + job['backup_id']) if job.get('backup_id') else ''}   # what its backups are filed under on the server
 export PBS_PASSWORD_FILE={q(job['password_file'])}
 export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
-fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
+fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(uname -n)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
 echo "=== $(date) — backing up to $PBS_REPOSITORY"
 # (proxmox-backup-client never crosses into another filesystem by itself: a disk mounted inside a folder you picked
 # would be skipped without a word. Local disks inside them are included, as restic jobs do; network / cloud
@@ -19645,12 +20255,13 @@ while read -r M T; do
     done
 done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null)
 OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
-proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
+proxmox-backup-client backup {archives} --backup-id "$BACKUP_ID"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
 [ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
+mkdir -p {q(str(pbs_ok_file(job).parent))} && date +%s > {q(str(pbs_ok_file(job)))}   # (the daily check reads when it last worked)
 SKIPPED=$(grep -i "skip mount point" "$OUT" | head -n 20); rm -f "$OUT"
 [ -n "$SKIPPED" ] && echo "NOTE: left out (network / cloud / system mounts, not this computer's files): $SKIPPED"
-{f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
-{alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(hostname)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
+{f'proxmox-backup-client prune "host/$BACKUP_ID" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
+{alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(uname -n)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
 echo "=== done"
 """
 
@@ -19675,7 +20286,7 @@ def install_pbs_job(job: dict) -> tuple[bool, str]:
     tm = SYSTEMD_USER_DIR / f"{base}.timer"
     run_systemctl_user("daemon-reload")
     if job.get("schedule") and job["schedule"] != "manual":
-        tm.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"
+        tm.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(job['schedule'])}\n"
                       "Persistent=true\nRandomizedDelaySec=5m\n\n[Install]\nWantedBy=timers.target\n")
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", tm.name)
@@ -19827,7 +20438,8 @@ RESTORE_KIT_SH = r'''#!/usr/bin/env bash
 #    bash backupmanager-restore.sh ARCHIVE              a specific archive (local file, or remote:path if rclone
 #                                                       is already set up)
 #    options:  --yes        don't ask (installs programs, restores settings, enables timers / mounts)
-#              --data       also put your DATA back from the newest backup of every job (asks "I agree" first)
+#              --data       also bring back the files that are missing, from each job's newest copy (with --yes: without
+#                           asking). Without it, --yes leaves a job with missing files paused
 #              --dry-run    only show what would be done
 #              --from=local | --from=cloud   jobs that back up to several places: restore from a local / USB
 #                           drive, or from the cloud (default: the destination you marked as preferred in
@@ -19839,8 +20451,13 @@ RESTORE_KIT_SH = r'''#!/usr/bin/env bash
 #    3. puts every file back: rclone remotes, repository passwords, scripts, systemd units, SSH config & keys,
 #       root scripts / units — an existing file that differs is kept as <name>.before-restore-<date>
 #    4. adds the fstab lines and crontab lines that are missing (shown first, never replaces the file)
-#    5. creates mount points, reloads systemd and turns on the timers / mounts that were on
-#    6. (--data, or if you say yes) restores the newest backup of each job to where its files were
+#    5. creates mount points, reloads systemd and turns on the mounts and timers that were on — but not the backup and
+#       sync jobs yet
+#    6. looks at the folders of every job, next to its newest copy (a backup, or the other side of a sync):
+#         nothing missing      → the job is turned on again, as it was
+#         files are missing    → you're asked: bring them back (a sync runs the other way round, once) and then turn
+#                                it on, or leave the job paused. Nothing that's there is replaced or deleted
+#         can't tell           → its drive isn't connected, or there's no copy: the job stays paused
 #
 #  Nothing in here is specific to one computer: it reads everything from the archive. It's written next to
 #  every config backup, so it's there when you need it. Source: github.com/sudoicezen/backupmanager
@@ -19853,7 +20470,7 @@ for a in "$@"; do
         --data) DATA=1 ;;
         --dry-run|-n) DRY=1 ;;
         --from=*) FROM="${a#--from=}" ;;
-        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^# ====.*$/p;' "$0" | head -n 45; exit 0 ;;
         *) ARCHIVE="$a" ;;
     esac
 done
@@ -19919,8 +20536,12 @@ need tar tar || die "tar is needed to unpack the archive."   # (not on Rocky / A
 step "1. The config backup"
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -z "$ARCHIVE" ]; then
-    ARCHIVE=$(ls -1t "$HERE"/backupmanager-config-*.tar.gz* "$PWD"/backupmanager-config-*.tar.gz* \
-              "$HOME"/backupmanager-config-backups/backupmanager-config-*.tar.gz* 2>/dev/null | head -n 1)
+    # (the newest by the date in its name, not the file's: copied files all get today's. This computer's own before another's)
+    ARCHIVE=$(for f in "$HERE"/backupmanager-config-*.tar.gz* "$PWD"/backupmanager-config-*.tar.gz* \
+             "$HOME"/backupmanager-config-backups/backupmanager-config-*.tar.gz*; do [ -f "$f" ] || continue
+        d=$(printf '%s' "${f##*/}" | grep -oE '[0-9]{8}-[0-9]{6}' | tail -n 1); own=0
+        case "${f##*/}" in "backupmanager-config-$(uname -n)-"*) own=1 ;; esac
+        printf '%s %s %s\n' "$own" "${d:-0}" "$f"; done | sort -k1,1r -k2,2r | head -n 1 | cut -d" " -f3-)
     [ -n "$ARCHIVE" ] || die "No backupmanager-config-*.tar.gz found next to this script — pass the archive's path."
 fi
 WORK=$(mktemp -d /tmp/bm-restore-XXXXXX) || die "mktemp failed"
@@ -19953,8 +20574,6 @@ X = sys.argv[1]; cmd = sys.argv[2]
 man = json.load(open(os.path.join(X, "manifest.json")))
 HOME = os.path.expanduser("~")
 def real(p): return HOME + p[1:] if p.startswith("~/") else p
-def ere(s):   # grep -E: escape only what's special there (re.escape's "\-" makes newer grep warn)
-    return "".join("\\" + c if c in "[].()*+?{}|^$\\" else c for c in s)
 def no_login(u):   # an address as shown: rest:https://user:pw@host/x → rest:https://host/x
     import re
     return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/\s]*@", r"\1", u or "", flags=re.I)
@@ -19974,7 +20593,7 @@ def state():
     return {}
 CFG = HOME + "/.config/backupmanager"
 ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
-              "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-replicate-",
+              "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-sync-", "backupmanager-replicate-",
               "backupmanager-outbox-")
 def under(p, base): return p == base or p.startswith(base.rstrip("/") + "/")
 import re
@@ -19983,6 +20602,8 @@ SSHKEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-
                     rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
 def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak_allowed_dest)
     d, n = os.path.dirname(p), os.path.basename(p)
+    if any(ord(c) < 32 or ord(c) == 127 for c in p):      # (a line break in a name was read as a second file)
+        return False
     if not p.startswith("/") or "/../" in p + "/" or "/./" in p + "/":
         return False
     if cat == "secrets" and d == "/etc/backupmanager/backrest":
@@ -20087,151 +20708,586 @@ elif cmd == "tools":
     need |= eng & {"borg", "kopia"}
     if st.get("mounts"): need.add("fuse")
     if any(s.get("tool") == "rsync" for s in st.get("syncs",[])): need.add("rsync")
+    # (a live sync without it stops at once, every few minutes, for ever)
+    if any(s.get("trigger") == "realtime" for s in st.get("syncs",[])): need.add("inotifywait")
+    tars = [j for j in st.get("backup_jobs",[]) if j.get("engine") == "tar"]
+    if any(j.get("compression", "zstd") == "zstd" for j in tars): need.add("zstd")
+    if any(j.get("password_file") for j in tars): need.add("gpg")
     print(" ".join(sorted(need)))
 elif cmd == "twoway":   # any two-way sync (they need rclone 1.66+)
     print("yes" if any(s.get("mode") == "bisync" for s in state().get("syncs", [])) else "")
 elif cmd == "mountpoints":
     for m in state().get("mounts", []):
         if m.get("mount_point"): print(real(m["mount_point"]) if m["mount_point"].startswith("~") else m["mount_point"])
-elif cmd == "datajobs":   # one line per (job, destination): key kind name what n repo label ok pref cmd
-    import re
-    st = state()
-    def q(s): return shlex.quote(str(s))
-    def slug(t): return (re.sub(r"[^A-Za-z0-9_-]+", "-", t or "").strip("-_").lower()[:48].strip("-_") or "repo")
-    def where(loc):
-        s = loc[7:] if loc.startswith("rclone:") else loc
-        if s.startswith(("/", "~")):
-            p = real(s) if s.startswith("~") else s
-            ok = os.path.exists(p)
-            kind = "USB / external drive" if p.startswith(("/media/", "/run/media/", "/mnt/")) else "local disk"
-            return kind + ("" if ok else " (not connected)"), ok, True
-        if s.startswith(("sftp:", "ssh://", "rest:")):
-            return "server", True, False
-        return "cloud: " + s.split(":", 1)[0], True, False
-    def find_crumb(cid):
-        """A USB drive / disk that's mounted somewhere else now: look for its breadcrumb file."""
-        for root in ("/media", "/run/media", "/mnt", "/srv", HOME):
-            for dp, ds, fs in os.walk(root):
-                if dp.count("/") - root.count("/") >= 5:
-                    ds[:] = []
-                ds[:] = [d for d in ds if d not in (".cache", "node_modules", ".git", "data", "keys", "snapshots")]
-                if ".backupmanager-crumb.json" in fs:
-                    try:
-                        if json.load(open(os.path.join(dp, ".backupmanager-crumb.json"))).get("id") == cid:
-                            return dp
-                    except Exception:
-                        pass
-        return None
-    def emit(kind, j, repos, cmdf, what):
-        pref = j.get("restore_pref") if isinstance(j.get("restore_pref"), int) else 0
-        crumbs = {c.get("path"): c.get("id") for c in j.get("crumbs") or []}
-        for i, r in enumerate(repos, 1):
-            rp = real(r["repo"]) if r["repo"].startswith("~") else r["repo"]
-            moved = ""
-            if rp.startswith("/") and not os.path.exists(rp) and crumbs.get(rp):
-                hit = find_crumb(crumbs[rp])
-                if hit:
-                    r = dict(r, repo=hit)
-                    moved = f" — found by its breadcrumb (was {rp})"
-            label, ok, local = where(r["repo"])
-            label += moved
-            off = r.get("disabled") or (r.get("d") or {}).get("disabled") or (i == 1 and "d" not in r and j.get("disabled"))
-            if off:
-                label += " — switched off: may be old"
-            print("\t".join([f"{kind}:{j['name']}", kind, j.get("plan_id") or j["name"], what, str(i), r["repo"],
-                             label, ("2" if off else "1") if ok else "0", "1" if i == pref else "0", "1" if local else "0",
-                             cmdf(i, r)]))
-    for j in st.get("restic_jobs", []):
-        jt = j.get("tag") or j["name"]   # a renamed job keeps its old tag
-        repos = [{"repo": j["repo"], "password_file": j.get("password_file"), "tag": jt,
-                  "env_file": j.get("env_file", "")}] + list(j.get("extra_repos") or [])
-        srcs = j.get("sources") or [j.get("source", "")]
-        def c(i, r, j=j, jt=jt):
-            tag = jt if r.get("mode") == "copy" else (r.get("tag") or j["name"])
-            pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
-            login = f"set -a; . {q(real(r['env_file']))}; set +a; " if r.get("env_file") else ""   # rest-server login
-            # (this computer's, not another's — or the host a converted plan's snapshots carry, as the job's own script)
-            hn = (j.get("host") if i == 1 or r.get("mode") == "copy" else r.get("host")) or man.get("hostname")
-            host = f" --host {q(hn)}" if hn else ""
-            return f"{login}RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)}{host} --target /"
-        emit("restic", j, repos, c, ", ".join(srcs) or "-")
-    for j in st.get("backup_jobs", []):
-        eng = j.get("engine", "borg"); srcs = j.get("sources") or [j.get("source", "")]
-        repos = [{"repo": j["repo"], "password_file": j.get("password_file"), "tag": j.get("tag", "")}] + \
-            list(j.get("extra_repos") or [])
-        def c(i, r, j=j, eng=eng, srcs=srcs):
-            pf = real(r.get("password_file") or j.get("password_file") or
-                      f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
-            if eng == "borg":
-                pre = r.get("tag") or j["name"]
-                return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
-                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + ere(pre) + '-[0-9]{4}-[0-9]{2}-[0-9]{2}T')} | tail -n 1); "
-                        f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
-            if eng == "kopia":
-                base = os.path.join(HOME, ".config/backupmanager/kopia")
-                # (the name the jobs use — kopia_config_path in the app; a config backup from before 2026.12.10.172
-                # has the older one: whichever is there)
-                import hashlib
-                if i == 1:
-                    new = os.path.join(base, f"{j['name']}--main-{hashlib.sha256(r['repo'].encode()).hexdigest()[:12]}.config")
-                    cfg = new if os.path.exists(new) or not os.path.exists(os.path.join(base, j["name"] + ".config")) \
-                        else os.path.join(base, j["name"] + ".config")
-                else:
-                    cfg = os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
-                # every folder counts: one that fails makes the whole restore report a problem
-                newest = lambda s: (f"$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json 2>/dev/null | "
-                                    "python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")' 2>/dev/null)")
-                # (made under another user name: its backups are listed under the old home folder)
-                OLD = man.get("home") or HOME
-                was = lambda s: OLD + s[len(HOME):] if s.startswith(HOME + "/") else s
-                return f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; RC=0; " + "".join(
-                    f"ID={newest(s)}; [ -n \"$ID\" ] || ID={newest(was(s))}; "
-                    f"{{ [ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}; }} || RC=1; " for s in srcs) + "exit $RC"
-            pre = r.get("tag") or j["name"]
-            # nothing is restored automatically for tar: say how, and don't report it as restored
-            return (f"echo 'tar job: nothing was restored — extract the newest {pre}-*.tar* from {r['repo']} by hand "
-                    f"(tar -xpf FILE -C {q(os.path.dirname(srcs[0].rstrip('/')) or '/') if len(srcs) == 1 else '/'}; .zst: zstd -d, .gpg: gpg -d first)'; exit 3")
-        emit(eng, j, repos, c, ", ".join(srcs) or "-")
-    for j in st.get("backrest_jobs", []):
-        dests = [j] + list(j.get("merged_plans") or [])   # a merged plan: every destination can be the source
-        def c(i, r, j=j):
-            d = r["d"]
-            sec = f"/etc/backupmanager/backrest/{d['name']}"
-            # (its plan tag AND its created-by one, as its own retention does — another computer's Backrest can share
-            # the repository and the hostname "backrest")
-            tgs = [str(t) for t in d.get("tags") or []]
-            pt = next((t for t in tgs if t.startswith("plan:")), tgs[0] if tgs else "")
-            by = next((t for t in tgs if t.startswith("created-by:")), "")
-            tag = f"{pt},{by}" if pt and by and "," not in pt + by else pt
-            # (each entry split like a shell, as Backrest does — this kit runs without backupmanager)
-            def split(f):
-                try:
-                    return shlex.split(str(f))
-                except ValueError:      # (a stray quote: as it was — never the end of the whole list)
-                    return [str(f)]
-            flags = " ".join(q(x) for f in d.get("repo_flags") or [] for x in split(f))
-            # the address: root's own copy (.repo) when there is one, else a private file — never on a command line
-            uf = uri_file(d["uri"], f"{d['name']}-{i}") if no_login(d["uri"]) != d["uri"] else ""
-            setup = (f"set -a; [ -f {q(sec + '.env')} ] && . {q(sec + '.env')}; set +a; "   # S3 / B2 keys etc.
-                     # (they never decide the password, the repository or the cache: set below, as root's scripts do)
-                     + "unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR; "
-                     + (f"export RCLONE_CONFIG={q(d['rclone_conf'])}; " if d.get("rclone_conf") else "")
-                     + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; "
-                     + f"if [ -f {q(sec + '.repo')} ]; then export RESTIC_REPOSITORY_FILE={q(sec + '.repo')}; "
-                     + (f"else export RESTIC_REPOSITORY_FILE={q(uf)}; fi; " if uf else
-                        f"else export RESTIC_REPOSITORY={q(d['uri'])}; fi; "))
-            base = f"restic {flags}".replace("  ", " ")
-            maps = d.get("maps") or j.get("maps") or []
-            if d.get("real_paths") or j.get("real_paths") or not maps:
-                inner = f"{base} restore latest --host {q(d.get('host', ''))} --tag {q(tag)} --target /"
-            else:
-                inner = "RC=0; " + "".join(f"{base} restore latest:{q(m['snap'])} --host {q(d.get('host', ''))} "
-                                           f"--tag {q(tag)} --target {q(m['host'])} || RC=1; " for m in maps) + "exit $RC"
-            return "sudo bash -c " + q(setup + inner)
-        emit("backrest", j, [{"repo": no_login(d["uri"]), "d": d} for d in dests], c,
-             ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])))
 PY
 H() { python3 "$WORK/h.py" "$X" "$@"; }
+cat > "$WORK/d.py" <<'PY'
+# What each job's folders look like now, next to its newest copy: whole → the job goes on; something missing → it can be brought back
+# from that copy; nothing to tell by → it stays paused. Nothing in here replaces or deletes a file of yours (but "whole", typed first).
+import sys
+KX, KC, KARG = sys.argv[1], sys.argv[2], sys.argv[3:]
+sys.argv = [sys.argv[0], KX, "none"]
+import hashlib, io, os
+exec(compile(open(os.path.join(os.path.dirname(os.path.abspath(KX)), "h.py")).read(), "h.py", "exec"))
+import calendar, fnmatch, subprocess, tempfile, time
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True)     # (a file name may hold any bytes)
+W = os.path.dirname(os.path.abspath(KX))
+OLD = man.get("home") or HOME
+SUDO = [] if os.geteuid() == 0 else ["sudo"]
+st = state()
+LEFT = (".sync", ".backupmanager-crumb.json")
+SKIP = ["*.tmp", "*.part", "*.partial", "*~", "~$*", ".~lock.*#", ".*.sw[po]", ".#*", "*.crdownload", ".goutputstream-*", *LEFT,
+        ".backupmanager-kept", ".rsync-partial", ".bm-restoring-*", "lost+found"]
+def was(p): return OLD + p[len(HOME):] if OLD != HOME and under(p, HOME) else p     # (its name in backups made under another user name)
+def saved(p):   # a settings file: where it belongs, else (a dry run) the copy in the archive
+    if os.path.exists(p): return p
+    for f in man["files"]:
+        if npath(f) == p and os.path.isfile(os.path.join(KX, f["member"])): return os.path.join(KX, f["member"])
+    return p
+def local(p): return p.startswith("/")
+class No(Exception): pass
+def call(argv, pre="", root=False, data=None, ok=(0,), cwd=None):
+    # (the names as arguments of their own, never inside one long command text: that may hold 128 KB)
+    full = (SUDO if root else []) + ["bash", "-c", pre + (f"cd {shlex.quote(cwd)} && " if cwd else "") + 'exec "$@"', "kit", *argv]
+    r = subprocess.run(full, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode not in ok:
+        L = [x for x in (r.stderr or r.stdout).decode(errors="replace").splitlines() if x.strip()]
+        raise No(L[-1].strip()[:300] if L else f"exit code {r.returncode}")
+    return r.stdout
+def py(code, *a, **k): return call([sys.executable or "python3", "-I", "-c", code, *a], **k)
+def lit(p): return "".join("\\" + c if c in "*?[]\\" else c for c in p)
+def batches(args_of, items, size=400000):      # (as many at a time as one command may hold)
+    out, n = [], 0
+    for x in items:
+        a = args_of(x); c = sum(len(os.fsencode(y)) + 9 for y in a)
+        if out and n + c > size:
+            yield out
+            out, n = [], 0
+        out += a; n += c
+    if out: yield out
+def moment(t):   # 2026-12-16T10:01:02.123+09:00 → seconds: two computers' clocks may be in two time zones
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)[T _](\d\d)[:-](\d\d)[:-](\d\d)(?:\.\d+)?\s*(Z|[+-]\d\d:?\d\d)?", t or "")
+    if not m: return 0
+    n = tuple(int(x) for x in m.groups()[:6]); z = m.group(7)
+    if not z:
+        try: return time.mktime(n + (0, 0, -1))
+        except (OverflowError, ValueError): return 0
+    return calendar.timegm(n) - (0 if z == "Z" else (1 if z[0] == "+" else -1) * (int(z[1:3]) * 3600 + int(z[-2:]) * 60))
+def newest_first(L):   # [(id, moment, more…)] — one dated ahead of now (a wrong clock) comes after the others
+    now = time.time() + 86400
+    return sorted(L, key=lambda x: (x[1] > now, -x[1]))
+def shown(t): return time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else "?"
+
+# ----- backups: snapshots (newest first), the files in one, and bringing chosen ones back -----
+class Restic:
+    note, root, flags = "", False, []
+    def __init__(s, j, n):
+        r = ([{"repo": j["repo"], "password_file": j.get("password_file"), "env_file": j.get("env_file", "")}] + list(j.get("extra_repos") or []))[n - 1]
+        tag = j.get("tag") or j["name"]
+        s.tag = tag if n == 1 or r.get("mode") == "copy" else (r.get("tag") or j["name"])
+        s.host = (j.get("host") if n == 1 or r.get("mode") == "copy" else r.get("host")) or man.get("hostname") or ""
+        q, repo = shlex.quote, real(r["repo"])
+        s.pre = (f"set -a; . {q(saved(real(r['env_file'])))}; set +a; " if r.get("env_file") else "") + \
+            f"export RESTIC_PASSWORD_FILE={q(saved(real(r.get('password_file') or '~/.config/backupmanager/restic-secrets/' + j['name'] + '.pass')))}; "
+        # (the login file sets the address WITH the login on purpose: then that one is used)
+        s.pre += f'[ -n "${{RESTIC_REPOSITORY:-}}" ] || export RESTIC_REPOSITORY={q(repo)}; ' if r.get("env_file") else \
+            f"unset RESTIC_REPOSITORY; export RESTIC_REPOSITORY_FILE={q(uri_file(repo, 'r-%s-%d' % (slugged(j['name']), n)))}; " if no_login(repo) != repo else f"export RESTIC_REPOSITORY={q(repo)}; "
+    def snaps(s, src, frm):
+        a = ["restic", *s.flags, "snapshots", "--json", "--tag", s.tag] + (["--host", s.host] if s.host else [])
+        L = [x for x in json.loads(call(a, s.pre, s.root) or b"[]") or []
+             if any(under(frm, p.rstrip("/") or "/") or under(p, frm.rstrip("/") or "/") for p in x.get("paths") or [frm])]
+        return newest_first([(x["id"], moment(x["time"])) for x in L])
+    def files(s, sid, frm):
+        out = []
+        for ln in call(["restic", *s.flags, "ls", "--json", sid], s.pre, s.root).splitlines():
+            try: d = json.loads(ln)
+            except ValueError: continue
+            if d.get("struct_type") == "node" or d.get("message_type") == "node": out.append((d["path"], d.get("type") == "dir", (d.get("mode") or 0) & 0o777))
+        return out
+    def bring(s, sid, frm, to, miss):      # (only what's missing is named, so nothing that's there is touched. None: everything)
+        v = re.match(rb"restic (\d+)\.(\d+)", call(["restic", "version"], s.pre, s.root))
+        if frm == to:
+            for b in batches(lambda m: ["--include", lit(frm.rstrip("/") + ("/" + m if m else ""))], miss or [""]):
+                call(["restic", *s.flags, "restore", sid, "--target", "/", *b], s.pre, s.root)
+        elif v and (int(v.group(1)), int(v.group(2))) >= (0, 16) and os.environ.get("KIT_OLD_RESTIC") != "1":
+            for b in batches(lambda m: ["--include", lit("/" + m)] if m else [], miss or [""]) if miss else [[]]:
+                call(["restic", *s.flags, "restore", f"{sid}:{frm}", "--target", to, *b], s.pre, s.root)
+        else:     # (an older restic only restores whole paths: beside the folder first, then each thing into its place)
+            t = f"{to}/.bm-restoring-{os.getpid()}"
+            call(["mkdir", "-m", "700", t], root=s.root)
+            try:
+                for b in batches(lambda m: ["--include", lit(frm.rstrip("/") + ("/" + m if m else ""))], miss or [""]):
+                    call(["restic", *s.flags, "restore", sid, "--target", t, *b], s.pre, s.root)
+                py(MERGE, t + frm, to, "1" if miss is None else "0", root=s.root)
+            finally: call(["rm", "-rf", "--", t], root=s.root)
+MERGE = """import os,sys
+a,b,over=sys.argv[1:4]
+def go(x,y):
+    for n in os.listdir(x):
+        p,q=os.path.join(x,n),os.path.join(y,n)
+        if os.path.isdir(p) and not os.path.islink(p) and os.path.isdir(q): go(p,q)
+        elif not os.path.lexists(q) or (over=='1' and not (os.path.isdir(q) and not os.path.islink(q))): os.rename(p,q) if not os.path.lexists(q) or not os.path.isdir(p) else None
+if os.path.isdir(a): go(a,b)"""
+def slugged(x): return re.sub(r"[^A-Za-z0-9._-]", "_", x)
+class Backrest(Restic):
+    def __init__(s, j, n):
+        d = ([j] + list(j.get("merged_plans") or []))[n - 1]
+        q = shlex.quote
+        sec = f"/etc/backupmanager/backrest/{d['name']}"
+        t = [str(x) for x in d.get("tags") or []]
+        pt = next((x for x in t if x.startswith("plan:")), t[0] if t else ""); by = next((x for x in t if x.startswith("created-by:")), "")
+        s.tag = f"{pt},{by}" if pt and by and "," not in pt + by else pt
+        s.host, s.root, s.flags = d.get("host", ""), True, []
+        for f in d.get("repo_flags") or []:
+            try: s.flags += shlex.split(str(f))
+            except ValueError: s.flags.append(str(f))
+        # (never the config your user can change, only root's own copy of it: a line in it could run a program as root)
+        rc = d.get("rclone_conf") or ""
+        if rc and not call(["sh", "-c", 'p=$1; while :; do [ "$(stat -Lc %u "$p")" = 0 ] && [ -z "$(find -L "$p" -maxdepth 0 -perm /022)" ] || exit 1; [ "$p" = / ] && break; p=$(dirname "$p"); done; echo yes',
+                                "sh", rc], root=True, ok=range(256)): rc = sec + ".rclone.conf"
+        s.pre = (f"set -a; [ -f {q(sec + '.env')} ] && . {q(sec + '.env')}; set +a; unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR; "
+                 + (f"export RCLONE_CONFIG={q(rc)}; " if rc else "") + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; "
+                 + f"if [ -f {q(sec + '.repo')} ]; then export RESTIC_REPOSITORY_FILE={q(sec + '.repo')}; else export RESTIC_REPOSITORY_FILE={q(uri_file(d['uri'], 'c-%s-%d' % (slugged(d['name']), n)))}; fi; ")
+class Borg:
+    note, root = "", False
+    def __init__(s, j, n):
+        r = ([{"repo": j["repo"], "tag": j.get("tag", "")}] + list(j.get("extra_repos") or []))[n - 1]
+        s.repo, s.name = real(r["repo"]), r.get("tag") or j["name"]
+        pf = saved(real(r.get("password_file") or j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass"))
+        # (a repository without a password asks about itself on a computer it wasn't used on yet)
+        s.pre = f"export BORG_PASSCOMMAND={shlex.quote('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK=yes; "
+    def snaps(s, src, frm):
+        out = call(["borg", "list", "--format", "{archive}{TAB}{time:%Y-%m-%dT%H:%M:%S}{TAB}{hostname}{NL}", s.repo], s.pre, ok=(0, 1))
+        pat = re.compile(re.escape(s.name) + r"-[0-9]{4}-[0-9]{2}-[0-9]{2}T")
+        L = [x.split("\t") for x in out.decode(errors="surrogateescape").splitlines()]
+        L = [x for x in L if len(x) > 2 and pat.match(x[0])]
+        me = (man.get("hostname") or "").split(".")[0]
+        own = [x for x in L if x[2].split(".")[0] == me]
+        if L and not own and me: s.note = f"the archives called {s.name}-… there were made by {', '.join(sorted({x[2] for x in L})[:3])}, not by {me}"; own = L
+        return newest_first([(x[0], moment(x[1])) for x in own])
+    def files(s, sid, frm):
+        out = []
+        for x in call(["borg", "list", "--json-lines", f"{s.repo}::{sid}"], s.pre, ok=(0, 1)).splitlines():
+            d = json.loads(x); m = d.get("mode") or ""
+            out.append(("/" + d["path"].lstrip("/"), d.get("type") == "d", sum(1 << (8 - i) for i, c in enumerate(m[1:10]) if c in "rwxst")))
+        return out
+    def bring(s, sid, frm, to, miss):
+        base, strip = ("/", []) if frm == to else (to, ["--strip-components", str(len([x for x in frm.split("/") if x]))])
+        for b in batches(lambda m: ["pp:" + (frm.strip("/") + ("/" + m if m else "")).lstrip("/")], miss or [""]):
+            call(["borg", "extract", *strip, f"{s.repo}::{sid}", *b], s.pre, ok=(0, 1), cwd=base)
+class Kopia:
+    note, root = "", False
+    def __init__(s, j, n):
+        r = ([{"repo": j["repo"]}] + list(j.get("extra_repos") or []))[n - 1]
+        pf = saved(real(r.get("password_file") or j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass"))
+        base, old = CFG + "/kopia", CFG + f"/kopia/{j['name']}.config"
+        if n == 1:
+            cfg = f"{base}/{j['name']}--main-{hashlib.sha256(r['repo'].encode()).hexdigest()[:12]}.config"
+            if not os.path.exists(saved(cfg)) and os.path.exists(saved(old)): cfg = old
+        else:
+            cfg = f"{base}/{j['name']}--{re.sub(r'[^A-Za-z0-9_-]+', '-', r['repo']).strip('-_').lower()[:48].strip('-_') or 'repo'}.config"
+        s.k = ["kopia", "--config-file", saved(cfg)]
+        s.pre = f'export KOPIA_PASSWORD="$(cat {shlex.quote(pf)})" KOPIA_CHECK_FOR_UPDATES=false; '
+    def snaps(s, src, frm):     # (one per folder; asked for a folder it has none of, kopia names those of the folder above)
+        for p in dict.fromkeys((src, frm)):
+            L = [x for x in json.loads(call([*s.k, "snapshot", "list", p, "--json"], s.pre) or b"[]") or [] if (x.get("source") or {}).get("path") == (p.rstrip("/") or "/")]
+            if L: return newest_first([(x["id"], moment(x.get("startTime"))) for x in L])
+        return []
+    def files(s, sid, frm):
+        out = call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n")    # ("ID/folder/file")
+        return [(frm.rstrip("/") + x[len(sid):].rstrip("/"), x.endswith("/"), 0) for x in out if x.startswith(sid + "/")]
+    def bring(s, sid, frm, to, miss):
+        call([*s.k, "snapshot", "restore", *(["--skip-existing"] if miss else []), sid, to], s.pre)
+class Tar:
+    note, root = "", False
+    def __init__(s, j, n):
+        r = ([{"repo": j["repo"]}] + list(j.get("extra_repos") or []))[n - 1]
+        s.dir, s.name, s.src = real(r["repo"]).rstrip("/"), r.get("tag") or j.get("tag") or j["name"], [was(x) for x in sources(j)]
+        if s.dir.startswith("rclone:"): s.dir = s.dir[7:]
+        s.pf = saved(real(r.get("password_file") or j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass"))
+        s.base = os.path.dirname(s.src[0].rstrip("/")) if len(s.src) == 1 else "/"
+        s.far = not local(s.dir)
+    def snaps(s, src, frm):
+        names = call(["rclone", "lsf", "--files-only", s.dir]).decode(errors="surrogateescape").splitlines() if s.far else os.listdir(s.dir) if os.path.isdir(s.dir) else None
+        if names is None: raise No(f"{s.dir} isn't there")
+        pat = re.compile(re.escape(s.name) + r"-(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)\.(tar(\.\w+)?|t\w+)(\.gpg)?")
+        return newest_first([(n, moment(pat.fullmatch(n).group(1))) for n in names if pat.fullmatch(n)])
+    def read(s, n, tail, **k):
+        q = shlex.quote
+        c = n[:-4] if n.endswith(".gpg") else n
+        un = "zstd -dc" if c.endswith(".zst") else "gzip -dc" if c.endswith((".gz", ".tgz")) else "xz -dc" if c.endswith(".xz") else "bzip2 -dc" if c.endswith(".bz2") else "cat"
+        cat = ("rclone cat " if s.far else "cat -- ") + q((s.dir if s.dir.endswith(":") else s.dir + "/") + n)
+        gpg = f" | gpg --batch --yes --pinentry-mode loopback --passphrase-file {q(s.pf)} -d 2>/dev/null" if n.endswith(".gpg") else ""
+        return call(["bash", "-c", f"set -o pipefail; {cat}{gpg} | {un} | {tail}"], **k)
+    def files(s, sid, frm):
+        out = []      # (tar writes a line break in a name as \n, and any byte that isn't a letter as \ooo)
+        for x in s.read(sid, "LC_ALL=C tar --quoting-style=escape -t").split(b"\n"):
+            x = re.sub(rb"\\([0-7]{3}|.)", lambda m: bytes([int(m.group(1), 8)]) if len(m.group(1)) == 3 else {b"n": b"\n", b"t": b"\t", b"r": b"\r", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"v": b"\v"}.get(m.group(1), m.group(1)), x)
+            if x: out.append((os.path.join(s.base, os.fsdecode(x)).rstrip("/"), x.endswith(b"/"), 0))
+        return out
+    def bring(s, sid, frm, to, miss):      # (members as they're called in the archive; another user name's folder goes to this one)
+        rel = os.path.relpath(frm, s.base)
+        fd, lst = tempfile.mkstemp(dir=W)
+        with os.fdopen(fd, "wb") as fh: fh.write(b"".join(os.fsencode(os.path.join(rel, m) if m else rel) + b"\0" for m in miss or [""]))
+        deep = len([x for x in rel.split("/") if x not in ("", ".")])
+        s.read(sid, f"tar -x -p {'--skip-old-files ' if miss else ''}--no-wildcards --strip-components={deep} -C {shlex.quote(to)} --null -T {shlex.quote(lst)}")
+ENGINE = {"restic": Restic, "borg": Borg, "kopia": Kopia, "tar": Tar, "backrest": Backrest}
+def sources(j):
+    return [real(x) for x in (j.get("sources") or [j.get("source", "")]) if x]
+def places(kind, j):      # (the folder in its backups, the folder here)
+    if kind == "backrest":
+        if j.get("maps") and not j.get("real_paths"): return [(m["snap"], m["host"]) for m in j["maps"]]
+        return [(p, p) for p in j.get("paths", [])]
+    return [(was(s), s) for s in sources(j)]
+
+def jobs():
+    # (backups first: they hold permissions and links, a sync's copy often doesn't. Then the syncs, whose copy may be newer)
+    for j in st.get("restic_jobs", []):
+        yield f"restic:{j['name']}", "restic", j
+    for j in st.get("backup_jobs", []):
+        yield f"{j.get('engine', 'borg')}:{j['name']}", j.get("engine", "borg"), j
+    for j in st.get("backrest_jobs", []):
+        yield f"backrest:{j['name']}", "backrest", j
+    for j in st.get("syncs", []):
+        yield f"sync:{j['id']}", "sync", j
+def sync_dests(j):      # (as the app reads them: the list while it still matches the text; else the text, where a comma may be part of a name)
+    L, whole = j.get("dests"), str(j.get("dest", "")).strip()
+    if isinstance(L, list) and L and all(isinstance(d, str) and d.strip() for d in L) and (not whole or ",".join(L) == str(j.get("dest", ""))): return [d.strip() for d in L]
+    parts = [d.strip() for d in whole.split(",") if d.strip()]
+    if len(parts) > 1 and not all(p.startswith(("/", "~")) or re.match(r"^[^/]+:", p) for p in parts): return [whole]
+    return parts
+def dests(kind, j):
+    if kind == "sync": return sync_dests(j)
+    if kind == "backrest": return [no_login(d["uri"]) for d in [j] + list(j.get("merged_plans") or [])]
+    return [no_login(r["repo"]) for r in [j] + list(j.get("extra_repos") or [])]
+def off(kind, j, n):      # (switched off in the app: its copy may be old)
+    return kind != "sync" and bool(([j] + list(j.get("merged_plans") or j.get("extra_repos") or []))[n - 1].get("disabled"))
+def units(kind, j):
+    if kind == "sync": return [f"rclone-sync-{j['id']}", f"backupmanager-sync-{j['id']}"]
+    return [f"backupmanager-backrest-{j['name']}"] if kind == "backrest" else [f"{kind}-backup-{j['name']}"]
+def pin(p):
+    for loc in dict.fromkeys((p, was(p))):
+        k = loc[:-1] if loc.endswith("/") and not loc.endswith(":/") else loc
+        try:
+            t = open(saved(CFG + "/sync-markers/" + hashlib.sha256(k.encode()).hexdigest()[:16])).read()
+            return dict(x.split("=", 1) for x in t.splitlines() if "=" in x)
+        except (OSError, ValueError): pass
+    return {}
+def away(p):   # the drive or share this folder was on isn't connected: files brought "back" would fill the system disk instead
+    mp = pin(p).get("mount", "")
+    if mp and mp not in ("/", "/home", "/var", "/srv", "/opt", "/usr") and not under(HOME, mp): return "" if os.path.ismount(mp) else mp
+    if not mp and p.startswith(("/media/", "/run/media/", "/mnt/")):
+        a = p
+        while not os.path.isdir(a): a = os.path.dirname(a)
+        if os.stat(a).st_dev == os.stat("/").st_dev: return p
+    return ""
+def skipped(n): return any(fnmatch.fnmatchcase(n, x) for x in SKIP)
+def has_files(p):      # (anything but markers and temporary files)
+    for dp, ds, fs in os.walk(p):
+        ds[:] = [d for d in ds if not skipped(d)]
+        if any(not skipped(f) for f in fs) or any(os.path.islink(os.path.join(dp, d)) for d in ds): return True
+    return False
+def there(p, root=False):
+    return subprocess.call([*SUDO, "test", "-d", p]) == 0 if root else os.path.isdir(p)
+
+def in_copy(R, frm, to):     # its newest snapshots there that hold files of this folder → (id, when, files, folders' modes) or None
+    L = R.snaps(to, frm); base = frm.rstrip("/")
+    # (the newest backup may have been made after the files were gone, or while that folder was skipped: the newest one that has any)
+    for sid, when in L[:40]:
+        if R.__dict__.get("last", ("",))[0] != sid: R.last = (sid, R.files(sid, frm))
+        inside = [(p[len(base) + 1:], d) for p, d, _ in R.last[1] if p.startswith(base + "/")]
+        inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT]
+        if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1]
+    return None
+def check_backup(kind, j, only):
+    # every place that is on is asked; those whose copy is as new as the newest (within a day: one run fills them one after the other)
+    # are each compared: a USB drive last plugged in a month ago is never taken for the newest
+    res, R, bad = [], {}, []
+    for n in only or [n for n in range(1, len(dests(kind, j)) + 1) if not off(kind, j, n)] or range(1, len(dests(kind, j)) + 1): R[n] = None
+    for n in R:
+        try: R[n] = ENGINE[kind](j, n)
+        except (No, OSError, KeyError, IndexError, ValueError) as e: bad.append((n, str(e) or type(e).__name__))
+    for frm, to in places(kind, j):
+        a = away(to)
+        if a: res.append({"to": to, "state": "away", "why": a}); continue
+        got = {}
+        for n, r in R.items():
+            if not r or any(n == b for b, _ in bad): continue
+            try: got[n] = in_copy(r, frm, to)
+            except (No, OSError, KeyError, ValueError) as e: bad.append((n, str(e) or type(e).__name__))
+        got = {n: g for n, g in got.items() if g}
+        if not got:
+            res.append({"to": to, "state": "error" if bad else "nocopy", "why": bad[0][1] if bad else "no backup there holds files of it"}); continue
+        now = time.time() + 86400; top_t = max((g[1] for g in got.values() if g[1] < now), default=max(g[1] for g in got.values()))
+        for n in got:
+            sid, when, inside, mode, older = got[n]
+            if when < top_t - 86400 and not only: continue
+            odd = [p for p, d in inside if not d and "�" in p]       # (a name the tool can't give as it is)
+            inside = [(p, d) for p, d in inside if "�" not in p]
+            gone = lost(to, [p for p, _ in inside], R[n].root)
+            files = [p for p, d in inside if not d]; miss = [p for p in files if p in gone]
+            # (a folder that's gone as a whole is asked for once, not file by file)
+            top = [p for p, _ in inside if p in gone and os.path.dirname(p) not in gone]
+            res.append({"to": to, "frm": frm, "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) else "part", "sid": sid, "when": shown(when),
+                        "older": older, "n": len(miss), "miss": top, "eg": miss[:3], "mode": mode, "odd": len(odd), "note": R[n].note, "off": off(kind, j, n)})
+            if miss and (R[n].note or off(kind, j, n)): res[-1]["state"] = "unsure"
+            if not miss and off(kind, j, n): res[-1]["state"] = "unsure"
+    for n, why in bad:
+        if not any(r["state"] == "error" for r in res): res.append({"to": dests(kind, j)[n - 1], "state": "unseen", "why": why})
+    return res
+def lost(base, names, root):     # which of these aren't there (as root when only root may look)
+    code = "import os,sys; b=os.fsencode(sys.argv[1]); sys.stdout.buffer.write(b'\\0'.join(x for x in sys.stdin.buffer.read().split(b'\\0') if x and not os.path.lexists(os.path.join(b,x))))"
+    return {os.fsdecode(x) for x in py(code, base, root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x}
+
+COMMANDS = re.compile(r"^(ssh|(?!(md5sum|sha1sum|server)_command$).*_command)$", re.I)
+def for_root(files=False):    # why root may not use your rclone config: something in it runs a program, or names a file of yours. (Asked of rclone itself, run
+    # as you: it reads the file as it will be read — quotes, colons, an encrypted one)
+    c, pw = CONF, saved(CFG + "/secrets/rclone-config.pass")
+    if not os.path.isfile(c): return ""
+    try: d = json.loads(call(["rclone", "config", "dump", "--ask-password=false"], f"export RCLONE_CONFIG={shlex.quote(c)}; [ -r {shlex.quote(pw)} ] && export RCLONE_CONFIG_PASS=\"$(cat {shlex.quote(pw)})\"; ") or b"{}")
+    except (No, ValueError) as e: return f"it can't be checked ({e})"
+    for name, r in d.items():
+        for k, v in (r if isinstance(r, dict) else {}).items():
+            if v and COMMANDS.match(k): return f"[{name}] has a setting that runs a program ({k})"
+            if v and k.lower() in ("shared_credentials_file", "config_file"): return f"[{name}] names a file that may run a program ({k})"
+            if files and v and k.lower().endswith("_file"): return f"[{name}] names a file of yours ({k})"
+    return "it's encrypted" if files and open(c, errors="replace").read(200).lstrip().startswith(("# Encrypted rclone", "RCLONE_ENCRYPT_V0")) else ""
+CONF = saved(os.environ.get("RCLONE_CONFIG") or HOME + "/.config/rclone/rclone.conf")
+def sync_env(j):
+    c, pw = CONF, saved(CFG + "/secrets/rclone-config.pass")
+    if j.get("trigger") == "cron-root" and os.path.exists(c):     # (root works on a copy, checked: your file stays yours)
+        t = W + "/rclone-root.conf"
+        if not os.path.exists(t):
+            why = for_root()
+            if why: raise No("root can't use your rclone config: " + why)
+            with os.fdopen(os.open(t, os.O_WRONLY | os.O_CREAT, 0o600), "wb") as fh: fh.write(open(c, "rb").read())
+        c = t
+    q = shlex.quote
+    return f"export RCLONE_CONFIG={q(c)} RCLONE_ASK_PASSWORD=false RCLONE_DRIVE_SKIP_SHORTCUTS=true; [ -r {q(pw)} ] && export RCLONE_CONFIG_PASS=\"$(cat {q(pw)})\"; "
+def skip_of(j):      # the job's own "Skip these" list: what it names was left out on purpose, not lost
+    out = []
+    for line in j.get("skip") or []:
+        p = re.split(r"(?:^|\s)#(?:\s|$)", str(line), maxsplit=1)[0].strip()
+        if not p: continue
+        if any(c in p for c in "*?"):
+            b = re.match(r"^(.*)\{([^{}]*)\}(.*)$", p)
+            out += [b.group(1) + x + b.group(3) for x in b.group(2).split(",")] if b and j.get("tool") == "rsync" else [p]
+        else:
+            p = p.rstrip("/") or "/"
+            p = re.sub(r"([\[\]\\])", r"\\\1", p) if j.get("tool") == "rsync" and "[" in p else p if j.get("tool") == "rsync" else re.sub(r"([\[\]{}*?\\])", r"\\\1", p)
+            out += [p, p + "/**"]
+    return out
+SSH = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
+KEPT = ".backupmanager-kept/replaced-" + os.environ.get("KIT_STAMP", "x")
+def reverse(j, src, dst, dry, newer):    # the sync the other way round: adds what's missing in src — and (kept aside) replaces what's newer in dst: "time",
+    # or what differs: "size"
+    root = j.get("trigger") == "cron-root"
+    if j.get("tool") == "rsync":
+        a = ["rsync", "-a", "--timeout=600", "--partial-dir=.rsync-partial", "--out-format=%i %n", "-e", SSH, *[f"--exclude={x}" for x in SKIP + skip_of(j)]]
+        a += ["--update", "--modify-window=1"] + ([] if dry else ["--backup", "--backup-dir=" + KEPT]) if newer else ["--ignore-existing"]
+        out = call(a + (["-n"] if dry else []) + [dst.rstrip("/") + "/", src.rstrip("/") + "/"], root=root).decode(errors="replace").splitlines()
+        hit = [x.split(" ", 1) for x in out if x[:2] in (">f", "<f", "cL")]
+        return [x[1].split(" -> ")[0] for x in hit if "+++" in x[0]], [x[1] for x in hit if "+++" not in x[0]]
+    a = ["rclone", "copy", dst, src, "--ask-password=false", "--contimeout=30s", "--retries=3", "--use-json-log", "-v", "--stats=0",
+         *[x for p in SKIP + [".backupmanager-kept/**", "lost+found/**", ".bm-restoring-*/**"] + skip_of(j) for x in ("--exclude", p)]]
+    a += ["--update" if newer == "time" else "--size-only"] + ([] if dry else ["--backup-dir", src + ("" if src.endswith(":") else "/") + KEPT]) if newer else ["--ignore-existing"]
+    r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a, *(["--dry-run"] if dry else [])], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    L = []
+    for ln in r.stderr.decode(errors="replace").splitlines():
+        try: L.append(json.loads(ln))
+        except ValueError: L.append({"level": "error", "msg": ln})
+    if r.returncode:
+        bad = ([x.get("msg", "") for x in L if x.get("level") in ("error", "critical", "fatal")] or [""])[-1]
+        if "backup-dir" in bad: bad = "this rclone can't keep what it replaces: a newer one is needed (https://rclone.org/downloads/)"
+        raise No(bad[:300] or f"rclone: exit code {r.returncode}")
+    return [x.get("object", "?") for x in L if x.get("skipped") == "copy" or str(x.get("msg", "")).startswith(("Copied (new)", "Skipped copy", "Not copying as --dry-run"))], []
+def keeps_times(j, loc):    # (a place that doesn't keep file times can't say which copy is newer)
+    if j.get("tool") == "rsync": return True
+    try: return json.loads(call(["rclone", "backend", "features", loc if local(loc) else loc.split(":", 1)[0] + ":"], sync_env(j), j.get("trigger") == "cron-root")).get("Precision", 0) < 3600 * 10 ** 9
+    except (No, ValueError, TypeError): return local(loc)
+def knows(j, dst):    # a two-way sync that already ran on this computer: what's gone on one side, its next run deletes on the other
+    h = hashlib.md5(f"{j['source']}|{dst}".encode()).hexdigest()
+    if j.get("trigger") == "cron-root": return bool(call(["find", "/var/lib/backupmanager/root-sync/bisync", "-name", f"bisync_{h}*init"], root=True, ok=(0, 1)))
+    return os.path.exists(f"{CFG}/bisync-initialized/bisync_{h}.init")
+def check_sync(j, only):
+    # against every place it goes to: a file only the second one still has, the first run would delete there
+    src = real(j["source"])
+    if local(src) and away(src): return [{"to": src, "state": "away", "why": away(src)}]
+    res = []
+    for n in only or range(1, len(sync_dests(j)) + 1):
+        try: res.append(check_pair(j, src, n))
+        except (No, OSError, KeyError, ValueError) as e: res.append({"to": sync_dests(j)[n - 1], "state": "unseen", "why": str(e) or type(e).__name__})
+    if all(r["state"] == "unseen" for r in res): res = [dict(r, state="error") for r in res]
+    # (a place that can't be looked at: a mirror could delete what only it has; a job that never deletes can't)
+    elif j.get("mode", "oneway") == "oneway":
+        for r in res:
+            if r["state"] == "unseen": r["state"] = "blind"
+    return res
+def check_pair(j, src, n):
+    raw = sync_dests(j)[n - 1]; dst = real(raw); root = j.get("trigger") == "cron-root"
+    if local(dst) and away(dst): raise No(f"{away(dst)} isn't connected (the drive or share it's on)")
+    if local(dst) and not (there(dst, root)): raise No(f"{dst} isn't there")
+    empty = False
+    if local(src): empty = not has_files(src) if not root else not call(["find", "-H", src, "-mindepth", "1", "!", "-type", "d", "!", "-name", ".sync", "!", "-name", LEFT[1], "-print", "-quit"], root=True, ok=(0, 1))
+    look = src
+    if local(src) and j.get("tool") == "rsync" and not there(src, root): look = tempfile.mkdtemp(dir=W)    # (rsync needs a folder, also to only look)
+    miss, _ = reverse(j, look, dst, True, "")
+    newer, how = [], "time"
+    if not empty and j.get("mode") != "bisync":
+        how = "time" if keeps_times(j, src) and keeps_times(j, dst) else "size"
+        a, b = reverse(j, look, dst, True, how)
+        newer = [x for x in b or a if x not in set(miss)]
+    r = {"to": src, "frm": dst, "at": n, "n": len(miss), "eg": (miss + newer)[:3], "newer": len(newer), "how": how, "two": j.get("mode") == "bisync", "copy": j.get("mode") == "copy"}
+    if empty: r["state"] = "empty" if miss else "nocopy"; r["why"] = f"{dst} has no files either"
+    # (two-way: what's only on the other side comes over in its own first run, which never deletes)
+    elif not (miss or newer): r["state"] = "ok"
+    elif r["two"]: r["state"] = "part" if knows(j, raw) else "ok"
+    else: r["state"] = "unsure" if newer and how == "size" else "part"
+    return r
+
+OWN = """import os,sys
+to=sys.argv[1]; s=os.stat(to)
+if s.st_uid:
+    seen=set()
+    for x in sys.stdin.buffer.read().split(b'\\0'):
+        p=os.path.join(os.fsencode(to),x)
+        while p not in seen and len(p)>len(to):
+            seen.add(p)
+            if os.path.lexists(p) and os.lstat(p).st_uid==0: os.lchown(p,s.st_uid,s.st_gid)
+            p=os.path.dirname(p)"""
+def folder(to, root):     # the folder itself, when it's gone: closed to others first, then as the backup says; in a folder of yours it's yours
+    code = """import os,sys
+p=sys.argv[1]; need=[]
+while not os.path.isdir(p): need.append(p); p=os.path.dirname(p)
+s=os.stat(p)
+for d in reversed(need):
+    os.mkdir(d,0o700 if d==need[0] else 0o755)
+    if os.geteuid()==0 and s.st_uid: os.chown(d,s.st_uid,s.st_gid)
+print(1 if need else 0)"""
+    return py(code, to, root=root).strip() == b"1"
+def put_marker(p, crumbs):    # the folder is the right one, and whole: its own .sync marker back (never over another one)
+    if not local(p):
+        return
+    f, rec = p.rstrip("/") + "/.sync", pin(p)
+    if not os.path.lexists(f):
+        body = "# backupmanager .sync safety marker: syncs and backups only run while this file is here.\n" + \
+            "".join(f"{k}={rec[k]}\n" for k in ("id", "created", "generation", "host", "mount", "filesystem") if rec.get(k)) if rec.get("id") else ""
+        try:
+            with open(f, "x") as fh: fh.write(body)
+        except PermissionError:
+            call(["sh", "-c", '[ -e "$1" ] || [ -L "$1" ] || cat > "$1"', "sh", f], root=True, data=body.encode())
+    if not os.path.lexists(p.rstrip("/") + "/" + LEFT[1]):     # (its breadcrumb is written again by the job's next run)
+        for c in crumbs or []:
+            if c.get("id") and c.get("role") != "destination" and c.get("path") in (p, was(p)):
+                try: os.unlink(CFG + f"/hooks/crumbs/{os.path.basename(str(c['id']))}.seen")
+                except OSError: pass
+
+J = {k: (kind, j) for k, kind, j in jobs()}
+if KC == "jobs":       # key \t kind \t name \t what \t how many destinations \t its units
+    for k, (kind, j) in J.items():
+        what = ", ".join(t for _, t in places(kind, j)) if kind != "sync" else f"{j.get('source')} {'<->' if j.get('mode') == 'bisync' else '->'} {', '.join(dests(kind, j))}"
+        print("\t".join([k, kind, str(j.get("label") or j.get("plan_id") or j.get("name") or j.get("id")), what, str(len(dests(kind, j))), " ".join(units(kind, j))]))
+elif KC == "some":     # --from=local|cloud: its places of that kind (nothing: all of them)
+    kind, j = J[KARG[0]]
+    print(*[n for n, d in enumerate(dests(kind, j), 1) if local(real(d)) == (KARG[1] == "local") and not off(kind, j, n)])
+elif KC == "place":
+    kind, j = J[KARG[0]]
+    for n in ([int(KARG[1])] if len(KARG) > 1 else range(1, len(dests(kind, j)) + 1)): print(f"{n}) {dests(kind, j)[n - 1]}" + (" (switched off: may be old)" if off(kind, j, n) else ""))
+elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure | blind | nocopy | away | error; then what to say
+    kind, j = J[KARG[0]]; only = [int(n) for n in KARG[1:]]
+    try: res = (check_sync if kind == "sync" else lambda j, o: check_backup(kind, j, o))(j, only)
+    except (No, OSError, KeyError, IndexError, ValueError) as e: res = [{"to": "", "state": "error", "why": str(e) or type(e).__name__}]
+    with open(f"{W}/chk.json", "w") as fh: json.dump(res, fh)
+    S = [r["state"] for r in res]
+    print(next((x for x in ("error", "away", "unsure", "empty", "part", "nocopy", "blind") if x in S), "ok"))
+    said = set()
+    for r in res:
+        s, t = r["state"], r["to"]
+        eg = "" if not r.get("eg") else " (" + ", ".join(r["eg"]) + (", …)" if r["n"] + r.get("newer", 0) > len(r["eg"]) else ")")
+        of = f"the backup from {r.get('when')} in {dests(kind, j)[r['at'] - 1]}" if kind != "sync" and r.get("at") else r.get("frm", "")
+        if s == "ok":
+            x = f"whole: {t}" + (f" - {r['n']} file(s) are only on the other side: its first run brings them over" if r.get("two") and r.get("n") else "")
+            if x not in said: print(x)
+            said.add(x)
+        elif s == "empty": print(f"EMPTY or gone: {t} - {r['n']} file(s) are in {of}")
+        elif s in ("part", "unsure"):
+            print(f"{t}: " + (" and ".join(x for x in (f"{r['n']} file(s) in {of} aren't here" if r["n"] else "", f"{r.get('newer')} file(s) are " + ("newer" if r.get("how") == "time" else "different") + f" in {of}" if r.get("newer") else "") if x) or f"everything in {of} is here") + eg)
+            if r.get("two"): print("  (this two-way sync would delete them on the other side too)")
+            if r.get("off"): print("  (that place is switched off in the settings: its copy may be old)")
+            if r.get("newer") and r.get("how") == "size": print("  (that place keeps no file times, so there's no telling which are newer: look yourself)")
+            if r.get("copy"): print("  (this job never deletes: files you removed here yourself count too)")
+        elif s == "away": print(f"{r['why']} isn't connected (the drive or share it's on)")
+        elif s == "nocopy": print(f"can't tell for {t}: {r['why']}")
+        elif s == "unseen": print(f"not looked at: {t} - {r['why']}. If it holds newer files, run this again when it's there")
+        elif s == "blind": print(f"not looked at: {t} - {r['why']}. This sync deletes there what isn't here, so it stays off until that was compared")
+        else: print(f"couldn't look: {r['why']}")
+        if r.get("note"): print(f"  ({r['note']})")
+        if r.get("older"): print(f"  (newer backups hold nothing of {t}: this is the newest that does)")
+        if r.get("odd"): print(f"  ({r['odd']} file(s) there have names that can't be compared: look yourself)")
+elif KC in ("bring", "whole"):     # KEY: what the last check found missing comes back — or (whole) everything as it was in that backup
+    kind, j = J[KARG[0]]
+    try:
+        res = json.load(open(f"{W}/chk.json"))
+        done = set()
+        for r in res:
+            if KC == "whole":
+                if not r.get("sid") or r["to"] in done: continue
+            elif r["state"] not in ("part", "empty", "unsure") or not (r.get("n") or r.get("newer")): continue
+            done.add(r["to"])
+            root = j.get("trigger") == "cron-root" if kind == "sync" else kind == "backrest"
+            if kind == "sync":
+                if local(r["to"]): folder(r["to"], root)
+                miss = reverse(j, r["to"], r["frm"], True, "")[0] if root else []
+                if r.get("newer"): reverse(j, r["to"], r["frm"], False, r["how"])
+                reverse(j, r["to"], r["frm"], False, "")
+                if root and local(r["to"]): py(OWN, r["to"], root=True, data=b"\0".join(os.fsencode(x) for x in miss))
+                continue
+            # (the folder itself is made here, and some tools leave it as it's made: what the backup says about it counts)
+            new = folder(r["to"], root)
+            miss = None
+            if KC == "bring":       # (another place may have brought some of them back already)
+                gone = lost(r["to"], r["miss"], root); miss = [x for x in r["miss"] if x in gone]
+                if not miss: continue
+            ENGINE[kind](j, r["at"]).bring(r["sid"], r["frm"], r["to"], miss)
+            if new and r.get("mode"): call(["chmod", "%o" % r["mode"], r["to"]], root=root)
+    except (No, OSError, ValueError) as e:
+        print(e); sys.exit(1)
+elif KC == "marker":
+    kind, j = J[KARG[0]]
+    try:
+        for p in ([real(j["source"])] if kind == "sync" else [t for _, t in places(kind, j)]):
+            if os.path.isdir(p): put_marker(p, j.get("crumbs"))
+    except (No, OSError) as e:
+        print(e); sys.exit(1)
+elif KC == "twoway":
+    kind, j = J[KARG[0]]
+    print("yes" if kind == "sync" and j.get("mode") == "bisync" else "no")
+elif KC == "deletes":     # would its next run delete on the other side what's missing here?
+    kind, j = J[KARG[0]]
+    print("yes" if kind == "sync" and j.get("mode", "oneway") != "copy" else "no")
+elif KC == "auto":     # does it run on its own?
+    kind, j = J[KARG[0]]
+    print("yes" if not j.get("paused") and (j.get("trigger") not in (None, "", "manual") if kind == "sync" else
+          str(j.get("schedule") or "manual") not in ("manual", "") and j.get("timer_enabled", True) is not False) else "no")
+elif KC == "rootconf":     # root's syncs to a cloud or server: root's own copy of your rclone config, where their script looks for it
+    kind, j = J[KARG[0]]
+    if j.get("trigger") == "cron-root" and j.get("tool") != "rsync" and any(not local(real(p)) for p in [j["source"], *dests(kind, j)]):
+        try:
+            m = re.search(r'^export RCLONE_CONFIG="(/var/lib/backupmanager/root-sync/rclone-\d+\.conf)"', call(["cat", f"/usr/local/lib/backupmanager/rclone-sync-{j['id']}.sh"], root=True).decode(errors="replace"), re.M)
+            why = "its script isn't there" if not m else for_root(True) or ("" if os.path.isfile(CONF) else "there is none")
+            if why: raise No(why)
+            call(["install", "-D", "-m", "600", "-o", "root", "-g", "root", CONF, m.group(1)], root=True)
+        except (No, OSError) as e:
+            print(f"root needs its own copy of your rclone config, and that can't be made here: {e}"); sys.exit(1)
+elif KC == "pause":     # the app shows these syncs as paused, with Resume on them
+    f = CFG + "/state.json"
+    d = json.load(open(f))
+    for x in d.get("syncs", []):
+        if f"sync:{x.get('id')}" in KARG and x.get("trigger") not in (None, "", "manual"): x["paused"] = True
+    with os.fdopen(os.open(f + ".kit", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh: json.dump(d, fh, indent=2)
+    os.replace(f + ".kit", os.path.realpath(f))
+PY
+D() { KIT_DRY=$DRY KIT_STAMP=$(date +%Y-%m-%d_%H%M%S) python3 "$WORK/d.py" "$X" "$@" </dev/null; }
 H info
 ask "Rebuild this computer's backup setup from it?" y || exit 0
 
@@ -20247,6 +21303,9 @@ if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)$([ "$
             borg) need borg borgbackup || need borg borg ;;
             kopia) command -v kopia >/dev/null 2>&1 || warn "Kopia isn't in most distributions — install it from https://kopia.io/docs/installation/" ;;
             rsync) need rsync rsync ;;
+            zstd) need zstd zstd ;;
+            inotifywait) need inotifywait inotify-tools ;;
+            gpg) need gpg gnupg || need gpg gnupg2 || need gpg gpg2 ;;
             fuse) command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 || pkg_install fuse3 ;;
         esac
     done
@@ -20254,11 +21313,32 @@ if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)$([ "$
 fi
 # (restic repositories made by restic 0.14 or newer (compressed, the default since) can't be opened by older ones —
 # an older rescue system's package can be too old; the program from restic's own site works anywhere)
-# (two-way syncs need rclone 1.66+; Debian's and Ubuntu's own packages are older — rclone's site has a current one)
-CV=$(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
-read -r CV1 CV2 <<< "${CV:-9 99}"
-if [ "$CV1" -eq 1 ] && [ "$CV2" -lt 66 ] && [ -n "$(H twoway 2>/dev/null)" ]; then
-    warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2) — two-way syncs need 1.66 or newer. Get a current one from https://rclone.org/downloads/ (its .deb / .rpm — check it against the SHA256SUMS published next to it first)"
+# (two-way syncs need rclone 1.66+; Debian's and Ubuntu's own packages are older: with those every run of them fails)
+rclone_old() {
+    local a b; read -r a b < <(rclone version 2>/dev/null | sed -n 's/^rclone v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+    [ -n "$a" ] && [ "$a" -eq 1 ] && [ "$b" -lt 66 ]
+}
+rclone_now() {   # the current one from rclone's own site: its package, checked against the list of sums published with it
+    local v f m ext d="$WORK/rclone"
+    case "$(uname -m)" in x86_64) m=amd64 ;; aarch64) m=arm64 ;; armv7l) m=arm-v7 ;; *) return 1 ;; esac
+    case "$PM" in apt-get) ext=deb ;; dnf|zypper) ext=rpm ;; *) return 1 ;; esac
+    need curl curl || return 1
+    mkdir -p "$d"
+    v=$(curl -fsSL --proto '=https' --max-time 60 https://downloads.rclone.org/version.txt | sed -n 's/^rclone \(v[0-9.]*\)$/\1/p')
+    [ -n "$v" ] || return 1
+    f="rclone-$v-linux-$m.$ext"
+    curl -fsSL --proto '=https' -o "$d/SHA256SUMS" "https://downloads.rclone.org/$v/SHA256SUMS" && curl -fsSL --proto '=https' -o "$d/$f" "https://downloads.rclone.org/$v/$f" || return 1
+    ( cd "$d" && grep -F "  $f" SHA256SUMS | sha256sum -c --status - ) || { warn "The download doesn't match its published checksum: not used."; return 1; }
+    chmod 755 "$WORK" "$d"; chmod 644 "$d/$f"      # (apt reads it as its own user)
+    case "$PM" in apt-get) asroot apt-get install -y "$d/$f" ;; dnf) asroot dnf install -y "$d/$f" ;; zypper) asroot rpm -U "$d/$f" ;; esac
+    chmod 700 "$WORK"; hash -r
+}
+if rclone_old && [ -n "$(H twoway 2>/dev/null)" ]; then
+    warn "rclone here is $(rclone version | head -n 1 | cut -d' ' -f2): two-way syncs need 1.66 or newer, and your system's own package is older."
+    if ask "Install the current one from rclone.org (checked against its published checksum)?" y; then
+        if [ "$DRY" = 1 ]; then say "   would download it from https://downloads.rclone.org and install it"
+        else rclone_now; rclone_old && warn "That didn't work. Get it from https://rclone.org/downloads/ - until then the two-way syncs stay paused."; fi
+    fi
 fi
 RV=$(restic version 2>/dev/null | sed -n 's/^restic \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 read -r RV1 RV2 <<< "${RV:-9 9}"
@@ -20272,7 +21352,24 @@ H files >/dev/null   # (shows any file refused)
 NROOT=$(H files 2>/dev/null | awk -F'\t' '$4 == 1 && $5 != "reference"' | wc -l)
 ask "Put back $(H files 2>/dev/null | awk -F'\t' '$5 != "reference"' | wc -l) file(s)$([ "$NROOT" -gt 0 ] && echo " ($NROOT of them as root)")?" y || { warn "Skipped: nothing was put back."; SKIP_FILES=1; }
 OLDHOME=$(H oldhome)
-NF=0; KEPT=0
+# (both as sed needs them: a # . or & in a home folder's path broke the replacement)
+OLDHOME_RE=$(printf '%s' "$OLDHOME" | sed 's/[][\\.*^$+?(){}|#]/\\&/g'); HOME_RE=$(printf '%s' "$HOME" | sed 's/[\\&#]/\\&/g')
+NF=0; KEPT=0; BADF=()
+# put one file back ($1: "" or 1 = as root). Yours is copied aside FIRST; when that can't be done (a full disk), it's left alone. The new
+# one is written beside it and swapped in whole: never half a file in the place of a good one
+put_back() {   # put_back ROOT SRC DEST MODE
+    local as=run S="" t="$3.restoring-$STAMP"; [ "$1" = 1 ] && { as=asroot; S="$SUDO"; }
+    if $S test -f "$3" && ! same "$S" "$2" "$3"; then
+        $as cp -p "$3" "$3.before-restore-$STAMP" || { $S rm -f "$3.before-restore-$STAMP" 2>/dev/null; return 1; }
+        KEPT=$((KEPT+1))
+    fi
+    [ "$DRY" = 1 ] && { say "   would put back: $3"; return 0; }
+    # (a link stays a link: the file it points to is replaced)
+    if $S test -L "$3" && $S test -e "$3"; then set -- "$1" "$2" "$($S readlink -f -- "$3")" "$4"; t="$3.restoring-$STAMP"; fi
+    $as install -D -m "$4" "$2" "$t" && same "$S" "$2" "$t" && $as mv -f "$t" "$3" && return 0
+    $S rm -f "$t" 2>/dev/null
+    return 1
+}
 # same content? ($1: "" or the sudo command; cmp comes with diffutils, which some minimal systems leave out)
 same() {
     if command -v cmp >/dev/null 2>&1; then $1 cmp -s -- "$2" "$3"
@@ -20288,7 +21385,7 @@ while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; d
     # (secrets: only the saved settings copies — never a password or key file)
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && { [[ "$cat" != secrets && "$cat" != sshkeys ]] || [[ "$cat" == secrets && "$dest" == *.json ]]; } && grep -Iq . "$src" 2>/dev/null; then
         # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
-        sed -i -E "s#${OLDHOME}(/|\"|'|:|;|[[:space:]]|$)#${HOME}\1#g" "$src"
+        sed -i -E "s#${OLDHOME_RE}(/|\"|'|:|;|[[:space:]]|$)#${HOME_RE}\1#g" "$src"
     fi
     # timers and services that run backupmanager's own Python: until the app has been opened once here, that
     # Python doesn't exist yet — use the system's python3 so they work right away
@@ -20318,17 +21415,19 @@ json.dump(d, open(p, "w"), indent=2)' "$src" "$dest" 2>/dev/null \
         warn "These settings were saved without passwords and logins: open backupmanager and use Restore there to keep this computer's own, or enter them again (your old settings stay beside as state.json.before-restore-$STAMP)."
     fi
     if [ "$root" = 1 ]; then
-        if $SUDO test -f "$dest" && ! same "$SUDO" "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
         # Backrest's passwords and settings: the folder itself must stay root-only too
         case "$dest" in /etc/backupmanager/backrest/*) asroot install -d -m 700 /etc/backupmanager/backrest ;; esac
-        asroot install -D -m "$mode" "$src" "$dest"
+        put_back 1 "$src" "$dest" "$mode" || { BADF+=("$dest"); continue; }
     else
-        if [ -f "$dest" ] && ! same "" "$src" "$dest"; then run cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
-        run install -D -m "$mode" "$src" "$dest"
+        put_back "" "$src" "$dest" "$mode" || { BADF+=("$dest"); continue; }
     fi
     NF=$((NF+1))
 done < <(H files 2>/dev/null)
-ok "$NF file(s) put back$([ $KEPT -gt 0 ] && echo " — $KEPT different file(s) kept as *.before-restore-$STAMP")."
+if [ ${#BADF[@]} -gt 0 ]; then
+    warn "${#BADF[@]} file(s) could NOT be put back (is the disk full? df -h) - what was there before is unchanged:"
+    printf '      %s\n' "${BADF[@]}" | head -n 20
+fi
+ok "$NF file(s) $([ "$DRY" = 1 ] && echo "would be ")put back$([ $KEPT -gt 0 ] && echo " — $KEPT different file(s) kept as *.before-restore-$STAMP")."
 [ -d "$HOME/.ssh" ] && run chmod 700 "$HOME/.ssh"
 
 # ---------- 4. fstab and crontab ----------
@@ -20345,25 +21444,56 @@ cron_on() {
     done
     return 0
 }
+cron_set() {   # cron_set user|root TAG LINES: the lines that end in TAG ("" = none of them) go, LINES come after what's left
+    local C NEW RC=0 S=""; [ "$1" = root ] && S="$SUDO"
+    C=$($S crontab -l 2>"$WORK/ct-err") || RC=$?
+    if [ $RC -ne 0 ] && ! grep -qi "no crontab" "$WORK/ct-err"; then warn "Couldn't read the $1 crontab - left as it is.${3:+ Add this by hand:}"; [ -n "$3" ] && say "$3"; return 1; fi
+    NEW="$C"; [ -n "$2" ] && NEW=$(awk -v t="$2" '{ x=$0; sub(/[ \t]+$/, "", x); if (length(x) < length(t) || substr(x, length(x)-length(t)+1) != t) print }' <<<"$C")
+    [ -n "$3" ] && NEW="${NEW:+$NEW$'\n'}$3"
+    [ "$NEW" = "$C" ] && return 0
+    [ "$DRY" = 1 ] && { say "   would change the $1 crontab: ${3:-without $2}"; return 0; }
+    # (written by the same account it was read from, or not at all)
+    if printf '%s\n' "$NEW" > "$WORK/ct-new" && $S crontab - < "$WORK/ct-new"; then ok "$1 crontab updated."; cron_on; return 0; fi
+    warn "Couldn't update the $1 crontab."; return 1
+}
+cron_line() {   # cron_line user|root ID → the line that runs this sync there now
+    local S=""; [ "$1" = root ] && S="$SUDO"
+    $S crontab -l 2>/dev/null | grep -E "# backupmanager-sync:${2}[[:space:]]*$" | head -n 1
+}
 step "4. /etc/fstab and crontab (only lines that are missing)"
 FSTAB=$(find "$X/files/root/etc" -maxdepth 1 -name fstab 2>/dev/null | head -n 1)
 if [ -n "$FSTAB" ]; then
     MISSING=$(grep -vE '^\s*(#|$)' "$FSTAB" | while IFS= read -r l; do
         set -- $l; [ -n "$2" ] || continue
         [ "$2" = / ] || [ "$2" = /boot ] || [ "$2" = /boot/efi ] || [ "$2" = none ] || [ "$3" = swap ] && continue
-        grep -qE "^[^#]*[[:space:]]$(printf '%s' "$2" | sed 's/[.[\*^$/]/\\&/g')[[:space:]]" /etc/fstab || printf '%s\n' "$l"
+        grep -qE "^[^#]*[[:space:]]$(printf '%s' "$2" | sed 's/[.[\*^$]/\\&/g')[[:space:]]" /etc/fstab || printf '%s\n' "$l"
     done)
+    # (a drive that isn't here: its line could stop the next start of this computer)
+    NOTHERE=$(while IFS= read -r l; do [ -n "$l" ] || continue
+        d=${l#"${l%%[![:space:]]*}"}; d=${d%%[[:space:]]*}; d=${d//\"/}
+        case "$d" in
+            UUID=*) d="/dev/disk/by-uuid/${d#*=}" ;; LABEL=*) d="/dev/disk/by-label/${d#*=}" ;;
+            PARTUUID=*) d="/dev/disk/by-partuuid/${d#*=}" ;; PARTLABEL=*) d="/dev/disk/by-partlabel/${d#*=}" ;; /dev/*) ;; *) continue ;;
+        esac
+        [ -e "$d" ] || printf '%s\n' "$l"; done <<<"$MISSING")
+    if [ -n "$NOTHERE" ]; then
+        MISSING=$(grep -vxF -- "$NOTHERE" <<<"$MISSING")
+        warn "These were in the old /etc/fstab, but their drives aren't connected here - not added (connect them and run this again):"; say "$NOTHERE" | sed 's/^/    /'
+    fi
     if [ -n "$MISSING" ]; then
         say "These mounts were in the old /etc/fstab but aren't in this one:"; say "$MISSING" | sed 's/^/    /'
-        warn "Disks are matched by UUID / LABEL — check the devices exist here (lsblk -f) before adding them."
-        if ask "Add them to /etc/fstab (the current file is kept as /etc/fstab.before-restore-$STAMP)?" n; then
+        if ask "Add them to /etc/fstab (the current file is kept as /etc/fstab.before-restore-$STAMP) and mount them now?" y; then
             asroot cp -p /etc/fstab "/etc/fstab.before-restore-$STAMP"
             printf '\n# added by backupmanager-restore.sh %s\n%s\n' "$STAMP" "$MISSING" | asroot tee -a /etc/fstab >/dev/null
             say "$MISSING" | awk '{print $2}' | while read -r mp; do asroot mkdir -p "$mp"; done
             asroot systemctl daemon-reload
-            ok "Added. They mount at the next start, or now with: sudo mount -a"
+            # (now: the jobs' folders and copies on them are looked at in step 6)
+            while read -r mp; do
+                [ "$DRY" = 1 ] || mountpoint -q "$mp" || asroot mount "$mp" || warn "Couldn't mount $mp (sudo mount $mp says why)."
+            done < <(awk '{print $2}' <<<"$MISSING")
+            [ "$DRY" = 1 ] || ok "Added."
         fi
-    else
+    elif [ -z "$NOTHERE" ]; then
         ok "Nothing missing in /etc/fstab."
     fi
 fi
@@ -20371,7 +21501,7 @@ for who in user root; do
     CT="$X/extra/crontab-$who"
     [ -s "$CT" ] || continue
     if ! command -v crontab >/dev/null 2>&1; then
-        need crontab cron || need crontab cronie || { warn "No crontab here — add these $who lines by hand:"; sed 's/^/    /' "$CT"; continue; }
+        need crontab "$([ "$PM" = apt-get ] && echo cron || echo cronie)" || { warn "No crontab here — add these $who lines by hand:"; sed 's/^/    /' "$CT"; continue; }
     fi
     # "no crontab yet" is fine; any other failure (a wrong sudo password, Ctrl-C) skips it: writing back
     # what we read would otherwise replace the whole crontab with just these lines
@@ -20381,21 +21511,23 @@ for who in user root; do
         else warn "Couldn't read the $who crontab ($(head -c 200 "$WORK/ct-err")) - left as it is. Add these lines by hand:"
              sed 's/^/    /' "$CT"; continue; fi
     fi
+    # (another user name: the same whole-folder change as in the files — these lines ran scripts in a home that isn't here)
+    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
+        sed -i -E "s#${OLDHOME_RE}(/|\"|'|:|;|[[:space:]]|$)#${HOME_RE}\1#g" "$CT"
+    fi
     ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
     # root's crontab: only backupmanager's own sync lines (marked), and only if you say yes — never anything else
     # an archive brings along
-    [ "$who" = root ] && ADD=$(grep -F '# backupmanager-sync:' <<<"$ADD")
+    # (the syncs' lines: after their folders were looked at, in step 6)
+    grep -F '# backupmanager-sync:' <<<"$ADD" > "$WORK/cron-$who"
+    [ "$who" = root ] && ADD="" || ADD=$(grep -vF '# backupmanager-sync:' <<<"$ADD")
     [ -n "$ADD" ] || continue
     say "Missing from the $who crontab:"; say "$ADD" | sed 's/^/    /'
-    if ask "Add them$([ "$who" = root ] && echo " to root's crontab")?" "$([ "$who" = root ] && echo n || echo y)"; then
-        if [ "$who" = root ]; then { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | asroot crontab -
-        else { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | run crontab -; fi \
-            && { ok "$who crontab updated."; cron_on; } || warn "Couldn't update the $who crontab."
-    fi
+    if ask "Add them?" y; then cron_set "$who" "" "$ADD"; fi
 done
 
 # ---------- 5. turn things on ----------
-step "5. Mount points, timers and mounts"
+step "5. Mount points, mounts and timers (the backup and sync jobs come after a look at their folders)"
 if [ -n "${SKIP_FILES:-}" ] || ! ask "Turn on the timers / mounts / services that were on?" y; then
     warn "Skipped: nothing was turned on."; SKIP_UNITS=1
 fi
@@ -20403,88 +21535,173 @@ fi
 run systemctl --user daemon-reload 2>/dev/null
 asroot systemctl daemon-reload 2>/dev/null
 ON=0
+turn_on() {   # turn_on UNIT ROOT
+    local unit="$1" sys="$2" miss="" b u
+    # (its own file, or a script it runs, didn't come back: not turned on half)
+    for b in "${BADF[@]}"; do
+        case "$b" in */"$unit"|*/"${unit%.*}".*) miss="$b" ;; esac
+        for u in "/etc/systemd/system/${unit%.*}.service" "$HOME/.config/systemd/user/${unit%.*}.service"; do
+            $SUDO grep -qsF -- "$b" "$u" && miss="$b"
+        done
+    done
+    [ -n "$miss" ] && { warn "Not turned on: $unit ($miss couldn't be put back)"; return 1; }
+    if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (sudo systemctl status $unit)"; return 1; }
+    else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (systemctl --user status $unit)"; return 1; }; fi
+}
+# (root's jobs leave their alerts in this folder, for you: without it they reached nobody)
+if [ -z "${SKIP_UNITS:-}" ] && H units | grep -q "^backupmanager-outbox-$(id -u)\."; then
+    asroot install -d -m 755 -o root -g root /var/lib/backupmanager /var/lib/backupmanager/outbox
+    asroot install -d -m 750 -o root -g "$(id -g)" "/var/lib/backupmanager/outbox/$(id -u)"
+fi
+# (a backup or sync job, known to the settings or not: a new empty folder backed up or mirrored before its files are back
+# would push the good copies out)
+is_job() { case "$1" in restic-backup-*|borg-backup-*|kopia-backup-*|tar-backup-*|rclone-sync-*|rclone-sync.*|rclone-copy*|backupmanager-sync-*|backupmanager-backrest-*) return 0 ;; esac; return 1; }
 while IFS=$'\t' read -r unit sys state; do
     [ "$state" = enabled ] || continue
-    if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || warn "Couldn't start $unit (sudo systemctl status $unit)"
-    else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || warn "Couldn't start $unit (systemctl --user status $unit)"; fi
+    is_job "$unit" || turn_on "$unit" "$sys"
 done < <([ -z "${SKIP_UNITS:-}" ] && H units)
-ok "$ON timer(s) / mount(s) / service(s) turned on, as they were."
+ok "$ON mount(s) / timer(s) / service(s) turned on, as they were."
 if command -v loginctl >/dev/null 2>&1 && [ ! -e "/var/lib/systemd/linger/$(id -un)" ]; then
     warn "Timers run while you're logged in. To run them even when you aren't: loginctl enable-linger"
 fi
 
-# ---------- 6. data ----------
-step "6. Your data (optional)"
-JOBS=$(H datajobs)
-if [ -z "$JOBS" ]; then
-    say "No backup jobs in this archive."
-else
-    say "Each job's newest backup can be put back where its files were:"
-    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
-        warn "The backups hold paths under $OLDHOME (the old home folder) — that's where restored files land; move them to $HOME afterwards."
+# ---------- 6. every job: its folders, then on or paused ----------
+step "6. Your jobs: is everything there?"
+declare -A PLAN WHATIS UNITS_OF KINDOF NOFD WHY
+KEYS=(); ONJOBS=0
+while IFS=$'\t' read -r key kind name what nd us; do
+    [ -n "$key" ] || continue
+    KEYS+=("$key"); KINDOF[$key]=$kind; WHATIS[$key]="$kind '$name': $what"; NOFD[$key]=$nd; UNITS_OF[$key]=$us
+done < <(D jobs)
+[ ${#KEYS[@]} -gt 0 ] || say "No backup or sync jobs in this archive."
+if [ ${#KEYS[@]} -gt 0 ]; then
+    say "Each job's folders are compared with its newest copy. Nothing that's there is replaced or deleted."
+    [ "$DRY" = 1 ] && say "(A dry run installs and mounts nothing: a job whose program or drive isn't here yet can't be looked at.)"
+fi
+look() {   # look KEY [N…] → ST, SAID: next to every place it's in (or only those)
+    local k="$1" L only; shift
+    only="$*"; [ -z "$only" ] && [ -n "$FROM" ] && [ "${KINDOF[$k]}" != sync ] && only=$(D some "$k" "$FROM")
+    # shellcheck disable=SC2086
+    L=$(D check "$k" $only) || L="error"$'\n'"couldn't look"
+    ST=${L%%$'\n'*}; SAID=${L#*$'\n'}; ONLY="$only"
+}
+bring() {   # bring KEY [whole] → true when nothing is missing any more
+    local E how="${2:-bring}"
+    if [ "$DRY" = 1 ]; then say "   would bring the missing files back"; return 1; fi
+    say "   Bringing them back… (this can take long)"
+    E=$(D "$how" "$1") || warn "$E"
+    # shellcheck disable=SC2086
+    look "$1" $ONLY; say "$SAID" | sed 's/^/   /'
+    [ "${KINDOF[$1]}" = sync ] && BACKSYNC=1
+    [ "$ST" = ok ]
+}
+agree() { local AG; read -r -p "   Type I agree to continue: " AG </dev/tty || AG=""; [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "   Skipped."; return 1; }; }
+decide() {   # decide KEY [last] → PLAN[KEY]: on | pause
+    local key="$1" r n some
+    say ""; say "${B}${WHATIS[$key]}${N}"
+    look "$key"; say "$SAID" | sed 's/^/   /'
+    # (this rclone can't run it: not on, to fail every time)
+    if [ "$DRY" = 0 ] && rclone_old && [ "$(D twoway "$key")" = yes ]; then
+        PLAN[$key]=pause; WHY[$key]="it's a two-way sync, and rclone here is too old for it (1.66 or newer: https://rclone.org/downloads/)"; say "   ${WHY[$key]}"; return
     fi
-    KEYS=$(cut -f1 <<<"$JOBS" | awk '!seen[$0]++')
-    while IFS= read -r key; do
-        first=$(awk -F'\t' -v k="$key" '$1==k' <<<"$JOBS" | head -n 1)
-        IFS=$'\t' read -r _k kind name what _rest <<<"$first"
-        say "    • $kind '$name': $what"
-        awk -F'\t' -v k="$key" '$1==k { printf "        %s. %s  (%s)%s\n", $5, $6, $7, ($9=="1" ? "  ★ preferred" : "") }' <<<"$JOBS"
-    done <<<"$KEYS"
-    if [ "$DATA" = 1 ] || { [ "$YES" = 0 ] && ask "Restore the data now?" n; }; then
-        warn "This writes the backed-up files over whatever is at those paths now (newer files there are replaced)."
-        if [ "$YES" = 0 ] || [ "$DATA" = 1 ]; then
-            read -r -p "Type I agree to continue: " AG </dev/tty || AG=""
-            [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "Skipped."; KEYS=""; }
+    while :; do
+        if [ "$ST" = ok ]; then PLAN[$key]=on; return; fi
+        WHY[$key]=$(grep -v '^whole: ' <<<"$SAID" | head -n 1)
+        PLAN[$key]=pause
+        # (a folder that's the copy of another job's, or the other way round: asked again once the others were looked at)
+        [ "$ST" = nocopy ] && [ "${2:-}" != last ] && { PLAN[$key]=later; say "   Looked at again after the others."; return; }
+        some=0; case "$ST" in part|empty|unsure) some=1 ;; esac
+        if [ "$YES" = 1 ] || [ "$DRY" = 1 ]; then
+            [ "$DATA" = 1 ] && [ "$ST" != unsure ] && [ "$some" = 1 ] && bring "$key" && PLAN[$key]=on
+            [ "$DRY" = 1 ] && [ "$DATA" = 1 ] && [ "$some" = 1 ] && [ "$ST" != unsure ] && PLAN[$key]=on
+            return
         fi
-        while IFS= read -r key; do
-            [ -n "$key" ] || continue
-            mapfile -t L < <(awk -F'\t' -v k="$key" '$1==k' <<<"$JOBS")
-            IFS=$'\t' read -r _k kind name what _n _r _l _o _p _loc _c <<<"${L[0]}"
-            # which destination: --from, then the preferred one, then the first that's connected
-            DEF=""
-            for line in "${L[@]}"; do
-                IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref loc cmd <<<"$line"
-                [ "$ok" = 1 ] || continue
-                if [ "$FROM" = local ] && [ "$loc" = 1 ]; then DEF=$n; break; fi
-                if [ "$FROM" = cloud ] && [ "$loc" = 0 ]; then DEF=$n; break; fi
-            done
-            if [ -z "$DEF" ]; then
-                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok pref _x _c <<<"$line"; [ "$pref" = 1 ] && [ "$ok" = 1 ] && { DEF=$n; break; }; done
-            fi
-            if [ -z "$DEF" ]; then
-                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok _p _x _c <<<"$line"; [ "$ok" = 1 ] && { DEF=$n; break; }; done
-            fi
-            if [ -z "$DEF" ]; then   # (only a switched-off one is connected: better than nothing, and it says so)
-                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r lab ok _p _x _c <<<"$line"; [ "$ok" = 2 ] && { DEF=$n; warn "$name: only a switched-off destination is connected — its copy may be old ($_r)."; break; }; done
-            fi
-            DEF=${DEF:-1}
-            CH=$DEF
-            if [ "$YES" = 0 ]; then
-                ask "Restore $kind '$name' ($what)?" y || continue
-                if (( ${#L[@]} > 1 )); then
-                    say "  From which destination?"
-                    for line in "${L[@]}"; do
-                        IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref _x _c <<<"$line"
-                        say "    $n) $repo  ($label)$([ "$pref" = 1 ] && echo "  ★ preferred")$([ "$n" = "$DEF" ] && echo "  ← default")"
-                    done
-                    read -r -p "  Number [$DEF]: " CH </dev/tty || CH=""
-                    CH=${CH:-$DEF}
-                fi
-            fi
-            cmd=""
-            for line in "${L[@]}"; do
-                IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref _x c <<<"$line"
-                [ "$n" = "$CH" ] && { cmd=$c; src=$repo; }
-            done
-            [ -n "$cmd" ] || { warn "No destination $CH for $name — skipped."; continue; }
-            say "--- $kind '$name' from $src ---"
-            if [ "$DRY" = 1 ]; then say "   would run: $cmd"; else bash -c "$cmd" && ok "$name restored." || warn "$name: the restore reported a problem (see above)."; fi
-        done <<<"$KEYS"
+        if [ "$some" = 1 ]; then
+            if [ "${KINDOF[$key]}" = sync ]; then say "     1) bring them back: the sync the other way round, once - then turn it on (what it replaces is kept in .backupmanager-kept)"
+            else say "     1) bring the missing files back, then turn it on"; fi
+        fi
+        say "     2) leave this job paused"
+        say "     3) it's fine as it is: turn it on"
+        [ "$some" = 1 ] && [ "${KINDOF[$key]}" != sync ] && say "     4) put EVERY file back as it was in that backup (replaces what's there)"
+        [ "${NOFD[$key]}" -gt 1 ] && say "     5) look in one of its ${NOFD[$key]} places only"
+        n=2; case "$ST" in part|empty) n=1 ;; esac
+        read -r -p "   Number [$n]: " r </dev/tty || r=2
+        case "${r:-$n}" in
+            1) [ "$some" = 1 ] && bring "$key" && { PLAN[$key]=on; return; } ;;
+            3) if [ "$ST" != nocopy ] && [ "$(D deletes "$key")" = yes ]; then
+                   warn "This sync then DELETES on the other side what isn't here."; agree || continue
+               fi
+               PLAN[$key]=on; return ;;
+            4) if [ "$some" = 1 ] && [ "${KINDOF[$key]}" != sync ]; then
+                   warn "This writes the backed-up files over whatever is there now (newer files are replaced)."
+                   agree && bring "$key" whole && { PLAN[$key]=on; return; }
+               fi ;;
+            5) D place "$key" | sed 's/^/       /'
+               read -r -p "   Number: " r </dev/tty || r=""
+               [[ "$r" =~ ^[0-9]+$ ]] && [ "$r" -ge 1 ] && [ "$r" -le "${NOFD[$key]}" ] && { look "$key" "$r"; say "$SAID" | sed 's/^/   /'; } ;;
+            *) return ;;
+        esac
+    done
+}
+for key in "${KEYS[@]}"; do decide "$key"; done
+for key in "${KEYS[@]}"; do [ "${PLAN[$key]}" = later ] && decide "$key" last; done
+
+# on: its folder gets its own .sync marker back, then its timer / watcher / crontab line. Paused: what would start it stays off
+PAUSED=(); PSYNC=(); ONLY=""
+MYUNITS=$([ -z "${SKIP_UNITS:-}" ] && H units)
+for key in "${KEYS[@]}"; do
+    [ -n "${SKIP_UNITS:-}" ] && { [ "${PLAN[$key]}" = on ] || PAUSED+=("$key"); continue; }
+    WASON=0; STARTER=0
+    # (root's own copy of the cloud logins: without it every run of the job fails)
+    if [ "${PLAN[$key]}" = on ] && [ "$DRY" = 0 ]; then
+        E=$(D rootconf "$key") || { PLAN[$key]=pause; WHY[$key]="$E - open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files"; }
     fi
+    # (its own .sync marker first: without it the job won't run)
+    [ "${PLAN[$key]}" = on ] && [ "$DRY" = 0 ] && { E=$(D marker "$key") || warn "Couldn't put the .sync marker back for ${WHATIS[$key]}: $E"; }
+    while IFS=$'\t' read -r unit sys state; do
+        [ -n "$unit" ] && [ "$state" = enabled ] || continue
+        case " ${UNITS_OF[$key]} " in *" ${unit%.*} "*) ;; *) continue ;; esac
+        WASON=1
+        [ "${PLAN[$key]}" = on ] && turn_on "$unit" "$sys" && { ONJOBS=$((ONJOBS+1)); STARTER=1; }
+    done <<<"$MYUNITS"
+    if [ "${KINDOF[$key]}" = sync ]; then
+        for who in user root; do
+            id="${key#sync:}"; L=$(grep -E "# backupmanager-sync:${id}[[:space:]]*$" "$WORK/cron-$who" 2>/dev/null | head -n 1)
+            HAS=$(cron_line "$who" "$id"); [ -n "$L$HAS" ] || continue
+            WASON=1
+            if [ "${PLAN[$key]}" != on ]; then cron_set "$who" "# backupmanager-sync:$id" ""
+            elif cron_set "$who" "# backupmanager-sync:$id" "${L:-$HAS}"; then ONJOBS=$((ONJOBS+1)); STARTER=1; fi
+        done
+    fi
+    # (it ran on its own, and nothing that starts it is here: never counted as "on")
+    [ "${PLAN[$key]}" = on ] && [ "$STARTER$DRY" = 00 ] && [ "$(D auto "$key")" = yes ] && {
+        PLAN[$key]=pause; WHY[$key]="its files are there, but its timer isn't in this backup or couldn't be started - open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files"; }
+    if [ "${PLAN[$key]}" != on ]; then
+        # (whatever starts it here now, also when the backup didn't know it was on)
+        for u in ${UNITS_OF[$key]}; do for ext in timer service path; do
+            systemctl --user is-enabled --quiet "$u.$ext" 2>/dev/null && { WASON=1; run systemctl --user disable --now "$u.$ext" >/dev/null 2>&1; }
+            systemctl is-enabled --quiet "$u.$ext" 2>/dev/null && { WASON=1; asroot systemctl disable --now "$u.$ext" >/dev/null 2>&1; }
+        done; done
+        PAUSED+=("$key"); [ "${KINDOF[$key]}" = sync ] && [ "$WASON" = 1 ] && PSYNC+=("$key")
+    fi
+done
+[ ${#PSYNC[@]} -gt 0 ] && [ "$DRY" = 0 ] && [ -z "${SKIP_FILES:-}" ] && { D pause "${PSYNC[@]}" || warn "Couldn't note the paused syncs in the settings."; }
+ORPHAN=$(while IFS=$'\t' read -r unit sys state; do
+    [ "$state" = enabled ] && is_job "$unit" || continue
+    for key in "${KEYS[@]}"; do case " ${UNITS_OF[$key]} " in *" ${unit%.*} "*) continue 2 ;; esac; done; echo "$unit"; done <<<"$MYUNITS")
+say ""
+[ ${#KEYS[@]} -gt 0 ] && ok "$((${#KEYS[@]}-${#PAUSED[@]})) of ${#KEYS[@]} job(s) have all their files; $ONJOBS timer(s) / watcher(s) turned on."
+[ -n "$ORPHAN" ] && { warn "Not turned on (their jobs aren't in the saved settings, so there's nothing to compare):"; say "$ORPHAN" | sed 's/^/      /'; }
+[ "${BACKSYNC:-0}" = 1 ] && say "  (Files that came back from a sync's copy: most such copies hold no permissions and no links. A program or script in there may need: chmod +x FILE)"
+if [ ${#PAUSED[@]} -gt 0 ]; then
+    if [ "$DRY" = 1 ]; then warn "${#PAUSED[@]} job(s) would stay paused, going by what can be seen now:"
+    else warn "${#PAUSED[@]} job(s) are PAUSED - their settings and scripts are back, but nothing starts them:"; fi
+    for key in "${PAUSED[@]}"; do say "    • ${WHATIS[$key]}"; say "        ${WHY[$key]:-}"; done
+    say "  Run this script again when their drive is connected or their files are back: it looks again and turns them on."
 fi
 
-if [ -n "$(H rootjobs 2>/dev/null)" ]; then
-    warn "Jobs that root runs ($(H rootjobs)) need root's own copies of their keys and the alert outbox:"
+if H rootjobs 2>/dev/null | grep -qE 'replication|snapshot'; then
+    warn "Jobs that root runs ($(H rootjobs)) may need root's own copies of their keys:"
     say "   open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files (it asks for your sudo password)."
 fi
 if [ -n "$(H rebuilt 2>/dev/null)" ]; then
@@ -20500,9 +21717,16 @@ if ls "$HOME/.config/backupmanager"/luks-headers/*.img >/dev/null 2>&1; then
     say "password (its header damaged), put its copy back (the name starts with the disk's UUID: lsblk -f shows it):"
     say "    sudo cryptsetup luksHeaderRestore /dev/DISK --header-backup-file $HOME/.config/backupmanager/luks-headers/FILE.img"
 fi
-say "Your backups, syncs and mounts are set up again. Check them with:"
+if [ ${#BADF[@]} -gt 0 ]; then
+    warn "NOT complete: ${#BADF[@]} file(s) couldn't be put back (listed above). Make room, then run this again - it goes on where it stopped."
+elif [ "$DRY" = 1 ]; then say "That's what would be done; nothing was changed."
+elif [ ${#PAUSED[@]} -gt 0 ]; then warn "Set up again, but ${#PAUSED[@]} job(s) are paused (listed above)."
+else say "Your backups, syncs and mounts are set up again."; fi
+say "Check them with:"
 say "    systemctl --user list-timers         systemctl --user --failed"
 say "Want the app back too?  git clone https://github.com/sudoicezen/backupmanager && python3 backupmanager/backupmanager.py"
+[ ${#BADF[@]} -eq 0 ] || exit 1
+exit 0
 '''
 
 
@@ -20638,8 +21862,12 @@ def state_without_secrets(data: bytes) -> bytes:
     try:
         st = json.loads(data)
     except ValueError:
-        return data
-    for plan in st.get("backrest_jobs") or []:
+        raise ValueError("a settings file that can't be read: it may hold passwords") from None
+    if not isinstance(st, dict):
+        raise ValueError("a settings file that can't be read: it may hold passwords")
+    # (a job that was set aside as damaged holds the same logins)
+    aside = [x for x in st.get("set_aside") or [] if isinstance(x, dict) and isinstance(x.get("job"), dict)]
+    for plan in [*(st.get("backrest_jobs") or []), *(x["job"] for x in aside if x.get("list") == "backrest_jobs")]:
         for d in [plan, *(plan.get("merged_plans") or [])]:
             if isinstance(d.get("env"), dict):
                 d["env"] = {k: (v if k in RESTIC_CTX_PLAIN_ENV else "") for k, v in d["env"].items()}
@@ -20647,7 +21875,7 @@ def state_without_secrets(data: bytes) -> bytes:
                 d["uri"] = _no_login(d["uri"])
     # (your own jobs too: a login written into an address — rest:https://user:pw@nas/…, s3:https://KEY:SECRET@…)
     for key in ("restic_jobs", "backup_jobs"):
-        for job in st.get(key) or []:
+        for job in [*(st.get(key) or []), *(x["job"] for x in aside if x.get("list") == key)]:
             for r in _job_repo_dicts(job):
                 if isinstance(r.get("repo"), str) and r["repo"]:
                     r["repo"] = _no_password_login(r["repo"])
@@ -20656,6 +21884,23 @@ def state_without_secrets(data: bytes) -> bytes:
     st = _strip_all_logins(st)
     st["_secrets_left_out"] = True
     return json.dumps(st, indent=2).encode()
+
+
+_MOUNT_PW_RE = re.compile(rb"(?i)\b(pass(?:word)?2?|passwd)=(?!/)[^,\s\"']+")
+
+
+def text_without_secrets(data: bytes) -> bytes:
+    """Any other text file of a backup without passwords: logins out of addresses, and mount options' password= / pass=
+    (the settings were cleaned; the scripts made from them, and /etc/fstab, carried the same logins)."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    out = "".join(_no_password_login(ln) for ln in text.splitlines(keepends=True)).encode()
+    if b"cifs" in out or b"smb" in out or b"davfs" in out:
+        out = b"".join(_MOUNT_PW_RE.sub(rb"\1=", ln) if re.search(rb"\b(cifs|smb3|davfs)\b|^Options=", ln) else ln
+                       for ln in out.splitlines(keepends=True))
+    return out
 
 
 SHOWN_SECRET_KEY_RE = re.compile(r"(?i)(password|passphrase|secret|token|webhook|api_?key|ntfy_url)(?!_file)")
@@ -20688,6 +21933,21 @@ def cfgbak_keep_local_trust(new: dict, old: dict) -> dict:
         else:
             new.pop(k, None)
     return new
+
+
+def cfgbak_keep_newer_jobs(new: dict, old: dict) -> list[str]:
+    """Jobs of this computer that the restored settings don't have stay in the list. Returns their names."""
+    kept = []
+    for key, ident in (("restic_jobs", ("name",)), ("backup_jobs", ("engine", "name")), ("backrest_jobs", ("name",)), ("syncs", ("id",)),
+                       ("mounts", ("name",)), ("snapshot_jobs", ("fs", "name")), ("replications", ("name",)), ("pbs_jobs", ("name",)),
+                       ("cfgbak_jobs", ("name",))):
+        rows = new.get(key) if isinstance(new.get(key), list) else []
+        have = {tuple(j.get(i) for i in ident) for j in rows if isinstance(j, dict)}
+        add = [j for j in old.get(key) or [] if isinstance(j, dict) and tuple(j.get(i) for i in ident) not in have]
+        if add:
+            new[key] = rows + add
+            kept += [str(j.get("label") or j.get("name") or j.get("id")) for j in add]
+    return kept
 
 
 def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
@@ -20723,6 +21983,19 @@ def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
     if isinstance(n_new, dict) and not n_new.get("ntfy_url") and n_old.get("ntfy_url"):
         n_new["ntfy_url"] = n_old["ntfy_url"]
     return new
+
+
+def cfgbak_not_in_it(state: dict) -> list[str]:
+    """Password files your jobs use that lie outside the settings folder: a config backup doesn't take them along, and the restored
+    job then can't open its own backups."""
+    out = []
+    for kind in ("restic_jobs", "backup_jobs", "pbs_jobs"):
+        for j in state.get(kind) or []:
+            for r in [j, *(j.get("extra_repos") or [])]:
+                p = os.path.expanduser(str(r.get("password_file") or ""))
+                if p and not p.startswith(str(CONFIG_DIR) + "/") and p not in out:
+                    out.append(p)
+    return out
 
 
 def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[dict]:
@@ -20826,7 +22099,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
 
     sysd = Path("/etc/systemd/system")
     for prefix in ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
-                   "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-replicate-",
+                   "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-sync-", "backupmanager-replicate-",
                    f"backupmanager-outbox-{os.getuid()}"):
         for ext in ("service", "timer", "path"):
             for p in sysd.glob(f"{prefix}*.{ext}"):
@@ -20951,7 +22224,18 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
                 continue
             if "secrets" not in cats and Path(e["path"]).parent == STATE_FILE.parent and \
                     secret_base_name(Path(e["path"]).name) == STATE_FILE.name:   # (state.json and any copy of it)
-                data = state_without_secrets(data)   # (passwords left out: the settings' logins too)
+                try:
+                    data = state_without_secrets(data)   # (passwords left out: the settings' logins too)
+                except ValueError as ex:
+                    if Path(e["path"]) == STATE_FILE:
+                        manifest["skipped"].append({"path": e["path"], "error": str(ex)})
+                    continue                             # (a set-aside copy that can't be read: not carried along)
+            elif "secrets" not in cats and e["path"].endswith(".py") and text_without_secrets(data) != data:
+                # (a plugin of yours with something like a login in it: changed, it might not load; as it is, it'd give it away)
+                manifest["skipped"].append({"path": e["path"], "error": "holds what looks like a login - left out, as you chose no passwords"})
+                continue
+            elif "secrets" not in cats:
+                data = text_without_secrets(data)        # (a login in a job's script, a share's password in fstab)
             portable = _portable_path(Path(e["path"]))
             member = _member_name(portable)
             ti = tarfile.TarInfo(member)
@@ -21045,7 +22329,7 @@ def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, pr
         return True, "", str(dest)
     if not shutil.which("rclone"):
         return False, "rclone is not installed", ""
-    folder_loc = source_location(source, dest_dir)
+    folder_loc = source_location(source, dest_dir if source == LOCAL_SOURCE else dest_dir.strip("/"))
     ok, err, folder_loc = ensure_remote_folder(folder_loc)
     if not ok:
         return False, err, ""
@@ -21133,7 +22417,7 @@ def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
     else:
         if not shutil.which("rclone"):
             return [], "rclone is not installed"
-        loc = source_location(source, folder)
+        loc = source_location(source, folder if source == LOCAL_SOURCE else folder.strip("/"))
         try:
             res = subprocess.run(["rclone", "lsf", "--files-only", "--format", "pst", "--separator", "\t",
                                   "--include", f"{CFGBAK_PREFIX}*", loc],
@@ -21184,7 +22468,10 @@ def fetch_config_backup(location: str, workdir: Path, passphrase: str = "") -> t
         plain = workdir / (name[:-4] if name.endswith(".gpg") else name + ".plain")
         ok, err = _gpg_run(["--decrypt", "-o", str(plain), str(local)], passphrase)
         if not ok:
-            if "bad session key" in err.lower() or "decryption failed" in err.lower():
+            low = err.lower()
+            if "invalid packet" in low or "no valid openpgp" in low or "unexpected end" in low or "crc error" in low or "mdc" in low:
+                return None, "The archive is damaged or cut off (gpg can't read it whole) — take another copy of it, or an older one."
+            if "bad session key" in low or "decryption failed" in low:
                 return None, "Wrong passphrase (gpg couldn't decrypt the archive)."
             return None, f"Decryption failed: {err}"
         return plain, ""
@@ -21295,7 +22582,7 @@ def cfgbak_dest_mount(folder: str) -> str:
 
 
 def cfgbak_dest_label(d: dict) -> str:
-    return d["folder"] if d["source"] == LOCAL_SOURCE else source_location(d["source"], d["folder"])
+    return d["folder"] if d["source"] == LOCAL_SOURCE else source_location(d["source"], d["folder"].strip("/"))
 
 
 def script_version(data: bytes) -> str:
@@ -21373,7 +22660,7 @@ ExecStart={py} {CFGBAK_JOB_BIN} --run-config-backup {job['name']}
 Description=Schedule for backupmanager config backup '{job['name']}'
 
 [Timer]
-OnCalendar={job['schedule']}
+OnCalendar={oncal_days_out(job['schedule'])}
 Persistent=true
 RandomizedDelaySec=2m
 
@@ -21399,9 +22686,18 @@ def save_cfgbak_passphrase(job: dict, passphrase: str) -> None:
     CFGBAK_PASS_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(CFGBAK_PASS_DIR, 0o700)
     f = cfgbak_pass_file(job)
-    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(passphrase)
+    # (whole or not at all: a full disk left an empty one, and every "encrypted" backup after it went out readable)
+    fd, tmp = tempfile.mkstemp(dir=CFGBAK_PASS_DIR, prefix=".pw-")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(passphrase)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, f)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def read_cfgbak_status(job: dict) -> dict:
@@ -21449,8 +22745,10 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
     if job.get("encrypt"):
         try:
             pw = cfgbak_pass_file(job).read_text().rstrip("\n")
+            if not pw:
+                raise OSError("empty")      # (never a backup without the encryption you asked for)
         except OSError:
-            say(f"❌ Passphrase file {cfgbak_pass_file(job)} is missing — edit the job and set the passphrase again.")
+            say(f"❌ Passphrase file {cfgbak_pass_file(job)} is missing or empty — nothing was backed up. Edit the job and set the passphrase again.")
             pw = None
         if pw is not None and not gpg_binary():
             say("❌ gpg is not installed, so the backup can't be encrypted.")
@@ -21533,6 +22831,7 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
     status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "warned": warned and ok_all, "log": lines[-40:]}
     try:
         CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
+        status["last_ok"] = time.time() if ok_all else read_cfgbak_status(job).get("last_ok")   # (the daily check reads it)
         (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(status, indent=1))
     except OSError:
         pass
@@ -21559,7 +22858,21 @@ def run_scheduled_config_backup(name: str) -> int:
     if not job:
         print(f"No scheduled config backup named '{name}'.", file=sys.stderr)
         return 2
-    ok, _ = run_config_backup_job(job, state)
+    try:
+        ok, _ = run_config_backup_job(job, state)
+    except Exception as e:  # noqa: BLE001 — a full disk, say: it ended here without a word, and the page kept its last ✅
+        ok, why = False, f"❌ It stopped: {type(e).__name__}: {e}"
+        print(why, file=sys.stderr)
+        with contextlib.suppress(OSError):
+            old = read_cfgbak_status(job)
+            CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
+            (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(
+                {**old, "ok": False, "time": time.strftime("%Y-%m-%d %H:%M"), "log": [why]}, indent=1))
+        title = f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} failed"
+        _post_discord(job_webhook(state, job), title, why + "\nIs the disk (or /tmp) full?", False)
+        if job_extras(state, job):
+            with contextlib.suppress(Exception):
+                send_notifications(state, title, why, ok=False, discord=False, source="Config backup")
     return 0 if ok else 1
 
 
@@ -21606,7 +22919,7 @@ def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], s
 
 
 CFGBAK_ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
-                     "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-replicate-",
+                     "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-sync-", "backupmanager-replicate-",
                      "backupmanager-outbox-")
 
 
@@ -21780,7 +23093,9 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                 else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                 fh_keep(dest, "before a config restore", it["data"])
-                if keep_bak and st == "changed":
+                # (a password file that differs: always — it may be the only copy of the newer password, and without that
+                # the backups made with it can't be opened)
+                if st == "changed" and (keep_bak or dest.suffix == ".pass" or it.get("cat") == "secrets"):
                     shutil.copy2(dest, dest.with_name(dest.name + suffix))
                     rep["baks"] += 1
                 tmp = dest.with_name(f".{dest.name}.restore-tmp")
@@ -22331,9 +23646,17 @@ def verify_release(data: bytes, name: str, signers: list[str], ref: str | None =
     signature must come from that same one (a push in between would otherwise look like a bad signature)."""
     try:
         sums = _http_get(_update_url(SUMS_NAME, ref), timeout=20, max_bytes=65536)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         sums = None
+        # (only "there is none" — a server in trouble isn't that: its checksums couldn't be looked at)
+        if getattr(e, "code", None) != 404 and not isinstance(getattr(e, "reason", e), FileNotFoundError):
+            return "bad", (f"The published checksums couldn't be read ({getattr(e, 'code', None) or type(e).__name__}) — try again in a few "
+                           "minutes.")
     if sums is None:
+        # (a connection that ended early gives a shorter program, which may even start: the whole file ends as it was written)
+        # (its start-up lines are the last thing in it; test_the_program_ends_with_its_start_up_lines keeps them there)
+        if name == "backupmanager.py" and b"app = BackupManagerApp()" not in data[-3000:]:
+            return "bad", "The download is incomplete — not installed. Try again."
         return ("bad" if signers else "unsigned"), "No signed checksums (SHA256SUMS) are published for this version."
     want = next((ln.split()[0] for ln in sums.decode("utf-8", "replace").splitlines()
                  if len(ln.split()) == 2 and ln.split()[1].lstrip("*") == name), "")
@@ -22412,7 +23735,7 @@ def autostart_status() -> dict:
     found = {"mode": "off", "ask": False, "files": []}
     for f in autostart_rc_files():
         try:
-            t = f.read_text()
+            t = f.read_text(errors="surrogateescape")      # (one odd letter in there ended the app at every start)
         except OSError:
             continue
         if AUTOSTART_BEGIN in t:
@@ -22423,12 +23746,29 @@ def autostart_status() -> dict:
     return found
 
 
+def write_rc(f: Path, text: str) -> None:
+    """Your shell's start file, swapped in whole (on a full disk it was cut off half-way), as it was: its link, its mode."""
+    real = Path(os.path.realpath(f))
+    fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix=f".{real.name}-bm-")
+    try:
+        with os.fdopen(fd, "w", errors="surrogateescape") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, real.stat().st_mode & 0o7777 if real.exists() else 0o644)
+        os.replace(tmp, real)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
     """Write (or remove, mode='off') the block in ~/.bashrc / ~/.zshrc. The old file is kept as *.bak-backupmanager."""
     done = []
     for f in autostart_rc_files():
         try:
-            t = f.read_text() if f.exists() else ""
+            t = f.read_text(errors="surrogateescape") if f.exists() else ""
         except OSError as e:
             return False, f"Couldn't read {f}: {e.strerror}"
         if AUTOSTART_BEGIN in t:
@@ -22449,7 +23789,7 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
             bak = f.with_name(f.name + ".bak-backupmanager")
             if f.exists() and not bak.exists():   # your file from before backupmanager first changed it
                 shutil.copy2(f, bak)
-            f.write_text(t)
+            write_rc(f, t)
         except OSError as e:
             return False, f"Couldn't write {f}: {e.strerror}"
         done.append(str(f))
@@ -22477,7 +23817,7 @@ def autostart_refresh(script: str, keep_script: bool = False) -> bool:
     if keep_script:   # the copy named in our own block (only there: the rest of the file is yours)
         for f in st["files"]:
             try:
-                t = Path(f).read_text()
+                t = Path(f).read_text(errors="surrogateescape")
                 block = t[t.index(AUTOSTART_BEGIN):t.find(AUTOSTART_END, t.index(AUTOSTART_BEGIN))]
             except (OSError, ValueError):
                 continue
@@ -22493,7 +23833,7 @@ def autostart_refresh(script: str, keep_script: bool = False) -> bool:
     want = autostart_block(st["mode"], st["ask"], script)
     for f in st["files"]:
         try:
-            t = Path(f).read_text()
+            t = Path(f).read_text(errors="surrogateescape")
         except OSError:
             continue
         i = t.index(AUTOSTART_BEGIN)
@@ -22538,7 +23878,7 @@ def _ensure_path_line() -> list[str]:
     done = []
     for f in autostart_rc_files():
         try:
-            t = f.read_text() if f.exists() else ""
+            t = f.read_text(errors="surrogateescape") if f.exists() else ""
         except OSError:
             continue
         if PATH_BEGIN in t:
@@ -22548,7 +23888,7 @@ def _ensure_path_line() -> list[str]:
                  f"{PATH_END}\n")
         try:
             fh_keep(f, "before adding the backupmanager command to PATH", t)
-            f.write_text(t.rstrip("\n") + ("\n\n" if t.strip() else "") + block)
+            write_rc(f, t.rstrip("\n") + ("\n\n" if t.strip() else "") + block)
             done.append(str(f))
         except OSError:
             pass
@@ -22717,7 +24057,32 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
 
 
 # --- MODALS ---
-class ZfsCreateModal(ModalScreen[dict | None]):
+class EscModal(ModalScreen):
+    """A window that Esc closes like its Cancel button — asking once when something in it was changed."""
+    BINDINGS = [Binding("escape", "esc_cancel", "Cancel", show=False)]
+    CANCEL_IDS = ("cancel", "close", "cp-cancel", "rd-close", "ns-close", "lm-cancel")
+
+    def _esc_values(self) -> list:
+        # (the folder lists are text areas; a job's steps are kept beside the form)
+        return [w.value for w in self.query("Input, Select, Checkbox")] + [w.text for w in self.query(TextArea)] + \
+            [json.dumps(getattr(self, "draft", None), default=str)]
+
+    def on_mount(self) -> None:      # (what was in it when it opened; a window's own on_mount runs as well)
+        self._esc_start = self._esc_values()      # (at once: what's typed before the first refresh still counts)
+
+    def action_esc_cancel(self) -> None:
+        now = self._esc_values()
+        if now != getattr(self, "_esc_start", now) and getattr(self, "_esc_asked", None) != now:
+            self._esc_asked = now
+            self.set_timer(4, lambda: setattr(self, "_esc_asked", None))
+            self.app.notify("Press Esc again to close without saving.", timeout=4)
+            return
+        btn = next((b for b in self.query(Button) if b.id in self.CANCEL_IDS), None)
+        if btn is not None:
+            btn.press()
+
+
+class ZfsCreateModal(EscModal):   # → dict | None
     def __init__(self, pool_names: list[str]):
         super().__init__()
         self.pool_names = pool_names
@@ -22784,7 +24149,7 @@ class ZfsCreateModal(ModalScreen[dict | None]):
             })
 
 
-class ZfsEditTuneModal(ModalScreen[dict | None]):
+class ZfsEditTuneModal(EscModal):   # → dict | None
     # Properties that don't exist on zvols, and ones fixed at creation time.
     FILESYSTEM_ONLY = {"recordsize", "atime", "mountpoint"}
     READ_ONLY_AFTER_CREATE = {"volblocksize"}
@@ -22881,7 +24246,7 @@ class ZfsEditTuneModal(ModalScreen[dict | None]):
         self.dismiss(props)
 
 
-class BtrfsCreateSubvolModal(ModalScreen[dict | None]):
+class BtrfsCreateSubvolModal(EscModal):   # → dict | None
     def __init__(self, mount_roots: list[str]):
         super().__init__()
         self.mount_roots = mount_roots
@@ -22918,7 +24283,7 @@ class BtrfsCreateSubvolModal(ModalScreen[dict | None]):
             })
 
 
-class BtrfsEditTuneModal(ModalScreen[dict | None]):
+class BtrfsEditTuneModal(EscModal):   # → dict | None
     def __init__(self, target_path: str):
         super().__init__()
         self.target_path = target_path
@@ -22986,7 +24351,7 @@ class BtrfsEditTuneModal(ModalScreen[dict | None]):
         })
 
 
-class RemoteRemovalModal(ModalScreen[str | None]):
+class RemoteRemovalModal(EscModal):   # → str | None
     def __init__(self, deps: dict):
         super().__init__()
         self.deps = deps
@@ -23063,7 +24428,7 @@ class RemoteRemovalModal(ModalScreen[str | None]):
             self.dismiss(None)
 
 
-class SshKeyWizardModal(ModalScreen[dict | None]):
+class SshKeyWizardModal(EscModal):   # → dict | None
     def __init__(self, existing_keys: list[dict], target: str = "", port: str = "22"):
         super().__init__()
         self.existing_keys = existing_keys
@@ -23139,7 +24504,7 @@ class SshKeyWizardModal(ModalScreen[dict | None]):
         })
 
 
-class ResticJobModal(ModalScreen[dict | None]):
+class ResticJobModal(EscModal):   # → dict | None
     SCHEDULE_PRESETS = [
         ("Daily at 2:00 AM (*-*-* 02:00:00)", "*-*-* 02:00:00"),
         ("Hourly (hourly)", "hourly"),
@@ -23157,7 +24522,7 @@ class ResticJobModal(ModalScreen[dict | None]):
         src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
-        self.known: dict[str, str] = {}      # repository picked from 'already in use' → its password file
+        self.known: dict[str, str] = dict(src.get("extra_known") or {})      # repository picked from 'already in use' → its password file
 
     def compose(self) -> ComposeResult:
         j = self.prefill or self.existing or {}
@@ -23193,7 +24558,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             if not self.existing:
                 yield Label("Also back up to (optional — the same folders go to each place, every run; each keeps "
                             "its own history, and one that fails doesn't stop the others):")
-                yield TextArea("", id="r-extra", classes="form-paths")
+                yield TextArea("\n".join(j.get("extra_new") or []), id="r-extra", classes="form-paths")
                 with Horizontal(classes="toolbar"):
                     yield Button("➕ Add Another Destination…", id="r-extra-pick")
                     yield Label("[dim]One per line. More can be added later: 🗂️ Destinations.[/dim]",
@@ -23357,6 +24722,10 @@ class ResticJobModal(ModalScreen[dict | None]):
             return
         more = [] if self.existing else [x.strip() for x in self.query_one("#r-extra", TextArea).text.splitlines()]
         # (an existing job's own address isn't refused: changing its schedule must stay possible — the Doctor says it)
+        keys = [repo_key(x) for x in [repo, *more] if x]
+        if len(set(keys)) < len(keys):
+            self.app.notify("Two of the destinations are the same place (written another way).", severity="error", timeout=10)
+            return
         news = [x for x in [repo, *more] if x and x != (self.existing or {}).get("repo")]
         why = next((w for w in map(dest_path_problem, news) if w), None) or oncalendar_problem(schedule)
         if why:
@@ -23365,6 +24734,10 @@ class ResticJobModal(ModalScreen[dict | None]):
         excludes = excl_text(self.query_one("#r-excludes", TextArea).text.splitlines())
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value
+        why = password_file_problem(custom_pass_file)
+        if why:
+            self.app.notify(why, severity="error", timeout=12)
+            return
         create_marker = self.query_one("#r-marker", Checkbox).value
         import_existing = self.query_one("#r-import", Checkbox).value
 
@@ -23434,7 +24807,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             })
 
 
-class ResticDestinationsModal(ModalScreen[dict | None]):
+class ResticDestinationsModal(EscModal):   # → dict | None
     """Lists a backup job's destinations (Restic/Borg/Kopia repositories or Tar folders/remotes).
 
     Returns {"action": "add"} / {"action": "remove", "index": i}.
@@ -23628,7 +25001,7 @@ Both copy and sync folders; they're good at different things.
 | Where it copies | 70+ cloud services and protocols (Google Drive, OneDrive, S3, Seafile, SFTP, WebDAV…) plus local folders | Local folders, other disks, and other machines over **SSH** (`user@host:/path`) |
 | Two-way sync | ✅ `bisync` (Real-Time Sync & Jobs, mode Two-Way) | ❌ one direction only (mirror or copy) |
 | Changed files | Re-copies whole files | Sends only the **changed parts** of a file (delta transfer) — much faster for big files that change a little |
-| Linux details | Times and (with options) permissions; no hard links, owners or ACLs on most clouds | Keeps permissions, owners, times, symlinks, hard links (`-a`) — a true copy of a Linux folder |
+| Linux details | Times and (with options) permissions; no hard links, owners or ACLs on most clouds | Keeps permissions, owners, times and symlinks (`-a`). Not kept: hard links (they become separate files), ACLs and extended attributes |
 | Encryption / mounting | Can encrypt (crypt remotes) and mount remotes as folders | No; relies on SSH for encryption in transit |
 | Setup | An rclone remote per service | Nothing but SSH access (keys) to the other machine |
 
@@ -23841,7 +25214,7 @@ setup, so this is what keeps it trustworthy:
 **🔄 Rewrite All Job Files…** writes every job's script, timer, check, restore-drill timer and limits file again
 from its current settings. Run it after updating backupmanager, so fixes reach jobs you made earlier; it also
 removes leftovers (like the check and drill timers of Backrest plans merged into another). Backups aren't touched;
-files you edited by hand are kept as a copy. (The same thing as 🔔 Alerts › 🔄 Apply to All Jobs Now.)
+files you edited by hand are kept as a copy. (The same thing as 🔔 Notifications › 🔄 Apply to All Jobs Now.)
 
 **Enter** on a line to fix it, or to see **📄 what that job is made of** — every file, and how to run it by hand
 without backupmanager. The same 📄 is in every job's own menu (Enter on a job).
@@ -24097,7 +25470,7 @@ Where backupmanager sends news about your backups. Everything is set up here, on
   a webhook's address takes effect at once.
 - **ntfy** (ntfy.sh or your own server — phone push), **Gotify**, and **email** (any SMTP server).
 - Every backup failure (and, if you want, every success) goes to all of them — except for jobs where you
-  unticked *other services*. Sync jobs that run as root (root cron) send to Discord only.
+  unticked *other services*.
 - **Overdue-backup alerts**: once a day, any scheduled job whose last *successful* backup is older than expected
   (daily jobs: more than ~2 days) is reported — this catches a timer that silently stopped.
 - **Weekly summary**: every job's last success, repository check result and size.
@@ -24214,7 +25587,7 @@ Your backups and syncs are listed under them; something running shows on top.
 
 Your rclone **remotes** (cloud accounts, SFTP servers, …) and what uses each of them.
 
-- **Launch 'rclone config' Wizard** — rclone's own interactive setup to add/edit remotes. When it
+- **⚙️ Remote Setup…** — add a remote step by step, change one, or open rclone's own setup. When it
   finishes you're offered a scan for existing backups on any new remote.
 - **🗂️ Mount Selected Remote…** / **🔁 Sync Selected Remote…** — start a mount or a sync job for
   the highlighted remote; you type the path inside it.
@@ -24931,7 +26304,7 @@ def process_tree(pid: int) -> list[int]:
     """pid and all its descendants (children first), from /proc."""
     children: dict[int, list[int]] = {}
     for d in os.listdir("/proc"):
-        if not d.isdigit():
+        if not d.isdecimal():
             continue
         try:
             with open(f"/proc/{d}/stat") as fh:
@@ -24993,6 +26366,7 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
             root_script = (
                 f"D={q(str(d))}\n"
                 f"echo $$ | {as_you} sh -c 'cat > \"$1\"' sh \"$D/pid\"\n"
+                f"{{ cat /proc/sys/kernel/random/boot_id; cut -d' ' -f22 /proc/$$/stat; }} 2>/dev/null | {as_you} sh -c 'cat > \"$1\"' sh \"$D/who\"\n"
                 f"cd {q(str(HOME))} 2>/dev/null\n"
                 # (the log writer ignores Stop's signals: the job finishes its clean-up and its last lines reach the log)
                 f"{{ {shlex.join(inner)}; }} 2>&1 </dev/null | {as_you} sh -c 'trap \"\" INT TERM; cat >> \"$1\"' sh \"$D/log\"\n"
@@ -25003,7 +26377,7 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
                 "#!/bin/bash\n# backupmanager task — " + title.replace("\n", " ") + "\n"
                 f"D={q(str(d))}\n"
                 'if [ -f "$D/env" ]; then . "$D/env"; rm -f "$D/env"; fi\n'
-                'echo $$ > "$D/pid"\n'
+                'echo $$ > "$D/pid"; { cat /proc/sys/kernel/random/boot_id; cut -d" " -f22 /proc/$$/stat; } > "$D/who" 2>/dev/null\n'
                 f"cd {q(str(HOME))} 2>/dev/null\n"
                 f'{shlex.join(inner)} >>"$D/log" 2>&1 </dev/null\n'
                 'RC=$?\necho $RC > "$D/rc.tmp" && mv -f "$D/rc.tmp" "$D/rc"\n')
@@ -25073,6 +26447,20 @@ class TaskProc:
         except (OSError, ValueError):
             return None
 
+    def _same(self, pid: int) -> bool:
+        """Is that still this task's process? After a restart its number can belong to something else: the task then "ran" for ever,
+        and Stop ended that program. (A task of an older version says nothing about it.)"""
+        try:
+            boot, start = (self.dir / "who").read_text().split()[:2]
+        except (OSError, ValueError):
+            return True
+        try:
+            if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot:
+                return False
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19] == start
+        except (OSError, IndexError):
+            return True
+
     def _read_rc(self) -> int | None:
         try:
             return int((self.dir / "rc").read_text().strip())
@@ -25093,6 +26481,8 @@ class TaskProc:
                 self._rc = 127    # never started
             return self._rc
         try:
+            if not self._same(pid):
+                raise ProcessLookupError
             os.kill(pid, 0)
         except ProcessLookupError:
             time.sleep(0.3)
@@ -25310,17 +26700,39 @@ def pre_hook_path(kind: str, job: dict) -> Path:
     return HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
 
 
-RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c out\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        if [[ "$how" == -c ]]; then   # (an undo step: what it says goes to the log — a failure must be seen)\n            out=$("$cli" "$how" "$c" 2>&1) || echo "$(date): WARNING: undoing failed: $c"\n            [[ -n "$out" ]] && echo "$out"\n        else\n            "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n        fi\n    done < "$f"\n    rm -f "$f"\n}\n'
+RESUME_BASH = r"""bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure
+    local f="$1" how cli c out bad=""
+    [[ -n "$f" && -s "$f" ]] || return 0
+    while read -r how cli c; do
+        [[ -n "$c" ]] || continue
+        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi
+        if [[ "$how" == -c ]]; then   # (an undo step: what it says goes to the log — a failure must be seen)
+            out=$("$cli" "$how" "$c" 2>&1) || { echo "$(date): WARNING: undoing failed: $c"; bad+="undoing a step failed: ${out:-$c}"$'\n'; }
+            [[ -n "$out" ]] && echo "$out"
+        else
+            # (running and not paused already: nothing to do — a stop that failed was noted too)
+            [[ "$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)" == "true false" ]] && continue
+            for out in 2 5 10 0; do "$cli" "$how" "$c" >/dev/null 2>&1 && { out=ok; break; }; [[ "$out" == 0 ]] || sleep "${BM_RESUME_WAIT:-$out}"; done
+            [[ "$out" == ok ]] || { echo "$(date): WARNING: couldn't $how container $c — start it by hand"; bad+="container $c is still down: $cli $how $c"$'\n'; }
+        fi
+    done < "$f"
+    rm -f "$f"
+    # (it runs as the job ends, after its result went out: an app that stayed down, or a virtual machine left on its backup
+    # snapshot, was one line in a log)
+    if [[ -n "$bad" ]]; then
+        if declare -F notify_discord >/dev/null; then notify_discord "⚠️ Not back as it was after the backup" 15105570 "$bad" >/dev/null 2>&1
+        elif declare -F send_sync_warning >/dev/null; then send_sync_warning "Not back as it was after the sync" "$bad" >/dev/null 2>&1; fi
+    fi
+    return 0
+}
+"""
 
 
 def pre_hook_bash(hook: str) -> str:
     """The lines a backup script runs before backing up (only does something if the hook file exists)."""
     limits = hook[:-len(".pre.sh")] + ".limits.sh" if hook.endswith(".pre.sh") else hook + ".limits.sh"
     resume = RESUME_BASH.replace('echo "', 'echo >>"${RUN_LOG:-/dev/stderr}" "')
-    return f"""# Speed limits & run conditions — backupmanager: ≡ Actions → Limits & Conditions.
-LIMITS="{limits}"
-if [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi
-# Steps that run before the backup (database dumps…) — backupmanager: ≡ Actions → Pre-backup Steps.
+    return f"""# Steps that run before the backup (database dumps…) — backupmanager: ≡ Actions → Pre-backup Steps.
 PRE_HOOK="{hook}"
 # Containers a step stopped for a consistent copy are started again when this script ends, however it ends.
 {resume}_bm_prev_exit() {{ _BM_PREV_EXIT=$1; }}
@@ -25328,9 +26740,13 @@ _BM_PREV_EXIT=""; _BM_T="$(trap -p EXIT)"; [[ -n "$_BM_T" ]] && eval "_bm_prev_e
 trap 'bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume"; if [[ -s "${{PRE_HOOK%.pre.sh}}.after" ]]; then bash "${{PRE_HOOK%.pre.sh}}.after" >>"${{RUN_LOG:-/dev/null}}" 2>&1; rm -f "${{PRE_HOOK%.pre.sh}}.after"; fi; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
 [[ -z "$(trap -p TERM)" ]] && trap 'exit 143' TERM
 [[ -z "$(trap -p INT)" ]] && trap 'exit 130' INT
+# (after the lines above: a run these conditions skip still starts again what a killed one left stopped)
+# Speed limits & run conditions — backupmanager: ≡ Actions → Limits & Conditions.
+LIMITS="{limits}"
+if [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi
 if [[ -x "$PRE_HOOK" ]]; then
     log_line "Running pre-backup steps…"
-    if ! "$PRE_HOOK" >>"$RUN_LOG" 2>&1; then
+    if ! "$PRE_HOOK" >>"$RUN_LOG" 2>&1 200>&-; then      # (200: this job's lock - a program a step leaves running kept it)
         if [[ -f "${{PRE_HOOK%.sh}}.strict" ]]; then
             log_line "ABORTED: a pre-backup step failed (see the log)."
             notify_discord "🛑 Backup Aborted (pre-backup step failed)" 15158332 "$(tail -n 8 "$RUN_LOG")"
@@ -25594,7 +27010,7 @@ bm_in() {   # bm_in DIR CMD…
         echo "    others may write in $D: root won't write there — make it root's alone, or use another folder"; return 1
     else "$@"; fi
 }
-bm_put() { bm_in "$1" sh -c 'cat > "$1"' sh "$2"; }   # bm_put DIR FILE < data
+bm_put() { bm_in "$1" sh -c 'umask 077; cat > "$1"' sh "$2"; }   # bm_put DIR FILE < data
 bm_mkdir() {   # made as the owner of the nearest folder above it that exists
     [[ -d "$1" ]] && return 0
     local P="${1%/*}"
@@ -25603,7 +27019,8 @@ bm_mkdir() {   # made as the owner of the nearest folder above it that exists
 }
 bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay — this one's only (PREFIX<date>SUFFIX:
     # never another container's db-old-… for db-, never a before-restore safety copy)
-    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | tail -n +"$4" | while IFS= read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))"
+    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | while IFS= read -r f; do n=${f##*/}; n=${n#"$2"}; n=${n%"$3"}; [ "$n" \> "$5" ] || printf "%s\n" "$f"; done | tail -n +"$4" | while IFS= read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))" "$(date +%Y-%m-%d_%H%M%S)"     # (ones dated later than now, from a wrong clock, stay out of the count:
+    # they took every place, and each new dump went in the run that made it)
 }"""
 
 
@@ -25644,12 +27061,12 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 if u == "root":
                     inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
                              # (the password through MYSQL_PWD: never on the command line, where `ps` shows it)
-                             'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --all-databases '
+                             'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --no-tablespaces --all-databases '
                              '--single-transaction --routines --events -uroot')
                 else:   # an app user can only dump its own database
                     inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
                              'MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" '
-                             f'exec "$D" --single-transaction --routines -u{shlex.quote(u)} '
+                             f'exec "$D" --no-tablespaces --single-transaction --routines -u{shlex.quote(u)} '
                              '--databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
                 dump = f"{scli} exec {q(c)} sh -c " + q(inner)
             lines += [
@@ -25670,11 +27087,16 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             c_cli = scli
             for c in st.get("containers") or []:
                 lines += [
-                    f"if [[ \"$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>/dev/null)\" == \"true false\" ]]; then",
+                    # (no answer isn't "not running": its files were copied while it wrote them, and the run said ✅)
+                    f"CST=$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>&1) || {{ "
+                    f"echo \"    FAILED: couldn't ask {c_cli} about {_bash_dq(c)}: $CST\"; FAIL=1; CST=unknown; }}",
+                    "if [[ \"$CST\" == \"true false\" ]]; then",
                     f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {_bash_dq(c)} for a consistent copy\"",
-                    f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
+                    # (noted BEFORE: ended while "stop" waits, Docker finishes the stop all the same — and nobody knew to start it)
+                    f"    echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
+                    f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then :",
                     f"    else echo \"    FAILED: couldn't {how} {_bash_dq(c)}\"; FAIL=1; fi",
-                    "else",
+                    "elif [[ \"$CST\" != unknown ]]; then",
                     f"    echo \"$(date): container {_bash_dq(c)} isn't running — left as it is\"",
                     "fi"]
             lines.append("")
@@ -25688,9 +27110,14 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             if st["type"] == "sqlite":   # a consistent copy while the program keeps using the database
                 # read as the owner of the database's folder (as root, its -wal / -shm side files can't be aimed
                 # elsewhere by a link, and root never reads a file through a link someone put there)
-                copy = ("T=$(mktemp -d) || exit 1; python3 -c 'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); "
+                copy = ("T=$(mktemp -d) || exit 1; timeout 600 python3 -I -c 'import sqlite3,sys,urllib.parse as u; "
+                        # (never made anew: a database that was gone became an empty one, dumped as \"ok\" — and those pushed the
+                        # good dumps out. And ten minutes at most: one its program keeps locked was waited for for ever)
+                        "s=sqlite3.connect(\"file:\"+u.quote(sys.argv[1])+\"?mode=rw\",uri=True); "
+                        "n=s.execute(\"select count(*) from sqlite_master\").fetchone()[0]; "
+                        "n or sys.exit(\"the database has nothing in it - not dumped\"); "
                         "d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close()' \"$1\" \"$T/db\" && gzip -c \"$T/db\"; "
-                        "R=$?; rm -rf -- \"$T\"; exit $R")
+                        "R=$?; [ $R = 124 ] && echo \"    its program keeps it locked: given up after 10 minutes\" >&2;  rm -rf -- \"$T\"; exit $R")
                 make = (f"bm_in {q(os.path.dirname(st['path']) or '/')} sh -c {q(copy)} sh {q(st['path'])} | "
                         f"bm_put \"$OUT\" \"$F.part\"")
             elif st["type"] == "mongodb":
@@ -25707,7 +27134,11 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                          'exec mongodump --archive --gzip')
                 make = f"{c_cli} exec {q(st['container'])} sh -c {q(mongo)} | bm_put \"$OUT\" \"$F.part\""
             else:
-                make = (f"T=$(mktemp -d) && {c_cli} exec {q(st['container'])} redis-cli SAVE >/dev/null && "
+                # (redis-cli ends "fine" also when Redis refuses — no password given: the old dump.rdb went in as today's)
+                redis_save = (f"RA=$({c_cli} exec {q(st['container'])} sh -c " + q(
+                    'export REDISCLI_AUTH="${REDISCLI_AUTH:-${REDIS_PASSWORD:-$REDIS_PASS}}"; [ -n "$REDISCLI_AUTH" ] || unset REDISCLI_AUTH; '
+                    'exec redis-cli SAVE') + " 2>&1) && { [[ \"$RA\" == *OK ]] || { echo \"    Redis didn't save: $RA\"; false; }; }")
+                make = (f"T=$(mktemp -d) && {redis_save} && "
                         f"{c_cli} cp {q(st['container'] + ':' + st.get('rdb', '/data/dump.rdb'))} \"$T/rdb\" && "
                         f"gzip -c \"$T/rdb\" | bm_put \"$OUT\" \"$F.part\"; R=$?; rm -rf -- \"${{T:?}}\"; [ $R = 0 ]")
             lines += [
@@ -25734,7 +27165,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 f"    echo \"$(date): {_bash_dq(host)} is awake\"",
                 "else",
                 f"    echo \"$(date): waking {_bash_dq(host)} (Wake-on-LAN {_bash_dq(st['mac'])})\"",
-                "    python3 -c 'import socket,sys; m=bytes.fromhex(sys.argv[1].replace(\":\",\"\").replace(\"-\",\"\")); "
+                "    python3 -I -c 'import socket,sys; m=bytes.fromhex(sys.argv[1].replace(\":\",\"\").replace(\"-\",\"\")); "
                 "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
                 f"[s.sendto(b\"\\xff\"*6+m*16,(sys.argv[2],9)) for _ in range(3)]' {q(st['mac'])} {q(st.get('broadcast') or '255.255.255.255')}",
                 f"    for _i in $(seq 1 {max(1, wait // 5)}); do sleep 5; timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null && break; done",
@@ -25760,6 +27191,7 @@ VM_COMMIT_SH = r"""#!/usr/bin/env bash
 # the chain, into a shared base image if the VM's disk is built on one (linked clones, cloud images: every other VM
 # on that base would be damaged). Says what failed, and exits 1 then (the backup's log shows it).
 V="virsh -c $1"; vm=$2; rc=0
+L=$($V domblklist "$vm" --details) || { echo "$(date): WARNING: couldn't ask for $vm's disks — it may still run on its backup snapshot (*.bm-backup): see the Virtual machines page"; exit 1; }
 # (Type Device Target Source: the path is the rest of the line — it may have spaces)
 while read -r ty dev t ov; do
     [[ "$ty" == file && "$dev" == disk ]] || continue
@@ -25770,7 +27202,7 @@ while read -r ty dev t ov; do
         echo "$(date): WARNING: couldn't merge $vm's disk $t back ($out) — it keeps running on $ov. Run: virsh -c $1 blockcommit $vm $t --active --shallow --pivot"
         rc=1
     fi
-done < <($V domblklist "$vm" --details | tail -n +3)
+done < <(tail -n +3 <<< "$L")
 exit $rc
 """
 
@@ -25790,8 +27222,17 @@ def vm_step_bash(st: dict) -> list[str]:
               f"    echo \"    WARNING: {_bash_dq(vm)}'s definition not saved — it's on a backup snapshot (the last good copy is kept)\"",
               f"else bm_mkdir {q(out)} && {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
               f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\"; fi"]
-    L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
-          f'    echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"']
+    # (off, but still on the overlay of a backup that was cut off: its newest data is in that overlay, which the job leaves out)
+    # (no answer isn't "off": a running machine's disks were copied live, and the job said all was well)
+    L += [f"VMST=$({V} domstate {q(vm)} 2>&1)",
+          'if [[ "$VMST" == "shut off" || "$VMST" == crashed || "$VMST" == paused || "$VMST" == pmsuspended ]]; then',
+          f"    if {V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$'; then",
+          f'        echo "    FAILED: {_bash_dq(vm)} is off, but on the snapshot of a backup that was cut off: its newest data is in '
+          f'the *.bm-backup file. Start it, then merge it back: virsh -c {_bash_dq(uri)} blockcommit {_bash_dq(vm)} DISK --active '
+          '--shallow --pivot (the Virtual machines page shows its disks)"; FAIL=1',
+          f'    else echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"; fi',
+          'elif [[ "$VMST" != running ]]; then',
+          f'    echo "    FAILED: couldn\'t tell whether {_bash_dq(vm)} is running ($VMST) - its disks may be copied while they change"; FAIL=1']
     if mode == "pause":
         L += [f"elif {V} suspend {q(vm)} >/dev/null; then",
               f"    printf '%s\\n' {q('-c bash ' + V + ' resume ' + q(vm))} >> \"$RESUME\"; echo \"    paused\"",
@@ -25910,6 +27351,17 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
 CHECK_DEFAULT_SCHEDULE = "*-*-01 03:30:00"   # monthly, like Backrest's default
 
 
+KOPIA_FRESH_PY = ("import json,sys,os; c=json.load(open(sys.argv[1])); k=c.setdefault('caching',{}); "
+                  "k['cacheDirectory']=os.path.join(sys.argv[2],'cache'); json.dump(c,open(sys.argv[2]+'/c.config','w'))")
+
+
+def kopia_fresh_bash(config: str) -> str:
+    """Bash: $KF = a private folder with a copy of this Kopia connection that has an empty cache of its own (remove it
+    afterwards): what's read then really comes from the repository."""
+    return (f"KF=$(mktemp -d) && python3 -I -c {shlex.quote(KOPIA_FRESH_PY)} {shlex.quote(config)} \"$KF\" || "
+            f"{{ KF=${{KF:-$(mktemp -d)}}; cp -- {shlex.quote(config)} \"$KF/c.config\"; }}")
+
+
 def check_unit_base(kind: str, job: dict) -> str:
     return f"backupmanager-check-{job_stem(kind, job)}"
 
@@ -25929,10 +27381,11 @@ def check_script(kind: str, job: dict, state: dict) -> str:
               "notify() { local TITLE=\"$1\" COLOR=15158332 DETAIL=\"$2\"; " +
               notify_hook_line(job_extras(state, job), checkin=False) + "; "
               "[ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
-              "  curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST "
-              "-K <(printf 'url = \"%s\"\\n' \"$WEBHOOK\") "
-              "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
-              ">/dev/null 2>&1; }"])
+              # (made by a JSON writer: the detail holds the log's last lines — put in by hand, its line breaks made the
+              # message invalid, and the alert of a damaged repository never arrived)
+              "  DISCORD_WEBHOOK=\"$WEBHOOK\" bm_discord_post \"$(python3 -I -c 'import json,sys; "
+              "print(json.dumps({\"embeds\": [{\"title\": sys.argv[1][:250], \"description\": sys.argv[2][-3500:], \"color\": 15158332}]}))' "
+              "\"$TITLE\" \"$DETAIL\")\"; }"])
     head = [
         "#!/usr/bin/env bash",
         f"# backupmanager: repository check for {kind} job '{job['name']}'",
@@ -25941,13 +27394,14 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
         *alert,
+        rclone_pass_bash(root),      # (an encrypted rclone setup: without it, a check waited at a password question)
         "FAILED=(); BUSY=()",
         # (a backup or prune using the repository holds a lock: waited for, up to 30 minutes — restic 0.16+)
         "RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 30m)",
         # (a check that failed only because the repository was in use: "busy", never "PROBLEMS FOUND")
         # (only this repository's lines — L0 is where they start — and only the final give-up messages: restic says
         # "waiting for the lock" before it goes on to check, and borg uses the same words for a full or read-only disk)
-        "bm_locked() { sleep 1; tail -n +$((L0 + 1)) \"$LOG\" | grep -qE 'unable to create lock in backend|"
+        "bm_locked() { sleep 1; tail -n +$((L0 + 1)) \"$LOG\" | grep -qE 'repository is already locked|"
         "already locked, timeout expired|Failed to create/acquire the lock .*\\(timeout\\)'; }",
         f"echo \"=== $(date) — checking {kind} job '{job['name']}' ===\"",
     ]
@@ -26010,8 +27464,11 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         elif kind == "kopia":
             # (assignments in front of the command: the password never becomes a command-line argument)
             # (Kopia can end "fine" when it found errors (kopia #3605): its own words count too)
-            cmd = (f"KO=$(KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
-                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct} 2>&1); KR=$?; "
+            # (with a cache of its own, empty: Kopia kept what it had read before, so a repository whose every file was damaged
+            # afterwards still passed)
+            cmd = (kopia_fresh_bash(str(kopia_config_path(job, repo))) +
+                   f"; KO=$(KOPIA_CONFIG_PATH=\"$KF/c.config\" KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
+                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct} 2>&1); KR=$?; rm -rf -- \"${{KF:?}}\"; "
                    "printf '%s\\n' \"$KO\"; [ $KR -eq 0 ] && ! printf '%s\\n' \"$KO\" | "
                    "grep -qiE '^ERROR|found [1-9][0-9]* errors'")
         else:  # tar: unpack the newest archive into a temporary folder and count what's in it
@@ -26023,6 +27480,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             inner = (f'N=$(REPO_INDEX={idx} {sq} --list | grep -E "[.]tar" | sort | tail -n 1); '
                      f'[ -n "$N" ] || {{ echo "no archives"; exit 1; }}; '
                      f'echo "reading $N whole to test it…"; C=$(REPO_INDEX={idx} {sq} --test "$N") && '
+                     f'[ "${{C:-0}}" -gt 0 ] 2>/dev/null || {{ echo "!!! the newest archive ($N) is EMPTY: nothing is backed up in it"; exit 1; }}; '
                      f'echo "ok: $C entries readable"')
             cmd = f"bash -c {q(inner)}"   # (built in steps: Python before 3.12 allows no backslash inside {…})
         body += [cmd,
@@ -26030,7 +27488,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                  f"BUSY+=({q(show)}); else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; FAILED+=({q(show)}); fi"]
     tail = ["echo",
             "if [ ${#FAILED[@]} -gt 0 ]; then",
-            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}: the check stopped or found problems. If its server or drive was off, that is why - the last lines: $(tail -n 4 \"$LOG\" 2>/dev/null | cut -c1-500)\"",
+            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(uname -n)\" \"${{FAILED[*]}}: the check stopped or found problems. If its server or drive was off, that is why - the last lines: $(tail -n 4 \"$LOG\" 2>/dev/null | cut -c1-500)\"",
             "  echo \"=== RESULT: problems in ${FAILED[*]} ===\"; exit 1",
             "fi",
             "if [ ${#BUSY[@]} -gt 0 ]; then",
@@ -26063,7 +27521,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
             return False, err, script
         svc = f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n" \
               f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart=/bin/bash {script}\n"
-        tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n" \
+        tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(c.get('schedule') or CHECK_DEFAULT_SCHEDULE)}\n" \
               "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
         _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
         if c.get("enabled"):
@@ -26084,7 +27542,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
         f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n")
     timer = SYSTEMD_USER_DIR / f"{base}.timer"
     if c.get("enabled"):
-        timer.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n"
+        timer.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(c.get('schedule') or CHECK_DEFAULT_SCHEDULE)}\n"
                          "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n")
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")
@@ -26124,7 +27582,13 @@ NOTIFY_SECRETS = CONFIG_DIR / "notify-secrets.json"
 NOTIFY_DEFAULTS = {"desktop": False, "ntfy_url": "", "gotify_url": "", "email_to": "", "email_from": "", "smtp_host": "",
                    "smtp_port": 587, "smtp_user": "", "smtp_security": "starttls", "on_success": False,
                    "digest": True, "digest_day": "Mon", "stale_alerts": True, "stale_days": 2,
-                   "discord_levels": ["error", "warning", "success"], "anomaly_alerts": True, "anomaly_factor": 5}
+                   "discord_levels": ["error", "warning", "success"], "anomaly_alerts": True, "anomaly_factor": 5,
+                   # (the owner, 2026-12-15 — the safe choice first, the others behind ⚙️ Advanced…)
+                   "warn_repeat": "daily", "off_overdue": True, "space_repeat": "worse"}
+WARN_REPEATS = [("Once a day while it lasts (recommended)", "daily"), ("At every run", "always"),
+                ("Once, until it's gone and comes back", "once")]
+SPACE_REPEATS = [("When it gets worse, and once a week (recommended)", "worse"), ("Every day", "daily")]
+WARN_REPEAT_FILE = CONFIG_DIR / "warn-repeat"     # read by the scripts at run time; absent = once a day
 COLOR_OK = 3066993
 DISCORD_LEVELS_FILE = CONFIG_DIR / "discord-levels"   # read by the backup scripts at run time; absent = send all
 DISCORD_LEVELS = ("error", "warning", "success")
@@ -26138,6 +27602,11 @@ def discord_levels_bash(color_var: str) -> str:
             f'    if [ -f {f} ] && [ "${{BM_FORCE:-}}" != 1 ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
 
 
+def write_warn_repeat(how: str) -> None:
+    WARN_REPEAT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    WARN_REPEAT_FILE.write_text((how if how in ("daily", "always", "once") else "daily") + "\n")
+
+
 def write_discord_levels(levels: list[str]) -> None:
     DISCORD_LEVELS_FILE.parent.mkdir(parents=True, exist_ok=True)
     DISCORD_LEVELS_FILE.write_text(" ".join(levels) + "\n")
@@ -26146,7 +27615,7 @@ def write_discord_levels(levels: list[str]) -> None:
 
 BM_TAG_FN = r"""bm_tag() {   # adds which system sent the alert (Discord sender name + header line)
     command -v python3 >/dev/null 2>&1 || { printf '%s' "$1"; return; }
-    python3 -c 'import json,sys
+    python3 -I -c 'import json,sys
 try:
     p = json.loads(sys.argv[1])
 except Exception:
@@ -26175,28 +27644,36 @@ print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev
 }
 # (waking from sleep, the first alert goes out before the network is back: tried for about two minutes)
 bm_discord_post() {   # bm_discord_post PAYLOAD — to $DISCORD_WEBHOOK; with BM_ATTACH set (a report): the file attached
-    local P A T="" N
+    local P A T="" N CODE=""
     P=$(bm_tag "$1")
     A="${BM_ATTACH:-}"
     if [[ -n "$A" && -f "$A" && ! -L "$A" ]]; then
         N=$(basename -- "$A"); N=$(printf '%s' "$N" | tr -c 'A-Za-z0-9._-' '_')   # (no newline turned into _)
         if (( $(stat -c %s -- "$A" 2>/dev/null || echo 0) > 7000000 )); then   # (Discord's limit: ~8 MB a file)
             T=$(mktemp) || T=""
-            [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(hostname)" "$A"; } > "$T" && A="$T"
+            [[ -n "$T" ]] && { head -c 7000000 -- "$A"; printf '\n\n... cut here: too big for the alert. The whole list is on %s in %s\n' "$(uname -n)" "$A"; } > "$T" && A="$T"
         fi
-        curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
-            -F "files[0]=@$A;type=text/plain;filename=$N" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") <<<"$P" >/dev/null 2>&1
-        local DR=$?
+        CODE=$(curl -s -o /dev/null -w '%{http_code}' --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 60 -X POST -F "payload_json=<-" \
+            -F "files[0]=@$A;type=text/plain;filename=$N" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") <<<"$P" 2>/dev/null)
         [[ -n "$T" ]] && rm -f -- "$T"
-        return $DR
+        bm_discord_took "$CODE"
+        return
     fi
-    curl -s --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$P" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK") 2>/dev/null)   # (the address: not on curl's command line)
+    bm_discord_took "$CODE"
+}
+bm_discord_took() {   # bm_discord_took HTTP-CODE → 0 when Discord took it. A deleted webhook answers too: that counted as delivered
+    [[ "$1" == 2* ]] && return 0
+    local F="${XDG_CONFIG_HOME:-$HOME/.config}/backupmanager/alert-errors.log"
+    [[ -d "${F%/*}" ]] && printf '%s\t%s: discord: %s\n' "$(date +%s)" "${BM_SOURCE:-alert}" \
+        "$([[ "$1" == 000 || -z "$1" ]] && echo "can't reach Discord" || echo "Discord answered HTTP $1$([[ "$1" == 404 || "$1" == 401 ]] && echo " (the webhook was deleted?)")")" >> "$F" 2>/dev/null
+    return 1
 }"""
 
 
 def bm_tag_bash(source: str, detail: str) -> str:
     """The lines a generated script needs so its alerts carry their source."""
-    return (f'BM_SOURCE="{_bash_dq(source)}"\nBM_DETAIL="{_bash_dq(detail)} on $(hostname)"\n' + BM_TAG_FN + "\n")
+    return (f'BM_SOURCE="{_bash_dq(source)}"\nBM_DETAIL="{_bash_dq(detail)} on $(uname -n)"\n' + BM_TAG_FN + "\n")
 
 
 def save_notify_secrets(d: dict) -> None:
@@ -26269,8 +27746,13 @@ def checkin_cfg() -> dict:
 
 
 def checkin_slug(*parts: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "-", " ".join(p for p in parts if p).lower()).strip("-")
-    return s[:90] or "backupmanager"
+    text = " ".join(p for p in parts if p)
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:90]
+    # (letters that don't fit in an address — "Фото", "Музыка" — all came out the same: one's success hid the other's
+    # failure. Only such names get a mark of their own: every other address stays as it is)
+    if re.search(r"[^\x00-\x7f]", text):
+        s = (s[:80] + "-" + hashlib.md5(text.encode("utf-8", "replace")).hexdigest()[:6]).strip("-")
+    return s or "backupmanager"
 
 
 def checkin_script(c: dict) -> str:
@@ -26281,9 +27763,11 @@ def checkin_script(c: dict) -> str:
 MODE="$1"; SRC="$2"; NAME="$3"
 HOST=$(hostname -s 2>/dev/null || hostname)
 slug() {{ printf '%s' "$*" | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-90; }}
+mark() {{ LC_ALL=C grep -q '[^ -~]' <<< "$1" || {{ slug "$1"; return; }}      # (letters an address can't hold: a mark of its own)
+    local s; s="$(slug "$1" | cut -c1-80)-$(printf '%s' "$1" | md5sum | cut -c1-6)"; printf '%s' "${{s#-}}"; }}
 KIND={q(c['kind'])}; BASE={q(c['base'].rstrip('/'))}; KEY={q(c['key'])}
 URL_OK={q(c['url_ok'])}; URL_FAIL={q(c['url_fail'])}
-S=$(slug "$HOST $SRC $NAME")
+S=$(mark "$HOST $SRC${{NAME:+ $NAME}}")
 case "$KIND" in
   hc)  U="$BASE/$KEY/$S"; case "$MODE" in fail) U="$U/fail" ;; start) U="$U/start" ;; esac; U="$U?create=1" ;;
   url) [ "$MODE" = start ] && exit 0
@@ -26340,19 +27824,24 @@ def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's na
     """Bash for your scripts that report results themselves (syncs): ckin ok|fail. (Root's jobs check in through
     the 📮 outbox.)"""
     return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( "{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
-            f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
+            f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 200>&- ); return 0; }}   # bm-checkin (waited for: systemd ends what a timer leaves running)')
 
 
 ALERT_REPEATS = [("Once, then \"still failing\" every hour (recommended)", "hourly"),     # (label, value)
                  ("Once — then quiet until it works again", "once"), ("Every time it fails", "always")]
 
 
-def alert_gate_bash(key: str, policy: str = "hourly") -> str:
+def alert_gate_bash(key: str, policy: str = "hourly", root: bool = False) -> str:
     """Bash: bm_gate TITLE COLOR → 0 = send it (BM_GATE_TITLE set), 1 = not this time. The same failure alerts
     once, then (hourly) "still failing ×N" once an hour or (once) not again — and when it works again, one
     "✅ Recovered" (sent even where success messages are off: BM_FORCE). A sync to an offline NAS used to alert
     every few minutes — and Discord then blocks the channel, so other jobs' alerts were lost too."""
     pol = policy if policy in ("hourly", "once", "always") else "hourly"
+    # (root: nothing in your home folder is read or run. It passes every warning on; the 📮 outbox's delivery, which runs as you,
+    # applies your "once a day" and does the check-in)
+    how = "HOW=always" if root else f'HOW=$(cat -- "{_bash_dq(str(WARN_REPEAT_FILE))}" 2>/dev/null)'
+    ck = _bash_dq(str(CHECKIN_BIN))
+    ckin = ":" if root else (f'[[ -x "{ck}" ]] && "{ck}" ok "${{BM_SOURCE:-}}" "${{BM_DETAIL% on *}}" >/dev/null 2>&1 200>&-')
     return f"""BM_GATE_KEY={shlex.quote(re.sub(r"[^A-Za-z0-9_.-]", "_", key))}
 BM_GATE_POLICY={pol}
 bm_gate() {{   # bm_gate TITLE COLOR
@@ -26364,7 +27853,28 @@ bm_gate() {{   # bm_gate TITLE COLOR
     (( L > $(date +%s) )) && L=0   # (written while the clock was ahead: never "too soon" for hours)
     mkdir -p "$D" 2>/dev/null
     BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
-    BM_GATE_FILE="$F"; BM_GATE_PREV="$S $L $N"
+    BM_GATE_FILE="$F"; BM_GATE_PREV="$S $L $N"; BM_GATE_WARN=""
+    # (a warning that keeps coming back — old snapshots that can't go, a file nobody may read: once a day, or as you set it
+    # under Notifications › Advanced. Each kind on its own; gone with the next run that has none)
+    if [[ "$2" == 3066993 ]]; then rm -f -- "$D/warn-$BM_GATE_KEY-"* 2>/dev/null
+    elif [[ "$2" != 15158332 && "$1" != "✅"* ]] && [[ "$S" != fail || -z "${{BM_GATE_DONE:-}}" ]]; then
+        local W WL=0 HOW
+        # (what it's about counts too, not only its title: every warning of a run has the same one, and one unreadable file hid
+        # "the folders are EMPTY". Many files gone is never held back)
+        W="$D/warn-$BM_GATE_KEY-$(printf '%s %s' "$(printf '%s' "$1" | sed 's/[0-9][0-9]*/N/g')" "$(printf '%s' "${{DETAIL:-}}" | grep -oiE '{WARN_KINDS}' | tr '[:upper:]' '[:lower:]' | sort -u | tr '\n' ' ')$(printf '%s' "${{DETAIL:-}}" | grep -v '📄' | {{ if grep -qiE '{WARN_PLACES}' <<<"$1"; then cat; else grep -iE '{WARN_PLACES}'; fi; }} | grep -oE '(/|[A-Za-z0-9_.-]+:)[^ ,;)]+' | sed 's/[0-9][0-9]*/N/g; s/[:.]*$//' | sort -u | tr '\n' ' ')" | md5sum | cut -c1-12)"
+        {how}
+        [[ -f "$W" ]] && read -r WL < "$W"; [[ "$WL" =~ ^[0-9]+$ ]] && (( WL <= NOW )) || WL=0
+        if (( WL > 0 )) && [[ "$HOW" != always && "$1" != *gone* && "$1" != *EMPTY* ]] && {{ [[ "$HOW" == once ]] || (( NOW - WL < 82800 )); }}; then
+            # (not said again — but an outside monitor still hears that the run worked)
+            if [[ -n "${{BM_GATE_DONE:-}}" ]]; then
+                echo "ok $NOW 0" > "$F" 2>/dev/null
+                {ckin}
+            fi
+            return 1
+        fi
+        echo "$NOW" > "$W" 2>/dev/null; BM_GATE_WARN="$W"
+    elif [[ "$1" == "✅"* ]]; then BM_FORCE=1
+    fi
     # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
     # next failure, or turn the next success into "Recovered")
     if [[ -n "${{BM_GATE_DONE:-}}" ]]; then   # (a run that completed — with warnings: it worked, for this rule)
@@ -26390,8 +27900,11 @@ bm_gate() {{   # bm_gate TITLE COLOR
 }}
 bm_gate_sent() {{   # bm_gate_sent DISCORD — 0: Discord got it · 1: it didn't · none: no webhook. An alert that reached NOBODY
     # isn't counted: the next failure alerts as the first one, and "Recovered" is still said when it works again
+    BM_GOT=1
     [[ "${{BM_AR:-}}" == 0 || "$1" == 0 || -z "${{BM_GATE_PREV:-}}" ]] && return 0
     [[ "$1" == none && "${{BM_AR:-}}" != 4 ]] && return 0     # (nothing set up to send to)
+    BM_GOT=0
+    [[ -n "${{BM_GATE_WARN:-}}" ]] && {{ rm -f -- "$BM_GATE_WARN"; return 0; }}      # (a warning nobody got: said at the next run)
     echo "$BM_GATE_PREV" > "$BM_GATE_FILE" 2>/dev/null
     return 0
 }}"""
@@ -26441,8 +27954,10 @@ def job_log_files(kind: str, job: dict, limit: int = 40) -> list[Path]:
     """The job's run logs, newest first."""
     log_dir, slug = _job_logs(kind, job)
     try:
+        # (one dated in the future — the clock was ahead — was "the newest run" until that day, and hid every failure since)
+        late = time.time() + 86400
         return sorted((p for p in Path(log_dir).glob(f"{slug}-*.log") if job_log_name_ok(slug, p.name)),
-                      key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+                      key=lambda p: (p.stat().st_mtime <= late, p.stat().st_mtime), reverse=True)[:limit]
     except OSError:
         return []
 
@@ -26450,8 +27965,10 @@ def job_log_files(kind: str, job: dict, limit: int = 40) -> list[Path]:
 def backup_log_verdict(tail: str) -> bool | None:
     """From the end of a run's log: True = it worked, False = it failed, None = can't tell (still running,
     killed, or an old log format)."""
-    ok = ("Completed " in tail and " backup " in tail) or "=== done" in tail
-    bad = "finished with errors" in tail or "backup failed" in tail or "!!!" in tail
+    # (by the script's own lines — never a file name a tool mentions: "holiday!!!.jpg", unreadable, made a good run a failure)
+    mine = [ln for ln in tail.splitlines() if ln and not re.match(r"\s|/|error: |tar: |rsync: |E |\"", ln)]
+    ok = any(("Completed " in ln and " backup " in ln) or "=== done" in ln for ln in mine)
+    bad = any("finished with errors" in ln or "backup failed" in ln or ln.startswith("!!!") for ln in mine)
     return True if ok and not bad else (False if bad else None)
 
 
@@ -26510,9 +28027,36 @@ def skipped_reports_remove(key: str) -> None:
             f.unlink()
 
 
+def _skipped_file(kind: str, job: dict) -> Path:
+    return (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)) / f".{job['name']}.skipped-folders"
+
+
+def skipped_folders(kind: str, job: dict) -> list[str]:
+    """The job's folders its last run skipped (written by its script: see SOURCES_BASH)."""
+    try:
+        return [x for x in _skipped_file(kind, job).read_text(errors="surrogateescape").splitlines() if x]
+    except OSError:
+        return []
+
+
+def skipped_folder_done(kind: str, job: dict, path: str) -> None:
+    """You decided about a skipped folder: it's no longer "had files at an earlier run", nor on the list."""
+    f = _skipped_file(kind, job)
+    for p in {path, path.rstrip("/"), path.rstrip("/") + "/"}:
+        h = hashlib.md5(p.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+        with contextlib.suppress(OSError):
+            f.with_name(f".{job['name']}.had-files.{h}").unlink(missing_ok=True)
+    left = [x for x in skipped_folders(kind, job) if x != path]
+    with contextlib.suppress(OSError):
+        if left:
+            f.write_text("\n".join(left) + "\n", errors="surrogateescape")
+        else:
+            f.unlink(missing_ok=True)
+
+
 def last_backup_results(kind: str, job: dict) -> dict:
     """Newest run's result and the time of the newest successful run, read from the job's logs."""
-    logs = job_log_files(kind, job)
+    logs = job_log_files(kind, job, limit=2000)      # (it stops at the newest good one; 40 failures in a row read as "never worked")
     res = {"last_time": None, "last_ok": None, "last_success": None, "needs_repair": False, "warned": False}
     for i, lp in enumerate(logs):
         try:
@@ -26572,7 +28116,7 @@ def script_running_since(path: str) -> float | None:
     """When the running job script at this path started (by its timer, by hand, as root), or None when it isn't."""
     want = path.encode()
     for d in Path("/proc").iterdir():
-        if d.name.isdigit():
+        if d.name.isdecimal():
             with contextlib.suppress(OSError):
                 if want in (d / "cmdline").read_bytes().split(b"\0")[:4]:
                     return d.stat().st_mtime
@@ -26585,12 +28129,16 @@ def sync_overdue(state: dict) -> list[str]:
     without anyone being told.) Paused and manual ones never."""
     out, now = [], time.time()
     slack = max(0, int(notify_cfg(state).get("stale_days", 2)) - 1)
+    mute = not notify_cfg(state).get("off_overdue", True)     # ("Off" means nothing at all, if you chose that)
     for j in state.get("syncs", []):
+        if mute and j.get("alert") == "off":
+            continue
         trig, name = j.get("trigger"), j.get("label") or j.get("id")
         if j.get("paused") or trig not in ("cron-user", "cron-root", "realtime"):
             continue
         script = sync_run_script(state, j)
-        if script_running_since(str(script)) is not None and trig != "realtime":
+        runs = script_running_since(str(script))
+        if runs is not None and now - runs < 7 * 86400 and trig != "realtime":    # (a week: past that it may hang)
             continue
         try:
             ts, st = (sync_run_dirs(j)["status"] / f"{j['id']}.last").read_text().strip().split("|")[:2]
@@ -26604,16 +28152,76 @@ def sync_overdue(state: dict) -> list[str]:
         gap = cron_max_gap_days(j.get("schedule") or "")
         if gap is None:
             continue
-        if word != "ok":      # (it ran, but did it sync? Its last good run counts — known since 2026.12.15.4)
+        if word != "ok":      # (it ran, but did it sync? Its last good run counts — none known: since its script was written)
+            last = None
             with contextlib.suppress(OSError, ValueError, KeyError):
                 last = float((sync_run_dirs(j)["status"] / f"{j['id']}.ok").read_text())
+        if last and last > now + 86400:      # (the clock was ahead)
+            last = None
         try:    # (never ran: counted from when its script was written)
             since = last if last else script.stat().st_mtime
         except OSError:
             since = 0
         if now - since > (max(gap, 1) + slack) * 86400:
             out.append(f"{name} (sync): " + (f"last {'good ' if word != 'ok' else ''}run {fmt_age((now - last) / 86400)}" + (
-                f", it ended with '{word}'" if word and word != "ok" else "") if last else "hasn't run yet"))
+                f", it ended with '{word}'" if word and word != "ok" else "") if last else f"no good run known, the last one ended with '{word}'" if word else "hasn't run yet")
+                + (f" — one is still going, since {fmt_age((now - runs) / 86400)}" if runs is not None else ""))
+    # config backups: the one thing a rebuild needs, and nothing looked whether it still ran
+    for j in state.get("cfgbak_jobs", []):
+        days = expected_interval_days(j.get("schedule") or "manual") if j.get("name") else None
+        if days is None or j.get("timer_enabled") is False:
+            continue
+        try:
+            last = float(read_cfgbak_status(j).get("last_ok") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        last = last if last < now + 86400 else 0.0
+        try:    # (no good run known: counted from when its timer was written)
+            since = max(last, (SYSTEMD_USER_DIR / f"{cfgbak_unit_base(j)}.service").stat().st_mtime)
+        except OSError:
+            since = last
+        if now - since > (max(days, 1) + slack) * 86400:
+            out.append(f"{j['name']} (config backup): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
+                                                           "no good run known"))
+    for j in state.get("pbs_jobs", []):
+        days = expected_interval_days(j.get("schedule") or "manual") if j.get("name") else None
+        if days is None:
+            continue
+        try:
+            last = float(pbs_ok_file(j).read_text())
+        except (OSError, ValueError):
+            last = 0.0
+        last = last if last < now + 86400 else 0.0
+        try:
+            since = max(last, (SCRIPTS_DIR / f"{pbs_unit_base(j)}.sh").stat().st_mtime)
+        except OSError:
+            since = last
+        if now - since > (max(days, 1) + slack) * 86400:
+            out.append(f"{j['name']} (Proxmox backup): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
+                                                            "no good run known"))
+    # checks and drills: what proves that a backup can be read. One that ended "in use, not checked" every time counts as not run
+    for kind, j in all_jobs(state):
+        for what, unit, word in (("check", check_unit_base, r"RESULT: (all repositories OK|problems)"),
+                                 ("drill", drill_unit_base, r"RESULT: \d+ identical")):
+            c = j.get(what) if kind in ("restic", "borg", "kopia", "tar", "backrest") else None
+            if not isinstance(c, dict) or not c.get("enabled") or (mute and j.get("alert") == "off"):
+                continue
+            days = expected_interval_days(c.get("schedule") or CHECK_DEFAULT_SCHEDULE)
+            base = unit(kind, j)
+            stem = f"{what}-{job_stem(kind, j)}"
+            folder = BR_LOG_DIR if kind == "backrest" else RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
+            last = 0.0
+            try:
+                for p in Path(folder).glob(f"{stem}-*.log"):
+                    m = p.stat().st_mtime
+                    if job_log_name_ok(stem, p.name) and last < m < now + 86400 and re.search(word, p.read_text(errors="replace")[-4000:]):
+                        last = m
+                since = max(last, ((Path("/etc/systemd/system") if kind == "backrest" else SYSTEMD_USER_DIR) / f"{base}.timer").stat().st_mtime)
+            except OSError:
+                since = last
+            if days and now - since > (days + 3 + slack) * 86400:
+                out.append(f"{j.get('plan_id') or j['name']} (its {'repository check' if what == 'check' else 'restore drill'}): " +
+                           (f"last finished {fmt_age((now - last) / 86400)}" if last else "never finished"))
     # replications and snapshot schedules: root leaves a note after each good run; kept when it's delivered
     for kind, j, base in [("replication", j, rep_unit_base(j)) for j in state.get("replications", []) if j.get("name")] + \
             [("snapshot", j, snapshot_unit_base(j)) for j in state.get("snapshot_jobs", []) if j.get("name")]:
@@ -26624,12 +28232,14 @@ def sync_overdue(state: dict) -> list[str]:
             last = float(root_ok_file(kind, j["name"]).read_text())
         except (OSError, ValueError):
             last = None
+        if last and last > now + 86400:
+            last = None
         script = (ROOT_LIB_DIR if kind == "replication" else _snapshot_lib_dir(base)) / f"{base}.sh"
         try:    # (no good run known: counted from when its script was written)
             since = max(last or 0, script.stat().st_mtime)
         except OSError:
             since = last or 0
-        if now - since > (max(days, 1) + slack) * 86400 and script_running_since(str(script)) is None:
+        if now - since > (max(days, 1) + slack) * 86400 and now - (script_running_since(str(script)) or 0) > 7 * 86400:
             what = "replication" if kind == "replication" else "snapshot schedule"
             out.append(f"{j['name']} ({what}): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
                                                     "no good run known"))
@@ -26759,7 +28369,7 @@ def outbox_units() -> tuple[str, str, str]:
            # (many notes within seconds: systemd would stop starting it, and the path unit with it, until a restart)
            "StartLimitIntervalSec=0\n\n"
            f"[Service]\nType=oneshot\nUser={os.getuid()}\nGroup={os.getgid()}\nEnvironment=HOME={home}\n"
-           f"ExecStart={system_python()} {ALERT_BIN} deliver-outbox\nTimeoutStartSec=300\n")
+           f"ExecStart={system_python()} {ALERT_BIN} deliver-outbox\nTimeoutStartSec=900\n")
     path = (f"[Unit]\nDescription=backupmanager: notes from root's jobs for {name}\n\n"
             f"[Path]\nPathChanged={outbox_dir()}\nUnit={OUTBOX_UNIT}-{os.getuid()}.service\n\n"
             "[Install]\nWantedBy=paths.target\n")
@@ -27113,7 +28723,9 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
             import smtplib
             from email.message import EmailMessage
             m = EmailMessage()
+            from email.utils import formatdate, make_msgid
             m["Subject"], m["To"] = tagged, cfg["email_to"]
+            m["Date"], m["Message-ID"] = formatdate(localtime=True), make_msgid(domain="backupmanager.invalid")   # (without: spam)
             m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
             m.set_content(f"From: {source} · {detail}\n\n{text}")
             if att:
@@ -27138,9 +28750,12 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                         raise RuntimeError("not sent: with Security 'None' your mail login would go unencrypted — "
                                            "choose STARTTLS or SSL (Notifications › Email)")
                     srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
-                srv.send_message(m)
+                refused = srv.send_message(m)
                 report["sent"] += 1
-                srv.quit()
+                if refused:
+                    errors.append("email: refused for " + ", ".join(refused))
+                with contextlib.suppress(Exception):      # (it has the mail: a server that just hangs up is no failure — it was sent 4 times)
+                    srv.quit()
             finally:
                 srv.close()
         except Exception as e:
@@ -27207,7 +28822,7 @@ def _session_bus_from_procs() -> str:
     readable)."""
     uid = os.getuid()
     try:
-        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+        pids = [p for p in os.listdir("/proc") if p.isdecimal()]
     except OSError:
         return ""
     for pid in sorted(pids, key=int, reverse=True):   # (the newest first: an old tmux / ssh may hold a dead one)
@@ -27281,6 +28896,48 @@ def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | N
     return "@@T@@"
 
 
+WARN_KINDS = ("empty|hold no files|be read|read error|retention|not thinned|thinned|clock|later than now|skipped|switched off|prune|"
+              "pre-backup|snapshot|marker|copy|locked|space|full")     # (the scripts' rule and the outbox's: one list)
+
+
+WARN_PLACES = "skipped|marker|missing drive|not there"      # (these are about a place: another drive that's away is other news)
+
+
+def _warn_gate(key: str, title: str, how: str, commit: bool = True, detail: str = "") -> bool:
+    """A root job's warning that keeps coming back (the scripts' own rule: alert_gate_bash): may it go out now?"""
+    d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "alert-gate"
+    import hashlib
+    if "gone" in title or "EMPTY" in title:
+        return True
+    kinds = " ".join(sorted({x.lower() for x in re.findall(WARN_KINDS, detail, re.I)}))
+    # (only from the lines that are about a place — never the report's own path, ".../skipped/...", or an unreadable file named beside it)
+    about = "\n".join(ln for ln in detail.split("\n") if "📄" not in ln and (re.search(WARN_PLACES, title, re.I) or
+                                                                             re.search(WARN_PLACES, ln, re.I)))
+    kinds += " " + " ".join(sorted({re.sub(r"[:.]*$", "", re.sub(r"[0-9]+", "N", x)) for x in
+                                    re.findall(r"(?:/|[A-Za-z0-9_.-]+:)[^ ,;)\n]+", about)}))
+    f = d / (re.sub(r"[^A-Za-z0-9_.-]", "_", "root-warn-" + key) + "-" +
+             hashlib.md5((re.sub(r"[0-9]+", "N", title) + " " + kinds).encode("utf-8", "replace")).hexdigest()[:12])
+    try:
+        last = int(f.read_text())
+    except (OSError, ValueError):
+        last = 0
+    now = int(time.time())
+    if 0 < last <= now and how != "always" and (how == "once" or now - last < 82800):
+        return False
+    if commit:
+        with contextlib.suppress(OSError):
+            d.mkdir(parents=True, exist_ok=True)
+            f.write_text(str(now))
+    return True
+
+
+def _warn_over(key: str) -> None:
+    d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "alert-gate"
+    for f in d.glob(re.sub(r"[^A-Za-z0-9_.-]", "_", "root-warn-" + key) + "-*") if d.is_dir() else []:
+        with contextlib.suppress(OSError):
+            f.unlink()
+
+
 def root_ok_file(kind: str, name: str) -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "root-ok"
     return base / re.sub(r"[^A-Za-z0-9_.-]", "_", f"{kind}-{name}")
@@ -27319,6 +28976,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
             note = {**note, "title": title, "color": COLOR_OK, "detail": "It ran fine again after failing."}
         else:
             _alert_gate(gkey, policy, True)
+    if note.get("checkin") in ("ok", "fine") and not re.search(r"warning|⚠", title):
+        _warn_over(gkey)
     if title and re.search(r"(finished|completed) with warnings", title, re.I):
         _alert_gate(gkey, policy, True)   # (it worked: the failure before it is over — the next one alerts again)
     if not title or (job or {}).get("alert") == "off":
@@ -27331,8 +28990,16 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
     # repeats (the same rule as your own jobs' scripts): a failure alerts once, then hourly "still failing" (or not
     # again, or every time — the job's setting); when it works again, one "✅ Recovered"
     # (a sync's script applied the rule already; a warning goes as it is)
-    ruled = str(note.get("kind")) != "sync" and color in (COLOR_OK, 15158332) and only is None
+    # (disk health remembers by itself what it said: a new problem within the hour of another message was dropped for good)
+    ruled = str(note.get("kind")) not in ("sync", "disk-health") and color in (COLOR_OK, 15158332) and only is None
     gate = _alert_gate(gkey, policy, ok, commit=False) if ruled else "@@T@@"
+    # (root's syncs too: their script leaves the "once a day" to this side)
+    warns = str(note.get("kind")) not in ("disk-health", "firewall") and color not in (COLOR_OK, 15158332) and only is None \
+        and not str(title).startswith("✅")
+    said = str(title)
+    how = str(notify_cfg(state).get("warn_repeat") or "daily")
+    if warns and not _warn_gate(gkey, said, how, commit=False, detail=str(note.get("detail") or "")):
+        return True
     if gate is None:
         _alert_gate(gkey, policy, ok)        # (counted as a repeat that wasn't sent)
         return True
@@ -27357,6 +29024,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
         left.extend(sorted({e.split(":", 1)[0] for e in errors} - {"desktop"}))
     if ruled and (rep.get("sent") or not errors):
         _alert_gate(gkey, policy, ok)        # (it went out: now it counts)
+    if warns and (rep.get("sent") or not errors):
+        _warn_gate(gkey, said, how, detail=str(note.get("detail") or ""))
     return bool(rep.get("sent")) or not errors
 
 
@@ -27376,10 +29045,13 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return 0   # another delivery is running: it picks these up too
-        try:
-            raw = json.loads(OUTBOX_SEEN.read_text())
-        except (OSError, ValueError):
-            raw = {}
+        raw = {}
+        spare = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "backupmanager-outbox-seen.json"
+        for f in sorted((OUTBOX_SEEN, spare), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+            with contextlib.suppress(OSError, ValueError):      # (the newest one that can be read)
+                raw = json.loads(f.read_text())
+                break
+        raw = raw if isinstance(raw, dict) else {}
         if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
             raw = {"done": raw, "ck": dict(raw)}
         done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
@@ -27388,14 +29060,22 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
         part = dict(raw.get("part") or {})   # note → the services it hasn't reached yet (others got it)
         started = time.monotonic()
 
-        def save() -> None:   # after every note: a delivery stopped half-way never sends what it already sent
-            try:
-                fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
-                with os.fdopen(fd, "w") as fh:
-                    json.dump({"done": done, "ck": ck, "part": part, "first": first}, fh)
-                os.replace(tmp, OUTBOX_SEEN)
-            except OSError:
-                pass
+        def save() -> bool:   # after every note: a delivery stopped half-way never sends what it already sent
+            for where in (OUTBOX_SEEN, spare):      # (your disk is full: in memory, till you log out — every alert was sent again
+                tmp = ""                            # every 15 minutes)
+                try:
+                    fd, tmp = tempfile.mkstemp(dir=str(where.parent), prefix=".outbox-seen-")
+                    with os.fdopen(fd, "w") as fh:
+                        json.dump({"done": done, "ck": ck, "part": part, "first": first}, fh)
+                    os.replace(tmp, where)
+                    if where == OUTBOX_SEEN:
+                        spare.unlink(missing_ok=True)
+                    return True
+                except OSError:
+                    if tmp:
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp)
+            return False
         n = 0
         tried: set[str] = set()
         for _round in range(5):   # (notes that arrive meanwhile are picked up; each one is tried once a run)
@@ -27412,7 +29092,7 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                     break   # (the uptime check's turn: the outbox service and its timer send the rest)
                 tried.add(f.name)
                 try:
-                    note = json.loads(f.read_text()[:20000])
+                    note = json.loads(f.read_text(errors="replace")[:400000])
                 except (OSError, ValueError):
                     done[f.name] = now   # unreadable or half-written by an older version: skipped
                     continue
@@ -27440,7 +29120,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                 if ok:
                     done[f.name] = now
                     n += 1
-                    save()
+                    if not save():      # (what was sent can't be remembered anywhere: no more now, rather than each one again and again)
+                        return n
                     continue
                 old = now - float(first.setdefault(f.name, now)) > OUTBOX_GIVE_UP
                 save()
@@ -27516,7 +29197,7 @@ def alert_main(argv: list) -> int:
         title, color, text, source, where = (list(argv[1:]) + [""] * 5)[:5]
         st = _alert_state()
         ok = color == str(COLOR_OK)
-        c = int(color) if color.isdigit() else 15158332
+        c = int(color) if color.isdecimal() else 15158332
         rep = {"sent": 0}
         if os.environ.get("BM_EXTRAS") != "0":
             hook = None
@@ -27526,17 +29207,21 @@ def alert_main(argv: list) -> int:
                     ["error", "warning", "success"] if lv is None else lv) else ""
             # (the network isn't back yet after a sleep, a server restarting: tried again for about two minutes —
             # only what it didn't reach)
-            only = None
+            only, got, left = None, 0, set()
             for wait in (15, 30, 60, None):
                 errs = send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
                                           is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
                                           detail=where, report=rep, webhook=hook, attach=os.environ.get("BM_ATTACH", ""),
                                           only=only)
-                only = {e.split(":", 1)[0] for e in errs} - {"desktop"}
+                got += rep.get("sent") or 0      # (each try counts its own: one service that's broken for good hid that the
+                # others had it all along — "once" was forgotten, and "Recovered" never said)
+                # (an answer that won't change in two minutes — a revoked token, a deleted address — isn't tried again)
+                only = {e.split(":", 1)[0] for e in errs if not re.search("HTTP (Error )?4(?!08|29)[0-9][0-9]", e)} - {"desktop"}
+                left = {e.split(":", 1)[0] for e in errs} - {"desktop"}
                 if not only or wait is None:
                     break
                 time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
-            rep["left"] = len(only)
+            rep["sent"], rep["left"] = got, len(left)
         if os.environ.get("BM_NOTIFY_STRICT") == "2":
             rc = 0 if rep["sent"] else 4 if rep.get("left") else 5
         else:
@@ -27686,6 +29371,20 @@ def _mount_of(path: str) -> tuple[str, str, str]:
     return best
 
 
+_DISKS_OF: dict[str, frozenset] = {}
+
+
+def disks_of(dev: str) -> frozenset:
+    """The real drives under a mounted device (a partition's disk, LVM's / RAID's members; a ZFS dataset: its pool)."""
+    if not dev.startswith("/dev/"):
+        return frozenset([dev.split("/")[0]]) if dev else frozenset()
+    if dev not in _DISKS_OF:
+        rc, out = _run_quiet(["lsblk", "-s", "-n", "-l", "-o", "NAME,TYPE", "--", dev], timeout=10)
+        _DISKS_OF[dev] = frozenset(f[0] for f in (ln.split() for ln in out.splitlines()) if len(f) == 2 and f[1] == "disk") \
+            if rc == 0 else frozenset()
+    return _DISKS_OF[dev]
+
+
 def copy_place(dest: str, source: str) -> str:
     """Where a backup copy lives, relative to its source: offsite · network · other-disk · same-disk."""
     d = (dest or "").strip()
@@ -27698,7 +29397,9 @@ def copy_place(dest: str, source: str) -> str:
     dst_dev, _m2, typ = _mount_of(d)
     if typ in NETWORK_FS:
         return "network"
-    return "other-disk" if dst_dev and dst_dev != src_dev else "same-disk"
+    if dst_dev and dst_dev != src_dev and not (disks_of(src_dev) & disks_of(dst_dev)):
+        return "other-disk"
+    return "same-disk"       # (also another partition of the same drive: it dies with it)
 
 
 def _log_time(kind: str, job: dict, prefix: str) -> float | None:
@@ -27732,6 +29433,10 @@ def cron_max_gap_days(expr: str) -> float | None:
     if mon != "*":
         return 366   # a month list like 1,7 can leave half a year between runs
     if dom != "*":
+        days = _cron_field_values(dom, 1, 31) if dow == "*" else None
+        if days:      # ("*/2" is every other day, not monthly: overdue was said after a month)
+            days = sorted(days)
+            return float(max([b - a for a, b in zip(days, days[1:])] + [days[0] + 31 - days[-1]]))
         return 31
     if dow != "*":
         return 7
@@ -27747,8 +29452,11 @@ def _sync_watcher_active(job: dict) -> bool:
 
 
 def _sync_last_ok(job: dict) -> float | None:
+    d = sync_run_dirs(job)["status"]
+    with contextlib.suppress(OSError, ValueError):      # (its last GOOD run: one "busy" since then read as "no recent copy")
+        return float((d / f"{job['id']}.ok").read_text().strip())
     try:
-        ts, st = (sync_run_dirs(job)["status"] / f"{job['id']}.last").read_text().strip().split("|")[:2]
+        ts, st = (d / f"{job['id']}.last").read_text().strip().split("|")[:2]
         return float(ts) if st == "ok" else None
     except (OSError, ValueError):
         return None
@@ -28168,6 +29876,7 @@ def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, 
 
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
+export LC_ALL=C   # (numbers as 1,234: other languages write 1.234, and a worn disk wasn't reported)
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
 {outbox_bash("disk-health", "", "Disk health")}
 STATE=/var/lib/backupmanager; mkdir -p "$STATE"
@@ -28251,7 +29960,7 @@ if command -v btrfs >/dev/null; then
     # (one per filesystem: by its UUID — or by its path, when findmnt has no UUID for it)
 fi
 SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
-[ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(hostname).") && SIG=test
+[ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(uname -n).") && SIG=test
 [ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
 # (healthy again after a problem: said once, so the repeat rule starts over — the next problem is reported)
 [ ${{#MSG[@]}} -eq 0 ] && {{ [ -f "$STATE/disk-health.sig" ] && bm_outbox "" "" "" ok; rm -f "$STATE/disk-health.sig"; exit 0; }}
@@ -28260,7 +29969,7 @@ TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
 # handed to your backupmanager (📮 outbox): it sends it on as you — Discord and the other services — and keeps
 # trying for two days if they can't be reached
-bm_outbox "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" && SENT=1
+bm_outbox "🩺 Disk health problem on $(uname -n)" 15158332 "$TEXT" && SENT=1
 # remembered once it's handed over (not handed over — no outbox yet: tried again tomorrow)
 # (a test never replaces what was last reported: a real problem isn't sent again because of it)
 if [ "$SENT" = 1 ]; then [ "$SIG" = test ] || echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
@@ -29111,13 +30820,18 @@ def schedule_words(sched: str) -> str:
                 "monthly": "every month (the 1st)", "minutely": "every minute"}[low]
 
     def hm(h: str, m: str) -> str:
-        return f"{int(h)}:{int(m):02d}" if h.isdigit() and m.isdigit() else ""
+        return f"{int(h)}:{int(m):02d}" if h.isdecimal() and m.isdecimal() else ""
     m = re.fullmatch(r"\*-\*-\* 0{0,2}/(\d+):(\d{2})(?::\d{2})?", s)            # (every N hours)
     if m and int(m.group(1)) > 0:
         return f"every {int(m.group(1))} hours"
     m = re.fullmatch(r"\*-\*-01/(\d+) (\d{1,2}):(\d{2})(?::\d{2})?", s)       # (every N days)
     if m and int(m.group(1)) > 0:
         return f"every {int(m.group(1))} days at {hm(m.group(2), m.group(3))}"
+    m = re.fullmatch(r"\*-\*-(01(?:,\d\d)+) (\d{1,2}):(\d{2})(?::\d{2})?", s)       # (the same, its days written out)
+    if m:
+        d = [int(x) for x in m.group(1).split(",")]
+        if len({b - a for a, b in zip(d, d[1:])}) == 1:
+            return f"every {d[1] - d[0]} days at {hm(m.group(2), m.group(3))}"
     m = re.fullmatch(r"(?:([A-Za-z]{3})(?:\.\.([A-Za-z]{3}))? )?\*-\*-(\*|\d{1,2}) (\d{1,2}|\*):(\d{2})(?::\d{2})?", s)
     if m:
         d1, d2, day, h, mi = m.groups()
@@ -29253,7 +30967,7 @@ def measure_repo_size(kind: str, job: dict, timeout: int = 1800) -> int | None:
             # prune give up waiting)
             out = subprocess.run(["restic", "--no-lock", "stats", "--mode", "raw-data", "--json"], capture_output=True,
                                  text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                                 env={**_measure_env(r), "RESTIC_REPOSITORY": r["repo"],
+                                 env={"RESTIC_REPOSITORY": r["repo"], **_measure_env(r),      # (a login file may name the address)
                                       "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
             return int(json.loads(out[out.index("{"):]).get("total_size"))
         if kind == "backrest":   # as root, with root's own copies and login file (nothing secret on the command line)
@@ -29657,6 +31371,8 @@ def anomaly_alerts(state: dict) -> int:
         if a["log"] in seen:
             continue
         seen.add(a["log"])
+        if (a.get("job") or {}).get("alert") == "off":
+            continue
         send_notifications(state, f"🧐 Unusual backup: {a['name']} on {socket.gethostname()}",
                            "\n".join("• " + w for w in a["why"]) + "\n\n" + ANOMALY_HINT, source="Unusual-backup check")
         n += 1
@@ -29735,7 +31451,9 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
     pws = {}
     if include_pw:
         for _what, where, secret in password_sheet(state):
-            pws[where.split(" → ", 1)[-1]] = secret
+            # (the repository's own password — a rest-server's login is another row, and took its place)
+            if "repository" in _what:
+                pws[where.split(" → ", 1)[-1]] = secret
     rtypes = {x["name"].rstrip(":"): x["type"] for x in get_rclone_remotes_detailed()}
     parts = []
     for kind, j in picks:
@@ -29847,7 +31565,8 @@ def run_cli(args: list[str]) -> int:
     if cmd == "doctor":
         rows = doctor_checks(state)
         if js:
-            print(json.dumps(rows, indent=1, default=str))
+            print(json.dumps([{**{k: v for k, v in r.items() if k != "ref"},       # (the whole job: its logins and cloud keys)
+                               "ref": (r.get("ref") or {}).get("name") or (r.get("ref") or {}).get("id") or ""} for r in rows], indent=1, default=str))
         else:
             for r in rows:
                 print(f"{r['sev']} {r['job']}: {r['problem']}  → {r['fix']}")
@@ -30404,6 +32123,81 @@ def send_overdue(state: dict, title: str, text: str) -> None:
         time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
 
 
+SPACE_SAID = CONFIG_DIR / "space-said.json"
+
+
+def space_to_say(state: dict, kind: str, now_levels: dict[str, int]) -> set[str]:
+    """Which places to warn about now: {place: level, lower = worse}. A disk that's nearly full was said every day, for ever:
+    now when it gets worse, and once a week (or every day: Notifications › Advanced). Remembered by space_said()."""
+    if notify_cfg(state).get("space_repeat") == "daily":
+        return set(now_levels)
+    try:
+        was = json.loads(SPACE_SAID.read_text()).get(kind) or {}
+    except (OSError, ValueError, AttributeError):
+        was = {}
+    out = set()
+    for place, lvl in now_levels.items():
+        w = was.get(place) if isinstance(was, dict) else None
+        if not (isinstance(w, list) and len(w) == 2 and all(isinstance(x, (int, float)) for x in w)) or lvl < w[0] or \
+                not 0 <= time.time() - w[1] < 6.9 * 86400:
+            out.add(place)
+    return out
+
+
+def space_said(kind: str, now_levels: dict[str, int], told: set[str]) -> None:
+    try:
+        d = json.loads(SPACE_SAID.read_text())
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    was = d.get(kind) if isinstance(d.get(kind), dict) else {}
+    # (a place that's fine again is forgotten: the next time counts as new)
+    d[kind] = {p: [lvl, time.time()] if p in told else was.get(p, [lvl, 0]) for p, lvl in now_levels.items()}
+    with contextlib.suppress(OSError):
+        SPACE_SAID.write_text(json.dumps(d))
+
+
+REPORTS_SENT = CONFIG_DIR / "reports-sent.json"
+
+
+def _report_day(kind: str, cfg: dict, now: float | None = None) -> str:
+    """The last day this report was due, as YYYY-MM-DD."""
+    t = time.localtime(now)
+    if kind == "monthly":
+        return time.strftime("%Y-%m-01", t)
+    names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    want = names.index(cfg.get("digest_day")) if cfg.get("digest_day") in names else 0
+    day = datetime(t.tm_year, t.tm_mon, t.tm_mday) - timedelta(days=(t.tm_wday - want) % 7)
+    return day.strftime("%Y-%m-%d")
+
+
+def _reports_sent() -> dict:
+    try:
+        d = json.loads(REPORTS_SENT.read_text())
+    except (OSError, ValueError):
+        d = None
+    return d if isinstance(d, dict) else {}
+
+
+def report_due(kind: str, cfg: dict) -> bool:
+    due, last = _report_day(kind, cfg), str(_reports_sent().get(kind) or "")
+    today = time.strftime("%Y-%m-%d")
+    last = "" if last > today else last      # (noted while the clock was ahead)
+    if not last:       # (never noted yet: not one out of the blue right after an update — but counted from today, or a computer that's
+        with contextlib.suppress(OSError):      # always off on that day never got one)
+            REPORTS_SENT.write_text(json.dumps({**_reports_sent(), kind: "0000-00-00" if today == due else today}))
+        return today == due
+    return last < due
+
+
+def report_sent(kind: str, rep: dict) -> None:
+    if not rep.get("sent"):
+        return         # (nobody got it: tomorrow's check tries again)
+    d = {**_reports_sent(), kind: time.strftime("%Y-%m-%d")}
+    with contextlib.suppress(OSError):
+        REPORTS_SENT.write_text(json.dumps(d))
+
+
 def run_health_alerts() -> int:
     state = load_state()
     write_prom_metrics(state)
@@ -30413,7 +32207,7 @@ def run_health_alerts() -> int:
     if cfg.get("stale_alerts"):
         lines = [f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule {r['schedule']}" + (
             f" — still running, started {fmt_age((time.time() - r['running']) / 86400)}" if r.get("running") else "")
-            for r in rows if r["stale"]]
+            for r in rows if r["stale"] and (cfg.get("off_overdue", True) or (r.get("job") or {}).get("alert") != "off")]
         try:
             lines += sync_overdue(state)
         except Exception as e:  # noqa: BLE001
@@ -30426,33 +32220,50 @@ def run_health_alerts() -> int:
         try:
             soon = [r for r in disk_forecast(state, remote=True, growing_only=True)
                     if r["days"] is not None and r["days"] < 21]
-            if soon:
-                send_notifications(state, f"💾 A backup destination fills up soon on {host}", forecast_text(soon),
-                                   source="Space forecast")
+            lv = {str(r.get("dest") or r.get("path") or r.get("name") or r): sum(r["days"] >= x for x in (3, 7, 14)) for r in soon}
+            say = space_to_say(state, "soon", lv)
+            if say:
+                rep: dict = {}
+                err = send_notifications(state, f"💾 A backup destination fills up soon on {host}", forecast_text(soon),
+                                         source="Space forecast", report=rep)
+                if rep.get("sent") or not err:
+                    space_said("soon", lv, set(lv))
+            else:
+                space_said("soon", lv, set())
         except Exception as e:  # noqa: BLE001
             print(f"space forecast: {e}", file=sys.stderr)
         try:
             low = sync_dests_low_on_space(state)
-            if low:
-                send_notifications(state, f"💾 A place your syncs use is almost full on {host}",
+            lv = {d: sum(f / max(t, 1) >= x for x in (0.01, 0.02, 0.05)) for d, f, t in low}
+            say = space_to_say(state, "low", lv)
+            if not say:
+                space_said("low", lv, set())
+            rep = {}
+            if say:
+                err = send_notifications(state, f"💾 A place your syncs use is almost full on {host}",
                                    "\n".join(f"⚠️ {d}: {human_size(f)} free of {human_size(t)} — syncs there will fail "
                                              "once it's full. Free some space, or skip / move big folders."
-                                             for d, f, t in low), source="Space check")
+                                             for d, f, t in low), source="Space check", report=rep)
+                if rep.get("sent") or not err:
+                    space_said("low", lv, set(lv))
         except Exception as e:  # noqa: BLE001
             print(f"sync space check: {e}", file=sys.stderr)
     anomaly_alerts(state)
-    if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
+    # (the day it's due, or the first day after it that this computer is on: switched off on Mondays, it never came)
+    if cfg.get("digest") and report_due("digest", cfg):
         text, nbad = everything_report(state)
         with contextlib.suppress(Exception):
             late = sync_overdue(state)
             if late:
                 text, nbad = text + "\n\nSyncs that didn't run in time:\n" + "\n".join(f"⚠️ {x}" for x in late), nbad + len(late)
         send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
-                           text, ok=not nbad, source="Weekly summary")
-    if cfg.get("monthly") and time.strftime("%d") == "01":
+                           text, ok=not nbad, source="Weekly summary", report=(rw := {}))
+        report_sent("digest", rw)
+    if cfg.get("monthly") and report_due("monthly", cfg):
         text, nbad = monthly_report(state)
         send_notifications(state, f"🗓 Monthly backup report — {host}, {time.strftime('%B %Y')}" +
-                           (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Monthly report")
+                           (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Monthly report", report=(rm := {}))
+        report_sent("monthly", rm)
     # 📏 last: the alerts above never wait for it (it can take a while), and it writes only its own file —
     # never the settings you may be changing in the app meanwhile
     try:
@@ -30518,6 +32329,7 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
     if lim.get("battery"):
         lines += ["    BAT=0; AC=0",
                   "    for d in /sys/class/power_supply/*; do",
+                  "        [[ \"$(cat \"$d/scope\" 2>/dev/null)\" == Device ]] && continue   # (a mouse's or headset's battery)",
                   "        [[ \"$(cat \"$d/type\" 2>/dev/null)\" == Battery ]] && BAT=1",
                   "        [[ \"$(cat \"$d/type\" 2>/dev/null)\" =~ ^(Mains|USB)$ && \"$(cat \"$d/online\" 2>/dev/null)\" == 1 ]] && AC=1",
                   "    done",
@@ -30569,7 +32381,9 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
 
 # the restic() wrapper's test: before each destination's backup — and its 'restic copy' (a destination that gets
 # copies of the first one's snapshots) — remove stale locks, once per repository
-RESTIC_UNLOCK_IF = ('    if [[ ( "$1" == backup || "$1" == copy ) && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; '
+RESTIC_UNLOCK_IF = ('    local _a _w=""; for _a in "$@"; do [[ "$_a" == backup || "$_a" == copy ]] && { _w=1; break; }; done   '
+                    '# (options may come first)\n'
+                    '    if [[ -n "$_w" && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; '
                     'then   # always unlock')
 def install_limits(kind: str, job: dict) -> tuple[bool, str]:
     lim = job.get("limits") or {}
@@ -30714,7 +32528,7 @@ for line in open("/proc/stat"):
 me = os.getuid()
 others = False                                         # a restic running anywhere here (containers too)
 for d in os.listdir("/proc"):
-    if d.isdigit() and int(d) != os.getpid():
+    if d.isdecimal() and int(d) != os.getpid():
         try:
             if open("/proc/%s/comm" % d).read().strip() != "restic":
                 continue
@@ -30742,7 +32556,7 @@ def restic_locks_left_bash(restic_cmd: str = "restic") -> str:
             "command -v python3 >/dev/null 2>&1 || exit 1; for id in $ids; do j=$(" + restic_cmd +
             " --no-lock cat lock \"$id\" 2>/dev/null) || exit 1; "
             # (read first: a restic still writing into the pipe would count as "a restic is running")
-            "printf '%s' \"$j\" | python3 -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) + " || exit 1; done; "
+            "printf '%s' \"$j\" | python3 -I -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) + " || exit 1; done; "
             # (once more right before the unlock: a lock taken meanwhile — another run starting — means no unlock)
             "[ \"$(" + restic_cmd + " --no-lock list locks 2>/dev/null)\" = \"$ids\" ] )")
 
@@ -30781,7 +32595,7 @@ def borg_lock_ours_bash(repo_expr: str = '"$BORG_REPO"') -> str:
     used). Only readable for a repository in a folder here; borg itself already clears its own stale locks (same
     computer), so a lock from anywhere else — another computer sharing the repository, a server — is never broken."""
     # (borg names a lock's owner BORG_HOST_ID, else "<full host name>@<node number>" — compared whole)
-    return ("python3 -c 'import json,os,sys,socket,uuid\n"
+    return ("python3 -I -c 'import json,os,sys,socket,uuid\n"
             "d=json.load(open(sys.argv[1]+\"/lock.roster\"))\n"
             "h={x[0] for v in d.values() for x in (v or [])}\n"
             "n=str(uuid.getnode())\n"
@@ -30898,7 +32712,9 @@ def _sha256_file(path: str, sudo: bool) -> str | None:
         return out.split()[0] if rc == 0 and out.split() else None
     try:
         h = hashlib.sha256()
-        with open(path, "rb") as fh:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as fh:     # (a pipe in its place: never waited for)
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
@@ -30963,7 +32779,6 @@ def _drill_list(ctx: dict, log, waits: int = 30) -> tuple[list[dict] | None, str
 
 def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int]:
     """One destination: (identical, changed since the backup, failed). Can't list or find files = 1 failure."""
-    import random
     snaps, err = _drill_list(ctx, log)
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
@@ -30971,9 +32786,29 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
     snap = snaps[0]
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
     files: list[dict] = []
+    if ctx["kind"] == "kopia":      # (its cache holds what was read before: a drill must read the repository)
+        cfg = (ctx.get("envd") or {}).get("KOPIA_CONFIG_PATH")
+        if cfg and os.path.exists(cfg) and not ctx.get("fresh"):
+            with tempfile.TemporaryDirectory(prefix="bm-drill-kopia-") as kd:
+                with contextlib.suppress(OSError, ValueError):
+                    c = json.loads(Path(cfg).read_text())
+                    c.setdefault("caching", {})["cacheDirectory"] = os.path.join(kd, "cache")
+                    Path(kd, "c.config").write_text(json.dumps(c))
+                    ctx = {**ctx, "fresh": True, "envd": {**ctx["envd"], "KOPIA_CONFIG_PATH": os.path.join(kd, "c.config")}}
+                    return _drill_files(ctx, snap, n_files, max_mb, log)
+    return _drill_files(ctx, snap, n_files, max_mb, log)
+
+
+def _drill_files(ctx: dict, snap: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int]:
+    """Pick, restore and compare: (identical, changed since the backup, failed)."""
+    import random
+    files: list[dict] = []
     if ctx["kind"] == "restic":
         rc, out = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", snap["id"]), timeout=3600)
-        files = [n for n in restic_json_lines(out) if n.get("type") == "file" and 0 < int(n.get("size") or 0) <= max_mb * 2**20]
+        every = [n for n in restic_json_lines(out) if n.get("type") == "file" and int(n.get("size") or 0) > 0]
+        files = [n for n in every if int(n["size"]) <= max_mb * 2**20 and "\ufffd" not in n.get("path", "")]
+        if not files and every:      # (a folder of films: one that's bigger than the limit is better than a false alarm)
+            files = sorted(every, key=lambda n: int(n["size"]))[:1]
     else:
         roots = snap.get("paths") or ["/"]
         tries = 0
@@ -31038,7 +32873,8 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
                 log(f"  ✅ {p}")
             else:
                 try:
-                    mt = os.stat(live).st_mtime if not sudo else float(_run_quiet(["sudo", "-n", "stat", "-c", "%Y", live])[1] or 0)
+                    # (replaced by a sync or a copy that keeps the old date: its change time says so)
+                    mt = max(os.stat(live).st_mtime, os.stat(live).st_ctime) if not sudo else float(_run_quiet(["sudo", "-n", "stat", "-c", "%Y", live])[1] or 0)
                 except (OSError, ValueError):
                     mt = 0
                 if h_live is None or (snap_time and mt > snap_time - 60):
@@ -31140,8 +32976,11 @@ def one(d):
             n = json.loads(line) if line.strip().startswith("{") else {}
         except ValueError:
             continue
-        if n.get("type") == "file" and 0 < int(n.get("size") or 0) <= CFG["max_mb"] * 2 ** 20:
+        # (a name that isn't UTF-8 can't be asked for by name: not picked)
+        if n.get("type") == "file" and int(n.get("size") or 0) > 0 and not re.search("[\ufffd\udc80-\udcff]", n.get("path", "")):
             files.append(n)
+    small = [n for n in files if int(n.get("size") or 0) <= CFG["max_mb"] * 2 ** 20]
+    files = small or sorted(files, key=lambda n: int(n.get("size") or 0))[:1]      # (only big ones: the smallest of them)
     if not files:
         log("❌ No files to test in the newest backup.")
         return 0, 0, 1
@@ -31174,7 +33013,7 @@ def one(d):
                 log(f"  ✅ {p}")
                 continue
             try:
-                mt = os.stat(live).st_mtime
+                mt = max(os.stat(live).st_mtime, os.stat(live).st_ctime)      # (replaced by a sync with an older date: changed all the same)
             except OSError:
                 mt = 0
             if h_live is None or (snap_time and mt > snap_time - 60):
@@ -31293,7 +33132,7 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
         cmd = f"/bin/sh -c 'mkdir -p {log_dir} && {py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} {out}"
     svc = f"[Unit]\nDescription=backupmanager: restore drill ({job['name']})\nAfter=network-online.target\n\n" \
           f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={cmd}\n"
-    tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={d.get('schedule') or '*-*-15 04:10:00'}\n" \
+    tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(d.get('schedule') or '*-*-15 04:10:00')}\n" \
           "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
     if kind == "backrest":
         _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
@@ -31507,6 +33346,7 @@ def remove_job_side_files(kind: str, job: dict, files: list[Path] | None = None)
     root = kind == "backrest"
     if files is None:
         files, _u = job_side_paths(kind, job)
+    crumbs_forget(kind, job)
     for base in (check_unit_base(kind, job), drill_unit_base(kind, job)):
         if root:
             subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
@@ -31536,8 +33376,18 @@ CHECK_UNITS=@@UNITS@@
 DISK_PCT=@@DISK@@
 CHECK_ZFS=@@ZFS@@
 IGNORE_RE="@@IGNORE@@"
-HOST=$(hostname)
+HOST=$(uname -n)
 mkdir -p "$STATE_DIR"
+REAL_STATE="$STATE_DIR"
+if [[ "${1:-}" != "--dry-run" ]]; then
+    # (what was seen counts only once it was said: worked out on a copy, put in place when at least one service took it. A
+    # pool that broke while the internet was away was never reported)
+    STATE_DIR=$(mktemp -d "$REAL_STATE/.new-XXXXXX") || exit 1
+    trap 'rm -rf -- "$STATE_DIR"' EXIT
+    find "$REAL_STATE" -maxdepth 1 -type f -exec cp -a -- {} "$STATE_DIR"/ \; 2>/dev/null
+    find "$REAL_STATE" -maxdepth 1 -name '.new-*' -type d -mmin +120 -exec rm -rf -- {} + 2>/dev/null
+fi
+said() { find "$STATE_DIR" -maxdepth 1 -type f -exec cp -a -- {} "$REAL_STATE"/ \; ; [[ -e "$STATE_DIR/zfs.sig" ]] || rm -f "$REAL_STATE/zfs.sig"; }
 if [[ "${1:-}" == "--dry-run" ]]; then
     # a preview works on a copy of what's been seen: it must never use up what the timer will report
     PREVIEW=$(mktemp -d)
@@ -31579,12 +33429,13 @@ if [[ "$CHECK_UNITS" == 1 ]]; then
 fi
 
 if [[ "$DISK_PCT" -gt 0 ]]; then
-    FULL=$(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk -v t="$DISK_PCT" \
-        'NR>1 { gsub("%","",$5); if ($5+0 >= t) print $6 " is " $5 "% full" }')
+    # (its own columns: a share with a space in its name moved them; a share that's gone never holds this up)
+    FULL=$(timeout 60 df --output=pcent,target -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk -v t="$DISK_PCT" \
+        'NR>1 { p=$1; sub("%","",p); sub(/^ *[^ ]+ /,""); if (p+0 >= t) print $0 " is " p "% full" }')
     TODAY=$(date +%F)
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
-        KEY=$(echo "$line" | md5sum | cut -c1-12)
+        KEY=$(echo "${line% is *}" | md5sum | cut -c1-12)
         if [[ "$(cat "$STATE_DIR/disk-$KEY" 2>/dev/null)" != "$TODAY" ]]; then   # once a day per disk
             add "**Disk almost full:** $line"
             echo "$TODAY" > "$STATE_DIR/disk-$KEY"
@@ -31613,14 +33464,19 @@ if [[ "$1" == "--dry-run" ]]; then
     printf '%s\n' "${MSG[@]:-Nothing to report.}"
     exit 0
 fi
-[[ ${#MSG[@]} -eq 0 ]] && exit 0
+[[ ${#MSG[@]} -eq 0 ]] && { said; exit 0; }
+GOT=0
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
-    PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-    curl -fsS --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
+    PAYLOAD=$(python3 -I -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
+    curl -fsS --retry 7 --retry-max-time 240 --retry-all-errors --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null && GOT=1
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
 @@EXTRAS@@@@ALERT@@
+[[ "${BM_AR:-}" == 0 || ( -z "$WEBHOOK" && "${BM_AR:-}" == 5 ) ]] && GOT=1
+[[ "$1" == "--test" ]] && { (( GOT )); exit; }
+(( GOT )) && { said; exit 0; }
+echo "Nobody could be told (no service took it) - tried again at the next check"
 exit 0
 """
 
@@ -31794,7 +33650,7 @@ def alert_choice_label(state: dict, job: dict) -> str:
 def alert_options(state: dict) -> list[tuple[str, str]]:
     d = default_channel(state)
     return ([(f"Use the universal webhook ({repr(d) if d else 'none set up yet'})", ""),
-             ("🔕 Off — no alerts for this job at all (overrides the global settings)", "off")]
+             ("🔕 Off — no alerts for this job (only when it stops running at all: Notifications › Advanced)", "off")]
             + [(f"💬 Its own webhook: '{c}'", c) for c in discord_channels(state) if c != d])
 
 
@@ -31901,6 +33757,9 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
         n += ok
         if not ok:
             notes.append(f"⚠️ {_m}")
+    for j in state.get("pbs_jobs", []):   # (two that shared one name on the server: the later one gets its own)
+        if not j.get("backup_id") and (own := pbs_own_id(state["pbs_jobs"], j)):
+            j["backup_id"] = own
     for j in state.get("pbs_jobs", []):   # (never rewritten before: disks mounted inside their folders were skipped)
         ok, _m = each(f"Proxmox job {j.get('name')}", install_pbs_job, j)
         n += ok
@@ -32024,6 +33883,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     Files edited by hand are kept as a copy (or put back, if you chose to keep yours)."""
     # a source folder that's a link: its scripts now refuse it (a backup of a link holds no files) — the folder it
     # points to instead, said in the notes (before the scripts are written, so they're written with it)
+    take_in_settings(state)
     link_notes = []
     for j in state.get("restic_jobs", []) + state.get("backup_jobs", []):
         srcs = j.get("sources") or ([j["source"]] if j.get("source") else [])
@@ -32473,8 +34333,10 @@ class ActionMenuModal(ModalScreen[str | None]):
         longest = max([len(l) for l, _v in self.items] + [len(x) for x in self.title_text.splitlines()] + [24])
         with VerticalScroll(id="act-menu-box") as box:
             box.styles.width = min(longest + 12, 120)
+            box.styles.max_width = "100%"
             if self.open_at:
-                box.styles.margin = (self.open_at[1], 0, 0, self.open_at[0])
+                box.styles.margin = (self.open_at[1], 0, 0,      # (never past the right edge)
+                                     max(0, min(self.open_at[0], self.app.size.width - min(longest + 12, 120))))
             if self.title_text:
                 yield Label(self.title_text, classes="act-heading")
             for lbl, val in self.items:
@@ -32780,7 +34642,7 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
     out: list[dict] = []
     if kind == "restic":
         pat = pattern.strip() if any(ch in pattern for ch in "*?[") else f"*{pattern.strip()}*"
-        args = ["find", "--json", *ctx.get("filter", [])] + (["--ignore-case"] if icase else []) + [pat]
+        args = ["find", "--json", *ctx.get("filter", [])] + (["--ignore-case"] if icase else []) + ["--", pat]
         rc, txt = _run_quiet(restic_ctx_cmd(ctx, *args), timeout=3600)
         try:
             res = json.loads(txt[txt.index("["):]) if "[" in txt else []
@@ -32795,8 +34657,10 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
             for m in block.get("matches", []):
                 out.append({"snap": sn, "path": m.get("path", ""), "type": m.get("type", "file"),
                             "size": m.get("size") or 0, "mtime": str(m.get("mtime", ""))[:16].replace("T", " ")})
-                if len(out) >= limit:
-                    return out, ""
+        # (the newest versions first, then the limit: it kept the oldest ones and left the newest out, unsaid)
+        out.sort(key=lambda x: x["snap"].get("time", ""), reverse=True)
+        if len(out) > limit:
+            return out[:limit], ""
         return out, "" if rc == 0 or out else (txt.strip().splitlines() or [""])[-1][:200]
     ok = _find_match(pattern, icase)
     for sn in snaps[:max_snaps]:
@@ -32850,7 +34714,7 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
                 mps[ds] = mp.strip() if r2 == 0 else ""
             mp = mps[ds]
             if mp.startswith("/") and os.path.isdir(f"{mp}/.zfs/snapshot/{snapname}"):
-                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(created))) if created.isdigit() else ""
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(created))) if created.isdecimal() else ""
                 roots.append((f"{mp}/.zfs/snapshot/{snapname}", f"ZFS {name}", when, mp))
     for line in Path("/proc/mounts").read_text().splitlines() if os.path.exists("/proc/mounts") else []:
         f = line.split()
@@ -33219,6 +35083,7 @@ def rclone_conf_put(name: str, values: dict[str, tuple[str, bool]], rtype: str =
     lines = lines[:start + 1] + body + ([""] if end < len(lines) else []) + lines[end:]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        path = Path(os.path.realpath(path))      # (a linked one, dotfiles: the file it leads to, the link stays)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".rclone-conf-")
         with os.fdopen(fd, "w") as fh:
             fh.write("\n".join(lines).rstrip("\n") + "\n")
@@ -33352,7 +35217,7 @@ def repo_processes(repos: set[str]) -> list[dict]:
     out = []
     want = {_norm_repo(r) for r in repos}
     for d in Path("/proc").iterdir():
-        if not d.name.isdigit():
+        if not d.name.isdecimal():
             continue
         try:
             argv = (d / "cmdline").read_bytes().split(b"\0")
@@ -33438,7 +35303,8 @@ def stop_busy(state: dict, items: list[dict], hard: bool = False) -> None:
     for b in items:
         pid = b.get("pid")
         if not pid and b.get("task"):
-            pid = TaskProc(*b["task"][:1], b["task"][1].get("start")).pid
+            task = TaskProc(*b["task"][:1], b["task"][1].get("start"))
+            pid = task.pid if task.returncode is None else None
         if b.get("unit") and not pid:
             u = b["unit"]
             _run_quiet((["sudo", "-n", "systemctl"] if u.get("system") else ["systemctl", "--user"]) +
@@ -33544,6 +35410,43 @@ def stack_restore_folder_ok(path: str, stack_dir: str) -> bool:
     return not any(p == x or p.startswith(x + "/") for x in STACK_RESTORE_NEVER)
 
 
+def db_restore_script(st: dict, cli: list[str], dump: str, safety: bool, stop: list[str], fetched: bool) -> str:
+    """Load a dump into a database container: checked first, the database saved as it is now, its apps stopped meanwhile and
+    started again whatever happens. (Built here, where a test reads every form of it with bash: built in the page, one brace
+    too many made it a syntax error for a week — no dump could be restored.)"""
+    q = shlex.quote
+    c, cl = st["container"], " ".join(q(x) for x in cli)
+    folder = os.path.expanduser(st.get("folder") or "~")
+    # a dump cut short (the connection dropped) would drop the databases and then load only part of them
+    lines = ["set -o pipefail",
+             f"gzip -t {q(dump)} 2>/dev/null || {{ echo '!!! The dump is damaged or incomplete — nothing was changed.'; exit 1; }}"]
+    if safety:
+        user = st.get("user") or ("postgres" if st["type"] == "postgres" else "root")
+        if st["type"] == "postgres":
+            dump_cmd = f"{cl} exec {q(c)} pg_dumpall --clean --if-exists --username={q(user)}"
+        else:
+            # (as the step itself logs in: a database with only an app user refused root, and no dump could be restored with the safety copy)
+            who = ('MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --no-tablespaces --all-databases '
+                   '--single-transaction --routines --events -uroot') if user == "root" else (
+                'MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" exec "$D" --no-tablespaces --single-transaction --routines '
+                f'-u{shlex.quote(user)} --databases "${{MYSQL_DATABASE:-$MARIADB_DATABASE}}"')
+            dump_cmd = f"{cl} exec {q(c)} sh -c " + q('D=$(command -v mariadb-dump || command -v mysqldump); ' + who)
+        lines += [f"mkdir -p {q(folder)}", f"S={q(folder + '/' + dump_prefix(c) + '-before-restore-')}$(date +%Y-%m-%d_%H%M%S).sql.gz",
+                  'echo "Saving the current database to $S"',
+                  f'( umask 077; {dump_cmd} | gzip > "$S.part" ) && mv -- "$S.part" "$S" || {{ rm -f -- "$S.part"; echo "!!! The safety dump failed — stopping here."; exit 1; }}']
+    if stop:
+        names = " ".join(q(x) for x in stop)
+        # (started again also when this is stopped half-way: Ctrl-C, the terminal closed)
+        lines += [f"trap {q('echo Starting the app again; ' + cl + ' start ' + names)} EXIT", "trap 'exit 130' INT TERM HUP",
+                  f"echo {q('Stopping ' + ', '.join(stop))}",
+                  f"{cl} stop {names} || {{ echo '!!! The app could not be stopped — nothing was changed.'; exit 1; }}"]
+    lines += [f"echo {q('Loading the dump into ' + c + '…')}", db_load_bash(cli, c, st["type"], st.get("user") or "", dump) + " || RC=$?"]
+    if fetched:
+        lines.append(f"rm -f {q(dump)}")
+    lines.append('exit "${RC:-0}"')
+    return "\n".join(lines)
+
+
 def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: str) -> str:
     """Bash that loads a .sql.gz dump into a running database container. Postgres: the search_path fix first; it
     runs on past errors (a whole-server dump re-creates roles that exist — those are fine) but every OTHER error is
@@ -33600,7 +35503,14 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
         if rel is None:
             raise ValueError(f"{p} isn't in this backup — it holds {src}. Open that folder and restore from there.")
         dest = p if original else os.path.join(target, p.lstrip("/"))
-        flags = ["--no-overwrite-files"] if overwrite == "never" else []
+        if overwrite == "never":
+            # (Kopia stops at the first file that's there already: the missing ones after it never came back. It goes on with
+            # --ignore-errors — and then always ends "fine", so its own words decide: anything but "already exists" is a failure)
+            return ["bash", "-c", 'mkdir -p -- "$1" || exit 1; shift; O=$(mktemp) || exit 1; "$@" 2>&1 | tee "$O"; R=${PIPESTATUS[0]}; '
+                    'if grep -iE "error|fail|denied" "$O" | grep -v "^Restored " | grep -viq "already exist"; then R=1; fi; rm -f "$O"; exit $R', "bash",
+                    os.path.dirname(dest) or "/", "kopia", "snapshot", "restore", "--no-overwrite-files", "--ignore-errors",
+                    snap["root"] + rel, dest], env
+        flags: list[str] = []
         # (Kopia makes no folders for a single file: without them it failed, and every restore drill with it)
         return ["sh", "-c", 'mkdir -p -- "$1" && shift && exec "$@"', "sh", os.path.dirname(dest) or "/",
                 "kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
@@ -34003,7 +35913,7 @@ class SnapshotBrowserModal(ModalScreen[None]):
             if not v or not v["pat"].strip():
                 return
             self.status(f"🔎 Searching every snapshot for {v['pat'].strip()}…")
-            args = ["find", "--json", *self.ctx.get("filter", [])] + (["--ignore-case"] if v["icase"] else []) +                 [v["pat"].strip()]
+            args = ["find", "--json", *self.ctx.get("filter", [])] + (["--ignore-case"] if v["icase"] else []) + ["--", v["pat"].strip()]
 
             def work_() -> None:
                 rc, out = _run_quiet(restic_ctx_cmd(self.ctx, *args), timeout=3600)
@@ -34354,7 +36264,7 @@ class ResticSnapshotsModal(ModalScreen[None]):
         self.dismiss(None)
 
 
-class MountCrashDiagnosisModal(ModalScreen[None]):
+class MountCrashDiagnosisModal(EscModal):   # → None
     def __init__(self, diag: dict):
         super().__init__()
         self.diag = diag
@@ -34390,7 +36300,7 @@ class MountCrashDiagnosisModal(ModalScreen[None]):
         self.dismiss(None)
 
 
-class StaleMountsModal(ModalScreen[str | None]):
+class StaleMountsModal(EscModal):   # → str | None
     def __init__(self, report: dict):
         super().__init__()
         self.report = report
@@ -34569,7 +36479,7 @@ class DependencyModal(ModalScreen[list[list[str]] | None]):
             self.dismiss(None)
 
 
-class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
+class LostMarkersModal(EscModal):   # → list[tuple[str, bool]] | None
     """Lost / replaced .sync markers: what was recorded, what's there now, and an explicit choice."""
 
     def __init__(self, items: list[dict], overview: list[dict] | None = None, intro: str = "",
@@ -34657,7 +36567,7 @@ class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
         self.dismiss(chosen)
 
 
-class MountEditorModal(ModalScreen[dict | None]):
+class MountEditorModal(EscModal):   # → dict | None
     FIELD_IDS = {  # mount dict key -> Input id
         "cache_size": "m-cache", "cache_age": "m-cacheage", "dir_cache_time": "m-dircache",
         "poll_interval": "m-poll", "buffer_size": "m-buffer", "read_ahead": "m-readahead",
@@ -34888,9 +36798,12 @@ class MountEditorModal(ModalScreen[dict | None]):
 
         if event.button.id != "save":
             return
-        name = re.sub(r"[^A-Za-z0-9_-]+", "-", self.query_one("#m-name", Input).value.strip()).strip("-")
+        typed = self.query_one("#m-name", Input).value.strip()
+        name = re.sub(r"[^A-Za-z0-9_-]+", "-", typed).strip("-")
+        if self.existing and typed == self.existing.get("name"):
+            name = typed      # (as it is: "my.mount" became a second mount, "my-mount", on the same folder)
         remote_name = self._remote_value()
-        sub = self.query_one("#m-subpath", Input).value.strip().strip("/")
+        sub = remote_path(self.query_one("#m-subpath", Input).value)
         if is_rclone_remote(sub):  # a full remote:path was typed into the folder box
             remote_name, sub = split_remote_spec(sub)
         path = os.path.expanduser(self.query_one("#m-path", Input).value.strip())
@@ -34905,7 +36818,7 @@ class MountEditorModal(ModalScreen[dict | None]):
         vals["cache_size"] = vals["cache_size"] or "10G"
         vfs = self.query_one("#m-vfsmode", Select).value
         vals["vfs_cache_mode"] = "full" if sel_empty(vfs) else str(vfs)
-        if not vals["transfers"].isdigit():
+        if not vals["transfers"].isdecimal():
             self.app.notify("Parallel uploads must be a number.", severity="error")
             return
         preset_sel = self.query_one("#m-preset", Select).value
@@ -34932,7 +36845,7 @@ class MountEditorModal(ModalScreen[dict | None]):
         self.dismiss(result)
 
 
-class SyncAuditModal(ModalScreen[str | None]):
+class SyncAuditModal(EscModal):   # → str | None
     def __init__(self, state: dict):
         super().__init__()
         self.state = state
@@ -34992,7 +36905,7 @@ def restore_needs_agree(v: dict) -> bool:
         return bool(os.path.isdir(t) and os.listdir(t)) or (os.path.lexists(t) and not os.path.isdir(t))
     except OSError:
         return True
-class SyncJobModal(ModalScreen[dict | None]):
+class SyncJobModal(EscModal):   # → dict | None
     """Add / edit a sync job: pick local or an rclone remote for each side, then type the path in it."""
 
     TRIGGER_HINTS = {
@@ -35043,6 +36956,7 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def _side(self, key: str, title: str, loc: str) -> ComposeResult:
         kind, path = self._split(loc)
+        self.__dict__.setdefault("_kind_was", {})[key] = kind
         yield Label(f"[bold]{title}[/bold]")
         with Horizontal(classes="form-row"):
             yield Select(self._kind_options(kind), value=kind, allow_blank=False, id=f"s-{key}-kind",
@@ -35080,8 +36994,8 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield from self._side("dst", "Path 2 — to (destination)", dests[0] if dests else "")
             yield Label("Also send Path 1 to (optional, one-way/copy only — full locations, comma-separated):")
             # (separated by commas — or by ; when one of them has a comma in its name)
-            yield Input(value="; ".join(dests[1:]) + ";" if any("," in d for d in dests[1:]) else ", ".join(dests[1:]),
-                        id="s-extra",
+            self._extra_text = "; ".join(dests[1:]) + ";" if any("," in d for d in dests[1:]) else ", ".join(dests[1:])
+            yield Input(value=self._extra_text, id="s-extra",
                         placeholder="e.g. /mnt/usb/photos, me@nas:/backup/photos" if self.tool == "rsync"
                         else "e.g. gdrive:Backups/Photos, /mnt/usb/photos")
             yield Label("[bold]Skip these[/bold] — one per line: a name (node_modules), a path from the top of Path 1 "
@@ -35154,7 +37068,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Checkbox("Also send to email / ntfy / other services", value=af[1]["value"], id="s-alert-extras")
             yield Label(af[2]["label"])
             yield Select(af[2]["options"], value=af[2]["value"], allow_blank=False, id="s-alert-repeat")
-            yield Label("The ones set up on the Notifications page (not for 'as root' cron jobs).", classes="check-hint")
+            yield Label("The ones set up on the Notifications page.", classes="check-hint")
             yield Checkbox("Create the .sync safety markers now", value=True, id="s-marker")
             yield Label("Puts a .sync file in Path 1 and Path 2. A job only runs when BOTH sides have one — "
                         "this protects against syncing an unmounted drive or the wrong folder.", classes="check-hint")
@@ -35197,7 +37111,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             return os.path.expanduser(raw) if raw else ""
         if is_rclone_remote(raw):  # a full remote:path was pasted in
             return raw
-        return join_location(kind, raw.strip("/"))
+        return kind + remote_path(raw)
 
     def _app_state(self) -> dict:
         return getattr(self.app, "state", None) or {}
@@ -35268,7 +37182,11 @@ class SyncJobModal(ModalScreen[dict | None]):
         if sid in ("s-src-kind", "s-dst-kind"):
             key = sid.split("-")[1]
             inp = self.query_one(f"#s-{key}-path", Input)
-            if self._kind(key) != LOCAL_SOURCE and inp.value.startswith(("/", "~")):
+            # (only when YOU change it from this computer to a remote: the list also reports its first value as the form opens, and a
+            # server's /srv/photos was wiped then — saving would have synced with the whole remote)
+            kind, was = self._kind(key), self._kind_was.get(key)
+            self._kind_was[key] = kind
+            if was == LOCAL_SOURCE and kind != was and inp.value.startswith(("/", "~")):
                 inp.value = ""
             self._update_side_hint(key)
             self._update_trigger_ui()
@@ -35408,6 +37326,8 @@ class SyncJobModal(ModalScreen[dict | None]):
                 return
         ev = self.query_one("#s-extra", Input).value
         extra = [x.strip() for x in ev.split(";" if ";" in ev else ",") if x.strip()]
+        if self.existing and ev == self._extra_text:      # (not touched: as it is, also with a ; or , in a folder's name)
+            extra = list(sync_dests(self.existing))[1:]
         extra = [x if is_remote_location(x) else os.path.expanduser(x) for x in extra]
         if any(not is_remote_location(x) and not os.path.isabs(x) for x in extra):
             self.app.notify("Extra destinations must be full paths (/…), remote:path or user@host:/path.", severity="error")
@@ -35503,7 +37423,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "alert": str(self.query_one("#s-alert", Select).value),
             "alert_extras": self.query_one("#s-alert-extras", Checkbox).value,
             "alert_repeat": str(self.query_one("#s-alert-repeat", Select).value),
-            "source": src.rstrip("/") if src != "/" else src,
+            "source": src if src == "/" or src.endswith(":/") else src.rstrip("/"),      # (nas:/ is the server's top, nas: your home there)
             # (the list is what counts — '~/Photos, 2024' is one place; "dest" is the same joined, for showing)
             "dests": [dst] + extra,
             "dest": ",".join([dst] + extra),
@@ -35573,7 +37493,7 @@ def protect_override_split(existing: dict | None, risky_locs: list[str]) -> tupl
     return sorted(set(risky_locs) & approved), [x for x in risky_locs if x not in approved]
 
 
-class NetworkScanModal(ModalScreen[dict | None]):
+class NetworkScanModal(EscModal):   # → dict | None
     """Find SSH servers on the local network, or type a host; returns {"target", "port"}."""
 
     def __init__(self) -> None:
@@ -35789,7 +37709,7 @@ class NetworkScanModal(ModalScreen[dict | None]):
                           "count": len(targets)})
 
 
-class CopyModal(ModalScreen[dict | None]):
+class CopyModal(EscModal):   # → dict | None
     """Pick a source and a destination (local disk or any remote), each typed or browsed."""
 
     def __init__(self, remotes: list[dict], src: dict | None = None, dst: dict | None = None):
@@ -35814,6 +37734,7 @@ class CopyModal(ModalScreen[dict | None]):
                 cur = self.init[side]
                 kind = cur["kind"] if cur["kind"] in values else (LOCAL_SOURCE if side == "src" else
                                                                      (values[1] if len(values) > 1 else LOCAL_SOURCE))
+                self.__dict__.setdefault("_kind_was", {})[side] = kind
                 with Horizontal(classes="ns-row"):
                     yield Label(title, classes="ns-label")
                     yield Select(opts, value=kind, allow_blank=False, id=f"cp-{side}-kind")
@@ -35868,10 +37789,13 @@ class CopyModal(ModalScreen[dict | None]):
         kind = str(event.value)
         path_input = self.query_one(f"#cp-{side}-path", Input)
         path_input.placeholder = self._placeholder(kind)
-        if kind == LOCAL_SOURCE:
+        was, self._kind_was[side] = self._kind_was.get(side), kind
+        if kind == was:      # (its first value, reported as the form opens: what's typed stays)
+            pass
+        elif kind == LOCAL_SOURCE:
             if not path_input.value.startswith(("/", "~")):
                 path_input.value = str(HOME)
-        elif path_input.value.startswith(("/", "~")):
+        elif was == LOCAL_SOURCE and path_input.value.startswith(("/", "~")):
             path_input.value = ""
         self._update_preview()
 
@@ -35905,10 +37829,6 @@ class CopyModal(ModalScreen[dict | None]):
                 self.app.notify("From and To are the same place.", severity="error")
                 return
             save = self.query_one("#cp-save", Checkbox).value
-            if save and is_rclone_remote(src):
-                self.app.notify("Real-time mappings need a local source (changes are watched on this computer).",
-                                severity="error", timeout=8)
-                return
             if not is_rclone_remote(src) and not Path(src).exists():
                 self.app.notify(f"{src} doesn't exist.", severity="error")
                 return
@@ -35938,8 +37858,10 @@ class FolderBrowserModal(ModalScreen):
         self.dismiss(None)
 
     def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan",
-                 files: bool = False, browse_only: bool = False, show_files: bool = False, multi: bool = False):
-        """files: also list files, and picking returns a file (Enter on a folder opens it).
+                 files: bool = False, browse_only: bool = False, show_files: bool = False, multi: bool = False,
+                 rooted: bool = True):
+        """rooted: on a remote, a folder starting with / is the server's own /srv/…, not one in your home folder there (False:
+        where the place is always kept without it, like a config backup's). files: also list files, and picking returns a file (Enter on a folder opens it).
         browse_only: just look around (files and folders, with sizes) — nothing is picked.
         show_files: picks a folder, but lists the files in it too (dimmed, with sizes) — so you see what's there.
         multi: tick several folders (Space), even in different places — returns a list of them."""
@@ -35951,22 +37873,27 @@ class FolderBrowserModal(ModalScreen):
         self.source = source
         self.source_label = source_label
         self.local = source == LOCAL_SOURCE
-        self.current = (os.path.expanduser(start) if start else str(HOME)) if self.local else start.strip("/")
+        self.rooted = rooted
+        self.current = (os.path.expanduser(start) if start else str(HOME)) if self.local else self._far(start)
         self.folders: list[str] = []
         self.browse_only = browse_only
         self.files_mode = files or browse_only
         self.entries: list[tuple[str, bool, str]] = []    # (name, is a folder, size) in files mode
 
+    def _far(self, path: str) -> str:
+        return remote_path(path) if self.rooted else path.strip("/")
+
     def _shown(self, path: str) -> str:
         return path if self.local else source_location(self.source, path)
 
     def _child(self, name: str) -> str:
-        return os.path.join(self.current, name) if self.local else "/".join(p for p in (self.current, name) if p)
+        return os.path.join(self.current, name) if self.local else remote_child(self.current, name)
 
     def _parent_path(self) -> str:
         if self.local:
             return str(Path(self.current).parent)
-        return self.current.rpartition("/")[0]
+        up = self.current.rpartition("/")[0]
+        return up or ("/" if self.current.startswith("/") else "")
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
@@ -36008,7 +37935,7 @@ class FolderBrowserModal(ModalScreen):
 
     def _load(self, path: str) -> None:
         self.current = path
-        self.folders = []
+        self.folders, self.entries = [], []      # (while it lists, the old folder's names aren't there to pick)
         self.query_one("#fb-current", Label).update(f"Current folder: [bold]{self._shown(path)}[/bold]")
         self.query_one("#fb-status", Label).update("⏳ Listing folders…" + ("" if self.local else " (asking rclone)"))
         self.query_one("#fb-table", DataTable).clear()
@@ -36202,7 +38129,7 @@ class FolderBrowserModal(ModalScreen):
         else:
             if val.startswith(self.source):
                 val = val[len(self.source):]
-            self._load(val.strip("/"))
+            self._load(self._far(val))
         event.input.value = ""
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -36240,8 +38167,8 @@ def browse_on_remote(select_id: str):
 
         def chosen(path) -> None:
             if path is not None:
-                inp.value = path.strip("/")
-        modal.app.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip().strip("/"),
+                inp.value = path
+        modal.app.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip(),
                                                  title=f"☁️ Choose a folder on {remote.rstrip(':')}", show_files=True),
                               chosen)
     return browse
@@ -36263,8 +38190,7 @@ def browse_location(screen, inp, keep_name: bool = False) -> None:
         def chosen(path) -> None:
             if path is not None:
                 if name:                          # (a FILE box: the folder is browsed, the file name is kept)
-                    path = os.path.join(path, name) if src == LOCAL_SOURCE else "/".join(
-                        p for p in (path.strip("/"), name) if p)
+                    path = os.path.join(path, name) if src == LOCAL_SOURCE else remote_child(path, name)
                 inp.value = path if src == LOCAL_SOURCE else source_location(src, path)
         screen.app.push_screen(FolderBrowserModal(src, "This computer" if src == LOCAL_SOURCE else src, start,
                                                   title="📂 Choose a Folder", show_files=True), chosen)
@@ -36278,7 +38204,8 @@ def browse_location(screen, inp, keep_name: bool = False) -> None:
         return
     items = [("💻 This computer (a folder, a second disk, a USB drive)", lambda: on(LOCAL_SOURCE, local_start()))]
     for r in remotes:
-        start = (bare[len(r):].rsplit("/", 1)[0] if keep_name else bare[len(r):]).strip("/") if r == cur_remote else ""
+        far = remote_path(bare[len(r):]) if r == cur_remote else ""
+        start = ((far.rpartition("/")[0] or ("/" if far.startswith("/") else "")) if keep_name else far)
         items.append((f"☁️ {r.rstrip(':')}" + ("  (where it points now)" if r == cur_remote else ""),
                       lambda r=r, start=start: on(r, start)))
     if cur_remote:                       # (where it points now first)
@@ -36554,6 +38481,10 @@ class FormModal(ModalScreen[dict | None]):
         if bid != "form-ok":
             return
         values = self.collect()
+        err = password_file_problem(values["passfile"]) if isinstance(values.get("passfile"), str) else None
+        if err:
+            self.app.notify(err, severity="error", timeout=12)
+            return
         if self.validate:
             err = self.validate(values)
             if err:
@@ -36561,7 +38492,7 @@ class FormModal(ModalScreen[dict | None]):
                 return
         need = self.agree(values) if callable(self.agree) else self.agree
         if need:
-            notes = [re.sub(r"\[/?[a-z ]+\]", "", f["value"]) for f in self.fields if f["kind"] == "note"][:6]
+            notes = [bm_plain(f["value"]) for f in self.fields if f["kind"] == "note"][:6]
             body = "\n\n".join(n for n in notes if n.strip()) or self.title_text
             footer = self.agree_footer(values) if callable(self.agree_footer) else self.agree_footer
 
@@ -36584,6 +38515,11 @@ class FormModal(ModalScreen[dict | None]):
         self.call_after_refresh(self._remember_start)
 
     def _remember_start(self) -> None:
+        if self.confirm_variant == "warning" and all(f["kind"] in ("note", "text") for f in self.fields):
+            with contextlib.suppress(Exception):     # (a warning to read: Enter alone says no)
+                self.query_one("#form-cancel", Button).focus(scroll_visible=False)
+        with contextlib.suppress(Exception):         # (the button in focus scrolled a long question's first lines out of sight)
+            self.call_after_refresh(self.query_one("#modal-box-wide").scroll_home, animate=False)
         # (the first thing focused is never a tick box: Enter there would untick it instead of going on)
         if isinstance(self.focused, Checkbox):
             try:
@@ -36597,6 +38533,7 @@ class FormModal(ModalScreen[dict | None]):
             self._esc_armed = True
             self.app.notify("Press Esc again to close" + (" — this ends it." if self.esc_asks else
                                                           " without saving."), timeout=4)
+            self.set_timer(4, lambda: setattr(self, "_esc_armed", False))      # (asked again later, not only the first time)
             return
         self.dismiss(None)
 
@@ -36641,6 +38578,17 @@ def all_jobs(state: dict) -> list[tuple[str, dict]]:
             [("mount", m) for m in state.get("mounts", [])] +
             [("snapshot", j) for j in state.get("snapshot_jobs", [])] +
             [("cfgbak", j) for j in state.get("cfgbak_jobs", [])])
+
+
+def current_job(state: dict, kind: str, job: dict) -> dict | None:
+    """The job a window, a menu or an old list of findings means, as it is in the settings NOW (every edit puts a new object there, and it
+    may be removed). None: not there any more. What isn't a job of a list is given back as it is."""
+    key = "id" if kind == "sync" else "name"
+    if kind not in ("restic", "borg", "kopia", "tar", "backrest", "sync", "mount", "snapshot", "cfgbak") or not isinstance(job, dict) or \
+            not job.get(key):
+        return job
+    mine = [j for k, j in all_jobs(state) if k == kind and j.get(key) == job.get(key) and (kind != "snapshot" or j.get("fs") == job.get("fs"))]
+    return next((j for j in mine if j is job), mine[0] if mine else None)
 
 
 def taken_job_names(state: dict, but: dict | None = None) -> set[str]:
@@ -36828,9 +38776,14 @@ def artifacts_text(state: dict, kind: str, job: dict) -> str:
 
 def _gen_db() -> dict:
     try:
-        return json.loads(GENERATED_DB.read_text())
+        db = json.loads(GENERATED_DB.read_text())
     except (OSError, ValueError):
-        return {"hashes": {}, "pinned": {}}
+        db = None
+    db = db if isinstance(db, dict) else {}      # (a damaged one stopped every start)
+    for k in ("hashes", "pinned"):
+        if not isinstance(db.get(k), dict):
+            db[k] = {}
+    return db
 
 
 def _gen_save(db: dict) -> None:
@@ -37044,8 +38997,16 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     for t in targets:
         pf = t.get("password_file") or ""
         p = Path(os.path.expanduser(pf)) if pf else None
-        if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(old):
-            np = p.with_name(new + p.name[len(old):])
+        pre = f"{kind}-" if p and p.name.startswith(f"{kind}-{old}") else ""      # (Borg, Kopia, tar: "kopia-NAME.pass")
+        if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(pre + old):
+            rest = p.name[len(pre + old):]
+            np = p.with_name(pre + new + rest)
+            # (only its own: "web" took web3's file too, and one that another job was pointed at)
+            others = [r2 for k2, j2 in all_jobs(state) if j2 is not job and k2 in ("restic", "borg", "kopia", "tar")
+                      for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == str(p)]
+            if others or not re.match(r"(\.pass|--|-\d|-[a-z]+-)", rest):
+                notes.append(f"password file kept as it is: {p}" + (" (another job uses it too)" if others else ""))
+                continue
             if not np.exists():
                 # (copied, not moved: cut off before the settings were saved, they named a file that was gone — and
                 # saving the job again then made up a NEW password)
@@ -37073,7 +39034,7 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # rules THIS job added — without it the next run clears every ignore rule, yours too
     for p in list(Path(log_dir).glob(f".{old}.*")) if Path(log_dir).is_dir() else []:
         rest = p.name[len(old) + 2:]   # (only the records the scripts write — "web" never takes "web.x"'s)
-        if re.fullmatch(r"(files|copied|pruned|skips|(copied|pruned|kopia-ignores)\.[0-9a-f]{12})", rest):
+        if re.fullmatch(r"(files|copied|pruned|skips|skipped-folders|(copied|pruned|kopia-ignores|opened|had-files)\.[0-9a-f]{12})", rest):
             p.rename(p.with_name(f".{new}.{rest}"))
     kd = CONFIG_DIR / "kopia"
     for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:
@@ -37990,7 +39951,7 @@ class Redactor:
         # private keys: the whole block
         t = self._private_keys(t)
         # an address whose path IS the secret: ping / push / webhook URLs (hc-ping, ntfy topics, n8n, Gotify…)
-        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com)/)[^\s\"'<>]+",
+        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com|hooks\.zapier\.com)/)[^\s\"'<>]+",
                    r"\1<secret>", t)
         t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*ntfy[\w-]*(?:\.[\w-]+)+(?::\d+)?/)[^\s\"'<>]+", r"\1<secret>", t)
         # well-known token shapes (GitLab, GitHub, Slack, OpenAI-style keys)
@@ -38441,6 +40402,13 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "append_only", "env_file"):
         if k in r:
             new[k] = r[k]
+    # (a converted plan's destination has its own computer name and hourly rule: with the job's instead, its hourly copies were
+    # thinned away, or its old ones never. A copy holds the first destination's snapshots: under that one's name)
+    for k in ("host", "keep_hourly"):
+        if k in r:
+            new[k] = r[k]
+        elif r.get("mode") != "copy" and k == "host":
+            new.pop(k, None)
     # its own history: the tag its snapshots carry (not the job it was in), and what retention also covered
     # copies of the first destination's snapshots carry that one's tag; its own backups its own (or the job's name)
     new["tag"] = job_tag(job) if r.get("mode") == "copy" else (r.get("tag") or job["name"])
@@ -38566,6 +40534,8 @@ def sync_merge_candidates(state: dict) -> list[dict]:
                 continue
             if {_norm_loc(d) for d in sync_dests(a)} & {_norm_loc(d) for d in sync_dests(b)}:
                 continue
+            if (a.get("trigger") == "cron-root") != (b.get("trigger") == "cron-root"):
+                continue        # (one runs as root, the other as you: they can't read and write the same)
             if a.get("paused") or b.get("paused"):
                 continue        # (a paused one's destination would start running — or the other's would stop)
             if sorted(skip_patterns(a)) != sorted(skip_patterns(b)):
@@ -38579,10 +40549,42 @@ def sync_name(j: dict) -> str:
     return j.get("label") or j["id"]
 
 
+def sync_merge_notes(a: dict, b: dict) -> list[str]:
+    """What merging b into a does with the settings in which they differ (said before it's done)."""
+    out = []
+    if sync_keep_days(a) != sync_keep_days(b):
+        out.append(f"Deleted and replaced files are kept {max(sync_keep_days(a), sync_keep_days(b))} days at every destination (the longer of the two).")
+    la, lb = (SYNC_MAX_DELETE_DEFAULT if x.get("max_delete") in (None, "") else int(x["max_delete"]) for x in (a, b))
+    if la != lb:
+        out.append(f"It stops before deleting more than {min(x for x in (la, lb) if x)} files (the stricter of the two).")
+    if a.get("change_hold_pct") != b.get("change_hold_pct"):
+        out.append("It holds back when many files changed as the stricter of the two did.")
+    if (a.get("bwlimit") or 0) != (b.get("bwlimit") or 0):
+        out.append(f"The speed limit of '{sync_name(a)}' counts for both ({a.get('bwlimit') or 'none'}).")
+    for k, what in (("alert", "Its alerts go where"), ("snap_view", "It reads from a snapshot or not as")):
+        if a.get(k) != b.get(k):
+            out.append(f"{what} '{sync_name(a)}' says.")
+    return out
+
+
 def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
+    # (the careful settings of both: the other's kept files went after the shorter time — or at once, with keeping off)
+    days = max(sync_keep_days(a), sync_keep_days(b))
+    if days != sync_keep_days(a):
+        a["keep_deleted_days"] = days
+    la, lb = (SYNC_MAX_DELETE_DEFAULT if x.get("max_delete") in (None, "") else int(x["max_delete"]) for x in (a, b))
+    if la != lb:
+        a["max_delete"] = min(x for x in (la, lb) if x)      # (0 = no limit)
+    ha, hb = a.get("change_hold_pct"), b.get("change_hold_pct")
+    if ha != hb:
+        both = [int(x) for x in (ha, hb) if x not in (None, "") and int(x)]
+        if both and not (len(both) == 1 and None in (ha, hb)):
+            a["change_hold_pct"] = min(both)
+        elif ha not in (None, "") and not int(ha):      # (off here, the app's default there)
+            a.pop("change_hold_pct", None)
     set_sync_dests(a, sync_dests(a) + [d for d in sync_dests(b) if d not in sync_dests(a)])
     if trigger_from is b:
-        for k in ("trigger", "schedule", "settle_seconds", "max_wait_seconds"):
+        for k in ("trigger", "schedule", "settle_seconds", "max_wait_seconds", "scheduler"):
             if k in b:
                 a[k] = b[k]
     have = {_step_key(x) for x in a.get("pre_steps") or []}
@@ -38597,6 +40599,8 @@ def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
 def _sched_runs_per_week(schedule: str) -> float:
     """Roughly how often a systemd calendar schedule runs (for picking 'the most frequent')."""
     sc = (schedule or "daily").strip()
+    if sc.lower() == "manual":      # (it never runs by itself: counted as once a week, it won over monthly, and nothing ran any more)
+        return 0.0
     if shutil.which("systemd-analyze"):
         rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", sc], timeout=15)
         if rc == 0:
@@ -38626,10 +40630,10 @@ def _calendar_runs_per_week(sc: str) -> float:
                 tot += n
             elif "/" in part:
                 st = part.split("/")[1]
-                tot += n / max(1, int(st)) if st.isdigit() else 1
+                tot += n / max(1, int(st)) if st.isdecimal() else 1
             elif ".." in part:
                 lo, hi = part.split("..")[:2]
-                tot += (int(hi) - int(lo) + 1) if lo.isdigit() and hi.isdigit() else 1
+                tot += (int(hi) - int(lo) + 1) if lo.isdecimal() and hi.isdecimal() else 1
             else:
                 tot += 1
         return tot
@@ -38678,6 +40682,19 @@ def merge_groups(state: dict) -> list[dict]:
     return out
 
 
+def sync_most_often(jobs: list[dict]) -> dict:
+    """The sync that runs by itself most: real-time, then the shortest wait between its runs, then by hand."""
+    def rank(j: dict) -> tuple:
+        tr = str(j.get("trigger") or "manual")
+        if tr == "realtime":
+            return 2, 0.0
+        if tr.startswith("cron"):
+            sc = j.get("schedule") or "0 * * * *"      # (daily and every 15 minutes have the same longest gap in days)
+            return 1, len(_cron_runs(sc)), -(cron_max_gap_days(sc) or 9999)
+        return 0, 0.0
+    return max(jobs, key=rank)
+
+
 def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, list[dict], str, list[str]]:
     """(the job that stays, the ones folded into it, the schedule, notes) for one group."""
     jobs = g["jobs"]
@@ -38685,7 +40702,13 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
     others = [j for j in jobs if j is not keep]
     notes: list[str] = []
     if g["kind"] == "sync":
-        return keep, others, "", notes
+        best = sync_most_often(jobs)
+        notes.append(f"runs: {SYNC_TRIGGER_SHORT.get(best.get('trigger', 'manual'), best.get('trigger') or 'by hand')}"
+                     + (f" {best.get('schedule')}" if str(best.get("trigger", "")).startswith("cron") else "")
+                     + f" (as '{sync_name(best)}' did, for every destination)")
+        for o in others:
+            notes += sync_merge_notes(keep, o)
+        return keep, others, "", list(dict.fromkeys(notes))
     if g["kind"] == "backrest" and not any(j.get("schedule") for j in jobs):
         sched = ""     # all of them only ran when started by hand
     elif sched_rule == "frequent":
@@ -38948,6 +40971,12 @@ def doctor_rclone_rows(state: dict) -> list[dict]:
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
+    for f in sorted(CONFIG_DIR.glob("state.corrupt-*.json"), reverse=True)[:1] if CONFIG_DIR.is_dir() else []:
+        out.append({"sev": "❌", "job": "Settings", "kind": "all", "ref": {}, "action": "",
+                    "problem": f"the settings file was damaged on {time.strftime('%Y-%m-%d %H:%M', time.localtime(f.stat().st_mtime))} and put "
+                               f"aside as {f.name}: jobs missing here still run from their own scripts, but alerts may be off",
+                    "fix": "Restore your newest config backup (🛟 Backups › Config Backup › ♻️ Restore). When all is back, delete "
+                           f"{f} — this line goes with it"})
     try:
         remotes = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()} if shutil.which("rclone") else set()
     except Exception:  # noqa: BLE001
@@ -38994,6 +41023,10 @@ def doctor_checks(state: dict) -> list[dict]:
                 unchecked.append((kind, job))
                 continue
             if "pre-backup" in x["what"] and not x["exists"]:
+                continue
+            if not x["exists"] and x["secret"] and str(x["path"]).endswith((".pass", "password")):
+                add("❌", kind, job, f"its password file {x['path']} is missing: the job can't open its repository",
+                    "Put the password back (it's on your recovery sheet / in your password manager, or in a config backup)")
                 continue
             if not x["exists"]:
                 add("❌", kind, job, f"{os.path.basename(x['path'])} is missing", "Rewrite the job's files", "regen")
@@ -39113,7 +41146,7 @@ def doctor_checks(state: dict) -> list[dict]:
         if kind in ("restic", "borg", "kopia", "tar"):
             sp = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh" if kind == "restic" else backup_script_path(kind, job["name"])
             try:
-                if sp.exists() and "crumb_guard" not in sp.read_text():
+                if sp.exists() and "crumb_guard" not in sp.read_text(errors="replace"):
                     add("🧭", kind, job, "no breadcrumbs yet (written by this version when the job's files are "
                         "rewritten)", "Rewrite the job's files", "regen")
             except OSError:
@@ -39183,20 +41216,20 @@ def doctor_checks(state: dict) -> list[dict]:
         pass
     try:   # (alerts that couldn't be sent in the last week: said, with the newest reason)
         recent = [ln.split("\t", 1) for ln in ALERT_ERRORS_FILE.read_text(errors="replace").splitlines()
-                  if "\t" in ln and ln.split("\t", 1)[0].isdigit() and time.time() - int(ln.split("\t", 1)[0]) < 7 * 86400]
+                  if "\t" in ln and ln.split("\t", 1)[0].isdecimal() and time.time() - int(ln.split("\t", 1)[0]) < 7 * 86400]
     except OSError:
         recent = []
     if recent:
         out.append({"sev": "⚠️", "job": "Alerts", "kind": "all", "ref": {}, "action": "",
                     "problem": f"{len(recent)} alert(s) couldn't be sent this week — the newest: {recent[-1][1][:160]}",
-                    "fix": "🔔 Alerts › Notifications: check that service's settings, then 🧪 send a test"})
+                    "fix": "🔔 Notifications: check that service's settings, then 🧪 send a test"})
     nc = notify_cfg(state)
     if nc.get("email_to") and nc.get("smtp_user") and nc.get("smtp_security") not in ("ssl", "starttls") and \
             nc.get("smtp_host") and not smtp_host_is_local(nc["smtp_host"]):
         out.append({"sev": "❌", "job": "Email alerts", "kind": "all", "ref": {}, "action": "",
                     "problem": "email alerts aren't sent: with Security 'None' your mail login would cross the network "
                                "unencrypted (refused since 2026.12.10.190)",
-                    "fix": "🔔 Alerts › Notifications › Email: choose STARTTLS or SSL"})
+                    "fix": "🔔 Notifications › Email: choose STARTTLS or SSL"})
     # (Back Up Someone Else Here is retired: a guest that can still push here is said until it's revoked)
     for g in hfo_leftover_guests(state):
         out.append({"sev": "⚠️", "job": f"guest {g['name']}", "kind": "all", "ref": {}, "action": f"guest:{g['name']}",
@@ -39255,7 +41288,7 @@ def doctor_checks(state: dict) -> list[dict]:
     # backupmanager is made for one person per computer: root's job files are named after the job, not the user —
     # another account here with root jobs of its own (its outbox folder) could replace one of yours of the same name
     try:
-        others = [d.name for d in OUTBOX_BASE.iterdir() if d.name.isdigit() and int(d.name) != os.getuid()]
+        others = [d.name for d in OUTBOX_BASE.iterdir() if d.name.isdecimal() and int(d.name) != os.getuid()]
     except OSError:
         others = []
     if others and state_has_root_jobs(state):
@@ -39801,7 +41834,8 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         L += ["rm -f " + " ".join(q(f) for f in plan["files"])]
     L += ["systemctl --user daemon-reload"]
     if plan["cron_user"]:
-        L += [f"crontab -l 2>/dev/null | grep -vF {q(CRON_MARK)} | crontab -"]
+        # (only when it could be read: otherwise an empty one would be written over yours)
+        L += [f'C=$(crontab -l 2>/dev/null) && printf "%s\\n" "$C" | grep -vF {q(CRON_MARK)} | crontab -']
     # the .bak copy is made once, before the first change (a second sed -i.bak would overwrite it with a copy
     # that's already missing the first block)
     for f in sorted(set(plan["autostart"]) | (set(plan.get("path_rc") or []) if remove_app else set())):
@@ -39891,8 +41925,8 @@ def password_sheet(state: dict) -> list[tuple[str, str, str]]:
     for j in state.get("pbs_jobs", []):
         try:
             rows.append(("Proxmox Backup Server", j["repository"], Path(j["password_file"]).read_text().strip()))
-        except OSError:
-            pass
+        except (OSError, KeyError):      # (said: a missing line on the printed page isn't noticed until it's needed)
+            rows.append(("Proxmox Backup Server", str(j.get("repository")), f"(couldn't read {j.get('password_file') or 'its password file'})"))
     if shutil.which("rclone"):
         for name, cfg in rclone_config_dump().items():
             if cfg.get("type") != "crypt":
@@ -39965,7 +41999,7 @@ def syncthing_folder_problems(folders: list[dict], gui: dict) -> dict:
     if not key or addr.startswith(("/", "unix")) or ":" not in addr:
         return {}
     host, _sep, port = addr.rpartition(":")
-    if not port.isdigit():
+    if not port.isdecimal():
         return {}
     if host in ("", "0.0.0.0", "[::]", "::"):
         host = "127.0.0.1"
@@ -40099,7 +42133,7 @@ def vm_inventory(uri: str = VM_URI) -> list[dict]:
     if rc != 0:
         return []
     vms = []
-    for name in [x for x in out.split() if x]:
+    for name in [x.strip() for x in out.splitlines() if x.strip()]:     # (a name may have spaces)
         _rc, state = _run_quiet(["virsh", "-c", uri, "domstate", name], timeout=15)
         rc2, bl = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
         bases = vm_backing_files(uri, name)
@@ -40194,6 +42228,12 @@ def vm_status(state: dict, vm: dict) -> tuple[str, str, list[dict]]:
     if not prot:
         return "❗", "not backed up", prot
     disks = vm["disks"]
+    if not disks:      # (none known isn't "all of them are in the job")
+        return "⚠️", "its disks aren't files this page can see (a storage pool volume, a network disk, or libvirt didn't " \
+                     "answer): check that the job has them", prot
+    if any(str(d["path"]).endswith(".bm-backup") for d in disks):
+        return "⚠️", "it runs on the snapshot of a backup that was cut off: its newest data is in a *.bm-backup file, which " \
+                     "backups leave out. Merge it back: virsh blockcommit (see the job's log)", prot
     if any(d["type"] == "block" for d in disks):
         return "⚠️", "a disk is a block device (zvol / LVM) — files-based backups can't read it; use ZFS " \
                      "snapshots + replication", prot
@@ -40277,7 +42317,10 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
     L.append(f'[[ -f "$R"{q(xml)} ]] || {{ echo "Missing: $R{xml} (the VM definition) — restore it first."; exit 1; }}')
     L += ["", "# 3. The VM must be off",
           # (anything but "shut off" — running, paused, shutting down: its disks may still be written)
-          'ST=$($V domstate "$VM" 2>/dev/null || true)',
+          # (no answer isn't "no such machine": its disk was replaced while it ran)
+          'ALL=$($V list --all --name) || { echo "libvirt does not answer — nothing was changed."; exit 1; }',
+          'ST=""; if grep -qxF -- "$VM" <<< "$ALL"; then',
+          '    ST=$($V domstate "$VM") || { echo "Could not ask whether $VM is running — nothing was changed."; exit 1; }', "fi",
           'if [[ -n "$ST" && "$ST" != "shut off" ]]; then',
           '    ask "$VM is $ST. Shut it down now?" || exit 1',
           '    $V shutdown "$VM"; for i in $(seq 1 60); do [[ "$($V domstate "$VM")" == "shut off" ]] && break; sleep 3; done',
@@ -40303,6 +42346,11 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
                   f'    sudo mkdir -p {q(os.path.dirname(b))} && sudo cp --sparse=always "$R"{q(b)} {q(b)}', "fi"]
     L += ["", "# 5. Re-create the VM from its saved definition, and start it",
           f'ask "Define $VM from the saved definition?" && $V define "$R"{q(xml)}',
+          # (a machine that was suspended to disk goes on from its saved memory — over a disk that's now another one: damage)
+          'if $V dominfo "$VM" 2>/dev/null | grep -qiE "^managed save: *yes"; then',
+          '    echo "$VM was suspended: libvirt kept its memory from then, which does not fit the restored disk (it would damage it)."',
+          '    ask "Throw that saved memory away, so it starts fresh?" || { echo "Not started. Before you start it: $V managedsave-remove $VM"; exit 1; }',
+          '    $V managedsave-remove "$VM"', "fi",
           'ask "Start $VM now?" && $V start "$VM"',
           'echo "Done. When it works, delete the .before-restore-* files to free the space."', ""]
     return "\n".join(L)
@@ -40381,8 +42429,7 @@ def fb_repo(engine: str, dest: dict, host: str, name: str = "my-files") -> str:
         if engine == "borg":
             return f"ssh://{dest['user']}@{dest['host']}:{dest.get('port') or 22}{'/' if absolute else '/./'}{path}/{sub}"
         return f"{dest['remote']}:{'/' if absolute else ''}{path}/{sub}"   # (kopia / tar: an rclone SFTP remote)
-    path = (dest.get("path") or "backups").strip("/")
-    loc = f"{dest['remote']}:{path}/{sub}"
+    loc = f"{dest['remote']}:{remote_child(dest.get('path') or 'backups', sub)}"
     return f"rclone:{loc}" if engine == "restic" else loc
 
 
@@ -40610,11 +42657,16 @@ def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[st
             os.makedirs(dumps, mode=0o700, exist_ok=True)
             if not any(_inside(dumps, x) for x in sources):
                 sources.append(dumps)
+        idle = [x for x in res.get("stopped", []) if x.split(": ", 1)[0].rstrip("/") == sdir or
+                x.split(": ", 1)[0].startswith(sdir + "/") or any(_inside(x.split(": ", 1)[0], s) for s in sources)]
         live = sorted({m for d in dbs for m in d.get("live_data") or []})
         note = (f"{item['name']}: its compose folder ({sdir})" + (f", {len(sources) - 1 - (dumps in sources)} data "
                 f"folder(s) you ticked" if len(sources) > 1 + (dumps in sources) else "") +
                 (f", and its database(s) {', '.join(d['name'] for d in dbs)} dumped before every backup" if dbs else
                  "") + ".")
+        if idle:
+            note += (" ⚠️ A database of it isn't running now, so no dump of it is set up: " + "; ".join(idle[:3]) + ". Start the app, "
+                     "then do this step again. (Its files alone often don't restore.)")
         if info["vols"]:
             note += (f" ⚠️ It also keeps data in named volume(s) ({', '.join(info['vols'])}) — in a folder only root "
                      "may open, so the files there aren't in this backup" + (" (its database is: dumped)" if dbs else
@@ -40732,7 +42784,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "10258ee45221e9b0130ba264a5c107db840bdcfbd6a3509d3ed89d694965ae6b",
+               "sha256": "05f7aad951fb10b6fa85902e74d7f2787e93ba7e69fed3ac6a9da4576bd0fdd1",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -41159,6 +43211,10 @@ class BackupManagerApp(App):
     /* The highlighted entry: a solid bar with text in a contrasting colour (picked automatically for the
        theme). Button's own hover/focus effects (reverse video, tint) are switched off here, because they
        turned the label into an unreadable coloured block in some themes. */
+    #act-menu-box .nav-tool {      /* (a long entry goes on in the next line: its end was cut off) */
+        height: auto;
+        min-height: 1;
+    }
     .nav-cat:hover, .nav-tool:hover, .nav-cat:focus, .nav-tool:focus {
         background: $accent;
         color: auto 90%;
@@ -41441,6 +43497,11 @@ class BackupManagerApp(App):
     }
     #syncs-table {
         height: 1fr;
+        min-height: 8;
+    }
+    /* (a small window: what doesn't fit is scrolled to. The sync jobs had no line left, and Save couldn't be reached) */
+    #view-settings, #view-osalerts, #view-syncs {
+        overflow-y: auto;
     }
     #active-jobs-table {
         height: 10;
@@ -42767,6 +44828,8 @@ class BackupManagerApp(App):
                     self.set_timer(3.0, lambda: self._result("🤖 AI assistant retired", True, _note))
         self.set_timer(2.5, self._settings_format_check)
         if not DEMO:
+            self.set_timer(1.5, self._say_damaged_settings)
+        if not DEMO:
             _pi = platform_issue()
             if _pi:   # (no systemd / an image-based system: said once at start, and in the Doctor)
                 self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
@@ -42776,6 +44839,23 @@ class BackupManagerApp(App):
         self._watch_script_file()
         self.set_interval(30, self._watch_script_file)
         self._maybe_auto_check_tools()
+
+    def _say_damaged_settings(self) -> None:
+        """A settings file that couldn't be read and was put aside: said once, and never over a window you're using. (It was only said on
+        stderr, under the app's own screen. The Setup Doctor keeps it on its list.)"""
+        with contextlib.suppress(OSError):
+            mark = CONFIG_DIR / ".damaged-said"
+            said = mark.read_text().split("\n") if mark.exists() else []
+            bad = [f.name for f in sorted(CONFIG_DIR.glob("state.corrupt-*.json")) if f.name not in said]
+            if not bad:
+                return
+            if len(self.screen_stack) > 1:
+                self.set_timer(5, self._say_damaged_settings)
+                return
+            mark.write_text("\n".join((said + bad)[-50:]))
+            self._result("⚠️ Your settings file was damaged", False, f"It couldn't be read and was put aside as {bad[-1]}, so jobs may be missing "
+                         "here. They still run from their own scripts, but alerts may be off.\n\nRestore your newest config backup: 🛟 Backups › "
+                         "Config Backup › ♻️ Restore. Don't make the jobs again by hand before that.")
 
     def _tick_active_jobs(self) -> None:
         # The /proc walk + per-job RC HTTP calls block the UI; only do it when visible.
@@ -42792,9 +44872,13 @@ class BackupManagerApp(App):
         jobs = self.state.get("syncs", [])
         if st.row_count != len(jobs):
             return
+        # (by its name: a column added before it made this write over Status)
+        col = next((i for i, c in enumerate(st.ordered_columns) if str(c.label) == "Last Run"), None)
+        if col is None:
+            return
         for row, j in enumerate(jobs):
             try:
-                st.update_cell_at(Coordinate(row, 6), sync_last_run(j))
+                st.update_cell_at(Coordinate(row, col), sync_last_run(j))
             except Exception:
                 return
 
@@ -43552,7 +45636,7 @@ class BackupManagerApp(App):
         if res.get("snap_view") and (res.get("trigger") != "cron-root" or
                                      res.get("mode", "oneway") not in ("oneway", "copy")):
             # (every save — else a 📸 sync switched to two-way or your own crontab would quietly read live files)
-            return ("📸 Sync from a snapshot needs a one-way or copy job on root's schedule (🔒 root cron): taking a "
+            return ("📸 Sync from a snapshot needs a one-way or copy job on root's schedule (🔒 as root): taking a "
                     "snapshot needs root, and a two-way sync writes back into the folder. Untick 📸, or keep those.")
         if res.get("snap_view") and (not (editing or {}).get("snap_view") or (editing or {}).get("source") != res["source"]):
             why = snapview_problem([res["source"]], [d for d in sync_dests(res) if d.startswith("/")])
@@ -43899,7 +45983,9 @@ class BackupManagerApp(App):
                       f"makes {here} the same as {other} again (where the files are still as they were). Every file on "
                       f"{here} that's replaced or removed is MOVED into a hidden .backupmanager-kept/replaced-{stamp} "
                       "folder there — nothing is destroyed. If it was ransomware: clean this computer first (or it "
-                      "starts again), and check your backups too.", "Bring Them Back", go, "error")
+                      "starts again), and check your backups too.", "Bring Them Back", go, "error",
+                      footer=f"Nothing is deleted at once: what's replaced is kept {sync_keep_days(job) or 1} day(s) in "
+                             ".backupmanager-kept, then cleared.")
 
     def _sync_emptied_apply(self, job: dict) -> None:
         gone = sync_emptied(job)
@@ -43950,10 +46036,12 @@ class BackupManagerApp(App):
             self.run_worker(work, thread=True, group="sync-emptied")
         self._confirm(f"🗑 Everything in {here} was deleted", f"Since the last sync every file in {here} was deleted. "
                       f"Two-way sync doesn't copy that on its own. Apply it: the files on {other} are MOVED into a "
-                      f"hidden .backupmanager-kept/deleted-{stamp} folder there (not synced, not destroyed — you can "
-                      "get them back from it). Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
+                      f"hidden .backupmanager-kept/deleted-{stamp} folder there, kept for {sync_keep_days(job) or 1} "
+                      "day(s) and then DELETED. Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
                       "folder)? Cancel and choose ↩ bring them back instead.", "Delete Them There Too", go,
-                      variant="warning")
+                      # (three presses of Enter did this: the first line of the menu, the button in focus, no "I agree")
+                      variant="error", footer=f"[bold red]After {sync_keep_days(job) or 1} day(s) these files are gone from both "
+                      "sides.[/bold red] Until then they can be taken back out of that folder.")
 
     def _sync_preview(self, res: dict, existing: dict | None) -> None:
         # (shown while it runs — on a big folder it takes minutes; nothing is saved until it's done and you've seen it)
@@ -45193,7 +47281,8 @@ class BackupManagerApp(App):
         if event.select.id == "disc-remote":
             self._on_discovery_source_changed(str(event.value))
         elif event.select.id == "disc-filter":
-            self._render_discovery_rows()
+            with contextlib.suppress(NoMatches):     # (its first value can arrive while the app is closing)
+                self._render_discovery_rows()
         elif event.select.id == "cfgbak-source":
             inp = self.query_one("#cfgbak-folder", Input)
             src_ = str(event.value)
@@ -45321,7 +47410,8 @@ class BackupManagerApp(App):
 
     def _save_mount_entry(self, res: dict) -> None:
         old = next((m for m in self.state["mounts"] if m["name"] == res["name"]), None)
-        unit_path = generate_mount_service(res)
+        unit_path = generate_mount_service(res)     # (it tidies the name: the old entry goes, whatever it was called)
+        self.state["mounts"] = [m for m in self.state["mounts"] if m is not old]
         notes: list[str] = []
         if old and old.get("unit_name") and old["unit_name"] != unit_path.name:
             # The discovered unit had a different filename (or was a system unit). Leaving it
@@ -45385,8 +47475,12 @@ class BackupManagerApp(App):
             self.notify("🔗 " + n, timeout=12)
         self._prepare_backup_sources(sources, res.get("create_marker", True))
 
-        pass_path = ensure_restic_password_file(
-            res["name"],
+        # (the box emptied, nothing typed, the same repository: the job keeps the file it has, also when another job uses it too)
+        was = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        keep = was and not res.get("custom_pass_file") and not res.get("raw_pass") and was.get("password_file") and \
+            repo_key(was.get("repo", "")) == repo_key(res["repo"])
+        pass_path = Path(os.path.expanduser(was["password_file"])) if keep else ensure_restic_password_file(
+            free_secret_slug(self.state, res["name"], "restic", res["name"]),
             custom_pass_file=res.get("custom_pass_file", ""),
             raw_password=res.get("raw_pass", ""),
             generate_if_missing=not res.get("import_existing"),
@@ -45408,6 +47502,8 @@ class BackupManagerApp(App):
             "import_existing": bool(res.get("import_existing")),
         }
         previous = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        if previous is None:
+            forget_job_notes(RESTIC_LOGS_DIR, res["name"])
         created = previous.get("created") if previous else int(time.time())   # ("just created", not "overdue")
         if created:
             job_entry["created"] = created
@@ -45480,10 +47576,8 @@ class BackupManagerApp(App):
                                                           generate_if_missing=True))
             job_entry.setdefault("extra_repos", []).append({"repo": loc, "password_file": pw,
                                                             "import_existing": bool(known)})
-        self.state["restic_jobs"] = [
-            j for j in self.state.get("restic_jobs", []) if j["name"] != res["name"]
-        ]
-        self.state["restic_jobs"].append(job_entry)
+        # (in its place in the list: moved to the end, the cursor stood on another job, and the next key acted on that one)
+        put_in_place(self.state.setdefault("restic_jobs", []), job_entry, lambda j: j["name"] == res["name"])
         save_state(self.state)
 
         ok, msg = generate_restic_backup_files(job_entry, self.state)
@@ -45991,7 +48085,7 @@ class BackupManagerApp(App):
 
             self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src,
                                                 "" if src != LOCAL_SOURCE else str(HOME),
-                                                title="📂 The folder holding the config backups", show_files=True), chosen)
+                                                title="📂 The folder holding the config backups", rooted=False, show_files=True), chosen)
 
         self.push_screen(FormModal("📂 Look for Backups Elsewhere", [
             {"kind": "note", "value": "The list already covers ~/backupmanager-config-backups and every schedule's "
@@ -46029,7 +48123,7 @@ class BackupManagerApp(App):
 
             start = chosen.get(src, default_folder(src) if src == LOCAL_SOURCE else "")
             self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src, start,
-                                                title="📂 Save the config backup in…", show_files=True), picked)
+                                                title="📂 Save the config backup in…", show_files=True, rooted=False), picked)
 
         fields: list[dict] = [
             {"kind": "select", "id": "src", "label": "Save to:", "options": src_opts, "value": LOCAL_SOURCE},
@@ -46061,8 +48155,6 @@ class BackupManagerApp(App):
                                                 "a USB drive is safer.[/dim]"})
 
         def validate(v: dict) -> str | None:
-            if v["dest"] == "__other__" and not os.path.isabs(os.path.expanduser(v.get("other", "").strip())):
-                return "Type the full path of the other folder (starting with /)."
             if not any(v.get(f"cat-{c}") for c in counts):
                 return "Pick at least one thing to back up."
             if v["encrypt"] == "gpg":
@@ -46112,6 +48204,9 @@ class BackupManagerApp(App):
         self._cfgbak_list_archives()
         self.push_screen(ResticSnapshotsModal("Config Backup Saved", "\n".join([
             f"Saved {msg} to:", f"  {where}", "",
+            *(["⚠️ NOT in it — password files that jobs use from outside backupmanager's own folder. Keep a copy of them too, or those "
+               "backups can't be opened on a new computer:", *[f"  • {x}" for x in cfgbak_not_in_it(self.state)], ""]
+              if cfgbak_not_in_it(self.state) else []),
             "🔒 Encrypted with your passphrase." if encrypted else
             "⚠️ NOT encrypted — it contains passwords and private keys. Store it somewhere safe.",
             "",
@@ -46284,10 +48379,12 @@ class BackupManagerApp(App):
             self.call_from_thread(self.set_status, f"♻️ {msg}")
 
         # Every file is written first; units are re-enabled only after that (inside apply_config_restore).
+        # (the settings as they were, taken now: any save of this window while files are put back mixes the restored ones in)
+        before = copy.deepcopy(self.state)
         rep = apply_config_restore(plan, cats, keep_bak, reenable, progress)
-        self.call_from_thread(self._cfgbak_restored, rep, cats, note)
+        self.call_from_thread(self._cfgbak_restored, rep, cats, note, before, reenable)
 
-    def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
+    def _cfgbak_restored(self, rep: dict, cats: set[str], note: str, before: dict | None = None, reenable: bool = True) -> None:
         # (the programs the timers run are written now from this running version — bm-alert.py over the archive's
         # older copy, backupmanager.py's copy (never in an archive) — so restored jobs send their alerts at once)
         install_alert_helper()
@@ -46299,12 +48396,23 @@ class BackupManagerApp(App):
                 self.state.get(k) for k in ("restic_jobs", "backup_jobs", "backrest_jobs", "syncs")):
             install_job_script_copy()
         if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
-            self.state = cfgbak_keep_local_trust(cfgbak_keep_secrets(load_state(), self.state), self.state)
+            before = self.state if before is None else before
+            self.state = cfgbak_keep_local_trust(cfgbak_keep_secrets(load_state(), before), before)
+            # (jobs made after that backup: their scripts and timers went on running while the app didn't know them any more)
+            kept = cfgbak_keep_newer_jobs(self.state, before)
+            if kept:
+                rep["skipped_enable"].append("kept, because they aren't in that backup (remove the ones you don't want): " + ", ".join(kept))
             save_state(self.state)
             self.set_timer(3.0, lambda: self._settings_format_check(after_restore=True))
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
+            off = []
             for j in jobs:
+                # ("Turn back on…" unticked: what didn't run here before doesn't start either — paused, ready to be resumed)
+                if not reenable and j.get("trigger") in ("realtime", "cron-user") and not j.get("paused") and \
+                        not any(x.get("id") == j.get("id") and not x.get("paused") for x in before.get("syncs") or []):
+                    j["paused"] = True
+                    off.append(sync_name(j))
                 if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab"):
                     continue
                 ok, msg = apply_sync_job(self.state, j, dict(j))
@@ -46312,6 +48420,8 @@ class BackupManagerApp(App):
                     rep["enable_failed"].append(f"sync job {j['id']}: {msg}")
                 elif j.get("trigger") in ("realtime", "cron-user") and not j.get("paused"):
                     rep["enabled"].append(f"sync job {j['id']} ({SYNC_TRIGGER_SHORT[j['trigger']]})")
+            if off:
+                rep["skipped_enable"].append("paused, as you chose not to turn things on (Enter on it › ▶ Resume): " + ", ".join(off))
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
                 rep["skipped_enable"].append("root-scheduled sync jobs: open each one with Edit and Save "
                                              "to reinstall it (needs sudo)")
@@ -46443,6 +48553,10 @@ class BackupManagerApp(App):
             counts[e["cat"]] = counts.get(e["cat"], 0) + 1
         cur_cats = set(cur.get("cats", [])) if cur else None
         remotes = [r["name"] for r in self.remotes_list]
+        # (one rclone doesn't list now — a locked config, a time-out — keeps its box: without it, saving dropped the copy there, unsaid)
+        unlisted = list(dict.fromkeys(d["source"] for d in (cur or {}).get("dests", [])
+                                      if d["source"] != LOCAL_SOURCE and d["source"] not in remotes))
+        remotes += unlisted
         cur_remote = {d["source"]: d["folder"] for d in (cur or {}).get("dests", []) if d["source"] != LOCAL_SOURCE}
         cur_local = [d["folder"] for d in (cur or {}).get("dests", []) if d["source"] == LOCAL_SOURCE]
         fields: list[dict] = [
@@ -46499,12 +48613,13 @@ class BackupManagerApp(App):
                         pass
 
                 self.push_screen(FolderBrowserModal(r, r, base_for[r],
-                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?", show_files=True),
+                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?", rooted=False, show_files=True),
                                  chosen)
             return press
 
         for i, r in enumerate(remotes):
-            fields.append({"kind": "checkbox", "id": f"rem-{i}", "label": f"☁️ {r}", "value": r in cur_remote})
+            fields.append({"kind": "checkbox", "id": f"rem-{i}", "label": f"☁️ {r}" + (
+                "  ⚠️ not in your rclone config now" if r in unlisted else ""), "value": r in cur_remote})
             fields.append({"kind": "button", "id": f"rb-{i}", "label": "📂 Choose library / folder…",
                            "status": f"→ {where(r)}", "on_press": browse(i, r)})
         fields += [
@@ -46554,6 +48669,10 @@ class BackupManagerApp(App):
         def collect(v: dict) -> list[dict]:
             dests = [{"source": r, "folder": "/".join(x for x in (base_for[r], CFGBAK_REMOTE_FOLDER) if x)}
                      for i, r in enumerate(remotes) if v.get(f"rem-{i}")]
+            # (a second folder on the same remote has no box of its own: it stays as long as that remote does)
+            dests += [dict(d) for d in (cur or {}).get("dests", []) if d["source"] != LOCAL_SOURCE and d["folder"] != cur_remote.get(d["source"])
+                      and any(x["source"] == d["source"] for x in dests)]
+            was = {d["folder"]: d.get("mount") or "" for d in (cur or {}).get("dests", []) if d["source"] == LOCAL_SOURCE}
             first = ""
             if mode == "local" and v.get("primary", "").strip():
                 first = os.path.expanduser(v["primary"].strip())
@@ -46562,11 +48681,11 @@ class BackupManagerApp(App):
             if first:
                 if first == str(CFGBAK_DEFAULT_DIR):
                     CFGBAK_DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
-                dests.insert(0, {"source": LOCAL_SOURCE, "folder": first, "mount": cfgbak_dest_mount(first)})
+                dests.insert(0, {"source": LOCAL_SOURCE, "folder": first, "mount": cfgbak_dest_mount(first) or was.get(first, "")})
             for f in v.get("local") or []:
                 f = os.path.expanduser(f.strip())
                 if f and f != first:
-                    dests.append({"source": LOCAL_SOURCE, "folder": f, "mount": cfgbak_dest_mount(f)})
+                    dests.append({"source": LOCAL_SOURCE, "folder": f, "mount": cfgbak_dest_mount(f) or was.get(f, "")})      # (its drive may be out right now)
             return dests
 
         def validate(v: dict) -> str | None:
@@ -46645,8 +48764,9 @@ class BackupManagerApp(App):
                         v["_drop"] = where_
                     elif f["fix"] == "theirs":
                         for j in {id(j): j for j, _d in shared}.values():
-                            j["dests"] = [d for d in j["dests"] if cfgbak_dest_label(d) not in where_]
-                            if j["dests"]:
+                            left = [d for d in j["dests"] if cfgbak_dest_label(d) not in where_]
+                            if left:
+                                j["dests"] = left
                                 write_cfgbak_job_units(j)
                             else:
                                 self._result(f"Schedule '{j['name']}'", False, f"'{j['name']}' had no other "
@@ -47118,6 +49238,58 @@ class BackupManagerApp(App):
             return generate_restic_backup_files(job, self.state)
         return generate_engine_backup_files(job, self.state)
 
+    def _skipped_folders_menu(self, kind: str, job: dict) -> None:
+        """📂 A folder of the job that its runs skip for now: what to do about it, one by one."""
+        gone = skipped_folders(kind, job)
+        if not gone:
+            self.set_status("No folder of this job is skipped now.")
+            return
+
+        def decide(path: str) -> None:
+            def take_out() -> None:
+                left = [s for s in job_sources(job) if s.rstrip("/") != path.rstrip("/")]
+                if not left:
+                    self._result("📂 Skipped folders", False, "It's this job's only folder — remove the job instead.")
+                    return
+                was = {k: copy.deepcopy(job.get(k)) for k in ("source", "sources")}
+                job["sources"], job["source"] = left, left[0]
+                ok, msg = self._regenerate_job(kind, job)
+                if not ok:
+                    job.update(was)
+                    back, _m = self._regenerate_job(kind, job)      # (its script may be written already, without the folder)
+                    self._result("📂 Skipped folders", False, f"It couldn't be taken out: {msg}\n\n" + (
+                        "The job is as it was." if back else "⚠️ Check the job: open ✏️ Edit and save it once."))
+                    return
+                skipped_folder_done(kind, job, path)
+                save_state(self.state)
+                self.refresh_all()
+                self._result("📂 Taken out", True, f"{path} isn't part of '{job['name']}' any more. Old backups are cleaned up "
+                             "again as you set it, so the ones that still hold this folder go one by one: restore "
+                             "what you need from them first (♻️ Get a File Back).")
+
+            def meant() -> None:
+                skipped_folder_done(kind, job, path)
+                self._result("📂 Meant to be empty", True, f"{path} is backed up as it is from the next run on: empty. As soon "
+                             "as it has files again, they're backed up too. Old backups are cleaned up again.")
+            empty = os.path.isdir(path) and not os.path.islink(path)
+            self._menu_fns(f"📂 {path}\n" + ("It's there, but empty, or its .sync marker is missing." if empty else "It isn't "
+                           "there: is its drive or share away?") + " Its runs skip it, the job's other folders are backed up, "
+                           "and no old backup is removed, so its last good copies stay. It's picked up again by itself as "
+                           "soon as it's back.", [
+                               ("⏳ Leave it like this (nothing to do)", lambda: None),
+                               *([("✅ It's meant to be empty", lambda: self._confirm(
+                                   "Meant to be empty?", f"From the next run on {path} is backed up empty, and old backups are "
+                                   "cleaned up again: after a while none holds its earlier files any more.", "Yes, it's empty "
+                                   "on purpose", meant, "error"))] if empty else []),
+                               ("➖ Take it out of this job…", lambda: self._confirm(
+                                   "Take it out of this job?", f"{path} isn't backed up by '{job['name']}' any more, and old "
+                                   "backups are cleaned up again: after a while none holds it any more. Files on this computer "
+                                   "aren't touched.", "Take It Out", take_out, "error"))])
+        if len(gone) == 1:
+            decide(gone[0])
+        else:
+            self._menu_fns("📂 Which folder?", [(p, lambda p=p: decide(p)) for p in gone])
+
     def _open_destinations(self, kind: str, job: dict) -> None:
         def handle(v: dict | None) -> None:
             if not v:
@@ -47129,6 +49301,12 @@ class BackupManagerApp(App):
                 idx = v["index"] - 1
                 if 0 <= idx < len(extra):
                     removed = extra.pop(idx)
+                    pref = job.get("restore_pref")      # ("restore from" goes by number: 1 = the main one)
+                    if isinstance(pref, int) and pref == idx + 2:
+                        job.pop("restore_pref", None)
+                        job.pop("restore_pref_always", None)
+                    elif isinstance(pref, int) and pref > idx + 2:
+                        job["restore_pref"] = pref - 1
                     if all(r.get("disabled") for r in restic_repos(job)):
                         job["disabled"] = False   # what's left must not be all switched off (nothing would run)
                     save_state(self.state)
@@ -47193,7 +49371,7 @@ class BackupManagerApp(App):
             repo = clean(v)
             if not repo:
                 return f"Enter (or pick) a {what} location."
-            if repo in taken:
+            if repo in taken or repo_key(repo) in {repo_key(x) for x in taken}:
                 return "That's already one of this job's destinations."
             if dest_path_problem(repo):
                 return dest_path_problem(repo)
@@ -47495,7 +49673,7 @@ class BackupManagerApp(App):
 
     def _osa_collect(self) -> dict | None:
         disk = self.query_one("#osa-disk", Input).value.strip() or "0"
-        if not disk.isdigit() or not 0 <= int(disk) <= 100:
+        if not disk.isdecimal() or not 0 <= int(disk) <= 100:
             self.set_status("Disk threshold must be a number from 0 to 100.")
             return None
         return {"enabled": self.query_one("#osa-enabled", Checkbox).value,
@@ -47947,7 +50125,7 @@ class BackupManagerApp(App):
                     # (the same-drive check right before the erase — a drive swapped while the password was typed is
                     # never the one erased; its partitions' old records go too)
                     steps = [*wipe_all_steps(d),
-                             ["sudo", "zpool", "replace", name, old.split("|")[0], d["stable"]]]
+                             ["sudo", "zpool", "replace", name, old.split("|")[0], disk_target(d)]]
                     ok = self._run_terminal_steps(steps, f"Replacing a disk of '{name}': ZFS copies the data onto "
                                                          f"{d['stable'].rsplit('/', 1)[-1]} from the other disks.")
                     self._result("🔁 Replace a disk", ok, (
@@ -47956,7 +50134,7 @@ class BackupManagerApp(App):
                         if ok else "Stopped — see the terminal output. The pool is as it was; the new disk may "
                         "already have been erased (that step runs first)."))
                     self.refresh_zfs_tables()
-                gone = old.split("|")[0].isdigit() or dict((dv, st) for dv, st, _r in members)[old] != "ONLINE"
+                gone = old.split("|")[0].isdecimal() or dict((dv, st) for dv, st, _r in members)[old] != "ONLINE"
                 if redundant.get(old):
                     how = ("ZFS copies its data onto the new disk from the pool's other disks. Until that's done the "
                            "pool has less redundancy — don't remove other disks.")
@@ -48313,10 +50491,33 @@ class BackupManagerApp(App):
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            ok = self._run_terminal_steps([["sudo", "zpool", "import", *(["-f"] if v["force"] else []), v["pool"]]],
-                                          "Importing ZFS pool.")
+            name = next((p["name"] for p in pools if (p["id"] or p["name"]) == v["pool"]), v["pool"])
+            imp = ["sudo", "zpool", "import", *(["-f"] if v["force"] else [])]
+
+            def done(ok: bool) -> None:
+                self.refresh_zfs_tables()
+                self.set_status("✅ Pool imported." if ok else "⚠️ Import failed — see the terminal output (try Force).")
+            # (first without mounting: an old system disk's /home or /var goes over this computer's, which then seems empty)
+            if not self._run_terminal_steps([[*imp, "-N", "-o", "cachefile=none", v["pool"]]], "Importing the ZFS pool (nothing is mounted yet)."):
+                done(False)
+                return
+            _rc, out = _run_quiet(["sudo", "-n", "zfs", "list", "-H", "-r", "-o", "mountpoint,canmount", name], timeout=30)
             self.refresh_zfs_tables()
-            self.set_status("✅ Pool imported." if ok else "⚠️ Import failed — see the terminal output (try Force).")
+            over = ["(its mount points couldn't be read)"] if _rc else sorted({f[0] for f in (ln.split("\t") for ln in out.splitlines()) if len(f) == 2 and f[1] == "on" and (
+                f[0] == "/" or re.match(r"/(home|root|var|usr|etc|boot|opt|srv|tmp|lib|bin|sbin)(/|$)", f[0]))})
+            out_again = ["sudo", "zpool", "export", name]
+            if not over:
+                done(self._run_terminal_steps([out_again, [*imp, v["pool"]]], "Importing it with its folders."))
+                return
+            self._menu_fns(f"⚠️ '{name}' wants to mount over this computer's own folders: {', '.join(over[:6])}. What was in them would seem "
+                           "gone while it's there. Where should it go?", [
+                               (f"Under /mnt/{name} (recommended)", lambda: done(self._run_terminal_steps(
+                                   [out_again, [*imp, "-R", f"/mnt/{name}", v["pool"]]], f"Importing it under /mnt/{name} (until the next restart)."))),
+                               ("Don't mount it (it's gone from here after the next restart: import it again then)", lambda: done(True)),
+                               ("Where it says, over this computer's folders…", lambda: self._confirm(
+                                   "Mount over this computer's folders?", ", ".join(over) + " are covered by the pool's while it's imported. Programs "
+                                   "that use them may fail.", "Mount them there", lambda: done(self._run_terminal_steps(
+                                       [out_again, [*imp, v["pool"]]], "Importing it with its folders."))))])
 
         self.push_screen(FormModal("📥 Import a ZFS pool", fields, "Import", "success"), go)
 
@@ -48368,11 +50569,13 @@ class BackupManagerApp(App):
                 tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
                 live[key] = self._live_text(progress_percent(tail), progress_detail(tail))
         out = []
+        states = unit_states([f"restic-backup-{j['name']}.{x}" for j in self.state.get("restic_jobs", []) for x in ("timer", "service")])
+        roots = unit_states([f"{br_unit_base(j)}.timer" for j in self.state.get("backrest_jobs", []) if j.get("schedule")], user=False)
         for rj in self.state.get("restic_jobs", []):
             if f"restic:{rj['name']}" in live:
                 out.append(live[f"restic:{rj['name']}"])
                 continue
-            tstat = get_restic_timer_status(rj["name"])
+            tstat = get_restic_timer_status(rj["name"], states)
             if tstat["svc_active"] == "activating":
                 out.append("⚡ backing up…")
             elif rj.get("schedule", "manual").lower() == "manual" or not tstat["installed"]:
@@ -48387,7 +50590,8 @@ class BackupManagerApp(App):
             elif not j.get("schedule"):
                 out.append("○ Manual only (root)")
             else:
-                out.append("● active (root)" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off (root)")
+                out.append("● active (root)" if (roots[u].get("ActiveState") == "active" if (u := f"{br_unit_base(j)}.timer") in roots else
+                                                 run_systemctl_system_active(u)) else "○ off (root)")
         return out
 
     def _render_restic_table(self) -> None:
@@ -48725,7 +50929,7 @@ class BackupManagerApp(App):
                         return "URLs start with https:// (or http://)."
                 if not v["url_ok"].strip():
                     return "Give at least the URL to call on success."
-            if not v["minutes"].strip().isdigit() or not 1 <= int(v["minutes"]) <= 1440:
+            if not v["minutes"].strip().isdecimal() or not 1 <= int(v["minutes"]) <= 1440:
                 return "Heartbeat: 1 to 1440 minutes."
             return None
 
@@ -48778,8 +50982,31 @@ class BackupManagerApp(App):
                      f"Updated {n_sync - len(notes)} sync job(s) and {n_br} Backrest plan(s)." +
                      ("\n" + "\n".join(notes) if notes else ""))
 
+    def _notify_advanced(self, adv: dict) -> None:
+        """⚙️ Advanced…, from Notifications › Configure: the recommended choices are already set; each other one with what it
+        costs. Kept with the form: nothing is saved until you save that."""
+        def keep(v: dict | None) -> None:
+            if v:
+                adv.update(warn_repeat=v["warn_repeat"], off_overdue=v["off_overdue"] == "yes", space_repeat=v["space_repeat"])
+                self.set_status("⚙️ Advanced: changed here — saved with the form.")
+        self.push_screen(FormModal("⚙️ Advanced — how often you're told", [
+            {"kind": "select", "id": "warn_repeat", "label": "A warning that keeps coming back (a sync's drive isn't plugged in, "
+             "old snapshots can't be removed…):", "options": WARN_REPEATS,
+             "value": adv.get("warn_repeat") if adv.get("warn_repeat") in {v for _l, v in WARN_REPEATS} else "daily"},
+            {"kind": "note", "value": "[dim]At every run: an hourly job can send 24 a day. Once: you could forget that it's still "
+                                      "there. Failures aren't warnings: each job has its own 'When it keeps failing'.[/dim]"},
+            {"kind": "select", "id": "off_overdue", "label": "A job whose alerts are 'Off' stops running altogether:",
+             "options": [("Tell me all the same (recommended)", "yes"), ("Say nothing at all", "no")],
+             "value": "yes" if adv.get("off_overdue", True) else "no"},
+            {"kind": "note", "value": "[dim]Nothing at all: if its timer or script goes, nobody tells you that it isn't backed up "
+                                      "any more.[/dim]"},
+            {"kind": "select", "id": "space_repeat", "label": "A disk that's nearly full, or fills up soon:",
+             "options": SPACE_REPEATS, "value": "daily" if adv.get("space_repeat") == "daily" else "worse"},
+        ], "Keep These", "primary"), keep)
+
     def _notify_config(self) -> None:
         cfg, sec = notify_cfg(self.state), notify_secrets()
+        adv = {x: cfg.get(x) for x in ("warn_repeat", "off_overdue", "space_repeat")}
         days = [("Monday", "Mon"), ("Tuesday", "Tue"), ("Wednesday", "Wed"), ("Thursday", "Thu"), ("Friday", "Fri"),
                 ("Saturday", "Sat"), ("Sunday", "Sun")]
         fields = [
@@ -48854,6 +51081,10 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "digest_day", "label": "Summary day:", "value": cfg["digest_day"], "options": days},
             {"kind": "checkbox", "id": "monthly", "value": bool(cfg.get("monthly")),
              "label": "Monthly report on the 1st (runs, failures, sizes, drills per job)"},
+            {"kind": "note", "value": "[dim]How often a warning repeats, what 'Off' means for a job, and when a disk that's getting "
+                                      "full is said: ⚙️ Advanced… at the bottom.[/dim]"},
+            {"kind": "button", "id": "adv", "label": "⚙️ Advanced…", "footer": True,
+             "on_press": lambda m: self._notify_advanced(adv)},
         ]
 
         def validate(v: dict) -> str | None:
@@ -48863,7 +51094,7 @@ class BackupManagerApp(App):
             for k in ("ntfy_url", "gotify_url"):
                 if v[k].strip() and not v[k].strip().startswith(("https://", "http://")):
                     return f"{k.split('_')[0]} URL must start with https:// or http://"
-            if not v["smtp_port"].strip().isdigit() or not v["stale_days"].strip().isdigit():
+            if not v["smtp_port"].strip().isdecimal() or not v["stale_days"].strip().isdecimal():
                 return "Port and days must be numbers."
             if not re.match(r"^\d+(\.\d+)?$", v.get("anomaly_factor", "5").strip()) or float(v["anomaly_factor"]) < 2:
                 return "'Far more' is a number, at least 2."
@@ -48888,11 +51119,12 @@ class BackupManagerApp(App):
                        discord_levels=[x for x in DISCORD_LEVELS if v.get(f"dl_{x}")],
                        anomaly_alerts=bool(v.get("anomaly_alerts")),
                        anomaly_factor=float(v.get("anomaly_factor") or 5),
-                       channels=discord_channels(self.state), default_channel=v.get("default_channel", ""))
+                       channels=discord_channels(self.state), default_channel=v.get("default_channel", ""), **adv)
             self.state["notify"] = {**(self.state.get("notify") or {}), **new}
             _remember_state(self.state)
             write_default_channel_file(self.state)     # jobs on 'the default' read it: no script rewrite needed
             write_discord_levels(new["discord_levels"])
+            write_warn_repeat(str(new.get("warn_repeat") or "daily"))
             sec2 = dict(sec)
             for k in ("ntfy_token", "gotify_token", "smtp_pass"):
                 if v[k]:
@@ -49105,10 +51337,33 @@ class BackupManagerApp(App):
         self.set_status("🧪 Sending a test everywhere alerts go…")
 
         def work_() -> None:
-            errs = send_notifications(self.state, f"🧪 Test from backupmanager on {socket.gethostname()}",
-                                      "If you can read this, notifications work.", ok=True, source="Test")
-            self.call_from_thread(self._show_text, "🧪 Test notifications",
-                                  "Sent to every configured webhook and service." if not errs else "Problems:\n" + "\n".join(errs))
+            # (every webhook by its name, and what isn't complete: "Sent to every configured webhook and service" was also said when
+            # nothing was set up)
+            lines, sent = [], 0
+            title = f"🧪 Test from backupmanager on {socket.gethostname()}"
+            chans = discord_channels(self.state)
+            for c in chans:
+                rep: dict = {}
+                errs = send_notifications(self.state, title, f"If you can read this, the Discord webhook '{c}' works.", ok=True,
+                                          source="Test", webhook=channel_url(c), extras=False, report=rep)
+                sent += rep.get("sent", 0)
+                lines.append(f"{'✅' if rep.get('sent') and not errs else '❌'} Discord '{c}'" + (": " + "; ".join(errs) if errs else
+                             "" if rep.get("sent") else ": it has no address"))
+            rep = {}
+            errs = send_notifications(self.state, title, "If you can read this, notifications work.", ok=True, source="Test", discord=False,
+                                      report=rep)
+            sent += rep.get("sent", 0)
+            if rep.get("sent"):
+                lines.append(f"✅ {rep['sent']} other service(s): check that each of them got it")
+            lines += ["❌ " + e for e in errs]
+            cfg, sec = notify_cfg(self.state), notify_secrets()
+            if bool(cfg.get("email_to")) != bool(cfg.get("smtp_host")):
+                lines.append("⚠️ Email isn't complete: it needs both the address to send to and the mail server. Nothing was sent by email.")
+            if bool(cfg.get("gotify_url")) != bool(sec.get("gotify_token")):
+                lines.append("⚠️ Gotify isn't complete: it needs both its address and an app token. Nothing was sent there.")
+            if not sent and not lines:
+                lines.append("⚠️ Nothing is set up yet, so no alert can reach you. Add a Discord webhook, ntfy, email… on this page.")
+            self.call_from_thread(self._show_text, "🧪 Test notifications", "\n".join(lines))
 
         self.run_worker(work_, thread=True, group="notify")
 
@@ -49698,7 +51953,11 @@ class BackupManagerApp(App):
         for n, job in enumerate(queue, 1):
             script = backup_script_path(engine, job["name"])
             if not script.exists():
-                generate_engine_backup_files(job, self.state)
+                try:
+                    generate_engine_backup_files(job, self.state)
+                except OSError as e:      # (a full disk: the app ended)
+                    self._result("💾 Backup", False, f"'{job['name']}': its script is missing and can't be written: {e.strerror or e}.")
+                    continue
             prefix = f"[{n}/{len(queue)}] " if len(queue) > 1 else ""
             title = f"{prefix}💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}"
             rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
@@ -49911,7 +52170,7 @@ class BackupManagerApp(App):
                 return "This job already copies that database before each backup."
             if v["type"] != "sqlite" and not v["container"]:
                 return "Pick the container."
-            return None if v["keep"].strip().isdigit() else "Keep: a number."
+            return None if v["keep"].strip().isdecimal() else "Keep: a number."
 
         def go(v: dict | None) -> None:
             if not v:
@@ -49936,7 +52195,7 @@ class BackupManagerApp(App):
             self._result("🖥 Virtual machines", False, "virsh (libvirt) isn't installed here.")
             return
         rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
-        vms = [x for x in out.split() if x] if rc == 0 else []
+        vms = [x.strip() for x in out.splitlines() if x.strip()] if rc == 0 else []
         if not vms:
             self._result("🖥 Virtual machines", False, "No virtual machines found (qemu:///system) — or you can't ask "
                          "libvirt as yourself (the libvirt group).")
@@ -50007,7 +52266,7 @@ class BackupManagerApp(App):
                 return "The MAC address looks like aa:bb:cc:dd:ee:ff."
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["host"].strip()):
                 return "The machine's name or IP."
-            if not (v["port"].strip().isdigit() and v["wait"].strip().isdigit()):
+            if not (v["port"].strip().isdecimal() and v["wait"].strip().isdecimal()):
                 return "Port and wait are numbers."
             return None
 
@@ -50203,7 +52462,7 @@ class BackupManagerApp(App):
                 for i in range(len(picked)):
                     if not os.path.isabs(os.path.expanduser(v[f"dir{i}"].strip() or "x")):
                         return "Use full paths for the dump folders (📂 Browse picks one)."
-                return None if v["keep"].strip().isdigit() and int(v["keep"]) >= 1 else "Keep at least 1 dump."
+                return None if v["keep"].strip().isdecimal() and int(v["keep"]) >= 1 else "Keep at least 1 dump."
 
             def where(v: dict | None) -> None:
                 if not v:
@@ -50264,7 +52523,7 @@ class BackupManagerApp(App):
             f = os.path.expanduser(v["folder"].strip()).rstrip("/")
             if not os.path.isabs(f):
                 return "Use a full path for the dump folder."
-            if not v["keep"].strip().isdigit() or int(v["keep"]) < 1:
+            if not v["keep"].strip().isdecimal() or int(v["keep"]) < 1:
                 return "Keep at least 1 dump."
             return None
 
@@ -50988,7 +53247,7 @@ class BackupManagerApp(App):
         def validate(v: dict) -> str | None:
             if not v["pat"].strip():
                 return "Type what to look for."
-            if not v["n"].strip().isdigit() or int(v["n"]) < 1:
+            if not v["n"].strip().isdecimal() or int(v["n"]) < 1:
                 return "N must be 1 or more."
             return None
 
@@ -51841,16 +54100,18 @@ class BackupManagerApp(App):
                              "".join(f"\n     {n}" for n in notes) +
                              "\n     → " + "\n       ".join(dests))
             body = ("\n\n".join(lines) + "\n\nThe jobs that are folded in are removed — their timers turned off, "
-                    "a copy kept in Removed Jobs (↩ Bring Back a Removed Job brings any back). Nothing at any destination "
-                    "is touched.")
+                    "a copy kept in Removed Jobs (↩ Bring Back a Removed Job brings any back). The merge itself touches "
+                    "nothing at any destination.")
 
             def do() -> None:
                 res = []
                 for g, keep, others, sched in plans:
+                    # (a sync that only ran by hand, listed first, stopped a nightly one)
+                    best = sync_most_often(g["jobs"]) if g["kind"] == "sync" else None
                     for o in others:
                         if g["kind"] == "sync":
                             old = json.loads(json.dumps(keep))
-                            merge_syncs(keep, o, keep)
+                            merge_syncs(keep, o, o if o is best else keep)
                             ok, msg = apply_sync_job(self.state, keep, old)
                             if ok:
                                 taken, gone = take_down_sync_job(self.state, o)
@@ -51913,7 +54174,8 @@ class BackupManagerApp(App):
             plan = (f"'{sync_name(keep)}' keeps running and copies {keep.get('source')} to:\n" +
                     "\n".join(f"  • {d}" for d in dests) + f"\n\nRuns: {trig(when)}\nPre-sync steps: both syncs' steps."
                     f"\n\n'{sync_name(other)}' is removed (a copy goes to Removed Jobs). The .sync safety markers "
-                    "at each destination stay valid. Nothing at any destination is touched.")
+                    "at each destination stay valid. Nothing at any destination is touched by the merge itself."
+                    + "".join("\n• " + x for x in sync_merge_notes(keep, other)))
 
             def do() -> None:
                 old = json.loads(json.dumps(keep))
@@ -52057,34 +54319,9 @@ class BackupManagerApp(App):
         def go(v: dict | None) -> None:
             if not v:
                 return
-            q = shlex.quote
-            cl = " ".join(q(x) for x in cli)
             folder = os.path.expanduser(st.get("folder") or "~")
-            # a dump cut short (the connection dropped) would drop the databases and then load only part of them
-            lines = ["set -o pipefail",
-                     f"gzip -t {q(dump)} 2>/dev/null || {{ echo '!!! The dump is damaged or incomplete — nothing was "
-                     "changed.'; exit 1; }}"]
-            if v.get("safety"):
-                user = st.get("user") or ("postgres" if st["type"] == "postgres" else "root")
-                if st["type"] == "postgres":
-                    dump_cmd = f"{cl} exec {q(c)} pg_dumpall --clean --if-exists --username={q(user)}"
-                else:
-                    dump_cmd = (f"{cl} exec {q(c)} sh -c " + q('D=$(command -v mariadb-dump || command -v mysqldump); '
-                                'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --all-databases '
-                                '--single-transaction -uroot'))
-                safe = f"{folder}/{dump_prefix(c)}-before-restore-$(date +%Y-%m-%d_%H%M%S).sql.gz"
-                lines += [f"mkdir -p {q(folder)}", f'S="{safe}"', f'echo "Saving the current database to $S"',
-                          f'{dump_cmd} | gzip > "$S" || {{ echo "!!! The safety dump failed — stopping here."; exit 1; }}']
-            if v.get("stop") and sib:
-                lines += [f"echo 'Stopping {', '.join(sib)}'", f"{cl} stop {' '.join(q(x) for x in sib)}"]
-            lines += [f"echo 'Loading the dump into {c}…'", db_load_bash(cli, c, st["type"], st.get("user") or "", dump)
-                      + " || RC=$?"]
-            if v.get("stop") and sib:
-                lines += [f"echo 'Starting {', '.join(sib)} again'", f"{cl} start {' '.join(q(x) for x in sib)}"]
-            if fetch:
-                lines.append(f"rm -f {q(dump)}")
-            lines.append('exit "${RC:-0}"')
-            cmds = ([fetch] if fetch else []) + [["bash", "-c", "\n".join(lines)]]
+            script = db_restore_script(st, cli, dump, bool(v.get("safety")), sib if v.get("stop") else [], bool(fetch))
+            cmds = ([fetch] if fetch else []) + [["bash", "-c", script]]
 
             def run() -> None:
                 ok = self._run_terminal_steps(cmds, f"🗄 Restoring {c} from {label}")
@@ -52177,6 +54414,18 @@ class BackupManagerApp(App):
             return None
         covered = [as_backed_up(f) for f in folders if as_backed_up(f)]
         missing = [f for f in folders if not as_backed_up(f)]
+        # (is it really in THIS backup? One made before the folder was added to the job: restic restores nothing for it, and ends "fine")
+        for f in list(covered):
+            nodes, err = snap_ls(ctx, snap, f)
+            if nodes is None:      # (couldn't look isn't "not in it": the stack would start with that folder as it is now)
+                self.call_from_thread(self._result, "♻ Restore the stack", False, f"Couldn't look into that backup for {f}: "
+                                      f"{(err or 'no answer').strip()[-200:]}\n\nNothing was changed. Try again.")
+                return
+            if not nodes:
+                up, _e = snap_ls(ctx, snap, os.path.dirname(f.rstrip("/")) or "/")
+                if not any(n.get("path", "").rstrip("/") == f.rstrip("/") for n in up or []):
+                    covered.remove(f)
+                    missing.append(f)
         names = {c["name"]: c.get("labels", {}).get("com.docker.compose.service", "") for c in s.get("containers") or []}
         dbs = []
         for k, j, st in db_dump_steps(self.state):
@@ -52198,9 +54447,15 @@ class BackupManagerApp(App):
             return
         cmp = " ".join(q(x) for x in compose)
         cl = " ".join(q(x) for x in cli)
+        lost = [compose[k + 1] for k, x in enumerate(compose[:-1]) if x == "-f" and not os.path.exists(compose[k + 1])]
+        proj = compose[compose.index("-p") + 1] if "-p" in compose[:-1] else s["name"]
+        down = f"{cmp} down"
+        if lost:      # (compose can't stop it without its file — the very thing that's being brought back: by its label then)
+            down = (f"(IDS=$({cl} ps -aq --filter label=com.docker.compose.project={q(proj)}) && "
+                    f"{{ [ -z \"$IDS\" ] || {{ {cl} stop $IDS && {cl} rm $IDS; }}; }})")
         lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'",
                  # still running (a hung container, no permission): restoring under a live database can damage it
-                 f"{cmp} down || {{ echo " + q(f"❌ Couldn't stop {s['name']} — nothing was restored.") + "; exit 1; }"]
+                 f"{down} || {{ echo " + q(f"❌ Couldn't stop {s['name']} — nothing was restored.") + "; exit 1; }"]
         # files only half restored (no permission on a database folder, disk full…): the stack stays stopped —
         # starting a database on a mix of old and new files can damage it
         stop = (" || { echo " + q(f"❌ Restoring the files failed — {s['name']} stays stopped (its folders may be half "
@@ -52639,9 +54894,9 @@ class BackupManagerApp(App):
                              "If Backrest still runs this repository, change its password there too. ") +
                             "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one.")
             # the password file: keep the old one (private) and write the new one
-            shared = [j2["name"] for k2, j2 in all_jobs(self.state) if k2 in ("restic", "borg", "kopia")
+            shared = [j2["name"] for k2, j2 in all_jobs(self.state) if k2 in ("restic", "borg", "kopia", "tar")
                       for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == pf
-                      and r2["repo"] != r["repo"]]
+                      and (r2["repo"] != r["repo"] or k2 == "tar")]     # (an encrypted tar job keeps the old one)
             target = pf
             fd2 = None
             if shared:   # another repository uses the same file with the old password: give this one its own file
@@ -52901,7 +55156,7 @@ class BackupManagerApp(App):
                 return "There's already a replication with that name."
             if not v["source"].strip() or not v["target"].strip():
                 return "Fill in what to replicate and where."
-            if not v["keep"].strip().isdigit() or int(v["keep"]) < 2:
+            if not v["keep"].strip().isdecimal() or int(v["keep"]) < 2:
                 return "Keep at least 2 (the last one is what the next run builds on)."
             for what, x in (("What to replicate", v["source"].strip()), ("Where to", v["target"].strip())):
                 why = rep_name_chars_problem(x)
@@ -52985,17 +55240,24 @@ class BackupManagerApp(App):
             {"kind": "input", "id": "user", "label": "Login name (one per computer):",
              "value": socket.gethostname().split(".")[0]},
             {"kind": "checkbox", "id": "ao", "value": True, "label": "Append-only (recommended)"},
+            {"kind": "checkbox", "id": "loosen", "value": False,
+             "label": "The server is set the other way now: change append-only for EVERY computer that uses it"},
+            {"kind": "checkbox", "id": "relogin", "value": False,
+             "label": "That login name exists there and is this computer's: give it a new password"},
             {"kind": "select", "id": "job", "label": "Add it as a destination of:", "value": "",
              "options": [("(no job — just set up the server)", "")] + [(j["name"], j["name"]) for j in jobs]},
         ]
 
         def validate(v: dict) -> str | None:
-            if not v["port"].strip().isdigit():
+            if not v["port"].strip().isdecimal():
                 return "The port is a number."
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["user"].strip()):
                 return "Login name: letters, digits, - _ . only."
             if not v["data"].startswith("/") or re.search(r"[\s'\"$`]", v["data"]):
                 return "Data folder: a full path without spaces."
+            if os.path.normpath(v["data"]) in ("/", "/home", "/root", "/etc", "/usr", "/var", "/srv", "/opt", "/mnt", "/media", "/boot",
+                                               "/tmp", "/run", "/lib", "/bin", "/sbin", "/dev", "/proc", "/sys"):
+                return "That folder belongs to the system: name one inside it, like /srv/restic."
             return None
 
         def go(v: dict | None) -> None:
@@ -53006,7 +55268,7 @@ class BackupManagerApp(App):
             pw = secrets.token_urlsafe()
             ssh = ["-i", os.path.expanduser(h["key_file"]), "-o", "StrictHostKeyChecking=accept-new"]
             tmpd = tempfile.mkdtemp(prefix="bm-rest-")
-            (Path(tmpd) / "setup.sh").write_text(rest_server_setup_sh(user, data, port, ao))
+            (Path(tmpd) / "setup.sh").write_text(rest_server_setup_sh(user, data, port, ao, bool(v.get("loosen")), bool(v.get("relogin"))))
             pwf = Path(tmpd) / "pw"
             pwf.write_text(pw + "\n")
             pwf.chmod(0o600)
@@ -53025,7 +55287,7 @@ class BackupManagerApp(App):
                 return
             SERVER_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
             os.chmod(SERVER_SECRETS_DIR, 0o700)
-            envf = SERVER_SECRETS_DIR / f"rest-{h['host']}-{port}.env"
+            envf = SERVER_SECRETS_DIR / f"rest-{h['host']}-{port}-{user}.env"
             fd = os.open(envf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(rest_server_env_text(user, pw, h["host"], port))
@@ -53198,6 +55460,9 @@ class BackupManagerApp(App):
                    "sources": parse_source_lines(v["src"]),
                    "schedule": v["schedule"],
                    "keep": dict(zip(("daily", "weekly", "monthly"), kd)) if kd else {}}
+            own = pbs_own_id([*self.state.get("pbs_jobs", []), job], job)
+            if own:
+                job["backup_id"] = own
             ok, msg = install_pbs_job(job)
             self.state.setdefault("pbs_jobs", []).append(job)
             save_state(self.state)
@@ -54228,6 +56493,12 @@ class BackupManagerApp(App):
                                    "primary", validate), go)
 
     def _doctor_fix(self, kind: str, job: dict, act: str) -> None:
+        now = current_job(self.state, kind, job)
+        if now is None:      # (written again, it ran with no page showing it)
+            self._result("🩺 Setup Doctor", False, "That job isn't there any more, so nothing was done. The list is checked again.")
+            self._doctor_run()
+            return
+        job = now
         ok, msg = True, ""
         if act.startswith("merge:"):
             _m, mk, nm = act.split(":", 2)
@@ -54450,6 +56721,8 @@ class BackupManagerApp(App):
         name = f"'{ident}'" if ident else f"the '{key.replace('_', ' ')}' setting"
 
         def go() -> None:
+            gone = next((j for j in self.state.get(key, []) if isinstance(j, dict) and _act_ident(_act_clean(j)) == ident), None) \
+                if link.get("change") == "added" and ident and isinstance(self.state.get(key), list) else None
             ok, msg = activity_undo_entry(self.state, link)
             if not ok:
                 self._result("↩ Undo", False, msg)
@@ -54472,8 +56745,17 @@ class BackupManagerApp(App):
                     notes.append("Only the settings were put back — open it on its page and press Save (or "
                                  "Restart) so its service files match.")
                 elif link.get("change") == "added" and key in ("restic_jobs", "backup_jobs", "syncs", "mounts"):
-                    notes.append("Its settings are gone again; if it had a timer or service, remove that on its page "
-                                 "with the job still listed, or ignore the leftover file.")
+                    # (its script and timer too: they went on running, on no page any more)
+                    if gone is not None and key == "restic_jobs":
+                        remove_restic_job_files(gone["name"], gone)
+                    elif gone is not None and key == "backup_jobs":
+                        remove_backup_job_files(gone["engine"], gone["name"], gone)
+                    elif gone is not None and key == "syncs":
+                        done, left = take_down_sync_job(self.state, gone)
+                        if not done:
+                            notes.append("⚠️ " + "; ".join(left))
+                    notes.append("Its script and timer are removed too. The backups or copies it made stay." if key != "mounts" else
+                                 "Its settings are gone again; its mount service is still there — 🩺 Setup Doctor lists it.")
             except Exception as e:  # noqa: BLE001
                 notes.append(f"⚠️ Rewriting its files failed: {e}")
             log_activity("Undo", f"Undid: {a.get('what', '')}", "\n".join(notes))
@@ -54916,7 +57198,7 @@ class BackupManagerApp(App):
         elif bid == "btn-trash-settings":
             def validate(v: dict) -> str | None:
                 k = v["keep"].strip().upper()
-                return None if k == "N" or (k.isdigit() and int(k) <= 3650) else \
+                return None if k == "N" or (k.isdecimal() and int(k) <= 3650) else \
                     "Type a number of days (1–3650), 0 to keep them until you delete them, or N."
 
             def save(v: dict | None) -> None:
@@ -55398,7 +57680,7 @@ class BackupManagerApp(App):
             self._rec_refresh()
         if view_id == "view-activity":
             self._act_refresh()
-        if view_id == "view-doctor" and getattr(self, "_doctor_rows", None) is None:
+        if view_id == "view-doctor":      # (at every opening: an old list offered fixes for jobs as they were then)
             self._doctor_run()
         if view_id == "view-findfile":
             self._ff_show()
@@ -55773,7 +58055,8 @@ class BackupManagerApp(App):
 
     @work(group="repo-repair")
     async def _repair_run(self, kind: str, job: dict, step: int, do_check: bool) -> None:
-        ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+        # (a merged plan: each of its repositories — only the first was repaired, and "the check passed" said for all)
+        ctxs = [self._restic_ctx_for_br(d) for d in br_dests(job)] if kind == "backrest" else \
             [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
         if step == 3:
             args = ["repair", "snapshots", "--forget"]
@@ -56052,7 +58335,7 @@ class BackupManagerApp(App):
         ]
 
         def validate(v: dict) -> str | None:
-            if "percent" in v and (not v["percent"].strip().isdigit() or int(v["percent"]) > 100):
+            if "percent" in v and (not v["percent"].strip().isdecimal() or int(v["percent"]) > 100):
                 return "Use a percentage from 0 to 100."
             if v["action"] == "schedule" and (not v["sched-custom"].strip() or v["sched-custom"].lower() == "manual"):
                 return "Enter a schedule."
@@ -56071,6 +58354,9 @@ class BackupManagerApp(App):
                 c["enabled"], c["schedule"] = True, v["sched-custom"].strip()
             elif v["action"] == "off":
                 c["enabled"] = False
+            elif c.get("enabled") and v["sched-custom"].strip() not in ("", c.get("schedule") or CHECK_DEFAULT_SCHEDULE):
+                self.notify("The check starts now. Its new schedule was NOT saved: choose 'on a schedule' for that.",
+                            severity="warning", timeout=10)
             ok, msg, script = install_check(kind, job, self.state)
             save_state(self.state)
             if v["action"] != "run":
@@ -56262,7 +58548,7 @@ class BackupManagerApp(App):
             if len(br_dests(job)) > 1 and not any(v.get(f"dest{i}") for i in range(len(br_dests(job)))):
                 return "Keep at least one destination switched on (or turn the plan's timer off instead)."
             for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly", "keep-monthly", "keep-yearly"):
-                if not (v.get(k) or "0").isdigit():
+                if not (v.get(k) or "0").isdecimal():
                     return "Retention values must be whole numbers."
             maps, err = parse_mappings(v["maps"])
             if err:
@@ -57026,6 +59312,8 @@ class BackupManagerApp(App):
 
     def _scp_run(self, h: dict, direction: str, src: str, dst: str, o: dict, existed: bool = True) -> None:
         t = self._scp_target(h)
+        if not h.get("alias") and ":" in str(h.get("host") or ""):      # (an IPv6 address: in brackets, or scp takes its first part as the host)
+            t = (f"{h['user']}@" if h.get("user") else "") + f"[{str(h['host']).strip('[]')}]"
         args = ["scp"] + self._scp_mux() + self._scp_args(h) + ["-r", "-q"]
         if o.get("preserve"):
             args.append("-p")
@@ -57033,8 +59321,14 @@ class BackupManagerApp(App):
             args.append("-C")
         if o.get("limit"):
             args += ["-l", str(int(float(o["limit"]) * 8192))]     # scp counts Kbit/s
-        rsrc = f"{t}:{src}" if direction == "down" else src
-        rdst = f"{t}:{dst}" if direction == "up" else dst
+        # (scp before OpenSSH 9 hands the remote name to a shell there: a space broke it, and a name like $(…) was run)
+        ver = re.search(r"OpenSSH_(\d+)\.(\d+)", subprocess.run(["ssh", "-V"], capture_output=True, text=True).stderr or "")
+        v = (int(ver.group(1)), int(ver.group(2))) if ver else (9, 0)
+        far = self._rq if v < (9, 0) else str
+        if (8, 7) <= v < (9, 0):      # (there both ways exist, and which is the default depends on the distribution: the old one, said)
+            args.insert(1, "-O")
+        rsrc = f"{t}:{far(src)}" if direction == "down" else src
+        rdst = f"{t}:{far(dst)}" if direction == "up" else dst
         args += [rsrc, rdst]
         name = os.path.basename(src.rstrip("/")) or src
         target = os.path.join(dst, name) if direction == "down" else f"{dst.rstrip('/')}/{name}"
@@ -57240,6 +59534,7 @@ class BackupManagerApp(App):
 
     def _disk_guarded(self, d: dict, title: str, what: str, extra: list[dict], button: str, go,
                       typed: bool = True, validate_extra=None) -> None:
+        erases = typed
         block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
         if block:
             self._show_text("Can't change a device that's in use", block)
@@ -57254,6 +59549,9 @@ class BackupManagerApp(App):
                 {"kind": "checkbox", "id": "override", "value": False,
                  "label": "Override the protection — I have a backup and accept the risk"},
             ]
+        mounts = fstab_lines_of(d, getattr(self, "disk_rows", [])) if erases else []
+        if mounts:
+            fields += self._fstab_off_fields(mounts)
         if typed:
             fields.append({"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""})
 
@@ -57265,7 +59563,52 @@ class BackupManagerApp(App):
             return validate_extra(v) if validate_extra else None
 
         self.push_screen(FormModal(title, fields, button, "error", validate),
-                         lambda v: (go(v) if self._disk_still_same(d) else None) if v else None)
+                         lambda v: self._disk_go(d, v, go, mounts) if v else None)
+
+    def _disk_go(self, d: dict, v: dict, go, mounts: list[dict]) -> None:
+        if not self._disk_still_same(d):
+            return
+        go(v)
+        if v.get("fstab_off"):
+            self._fstab_off_if_gone(mounts)
+
+    @staticmethod
+    def _fstab_off_fields(mounts: list[dict]) -> list[dict]:
+        hard = [e for e in mounts if not {"nofail", "noauto"} & set(e["options"].split(","))]
+        return [{"kind": "note", "value": "[yellow]⚠️ /etc/fstab mounts this at " + ", ".join(e["file"] for e in mounts) + ".[/yellow] "
+                 "Once it's erased, that line points to nothing" + (" — and the next start would stop in emergency mode, because the "
+                                                                    "line doesn't say 'nofail'." if hard else ".")},
+                {"kind": "checkbox", "id": "fstab_off", "value": True,
+                 "label": "Switch that line off afterwards (kept in the file; 📌 fstab can switch it on again)"}]
+
+    def _fstab_off_if_gone(self, mounts: list[dict]) -> None:
+        """After an erase: the fstab lines of what's gone are switched off. Only what is really gone — an erase that failed or was
+        stopped leaves its line alone."""
+        rows, err = list_block_devices()
+        if mounts and (err or not rows):      # (no answer isn't "gone": a good line was switched off, and the disk missing at the next start)
+            self._result("📌 fstab", False, "Couldn't look at the disks afterwards, so /etc/fstab wasn't changed. If the erase worked, switch "
+                         "off its line for " + ", ".join(e["file"] for e in mounts) + " before the next restart.")
+            return
+        ids = {x["path"]: x["uuid"] for x in rows}
+        gone = [e for e in mounts if ids.get(e["dev"], "") != e["dev_uuid"]]
+        base = read_fstab() if gone else None
+        if base is None:
+            if gone:
+                self._result("📌 fstab", False, "/etc/fstab couldn't be read. Switch off its line for "
+                             + ", ".join(e["file"] for e in gone) + " before the next restart.")
+            return
+        want, text = {(e["spec"], e["file"]) for e in gone}, base
+        found = [x for x in parse_fstab(base) if (x["spec"], x["file"]) in want and not x["disabled"]]
+        for e in sorted(found, key=lambda x: x["line"], reverse=True):
+            text = fstab_with(text, None, e["line"], disabled=True)
+        if found:
+            ok, msg = apply_fstab(text, base)
+            if not ok:
+                self._result("📌 fstab", False, "Its line couldn't be switched off: " + msg[:400] + "\n\nDo it on 📌 fstab before the next "
+                             "restart: " + ", ".join(e["file"] for e in found))
+            else:
+                log_activity("fstab", "Switched off after an erase: " + ", ".join(e["file"] for e in found))
+                self.notify("Switched off in /etc/fstab (what it mounted is erased): " + ", ".join(e["file"] for e in found), timeout=12)
 
     def _disk_still_same(self, d: dict) -> bool:
         """Right before a disk tool changes anything: the disks are read again — is the kernel name still the SAME
@@ -57276,7 +59619,7 @@ class BackupManagerApp(App):
         why = None
         if not now:
             why = f"{d['path']} isn't there any more."
-        elif now["stable"] != d["stable"] or now["size"] != d["size"]:
+        elif now["stable"] != d["stable"] or now["size"] != d["size"] or (d.get("seq") and now.get("seq") != d["seq"]):
             why = (f"{d['path']} is a different drive now ({now['stable']}, {human_size(now['size'])}) — was it "
                    "unplugged and another one plugged in?")
         else:
@@ -57696,8 +60039,10 @@ class BackupManagerApp(App):
                 return "A protected device is ticked — tick the override box if you really mean it."
             if zfs:
                 if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,60}", v["name"]) or \
-                        v["name"] in ("mirror", "raidz", "raidz1", "raidz2", "raidz3", "spare", "log", "cache"):
+                        re.match(r"(mirror|raidz|draid|spare)", v["name"]) or v["name"] in ("log", "cache", "special", "dedup"):
                     return "Pool name: start with a letter; letters, digits, _ . : - (not mirror / raidz / spare…)."
+                if v["name"] in _quiet_out(["zpool", "list", "-H", "-o", "name"]).split():      # (said before anything is erased)
+                    return f"There's a pool called {v['name']} already: choose another name."
                 if v["mp"].strip() and not v["mp"].strip().startswith("/"):
                     return "The mount point must start with /."
             parents = {x["path"]: x.get("parent") for x in devs}
@@ -57709,6 +60054,7 @@ class BackupManagerApp(App):
             if not v or not all(self._disk_still_same(x) for x in picked(v)) or not self._prime_sudo():
                 return
             devs = picked(v)
+            mounts = [e for x in devs for e in fstab_lines_of(x, [y for y, _w in cands])]
             n = len(devs)
             wipe = [s for x in devs for s in wipe_all_steps(x)]
             if zfs:
@@ -57725,9 +60071,10 @@ class BackupManagerApp(App):
                 cmd.append(v["name"])
                 if v["layout"] not in ("single", "stripe"):
                     cmd.append(v["layout"])
-                cmd += [x["stable"] for x in devs]
+                cmd += [disk_target(x) for x in devs]      # (a name from what was ON it is gone after the erase)
                 ok = self._run_terminal_steps(wipe + [cmd], f"Creating ZFS pool '{v['name']}' ({v['layout']}) on "
                                                             f"{n} disk(s).")
+                self._fstab_off_if_gone(mounts)
                 self.set_status(f"✅ ZFS pool {v['name']} created." if ok else "⚠️ Stopped — see the terminal output.")
                 self.refresh_disks_page()
                 try:
@@ -57742,6 +60089,7 @@ class BackupManagerApp(App):
                        "-m", meta] + [x["path"] for x in devs]
                 ok = self._run_terminal_steps(wipe + [cmd], f"Creating a Btrfs filesystem ({v['layout']}) on {n} "
                                                             "disk(s).")
+                self._fstab_off_if_gone(mounts)
                 self.set_status("✅ Btrfs filesystem created." if ok else "⚠️ Stopped — see the terminal output.")
                 first = devs[0]
                 self._disk_after(first.get("parent") or first["path"], ok and v["mount"], first["path"])
@@ -57763,9 +60111,15 @@ class BackupManagerApp(App):
             return
         members = []
         for pl in pools:
+            bad_at = None      # (a RAID-Z's, a cache's, a spare's disk can't be mirrored this way)
             for line in _quiet_out(["sudo", "-n", "zpool", "status", "-P", pl]).splitlines():
+                ind = len(line) - len(line.lstrip())
+                if bad_at is not None and line.strip() and ind <= bad_at:
+                    bad_at = None
+                if re.match(r"\s*(raidz|draid|cache|logs|spares|special|dedup)", line):
+                    bad_at = ind
                 m = re.match(r"\s+(/dev/\S+)\s+(\S+)", line)
-                if m:
+                if m and bad_at is None:
                     members.append((f"{pl}: mirror {m.group(1).rsplit('/', 1)[-1]} ({m.group(2)})", f"{pl}|{m.group(1)}"))
         if not members:
             self._show_text("No devices found", "Couldn't read the pools' devices (zpool status).")
@@ -57780,7 +60134,7 @@ class BackupManagerApp(App):
         def go(v: dict) -> None:
             pool, dev = v["target"].split("|", 1)
             ok = self._run_terminal_steps([*wipe_all_steps(d),
-                                           ["sudo", "zpool", "attach", "-f", pool, dev, d["stable"]]],
+                                           ["sudo", "zpool", "attach", "-f", pool, dev, disk_target(d)]],
                                           f"Adding {d['stable']} to {pool} as a mirror of {dev}.")
             self.set_status(f"✅ Added to {pool} — resilvering." if ok else "⚠️ Stopped — see the terminal output.")
             self.refresh_disks_page()
@@ -57947,12 +60301,17 @@ class BackupManagerApp(App):
             self._show_text("Nothing to mount", "No drive with a filesystem was found. Format one first on "
                                                 "Storage → Disks & Partitions.")
             return
-        pre = next((d for d in cands if d["path"] == preselect or d["stable"] == preselect), None)
+        pre = next((d for d in cands if d["path"] == preselect or d["stable"] == preselect or
+                    d["path"] == os.path.realpath(preselect or "/-")), None)
         if preselect and not pre:
             raw = next((d for d in devices if d["path"] == preselect), None)
             if raw and not raw["fstype"]:
                 self._show_text("No filesystem", f"{raw['stable']} has no filesystem yet — format it first.")
                 return
+            # (never another one in its place: after unlocking a disk, the first partition of the list was offered instead)
+            self._show_text("Not found yet", f"{preselect} has no filesystem this page can see yet. Refresh 💽 Disks & Partitions, then "
+                                             "pick it there and mount it.")
+            return
         pre = pre or cands[0]
         in_fstab = {}
         try:
@@ -58378,7 +60737,9 @@ class BackupManagerApp(App):
                 return "What to mount, mount point and type are all required."
             if not (v["file"].startswith("/") or v["file"] in ("none", "swap")):
                 return "The mount point must be an absolute path (or 'none' for swap)."
-            if not v["dump"].isdigit() or not v["pass"].isdigit():
+            if re.search(r"\s", v["type"].strip()):
+                return "The filesystem type is one word (ext4, btrfs, cifs…)."
+            if not v["dump"].isdecimal() or not v["pass"].isdecimal():
                 return "Dump and fsck order are numbers."
             if system and not v.get("sure"):
                 return "Tick the confirmation box to change a system entry."
@@ -59008,10 +61369,9 @@ class BackupManagerApp(App):
                             br_msgs.append(f"✅ renamed in {conf}")
                         else:
                             br_msgs.append(f"❌ {conf}: {bmsg}")
-                carry = True
-            if not carry:
-                self._result(f"{'Renamed' if how == 'rename' else 'Copied'} {name}:", True,
-                             f"{'Renamed' if how == 'rename' else 'Copied'} {name}: → {new}:" +
+            if not carry:      # (unticked: only what was asked for, also when it was renamed in Backrest's config)
+                self._result(f"{'Renamed' if how == 'rename' else 'Copied'} {name}:", not any(x.startswith("❌") for x in br_msgs),
+                             f"{'Renamed' if how == 'rename' else 'Copied'} {name}: → {new}:" + "".join("\n" + x for x in br_msgs) +
                              ("\n\nNothing else used it." if how == "rename" and not uses else ""))
                 return
             self.set_status(f"✅ Renamed {name} → {new}. Updating everything that uses it…")
@@ -59211,6 +61571,13 @@ class BackupManagerApp(App):
         with self.suspend():
             print(f"\n>>> {shlex.join(shown)}\n", flush=True)
             rc = subprocess.run(cmd).returncode
+            if rc == 0 and oauth and not has_browser and not rclone_signed_in(name):
+                print("\nNo browser on this screen, so nobody signed in yet. Answer 'n' to \"Use web browser to automatically "
+                      "authenticate\": rclone shows a line to run on a computer that has one, and asks for what it prints.\n", flush=True)
+                subprocess.run(["rclone", "config", "reconnect", f"{name}:"])
+                if not rclone_signed_in(name):
+                    print(f"\n⚠️ '{name}' is made, but not signed in: backups to it fail until you do "
+                          f"(rclone config reconnect {name}:).")
             if rc == 0:
                 print(f"\n✅ Remote '{name}' created.")
             else:
@@ -60058,11 +62425,13 @@ class BackupManagerApp(App):
         return [j for j in self.state.get("backup_jobs", []) if j.get("engine") == engine]
 
     def refresh_engine_tables(self) -> None:
+        states = unit_states([f"{backup_unit_base(e, j['name'])}.{x}" for e in BACKUP_ENGINES for j in self._engine_jobs(e)
+                              for x in ("timer", "service")])
         for engine, eng in BACKUP_ENGINES.items():
             t = self.query_one(f"#{engine}-table", DataTable)
             t.clear()
             for j in self._engine_jobs(engine):
-                tstat = get_unit_timer_status(backup_unit_base(engine, j["name"]))
+                tstat = get_unit_timer_status(backup_unit_base(engine, j["name"]), states)
                 if eng["dwm"]:
                     ret = f"{j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m" + (
                         f" / {j['keep_yearly']}y" if j.get("keep_yearly") else "")
@@ -60222,9 +62591,13 @@ class BackupManagerApp(App):
 
         needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
         pass_file = ""
-        if needs_pass:
+        was = next((j for j in self.state.get("backup_jobs", []) if j.get("engine") == engine and j["name"] == name), None)
+        if needs_pass and was and not v.get("passfile") and not v.get("rawpass") and was.get("password_file") and \
+                repo_key(was.get("repo", "")) == repo_key(repo):
+            pass_file = was["password_file"]
+        elif needs_pass:
             pass_file = str(ensure_restic_password_file(
-                f"{engine}-{name}",
+                free_secret_slug(self.state, f"{engine}-{name}", engine, name),
                 custom_pass_file=v.get("passfile", ""),
                 raw_password=v.get("rawpass", ""),
                 generate_if_missing=not v.get("import"),
@@ -60252,6 +62625,8 @@ class BackupManagerApp(App):
 
         jobs = self.state.setdefault("backup_jobs", [])
         previous = next((j for j in jobs if j.get("engine") == engine and j["name"] == name), None)
+        if previous is None:
+            forget_job_notes(backup_logs_dir(engine), name)
         if previous:
             # Editing keeps everything the editor doesn't show (limits & always unlock, alert channel, tag,
             # checks, drills, crumbs…) and the timer as it was; only what the editor shows changes.
@@ -60275,8 +62650,8 @@ class BackupManagerApp(App):
         if previous and previous.get("extra_repos"):
             # Editing must keep the job's extra destinations (managed under 🗂️ Destinations).
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
-        self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
-        self.state["backup_jobs"].append(job)
+        self.state["backup_jobs"] = list(jobs)
+        put_in_place(self.state["backup_jobs"], job, lambda j: j.get("engine") == engine and j["name"] == name)
         # (a new local kopia folder: made now, while you're here — only for destinations new in this save, or one that
         # couldn't be made the last time)
         if previous and previous.get("kopia_folders_todo"):
@@ -60576,13 +62951,14 @@ class BackupManagerApp(App):
 
     def _on_discovery_source_changed(self, src: str) -> None:
         path_input = self.query_one("#disc-path", Input)
+        was, self._disc_src_was = getattr(self, "_disc_src_was", LOCAL_SOURCE), src
         if src == LOCAL_SOURCE:
             path_input.placeholder = "Folder on this computer, e.g. /mnt/usb/backups (blank = home folder)"
             if not path_input.value.startswith(("/", "~")):
                 path_input.value = str(HOME)
         else:
             path_input.placeholder = f"Folder inside {src} (blank = whole remote), or use Browse…"
-            if path_input.value.startswith(("/", "~")) or is_rclone_remote(path_input.value):
+            if was != src and (path_input.value.startswith(("/", "~")) or is_rclone_remote(path_input.value)):
                 path_input.value = ""
         self._update_discovery_target()
 
@@ -60626,10 +63002,18 @@ class BackupManagerApp(App):
             return
         self._switch_to_view("view-discover")
         self._refresh_discovery_remotes()  # make sure this remote is in the Source list
-        with self.prevent(Select.Changed):
-            self.query_one("#disc-remote", Select).value = r["name"]
+        sel = self.query_one("#disc-remote", Select)
+
+        def choose() -> None:       # (once its list is filled: on a page never opened before, the app ended here)
+            with self.prevent(Select.Changed):
+                if r["name"] in [x["name"] for x in self.remotes_list]:
+                    sel.value = r["name"]
+            self._on_discovery_source_changed(r["name"])
         self.query_one("#disc-path", Input).value = ""
-        self._on_discovery_source_changed(r["name"])
+        if sel.is_mounted:
+            choose()
+        else:
+            self.set_timer(0.5, choose)
         # Runs after the view switch's own focus change, so the Browse button ends up focused.
         self.call_after_refresh(lambda: self.query_one("#btn-disc-browse", Button).focus())
         self.set_status(
@@ -60948,16 +63332,26 @@ class BackupManagerApp(App):
         ocs = "/home/partimag"
         q = shlex.quote
         lines = [f"sudo mkdir -p {ocs} || exit 1"]
-        mounted = False
+        mounted = remote = False
         if loc.rstrip("/") != ocs:
             mounted = True
             lines.append(f'if findmnt -rn {ocs} >/dev/null; then echo "{ocs} is already a mount point — unmount it first."; exit 1; fi')
             if is_rclone_remote(loc):
-                lines.append(f"sudo rclone mount {q(loc)} {ocs} --config {q(rclone_config_path())} "
-                             f"--vfs-cache-mode writes --daemon || {{ echo 'Could not mount {loc}'; exit 1; }}")
+                remote = True
+                # (a copy of your rclone settings for root: rclone writes the file again when a login is refreshed, and yours
+                # then belonged to root, closed to your own backups)
+                lines += [f"RNAME={q(loc.split(':', 1)[0])}", f"CONF={q(str(rclone_config_path()))}", f"CACHE={CLONEZILLA_CACHE}",
+                          "RC_DIR=$(sudo mktemp -d /run/bm-clonezilla.XXXXXX) || exit 1",
+                          "trap 'sudo rm -rf -- \"$RC_DIR\"' EXIT",
+                          'sudo install -m 600 "$CONF" "$RC_DIR/rclone.conf" && sudo cp "$RC_DIR/rclone.conf" "$RC_DIR/before" || exit 1',
+                          'sudo install -d -m 700 "$CACHE" || exit 1',
+                          f'sudo rclone mount {q(loc)} {ocs} --config "$RC_DIR/rclone.conf" --cache-dir "$CACHE" '
+                          f"--vfs-cache-mode writes --daemon || {{ echo {q('Could not mount ' + loc)}; exit 1; }}"]
             else:
-                lines.append(f"sudo mount --bind {q(loc)} {ocs} || {{ echo 'Could not bind-mount {loc}'; exit 1; }}")
+                lines.append(f"sudo mount --bind {q(loc)} {ocs} || {{ echo {q('Could not bind-mount ' + loc)}; exit 1; }}")
         lines += ["sudo clonezilla", "RC=$?"]
+        if remote:
+            lines.append(CLONEZILLA_UPLOAD_BASH)
         if mounted:
             lines.append(f"sudo umount {ocs} 2>/dev/null || sudo umount -l {ocs}")
         lines.append("exit $RC")
@@ -60965,7 +63359,9 @@ class BackupManagerApp(App):
             print(f"\n>>> Clonezilla with image location {loc}\n")
             res = subprocess.run(["bash", "-c", "\n".join(lines)])
             input("\nPress Enter to return to Backup Manager...")
-        self.set_status("✅ Clonezilla session ended." if res.returncode == 0 else f"⚠️ Clonezilla exited with {res.returncode}.")
+        self.set_status("✅ Clonezilla session ended." if res.returncode == 0 else
+                        "⚠️ The image is NOT fully uploaded yet — it's still in /home/partimag; don't shut down before it's done."
+                        if res.returncode == 75 else f"⚠️ Clonezilla exited with {res.returncode}.")
         self.refresh_clonezilla()
 
     # --- ZFS snapshots ---
@@ -61181,8 +63577,15 @@ class BackupManagerApp(App):
                 sink = f"rclone rcat --timeout=30m {shlex.quote(dest)}"
             else:
                 dest = os.path.expanduser(dest)
-                Path(dest).parent.mkdir(parents=True, exist_ok=True)
-                sink = f"cat > {shlex.quote(dest)}"
+                if os.path.exists(dest):
+                    self._result(f"📤 Send {snap_id}", False, f"{dest} exists already. Choose another name: it would be replaced.")
+                    return
+                try:
+                    Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                except OSError as e:
+                    self._result(f"📤 Send {snap_id}", False, f"Can't write there: {e.strerror or e}")
+                    return
+                sink = f"(umask 077; cat > {shlex.quote(dest)})"      # (a whole dataset: for your eyes only)
             cmd = f"sudo {src_cmd} | zstd -T0 -c | {sink}"
             with self.suspend():
                 print(f"\n>>> {cmd}\n")
@@ -61360,8 +63763,12 @@ class BackupManagerApp(App):
         def apply(new: dict) -> None:
             if not self._prime_sudo():
                 return
+            was = copy.deepcopy(j)
             j.update(new)
             ok, msg = generate_snapshot_job(j)
+            if not ok:       # (its script still has the old numbers: so does the list)
+                j.clear()
+                j.update(was)
             save_state(self.state)
             self._refresh_snapshot_schedules(fs)
             self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
@@ -61550,6 +63957,10 @@ class BackupManagerApp(App):
                 # the timer and on/off switches as you set them (not "on" again for a paused job)
                 "timer_enabled": res.get("timer_enabled", (existing or {}).get("timer_enabled", True)),
                 "dest_on": res.get("dest_on"),
+                # (the form opened again with "Also back up to" empty: saved like that, that place was never backed up)
+                "extra_new": res.get("extra_new") or [], "extra_known": res.get("extra_known") or {},
+                **{k: res.get(k, (existing or {}).get(k)) for k in ("keep_hourly", "keep_last", "converted_from")
+                   if k in res or k in (existing or {})},
             }
 
             def handle(again: dict | None) -> None:
@@ -62036,6 +64447,9 @@ class BackupManagerApp(App):
     def _handle_sshc_button(self, bid: str) -> bool:
         if not bid.startswith("btn-sshc-") and bid != "btn-ssh-open":
             return False
+        if bid == "btn-sshc-add":
+            self._ssh_add_host()
+            return True
         cmd = self.query_one("#sshc-cmd", Input).value.strip()
         if bid == "btn-ssh-open":
             h = self._ssh_selected_host()
@@ -62078,7 +64492,7 @@ class BackupManagerApp(App):
                 target = v["target"].strip()
                 user, _, rest = target.rpartition("@")
                 host, _, port = rest.partition(":")
-                if not port.isdigit():
+                if not port.isdecimal():
                     host, port = rest, v.get("port") or "22"
                 self._ssh_open_session({"user": user, "host": host, "port": port, "key_file": v.get("key", "")},
                                        cmd)
@@ -62187,7 +64601,7 @@ class BackupManagerApp(App):
         def validate(v: dict) -> str | None:
             if not REP_HOST_RE.fullmatch(v["host"].strip()):
                 return "The address: an IP like 192.168.1.50 or a name like nas.local (the user goes below)."
-            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+            if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
             if not REP_USER_RE.fullmatch(v["user"].strip()):
                 return "Type the user name to log in as on that host (letters, digits and . _ - only)."
@@ -62280,7 +64694,7 @@ class BackupManagerApp(App):
             if not host or not REP_HOST_RE.fullmatch(host):
                 return ("Type the host's address: an IP like 192.168.1.50, or a name like nas.local (letters, digits "
                         "and . - _ : only).")
-            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+            if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
             if not REP_USER_RE.fullmatch(v["user"].strip()):
                 return "Type the user name to log in as on that host (letters, digits and . _ - only)."
@@ -62331,7 +64745,7 @@ class BackupManagerApp(App):
     def _ssh_add_test(self, user: str, host: str, port: str, key: str) -> None:
         h = {"user": user, "host": host, "port": port, "key_file": key}
         self.call_from_thread(self.set_status, f"🧪 Testing the key login to {user}@{host}…")
-        rc, out = _run_quiet(ssh_base_args(h, batch=True) + [f"{user}@{host}", "echo SSH_KEY_AUTH_OK"], timeout=25)
+        rc, out = _run_quiet(ssh_base_args(h, batch=True) + ["-o", "StrictHostKeyChecking=accept-new", f"{user}@{host}", "echo SSH_KEY_AUTH_OK"], timeout=25)
         if rc == 0 and "SSH_KEY_AUTH_OK" in out:
             def ok() -> None:
                 self._record_ssh_host(user, host, port, key)
@@ -62448,7 +64862,7 @@ class BackupManagerApp(App):
     def ssh_test_worker(self, h: dict) -> None:
         target = f"{h['user']}@{h['host']}"
         self.call_from_thread(self.set_status, f"🧪 Testing SSH to {target}…")
-        cmd = ["ssh", "-p", str(h["port"]), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+        cmd = ["ssh", "-p", str(h["port"]), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
         if h.get("key_file"):
             cmd += ["-i", os.path.expanduser(h["key_file"])]
         try:
@@ -63336,8 +65750,7 @@ class BackupManagerApp(App):
             print(">>> Testing a brand-new key login…")
             q = shlex.quote
             rc, result = self._remote_run_batch(
-                h, f"if grep -q '^APPLIED=yes' {q(out)}; then touch {q(confirm)}; fi; "
-                   f"cat {q(out)}; rm -f {q(out)} {q(helper)} {q(new_conf)}")
+                h, harden_confirm_cmd(out, confirm, helper, new_conf))
             st = parse_harden_status(result)
             confirmed = rc == 0 and st["applied"]
             relogin_failed = rc != 0
@@ -63377,6 +65790,31 @@ class BackupManagerApp(App):
                     ok_mark = "✅" if c["password"] == want else "⚠️ unexpected"
                     extra += (f"\n  {ok_mark} from {c['addr']} ({'listed' if inside else 'not listed'}): "
                               f"password {'allowed' if c['password'] == 'yes' else 'refused' if c['password'] == 'no' else c['password']}")
+            # (what's really in force, not what was written: a line above the Include in sshd_config wins, and it said "hardened" while
+            # passwords still worked)
+            eff = {k.lower(): " ".join(v).lower() for k, v in st["effective"].items()}
+            asked = {}
+            for ln in conf.splitlines():
+                if ln.strip().lower().startswith("match "):     # (from here on: only for some addresses)
+                    break
+                w = ln.split("#", 1)[0].split()
+                if len(w) >= 2:
+                    asked.setdefault(w[0].lower(), w[1].lower())
+            alike = {"without-password": "prohibit-password"}
+            wrong = [f"{k} is '{eff[k]}', not '{asked[k]}'" for k in ("passwordauthentication", "kbdinteractiveauthentication",
+                                                                     "permitrootlogin", "pubkeyauthentication")
+                     if k in asked and k in eff and alike.get(eff[k], eff[k]) != alike.get(asked[k], asked[k])]
+            if wrong:
+                for x in self.state.get("ssh_hosts", []):
+                    if (x["user"], x["host"], str(x["port"])) == key:
+                        x["hardening"]["not_in_force"] = wrong
+                save_state(self.state)
+                self._result(f"⚠️ NOT fully in force on {target}", False, "The settings were written, but the host's SSH server says: "
+                             + "; ".join(wrong) + ".\n\nThey're set earlier, in /etc/ssh/sshd_config itself (above its Include line) or "
+                             "in a file that comes first in /etc/ssh/sshd_config.d. The first one counts. Take that line out there, then "
+                             "apply the hardening again." + extra)
+                self.set_status(f"⚠️ {target}: hardening written, but not in force — see the message.")
+                return
             self.push_screen(ResticSnapshotsModal(
                 f"SSH hardening applied on {target}",
                 "Effective settings now:\n\n" + "\n".join(
@@ -63798,10 +66236,11 @@ class BackupManagerApp(App):
             gone_items = held
         else:
             gone_items = []
-        held = ([(f"🗑 Everything in Path {gone} was deleted — delete it on the other side too (moved aside there, "
-                  "not destroyed)…", "__sync:emptied-apply"),
-                 (f"↩ Everything in Path {gone} was deleted — bring the files back from the other side",
-                  "__sync:emptied-back")] if gone else [])
+        # (bringing them back first: it's what loses nothing)
+        held = ([(f"↩ Everything in Path {gone} was deleted — bring the files back from the other side",
+                  "__sync:emptied-back"),
+                 (f"🗑 Everything in Path {gone} was deleted — delete it on the other side too "
+                  f"(kept there {sync_keep_days(job) or 1} day(s))…", "__sync:emptied-apply")] if gone else [])
         items = gone_items + held + [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
                  (("▶ Resume it (its watcher / schedule comes back)" if job.get("paused") else
                    "⏸ Pause it (keeps everything — runs only when you start it)"), "__sync:pause")]
@@ -63958,6 +66397,8 @@ class BackupManagerApp(App):
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
             if made[0] in ("borg", "kopia"):     # restic / Backrest: 🔑 Password & Keys… (above) does it
                 items.append(("", "🔑 Password & keys…", "__pw"))
+            if made[0] in ("restic", "borg", "kopia", "tar") and skipped_folders(*made):     # (only while there is one)
+                items.append(("run", f"📂 Skipped folders ({len(skipped_folders(*made))})…", "__skipped"))
         # 🧩 what add-ons add to this menu (the page's ≡ Actions, or this row's menu)
         addon_items = self._addon_entries(self._addon_where(pid, from_row, table_id)) if LOCAL_PLUGINS else []
         if row_only:
@@ -63999,8 +66440,15 @@ class BackupManagerApp(App):
         items = items + [("", lbl, f"__addon:{i}") for i, (lbl, _f) in enumerate(addon_items)]
 
         def chosen(bid: str | None) -> None:
+            nonlocal made
             if not bid:
                 return
+            if made:      # (a save that ended meanwhile put a new object in the list: the old one was renamed, split…)
+                now = current_job(self.state, made[0], made[1])
+                if now is None:
+                    self._result("≡ Menu", False, "That job isn't there any more, so nothing was done.")
+                    return
+                made = (made[0], now)
             if bid.startswith("__addon:"):
                 fns = [f for _l, f in addon_items]      # (this menu's own — never another menu's)
                 i = int(bid[8:])
@@ -64040,6 +66488,10 @@ class BackupManagerApp(App):
                 return
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])
+                return
+            if bid == "__skipped":
+                if made:
+                    self._skipped_folders_menu(*made)
                 return
             if bid == "__sync:pause":
                 self._sync_pause_toggle()
@@ -64086,7 +66538,24 @@ class BackupManagerApp(App):
                 return
             b.post_message(Button.Pressed(b))
 
-        self.push_screen(ActionMenuModal([(lbl, bid) for _g, lbl, bid in items] + (extra or []), anchor, title), chosen)
+        opened = self._cursor_job(table_id) if from_row else None
+
+        def same_row(bid: str | None) -> None:
+            # (a save going on in the background can change the list under an open menu: it then acted on another job)
+            if bid and opened is not None and self._cursor_job(table_id) != opened:
+                self._result("≡ Menu", False, f"The list changed while this menu was open, so nothing was done. Pick {opened} again.")
+                return
+            chosen(bid)
+        self.push_screen(ActionMenuModal([(lbl, bid) for _g, lbl, bid in items] + (extra or []), anchor, title), same_row)
+
+    def _cursor_job(self, table_id: str) -> str | None:
+        """The name in the cursor's row, for the tables of jobs (others: None)."""
+        if table_id not in ("restic-table", "borg-table", "kopia-table", "tar-table", "syncs-table", "br-table"):
+            return None
+        with contextlib.suppress(Exception):
+            t = self.query_one(f"#{table_id}", DataTable)
+            return str(t.get_row_at(t.cursor_row)[0])
+        return None
 
     RESTIC_TO_BACKREST = {
         "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",
@@ -64291,7 +66760,7 @@ class BackupManagerApp(App):
             if brj is not None:
                 target = self.RESTIC_TO_BACKREST[bid]
                 if not target:
-                    self.set_status("A plan migrated from Backrest backs up to one repository — use ✏️ Edit Selected Job.")
+                    self.set_status("A plan from Backrest keeps its destinations in ✏️ Edit this job.")
                 else:
                     self._handle_backrest_button(target, brj)
                 return
@@ -65007,18 +67476,20 @@ class BackupManagerApp(App):
     def _handle_settings_button(self, bid: str) -> bool:
         """Buttons of the settings page; False when the button isn't one of them."""
         if bid == "btn-save-settings":
+            take_in_settings(self.state)
             try:
-                self.state["settle_seconds"] = int(self.query_one("#cfg-settle", Input).value)
-                self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
-                self.state["bisync_poll_seconds"] = int(self.query_one("#cfg-bisync-poll", Input).value)
-                self.state["max_concurrent_jobs"] = int(self.query_one("#cfg-jobs", Input).value)
+                # (all read before any is set: a refused Save had changed some already, and the next save kept them)
+                new = {k: int(self.query_one(f"#{i}", Input).value) for k, i in (
+                    ("settle_seconds", "cfg-settle"), ("max_wait_seconds", "cfg-maxwait"), ("bisync_poll_seconds", "cfg-bisync-poll"),
+                    ("max_concurrent_jobs", "cfg-jobs"))}
                 # an empty field means the default limit, not "no limit" (0 has to be typed on purpose)
                 md = self.query_one("#cfg-maxdel", Input).value.strip()
-                self.state["max_delete"] = max(0, int(md)) if md else SYNC_MAX_DELETE_DEFAULT
+                new["max_delete"] = int(md) if md else SYNC_MAX_DELETE_DEFAULT
+                if min(new.values()) < 0:
+                    raise ValueError
             except ValueError:
-                self.set_status("Error: Timers, poll interval, and job counts must be integers.")
+                self.set_status("Nothing was saved: use whole numbers here, 0 or more (like 30).")
                 return True
-            self.state["auto_fix_stale_mounts"] = self.query_one("#cfg-autofix-mounts", Checkbox).value
             new_dir = os.path.expanduser(self.query_one("#cfg-scripts-dir", Input).value.strip()) or str(SCRIPTS_DIR)
             if not os.path.isabs(new_dir):
                 self.set_status("Error: the sync scripts folder must be a full path (starting with /).")
@@ -65028,6 +67499,8 @@ class BackupManagerApp(App):
             except OSError as e:
                 self.set_status(f"Error: can't use {new_dir}: {e.strerror or e}")
                 return True
+            self.state.update(new)
+            self.state["auto_fix_stale_mounts"] = self.query_one("#cfg-autofix-mounts", Checkbox).value
             self.state["sync_scripts_dir"] = new_dir if Path(new_dir) != SCRIPTS_DIR else ""
             save_state(self.state)
 
@@ -65325,10 +67798,10 @@ class BackupManagerApp(App):
                          f"{q(rep.get('password_file') or p['job'].get('password_file', ''))}"]
                 if rep.get("env_file"):
                     fetch.append(f"set -a; . {q(os.path.expanduser(rep['env_file']))}; set +a")
-                filt = (f" --tag {q(rep.get('tag') or job_tag(p['job']))} --host \"$(hostname)\""
+                filt = (f" --tag {q(rep.get('tag') or job_tag(p['job']))} --host " + (q(rep["host"]) if rep.get("host") else "\"$(hostname)\"")
                         if snap == "latest" else "")
                 fetch += [f"restic restore {q(snap)}{filt} --target \"$R\" " +
-                          " ".join(f"--include {q(x)}" for x in disks + bases + [xml])]
+                          " ".join(f"--include {q(restic_literal(x))}" for x in disks + bases + [xml])]
             text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch, bases)
             SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
             path = SCRIPTS_DIR / f"restore-vm-{sanitize_slug(r['name']) or 'vm'}.sh"
@@ -65668,7 +68141,7 @@ class BackupManagerApp(App):
 
         def validate(v: dict) -> str | None:
             for k in ("orig_days", "copies_days"):
-                if not v[k].strip().isdigit() or not 1 <= int(v[k]) <= 36500:
+                if not v[k].strip().isdecimal() or not 1 <= int(v[k]) <= 36500:
                     return "Days must be a number from 1 to 36500."
             if (v["orig"] == "none" or v["copies"] == "none") and not v["risk"]:
                 return "You chose not to keep something — tick 'I understand the risk' to go on."
@@ -65724,6 +68197,8 @@ class BackupManagerApp(App):
         if new_dir != old_dir and old_dir.is_dir() and not (new_dir.exists() and any(new_dir.iterdir())):
             try:
                 new_dir.parent.mkdir(parents=True, exist_ok=True)
+                if new_dir.is_dir():      # (empty, see above: moved INTO it, every kept version was gone from this page)
+                    new_dir.rmdir()
                 shutil.move(str(old_dir), str(new_dir))
                 moved = f"\nMoved the copies to {new_dir}."
             except OSError as e:
@@ -65779,7 +68254,7 @@ class BackupManagerApp(App):
                     def chosen(path: str | None) -> None:
                         if path is None:
                             return
-                        loc = source_location(rm["name"], "/".join(p for p in (path.strip("/"), sub) if p))
+                        loc = source_location(rm["name"], remote_child(path, sub) if sub else path)
                         done(loc if kind == "tar" else f"rclone:{loc}", None)
                     self.push_screen(FolderBrowserModal(rm["name"], rm["name"], "",
                                                         title=f"☁️ Choose a folder on {rm['name']} — a "
@@ -66278,7 +68753,7 @@ class BackupManagerApp(App):
                 return "Type the other computer's name or IPv4 address (letters, digits, . and -)."
             if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", v["user"].strip() or ""):
                 return "Type your user name there (letters, digits, . _ -)."
-            if not v["port"].strip().isdigit():
+            if not v["port"].strip().isdecimal():
                 return "The port is a number (usually 22)."
             if not re.fullmatch(r"[A-Za-z0-9._/-]*", v["path"].strip()) or \
                     any(p in (".", "..") for p in v["path"].strip().split("/")):
@@ -66300,7 +68775,7 @@ class BackupManagerApp(App):
         d = self._fb["dest"]
         base = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", d["port"], f"{d['user']}@{d['host']}"]
         # (logged in over SFTP: what the backups use — storage hosts allow nothing else, not even `true`)
-        rc, out = _run_quiet(["sftp", "-b", "-", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-P", d["port"],
+        rc, out = _run_quiet(["sftp", "-b", "-", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-P", d["port"],
                               f"{d['user']}@{d['host']}"], timeout=30, input="pwd\n")
         if rc != 0:
             self.call_from_thread(self._fb_ssh_no_key, out.strip().splitlines()[-1:] or [""])
@@ -66507,6 +68982,17 @@ class BackupManagerApp(App):
                 print(f"\n>>> {shlex.join(cmd)}\n\nSign in to {label} in the page that opens, and allow rclone. "
                       "(No browser here? rclone shows what to run on a computer with one.)\n", flush=True)
                 rc = subprocess.run(cmd).returncode
+                if not has_browser and not rclone_signed_in(name):
+                    # (without a browser `config create` ends with "fine" and no sign-in at all: every backup then failed.
+                    # `reconnect` is the one that asks)
+                    if name not in [r.rstrip(":") for r in _quiet_out(["rclone", "listremotes"]).split()]:
+                        rclone_conf_put(name, {}, rtype=v["svc"])     # (OneDrive: nothing was kept)
+                    print("\nNo browser on this screen. Answer 'n' to \"Use web browser to automatically authenticate\": rclone then "
+                          "shows a line to run on a computer that has one, and asks for what it prints.\n", flush=True)
+                    rc = subprocess.run(["rclone", "config", "reconnect", f"{name}:"]).returncode
+                if rc == 0 and not rclone_signed_in(name):
+                    print("\n!!! No sign-in was saved.")
+                    rc = 1
                 try:
                     input("\nPress Enter to go back to backupmanager… ")
                 except EOFError:
@@ -66538,8 +69024,8 @@ class BackupManagerApp(App):
 
             def chosen(path) -> None:
                 if path is not None:
-                    inp.value = path.strip("/")
-            self.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip("/"),
+                    inp.value = path
+            self.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip(),
                                                 title=f"☁️ Choose a folder on {remote.rstrip(':')} — a '{sub}' folder "
                                                       "is made inside it", show_files=True), chosen)
         prev = self._fb.get("dest") if (self._fb.get("dest") or {}).get("kind") == "remote" else {}
@@ -66549,7 +69035,7 @@ class BackupManagerApp(App):
                    "value": prev.get("path", "backups")}]
 
         def ok(v: dict) -> None:
-            path = v["path"].strip().strip("/") or "backups"
+            path = remote_path(v["path"]) or "backups"
             self._fb["dest"] = {"kind": "remote", "remote": v["remote"], "path": path,
                                 "label": f"{v['remote']}:{path}"}
             self._fb_engine()
@@ -66724,6 +69210,8 @@ class BackupManagerApp(App):
             excl += "," + str(x).replace(",", "?")
         if fb.get("home_all"):
             excl += ",.cache,.local/share/Trash,node_modules,.var/app/*/cache,Downloads/*.iso"
+        # (a folder that's a link, like Documents on a second disk: the folder it points to, for every tool)
+        fb["sources"], excl, _notes = resolve_link_sources(list(fb["sources"]), excl)
         _label, kd, kw, km = FB_KEEP[fb["when"]["keep"]]   # (plain archives: the last kd of them)
         own = fb["pw"].get("pw", "") if fb["pw"]["how"] == "own" else ""
         if engine == "restic":
@@ -66858,7 +69346,17 @@ class BackupManagerApp(App):
         self.set_status("")
         got = [ln.strip() for ln in lines if ln.strip().startswith(("✅", "↻"))]
         partial = restic and rc == 3
-        if code == 0 and partial:
+        left = skipped_folders(engine, job)     # (a run that skips a folder ends well: "your backup works" was said without it)
+        if code == 0 and left:
+            self._menu_fns(
+                f"⚠️ The backup ran, but {len(left)} of your folders {'is' if len(left) == 1 else 'are'} NOT in it:\n"
+                + "\n".join(f"  • {x}" for x in left[:8]) + "\n\nThey were empty or couldn't be reached (a drive that isn't "
+                f"connected?). {len(got)} files from the other folders were restored and matched yours. Connect the drive and run the "
+                "job again: it takes them in by itself.",
+                [("📄 Show the log", lambda: self._switch_to_view("view-logs")),
+                 ("🛟 Show my Recovery Scorecard", lambda: self._switch_to_view("view-recovery")),
+                 ("✅ Done", lambda: None)])
+        elif code == 0 and partial:
             self._menu_fns(
                 f"⚠️ Your backup works — but it couldn't read everything.\n\n{len(got)} of its files were restored "
                 "and matched yours, but some files or folders couldn't be read, so they aren't in it. 📜 Logs › 📄 "
@@ -67406,7 +69904,7 @@ if __name__ == "__main__":
             sys.exit(watch_module_missing(load_state(), "the status web page", outbox=False))
         sys.exit(run_status_web())
     for _flag, _fn in (("--dr-stage", "dr_stage"), ("--dr-unstage", "dr_unstage"), ("--dr-report", "run_dr_report"),
-                       ("--dr-auto", "run_dr_auto"), ("--dr-gateway", "run_dr_gateway")):
+                       ("--dr-auto", "run_dr_auto"), ("--dr-gateway", "run_dr_gateway"), ("--dr-cleanup", "run_dr_cleanup")):
         if _flag in sys.argv[1:]:
             if "vmlab" not in NS_LOADED:
                 print(f"❌ {_flag} needs the {MODULE_INDEX['vmlab']['title']} module: turn on 🧩 Plugins › "
@@ -67418,7 +69916,7 @@ if __name__ == "__main__":
     if "--ai-explain-monitor" in sys.argv[1:]:   # (retired in .241: an older version's monitor may still call it)
         sys.exit(0)
     if "--deliver-outbox" in sys.argv[1:]:   # the outbox service (runs as you): send on what root's jobs reported
-        deliver_outbox(load_state())
+        deliver_outbox(load_state(), budget=240)
         sys.exit(0)
     if "--health-alerts" in sys.argv[1:]:
         sys.exit(run_health_alerts())
@@ -67441,7 +69939,7 @@ if __name__ == "__main__":
             _hook = None
             if os.environ.get("BM_DISCORD") == "1":   # (sent here: the message types ticked for Discord apply)
                 _lv = notify_cfg(_st).get("discord_levels")
-                _kind = _color_level(int(_a[1]) if _a[1].isdigit() else 15158332)
+                _kind = _color_level(int(_a[1]) if _a[1].isdecimal() else 15158332)
                 _hook = default_webhook(_st) if (_kind in (["error", "warning", "success"] if _lv is None else _lv)
                                                  or os.environ.get("BM_FORCE") == "1") else ""
             send_notifications(_st, _a[0], _a[2], ok=_ok, discord=os.environ.get("BM_DISCORD") == "1",

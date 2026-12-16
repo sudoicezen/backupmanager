@@ -332,6 +332,8 @@ def anomaly_alerts(state: dict) -> int:
         if a["log"] in seen:
             continue
         seen.add(a["log"])
+        if (a.get("job") or {}).get("alert") == "off":
+            continue
         send_notifications(state, f"🧐 Unusual backup: {a['name']} on {socket.gethostname()}",
                            "\n".join("• " + w for w in a["why"]) + "\n\n" + ANOMALY_HINT, source="Unusual-backup check")
         n += 1
@@ -410,7 +412,9 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
     pws = {}
     if include_pw:
         for _what, where, secret in password_sheet(state):
-            pws[where.split(" → ", 1)[-1]] = secret
+            # (the repository's own password — a rest-server's login is another row, and took its place)
+            if "repository" in _what:
+                pws[where.split(" → ", 1)[-1]] = secret
     rtypes = {x["name"].rstrip(":"): x["type"] for x in get_rclone_remotes_detailed()}
     parts = []
     for kind, j in picks:
@@ -522,7 +526,8 @@ def run_cli(args: list[str]) -> int:
     if cmd == "doctor":
         rows = doctor_checks(state)
         if js:
-            print(json.dumps(rows, indent=1, default=str))
+            print(json.dumps([{**{k: v for k, v in r.items() if k != "ref"},       # (the whole job: its logins and cloud keys)
+                               "ref": (r.get("ref") or {}).get("name") or (r.get("ref") or {}).get("id") or ""} for r in rows], indent=1, default=str))
         else:
             for r in rows:
                 print(f"{r['sev']} {r['job']}: {r['problem']}  → {r['fix']}")

@@ -47,8 +47,14 @@ def parse_fstab(text: str) -> list[dict]:
     return out
 
 
+def fstab_options(opts: str) -> str:
+    """Options as fstab needs them: no spaces ("defaults, nofail" lost its nofail, and the disk became one the computer waits
+    for at every start)."""
+    return re.sub(r"\s*,[\s,]*", ",", (opts or "").strip()).strip(",").replace(" ", "\\040").replace("\t", "\\011")
+
+
 def fstab_line(e: dict) -> str:
-    return "\t".join([fstab_escape(e["spec"]), fstab_escape(e["file"]), e["type"], e.get("options") or "defaults",
+    return "\t".join([fstab_escape(e["spec"]), fstab_escape(e["file"]), e["type"].strip(), fstab_options(e.get("options")) or "defaults",
                       str(e.get("dump", "0")), str(e.get("pass", "0"))])
 
 
@@ -100,16 +106,21 @@ def mounted_targets() -> dict[str, str]:
 
 def _findmnt_verify(text: str) -> tuple[set[str], str]:
     """(errors keyed by mount point, full report) for an fstab text."""
-    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".fstab") as tmp:
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".fstab", errors="surrogateescape") as tmp:
         tmp.write(text)
         path = tmp.name
     try:
         rc, out = _run_quiet(["findmnt", "--verify", "--verbose", "--tab-file", path], timeout=30)
     finally:
         os.unlink(path)
-    errors, target = set(), ""
+    errors, target, bad = set(), "", 0
     for ln in out.splitlines():
-        if ln and not ln[0].isspace() and "[" not in ln:
+        if re.search(r"parse error at line \d+", ln):
+            # (first: it starts in the first column too, and was taken for a mount point's name — a line nobody can read was saved
+            # as "checked". Counted, without the line's number: an edit above an old one moves it)
+            bad += 1
+            errors.add(f"a line that can't be read (parse error, number {bad} in the file)")
+        elif ln and not ln[0].isspace() and "[" not in ln:
             target = ln.strip()
         elif "[E]" in ln:
             errors.add(f"{target}: {ln.strip()}")
@@ -125,7 +136,9 @@ def fstab_verify(text: str, baseline: str | None = None) -> tuple[bool, str]:
     if not shutil.which("findmnt"):
         return True, "findmnt not available — skipped the check."
     errors, report = _findmnt_verify(text)
-    errors = {e for e in errors if "No such file" not in e and "target does not exist" not in e}
+    errors = {e for e in errors if "No such file" not in e and "target does not exist" not in e
+              # (a disk that's away: asked about on its own, see fstab_source_problem — here "I agree" couldn't overrule it)
+              and "unreachable on boot required source" not in e}
     if baseline is not None:
         old, _ = _findmnt_verify(baseline)
         errors -= old
@@ -136,7 +149,7 @@ def fstab_verify(text: str, baseline: str | None = None) -> tuple[bool, str]:
 
 def fstab_source_problem(e: dict) -> str | None:
     """A local disk entry that would hang the next boot: its device isn't there and it has no nofail."""
-    opts = e["options"].split(",")
+    opts = fstab_options(e["options"]).split(",")
     if e["type"] in NETWORK_FS or e["type"] in ("swap", "tmpfs", "proc", "sysfs", "devpts", "none") \
             or "nofail" in opts or "noauto" in opts or "bind" in opts:
         return None
@@ -163,9 +176,9 @@ def fstab_backups() -> list[Path]:
 def read_fstab() -> str | None:
     """/etc/fstab's text (with sudo when it's not readable by you — some hardened systems); None = couldn't read."""
     try:
-        return FSTAB_PATH.read_text()
+        return FSTAB_PATH.read_text(errors="surrogateescape")      # (an odd letter in an old comment)
     except OSError:
-        r = subprocess.run(["sudo", "-n", "cat", str(FSTAB_PATH)], capture_output=True, text=True)
+        r = subprocess.run(["sudo", "-n", "cat", str(FSTAB_PATH)], capture_output=True, text=True, errors="surrogateescape")
         return r.stdout if r.returncode == 0 else None
 
 
@@ -194,7 +207,7 @@ def apply_fstab(new_text: str, based_on: str | None = None, whole_file: bool = F
     if not ok:
         return False, "findmnt found errors, nothing was changed:\n" + report
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    ok, err = _sudo_install_bytes(new_text.encode(), FSTAB_PATH, 0o644, keep_bak=f".bak-backupmanager-{stamp}")
+    ok, err = _sudo_install_bytes(new_text.encode(errors="surrogateescape"), FSTAB_PATH, 0o644, keep_bak=f".bak-backupmanager-{stamp}")
     if not ok:
         return False, f"Couldn't write /etc/fstab: {err}"
     for old in fstab_backups()[10:]:
@@ -270,7 +283,9 @@ def mount_entry_now(e: dict) -> tuple[bool, str]:
         if rc != 0:
             hint = mount_hint(e["type"], out)
             return False, out.strip() + (f" — likely: {hint}" if hint else "")
-    if os.path.ismount(target):
+    # (with "on first access" the folder itself is a mount already — systemd's, waiting: the server being off read as "Mounted")
+    now = mounted_targets()
+    if next((now[k] for k in (target.rstrip("/") or "/", os.path.realpath(target)) if k in now), "autofs") != "autofs":
         return True, f"Mounted {e['spec']} at {target}."
     return False, f"{target} isn't mounted (check Live Logs / `journalctl -b` for the mount unit)."
 

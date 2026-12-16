@@ -42,7 +42,7 @@
                     def chosen(path: str | None) -> None:
                         if path is None:
                             return
-                        loc = source_location(rm["name"], "/".join(p for p in (path.strip("/"), sub) if p))
+                        loc = source_location(rm["name"], remote_child(path, sub) if sub else path)
                         done(loc if kind == "tar" else f"rclone:{loc}", None)
                     self.push_screen(FolderBrowserModal(rm["name"], rm["name"], "",
                                                         title=f"☁️ Choose a folder on {rm['name']} — a "

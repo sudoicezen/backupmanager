@@ -160,8 +160,8 @@ script that's saved next to every config backup (and inside it, and in `tools/` 
 
 ```bash
 bash backupmanager-restore.sh backupmanager-config-<host>-<date>.tar.gz.gpg      # asks before each step
-bash backupmanager-restore.sh ARCHIVE --yes            # no questions (settings only)
-bash backupmanager-restore.sh ARCHIVE --data           # …and put the data back from the newest backups
+bash backupmanager-restore.sh ARCHIVE --yes            # no questions; a job with files missing stays paused
+bash backupmanager-restore.sh ARCHIVE --data           # …and bring back the files that are missing
 bash backupmanager-restore.sh ARCHIVE --dry-run        # just show what it would do
 bash backupmanager-restore.sh ARCHIVE --data --from=local   # jobs with several destinations: restore from the USB / local one
 ```
@@ -169,9 +169,9 @@ bash backupmanager-restore.sh ARCHIVE --data --from=local   # jobs with several 
 It unpacks the archive (asking for the passphrase), installs rclone / restic / borg / fuse with your package
 manager, puts back the rclone remotes, repository passwords, scripts, systemd units, SSH config & keys and
 root files (an existing different file is kept as `*.before-restore-<date>`), adds only the **missing** fstab and
-crontab lines (shown first), turns timers and mounts back on as they were, and — with `--data`, after you type
-"I agree" — restores each job's newest backup to where its files were. Needs only bash, tar and python3 (gpg for
-encrypted archives).
+crontab lines (shown first), turns mounts back on. Then it
+compares every job's folders with its newest copy, syncs included: nothing missing, the job is on again; files missing, it
+offers to bring them back (a sync runs the other way round, once) or leaves the job paused. Nothing that's there is replaced. Needs only bash, tar and python3 (gpg for encrypted archives).
 
 ### What keeps working without it
 

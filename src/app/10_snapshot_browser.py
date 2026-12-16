@@ -281,7 +281,11 @@
         for n, job in enumerate(queue, 1):
             script = backup_script_path(engine, job["name"])
             if not script.exists():
-                generate_engine_backup_files(job, self.state)
+                try:
+                    generate_engine_backup_files(job, self.state)
+                except OSError as e:      # (a full disk: the app ended)
+                    self._result("💾 Backup", False, f"'{job['name']}': its script is missing and can't be written: {e.strerror or e}.")
+                    continue
             prefix = f"[{n}/{len(queue)}] " if len(queue) > 1 else ""
             title = f"{prefix}💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}"
             rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},

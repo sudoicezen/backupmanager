@@ -179,8 +179,11 @@ def state_repair_types(data: dict) -> list[str]:
             if why or put:
                 fixed.append(f"{k}: {j.get('label') or j.get('name') or j.get('id') or '?'} ({why or ', '.join(put)})")
     if fixed:
-        with contextlib.suppress(Exception):
-            log_activity("Settings", "Damaged parts of the settings file were set back to empty", ", ".join(fixed))
+        with contextlib.suppress(Exception):      # (said once, not at every read: the every-minute monitor filled the activity log with it)
+            mark, said = CONFIG_DIR / ".repaired", hashlib.md5("|".join(fixed).encode("utf-8", "replace")).hexdigest()
+            if not mark.exists() or mark.read_text() != said:
+                mark.write_text(said)
+                log_activity("Settings", "Damaged parts of the settings file were set back to empty", ", ".join(fixed))
     return fixed
 
 
@@ -396,6 +399,18 @@ def save_state(state: dict) -> None:
                 lk.close()
 
 
+def take_in_settings(state: dict) -> None:
+    """What another window saved meanwhile, taken in before work over all jobs: a job removed there was written and switched on again."""
+    with contextlib.suppress(OSError, ValueError):
+        text = STATE_FILE.read_text()
+        base = _state_base(state)
+        if base and text != base[0]:
+            theirs = json.loads(text)
+            if isinstance(theirs, dict):
+                _take_in_place(state, merge_settings(base[1], json.loads(json.dumps(state)), theirs))
+                _state_base_set(state, text)
+
+
 def _save_state_locked(state: dict) -> None:
     try:
         old_text = STATE_FILE.read_text() if STATE_FILE.exists() else ""
@@ -502,15 +517,32 @@ def run_systemctl_system_status(unit: str) -> str:
         return "unknown"
 
 
-def get_restic_timer_status(slug: str) -> dict:
+def unit_states(units: list[str], user: bool = True) -> dict[str, dict]:
+    """The state of many units in one go: {unit: {"ActiveState", "UnitFileState"}}. (One systemctl per job stopped the screen for
+    seconds with many jobs.)"""
+    out: dict[str, dict] = {}
+    for i in range(0, len(units), 150):
+        rc, text = _run_quiet(["systemctl", *(["--user"] if user else []), "show", "-p", "Id,ActiveState,UnitFileState", "--",
+                               *units[i:i + 150]], timeout=30)
+        for b in text.split("\n\n") if rc == 0 else []:
+            d = dict(ln.split("=", 1) for ln in b.splitlines() if "=" in ln)
+            if d.get("Id"):
+                out[d["Id"]] = d
+    return out
+
+
+def get_restic_timer_status(slug: str, states: dict | None = None) -> dict:
     timer_name = f"restic-backup-{slug}.timer"
     service_name = f"restic-backup-{slug}.service"
     timer_path = SYSTEMD_USER_DIR / timer_name
     installed = timer_path.exists()
     # (one systemctl call, not three: this runs for every job each time the page is refreshed)
-    _ok, out = run_systemctl_user("show", "-p", "ActiveState,UnitFileState", "--", timer_name, service_name)
-    blocks = [dict(line.split("=", 1) for line in b.splitlines() if "=" in line) for b in out.split("\n\n")]
-    tm, sv = (blocks + [{}, {}])[:2]
+    if states and timer_name in states and service_name in states:
+        tm, sv = states[timer_name], states[service_name]
+    else:
+        _ok, out = run_systemctl_user("show", "-p", "ActiveState,UnitFileState", "--", timer_name, service_name)
+        blocks = [dict(line.split("=", 1) for line in b.splitlines() if "=" in line) for b in out.split("\n\n")]
+        tm, sv = (blocks + [{}, {}])[:2]
     timer_active, timer_enabled = tm.get("ActiveState", ""), tm.get("UnitFileState", "")
     svc_active = sv.get("ActiveState", "")
     return {

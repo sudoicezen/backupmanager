@@ -3,11 +3,13 @@
         return [j for j in self.state.get("backup_jobs", []) if j.get("engine") == engine]
 
     def refresh_engine_tables(self) -> None:
+        states = unit_states([f"{backup_unit_base(e, j['name'])}.{x}" for e in BACKUP_ENGINES for j in self._engine_jobs(e)
+                              for x in ("timer", "service")])
         for engine, eng in BACKUP_ENGINES.items():
             t = self.query_one(f"#{engine}-table", DataTable)
             t.clear()
             for j in self._engine_jobs(engine):
-                tstat = get_unit_timer_status(backup_unit_base(engine, j["name"]))
+                tstat = get_unit_timer_status(backup_unit_base(engine, j["name"]), states)
                 if eng["dwm"]:
                     ret = f"{j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m" + (
                         f" / {j['keep_yearly']}y" if j.get("keep_yearly") else "")
@@ -167,9 +169,13 @@
 
         needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
         pass_file = ""
-        if needs_pass:
+        was = next((j for j in self.state.get("backup_jobs", []) if j.get("engine") == engine and j["name"] == name), None)
+        if needs_pass and was and not v.get("passfile") and not v.get("rawpass") and was.get("password_file") and \
+                repo_key(was.get("repo", "")) == repo_key(repo):
+            pass_file = was["password_file"]
+        elif needs_pass:
             pass_file = str(ensure_restic_password_file(
-                f"{engine}-{name}",
+                free_secret_slug(self.state, f"{engine}-{name}", engine, name),
                 custom_pass_file=v.get("passfile", ""),
                 raw_password=v.get("rawpass", ""),
                 generate_if_missing=not v.get("import"),
@@ -197,6 +203,8 @@
 
         jobs = self.state.setdefault("backup_jobs", [])
         previous = next((j for j in jobs if j.get("engine") == engine and j["name"] == name), None)
+        if previous is None:
+            forget_job_notes(backup_logs_dir(engine), name)
         if previous:
             # Editing keeps everything the editor doesn't show (limits & always unlock, alert channel, tag,
             # checks, drills, crumbs…) and the timer as it was; only what the editor shows changes.
@@ -220,8 +228,8 @@
         if previous and previous.get("extra_repos"):
             # Editing must keep the job's extra destinations (managed under 🗂️ Destinations).
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
-        self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
-        self.state["backup_jobs"].append(job)
+        self.state["backup_jobs"] = list(jobs)
+        put_in_place(self.state["backup_jobs"], job, lambda j: j.get("engine") == engine and j["name"] == name)
         # (a new local kopia folder: made now, while you're here — only for destinations new in this save, or one that
         # couldn't be made the last time)
         if previous and previous.get("kopia_folders_todo"):
@@ -521,13 +529,14 @@
 
     def _on_discovery_source_changed(self, src: str) -> None:
         path_input = self.query_one("#disc-path", Input)
+        was, self._disc_src_was = getattr(self, "_disc_src_was", LOCAL_SOURCE), src
         if src == LOCAL_SOURCE:
             path_input.placeholder = "Folder on this computer, e.g. /mnt/usb/backups (blank = home folder)"
             if not path_input.value.startswith(("/", "~")):
                 path_input.value = str(HOME)
         else:
             path_input.placeholder = f"Folder inside {src} (blank = whole remote), or use Browse…"
-            if path_input.value.startswith(("/", "~")) or is_rclone_remote(path_input.value):
+            if was != src and (path_input.value.startswith(("/", "~")) or is_rclone_remote(path_input.value)):
                 path_input.value = ""
         self._update_discovery_target()
 
@@ -571,10 +580,18 @@
             return
         self._switch_to_view("view-discover")
         self._refresh_discovery_remotes()  # make sure this remote is in the Source list
-        with self.prevent(Select.Changed):
-            self.query_one("#disc-remote", Select).value = r["name"]
+        sel = self.query_one("#disc-remote", Select)
+
+        def choose() -> None:       # (once its list is filled: on a page never opened before, the app ended here)
+            with self.prevent(Select.Changed):
+                if r["name"] in [x["name"] for x in self.remotes_list]:
+                    sel.value = r["name"]
+            self._on_discovery_source_changed(r["name"])
         self.query_one("#disc-path", Input).value = ""
-        self._on_discovery_source_changed(r["name"])
+        if sel.is_mounted:
+            choose()
+        else:
+            self.set_timer(0.5, choose)
         # Runs after the view switch's own focus change, so the Browse button ends up focused.
         self.call_after_refresh(lambda: self.query_one("#btn-disc-browse", Button).focus())
         self.set_status(

@@ -142,6 +142,10 @@ class BackupManagerApp(App):
     /* The highlighted entry: a solid bar with text in a contrasting colour (picked automatically for the
        theme). Button's own hover/focus effects (reverse video, tint) are switched off here, because they
        turned the label into an unreadable coloured block in some themes. */
+    #act-menu-box .nav-tool {      /* (a long entry goes on in the next line: its end was cut off) */
+        height: auto;
+        min-height: 1;
+    }
     .nav-cat:hover, .nav-tool:hover, .nav-cat:focus, .nav-tool:focus {
         background: $accent;
         color: auto 90%;
@@ -424,6 +428,11 @@ class BackupManagerApp(App):
     }
     #syncs-table {
         height: 1fr;
+        min-height: 8;
+    }
+    /* (a small window: what doesn't fit is scrolled to. The sync jobs had no line left, and Save couldn't be reached) */
+    #view-settings, #view-osalerts, #view-syncs {
+        overflow-y: auto;
     }
     #active-jobs-table {
         height: 10;
@@ -1750,6 +1759,8 @@ class BackupManagerApp(App):
                     self.set_timer(3.0, lambda: self._result("🤖 AI assistant retired", True, _note))
         self.set_timer(2.5, self._settings_format_check)
         if not DEMO:
+            self.set_timer(1.5, self._say_damaged_settings)
+        if not DEMO:
             _pi = platform_issue()
             if _pi:   # (no systemd / an image-based system: said once at start, and in the Doctor)
                 self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
@@ -1759,6 +1770,23 @@ class BackupManagerApp(App):
         self._watch_script_file()
         self.set_interval(30, self._watch_script_file)
         self._maybe_auto_check_tools()
+
+    def _say_damaged_settings(self) -> None:
+        """A settings file that couldn't be read and was put aside: said once, and never over a window you're using. (It was only said on
+        stderr, under the app's own screen. The Setup Doctor keeps it on its list.)"""
+        with contextlib.suppress(OSError):
+            mark = CONFIG_DIR / ".damaged-said"
+            said = mark.read_text().split("\n") if mark.exists() else []
+            bad = [f.name for f in sorted(CONFIG_DIR.glob("state.corrupt-*.json")) if f.name not in said]
+            if not bad:
+                return
+            if len(self.screen_stack) > 1:
+                self.set_timer(5, self._say_damaged_settings)
+                return
+            mark.write_text("\n".join((said + bad)[-50:]))
+            self._result("⚠️ Your settings file was damaged", False, f"It couldn't be read and was put aside as {bad[-1]}, so jobs may be missing "
+                         "here. They still run from their own scripts, but alerts may be off.\n\nRestore your newest config backup: 🛟 Backups › "
+                         "Config Backup › ♻️ Restore. Don't make the jobs again by hand before that.")
 
     def _tick_active_jobs(self) -> None:
         # The /proc walk + per-job RC HTTP calls block the UI; only do it when visible.
@@ -1775,9 +1803,13 @@ class BackupManagerApp(App):
         jobs = self.state.get("syncs", [])
         if st.row_count != len(jobs):
             return
+        # (by its name: a column added before it made this write over Status)
+        col = next((i for i, c in enumerate(st.ordered_columns) if str(c.label) == "Last Run"), None)
+        if col is None:
+            return
         for row, j in enumerate(jobs):
             try:
-                st.update_cell_at(Coordinate(row, 6), sync_last_run(j))
+                st.update_cell_at(Coordinate(row, col), sync_last_run(j))
             except Exception:
                 return
 

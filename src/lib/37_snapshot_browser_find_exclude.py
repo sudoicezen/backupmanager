@@ -275,7 +275,7 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
     out: list[dict] = []
     if kind == "restic":
         pat = pattern.strip() if any(ch in pattern for ch in "*?[") else f"*{pattern.strip()}*"
-        args = ["find", "--json", *ctx.get("filter", [])] + (["--ignore-case"] if icase else []) + [pat]
+        args = ["find", "--json", *ctx.get("filter", [])] + (["--ignore-case"] if icase else []) + ["--", pat]
         rc, txt = _run_quiet(restic_ctx_cmd(ctx, *args), timeout=3600)
         try:
             res = json.loads(txt[txt.index("["):]) if "[" in txt else []
@@ -290,8 +290,10 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
             for m in block.get("matches", []):
                 out.append({"snap": sn, "path": m.get("path", ""), "type": m.get("type", "file"),
                             "size": m.get("size") or 0, "mtime": str(m.get("mtime", ""))[:16].replace("T", " ")})
-                if len(out) >= limit:
-                    return out, ""
+        # (the newest versions first, then the limit: it kept the oldest ones and left the newest out, unsaid)
+        out.sort(key=lambda x: x["snap"].get("time", ""), reverse=True)
+        if len(out) > limit:
+            return out[:limit], ""
         return out, "" if rc == 0 or out else (txt.strip().splitlines() or [""])[-1][:200]
     ok = _find_match(pattern, icase)
     for sn in snaps[:max_snaps]:
@@ -345,7 +347,7 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
                 mps[ds] = mp.strip() if r2 == 0 else ""
             mp = mps[ds]
             if mp.startswith("/") and os.path.isdir(f"{mp}/.zfs/snapshot/{snapname}"):
-                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(created))) if created.isdigit() else ""
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(created))) if created.isdecimal() else ""
                 roots.append((f"{mp}/.zfs/snapshot/{snapname}", f"ZFS {name}", when, mp))
     for line in Path("/proc/mounts").read_text().splitlines() if os.path.exists("/proc/mounts") else []:
         f = line.split()

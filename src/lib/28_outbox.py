@@ -81,7 +81,7 @@ def outbox_units() -> tuple[str, str, str]:
            # (many notes within seconds: systemd would stop starting it, and the path unit with it, until a restart)
            "StartLimitIntervalSec=0\n\n"
            f"[Service]\nType=oneshot\nUser={os.getuid()}\nGroup={os.getgid()}\nEnvironment=HOME={home}\n"
-           f"ExecStart={system_python()} {ALERT_BIN} deliver-outbox\nTimeoutStartSec=300\n")
+           f"ExecStart={system_python()} {ALERT_BIN} deliver-outbox\nTimeoutStartSec=900\n")
     path = (f"[Unit]\nDescription=backupmanager: notes from root's jobs for {name}\n\n"
             f"[Path]\nPathChanged={outbox_dir()}\nUnit={OUTBOX_UNIT}-{os.getuid()}.service\n\n"
             "[Install]\nWantedBy=paths.target\n")

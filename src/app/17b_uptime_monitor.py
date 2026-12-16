@@ -321,7 +321,7 @@
         ]
 
         def validate(v: dict) -> str | None:
-            if not v["port"].strip().isdigit():
+            if not v["port"].strip().isdecimal():
                 return "The port is a number from 1024 to 65535."
             if v["actions"] and not v["enabled"]:
                 return "Actions go through the status page — switch it on too."

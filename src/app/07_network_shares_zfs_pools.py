@@ -327,7 +327,7 @@
                     # (the same-drive check right before the erase — a drive swapped while the password was typed is
                     # never the one erased; its partitions' old records go too)
                     steps = [*wipe_all_steps(d),
-                             ["sudo", "zpool", "replace", name, old.split("|")[0], d["stable"]]]
+                             ["sudo", "zpool", "replace", name, old.split("|")[0], disk_target(d)]]
                     ok = self._run_terminal_steps(steps, f"Replacing a disk of '{name}': ZFS copies the data onto "
                                                          f"{d['stable'].rsplit('/', 1)[-1]} from the other disks.")
                     self._result("🔁 Replace a disk", ok, (
@@ -336,7 +336,7 @@
                         if ok else "Stopped — see the terminal output. The pool is as it was; the new disk may "
                         "already have been erased (that step runs first)."))
                     self.refresh_zfs_tables()
-                gone = old.split("|")[0].isdigit() or dict((dv, st) for dv, st, _r in members)[old] != "ONLINE"
+                gone = old.split("|")[0].isdecimal() or dict((dv, st) for dv, st, _r in members)[old] != "ONLINE"
                 if redundant.get(old):
                     how = ("ZFS copies its data onto the new disk from the pool's other disks. Until that's done the "
                            "pool has less redundancy — don't remove other disks.")
@@ -693,10 +693,33 @@
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            ok = self._run_terminal_steps([["sudo", "zpool", "import", *(["-f"] if v["force"] else []), v["pool"]]],
-                                          "Importing ZFS pool.")
+            name = next((p["name"] for p in pools if (p["id"] or p["name"]) == v["pool"]), v["pool"])
+            imp = ["sudo", "zpool", "import", *(["-f"] if v["force"] else [])]
+
+            def done(ok: bool) -> None:
+                self.refresh_zfs_tables()
+                self.set_status("✅ Pool imported." if ok else "⚠️ Import failed — see the terminal output (try Force).")
+            # (first without mounting: an old system disk's /home or /var goes over this computer's, which then seems empty)
+            if not self._run_terminal_steps([[*imp, "-N", "-o", "cachefile=none", v["pool"]]], "Importing the ZFS pool (nothing is mounted yet)."):
+                done(False)
+                return
+            _rc, out = _run_quiet(["sudo", "-n", "zfs", "list", "-H", "-r", "-o", "mountpoint,canmount", name], timeout=30)
             self.refresh_zfs_tables()
-            self.set_status("✅ Pool imported." if ok else "⚠️ Import failed — see the terminal output (try Force).")
+            over = ["(its mount points couldn't be read)"] if _rc else sorted({f[0] for f in (ln.split("\t") for ln in out.splitlines()) if len(f) == 2 and f[1] == "on" and (
+                f[0] == "/" or re.match(r"/(home|root|var|usr|etc|boot|opt|srv|tmp|lib|bin|sbin)(/|$)", f[0]))})
+            out_again = ["sudo", "zpool", "export", name]
+            if not over:
+                done(self._run_terminal_steps([out_again, [*imp, v["pool"]]], "Importing it with its folders."))
+                return
+            self._menu_fns(f"⚠️ '{name}' wants to mount over this computer's own folders: {', '.join(over[:6])}. What was in them would seem "
+                           "gone while it's there. Where should it go?", [
+                               (f"Under /mnt/{name} (recommended)", lambda: done(self._run_terminal_steps(
+                                   [out_again, [*imp, "-R", f"/mnt/{name}", v["pool"]]], f"Importing it under /mnt/{name} (until the next restart)."))),
+                               ("Don't mount it (it's gone from here after the next restart: import it again then)", lambda: done(True)),
+                               ("Where it says, over this computer's folders…", lambda: self._confirm(
+                                   "Mount over this computer's folders?", ", ".join(over) + " are covered by the pool's while it's imported. Programs "
+                                   "that use them may fail.", "Mount them there", lambda: done(self._run_terminal_steps(
+                                       [out_again, [*imp, v["pool"]]], "Importing it with its folders."))))])
 
         self.push_screen(FormModal("📥 Import a ZFS pool", fields, "Import", "success"), go)
 

@@ -34,10 +34,31 @@ def share_exposes_secrets(path: str) -> str | None:
     home = os.path.realpath(str(HOME))
     if p == "/home" or p == home or home.startswith(p.rstrip("/") + "/"):
         return f"it holds your home folder ({home}) — your SSH keys and saved passwords are in it"
+    # (the secret folder itself, one inside it, or the one that holds it: ~/.ssh and ~/.config passed)
+    for s in [os.path.join(home, x) for x in (".ssh", ".config/backupmanager", ".config/rclone", ".gnupg")] + \
+            ["/etc/backupmanager", "/var/lib/backupmanager", "/root", "/etc/ssh"]:
+        r = os.path.realpath(s)
+        if p == r or p.startswith(r + "/") or r.startswith(p.rstrip("/") + "/"):
+            return f"{s} is in it, or it's inside that folder (keys or saved passwords)"
     for sub in (".ssh", ".config/backupmanager", ".config/rclone", ".gnupg"):
         if os.path.exists(os.path.join(p, sub)):
             return f"it holds {sub} (keys or saved passwords)"
     return None
+
+
+def nfs_clients_wide(clients: str) -> bool:
+    """Is a whole network let in (wider than a /24)? "192.168.0.0/255.255.0.0" is one too."""
+    for c in clients.split():
+        c = c.split("(")[0]
+        if "*" in c:
+            return True
+        try:
+            n = ipaddress.ip_network(c, strict=False)
+        except ValueError:
+            continue
+        if n.prefixlen < (24 if n.version == 4 else 64):
+            return True
+    return False
 
 
 def _ini_safe(s: str) -> str:
@@ -311,7 +332,10 @@ def selinux_label_steps(path: str, setype: str) -> list[list[str]]:
             pre = [["sudo", pm, "install", "-y", "policycoreutils-python-utils"]]
         else:
             return [["sudo", "chcon", "-R", "-t", setype, path]]
-    return pre + [["sudo", "semanage", "fcontext", "-a", "-t", setype, f"{path}(/.*)?"],
+    # (-a fails when the label is there already — every later edit of a share stopped here; the path is a pattern: "." means any)
+    pat = re.sub(r"([.+*?^$()\[\]{}|\\])", r"\\\1", path) + "(/.*)?"
+    q = shlex.join(["-t", setype, pat])
+    return pre + [["sudo", "sh", "-c", f"semanage fcontext -a {q} 2>/dev/null || semanage fcontext -m {q}"],
                   ["sudo", "restorecon", "-R", path]]
 
 
@@ -480,10 +504,11 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
     def _smb_apply_plan(self, shares: list[dict], new_share: dict | None, open_fw: bool, label_se: bool,
                         fw: str, chmod: bool = False) -> tuple[list[list[str]], list[str], str]:
         """(steps, temp files to delete afterwards, error). Validates with testparm first."""
-        try:
-            cur_conf = SMB_CONF.read_text() if SMB_CONF.exists() else None
-        except OSError:
-            cur_conf = None
+        # (one that only root may read was taken for "there's none", and a nearly empty one written over it)
+        raw = read_bytes_maybe_root(str(SMB_CONF))
+        if raw is None and (SMB_CONF.exists() or not os.access(SMB_CONF.parent, os.X_OK) and SMB_CONF.parent.exists()):
+            return [], [], f"{SMB_CONF} couldn't be read, so nothing was changed (it would have been replaced)."
+        cur_conf = raw.decode(errors="surrogateescape") if raw is not None else None
         need_guest = any(sh.get("guest") or sh.get("anon_ro") for sh in shares)
         new_conf = smb_conf_with_include(cur_conf, need_guest)
         shares_text = smb_shares_conf(shares)
@@ -584,7 +609,14 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             ok = self._run_terminal_steps(steps, f"Setting up the SMB share '{share['name']}'…")
             for t in for_cleanup:
                 os.unlink(t)
-            if ok:
+            live = not ok and (read_bytes_maybe_root(str(SMB_SHARES_CONF)) or b"").decode(errors="replace") == smb_shares_conf(shares)
+            if live:      # (its configuration is in place: it IS shared, whatever failed after that — "wasn't changed" was said)
+                self.state["smb_shares"] = shares
+                save_state(self.state)
+                self._result("📤 Share a folder (SMB)", False, f"'{share['name']}' is set up, but a later step failed (see the terminal "
+                             "output): a Samba password, the firewall, or Samba itself. ✏️ Edit it and Apply again to redo those, or "
+                             "🗑 stop sharing it.")
+            elif ok:
                 self.state["smb_shares"] = shares
                 save_state(self.state)
                 self.set_status(f"✅ Sharing {share['path']} as '{share['name']}'. Use 🔗 How to Connect for the address.")
@@ -755,6 +787,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                  ("Anonymous READ & WRITE: everyone acts as this folder's owner (simplest on a home network)", "all"),
                  ("Trust remote root (no_root_squash) — only for machines you fully trust", "none")]},
         ]
+        fields.append({"kind": "checkbox", "id": "keys_ok", "value": False,
+                       "label": "Only for a folder holding my keys (like my home folder): I understand the machines let in can read them"})
         fields += firewall_fields(fw, "NFS", "TCP 2049")
         others = {e["path"] for e in self.state.get("nfs_exports", []) if e is not existing}
 
@@ -766,9 +800,14 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             bad = share_path_problem(v["path"][0])
             if bad:
                 return bad
-            wide = any(c.split("(")[0] in ("*", "0.0.0.0/0", "::/0") or "*" in c.split("(")[0] or
-                       re.search(r"/(\d+)$", c.split("(")[0]) and int(re.search(r"/(\d+)$", c.split("(")[0]).group(1)) < 24
-                       for c in v["clients"].split())
+            if v["squash"] in ("all", "anon_ro") and share_exposes_secrets(v["path"][0]):
+                # (anonymous: whoever connects reads it, acting as you — on your home network too)
+                return (f"Not anonymously: {share_exposes_secrets(v['path'][0])}. Every machine let in could read your keys. Share a "
+                        "folder inside it instead, or pick the first choice (remote root becomes 'nobody').")
+            if share_exposes_secrets(v["path"][0]) and not v.get("keys_ok"):
+                return (f"{share_exposes_secrets(v['path'][0])}. NFS believes the user number a machine tells it: anyone on a machine "
+                        "let in can read your keys. Share a folder inside it, or tick 'I understand' below.")
+            wide = nfs_clients_wide(v["clients"])
             if wide and share_exposes_secrets(v["path"][0]):
                 return (f"Not to a whole network: {share_exposes_secrets(v['path'][0])}. Name the machines that may "
                         "connect, or export a folder inside it.")
@@ -857,7 +896,13 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             ok = self._run_terminal_steps(steps, f"Exporting {ex['path']} over NFS…")
             for t in tmps:
                 os.unlink(t)
-            if ok:
+            live = not ok and (read_bytes_maybe_root(str(NFS_EXPORTS_FILE)) or b"").decode(errors="replace") == nfs_exports_text(exports)
+            if live:
+                self.state["nfs_exports"] = exports
+                save_state(self.state)
+                self._result("📤 Share a folder (NFS)", False, f"{ex['path']} IS shared, but a later step failed (see the terminal output), "
+                             "like the firewall rule. ✏️ Edit it and Apply again, or stop sharing it.")
+            elif ok:
                 self.state["nfs_exports"] = exports
                 save_state(self.state)
                 self.set_status(f"✅ {ex['path']} is shared over NFS. 🔗 How to Connect shows the mount command.")

@@ -279,8 +279,8 @@ def test_kept_copies_never_fill_a_disk(tmp_path):
     bin_ = tmp_path / "bin"
     bin_.mkdir()
     for pct, want in (("95%", 0), ("50%", 1)):
-        (bin_ / "df").write_text(f"#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
-                                 f"echo '/dev/x 100 95 5 {pct} /'\n")
+        # (asked for that one column: a device name with a space moved the others)
+        (bin_ / "df").write_text(f"#!/bin/sh\n[ \"$1\" = --output=pcent ] || exit 9\necho 'Use%'\necho ' {pct}'\n")
         (bin_ / "df").chmod(0o755)
         r = subprocess.run(["bash", "-c", f'{fn}\nbm_kept_low_space "{tmp_path}/nope/inside"'],
                            env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
@@ -824,8 +824,8 @@ def test_round7_engines(tmp_path):
     job = {"sources": [str(src)], "source": str(src), "excludes": "data"}
 
     def empty(engine):
-        sc = f'SOURCE_DIRS=("{src}")\n' + BM.src_empty_skip_bash(job, engine) + "\n" + BM.src_empty_bash() + \
-             "\necho $SRC_EMPTY"
+        sc = f'SOURCE_DIRS=("{src}")\n' + BM.src_empty_skip_bash(job, engine) + "\n" + BM.NET_MOUNTS_BASH + BM.SOURCES_BASH + \
+             f"\nbm_src_empty '{src}' && echo 1 || echo 0"
         return subprocess.run(["bash", "-c", sc], capture_output=True, text=True).stdout.strip()
     assert empty("kopia") == "0"
     (src / "keep.txt").unlink()
@@ -1348,3 +1348,715 @@ def test_microscope_root_jobs(tmp_path, monkeypatch):
     assert [x.split(" ")[0] for x in BM.sync_overdue(rep)] == ["r1"]
     BM.deliver_outbox_note(rep, {"title": "", "kind": "replication", "job": "r1", "checkin": "ok", "time": str(int(BM.time.time()))})
     assert BM.sync_overdue(rep) == []
+
+
+def test_microscope_stacks_share_and_spread():
+    """Microscope CT-1, CT-2, CT-3: a stack's compose files outside its folder were dropped, and it was started again without
+    them; two stacks in one folder; a database in an unnamed volume was called throw-away."""
+    cc = _cc()
+    lab = lambda p, d, f: {"com.docker.compose.project": p, "com.docker.compose.project.working_dir": d,  # noqa: E731
+                           "com.docker.compose.project.config_files": f}
+    c = lambda n, l: {"name": n, "state": "running", "labels": l}  # noqa: E731
+    got = cc.stacks_from([c("a", lab("app", "/srv/app", "/srv/common/base.yml,/srv/app/over.yaml,/etc/hostname"))])
+    assert got[0]["files"] == "/srv/common/base.yml,/srv/app/over.yaml", "never a file that isn't a compose file"
+    cls = next(v for v in vars(cc).values() if isinstance(v, type) and "_folder_ok_to_delete" in vars(v))
+    two = [{"name": n, "dir": "/srv/shared/stacks", "files": ""} for n in ("one", "two")]
+    page = types.SimpleNamespace(stacks=two)
+    assert "share it (one, two)" in cls._folder_ok_to_delete(page, "/srv/shared/stacks") and cls._share_folder(page, two[0]) == ["two"]
+    vol = "ab" * 32
+    info = {"Name": "/db", "Config": {"Image": "postgres"}, "HostConfig": {}, "Mounts": [
+        {"Type": "volume", "Name": vol, "Source": f"/var/lib/docker/volumes/{vol}/_data", "Destination": "/var/lib/postgresql/data"}]}
+    assert vol in cc.compose_from_inspect(info, {})[0] and "external: true" in cc.compose_from_inspect(info, {})[0]
+
+
+def test_owner_choices_how_often_youre_told(tmp_path, monkeypatch):
+    """The owner, 2026-12-15: a warning that keeps coming back once a day; a job with alerts "Off" is still said when it stops
+    running; a disk that's nearly full when it gets worse, and weekly. Each with its other choices."""
+    env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "c")}
+    BM.WARN_REPEAT_FILE.unlink(missing_ok=True)
+    gate = BM.alert_gate_bash("k") + '\nbm_gate "$1" "$2" && echo "SAY $BM_GATE_TITLE" || echo quiet'
+    go = lambda t, c: subprocess.run(["bash", "-c", gate, "x", t, c], env=env, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    try:
+        assert go("3 files unread", "15105570").startswith("SAY") and go("4 files unread", "15105570") == "quiet"
+        assert go("another warning", "15105570").startswith("SAY")
+        assert go("fine", "3066993").startswith("SAY") and go("4 files unread", "15105570").startswith("SAY"), "new after a good run"
+        BM.write_warn_repeat("always")
+        assert go("4 files unread", "15105570").startswith("SAY")
+        BM.write_warn_repeat("once")
+        for f in (tmp_path / "c" / "backupmanager" / "alert-gate").glob("warn-*"):
+            f.write_text("1000\n")
+        assert go("4 files unread", "15105570") == "quiet"
+        assert go("broke", "15158332").startswith("SAY")
+        assert go("4 files unread", "15105570") == "quiet", "still failing: the same warning, said already"
+        env["BM_GATE_DONE"] = "1"      # (a run that completed, with warnings)
+        assert go("4 files unread", "15105570").startswith("SAY ✅ Recovered"), "after a failure, what ends it is always said"
+    finally:
+        BM.WARN_REPEAT_FILE.unlink(missing_ok=True)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "r"))
+    sent = []
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, *a, **k: sent.append(title) or (k.get("report") or {}).update(sent=1) or [])
+    monkeypatch.setattr(BM, "checkin_send", lambda *a: None)
+    note = {"title": "⚠️ Old snapshots couldn't be removed", "color": "15105570", "kind": "snapshot", "job": "s", "checkin": ""}
+    for _ in range(3):
+        assert BM.deliver_outbox_note({"notify": {}}, note) is True
+    assert len(sent) == 1
+    BM.deliver_outbox_note({"notify": {}}, {"title": "", "kind": "snapshot", "job": "s", "checkin": "ok"})
+    BM.deliver_outbox_note({"notify": {}}, note)
+    BM.deliver_outbox_note({"notify": {"warn_repeat": "always"}}, note)
+    assert len(sent) == 3
+    BM.SPACE_SAID.unlink(missing_ok=True)
+    st = {"notify": {}}
+    assert BM.space_to_say(st, "low", {"/a": 3}) == {"/a"}
+    BM.space_said("low", {"/a": 3}, {"/a"})
+    assert BM.space_to_say(st, "low", {"/a": 3}) == set() and BM.space_to_say(st, "low", {"/a": 1, "/b": 3}) == {"/a", "/b"}
+    assert BM.space_to_say({"notify": {"space_repeat": "daily"}}, "low", {"/a": 3}) == {"/a"}
+    BM.space_said("low", {}, set())
+    assert BM.space_to_say(st, "low", {"/a": 3}) == {"/a"}, "fine in between: new again"
+    BM.SPACE_SAID.write_text("[]")
+    assert BM.space_to_say(st, "low", {"/a": 3}) == {"/a"}
+    BM.SPACE_SAID.unlink()
+    j = {"id": "offj", "label": "offj", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "cron-user", "schedule": "0 3 * * *",
+         "script_path": str(tmp_path / "no.sh"), "alert": "off"}
+    assert len(BM.sync_overdue({"syncs": [j]})) == 1 and BM.sync_overdue({"syncs": [j], "notify": {"off_overdue": False}}) == []
+
+
+def test_microscope_last_high_gaps(tmp_path, monkeypatch):
+    """Microscope IM-1, AL-5 — and two Proxmox jobs of one computer shared one name on the server, so each one's clean-up
+    removed the other's backups."""
+    im = types.ModuleType("im")
+    im.bm = BM
+    exec((ROOT / "modules" / "plugin_immich.py").read_text(), im.__dict__)
+    up, ext, wd = tmp_path / "app" / "library", tmp_path / "family", tmp_path / "app"
+    for d in (up, ext / "2020", wd):
+        d.mkdir(parents=True, exist_ok=True)
+    bind = lambda s, d: {"Type": "bind", "Source": str(s), "Destination": d}  # noqa: E731
+    srv = {"mounts": [bind(up, "/data"), bind(ext, "/mnt/family"), bind(ext / "2020", "/mnt/y"), bind("/etc", "/etc/x"), bind(wd / "x", "/z")]}
+    assert im._external(srv, str(up), str(wd)) == [str(ext)]
+    found = {"cli": "docker", "server": "s", "db": "pg", "dir": str(wd), "upload": str(up), "db_user": "p", "external": [str(ext)]}
+    pre = im.backup_preset(BM, found)
+    assert str(ext) in pre["sources"] and str(ext) in pre["note"]
+    monkeypatch.setattr(im, "find_immich", lambda bm: found)
+    job = {"name": "immich", "repo": "/r", "source": str(wd), "sources": [str(wd)], "pre_steps": [{"type": "postgres", "container": "pg"}]}
+    rows = im.doctor_rows({"restic_jobs": [job]})
+    assert len(rows) == 1 and str(ext) in rows[0]["problem"]
+    assert im.doctor_rows({"restic_jobs": [job, {"name": "fam", "repo": "/r2", "source": str(tmp_path / "family"), "sources": [str(ext)]}]}) == []
+    a = {"name": "one", "repository": "u@pbs@h:store", "password_file": "/p", "sources": ["/a/Photos", "/b/Photos"], "keep": {"daily": 7}, "schedule": "daily"}
+    b = {**a, "name": "two"}
+    c = {**a, "name": "three", "namespace": "other"}
+    assert [BM.pbs_own_id([a, b, c], j) for j in (a, b, c)] == ["", "two", ""]
+    t1, t2 = BM.pbs_script(a), BM.pbs_script({**b, "backup_id": "two"})
+    assert "Photos.pxar:/a/Photos" in t1 and "Photos-2.pxar:/b/Photos" in t1
+    bid = lambda t: subprocess.run(["bash", "-c", next(ln for ln in t.splitlines() if ln.startswith("BACKUP_ID=")) + '\necho "$BACKUP_ID"'],  # noqa: E731
+                                   capture_output=True, text=True).stdout.strip()
+    host = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
+    assert bid(t1) == host and bid(t2) == f"{host}-two" and 'prune "host/$BACKUP_ID"' in t2
+    for t in (t1, t2):
+        assert subprocess.run(["bash", "-n"], input=t, capture_output=True, text=True).stderr == ""
+    st = {"pbs_jobs": [a], "restic_jobs": [{"name": "chk", "repo": "/r", "source": "/s", "check": {"enabled": True, "schedule": "weekly"}}]}
+    late = BM.sync_overdue(st)
+    assert any("one (Proxmox backup)" in x for x in late) and any("chk (its repository check): never finished" in x for x in late), late
+    BM.pbs_ok_file(a).parent.mkdir(parents=True, exist_ok=True)
+    BM.pbs_ok_file(a).write_text(str(int(BM.time.time())))
+    BM.RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    log = BM.RESTIC_LOGS_DIR / f"check-{BM.job_stem('restic', st['restic_jobs'][0])}-2026-12-15_01-02-03.log"
+    log.write_text("=== RESULT: no problems found; in use, so not checked: /r (checked next time) ===\n")
+    assert any("never finished" in x for x in BM.sync_overdue(st)), "busy every time isn't a check"
+    log.write_text("=== RESULT: all repositories OK ===\n")
+    try:
+        assert BM.sync_overdue(st) == []
+    finally:
+        log.unlink()
+        BM.pbs_ok_file(a).unlink()
+
+
+def test_the_program_ends_with_its_start_up_lines():
+    """Installed copies refuse a download without these lines near its end (one that was cut off): they must stay the last thing
+    in the program, or nobody could update any more."""
+    data = (ROOT / "backupmanager.py").read_bytes()
+    assert b"app = BackupManagerApp()" in data[-3000:]
+
+
+def test_microscope_medium_fixes(tmp_path, monkeypatch):
+    """Microscope CR-12, CR-14, CR-18, AL-12, AL-17, CR-10: see docs/REVIEW-2026-12-15.md."""
+    import datetime as dt
+    import urllib.error
+
+    def http(url, **k):
+        raise urllib.error.HTTPError(url, http.code, "x", {}, None)
+    monkeypatch.setattr(BM, "_http_get", http)
+    whole = (ROOT / "backupmanager.py").read_bytes()
+    http.code = 500
+    assert BM.verify_release(whole, "backupmanager.py", [])[0] == "bad"
+    http.code = 404
+    assert BM.verify_release(whole, "backupmanager.py", [])[0] == "unsigned"
+    assert BM.verify_release(whole[:len(whole) // 3], "backupmanager.py", [])[0] == "bad"
+    old = BM.GENERATED_DB.read_text() if BM.GENERATED_DB.exists() else None
+    BM.GENERATED_DB.parent.mkdir(parents=True, exist_ok=True)
+    for broken in ("[]", "null", '{"hashes": []}'):
+        BM.GENERATED_DB.write_text(broken)
+        assert BM._gen_db()["hashes"] == {} and BM._gen_db()["pinned"] == {}
+    BM.GENERATED_DB.write_text(old) if old is not None else BM.GENERATED_DB.unlink()
+    names = [BM.checkin_slug("pc", "Sync job", n) for n in ("Фото", "Музыка", "photos", "my photos!")]
+    assert len(set(names)) == 4 and names[2:] == ["pc-sync-job-photos", "pc-sync-job-my-photos"]
+    sh = BM.checkin_script({"kind": "url", "base": "", "key": "", "url_ok": "{job}", "url_fail": ""})
+    fns = "\n".join(ln for ln in sh.splitlines() if ln.startswith(("slug()", "mark()", "    local s; s=")))
+    for n, want in zip(("Фото", "Музыка", "photos", "my photos!"), names):
+        r = subprocess.run(["bash", "-c", fns + '\nHOST=pc SRC="Sync job" NAME="$1"; mark "$HOST $SRC${NAME:+ $NAME}"', "x", n], capture_output=True, text=True)
+        assert r.stdout.strip() == want, (n, r)
+    at = lambda y, m, d: dt.datetime(y, m, d, 9, 7).timestamp()  # noqa: E731
+    assert BM._report_day("digest", {"digest_day": "Mon"}, at(2026, 12, 17)) == "2026-12-14"
+    assert BM._report_day("digest", {"digest_day": "Sun"}, at(2026, 12, 13)) == "2026-12-13"
+    assert BM._report_day("monthly", {}, at(2026, 12, 17)) == "2026-12-01"
+    BM.REPORTS_SENT.write_text('{"digest": "2020-01-01"}')
+    assert BM.report_due("digest", {"digest_day": "Mon"})
+    BM.report_sent("digest", {"sent": 0})
+    assert BM.report_due("digest", {"digest_day": "Mon"}), "nobody got it: tried again tomorrow"
+    BM.report_sent("digest", {"sent": 1})
+    assert not BM.report_due("digest", {"digest_day": "Mon"})
+    BM.REPORTS_SENT.unlink()
+    f = BM.RESTIC_SECRETS_DIR / "docs.pass"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("the newer password\n")
+    item = {"path": "~/x", "dest": f, "status": "changed", "data": b"the older one\n", "mode": 0o600, "cat": "secrets", "root": False}
+    try:
+        BM.apply_config_restore([item], {"secrets"}, False, False)
+        assert "newer password" in "".join(p.read_text() for p in f.parent.glob("docs.pass.bak-*"))
+    finally:
+        for p in f.parent.glob("docs.pass*"):
+            p.unlink()
+    cc = _cc()
+    y = tmp_path / "compose.yaml"
+    y.write_text("a: 1\n")
+    y.chmod(0o640)
+    assert cc.write_text(str(y), "b: 2\n") == (True, "") and y.read_text() == "b: 2\n" and y.stat().st_mode & 0o777 == 0o640
+    assert [p.name for p in tmp_path.iterdir()] == ["compose.yaml"]
+
+
+def test_ui_remote_paths_keep_their_slash():
+    """Microscope, interface: nas:/srv/photos and nas:srv/photos are two folders on an SSH server."""
+    assert BM.split_remote_spec("nas:/srv/photos") == ("nas:", "/srv/photos")
+    assert BM.split_remote_spec("gdrive:Movies/4K/") == ("gdrive:", "Movies/4K")
+    assert BM.source_location("nas:", "/srv/a/") == "nas:/srv/a" and BM.source_location("nas:", "a") == "nas:a"
+    assert BM.remote_child("/", "srv") == "/srv" and BM.remote_child("", "srv") == "srv" and BM.remote_child("/srv/", "a") == "/srv/a"
+    assert BM.fb_repo("restic", {"kind": "remote", "remote": "nas", "path": "/srv/b"}, "pc", "my-files") == "rclone:nas:/srv/b/pc-restic"
+    # (a config backup's place is kept as it always was: typed with or without the slash, the same folder)
+    assert BM.cfgbak_dest_label({"source": "nas:", "folder": "/cfg"}) == "nas:cfg"
+    b = BM.FolderBrowserModal("nas:", "nas", "/srv/photos")
+    assert b.current == "/srv/photos" and b._child("x") == "/srv/photos/x" and b._parent_path() == "/srv"
+    b.current = "/srv"
+    assert b._parent_path() == "/"
+    assert BM.FolderBrowserModal("nas:", "nas", "/cfg", rooted=False).current == "cfg"
+
+
+def test_ui_saving_unchanged_changes_nothing():
+    """Open and save a sync / a mount without touching it: it must point where it did."""
+    import asyncio
+
+    async def go():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(0.5)
+            R = [{"name": "nas:", "type": "sftp"}]
+            for dest in ("nas:/srv/photos", "nas:srv/photos", "nas:/"):
+                got = []
+                job = {"id": "s1", "label": "L", "source": "/tmp", "dest": dest, "dests": [dest], "mode": "copy", "tool": "rclone",
+                       "trigger": "manual"}
+                m = BM.SyncJobModal(existing=dict(job), remotes=R)
+                app.push_screen(m, got.append)
+                await pilot.pause(0.4)
+                assert m._location("dst") == dest
+                # (choosing another kind yourself still clears a path of this computer)
+                m.query_one("#s-dst-kind", BM.Select).value = BM.LOCAL_SOURCE
+                await pilot.pause(0.2)
+                m.query_one("#s-dst-path", BM.Input).value = "/home/x"
+                m.query_one("#s-dst-kind", BM.Select).value = "nas:"
+                await pilot.pause(0.2)
+                assert m._location("dst") == "nas:"
+            c = BM.CopyModal(R, src={"kind": "nas:", "path": "/srv/a"}, dst={"kind": BM.LOCAL_SOURCE, "path": "/tmp"})
+            app.push_screen(c, lambda v: None)
+            await pilot.pause(0.4)
+            assert c._location("src") == "nas:/srv/a"
+            mount = {"name": "media", "remote": "nas:/srv/media", "mount_point": "/tmp/x", "unit_name": "rclone-mount-media.service"}
+            m = BM.MountEditorModal(existing=mount, remotes=R)
+            app.push_screen(m, lambda v: None)
+            await pilot.pause(0.4)
+            assert m._remote_value() + BM.remote_path(m.query_one("#m-subpath", BM.Input).value) == "nas:/srv/media"
+    asyncio.run(go())
+
+
+def test_ui_brackets_in_names_are_shown():
+    """"/srv/Photos [old]" was shown as "/srv/Photos", also by the window asking whether to delete it."""
+    from textual.content import Content
+    C = Content.from_markup
+    assert C("/srv/Photos [old] and [bold]x[/bold] [1]").plain == "/srv/Photos [old] and x [1]"
+    assert C("[$primary]a[/] [bold red]b[/bold red] [on red]c[/]").plain == "a b c"
+    assert C(r"a \[old] b").plain == "a [old] b"
+    assert BM.bm_plain("[bold red]Deletes[/bold red] /a \\[old] and /b [old]") == "Deletes /a [old] and /b [old]"
+
+
+def test_ui_small_things():
+    jobs = [{"name": n} for n in "abc"]
+    BM.put_in_place(jobs, {"name": "b", "new": 1}, lambda j: j["name"] == "b")
+    assert [j["name"] for j in jobs] == ["a", "b", "c"] and jobs[1]["new"] == 1
+    BM.put_in_place(jobs, {"name": "d"}, lambda j: j["name"] == "d")
+    assert [j["name"] for j in jobs] == ["a", "b", "c", "d"]
+    src = open(BM.__file__).read()
+    assert ".isdigit()" not in src, "'²'.isdigit() is True and int('²') ends the app: .isdecimal()"
+
+
+def test_ui_small_window_reaches_everything():
+    """At 80x24 the sync jobs table had no line left, and Settings' Save button could never be seen."""
+    import asyncio
+
+    async def go():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.5)
+            while len(app.screen_stack) > 1:
+                app.pop_screen()
+                await pilot.pause(0.1)
+            app.state.setdefault("plugins", {}).update({k: True for k in BM.PLUGINS})
+            app._apply_plugins() if hasattr(app, "_apply_plugins") else None
+            BM.HIDDEN_VIEWS.clear()
+            app._switch_to_view("view-syncs")
+            await pilot.pause(0.6)
+            assert app.query_one("#syncs-table").size.height >= 6
+            app._switch_to_view("view-settings")
+            await pilot.pause(0.6)
+            b = app.query_one("#btn-save-settings")
+            b.focus()
+            await pilot.pause(0.6)
+            assert b.region.height and app.screen.region.contains_region(b.region), b.region
+    asyncio.run(go())
+
+
+def test_ui_find_backups_on_a_remote_before_its_page_was_opened():
+    """Remotes › Find Backups on Selected Remote ended the app when the Find Backups page wasn't opened before."""
+    import asyncio
+
+    async def go():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause(0.5)
+            app.remotes_list = [{"name": "nas:", "type": "sftp"}]
+            app._table_row = lambda t, rows: rows[0] if rows else None
+            app._find_backups_on_selected_remote()
+            await pilot.pause(1.2)
+            assert app.query_one("#disc-remote", BM.Select).value == "nas:"
+    asyncio.run(go())
+
+
+def _in_app(check, size=(100, 30)):
+    import asyncio
+
+    async def go():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause(0.5)
+            while len(app.screen_stack) > 1:
+                app.pop_screen()
+                await pilot.pause(0.1)
+            await check(app, pilot)
+    asyncio.run(go())
+
+
+def test_ui_emptied_side_needs_i_agree(monkeypatch):
+    """Microscope UI-3: three presses of Enter moved the last good copy aside, and it was deleted after the job's days."""
+    job = {"id": "e1", "label": "two", "source": "/a", "dest": "/b", "dests": ["/b"], "mode": "bisync", "trigger": "manual",
+           "keep_deleted_days": 0}
+    monkeypatch.setattr(BM, "sync_emptied", lambda j: 1)
+    monkeypatch.setattr(BM, "sync_hold", lambda j: None)
+
+    async def check(app, pilot):
+        ran = []
+        app.run_worker = lambda *a, **k: ran.append(a)
+        app._sync_emptied_apply(job)
+        await pilot.pause(0.4)
+        m = app.screen
+        assert isinstance(m, BM.AgreeModal) and "1 day" in m.body + m.footer and "DELETED" in m.body
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert not ran
+        app.pop_screen()
+        app._selected_sync_job = lambda quiet=False: job
+        items = app._custom_row_items("syncs-table")
+        assert items[0][1] == "__sync:emptied-back" and items[1][1] == "__sync:emptied-apply"
+    _in_app(check)
+
+
+def test_ui_menu_refuses_when_the_list_changed():
+    """Microscope UI-6: a menu opened on one job started another one."""
+    async def check(app, pilot):
+        app.state["restic_jobs"] = [{"name": n, "source": "/tmp", "sources": ["/tmp"], "repo": f"/tmp/r-{n}", "password_file": "/x",
+                                     "schedule": "manual"} for n in ("one", "two", "three")]
+        BM.HIDDEN_VIEWS.clear()
+        app._switch_to_view("view-restic")
+        await pilot.pause(0.5)
+        app._render_restic_table()
+        t = app.query_one("#restic-table", BM.DataTable)
+        t.focus()
+        t.move_cursor(row=1)
+        await pilot.pause(0.2)
+        assert app._cursor_job("restic-table") == "two"
+        said, ran = [], []
+        app._result = lambda title, ok, text: said.append(text)
+        app._row_direct_action = lambda bid: ran.append(bid) or True
+        for moved in (True, False):
+            for _ in range(20):      # (a start-up question can come late, on a busy computer: closed, and tried again)
+                while len(app.screen_stack) > 1:
+                    app.pop_screen()
+                    await pilot.pause(0.1)
+                t.focus()
+                t.move_cursor(row=1)
+                await pilot.press("enter")
+                await pilot.pause(0.4)
+                if isinstance(app.screen, BM.ActionMenuModal):
+                    break
+            menu = app.screen
+            assert isinstance(menu, BM.ActionMenuModal)
+            if moved:
+                t.move_cursor(row=2)
+            menu.dismiss("btn-run-restic")
+            await pilot.pause(0.3)
+            assert bool(said) and (ran == ([] if moved else ["btn-run-restic"])), (said, ran)
+        assert "two" in said[0] and len(said) == 1
+        app.state["restic_jobs"] = []
+    _in_app(check)
+
+
+def test_ui_escape_closes_windows():
+    """Microscope UI-16: Esc did nothing in eleven windows."""
+    async def top(app, pilot, m):      # (a start-up window that came late: away with it)
+        while app.screen is not m:
+            app.pop_screen()
+            await pilot.pause(0.1)
+
+    async def check(app, pilot):
+        r = None
+        for mk in (lambda: BM.SyncJobModal(remotes=[]), lambda: BM.ResticJobModal(), lambda: BM.CopyModal([]), lambda: BM.ZfsCreateModal([]),
+                   lambda: BM.MountEditorModal(remotes=[]), lambda: BM.StaleMountsModal({"conflicting_system_units": [], "issues": []}),
+                   lambda: BM.RemoteRemovalModal({"remote": "x:", "mounts": [], "syncs": []}), lambda: BM.SshKeyWizardModal([])):
+            m = mk()
+            app.push_screen(m, lambda v: None)
+            await pilot.pause(0.5)
+            await top(app, pilot, m if m in app.screen_stack else r)
+            await pilot.press("escape")
+            await pilot.pause(0.3)
+            assert m not in app.screen_stack, type(m).__name__
+        m = BM.SyncJobModal(remotes=[])
+        app.push_screen(m, lambda v: None)
+        await pilot.pause(0.5)
+        m.query_one("#s-src-path", BM.Input).value = "/typed"
+        await top(app, pilot, m if m in app.screen_stack else r)
+        await pilot.press("escape")
+        await pilot.pause(0.3)
+        assert m in app.screen_stack, "something typed: asked first"
+        r = BM.ResticJobModal()      # (a folder list is a text area: recheck RP-9)
+        app.push_screen(r, lambda v: None)
+        await pilot.pause(0.5)
+        r.query("TextArea").first().text = "/srv/photos"
+        await top(app, pilot, r)
+        await pilot.press("escape")
+        await pilot.pause(0.3)
+        assert r in app.screen_stack
+        app.pop_screen()
+        await top(app, pilot, m if m in app.screen_stack else r)
+        await pilot.press("escape")
+        await pilot.pause(0.3)
+        assert m not in app.screen_stack
+    _in_app(check)
+
+
+def test_ui_long_question_starts_at_its_top():
+    """Microscope UI-12, 11: the first lines of a long warning were out of sight, and a menu was wider than the screen."""
+    async def check(app, pilot):
+        app._confirm("⚠️ Look", "\n".join(f"line {i}" for i in range(60)), "Go on", lambda: None, "warning")
+        await pilot.pause(0.7)
+        box = app.screen.query_one("#modal-box-wide")
+        assert box.scroll_y == 0 and app.focused.id == "form-cancel"
+        app.pop_screen()
+        app._menu_fns("Where?", [("x" * 150, lambda: None), ("short", lambda: None)])
+        await pilot.pause(0.5)
+        r = app.screen.query_one("#act-menu-box").region
+        b = list(app.screen.query(BM.Button))
+        assert r.right <= 80 and b[0].size.height >= 2 and b[1].size.height == 1, (r, b[0].size, b[1].size)
+    _in_app(check, (80, 24))
+
+
+def test_password_file_problem(tmp_path):
+    """Microscope UI-13: a password file only root can open ended the app."""
+    f = tmp_path / "p"
+    f.write_text("x")
+    P = BM.password_file_problem
+    assert P("") is None and P(str(f)) is None and P(str(tmp_path / "new")) is None
+    assert "folder" in P(str(tmp_path)) and "full path" in P("x/y")
+    if os.getuid():
+        assert P("/root/x/y")
+
+
+def test_unit_states_in_one_call(monkeypatch):
+    """Microscope UI-15: one systemctl per job stopped the screen for seconds."""
+    calls = []
+
+    def fake(cmd, **k):
+        calls.append(cmd)
+        return 0, "\n\n".join(f"Id={u}\nActiveState=active\nUnitFileState=enabled" for u in cmd[cmd.index("--") + 1:])
+    monkeypatch.setattr(BM, "_run_quiet", fake)
+    units = [f"restic-backup-j{i}.{x}" for i in range(200) for x in ("timer", "service")]
+    st = BM.unit_states(units)
+    assert len(st) == 400 and len(calls) == 3
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: (_ for _ in ()).throw(AssertionError("asked again")))
+    assert BM.get_restic_timer_status("j7", st)["timer_active"] == "active"
+    assert BM.get_unit_timer_status("restic-backup-j7", st)["timer_enabled"] == "enabled"
+
+
+def test_kit_picks_by_the_date_in_the_name(tmp_path):
+    """Microscope CR-20, CR-11: the kit took the archive copied last; a home folder with a # in it broke its path changes."""
+    kit = BM.RESTORE_KIT_SH
+    i = kit.index('    ARCHIVE=$(for f in')
+    part = kit[i:kit.index("cut -d\" \" -f3-)", i) + len("cut -d\" \" -f3-)")]
+    host = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
+    for n in (f"{host}-20260101-020000", f"{host}-20261201-020000", "other pc-20261210-020000"):
+        (tmp_path / f"backupmanager-config-{n}.tar.gz").write_text("x")
+    os.utime(tmp_path / f"backupmanager-config-{host}-20261201-020000.tar.gz", (1, 1))
+    r = subprocess.run(["bash", "-c", f'HERE="{tmp_path}"; HOME=/nowhere; cd /\n{part}\necho "$ARCHIVE"'], capture_output=True, text=True)
+    assert r.stdout.strip().endswith(f"{host}-20261201-020000.tar.gz"), r
+    line = next(ln for ln in kit.splitlines() if ln.startswith("OLDHOME_RE="))
+    sed = next(ln.strip() for ln in kit.splitlines() if "sed -i -E" in ln and '"$src"' in ln).replace("sed -i -E", "sed -E").replace('"$src"', "")
+    r = subprocess.run(["bash", "-c", f"OLDHOME='/home/a#b.c'; HOME='/home/x&y#z'\n{line}\necho 'X=/home/a#b.c/d /home/a#bxc/d' | {sed}"],
+                       capture_output=True, text=True)
+    assert r.stdout == "X=/home/x&y#z/d /home/a#bxc/d\n", r
+
+
+def test_restore_keeps_newer_jobs():
+    """Microscope CR-23: jobs made after the backup kept running while the app had forgotten them."""
+    old = {"restic_jobs": [{"name": "a"}, {"name": "new"}], "syncs": [{"id": "s", "label": "My sync"}]}
+    new = {"restic_jobs": [{"name": "a", "repo": "r"}]}
+    assert BM.cfgbak_keep_newer_jobs(new, old) == ["new", "My sync"]
+    assert [j["name"] for j in new["restic_jobs"]] == ["a", "new"] and new["restic_jobs"][0]["repo"] == "r" and new["syncs"]
+    assert BM.cfgbak_not_in_it({"restic_jobs": [{"password_file": "/mnt/k/p", "extra_repos": [
+        {"password_file": str(BM.CONFIG_DIR / "x")}]}]}) == ["/mnt/k/p"]
+
+
+def test_shell_start_file_is_swapped_whole(tmp_path):
+    """Microscope CR-19: a .bashrc that isn't UTF-8 crashed; on a full disk it was cut off."""
+    real = tmp_path / "dot" / "rc"
+    real.parent.mkdir()
+    real.write_bytes(b"# caf\xe9\n")
+    real.chmod(0o600)
+    ln = tmp_path / ".bashrc"
+    ln.symlink_to(real)
+    BM.write_rc(ln, ln.read_text(errors="surrogateescape") + "more\n")
+    assert ln.is_symlink() and real.read_bytes() == b"# caf\xe9\nmore\n" and real.stat().st_mode & 0o777 == 0o600
+    assert [x.name for x in real.parent.iterdir()] == ["rc"]
+
+
+def test_overdue_and_same_drive(monkeypatch):
+    """Microscope AL-29, AL-31: "every other day" counted as monthly; a second partition of the same drive as another disk."""
+    g = BM.cron_max_gap_days
+    assert g("0 2 */2 * *") == 2 and g("0 2 1,15 * *") == 17 and g("0 2 1 * *") == 31 and g("0 2 * * 1") == 7
+    monkeypatch.setattr(BM, "_mount_of", lambda p: {"/a": ("/dev/sda1", "/a", "ext4"), "/b": ("/dev/sda2", "/b", "ext4"),
+                                                    "/c": ("/dev/sdb1", "/c", "ext4"), "/z": ("tank/x", "/z", "zfs"),
+                                                    "/y": ("tank/y", "/y", "zfs")}[p])
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (0, f"{cmd[-1][5:]} part\n{cmd[-1][5:8]} disk\n"))
+    BM._DISKS_OF.clear()
+    assert BM.copy_place("/b", "/a") == "same-disk" and BM.copy_place("/c", "/a") == "other-disk" and BM.copy_place("/y", "/z") == "same-disk"
+    BM._DISKS_OF.clear()
+
+
+def test_outbox_remembers_on_a_full_disk(tmp_path, monkeypatch):
+    """Microscope AL-15: with the home disk full every alert was sent again every 15 minutes."""
+    box = tmp_path / "box"
+    box.mkdir()
+    (box / "n1.json").write_text(json.dumps({"title": "T", "text": "x"}))
+    run = tmp_path / "run"
+    run.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(run))
+    monkeypatch.setattr(BM, "outbox_dir", lambda: box)
+    monkeypatch.setattr(BM, "OUTBOX_SEEN", BM.CONFIG_DIR / "seen-test" / "outbox-seen.json")     # (its folder isn't there: can't be written)
+    sent = []
+    monkeypatch.setattr(BM, "deliver_outbox_note", lambda *a, **k: sent.append(1) or True)
+    assert BM.deliver_outbox({}) == 1 and BM.deliver_outbox({}) == 0 and len(sent) == 1
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "gone"))
+    (box / "n2.json").write_text(json.dumps({"title": "T2"}))
+    BM.deliver_outbox({})
+    assert len(sent) == 2, "nowhere to remember it: one, then stop"
+
+
+def test_merging_syncs_keeps_the_careful_settings():
+    """Microscope ST-1: merging two syncs dropped the other's "keep deleted files" days: the first run deleted its kept files."""
+    a = {"id": "a", "source": "/s", "dest": "/1", "dests": ["/1"], "mode": "oneway", "keep_deleted_days": 14, "max_delete": 0}
+    b = {"id": "b", "source": "/s", "dest": "/2", "dests": ["/2"], "mode": "oneway", "keep_deleted_days": 365, "max_delete": 200}
+    notes = " ".join(BM.sync_merge_notes(a, b))
+    assert "365 days" in notes and "200 files" in notes
+    BM.merge_syncs(a, b, a)
+    assert BM.sync_keep_days(a) == 365 and a["max_delete"] == 200 and BM.sync_dests(a) == ["/1", "/2"]
+    c = {"id": "c", "source": "/s", "dest": "/3", "dests": ["/3"], "mode": "oneway", "keep_deleted_days": 0}
+    d = {"id": "d", "source": "/s", "dest": "/4", "dests": ["/4"], "mode": "oneway"}
+    BM.merge_syncs(c, d, c)
+    assert BM.sync_keep_days(c) == BM.SYNC_KEEP_DAYS_DEFAULT
+
+
+def test_task_number_reused_after_a_restart(tmp_path):
+    """Microscope ST-3: a task cut off by a power cut "ran" for ever once its number was reused, and Stop ended that program."""
+    p = subprocess.Popen(["sleep", "30"])
+    try:
+        (tmp_path / "pid").write_text(str(p.pid))
+        T = lambda: BM.TaskProc(str(tmp_path), 1.0).returncode  # noqa: E731
+        assert T() is None, "an older version's task: as before"
+        boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+        start = open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[19]
+        (tmp_path / "who").write_text(f"{boot}\n{start}\n")
+        assert T() is None
+        (tmp_path / "who").write_text(f"{boot}\n{int(start) - 5}\n")
+        assert T() == 130
+        (tmp_path / "who").write_text(f"another-start\n{start}\n")
+        assert T() == 130
+    finally:
+        p.kill()
+
+
+def test_doctor_small_things(tmp_path, monkeypatch, capsys):
+    """Microscope ST-4, ST-5, ST-8."""
+    f = BM.CONFIG_DIR / "state.corrupt-1.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("{")
+    try:
+        rows = BM.doctor_checks({})
+        assert any("damaged" in r["problem"] and r["sev"] == "❌" for r in rows)
+    finally:
+        f.unlink()
+    fields = [{"id": "port", "kind": "input", "_opt": {"Name": "port"}, "_default": ""},
+              {"id": "pass", "kind": "input", "_opt": {"Name": "pass", "IsPassword": True}, "_default": ""}]
+    fn = next(v for k, v in vars(BM).items() if callable(v) and "_expand" in getattr(v, "__code__", type("", (), {"co_consts": ()})).co_consts)
+    args = fn(fields, {"port": "", "pass": ""}, {"port": "2222", "pass": "x"})
+    assert args == ["port="], args
+
+
+def test_first_start_says_what_is_wrong(monkeypatch, tmp_path):
+    """Microscope ST-9: without a network it offered to install a package as root."""
+    r = types.SimpleNamespace
+    monkeypatch.setattr(BM, "VENV_DIR", tmp_path / "v" / "venv")
+    monkeypatch.setattr(BM, "_bsrun", lambda cmd, *a, **k: r(returncode=1, stdout="", stderr="OSError: [Errno 28] No space left on device"))
+    assert BM._build_venv() is False and BM._VENV_WHY == "disk: No space left on device"
+    monkeypatch.setattr(BM, "_bsrun", lambda cmd, *a, **k: r(returncode=1, stdout="", stderr="ensurepip is not available"))
+    assert BM._build_venv() is False and BM._VENV_WHY == "venv"
+    monkeypatch.setattr(BM, "_bsrun", lambda cmd, *a, **k: r(returncode=0 if "venv" in cmd else 1, stdout="", stderr=""))
+    assert BM._build_venv() is False and BM._VENV_WHY == "net"
+
+
+def test_old_lists_never_write_an_old_job():
+    """Line by line LA-1, LA-8: the Doctor's old rows wrote a job as it was before an edit, or brought a removed one back, running."""
+    old = {"name": "a", "sources": ["/1"]}
+    new = {"name": "a", "sources": ["/1", "/2"]}
+    st = {"restic_jobs": [new], "syncs": [{"id": "s"}]}
+    assert BM.current_job(st, "restic", old) is new and BM.current_job(st, "restic", {"name": "gone"}) is None
+    assert BM.current_job(st, "sync", {"id": "s"}) is st["syncs"][0] and BM.current_job(st, "all", {}) == {}
+
+    async def check(app, pilot):
+        app.state["restic_jobs"] = [new]
+        wrote, said = [], []
+        app._regenerate_job = lambda k, j: wrote.append(j) or (True, "")
+        app._result = lambda t, ok, text: said.append(text)
+        app._doctor_run = lambda: None
+        app._doctor_fix("restic", old, "regen")
+        assert wrote == [new]
+        app.state["restic_jobs"] = []
+        app._doctor_fix("restic", old, "regen")
+        assert wrote == [new] and "isn't there any more" in said[-1]
+    _in_app(check)
+
+
+def test_merge_all_never_stops_what_ran():
+    """LA-2: "manual" counted as once a week and won over monthly; a by-hand sync swallowed a nightly one."""
+    assert BM._sched_runs_per_week("manual") == 0 < BM._sched_runs_per_week("monthly")
+    J = lambda n, s: {"name": n, "source": "/s", "sources": ["/s"], "repo": f"/r{n}", "schedule": s}  # noqa: E731
+    _k, _o, sched, _n = BM.merge_group_plan({"kind": "restic", "jobs": [J("a", "manual"), J("b", "monthly")]}, "frequent", "common")
+    assert sched == "monthly"
+    S = lambda i, **k: {"id": i, "source": "/s", "dest": f"/{i}", "dests": [f"/{i}"], "mode": "oneway", **k}  # noqa: E731
+    hand, night, live = S("h", trigger="manual"), S("n", trigger="cron-user", schedule="0 2 * * *"), S("r", trigger="realtime")
+    often = S("q", trigger="cron-user", schedule="*/15 * * * *")
+    assert BM.sync_most_often([night, often]) is often and BM._marker_loc("nas:/") == "nas:/" and BM._marker_loc("nas:/a/") == "nas:/a"
+    assert BM.sync_most_often([hand, night]) is night and BM.sync_most_often([night, live, hand]) is live
+    keep, others, _s, notes = BM.merge_group_plan({"kind": "sync", "jobs": [hand, night]}, "frequent", "common")
+    assert keep is hand and any("runs:" in x and "0 2 * * *" in x for x in notes)
+    BM.merge_syncs(hand, night, night)
+    assert hand["trigger"] == "cron-user" and hand["schedule"] == "0 2 * * *"
+    assert not BM.sync_merge_candidates({"syncs": [S("x", trigger="cron-root", schedule="0 1 * * *"), S("y", trigger="manual")]})
+
+
+def test_odd_letters_in_bashrc_dont_end_the_app(tmp_path, monkeypatch):
+    """LA-4: one letter that isn't UTF-8 in ~/.bashrc ended the app six seconds after every start."""
+    rc = tmp_path / ".bashrc"
+    rc.write_bytes(b"# caf\xe9\n")
+    monkeypatch.setattr(BM, "autostart_rc_files", lambda: [rc])
+    assert BM.autostart_status()["mode"] == "off"
+
+
+def test_another_windows_removal_is_taken_in(tmp_path, monkeypatch):
+    """LA-7: a job removed in a second window was written and switched on again by work over all jobs in the first."""
+    f = tmp_path / "state.json"
+    monkeypatch.setattr(BM, "STATE_FILE", f)
+    text = json.dumps({"restic_jobs": [{"name": "a"}, {"name": "b"}]})
+    f.write_text(text)
+    st = json.loads(text)
+    BM._state_base_set(st, text)
+    st["restic_jobs"][0]["x"] = 1
+    f.write_text(json.dumps({"restic_jobs": [{"name": "a"}]}))
+    BM.take_in_settings(st)
+    assert st["restic_jobs"] == [{"name": "a", "x": 1}]
+
+
+def test_renamed_kopia_job_keeps_its_password_file(tmp_path, monkeypatch):
+    """LA-9: a new job with the old name wrote its password into the renamed one's file."""
+    st = {"backup_jobs": [{"name": "new", "engine": "kopia", "password_file": str(BM.RESTIC_SECRETS_DIR / "kopia-old.pass")}]}
+    assert BM.free_secret_slug(st, "kopia-old", "kopia", "old") == "kopia-old-2"
+    assert BM.free_secret_slug(st, "kopia-old", "kopia", "new") == "kopia-old"
+
+
+def test_safety_dump_as_the_app_user():
+    """LA-11: a database with only an app user refused the safety dump as root, so no dump could be restored with it."""
+    st = {"type": "mysql", "container": "db", "user": "app", "folder": "/tmp/d"}
+    t = BM.db_restore_script(st, ["docker"], "/tmp/x.sql.gz", True, [], False)
+    assert "-uapp" in t and "MYSQL_DATABASE" in t and "-uroot" not in t.split("Saving the current")[1].split("\n")[1]
+    assert subprocess.run(["bash", "-n"], input=t, capture_output=True, text=True).stderr == ""
+
+
+def test_system_small_things(monkeypatch):
+    """LS-6, LS-8, LS-14, LS-15, LS-23."""
+    rx = BM._remote_ref_re("nas")
+    assert rx.sub("new:", "rclone:nas:/b nas:x") == "rclone:new:/b new:x" and rx.sub("new:", "sftp:nas:/backup") == "sftp:nas:/backup"
+    conf = ("[Interface]\nPrivateKey = cGhhbnRvbWtleWZvcnRlc3RzMTIzNDU2Nzg5MDEyMzQ=\nAddress = 10.0.0.1/24\n[Peer]\n"
+            "PublicKey = AAAA= # laptop\nPresharedKey = BBBB=\nAllowedIPs = 10.0.0.2/32\n")
+    plan = next(v for k, v in vars(BM).items() if k.startswith("wg_takeover"))(conf)
+    assert "# laptop" not in str(plan) and "BBBB=" in str(plan) and "AAAA=" in str(plan)
+
+
+def test_damaged_settings_are_said_once_and_never_over_a_window():
+    """The window about a damaged settings file came at every start for three days, and over whatever was open."""
+    for f in BM.CONFIG_DIR.glob("state.corrupt-*.json"):
+        f.unlink()
+    mark = BM.CONFIG_DIR / ".damaged-said"
+    mark.unlink(missing_ok=True)
+
+    async def check(app, pilot):
+        said = []
+        app._result = lambda t, ok, text: said.append(t)
+        app._say_damaged_settings()
+        assert not said
+        f = BM.CONFIG_DIR / "state.corrupt-7.json"
+        f.write_text("{")
+        try:
+            app._confirm("Delete?", "x", "Go", lambda: None)
+            await pilot.pause(0.3)
+            app._say_damaged_settings()
+            assert not said, "never over an open window"
+            app.pop_screen()
+            await pilot.pause(0.2)
+            app._say_damaged_settings()
+            app._say_damaged_settings()
+            assert len(said) == 1
+        finally:
+            f.unlink()
+            mark.unlink(missing_ok=True)
+    _in_app(check)

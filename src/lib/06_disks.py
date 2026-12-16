@@ -77,6 +77,28 @@ def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None,
     return kpath, "kernel"
 
 
+def fstab_lines_of(d: dict, rows: list[dict]) -> list[dict]:
+    """The fstab lines (switched on) that mount this device or a partition on it, however they name it. Each also says which
+    device that is, and its UUID now."""
+    devs = [x for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"]] or [d]
+    try:
+        entries = [e for e in parse_fstab(read_fstab() or "") if not e["disabled"]]
+    except OSError:
+        return []
+    out = []
+    for e in entries:
+        key, _, val = e["spec"].partition("=")
+        val = val.strip('"')
+        for x in devs:
+            if key == "UUID" and val and val.lower() == (x.get("uuid") or "").lower() or \
+                    key == "LABEL" and val and val == x.get("label") or \
+                    key in ("PARTUUID", "PARTLABEL") and os.path.realpath(f"/dev/disk/by-{key.lower()}/{val}") == x["path"] or \
+                    e["spec"].startswith("/dev/") and os.path.realpath(e["spec"]) in (x["path"], os.path.realpath(x.get("stable") or "/-")):
+                out.append({**e, "dev": x["path"], "dev_uuid": x.get("uuid") or ""})
+                break
+    return out
+
+
 def list_block_devices() -> tuple[list[dict], str]:
     """Every disk, partition, LVM volume, RAID and zvol, flattened with depth (children follow their parent)."""
     if not shutil.which("lsblk"):
@@ -134,6 +156,7 @@ def list_block_devices() -> tuple[list[dict], str]:
                 "mounts": mps, "model": (n.get("model") or "").strip(), "serial": (n.get("serial") or "").strip(),
                 "parent": parent, "removable": bool(n.get("rm")), "ro": bool(n.get("ro")),
                 "tran": n.get("tran") or "", "depth": depth, "stable": stable, "stable_kind": kind,
+                "seq": disk_seq(kname) or disk_seq(parent),
                 "children": [c.get("kname") or c.get("name") for c in n.get("children") or []],
             })
             walk(n.get("children") or [], depth + 1, kname, portable)
@@ -164,7 +187,8 @@ def protected_devices() -> dict[str, str]:
         args += ["-T", mp] if mp == str(HOME) else ["--mountpoint", mp]
         rc, o = _run_quiet(args, timeout=10)
         if rc == 0 and o.strip():
-            f = o.split()
+            # (mounted "on first access": systemd's own line comes first, the real mount last)
+            f = o.strip().splitlines()[-1].split()
             srcs.append((re.sub(r"\[.*\]$", "", f[0]), f[1] if len(f) > 1 else "", why))
     try:
         for line in Path("/proc/swaps").read_text().splitlines()[1:]:
@@ -271,15 +295,28 @@ def partition_number(path: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def disk_seq(dev: str) -> str:
+    """The number Linux gives a disk each time it's plugged in (5.15+): tells two identical sticks apart. "" = unknown."""
+    try:
+        return (Path("/sys/class/block") / dev.rsplit("/", 1)[-1] / "diskseq").read_text().strip() if dev else ""
+    except OSError:
+        return ""
+
+
 def same_disk_guard(d: dict) -> list[list[str]]:
     """A first step before anything destructive: the drive's own name must still lead to the same /dev/sdX — after a
     SHA-256 check that took minutes, or a drive swapped while the form was open, nothing is written."""
     st = str(d.get("stable") or "")
-    if not st.startswith("/dev/disk/"):
-        return []
     q = shlex.quote
+    seq = []
+    if d.get("seq"):      # (no name of its own, or one it shares with another stick: was it plugged in again since?)
+        disk = (d["path"] if disk_seq(d["path"]) else d.get("parent") or d["path"]).rsplit("/", 1)[-1]
+        gone = f"❌ {d['path']} was unplugged or swapped - nothing was written."
+        seq = [["sh", "-c", f'[ "$(cat /sys/class/block/{q(disk)}/diskseq 2>/dev/null)" = {q(d["seq"])} ] || {{ echo {q(gone)}; exit 1; }}']]
+    if not st.startswith("/dev/disk/"):
+        return seq
     msg = f"❌ {st} is no longer {d['path']} (the drive was unplugged or swapped) - nothing was written."
-    return [["sh", "-c", f'[ "$(readlink -f {q(st)})" = {q(d["path"])} ] || {{ echo {q(msg)}; exit 1; }}']]
+    return [["sh", "-c", f'[ "$(readlink -f {q(st)})" = {q(d["path"])} ] || {{ echo {q(msg)}; exit 1; }}'], *seq]
 
 
 def wipe_all_steps(target, fresh: bool = False) -> list[list[str]]:
@@ -371,13 +408,13 @@ def mkfs_command(fstype: str, dev: str, label: str = "") -> list[str]:
     if fstype in ("ext4", "ext3", "ext2"):
         cmd += ["-F"] + (["-L", label[:16]] if label else [])
     elif fstype in ("xfs", "btrfs"):
-        cmd += ["-f"] + (["-L", label[:12 if fstype == "xfs" else 255]] if label else [])
+        cmd += ["-f"] + (["-L", label.encode()[:12 if fstype == "xfs" else 255].decode(errors="ignore")] if label else [])
     elif fstype == "vfat":
-        cmd += ["-F", "32"] + (["-n", label[:11].upper()] if label else [])
+        cmd += ["-F", "32"] + (["-n", lab] if (lab := re.sub(r"[^A-Za-z0-9 _-]", "", label)[:11].strip().upper()) else [])
     elif fstype == "exfat":
-        cmd += (["-L", label[:15]] if label else [])
+        cmd += (["-L", label[:11]] if label else [])
     elif fstype == "ntfs":
-        cmd += ["-f"] + (["-L", label[:32]] if label else [])
+        cmd += ["-f", "-F"] + (["-L", label[:32]] if label else [])      # (-F: a whole disk, without partitions)
     return cmd + [dev]
 
 
@@ -451,12 +488,12 @@ def nobody_group() -> str:
 def perm_owner_problem(user: str, group: str) -> str | None:
     import grp
     import pwd
-    if user and not user.isdigit():
+    if user and not user.isdecimal():
         try:
             pwd.getpwnam(user)
         except KeyError:
             return f"There's no user called '{user}' on this computer (a number like 1000 also works)."
-    if group and not group.isdigit():
+    if group and not group.isdecimal():
         try:
             grp.getgrnam(group)
         except KeyError:

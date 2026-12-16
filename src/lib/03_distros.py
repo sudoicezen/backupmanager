@@ -153,7 +153,7 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
             steps.append([*prefix, *repo_pkgs])
         if any(m["id"] == "cron" for m in missing) and shutil.which("systemctl"):
             steps.append(["sudo", "systemctl", "enable", "--now", CRON_SERVICE.get(family, "cron")])
-        if any(m["id"] == "docker" for m in missing) and shutil.which("systemctl"):
+        if any(m["id"] == "docker" for m in missing) and shutil.which("systemctl") and any("docker" in p for p in repo_pkgs):
             steps.append(["sudo", "systemctl", "enable", "--now", "docker"])
             steps.append(["sudo", "usermod", "-aG", "docker", os.environ.get("USER") or getpass_user()])
             notes.append("⚠️ The last step adds you to the 'docker' group, so Docker works without sudo. That group "

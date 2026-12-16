@@ -198,7 +198,7 @@ class Redactor:
         # private keys: the whole block
         t = self._private_keys(t)
         # an address whose path IS the secret: ping / push / webhook URLs (hc-ping, ntfy topics, n8n, Gotify…)
-        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com)/)[^\s\"'<>]+",
+        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com|hooks\.zapier\.com)/)[^\s\"'<>]+",
                    r"\1<secret>", t)
         t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*ntfy[\w-]*(?:\.[\w-]+)+(?::\d+)?/)[^\s\"'<>]+", r"\1<secret>", t)
         # well-known token shapes (GitLab, GitHub, Slack, OpenAI-style keys)
@@ -649,6 +649,13 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "append_only", "env_file"):
         if k in r:
             new[k] = r[k]
+    # (a converted plan's destination has its own computer name and hourly rule: with the job's instead, its hourly copies were
+    # thinned away, or its old ones never. A copy holds the first destination's snapshots: under that one's name)
+    for k in ("host", "keep_hourly"):
+        if k in r:
+            new[k] = r[k]
+        elif r.get("mode") != "copy" and k == "host":
+            new.pop(k, None)
     # its own history: the tag its snapshots carry (not the job it was in), and what retention also covered
     # copies of the first destination's snapshots carry that one's tag; its own backups its own (or the job's name)
     new["tag"] = job_tag(job) if r.get("mode") == "copy" else (r.get("tag") or job["name"])
@@ -774,6 +781,8 @@ def sync_merge_candidates(state: dict) -> list[dict]:
                 continue
             if {_norm_loc(d) for d in sync_dests(a)} & {_norm_loc(d) for d in sync_dests(b)}:
                 continue
+            if (a.get("trigger") == "cron-root") != (b.get("trigger") == "cron-root"):
+                continue        # (one runs as root, the other as you: they can't read and write the same)
             if a.get("paused") or b.get("paused"):
                 continue        # (a paused one's destination would start running — or the other's would stop)
             if sorted(skip_patterns(a)) != sorted(skip_patterns(b)):
@@ -787,10 +796,42 @@ def sync_name(j: dict) -> str:
     return j.get("label") or j["id"]
 
 
+def sync_merge_notes(a: dict, b: dict) -> list[str]:
+    """What merging b into a does with the settings in which they differ (said before it's done)."""
+    out = []
+    if sync_keep_days(a) != sync_keep_days(b):
+        out.append(f"Deleted and replaced files are kept {max(sync_keep_days(a), sync_keep_days(b))} days at every destination (the longer of the two).")
+    la, lb = (SYNC_MAX_DELETE_DEFAULT if x.get("max_delete") in (None, "") else int(x["max_delete"]) for x in (a, b))
+    if la != lb:
+        out.append(f"It stops before deleting more than {min(x for x in (la, lb) if x)} files (the stricter of the two).")
+    if a.get("change_hold_pct") != b.get("change_hold_pct"):
+        out.append("It holds back when many files changed as the stricter of the two did.")
+    if (a.get("bwlimit") or 0) != (b.get("bwlimit") or 0):
+        out.append(f"The speed limit of '{sync_name(a)}' counts for both ({a.get('bwlimit') or 'none'}).")
+    for k, what in (("alert", "Its alerts go where"), ("snap_view", "It reads from a snapshot or not as")):
+        if a.get(k) != b.get(k):
+            out.append(f"{what} '{sync_name(a)}' says.")
+    return out
+
+
 def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
+    # (the careful settings of both: the other's kept files went after the shorter time — or at once, with keeping off)
+    days = max(sync_keep_days(a), sync_keep_days(b))
+    if days != sync_keep_days(a):
+        a["keep_deleted_days"] = days
+    la, lb = (SYNC_MAX_DELETE_DEFAULT if x.get("max_delete") in (None, "") else int(x["max_delete"]) for x in (a, b))
+    if la != lb:
+        a["max_delete"] = min(x for x in (la, lb) if x)      # (0 = no limit)
+    ha, hb = a.get("change_hold_pct"), b.get("change_hold_pct")
+    if ha != hb:
+        both = [int(x) for x in (ha, hb) if x not in (None, "") and int(x)]
+        if both and not (len(both) == 1 and None in (ha, hb)):
+            a["change_hold_pct"] = min(both)
+        elif ha not in (None, "") and not int(ha):      # (off here, the app's default there)
+            a.pop("change_hold_pct", None)
     set_sync_dests(a, sync_dests(a) + [d for d in sync_dests(b) if d not in sync_dests(a)])
     if trigger_from is b:
-        for k in ("trigger", "schedule", "settle_seconds", "max_wait_seconds"):
+        for k in ("trigger", "schedule", "settle_seconds", "max_wait_seconds", "scheduler"):
             if k in b:
                 a[k] = b[k]
     have = {_step_key(x) for x in a.get("pre_steps") or []}
@@ -805,6 +846,8 @@ def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
 def _sched_runs_per_week(schedule: str) -> float:
     """Roughly how often a systemd calendar schedule runs (for picking 'the most frequent')."""
     sc = (schedule or "daily").strip()
+    if sc.lower() == "manual":      # (it never runs by itself: counted as once a week, it won over monthly, and nothing ran any more)
+        return 0.0
     if shutil.which("systemd-analyze"):
         rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", sc], timeout=15)
         if rc == 0:
@@ -834,10 +877,10 @@ def _calendar_runs_per_week(sc: str) -> float:
                 tot += n
             elif "/" in part:
                 st = part.split("/")[1]
-                tot += n / max(1, int(st)) if st.isdigit() else 1
+                tot += n / max(1, int(st)) if st.isdecimal() else 1
             elif ".." in part:
                 lo, hi = part.split("..")[:2]
-                tot += (int(hi) - int(lo) + 1) if lo.isdigit() and hi.isdigit() else 1
+                tot += (int(hi) - int(lo) + 1) if lo.isdecimal() and hi.isdecimal() else 1
             else:
                 tot += 1
         return tot
@@ -886,6 +929,19 @@ def merge_groups(state: dict) -> list[dict]:
     return out
 
 
+def sync_most_often(jobs: list[dict]) -> dict:
+    """The sync that runs by itself most: real-time, then the shortest wait between its runs, then by hand."""
+    def rank(j: dict) -> tuple:
+        tr = str(j.get("trigger") or "manual")
+        if tr == "realtime":
+            return 2, 0.0
+        if tr.startswith("cron"):
+            sc = j.get("schedule") or "0 * * * *"      # (daily and every 15 minutes have the same longest gap in days)
+            return 1, len(_cron_runs(sc)), -(cron_max_gap_days(sc) or 9999)
+        return 0, 0.0
+    return max(jobs, key=rank)
+
+
 def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, list[dict], str, list[str]]:
     """(the job that stays, the ones folded into it, the schedule, notes) for one group."""
     jobs = g["jobs"]
@@ -893,7 +949,13 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
     others = [j for j in jobs if j is not keep]
     notes: list[str] = []
     if g["kind"] == "sync":
-        return keep, others, "", notes
+        best = sync_most_often(jobs)
+        notes.append(f"runs: {SYNC_TRIGGER_SHORT.get(best.get('trigger', 'manual'), best.get('trigger') or 'by hand')}"
+                     + (f" {best.get('schedule')}" if str(best.get("trigger", "")).startswith("cron") else "")
+                     + f" (as '{sync_name(best)}' did, for every destination)")
+        for o in others:
+            notes += sync_merge_notes(keep, o)
+        return keep, others, "", list(dict.fromkeys(notes))
     if g["kind"] == "backrest" and not any(j.get("schedule") for j in jobs):
         sched = ""     # all of them only ran when started by hand
     elif sched_rule == "frequent":
@@ -1156,6 +1218,12 @@ def doctor_rclone_rows(state: dict) -> list[dict]:
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
+    for f in sorted(CONFIG_DIR.glob("state.corrupt-*.json"), reverse=True)[:1] if CONFIG_DIR.is_dir() else []:
+        out.append({"sev": "❌", "job": "Settings", "kind": "all", "ref": {}, "action": "",
+                    "problem": f"the settings file was damaged on {time.strftime('%Y-%m-%d %H:%M', time.localtime(f.stat().st_mtime))} and put "
+                               f"aside as {f.name}: jobs missing here still run from their own scripts, but alerts may be off",
+                    "fix": "Restore your newest config backup (🛟 Backups › Config Backup › ♻️ Restore). When all is back, delete "
+                           f"{f} — this line goes with it"})
     try:
         remotes = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()} if shutil.which("rclone") else set()
     except Exception:  # noqa: BLE001
@@ -1202,6 +1270,10 @@ def doctor_checks(state: dict) -> list[dict]:
                 unchecked.append((kind, job))
                 continue
             if "pre-backup" in x["what"] and not x["exists"]:
+                continue
+            if not x["exists"] and x["secret"] and str(x["path"]).endswith((".pass", "password")):
+                add("❌", kind, job, f"its password file {x['path']} is missing: the job can't open its repository",
+                    "Put the password back (it's on your recovery sheet / in your password manager, or in a config backup)")
                 continue
             if not x["exists"]:
                 add("❌", kind, job, f"{os.path.basename(x['path'])} is missing", "Rewrite the job's files", "regen")
@@ -1321,7 +1393,7 @@ def doctor_checks(state: dict) -> list[dict]:
         if kind in ("restic", "borg", "kopia", "tar"):
             sp = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh" if kind == "restic" else backup_script_path(kind, job["name"])
             try:
-                if sp.exists() and "crumb_guard" not in sp.read_text():
+                if sp.exists() and "crumb_guard" not in sp.read_text(errors="replace"):
                     add("🧭", kind, job, "no breadcrumbs yet (written by this version when the job's files are "
                         "rewritten)", "Rewrite the job's files", "regen")
             except OSError:
@@ -1391,20 +1463,20 @@ def doctor_checks(state: dict) -> list[dict]:
         pass
     try:   # (alerts that couldn't be sent in the last week: said, with the newest reason)
         recent = [ln.split("\t", 1) for ln in ALERT_ERRORS_FILE.read_text(errors="replace").splitlines()
-                  if "\t" in ln and ln.split("\t", 1)[0].isdigit() and time.time() - int(ln.split("\t", 1)[0]) < 7 * 86400]
+                  if "\t" in ln and ln.split("\t", 1)[0].isdecimal() and time.time() - int(ln.split("\t", 1)[0]) < 7 * 86400]
     except OSError:
         recent = []
     if recent:
         out.append({"sev": "⚠️", "job": "Alerts", "kind": "all", "ref": {}, "action": "",
                     "problem": f"{len(recent)} alert(s) couldn't be sent this week — the newest: {recent[-1][1][:160]}",
-                    "fix": "🔔 Alerts › Notifications: check that service's settings, then 🧪 send a test"})
+                    "fix": "🔔 Notifications: check that service's settings, then 🧪 send a test"})
     nc = notify_cfg(state)
     if nc.get("email_to") and nc.get("smtp_user") and nc.get("smtp_security") not in ("ssl", "starttls") and \
             nc.get("smtp_host") and not smtp_host_is_local(nc["smtp_host"]):
         out.append({"sev": "❌", "job": "Email alerts", "kind": "all", "ref": {}, "action": "",
                     "problem": "email alerts aren't sent: with Security 'None' your mail login would cross the network "
                                "unencrypted (refused since 2026.12.10.190)",
-                    "fix": "🔔 Alerts › Notifications › Email: choose STARTTLS or SSL"})
+                    "fix": "🔔 Notifications › Email: choose STARTTLS or SSL"})
     # (Back Up Someone Else Here is retired: a guest that can still push here is said until it's revoked)
     for g in hfo_leftover_guests(state):
         out.append({"sev": "⚠️", "job": f"guest {g['name']}", "kind": "all", "ref": {}, "action": f"guest:{g['name']}",
@@ -1463,7 +1535,7 @@ def doctor_checks(state: dict) -> list[dict]:
     # backupmanager is made for one person per computer: root's job files are named after the job, not the user —
     # another account here with root jobs of its own (its outbox folder) could replace one of yours of the same name
     try:
-        others = [d.name for d in OUTBOX_BASE.iterdir() if d.name.isdigit() and int(d.name) != os.getuid()]
+        others = [d.name for d in OUTBOX_BASE.iterdir() if d.name.isdecimal() and int(d.name) != os.getuid()]
     except OSError:
         others = []
     if others and state_has_root_jobs(state):

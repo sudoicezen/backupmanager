@@ -492,6 +492,81 @@ def send_overdue(state: dict, title: str, text: str) -> None:
         time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
 
 
+SPACE_SAID = CONFIG_DIR / "space-said.json"
+
+
+def space_to_say(state: dict, kind: str, now_levels: dict[str, int]) -> set[str]:
+    """Which places to warn about now: {place: level, lower = worse}. A disk that's nearly full was said every day, for ever:
+    now when it gets worse, and once a week (or every day: Notifications › Advanced). Remembered by space_said()."""
+    if notify_cfg(state).get("space_repeat") == "daily":
+        return set(now_levels)
+    try:
+        was = json.loads(SPACE_SAID.read_text()).get(kind) or {}
+    except (OSError, ValueError, AttributeError):
+        was = {}
+    out = set()
+    for place, lvl in now_levels.items():
+        w = was.get(place) if isinstance(was, dict) else None
+        if not (isinstance(w, list) and len(w) == 2 and all(isinstance(x, (int, float)) for x in w)) or lvl < w[0] or \
+                not 0 <= time.time() - w[1] < 6.9 * 86400:
+            out.add(place)
+    return out
+
+
+def space_said(kind: str, now_levels: dict[str, int], told: set[str]) -> None:
+    try:
+        d = json.loads(SPACE_SAID.read_text())
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    was = d.get(kind) if isinstance(d.get(kind), dict) else {}
+    # (a place that's fine again is forgotten: the next time counts as new)
+    d[kind] = {p: [lvl, time.time()] if p in told else was.get(p, [lvl, 0]) for p, lvl in now_levels.items()}
+    with contextlib.suppress(OSError):
+        SPACE_SAID.write_text(json.dumps(d))
+
+
+REPORTS_SENT = CONFIG_DIR / "reports-sent.json"
+
+
+def _report_day(kind: str, cfg: dict, now: float | None = None) -> str:
+    """The last day this report was due, as YYYY-MM-DD."""
+    t = time.localtime(now)
+    if kind == "monthly":
+        return time.strftime("%Y-%m-01", t)
+    names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    want = names.index(cfg.get("digest_day")) if cfg.get("digest_day") in names else 0
+    day = datetime(t.tm_year, t.tm_mon, t.tm_mday) - timedelta(days=(t.tm_wday - want) % 7)
+    return day.strftime("%Y-%m-%d")
+
+
+def _reports_sent() -> dict:
+    try:
+        d = json.loads(REPORTS_SENT.read_text())
+    except (OSError, ValueError):
+        d = None
+    return d if isinstance(d, dict) else {}
+
+
+def report_due(kind: str, cfg: dict) -> bool:
+    due, last = _report_day(kind, cfg), str(_reports_sent().get(kind) or "")
+    today = time.strftime("%Y-%m-%d")
+    last = "" if last > today else last      # (noted while the clock was ahead)
+    if not last:       # (never noted yet: not one out of the blue right after an update — but counted from today, or a computer that's
+        with contextlib.suppress(OSError):      # always off on that day never got one)
+            REPORTS_SENT.write_text(json.dumps({**_reports_sent(), kind: "0000-00-00" if today == due else today}))
+        return today == due
+    return last < due
+
+
+def report_sent(kind: str, rep: dict) -> None:
+    if not rep.get("sent"):
+        return         # (nobody got it: tomorrow's check tries again)
+    d = {**_reports_sent(), kind: time.strftime("%Y-%m-%d")}
+    with contextlib.suppress(OSError):
+        REPORTS_SENT.write_text(json.dumps(d))
+
+
 def run_health_alerts() -> int:
     state = load_state()
     write_prom_metrics(state)
@@ -501,7 +576,7 @@ def run_health_alerts() -> int:
     if cfg.get("stale_alerts"):
         lines = [f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule {r['schedule']}" + (
             f" — still running, started {fmt_age((time.time() - r['running']) / 86400)}" if r.get("running") else "")
-            for r in rows if r["stale"]]
+            for r in rows if r["stale"] and (cfg.get("off_overdue", True) or (r.get("job") or {}).get("alert") != "off")]
         try:
             lines += sync_overdue(state)
         except Exception as e:  # noqa: BLE001
@@ -514,33 +589,50 @@ def run_health_alerts() -> int:
         try:
             soon = [r for r in disk_forecast(state, remote=True, growing_only=True)
                     if r["days"] is not None and r["days"] < 21]
-            if soon:
-                send_notifications(state, f"💾 A backup destination fills up soon on {host}", forecast_text(soon),
-                                   source="Space forecast")
+            lv = {str(r.get("dest") or r.get("path") or r.get("name") or r): sum(r["days"] >= x for x in (3, 7, 14)) for r in soon}
+            say = space_to_say(state, "soon", lv)
+            if say:
+                rep: dict = {}
+                err = send_notifications(state, f"💾 A backup destination fills up soon on {host}", forecast_text(soon),
+                                         source="Space forecast", report=rep)
+                if rep.get("sent") or not err:
+                    space_said("soon", lv, set(lv))
+            else:
+                space_said("soon", lv, set())
         except Exception as e:  # noqa: BLE001
             print(f"space forecast: {e}", file=sys.stderr)
         try:
             low = sync_dests_low_on_space(state)
-            if low:
-                send_notifications(state, f"💾 A place your syncs use is almost full on {host}",
+            lv = {d: sum(f / max(t, 1) >= x for x in (0.01, 0.02, 0.05)) for d, f, t in low}
+            say = space_to_say(state, "low", lv)
+            if not say:
+                space_said("low", lv, set())
+            rep = {}
+            if say:
+                err = send_notifications(state, f"💾 A place your syncs use is almost full on {host}",
                                    "\n".join(f"⚠️ {d}: {human_size(f)} free of {human_size(t)} — syncs there will fail "
                                              "once it's full. Free some space, or skip / move big folders."
-                                             for d, f, t in low), source="Space check")
+                                             for d, f, t in low), source="Space check", report=rep)
+                if rep.get("sent") or not err:
+                    space_said("low", lv, set(lv))
         except Exception as e:  # noqa: BLE001
             print(f"sync space check: {e}", file=sys.stderr)
     anomaly_alerts(state)
-    if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
+    # (the day it's due, or the first day after it that this computer is on: switched off on Mondays, it never came)
+    if cfg.get("digest") and report_due("digest", cfg):
         text, nbad = everything_report(state)
         with contextlib.suppress(Exception):
             late = sync_overdue(state)
             if late:
                 text, nbad = text + "\n\nSyncs that didn't run in time:\n" + "\n".join(f"⚠️ {x}" for x in late), nbad + len(late)
         send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
-                           text, ok=not nbad, source="Weekly summary")
-    if cfg.get("monthly") and time.strftime("%d") == "01":
+                           text, ok=not nbad, source="Weekly summary", report=(rw := {}))
+        report_sent("digest", rw)
+    if cfg.get("monthly") and report_due("monthly", cfg):
         text, nbad = monthly_report(state)
         send_notifications(state, f"🗓 Monthly backup report — {host}, {time.strftime('%B %Y')}" +
-                           (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Monthly report")
+                           (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Monthly report", report=(rm := {}))
+        report_sent("monthly", rm)
     # 📏 last: the alerts above never wait for it (it can take a while), and it writes only its own file —
     # never the settings you may be changing in the app meanwhile
     try:

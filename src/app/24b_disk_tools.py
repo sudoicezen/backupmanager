@@ -232,7 +232,7 @@
             """(table, [(size MiB or None = rest, fs, label, flag)]) or an error."""
             if layout in ("data", "usb", "crypt"):
                 fs = v["fs"]
-                return ("msdos" if layout == "usb" else "gpt",
+                return ("msdos" if layout == "usb" and d["size"] < 2 << 40 else "gpt",      # (MBR ends at 2 TiB: it failed after the erase)
                         [(None, "luks:" + fs if layout == "crypt" else fs, v.get("label", "").strip(), "")])
             if layout == "linux":
                 esp, swap = parse_size_mib(v["esp"]), parse_size_mib(v["swap"]) if v["swap"].strip() != "0" else 0
@@ -367,6 +367,9 @@
              "label": f"I understand every file on {d['stable']} ({short}) will be destroyed forever"},
             {"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""},
         ]
+        mounts = fstab_lines_of(d, getattr(self, "disk_rows", []))
+        if mounts:      # (its line left behind: without nofail the next start stops in emergency mode)
+            fields[-1:-1] = self._fstab_off_fields(mounts)
 
         def validate(v: dict) -> str | None:
             if not v.get("sure"):
@@ -394,6 +397,8 @@
                 return
             ok = self._run_terminal_steps(steps, f"☢ NUKING {d['stable']} ({dev}). Ctrl+C stops it (whatever "
                                                  "was already overwritten stays gone).")
+            if v.get("fstab_off"):
+                self._fstab_off_if_gone(mounts)
             self.set_status(f"☢ {d['stable']} has been zeroed." if ok else "⚠️ Stopped — see the terminal output.")
             self.refresh_disks_page()
 

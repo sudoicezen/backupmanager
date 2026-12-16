@@ -24,13 +24,18 @@ def schedule_words(sched: str) -> str:
                 "monthly": "every month (the 1st)", "minutely": "every minute"}[low]
 
     def hm(h: str, m: str) -> str:
-        return f"{int(h)}:{int(m):02d}" if h.isdigit() and m.isdigit() else ""
+        return f"{int(h)}:{int(m):02d}" if h.isdecimal() and m.isdecimal() else ""
     m = re.fullmatch(r"\*-\*-\* 0{0,2}/(\d+):(\d{2})(?::\d{2})?", s)            # (every N hours)
     if m and int(m.group(1)) > 0:
         return f"every {int(m.group(1))} hours"
     m = re.fullmatch(r"\*-\*-01/(\d+) (\d{1,2}):(\d{2})(?::\d{2})?", s)       # (every N days)
     if m and int(m.group(1)) > 0:
         return f"every {int(m.group(1))} days at {hm(m.group(2), m.group(3))}"
+    m = re.fullmatch(r"\*-\*-(01(?:,\d\d)+) (\d{1,2}):(\d{2})(?::\d{2})?", s)       # (the same, its days written out)
+    if m:
+        d = [int(x) for x in m.group(1).split(",")]
+        if len({b - a for a, b in zip(d, d[1:])}) == 1:
+            return f"every {d[1] - d[0]} days at {hm(m.group(2), m.group(3))}"
     m = re.fullmatch(r"(?:([A-Za-z]{3})(?:\.\.([A-Za-z]{3}))? )?\*-\*-(\*|\d{1,2}) (\d{1,2}|\*):(\d{2})(?::\d{2})?", s)
     if m:
         d1, d2, day, h, mi = m.groups()
@@ -166,7 +171,7 @@ def measure_repo_size(kind: str, job: dict, timeout: int = 1800) -> int | None:
             # prune give up waiting)
             out = subprocess.run(["restic", "--no-lock", "stats", "--mode", "raw-data", "--json"], capture_output=True,
                                  text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                                 env={**_measure_env(r), "RESTIC_REPOSITORY": r["repo"],
+                                 env={"RESTIC_REPOSITORY": r["repo"], **_measure_env(r),      # (a login file may name the address)
                                       "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
             return int(json.loads(out[out.index("{"):]).get("total_size"))
         if kind == "backrest":   # as root, with root's own copies and login file (nothing secret on the command line)

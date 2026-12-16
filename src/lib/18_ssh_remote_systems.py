@@ -51,7 +51,7 @@ def local_ipv4_networks() -> list[dict]:
 def parse_ports(text: str) -> list[int]:
     ports = []
     for part in re.split(r"[,\s]+", text.strip()):
-        if part.isdigit() and 0 < int(part) < 65536:
+        if part.isdecimal() and 0 < int(part) < 65536:
             ports.append(int(part))
     return list(dict.fromkeys(ports)) or [22]
 
@@ -189,6 +189,15 @@ reload_sshd() {
     service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || rc-service sshd reload 2>/dev/null
 }
 
+same() {   # two files alike (cmp isn't on every small server: it read as "is the disk full?")
+    [ -f "$1" ] && [ -f "$2" ] || return 1
+    if command -v cmp >/dev/null 2>&1; then cmp -s "$1" "$2"; else [ "$(cksum < "$1")" = "$(cksum < "$2")" ]; fi
+}
+
+to_disk() {   # written out now, not in half a minute (an older sync takes no file names: then everything)
+    for f in "$@"; do [ -e "$f" ] || continue; sync "$f" 2>/dev/null || { sync; return 0; }; done
+}
+
 show_effective() {
     "$SSHD" -T 2>/dev/null | grep -Ei '^(port|passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication|allowusers|denyusers|allowgroups|denygroups|maxauthtries|logingracetime|x11forwarding) ' | sed 's/^/EFFECTIVE /'
 }
@@ -209,25 +218,50 @@ apply)
     mkdir -p "$DROPIN_DIR" "$STATE_DIR" || die "cannot create $DROPIN_DIR"
     cp "$0" "$STATE_DIR/sshd-helper.sh"
     RESTORE="$STATE_DIR/restore-$TOKEN.sh"
+    [ -L "$MAIN" ] && MAIN=$(readlink -f "$MAIN")      # (a link into a dotfiles folder stays one)
     [ -f "$MAIN" ] || has_include || die "$MAIN doesn't exist and no Include of sshd_config.d was found — not changing it"
+    # (an earlier try still waiting to be undone: undone now - its wait went on, and took these settings away again later, while the app
+    # said "hardened". One that was confirmed stays)
+    for R in "$STATE_DIR"/restore-*.sh; do
+        [ -f "$R" ] || continue
+        T=${R##*/restore-}; T=${T%.sh}
+        if [ -f "/tmp/backupmanager-ssh-confirm-$T" ]; then rm -f "$R" "/etc/systemd/system/backupmanager-ssh-rollback-boot-$T.service" "/etc/systemd/system/multi-user.target.wants/backupmanager-ssh-rollback-boot-$T.service"
+        else sh "$R" >/dev/null 2>&1; rm -f "$R"; fi
+    done
+    # (every copy is checked before anything is touched: on a full disk they were empty, and sshd_config was emptied with them)
     ADDED=0
+    if [ -f "$DROPIN" ]; then
+        cp -p "$DROPIN" "$DROPIN.bak-$STAMP" && same "$DROPIN" "$DROPIN.bak-$STAMP" || { rm -f "$DROPIN.bak-$STAMP"; die "couldn't make a copy of $DROPIN (is the disk full?) - nothing was changed"; }
+    fi
+    if ! has_include; then
+        cp -p "$MAIN" "$MAIN.bak-backupmanager-$STAMP" && same "$MAIN" "$MAIN.bak-backupmanager-$STAMP" && cp -p "$MAIN" "$MAIN.bm-new" && \
+            { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$MAIN"; } > "$MAIN.bm-new" && [ "$(tail -n +2 "$MAIN.bm-new" | cksum)" = "$(cksum < "$MAIN")" ] || {
+            rm -f "$MAIN.bm-new" "$MAIN.bak-backupmanager-$STAMP"; die "couldn't make a copy of $MAIN (is the disk full?) - nothing was changed"; }
+        ADDED=1
+    fi
     {
         echo '#!/bin/sh'
-        if [ -f "$DROPIN" ]; then
-            cp -p "$DROPIN" "$DROPIN.bak-$STAMP"
-            echo "mv -f '$DROPIN.bak-$STAMP' '$DROPIN'"
-        else
-            echo "rm -f '$DROPIN'"
-        fi
-        if ! has_include; then
-            cp -p "$MAIN" "$MAIN.bak-backupmanager-$STAMP"
-            { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$MAIN.bak-backupmanager-$STAMP"; } > "$MAIN"
-            echo "cp -p '$MAIN.bak-backupmanager-$STAMP' '$MAIN'"
-            ADDED=1
-        fi
-        echo "sh '$STATE_DIR/sshd-helper.sh' reload"
+        if [ -f "$DROPIN" ]; then echo "mv -f '$DROPIN.bak-$STAMP' '$DROPIN'"; else echo "rm -f '$DROPIN'"; fi
+        [ "$ADDED" = 1 ] && echo "cp -p '$MAIN.bak-backupmanager-$STAMP' '$MAIN'"
+        echo "rm -f '$STATE_DIR/restore-$TOKEN.sh' /etc/systemd/system/multi-user.target.wants/backupmanager-ssh-rollback-boot-$TOKEN.service /etc/systemd/system/backupmanager-ssh-rollback-boot-$TOKEN.service"
+        # (at a start sshd comes after this, with the old settings: asked to reload then, it and this would wait for each other)
+        echo "[ \"\$1\" = boot ] || sh '$STATE_DIR/sshd-helper.sh' reload"
         echo "echo 'backupmanager: SSH hardening was rolled back'"
     } > "$RESTORE"
+    if ! sh -n "$RESTORE" 2>/dev/null || ! tail -n 1 "$RESTORE" 2>/dev/null | grep -q "rolled back" || ! same "$0" "$STATE_DIR/sshd-helper.sh"; then
+        rm -f "$RESTORE" "$MAIN.bm-new"; die "couldn't write the undo (is the disk full?) - nothing was changed"
+    fi
+    # (also at the next start: locked out, people switch the server off and on - the wait below was gone then, and the new
+    # settings stayed for good. It does nothing once the restore script is gone: confirmed, or done)
+    BOOT=/etc/systemd/system/backupmanager-ssh-rollback-boot-$TOKEN.service
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        printf '[Unit]\nDescription=backupmanager: undo SSH settings that were not confirmed\nConditionPathExists=%s\nBefore=ssh.service sshd.service\nAfter=local-fs.target\n\n[Service]\nType=oneshot\nTimeoutStartSec=30\nExecStart=/bin/sh %s boot\n\n[Install]\nWantedBy=multi-user.target\n' "$RESTORE" "$RESTORE" > "$BOOT" 2>/dev/null
+        systemctl daemon-reload >/dev/null 2>&1; systemctl enable "$(basename "$BOOT")" >/dev/null 2>&1
+    fi
+    # (on the disk before the new settings are: after a power cut these files were there but empty, and nothing was undone)
+    to_disk "$RESTORE" "$STATE_DIR/sshd-helper.sh" "$DROPIN.bak-$STAMP" "$MAIN.bak-backupmanager-$STAMP" "$BOOT" "$STATE_DIR" "$DROPIN_DIR" /etc/systemd/system /etc/systemd/system/multi-user.target.wants
+    [ "$ADDED" = 1 ] && to_disk "$MAIN.bm-new"
+    if [ "$ADDED" = 1 ]; then mv -f "$MAIN.bm-new" "$MAIN" || { rm -f "$RESTORE" "$MAIN.bm-new"; die "could not write $MAIN - nothing was changed"; }; fi
     install -m 0644 "$NEW" "$DROPIN" || { sh "$RESTORE" >/dev/null 2>&1; die "could not write $DROPIN"; }
     # Fedora/RHEL: sshd only reads files carrying the etc_t label.
     command -v restorecon >/dev/null 2>&1 && restorecon -F "$DROPIN" "$MAIN" 2>/dev/null
@@ -237,7 +271,8 @@ apply)
     fi
     CONFIRM="/tmp/backupmanager-ssh-confirm-$TOKEN"
     TMPFILES="/tmp/backupmanager-sshd-helper-$TOKEN.sh /tmp/backupmanager-sshd-new-$TOKEN.conf /tmp/backupmanager-sshd-out-$TOKEN.txt"
-    WATCH="sleep $WAIT; if [ -f '$CONFIRM' ]; then rm -f '$CONFIRM' '$RESTORE'; else sh '$RESTORE'; fi; rm -f $TMPFILES"
+    # (looked at every second: confirmed, then restarted within the wait, the new settings were undone all the same)
+    WATCH="i=0; while [ \$i -lt $WAIT ] && [ ! -f '$CONFIRM' ] && [ -f '$RESTORE' ]; do sleep 1; i=\$((i+1)); done; [ -f '$RESTORE' ] || exit 0; if [ -f '$CONFIRM' ]; then rm -f '$CONFIRM' '$RESTORE'; systemctl disable $(basename "$BOOT") >/dev/null 2>&1; rm -f '$BOOT'; else sh '$RESTORE'; fi; rm -f $TMPFILES"
     if command -v systemd-run >/dev/null 2>&1 && \
        systemd-run --quiet --unit="backupmanager-ssh-rollback-$TOKEN" /bin/sh -c "$WATCH" 2>/dev/null; then
         echo "ROLLBACK=armed (systemd, ${WAIT}s)"
@@ -245,6 +280,7 @@ apply)
         setsid /bin/sh -c "$WATCH" >/dev/null 2>&1 </dev/null &
         echo "ROLLBACK=armed (background, ${WAIT}s)"
     fi
+    to_disk "$DROPIN" "$MAIN" "$DROPIN_DIR" "$SSH_ETC"
     if ! reload_sshd; then
         sh "$RESTORE" >/dev/null 2>&1
         die "could not reload sshd; the old settings were restored"
@@ -283,6 +319,14 @@ esac
 '''
 
 HARDEN_ROLLBACK_SECONDS = 120
+
+
+def harden_confirm_cmd(out: str, confirm: str, helper: str, new_conf: str) -> str:
+    """What a brand-new login runs on the host: says what was applied, and confirms it. (Read FIRST: the host's own wait sees the confirm
+    within a second and clears these files — every success then read as "nothing was changed".)"""
+    q = shlex.quote
+    return (f"cat {q(out)}; if grep -q '^APPLIED=yes' {q(out)}; then touch {q(confirm)}; sleep 2; fi; "
+            f"rm -f {q(out)} {q(helper)} {q(new_conf)}")
 
 
 def ssh_config_hosts(path: Path | None = None) -> list[dict]:
@@ -383,7 +427,7 @@ targets = [home / ".bashrc"]
 if (home / ".zshrc").exists() or shell == "zsh":
     targets.append(home / ".zshrc")
 for f in targets:
-    old = f.read_text() if f.exists() else ""
+    old = f.read_text(errors="surrogateescape") if f.exists() else ""
     new = pat.sub("", old).rstrip("\n")
     if mode != "remove":
         new = (new + "\n\n" if new else "") + block
@@ -392,8 +436,8 @@ for f in targets:
     if new != old:
         bak = f.with_name(f.name + ".bak-backupmanager")
         if f.exists() and not bak.exists():
-            bak.write_text(old)
-        f.write_text(new)
+            bak.write_text(old, errors="surrogateescape")
+        f.write_text(new, errors="surrogateescape")
         print(f"BM_EDITED={f}")
 if mode != "remove" and add_cmd and script.exists():
     if link.is_file() and not link.is_symlink() and "# backupmanager's launcher" in link.read_text(errors="replace"):
@@ -520,6 +564,18 @@ def remote_status_text(info: dict | None) -> str:
     return f"{v} ✅{login}"
 
 
+def ssh_key_changed(err: str) -> bool:
+    return "identification has changed" in (err or "").lower()
+
+
+def ssh_key_changed_text(who: str) -> str:
+    """The one sign of another computer answering in its place: it was called "unreachable", or "set up a key"."""
+    host = who.rsplit("@", 1)[-1]
+    return (f"⚠️ {who} answers with ANOTHER host key than before. If you reinstalled that computer, that's why: forget the old one "
+            f"(ssh-keygen -R {shlex.quote(host)}) and connect again. If you didn't, something else may be answering in its place: "
+            "don't type a password there, and look at that computer itself first.")
+
+
 def probe_remote_batch(h: dict) -> dict:
     """Key-based (non-interactive) probe for the hosts table; never prompts."""
     try:
@@ -531,6 +587,8 @@ def probe_remote_batch(h: dict) -> dict:
         return {"error": "ssh missing"}
     if res.returncode == 255:
         err = res.stderr.lower()
+        if ssh_key_changed(err):
+            return {"error": "⚠️ its host key changed"}
         if "permission denied" in err or "password" in err or "publickey" in err:
             return {"error": "needs password/key"}
         return {"error": "unreachable"}
@@ -557,8 +615,8 @@ def ssh_key_login_problem(user: str, host: str, port: str | int = 22, key_file: 
     args = ["ssh", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
             "-o", "PreferredAuthentications=publickey", "-o", "ControlMaster=no", "-o", "ControlPath=none",
             "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
-    if not alias:
-        args += ["-p", str(port or 22)]
+    if not alias and port:      # (an address that names no port: ~/.ssh/config may know one — "-p 22" overruled it)
+        args += ["-p", str(port)]
     if key_file:
         args += ["-i", os.path.expanduser(key_file)]
     args += [who, "true"]
@@ -569,6 +627,8 @@ def ssh_key_login_problem(user: str, host: str, port: str | int = 22, key_file: 
     if r.returncode == 0:
         _SSH_KEY_OK[ck] = time.time()
         return None
+    if ssh_key_changed(r.stderr or ""):
+        return ssh_key_changed_text(who)
     err = (r.stderr or "").strip().splitlines()[-1:] or [""]
     if re.search(r"permission denied|no more authentication|publickey", err[0], re.I) or not err[0]:
         return f"🔒 {who} doesn't accept an SSH key from you yet (it would need a password). {SSH_KEY_SETUP_HINT}"
@@ -586,6 +646,14 @@ def rclone_remote_settings(name: str) -> dict[str, str]:
     return conf
 
 
+def rclone_signed_in(name: str) -> bool:
+    """A cloud remote that has its login (the token a sign-in leaves). An encrypted rclone config can't be looked into here:
+    then it's asked whether the remote answers."""
+    if rclone_remote_settings(name).get("token", "").strip() not in ("", "{}"):
+        return True
+    return _run_quiet(["rclone", "lsf", "--max-depth", "1", f"{name.rstrip(':')}:"], timeout=60)[0] == 0
+
+
 def ssh_policy_problem(locations: list[str]) -> str | None:
     """Mounts, syncs and backups may only use SSH / SFTP with a key. Returns the first problem, or None."""
     for loc in locations:
@@ -594,13 +662,13 @@ def ssh_policy_problem(locations: list[str]) -> str | None:
             continue
         target = None
         if is_ssh_location(loc):                                        # rsync: user@host:/path
-            target = (loc.split("@", 1)[0], loc.split("@", 1)[1].split(":", 1)[0], 22, "")
+            target = (loc.split("@", 1)[0], loc.split("@", 1)[1].split(":", 1)[0], "", "")
         m = re.match(r"^sftp:(?://)?(?:([^@/]+)@)?([^:/]+)(?::(\d+))?[:/]", loc)   # restic sftp:
         if m:
-            target = (m.group(1) or "", m.group(2), m.group(3) or 22, "")
+            target = (m.group(1) or "", m.group(2), m.group(3) or "", "")
         m = re.match(r"^ssh://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?/", loc)              # borg ssh://
         if m:
-            target = (m.group(1) or "", m.group(2), m.group(3) or 22, "")
+            target = (m.group(1) or "", m.group(2), m.group(3) or "", "")
         rm = re.match(r"^(?:rclone:)?([^/:\s][^:]*):", loc)
         if target is None and rm and (is_rclone_remote(loc) or loc.startswith("rclone:")):
             conf = rclone_remote_settings(rm.group(1))

@@ -292,7 +292,9 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
             import smtplib
             from email.message import EmailMessage
             m = EmailMessage()
+            from email.utils import formatdate, make_msgid
             m["Subject"], m["To"] = tagged, cfg["email_to"]
+            m["Date"], m["Message-ID"] = formatdate(localtime=True), make_msgid(domain="backupmanager.invalid")   # (without: spam)
             m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
             m.set_content(f"From: {source} · {detail}\n\n{text}")
             if att:
@@ -317,9 +319,12 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                         raise RuntimeError("not sent: with Security 'None' your mail login would go unencrypted — "
                                            "choose STARTTLS or SSL (Notifications › Email)")
                     srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
-                srv.send_message(m)
+                refused = srv.send_message(m)
                 report["sent"] += 1
-                srv.quit()
+                if refused:
+                    errors.append("email: refused for " + ", ".join(refused))
+                with contextlib.suppress(Exception):      # (it has the mail: a server that just hangs up is no failure — it was sent 4 times)
+                    srv.quit()
             finally:
                 srv.close()
         except Exception as e:
@@ -386,7 +391,7 @@ def _session_bus_from_procs() -> str:
     readable)."""
     uid = os.getuid()
     try:
-        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+        pids = [p for p in os.listdir("/proc") if p.isdecimal()]
     except OSError:
         return ""
     for pid in sorted(pids, key=int, reverse=True):   # (the newest first: an old tmux / ssh may hold a dead one)
@@ -460,6 +465,48 @@ def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | N
     return "@@T@@"
 
 
+WARN_KINDS = ("empty|hold no files|be read|read error|retention|not thinned|thinned|clock|later than now|skipped|switched off|prune|"
+              "pre-backup|snapshot|marker|copy|locked|space|full")     # (the scripts' rule and the outbox's: one list)
+
+
+WARN_PLACES = "skipped|marker|missing drive|not there"      # (these are about a place: another drive that's away is other news)
+
+
+def _warn_gate(key: str, title: str, how: str, commit: bool = True, detail: str = "") -> bool:
+    """A root job's warning that keeps coming back (the scripts' own rule: alert_gate_bash): may it go out now?"""
+    d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "alert-gate"
+    import hashlib
+    if "gone" in title or "EMPTY" in title:
+        return True
+    kinds = " ".join(sorted({x.lower() for x in re.findall(WARN_KINDS, detail, re.I)}))
+    # (only from the lines that are about a place — never the report's own path, ".../skipped/...", or an unreadable file named beside it)
+    about = "\n".join(ln for ln in detail.split("\n") if "📄" not in ln and (re.search(WARN_PLACES, title, re.I) or
+                                                                             re.search(WARN_PLACES, ln, re.I)))
+    kinds += " " + " ".join(sorted({re.sub(r"[:.]*$", "", re.sub(r"[0-9]+", "N", x)) for x in
+                                    re.findall(r"(?:/|[A-Za-z0-9_.-]+:)[^ ,;)\n]+", about)}))
+    f = d / (re.sub(r"[^A-Za-z0-9_.-]", "_", "root-warn-" + key) + "-" +
+             hashlib.md5((re.sub(r"[0-9]+", "N", title) + " " + kinds).encode("utf-8", "replace")).hexdigest()[:12])
+    try:
+        last = int(f.read_text())
+    except (OSError, ValueError):
+        last = 0
+    now = int(time.time())
+    if 0 < last <= now and how != "always" and (how == "once" or now - last < 82800):
+        return False
+    if commit:
+        with contextlib.suppress(OSError):
+            d.mkdir(parents=True, exist_ok=True)
+            f.write_text(str(now))
+    return True
+
+
+def _warn_over(key: str) -> None:
+    d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "alert-gate"
+    for f in d.glob(re.sub(r"[^A-Za-z0-9_.-]", "_", "root-warn-" + key) + "-*") if d.is_dir() else []:
+        with contextlib.suppress(OSError):
+            f.unlink()
+
+
 def root_ok_file(kind: str, name: str) -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "root-ok"
     return base / re.sub(r"[^A-Za-z0-9_.-]", "_", f"{kind}-{name}")
@@ -498,6 +545,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
             note = {**note, "title": title, "color": COLOR_OK, "detail": "It ran fine again after failing."}
         else:
             _alert_gate(gkey, policy, True)
+    if note.get("checkin") in ("ok", "fine") and not re.search(r"warning|⚠", title):
+        _warn_over(gkey)
     if title and re.search(r"(finished|completed) with warnings", title, re.I):
         _alert_gate(gkey, policy, True)   # (it worked: the failure before it is over — the next one alerts again)
     if not title or (job or {}).get("alert") == "off":
@@ -510,8 +559,16 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
     # repeats (the same rule as your own jobs' scripts): a failure alerts once, then hourly "still failing" (or not
     # again, or every time — the job's setting); when it works again, one "✅ Recovered"
     # (a sync's script applied the rule already; a warning goes as it is)
-    ruled = str(note.get("kind")) != "sync" and color in (COLOR_OK, 15158332) and only is None
+    # (disk health remembers by itself what it said: a new problem within the hour of another message was dropped for good)
+    ruled = str(note.get("kind")) not in ("sync", "disk-health") and color in (COLOR_OK, 15158332) and only is None
     gate = _alert_gate(gkey, policy, ok, commit=False) if ruled else "@@T@@"
+    # (root's syncs too: their script leaves the "once a day" to this side)
+    warns = str(note.get("kind")) not in ("disk-health", "firewall") and color not in (COLOR_OK, 15158332) and only is None \
+        and not str(title).startswith("✅")
+    said = str(title)
+    how = str(notify_cfg(state).get("warn_repeat") or "daily")
+    if warns and not _warn_gate(gkey, said, how, commit=False, detail=str(note.get("detail") or "")):
+        return True
     if gate is None:
         _alert_gate(gkey, policy, ok)        # (counted as a repeat that wasn't sent)
         return True
@@ -536,6 +593,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
         left.extend(sorted({e.split(":", 1)[0] for e in errors} - {"desktop"}))
     if ruled and (rep.get("sent") or not errors):
         _alert_gate(gkey, policy, ok)        # (it went out: now it counts)
+    if warns and (rep.get("sent") or not errors):
+        _warn_gate(gkey, said, how, detail=str(note.get("detail") or ""))
     return bool(rep.get("sent")) or not errors
 
 
@@ -555,10 +614,13 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return 0   # another delivery is running: it picks these up too
-        try:
-            raw = json.loads(OUTBOX_SEEN.read_text())
-        except (OSError, ValueError):
-            raw = {}
+        raw = {}
+        spare = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "backupmanager-outbox-seen.json"
+        for f in sorted((OUTBOX_SEEN, spare), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+            with contextlib.suppress(OSError, ValueError):      # (the newest one that can be read)
+                raw = json.loads(f.read_text())
+                break
+        raw = raw if isinstance(raw, dict) else {}
         if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
             raw = {"done": raw, "ck": dict(raw)}
         done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
@@ -567,14 +629,22 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
         part = dict(raw.get("part") or {})   # note → the services it hasn't reached yet (others got it)
         started = time.monotonic()
 
-        def save() -> None:   # after every note: a delivery stopped half-way never sends what it already sent
-            try:
-                fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
-                with os.fdopen(fd, "w") as fh:
-                    json.dump({"done": done, "ck": ck, "part": part, "first": first}, fh)
-                os.replace(tmp, OUTBOX_SEEN)
-            except OSError:
-                pass
+        def save() -> bool:   # after every note: a delivery stopped half-way never sends what it already sent
+            for where in (OUTBOX_SEEN, spare):      # (your disk is full: in memory, till you log out — every alert was sent again
+                tmp = ""                            # every 15 minutes)
+                try:
+                    fd, tmp = tempfile.mkstemp(dir=str(where.parent), prefix=".outbox-seen-")
+                    with os.fdopen(fd, "w") as fh:
+                        json.dump({"done": done, "ck": ck, "part": part, "first": first}, fh)
+                    os.replace(tmp, where)
+                    if where == OUTBOX_SEEN:
+                        spare.unlink(missing_ok=True)
+                    return True
+                except OSError:
+                    if tmp:
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp)
+            return False
         n = 0
         tried: set[str] = set()
         for _round in range(5):   # (notes that arrive meanwhile are picked up; each one is tried once a run)
@@ -591,7 +661,7 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                     break   # (the uptime check's turn: the outbox service and its timer send the rest)
                 tried.add(f.name)
                 try:
-                    note = json.loads(f.read_text()[:20000])
+                    note = json.loads(f.read_text(errors="replace")[:400000])
                 except (OSError, ValueError):
                     done[f.name] = now   # unreadable or half-written by an older version: skipped
                     continue
@@ -619,7 +689,8 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                 if ok:
                     done[f.name] = now
                     n += 1
-                    save()
+                    if not save():      # (what was sent can't be remembered anywhere: no more now, rather than each one again and again)
+                        return n
                     continue
                 old = now - float(first.setdefault(f.name, now)) > OUTBOX_GIVE_UP
                 save()
@@ -695,7 +766,7 @@ def alert_main(argv: list) -> int:
         title, color, text, source, where = (list(argv[1:]) + [""] * 5)[:5]
         st = _alert_state()
         ok = color == str(COLOR_OK)
-        c = int(color) if color.isdigit() else 15158332
+        c = int(color) if color.isdecimal() else 15158332
         rep = {"sent": 0}
         if os.environ.get("BM_EXTRAS") != "0":
             hook = None
@@ -705,17 +776,21 @@ def alert_main(argv: list) -> int:
                     ["error", "warning", "success"] if lv is None else lv) else ""
             # (the network isn't back yet after a sleep, a server restarting: tried again for about two minutes —
             # only what it didn't reach)
-            only = None
+            only, got, left = None, 0, set()
             for wait in (15, 30, 60, None):
                 errs = send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
                                           is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
                                           detail=where, report=rep, webhook=hook, attach=os.environ.get("BM_ATTACH", ""),
                                           only=only)
-                only = {e.split(":", 1)[0] for e in errs} - {"desktop"}
+                got += rep.get("sent") or 0      # (each try counts its own: one service that's broken for good hid that the
+                # others had it all along — "once" was forgotten, and "Recovered" never said)
+                # (an answer that won't change in two minutes — a revoked token, a deleted address — isn't tried again)
+                only = {e.split(":", 1)[0] for e in errs if not re.search("HTTP (Error )?4(?!08|29)[0-9][0-9]", e)} - {"desktop"}
+                left = {e.split(":", 1)[0] for e in errs} - {"desktop"}
                 if not only or wait is None:
                     break
                 time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
-            rep["left"] = len(only)
+            rep["sent"], rep["left"] = got, len(left)
         if os.environ.get("BM_NOTIFY_STRICT") == "2":
             rc = 0 if rep["sent"] else 4 if rep.get("left") else 5
         else:

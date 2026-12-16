@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [The restore script looks at every folder before it turns a job on (decided 2026-12-16)](#the-restore-script-looks-at-every-folder-before-it-turns-a-job-on-decided-2026-12-16)
 - [The microscope review: what was decided while fixing it (decided 2026-12-15)](#the-microscope-review-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)](#ten-review-passes-7-and-9-odd-data-and-two-things-at-once-decided-2026-12-15)
 - [Past decisions looked at again: safe defaults, with the choice shown (decided 2026-12-15 — planned)](#past-decisions-looked-at-again-safe-defaults-with-the-choice-shown-decided-2026-12-15--planned)
@@ -88,6 +89,30 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 ---
 
 
+## The restore script looks at every folder before it turns a job on (decided 2026-12-16)
+
+**Why:** the owner asked whether the restore had ever been tried with the script alone. It hadn't, only in pieces. It turned every timer on first and
+offered the data after, knew nothing about syncs, and lost root's sync timers (the config backup never had them).
+
+**The owner's rule:** look first whether a restore is needed at all, syncs included. Not needed: the job is turned on. Needed: the flow is reversed to bring
+the files back, or the scripts are restored and the job is paused.
+
+**What was chosen:**
+- Backups are looked at before syncs: they hold permissions and links, most sync copies don't. Then a sync's other side, which may be newer.
+- Nothing that's there is replaced or deleted. What a sync's newer copy replaces goes to `.backupmanager-kept`. "Every file back as it was" asks for "I agree".
+- Every place a job writes to is compared, not only the first that answers. A mirror stays off until all of them were: its first run deletes there what
+  isn't here. A backup goes on with a place missing, and that's said (it deletes nothing that way).
+- A two-way sync that already ran on this computer is asked about when files are missing (its next run would delete them on the other side). On a new
+  computer its first run never deletes, so it's just turned on.
+- `--yes` never guesses: files missing without `--data`, files that only differ, archives made by another computer: paused.
+- Root uses your rclone config only after rclone itself was asked what's in it, and nothing in it runs a program.
+- rclone too old for two-way syncs (Ubuntu's, Debian's): the current one is offered from rclone.org, checked against its published checksum.
+
+**For people who already use it:** the script beside the newest config backup is the new one from the next config backup on. Root's syncs on a timer are in
+config backups made from this version on: make a new one after updating.
+
+**Given up:** a file you deleted yourself since the last backup counts as missing too; nothing can tell the two apart.
+
 ## The microscope review: what was decided while fixing it (decided 2026-12-15)
 
 - **A repository that opened once is never made again by a run.** Missing means "the disk isn't mounted", not "start
@@ -96,6 +121,28 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 - **Keep 0 = keep everything, in every engine** (tar kept one, Kopia the newest). Existing jobs with 0 grow from now on;
   the forms ask for at least one. A full disk is said, a deleted backup can't be undone.
 - **tar leaves out only its own archives** inside a folder it backs up, not the folder they're in: other files there are yours.
+- **A source folder is treated like a destination (the owner's idea).** Away, or empty when it had files before: that folder is skipped,
+  the others are backed up, and it's said. While one is skipped nothing old is thinned, so its last good copies stay. Given up: the
+  repository grows until you connect the folder or say "take it out" / "it's meant to be empty".
+- **Three alert defaults, the owner's choice, others under Advanced:** a warning that keeps coming back once a day; "alerts off" still says
+  when a job has stopped running; a nearly full place only when it gets worse, and weekly.
+- **Root's scripts never look at those choices.** Root passes every warning on; the delivery, which runs as you, applies them. A setting in your
+  home folder is something root would otherwise read.
+- **A remote path keeps its leading /.** On an SSH server it's another folder. Config backups keep their old rule (always without), so existing
+  ones stay where they are. Given up: syncs an earlier edit already moved can't be recognised; the release notes ask people to look.
+- **Erasing a partition offers to switch its fstab line off** (ticked), after the erase and only for what's really gone.
+- **Keys are never shared anonymously**, whatever the network; over NFS for named machines only with "I understand".
+- **A deploy never replaces a WireGuard config it didn't write**, and a second rest-server setup never loosens "append-only" for everyone
+  unless that's ticked.
+- **"From scratch" in the rehearsal only for repositories you can open yourself.** A Backrest plan's is opened by root; its files are restored
+  here and copied in instead.
+- **After a config restore, jobs made later stay in the list** (named), instead of running on unseen.
+- **Config backups name the password files they don't hold** instead of taking them along: the restore's list of allowed places stays small.
+- **Bringing files back comes first in every menu that also offers deleting them.**
+- **Merging two syncs takes the more careful setting of each:** the longer keep time, the lower deletion limit. The other destination's kept
+  copies may take more room; that's said before the merge.
+- **A removed job that's brought back gets a new script from its settings**, never the old one. Changes made by hand in the old script are lost
+  with it (a copy stays beside, as at every save).
 
 ## Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)
 

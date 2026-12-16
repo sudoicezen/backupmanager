@@ -119,6 +119,8 @@ def rclone_collect(fields: list[dict], values: dict, current: dict | None = None
         else:
             sv = (v or "").strip() if isinstance(v, str) else str(v or "")
             if f["kind"] == "input" and not sv:
+                if current.get(name) not in (None, "") and not f["_opt"].get("IsPassword") and not f["_opt"].get("Sensitive"):
+                    args.append(f"{name}=")      # (emptied on purpose: it stayed as it was, and "nothing changed" was said)
                 continue
             if f.get("_expand") and sv.startswith("~"):
                 sv = os.path.expanduser(sv)      # a full path: jobs that run as root must find the same file
@@ -138,7 +140,7 @@ def zpool_protection(pool: str) -> tuple[str | None, str | None]:
     for mp, why in targets.items():
         args = ["findmnt", "-n", "-o", "SOURCE,FSTYPE"] + (["-T", mp] if mp == str(HOME) else ["--mountpoint", mp])
         rc, out = _run_quiet(args, timeout=10)
-        f = out.split()
+        f = (out.strip().splitlines() or [""])[-1].split()      # (the top mount: "on first access" has systemd's own line before it)
         if rc == 0 and len(f) >= 2 and f[1] == "zfs" and f[0].split("/")[0] == pool:
             if mp == "/":
                 return f"{pool} holds the running system (/) — it can't be removed while the computer runs from it.", None

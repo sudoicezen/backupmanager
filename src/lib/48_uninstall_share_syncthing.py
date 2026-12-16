@@ -154,7 +154,8 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         L += ["rm -f " + " ".join(q(f) for f in plan["files"])]
     L += ["systemctl --user daemon-reload"]
     if plan["cron_user"]:
-        L += [f"crontab -l 2>/dev/null | grep -vF {q(CRON_MARK)} | crontab -"]
+        # (only when it could be read: otherwise an empty one would be written over yours)
+        L += [f'C=$(crontab -l 2>/dev/null) && printf "%s\\n" "$C" | grep -vF {q(CRON_MARK)} | crontab -']
     # the .bak copy is made once, before the first change (a second sed -i.bak would overwrite it with a copy
     # that's already missing the first block)
     for f in sorted(set(plan["autostart"]) | (set(plan.get("path_rc") or []) if remove_app else set())):
@@ -244,8 +245,8 @@ def password_sheet(state: dict) -> list[tuple[str, str, str]]:
     for j in state.get("pbs_jobs", []):
         try:
             rows.append(("Proxmox Backup Server", j["repository"], Path(j["password_file"]).read_text().strip()))
-        except OSError:
-            pass
+        except (OSError, KeyError):      # (said: a missing line on the printed page isn't noticed until it's needed)
+            rows.append(("Proxmox Backup Server", str(j.get("repository")), f"(couldn't read {j.get('password_file') or 'its password file'})"))
     if shutil.which("rclone"):
         for name, cfg in rclone_config_dump().items():
             if cfg.get("type") != "crypt":
@@ -318,7 +319,7 @@ def syncthing_folder_problems(folders: list[dict], gui: dict) -> dict:
     if not key or addr.startswith(("/", "unix")) or ":" not in addr:
         return {}
     host, _sep, port = addr.rpartition(":")
-    if not port.isdigit():
+    if not port.isdecimal():
         return {}
     if host in ("", "0.0.0.0", "[::]", "::"):
         host = "127.0.0.1"

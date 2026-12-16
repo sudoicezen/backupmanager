@@ -105,7 +105,7 @@ def process_tree(pid: int) -> list[int]:
     """pid and all its descendants (children first), from /proc."""
     children: dict[int, list[int]] = {}
     for d in os.listdir("/proc"):
-        if not d.isdigit():
+        if not d.isdecimal():
             continue
         try:
             with open(f"/proc/{d}/stat") as fh:
@@ -167,6 +167,7 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
             root_script = (
                 f"D={q(str(d))}\n"
                 f"echo $$ | {as_you} sh -c 'cat > \"$1\"' sh \"$D/pid\"\n"
+                f"{{ cat /proc/sys/kernel/random/boot_id; cut -d' ' -f22 /proc/$$/stat; }} 2>/dev/null | {as_you} sh -c 'cat > \"$1\"' sh \"$D/who\"\n"
                 f"cd {q(str(HOME))} 2>/dev/null\n"
                 # (the log writer ignores Stop's signals: the job finishes its clean-up and its last lines reach the log)
                 f"{{ {shlex.join(inner)}; }} 2>&1 </dev/null | {as_you} sh -c 'trap \"\" INT TERM; cat >> \"$1\"' sh \"$D/log\"\n"
@@ -177,7 +178,7 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
                 "#!/bin/bash\n# backupmanager task — " + title.replace("\n", " ") + "\n"
                 f"D={q(str(d))}\n"
                 'if [ -f "$D/env" ]; then . "$D/env"; rm -f "$D/env"; fi\n'
-                'echo $$ > "$D/pid"\n'
+                'echo $$ > "$D/pid"; { cat /proc/sys/kernel/random/boot_id; cut -d" " -f22 /proc/$$/stat; } > "$D/who" 2>/dev/null\n'
                 f"cd {q(str(HOME))} 2>/dev/null\n"
                 f'{shlex.join(inner)} >>"$D/log" 2>&1 </dev/null\n'
                 'RC=$?\necho $RC > "$D/rc.tmp" && mv -f "$D/rc.tmp" "$D/rc"\n')
@@ -247,6 +248,20 @@ class TaskProc:
         except (OSError, ValueError):
             return None
 
+    def _same(self, pid: int) -> bool:
+        """Is that still this task's process? After a restart its number can belong to something else: the task then "ran" for ever,
+        and Stop ended that program. (A task of an older version says nothing about it.)"""
+        try:
+            boot, start = (self.dir / "who").read_text().split()[:2]
+        except (OSError, ValueError):
+            return True
+        try:
+            if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot:
+                return False
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19] == start
+        except (OSError, IndexError):
+            return True
+
     def _read_rc(self) -> int | None:
         try:
             return int((self.dir / "rc").read_text().strip())
@@ -267,6 +282,8 @@ class TaskProc:
                 self._rc = 127    # never started
             return self._rc
         try:
+            if not self._same(pid):
+                raise ProcessLookupError
             os.kill(pid, 0)
         except ProcessLookupError:
             time.sleep(0.3)

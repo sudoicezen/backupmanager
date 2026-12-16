@@ -403,6 +403,9 @@
     def _handle_sshc_button(self, bid: str) -> bool:
         if not bid.startswith("btn-sshc-") and bid != "btn-ssh-open":
             return False
+        if bid == "btn-sshc-add":
+            self._ssh_add_host()
+            return True
         cmd = self.query_one("#sshc-cmd", Input).value.strip()
         if bid == "btn-ssh-open":
             h = self._ssh_selected_host()
@@ -445,7 +448,7 @@
                 target = v["target"].strip()
                 user, _, rest = target.rpartition("@")
                 host, _, port = rest.partition(":")
-                if not port.isdigit():
+                if not port.isdecimal():
                     host, port = rest, v.get("port") or "22"
                 self._ssh_open_session({"user": user, "host": host, "port": port, "key_file": v.get("key", "")},
                                        cmd)
@@ -554,7 +557,7 @@
         def validate(v: dict) -> str | None:
             if not REP_HOST_RE.fullmatch(v["host"].strip()):
                 return "The address: an IP like 192.168.1.50 or a name like nas.local (the user goes below)."
-            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+            if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
             if not REP_USER_RE.fullmatch(v["user"].strip()):
                 return "Type the user name to log in as on that host (letters, digits and . _ - only)."
@@ -647,7 +650,7 @@
             if not host or not REP_HOST_RE.fullmatch(host):
                 return ("Type the host's address: an IP like 192.168.1.50, or a name like nas.local (letters, digits "
                         "and . - _ : only).")
-            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+            if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
             if not REP_USER_RE.fullmatch(v["user"].strip()):
                 return "Type the user name to log in as on that host (letters, digits and . _ - only)."
@@ -698,7 +701,7 @@
     def _ssh_add_test(self, user: str, host: str, port: str, key: str) -> None:
         h = {"user": user, "host": host, "port": port, "key_file": key}
         self.call_from_thread(self.set_status, f"🧪 Testing the key login to {user}@{host}…")
-        rc, out = _run_quiet(ssh_base_args(h, batch=True) + [f"{user}@{host}", "echo SSH_KEY_AUTH_OK"], timeout=25)
+        rc, out = _run_quiet(ssh_base_args(h, batch=True) + ["-o", "StrictHostKeyChecking=accept-new", f"{user}@{host}", "echo SSH_KEY_AUTH_OK"], timeout=25)
         if rc == 0 and "SSH_KEY_AUTH_OK" in out:
             def ok() -> None:
                 self._record_ssh_host(user, host, port, key)
@@ -815,7 +818,7 @@
     def ssh_test_worker(self, h: dict) -> None:
         target = f"{h['user']}@{h['host']}"
         self.call_from_thread(self.set_status, f"🧪 Testing SSH to {target}…")
-        cmd = ["ssh", "-p", str(h["port"]), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+        cmd = ["ssh", "-p", str(h["port"]), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
         if h.get("key_file"):
             cmd += ["-i", os.path.expanduser(h["key_file"])]
         try:

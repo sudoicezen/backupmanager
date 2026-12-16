@@ -156,3 +156,14 @@ def _no_secret_leaves_by_argv_or_log(monkeypatch):
         assert SECRET_MARK not in Path(log).read_text(), "a secret reached the activity log"
     leaked += ARGV_LEAKS
     assert not leaked, "a secret was put on a command line:\n" + "\n".join(leaked)
+
+
+@pytest.fixture(autouse=True)
+def _no_damaged_settings_left(request):
+    """A settings file put aside as damaged changes how the app starts (a window, a Doctor row): never left for the worker's next test."""
+    yield
+    folder = os.path.join(os.environ.get("HOME", "/nonexistent"), ".config", "backupmanager")
+    if "bm-test-home" in folder and os.path.isdir(folder):
+        for f in os.listdir(folder):
+            if f.startswith("state.corrupt-") or f == ".damaged-said":
+                os.unlink(os.path.join(folder, f))

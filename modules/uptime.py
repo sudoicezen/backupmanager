@@ -386,7 +386,7 @@ def discover_watchables(have: set) -> list[tuple[str, str, str]]:
             found += [("container", n, cli) for n in out.split() if rc == 0 and ("container", n) not in have]
     if shutil.which("virsh"):
         rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
-        found += [("vm", n, "") for n in out.split() if rc == 0 and ("vm", n) not in have]
+        found += [("vm", n, "") for n in map(str.strip, out.splitlines()) if n and rc == 0 and ("vm", n) not in have]
     return found
 
 
@@ -601,7 +601,7 @@ def container_ports() -> dict[int, str]:
             for binds in pb.values():
                 for b in binds or []:
                     hp = str((b or {}).get("HostPort") or "")
-                    if hp.isdigit():
+                    if hp.isdecimal():
                         out.setdefault(int(hp), f"container {name.lstrip('/')}" + (
                             "" if status == "running" else f" ({status} — it takes this port when it starts)"))
     return out
@@ -1002,7 +1002,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         ]
 
         def validate(v: dict) -> str | None:
-            if not v["port"].strip().isdigit():
+            if not v["port"].strip().isdecimal():
                 return "The port is a number from 1024 to 65535."
             if v["actions"] and not v["enabled"]:
                 return "Actions go through the status page — switch it on too."

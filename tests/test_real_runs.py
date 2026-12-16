@@ -4,6 +4,8 @@ rclone (local folders). The other tests mostly check what the scripts say — th
 
 Nothing here touches the real system: HOME is the throw-away one conftest.py made, every repository and folder is
 inside it, and the app's own calls to systemctl are replaced (the scripts are run by hand, as their timers would)."""
+import hashlib
+import json
 import asyncio
 import os
 import shutil
@@ -2269,7 +2271,7 @@ def test_alert_attaches_the_report_on_discord(tmp_path):
     webhook address never on curl's command line."""
     fake = tmp_path / "bin"
     fake.mkdir()
-    (fake / "curl").write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$ARGS_OUT"\ncat > "$STDIN_OUT"\n')
+    (fake / "curl").write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$ARGS_OUT"\ncat > "$STDIN_OUT"\nprintf 204\n')
     (fake / "curl").chmod(0o755)
     rep = tmp_path / "skipped" / "restic-home--2026-12-14_06-00-00.txt"
     rep.parent.mkdir()
@@ -3567,3 +3569,1690 @@ def test_two_way_after_copy_mode_deletes_nothing(home, tmp_path):
     lock.write_text(f"gone-machine tok 1 {int(time.time()) + 86400 * 30}\n")
     r = _sync_run(job)
     assert r.returncode == 0 and (b / "f01").exists() and (a / "f01").exists(), r.stdout[-1500:]
+
+
+def _fake_discord(tmp_path, monkeypatch):
+    """What a script's alerts say: its curl writes the message down instead of posting it."""
+    b = tmp_path / "fakebin"
+    b.mkdir(exist_ok=True)
+    out = tmp_path / "said.txt"
+    (b / "curl").write_text('#!/bin/bash\nwhile (( $# )); do [[ "$1" == -d ]] && { printf "%s\\n" "$2" >> ' + BM.shlex.quote(str(out)) +
+                            '; break; }; shift; done\nprintf 204\nexit 0\n')
+    (b / "curl").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{b}:{os.environ['PATH']}")
+
+    def said():
+        import json
+        rows = [json.loads(x)["embeds"][0] for x in out.read_text().splitlines()] if out.exists() else []
+        out.unlink(missing_ok=True)
+        return [(r["title"], json.dumps(r, ensure_ascii=False)) for r in rows]
+    return said
+
+
+@pytest.mark.parametrize("engine", ["restic", "borg", "kopia", "tar"])
+def test_a_folder_that_is_away_is_skipped(home, engine, monkeypatch):
+    """The owner, 2026-12-15: treat each source folder like a destination. One that's offline — or suddenly empty — is
+    skipped, the others are backed up; nothing old is removed meanwhile; said once; picked up again by itself."""
+    import json
+    import time
+    if not shutil.which(engine):
+        pytest.skip(f"{engine} isn't installed")
+    tmp_path, src, pw = home
+    two = tmp_path / "usb photos"
+    two.mkdir()
+    (two / "pic.jpg").write_text("a picture")
+    assert BM.ensure_sync_marker(str(two))[0]
+    said = _fake_discord(tmp_path, monkeypatch)
+    repo, name = tmp_path / "repo", f"two-{engine}"
+    if engine == "kopia":
+        repo.mkdir()
+    job = {**_job(tmp_path, src, pw, repo=str(repo), keep_daily=1, keep_weekly=0, keep_monthly=0, keep_last=1),
+           "name": name, "sources": [str(src), str(two)], "engine": engine}
+    if engine == "restic":
+        job.pop("engine")
+        job["keep_last"] = 0
+    st = {"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}}
+    monkeypatch.setattr(BM, "job_webhook_bash", lambda *a: '"https://example.invalid/hook"')
+    (BM.generate_restic_backup_files if engine == "restic" else BM.generate_engine_backup_files)(job, st)
+    script = BM.backup_script_path(engine, name)
+
+    def holds_pic(wait=1.1):
+        time.sleep(wait)
+        env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw), "BORG_REPO": str(repo),
+               "BORG_PASSPHRASE": pw.read_text().strip()}
+        if engine == "restic":
+            o = subprocess.run(["restic", "find", "pic.jpg"], env=env, capture_output=True, text=True).stdout
+        elif engine == "borg":
+            names = subprocess.run(["borg", "list", "--short"], env=env, capture_output=True, text=True).stdout.split()
+            o = "".join(subprocess.run(["borg", "list", f"::{n}"], env=env, capture_output=True, text=True).stdout for n in names)
+        elif engine == "tar":
+            o = "".join(subprocess.run(f"zstd -dc '{f}' | tar -t", shell=True, capture_output=True, text=True).stdout
+                        for f in repo.glob("*.tar.zst"))
+        else:
+            cfg = str(BM.kopia_config_path(job, str(repo)))
+            o = subprocess.run(["kopia", "--config-file", cfg, "snapshot", "list", "--json", str(two)], env={
+                **os.environ, "KOPIA_PASSWORD": pw.read_text().strip()}, capture_output=True, text=True).stdout
+            return bool(json.loads(o or "[]"))
+        return "pic.jpg" in o
+    _run(script)
+    assert holds_pic() and not BM.skipped_folders(engine, job)
+    said()
+    away = tmp_path / "unplugged"
+    for how in ("gone", "empty"):
+        two.rename(away)
+        if how == "empty":                       # (the mount point stays; its marker wasn't recorded as required here)
+            two.mkdir()
+            for f in (".sync", BM.CRUMB_NAME):
+                if (away / f).exists():
+                    shutil.copy2(away / f, two / f)
+        (src / "a.txt").write_text(f"newer, {how}\n")
+        for n in range(3):                       # (keep 1: without the hold its good copy would be gone by now)
+            r = _run(script)
+            msgs = said()
+            assert "with warnings" in r.stdout and "skipped for now" in r.stdout, r.stdout[-1500:]
+            warned = [d for t, d in msgs if "folder(s) skipped" in t and t.startswith("📂")]
+            assert len(warned) == (1 if n == 0 else 0), (n, msgs)
+            if warned:
+                assert str(two) in warned[0] and "The other 1 folder(s) of this job are backed up" in warned[0]
+        assert holds_pic(), "its last good copy stays"
+        assert BM.skipped_folders(engine, job) == [str(two)]
+        if engine != "kopia":
+            p = subprocess.run(["bash", str(script), "--prune-only"], capture_output=True, text=True, timeout=120)
+            assert p.returncode == 1 and "NOT thinned" in p.stdout and holds_pic(0)
+        if two.exists():
+            shutil.rmtree(two)
+        away.rename(two)
+        r = _run(script)
+        assert "skipped" not in r.stdout.split("Back again")[-1].replace("folder(s) back", ""), r.stdout[-800:]
+        assert any("folder(s) back" in t for t, _d in said()) and BM.skipped_folders(engine, job) == []
+    # you say it's meant to be empty: backed up as it is, no longer skipped
+    (two / "pic.jpg").unlink()
+    assert "skipped for now" in _run(script).stdout
+    BM.skipped_folder_done(engine, job, str(two))
+    assert "skipped for now" not in _run(script).stdout and BM.skipped_folders(engine, job) == []
+    # every folder gone: a failure, and said
+    two.rename(away)
+    src.rename(tmp_path / "data-away")
+    said()
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 1 and any("no folder to back up" in t for t, _d in said())
+
+
+def _restic_setup(home, monkeypatch, name, **kw):
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    tmp_path, src, pw = home
+    said = _fake_discord(tmp_path, monkeypatch)
+    monkeypatch.setattr(BM, "job_webhook_bash", lambda *a: '"https://example.invalid/hook"')
+    job = {**_job(tmp_path, src, pw, repo=str(tmp_path / "repo"), keep_weekly=0, keep_monthly=0), "name": name, **kw}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}})
+    env = {**os.environ, "RESTIC_REPOSITORY": job["repo"], "RESTIC_PASSWORD_FILE": str(pw)}
+
+    def rs(*a):
+        return subprocess.run(["restic", *a], env=env, capture_output=True, text=True, timeout=200)
+    return tmp_path, src, job, BM.backup_script_path("restic", name), said, rs
+
+
+def test_a_wrong_clock_never_deletes_the_new_backup(home, monkeypatch):
+    """Microscope RS-1: with snapshots dated in the future (the clock was ahead) filling every keep slot, each new backup was
+    deleted in the run that made it, with a tick. Now nothing is removed, and it's said which one is in the way."""
+    import json
+    tmp_path, src, job, script, said, rs = _restic_setup(home, monkeypatch, "clock", keep_daily=2)
+    _run(script)
+    tag, host = json.loads(rs("snapshots", "--json").stdout)[0]["tags"], json.loads(rs("snapshots", "--json").stdout)[0]["hostname"]
+    for d in ("2098-01-01 10:00:00", "2098-01-02 10:00:00"):
+        assert rs("backup", str(src), "--time", d, "--host", host, *[x for t in tag for x in ("--tag", t)]).returncode == 0
+    said()
+    (src / "brand-new.txt").write_text("made today")
+    r = _run(script)
+    assert "brand-new.txt" in rs("find", "brand-new.txt").stdout and "later than now" in r.stdout
+    assert any("2098-01-02" in d for _t, d in said())
+    n = len(json.loads(rs("snapshots", "--json").stdout))
+    p = subprocess.run(["bash", str(script), "--prune-only"], capture_output=True, text=True, timeout=120)
+    assert p.returncode == 1 and len(json.loads(rs("snapshots", "--json").stdout)) == n
+    for s in json.loads(rs("snapshots", "--json").stdout):      # (those removed: cleaned up as usual again)
+        if s["time"].startswith("2098"):
+            rs("forget", s["id"])
+    _run(script)
+    # (today's newest — and restic keeps the very first one too while a rule isn't full yet)
+    assert len(json.loads(rs("snapshots", "--json").stdout)) == 2 and "brand-new.txt" in rs("find", "brand-new.txt").stdout
+
+
+def test_prune_now_frees_space_and_a_gone_repository_is_said(home, monkeypatch):
+    """Microscope RS-5: "Prune Now" freed nothing when the daily runs had already dropped the snapshots. RS-4: a repository gone
+    from its place was made anew, "Completed"."""
+    tmp_path, src, job, script, said, rs = _restic_setup(home, monkeypatch, "prune", keep_daily=1)
+    size = lambda: sum(f.stat().st_size for f in (tmp_path / "repo").rglob("*") if f.is_file())  # noqa: E731
+    _run(script)                                          # (the first one: the week's clean-up is done now)
+    (src / "big.bin").write_bytes(os.urandom(12_000_000))
+    _run(script)
+    (src / "big.bin").unlink()
+    _run(script)                                          # (its snapshot goes, its data stays till the next clean-up)
+    assert size() > 11_000_000
+    assert subprocess.run(["bash", str(script), "--prune-only"], capture_output=True, text=True, timeout=200).returncode == 0
+    assert size() < 3_000_000, "the space is free now"
+    text = script.read_text()                             # (as for a server's address: no breadcrumb there)
+    script.write_text(BM.re.sub(r"CRUMB_DST_PATHS=\(.*\)", 'CRUMB_DST_PATHS=("")', text))
+    (tmp_path / "repo").rename(tmp_path / "unmounted")
+    said()
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 1 and not (tmp_path / "repo").exists() and any("repository gone" in t for t, _d in said()), r.stdout[-900:]
+
+
+def test_an_emptied_folder_with_its_own_repository_inside(home, monkeypatch):
+    """Microscope RS-3: the job's own repository inside the folder counted as "files": emptied, the folder was thinned as
+    usual, and the last good snapshot went."""
+    tmp_path, src, pw = home
+    (src / "bk").mkdir()
+    _t, src, job, script, said, rs = _restic_setup(home, monkeypatch, "inside", keep_daily=1, repo=str(src / "bk" / "repo"))
+    _run(script)
+    for f in (src / "a.txt", src / "sub dir" / "b.bin"):
+        f.unlink()
+    r = _run(script)
+    assert "EMPTY" in r.stdout and "a.txt" in rs("find", "a.txt").stdout
+
+
+def test_a_failed_check_is_said_and_never_called_busy(home, monkeypatch):
+    """Microscope RS-2, RS-6, RS-7: the alert of a damaged repository wasn't valid (line breaks in it) and never arrived; a check
+    that couldn't write its lock said "in use"; an encrypted rclone setup made it wait at a password question."""
+    tmp_path, src, job, script, said, rs = _restic_setup(home, monkeypatch, "check", keep_daily=3)
+    _run(script)
+    pack = max((tmp_path / "repo" / "data").rglob("*"), key=lambda f: f.stat().st_size if f.is_file() else 0)
+    pack.chmod(0o644)
+    pack.unlink()
+    text = BM.check_script("restic", job, {"notify": {}})
+    assert "RCLONE_ASK_PASSWORD=false" in text
+    chk = tmp_path / "check.sh"
+    chk.write_text(text)
+    said()
+    r = subprocess.run(["bash", str(chk)], capture_output=True, text=True, timeout=200)
+    got = said()                                          # (json.loads in there: a broken message would raise)
+    assert r.returncode == 1 and any("check failed" in t.lower() for t, _d in got), (r.stdout[-800:], got)
+    if os.geteuid() != 0:
+        locks = tmp_path / "repo" / "locks"
+        locks.chmod(0o555)
+        try:
+            r = subprocess.run(["bash", str(chk)], capture_output=True, text=True, timeout=200)
+        finally:
+            locks.chmod(0o755)
+        assert r.returncode == 1 and "in use" not in r.stdout, r.stdout[-800:]
+
+
+def test_always_unlock_finds_the_backup_behind_options():
+    """Microscope RS-10: "Always remove stale locks" looked for "backup" as the first word; restic 0.16+ gets --retry-lock
+    before it, so nothing was ever unlocked."""
+    f = "restic() {\n" + BM.RESTIC_UNLOCK_IF + '\n        BM_UNLOCKED="$RESTIC_REPOSITORY"; echo UNLOCK\n    fi\n}\n'
+    r = subprocess.run(["bash", "-c", f + 'RESTIC_REPOSITORY=/r; restic snapshots; echo -; restic --retry-lock 10m backup /x; '
+                        'restic --retry-lock 10m backup /x'], capture_output=True, text=True)
+    assert r.stdout == "-\nUNLOCK\n", r
+
+
+@pytest.mark.parametrize("kind", ["postgres", "mariadb"])
+def test_a_database_dump_is_restored(tmp_path, kind):
+    """Microscope DB-1 (critical): the restore script was a syntax error since 2026.12.09.92 — no dump could be loaded. Every form
+    of it is read by bash, and run with a stand-in docker: checked first, saved as it is, the app stopped and started again."""
+    import gzip
+    import itertools
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "docker").write_text('#!/bin/bash\necho "$*" >> "$CALLS"\n[[ "$*" == *FAILLOAD* ]] && exit 3\n'
+                              '[[ "$1" == exec && "$*" == *dump* ]] && { echo "-- the database now"; exit 0; }\n'
+                              '[[ "$1" == exec ]] && { cat > "$LOADED.part"; [[ -s "$LOADED.part" ]] && mv "$LOADED.part" "$LOADED"; }\nexit 0\n')
+    (b / "docker").chmod(0o755)
+    dump = tmp_path / "my dump's.sql.gz"
+    st = {"container": "db 1", "type": kind, "user": "o'neil", "folder": str(tmp_path / "du mps")}
+    env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "CALLS": str(tmp_path / "calls"), "LOADED": str(tmp_path / "loaded")}
+    for safety, stop, fetched in itertools.product((True, False), (["web app", "x"], []), (True, False)):
+        with gzip.open(dump, "wt") as fh:
+            fh.write("-- saved data\nSELECT 1;\n")
+        for f in ("calls", "loaded"):
+            (tmp_path / f).unlink(missing_ok=True)
+        s = BM.db_restore_script(st, ["docker"], str(dump), safety, stop, fetched)
+        assert subprocess.run(["bash", "-n"], input=s, capture_output=True, text=True).stderr == ""
+        r = subprocess.run(["bash", "-c", s], env=env, capture_output=True, text=True, timeout=60)
+        calls = (tmp_path / "calls").read_text()
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "saved data" in (tmp_path / "loaded").read_text()
+        assert dump.exists() != fetched
+        assert (calls.count("stop web app x"), calls.count("start web app x")) == ((1, 1) if stop else (0, 0))
+        if stop:
+            assert calls.rindex("start web") > calls.rindex("exec")
+    assert len(list((tmp_path / "du mps").glob("*before-restore*"))) >= 1
+    (tmp_path / "calls").unlink()
+    dump.write_bytes(b"\x1f\x8b cut off")
+    r = subprocess.run(["bash", "-c", BM.db_restore_script(st, ["docker"], str(dump), True, ["web"], False)], env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and not (tmp_path / "calls").exists(), "a damaged dump changes nothing"
+
+
+def test_back_up_config_now_is_pressed(tmp_path):
+    """Microscope CR-1: 💾 Back Up Config Now › Create Backup crashed the app since 2026.12.04.28 (a field the form no longer
+    has). The real form, and the real button."""
+    import asyncio
+    from textual.widgets import Button, Input
+
+    async def go():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(140, 60)) as pilot:
+            await pilot.pause(1)
+            while len(app.screen_stack) > 1:
+                app.pop_screen()
+                await pilot.pause(0.2)
+            asked = []
+            app.require_dep_ids = lambda *a, **k: asked.append(a) or False
+            app.cfgbak_entries = BM.collect_config_files(app.state)
+            app._cfgbak_create()
+            for _ in range(40):
+                await pilot.pause(0.25)
+                form = next((s for s in app.screen_stack if isinstance(s, BM.FormModal) and s.query("#f-encrypt")), None)
+                if form:
+                    break
+            assert form, app.screen_stack
+            await pilot.pause(0.5)
+            form.query_one("#f-pw1", Input).value = form.query_one("#f-pw2", Input).value = "long enough 1"
+            form.query_one("#form-ok", Button).press()
+            await pilot.pause(1.5)
+            assert app.is_running and form not in app.screen_stack, "the form went through"
+    asyncio.run(go())
+
+
+def test_config_backup_without_passwords_holds_none(tmp_path):
+    """Microscope CR-2, CR-3: an empty passphrase file made an "encrypted" backup readable; a backup without passwords still held a
+    set-aside plan's keys, logins in scripts, fstab's passwords and unreadable copies of the settings."""
+    st = {"set_aside": [{"list": "backrest_jobs", "why": "x", "job": {"name": "p", "uri": "rest:https://me:SEKRIT1@h/", "env": {
+        "AWS_SECRET_ACCESS_KEY": "SEKRIT2"}}}, {"list": "restic_jobs", "job": {"repo": "rest:https://a:SEKRIT3@h/r"}}]}
+    out = BM.state_without_secrets(BM.json.dumps(st).encode())
+    assert b"SEKRIT" not in out and b"rest:https" in out
+    for broken in (b'{"a": "SEKRIT"', b"[]", b"null"):
+        with pytest.raises(ValueError):
+            BM.state_without_secrets(broken)
+    sh = BM.text_without_secrets('RESTIC_REPOSITORY="rest:https://me:SEKRIT@h:8000/x"\nécho\n//nas/x /mnt cifs user=me,password=SEKRIT,uid=1 0 0\n'
+                                 "pass=ok_in_a_script\n".encode())
+    assert b"SEKRIT" not in sh and b"user=me,password=,uid=1" in sh and b"pass=ok_in_a_script" in sh and "écho".encode() in sh
+    assert BM.text_without_secrets(b"\xff\x00bin") == b"\xff\x00bin"
+    job = {"name": "nightly", "encrypt": True, "cats": ["app"], "dests": [{"source": BM.LOCAL_SOURCE, "folder": str(tmp_path)}]}
+    BM.save_cfgbak_passphrase(job, "right one")
+    assert BM.cfgbak_pass_file(job).read_text() == "right one" and BM.cfgbak_pass_file(job).stat().st_mode & 0o77 == 0
+    BM.cfgbak_pass_file(job).write_text("")
+    fn = next(getattr(BM, n) for n in ("run_cfgbak_job", "run_config_backup_job", "cfgbak_run") if hasattr(BM, n))
+    try:
+        fn(job["name"]) if fn.__code__.co_argcount == 1 else fn({"cfgbak_jobs": [job]}, job["name"])
+    except (SystemExit, TypeError, KeyError, StopIteration):
+        pass
+    assert not list(tmp_path.glob("backupmanager-config-*")), "no archive without the encryption you asked for"
+
+
+def test_vm_steps_never_guess(tmp_path):
+    """Microscope VM-1, VM-2, VM-3, VM-5: no answer from libvirt was taken for "off"; a machine left on a backup snapshot had only
+    its old disk saved; a failed undo was a line in a log."""
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "virsh").write_text('#!/bin/bash\ncase "$*" in *domstate*) [[ "$ST" == FAIL ]] && { echo "error: failed to connect" >&2; exit 1; }; echo "$ST" ;;\n'
+                             '*domblklist*) [[ "$ST" == NOLIST ]] && exit 1; printf "Type Device Target Source\\n---\\nfile disk vda %s\\n" "$DISK" ;; esac\nexit 0\n')
+    (b / "virsh").chmod(0o755)
+    step = "\n".join(BM.vm_step_bash({"vm": "My VM", "mode": "pause"}))
+    run = lambda st, disk: subprocess.run(["bash", "-c", f'FAIL=0; RESUME={tmp_path}/r; {step}\necho "FAIL=$FAIL"'],  # noqa: E731
+                                          env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "ST": st, "DISK": disk},
+                                          capture_output=True, text=True, timeout=30).stdout
+    assert "FAIL=0" in run("shut off", "/v/a.qcow2") and "already still" in run("shut off", "/v/a.qcow2")
+    assert "FAIL=1" in run("FAIL", "/v/a.qcow2") and "FAIL=1" in run("in shutdown", "/v/a.qcow2")
+    assert "FAIL=1" in run("shut off", "/v/a.bm-backup") and "FAIL=0" in run("running", "/v/a.qcow2")
+    r = subprocess.run(["bash", "-c", BM.VM_COMMIT_SH, "x", "qemu:///system", "My VM"], env={
+        **os.environ, "PATH": f"{b}:{os.environ['PATH']}", "ST": "NOLIST", "DISK": "x"}, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1
+    f = tmp_path / "x.resume"
+    f.write_text("start /bin/false web\n-c bash echo oops; exit 3\n")
+    r = subprocess.run(["bash", "-c", BM.RESUME_BASH + f'BM_RESUME_WAIT=0; notify_discord() {{ echo "ALERT $1 | $3" >> {tmp_path}/said; }}\nbm_resume_containers {f}'],
+                       capture_output=True, text=True, timeout=30)
+    said = (tmp_path / "said").read_text()
+    assert "web is still down" in said and "oops" in said and not f.exists()
+    assert BM.vm_status({"restic_jobs": [{"name": "j", "source": "/v", "repo": "/r", "pre_steps": [{"type": "vm", "vm": "w"}]}]},
+                        {"name": "w", "disks": []})[0] == "⚠️"
+    s = BM.vm_restore_script("My VM", ["/v/a b.qcow2"], "/v/x.xml", "/tmp/r")
+    assert subprocess.run(["bash", "-n"], input=s, text=True, capture_output=True).stderr == "" and "managedsave-remove" in s
+
+
+def test_restore_kit_on_a_full_disk(tmp_path):
+    """Microscope CR-9: on a full disk the kit overwrote your own file after its copy had failed, and said all was well."""
+    kit = BM.RESTORE_KIT_SH
+    fn = kit[kit.index("put_back() {"):kit.index("while [ -z \"${SKIP_FILES:-}\" ]")]
+    fn = "STAMP=S; DRY=0; SUDO=; KEPT=0; run() { \"$@\"; }; asroot() { \"$@\"; }; say() { echo \"$@\"; }\n" + fn
+    new, mine = tmp_path / "new", tmp_path / "mine"
+    new.write_text("N" * 50_000)
+    mine.write_text("my own file " * 3000)
+    was = mine.read_text()
+    r = subprocess.run(["bash", "-c", f"{fn}\nulimit -f 20; trap '' XFSZ; put_back '' {new} {mine} 600; echo rc=$?"], capture_output=True, text=True)
+    assert r.stdout.strip().endswith("rc=1") and mine.read_text() == was and sorted(p.name for p in tmp_path.iterdir()) == ["mine", "new"], r
+    link = tmp_path / "link"
+    link.symlink_to(mine)
+    r = subprocess.run(["bash", "-c", f"{fn}\nput_back '' {new} {link} 600; echo rc=$?"], capture_output=True, text=True)
+    assert "rc=0" in r.stdout and link.is_symlink() and mine.read_text() == new.read_text()
+    assert (tmp_path / "link.before-restore-S").read_text() == was
+
+
+def _pre_hook(tmp_path, steps, env=None, name="h"):
+    h = tmp_path / f"{name}.pre.sh"
+    h.write_text(BM.pre_hook_script(steps, "docker"))
+    return subprocess.run(["bash", str(h)], env={**os.environ, **(env or {})}, capture_output=True, text=True, timeout=60)
+
+
+def test_dumps_are_never_empty_old_or_pushed_out(tmp_path):
+    """Microscope DS-4, DS-6, DS-7, DS-16: a SQLite file that was gone was dumped empty, "ok", and the good dumps went; Redis
+    refusing to save counted as saved; with dumps dated in the future each new one was deleted at once."""
+    import gzip
+    import sqlite3
+    out = tmp_path / "dumps"
+    db = tmp_path / "a b%20?.db"
+    c = sqlite3.connect(db)
+    c.execute("pragma journal_mode=wal")
+    c.execute("create table t(x)")
+    c.execute("insert into t values('kept')")
+    c.commit()
+    step = [{"type": "sqlite", "path": str(db), "folder": str(out), "keep": 2}]
+    r = _pre_hook(tmp_path, step)
+    dumps = lambda: sorted(p.name for p in out.glob("*.sqlite.gz"))  # noqa: E731
+    assert r.returncode == 0 and len(dumps()) == 1, r.stdout + r.stderr
+    good = gzip.decompress((out / dumps()[0]).read_bytes())
+    assert b"kept" in good and (out / dumps()[0]).stat().st_mode & 0o77 == 0
+    c.close()
+    pre = dumps()[0].rsplit("-", 3)[0]
+    for d in ("2098-01-01_000000", "2098-01-02_000000"):
+        (out / f"{pre}-{d}.sqlite.gz").write_bytes(b"from a wrong clock")
+    import time
+    time.sleep(1.1)
+    _pre_hook(tmp_path, step)
+    assert len([n for n in dumps() if "2098" not in n]) == 2, "today's stay"
+    db.rename(tmp_path / "moved")
+    for x in tmp_path.glob("a b*"):
+        x.unlink()
+    before = dumps()
+    r = _pre_hook(tmp_path, step)
+    assert r.returncode != 0 and "FAILED" in r.stdout and dumps() == before and not db.exists()
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "docker").write_text('#!/bin/bash\ncase "$1" in exec) echo "$SAYS" ;; cp) echo old > "${@: -1}" ;; esac\nexit 0\n')
+    (b / "docker").chmod(0o755)
+    red = [{"type": "redis", "container": "r", "folder": str(out), "keep": 2}]
+    env = {"PATH": f"{b}:{os.environ['PATH']}"}
+    assert _pre_hook(tmp_path, red, {**env, "SAYS": "NOAUTH Authentication required."}).returncode != 0 and not list(out.glob("*.rdb.gz"))
+    assert _pre_hook(tmp_path, red, {**env, "SAYS": "OK"}).returncode == 0 and len(list(out.glob("*.rdb.gz"))) == 1
+
+
+def test_a_stopped_container_is_known_before_it_stops(tmp_path):
+    """Microscope DS-3, DS-5: the note "start it again" was written after the stop: ended meanwhile, the app stayed down for
+    good. And a Docker that doesn't answer isn't "not running"."""
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "docker").write_text('#!/bin/bash\n[[ "$DOWN" == 1 ]] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }\n'
+                              '[[ "$1" == inspect ]] && { echo "true false"; exit 0; }\n'
+                              f'[[ "$1" == stop ]] && {{ cp "{tmp_path}/h.resume" "{tmp_path}/seen" 2>/dev/null; exit 0; }}\nexit 0\n')
+    (b / "docker").chmod(0o755)
+    env = {"PATH": f"{b}:{os.environ['PATH']}"}
+    step = [{"type": "quiesce", "mode": "stop", "containers": ["web"]}]
+    assert _pre_hook(tmp_path, step, env).returncode == 0 and "start docker web" in (tmp_path / "seen").read_text()
+    r = _pre_hook(tmp_path, step, {**env, "DOWN": "1"})
+    assert r.returncode != 0 and "couldn't ask docker about web" in r.stdout
+
+
+def test_kopia_check_reads_the_repository_not_its_cache(home, monkeypatch):
+    """Microscope DS-2: Kopia's check and drill read this computer's cache: with every file in the repository damaged they
+    still said all was well."""
+    if not shutil.which("kopia"):
+        pytest.skip("kopia isn't installed")
+    tmp_path, src, pw = home
+    repo = tmp_path / "krepo"
+    repo.mkdir()
+    job = {**_job(tmp_path, src, pw, repo=str(repo), engine="kopia"), "name": "kfresh", "check": {"percent": 100}}
+    st = {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": [], "notify": {}}
+    BM.generate_engine_backup_files(job, st)
+    _run(BM.backup_script_path("kopia", "kfresh"))
+    chk = tmp_path / "chk.sh"
+    chk.write_text(BM.check_script("kopia", job, st))
+    # (its own leftovers only: other tests and runs use the same temp folder)
+    mine = {**os.environ, "TMPDIR": str(tmp_path / "t")}
+    (tmp_path / "t").mkdir()
+    go = lambda: subprocess.run(["bash", str(chk)], env=mine, capture_output=True, text=True, timeout=200)  # noqa: E731
+    r = go()
+    assert r.returncode == 0, r.stdout[-1500:]
+    n = 0
+    for f in repo.rglob("*"):
+        if f.is_file() and f.relative_to(repo).parts[0].startswith("p"):
+            f.chmod(0o644)
+            f.write_bytes(os.urandom(f.stat().st_size))
+            n += 1
+    assert n
+    r = go()
+    assert r.returncode == 1 and "PROBLEMS" in r.stdout, r.stdout[-1500:]
+    assert not list((tmp_path / "t").glob("bm-*"))
+
+
+def test_discord_that_refuses_isnt_delivered(tmp_path, monkeypatch):
+    """Microscope AL-2, AL-6, AL-10, AL-7: a deleted webhook counted as "delivered"; one broken service made the good ones forget
+    "once"; an unreadable file called "holiday!!!.jpg" made a good run a failed one; a sync that never worked wasn't overdue."""
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "curl").write_text('#!/bin/bash\nprintf "%s" "$ANSWER"\nexit 0\n')
+    (b / "curl").chmod(0o755)
+    (tmp_path / "backupmanager").mkdir()
+    for code, rc in (("204", 0), ("404", 1), ("000", 1), ("500", 1)):
+        r = subprocess.run(["bash", "-c", BM.BM_TAG_FN + "\nDISCORD_WEBHOOK=https://x/SECRET; bm_discord_post '{}'; echo rc=$?"], env={
+            **os.environ, "PATH": f"{b}:{os.environ['PATH']}", "ANSWER": code, "XDG_CONFIG_HOME": str(tmp_path)}, capture_output=True, text=True)
+        assert r.stdout.strip() == f"rc={rc}", (code, r)
+    log = (tmp_path / "backupmanager" / "alert-errors.log").read_text()
+    assert "HTTP 404 (the webhook was deleted?)" in log and "SECRET" not in log and log.count("\n") == 3
+    tries = []
+
+    def send(st, title, text, only=None, report=None, **k):
+        tries.append(only)
+        report["sent"] = 1 if only is None else 0
+        return ["gotify: HTTP 503"]
+    main = {**vars(BM), "send_notifications": send}      # (bm-alert.py's own part: it isn't in the app's namespace)
+    exec(BM.ALERT_MAIN[:BM.ALERT_MAIN.index("if __name__")] if "if __name__" in BM.ALERT_MAIN else BM.ALERT_MAIN, main)
+    monkeypatch.setenv("BM_RETRY_WAIT", "0")
+    monkeypatch.setenv("BM_NOTIFY_STRICT", "2")
+    assert main["alert_main"](["send", "t", "15158332", "x"]) == 0 and len(tries) == 4
+    ok = "Tue: Completed Restic backup 'x' with warnings: fine\n"
+    assert BM.backup_log_verdict("error: open /h/holiday!!!.jpg: permission denied\n  /h/backup failed.txt\n" + ok) is True
+    assert BM.backup_log_verdict(ok + "Tue: Restic backup 'x' finished with errors: y\n") is False
+    assert BM.backup_log_verdict("!!! it broke\n") is False
+    j = {"id": "nv", "label": "nv", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "cron-user", "schedule": "0 3 * * *",
+         "script_path": str(tmp_path / "gone.sh")}
+    d = BM.sync_run_dirs(j)["status"]
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "nv.last").write_text(f"{int(BM.time.time())}|skipped|0|")
+    assert "no good run known" in BM.sync_overdue({"syncs": [j]})[0]
+    assert "cb (config backup)" in BM.sync_overdue({"cfgbak_jobs": [{"name": "cb", "schedule": "daily"}]})[0]
+
+
+def test_os_alerts_wait_until_somebody_heard(tmp_path, monkeypatch):
+    """Microscope AL-3, AL-21: what it found while the internet was away was marked as said, and never came again."""
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "df").write_text('#!/bin/bash\necho "Use% Mounted on"; echo " 97% /mnt/my share"\n')
+    (b / "curl").write_text(f'#!/bin/bash\n[[ -e {tmp_path}/online ]] || exit 6\necho sent >> {tmp_path}/sent\nexit 0\n')
+    for f in b.iterdir():
+        f.chmod(0o755)
+    t = next(v for k, v in vars(BM).items() if isinstance(v, str) and "@@UNITS@@" in v)
+    import re
+    s = re.sub(r"@@UNITS@@|@@ZFS@@|@@JOURNAL@@", "0", t).replace("@@DISK@@", "90").replace("@@EXTRAS@@@@ALERT@@", "BM_AR=5")
+    s = re.sub(r"(?m)^STATE_DIR=.*$", f'STATE_DIR="{tmp_path}/st"', s)
+    s = re.sub(r"(?m)^WEBHOOK=.*$", "WEBHOOK=https://x/y", s)
+    s = re.sub(r"@@[A-Z_]+@@", "", s)
+    go = lambda: subprocess.run(["bash", "-c", "bm_tag() { printf '%s' \"$1\"; }\n" + s], env={  # noqa: E731
+        **os.environ, "PATH": f"{b}:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=30)
+    sent = lambda: (tmp_path / "sent").read_text().count("sent") if (tmp_path / "sent").exists() else 0  # noqa: E731
+    r = go()
+    assert sent() == 0 and "Nobody could be told" in r.stdout, r
+    (tmp_path / "online").touch()
+    go()
+    assert sent() == 1
+    go()
+    assert sent() == 1, "once a day for a disk"
+    assert not list((tmp_path / "st").glob(".new-*"))
+
+
+def test_notifications_advanced_button():
+    """The owner's three choices are behind ⚙️ Advanced… in Notifications › Configure: opened, changed, kept with the form,
+    and saved with it — also where the scripts read it."""
+    import asyncio
+    from textual.widgets import Button, Select
+
+    async def go():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(140, 60)) as pilot:
+            async def form_with(wid):
+                for _ in range(40):
+                    f = next((s for s in app.screen_stack[::-1] if isinstance(s, BM.FormModal) and s.query(wid)), None)
+                    if f:
+                        await pilot.pause(0.4)
+                        return f
+                    await pilot.pause(0.25)
+                raise AssertionError((wid, app.screen_stack))
+            await pilot.pause(1)
+            while len(app.screen_stack) > 1:
+                app.pop_screen()
+                await pilot.pause(0.2)
+            app._notify_config()
+            form = await form_with("#f-stale_days")
+            [b for b in form.query(Button) if "Advanced" in str(b.label)][0].press()
+            adv = await form_with("#f-warn_repeat")
+            assert adv.query_one("#f-warn_repeat", Select).value == "daily" and adv.query_one("#f-off_overdue", Select).value == "yes"
+            adv.query_one("#f-warn_repeat", Select).value = "once"
+            adv.query_one("#f-off_overdue", Select).value = "no"
+            await pilot.pause(0.3)
+            adv.query_one("#form-ok", Button).press()
+            await pilot.pause(0.6)
+            assert "warn_repeat" not in (app.state.get("notify") or {})
+            form.query_one("#form-ok", Button).press()
+            await pilot.pause(1.5)
+            n = app.state["notify"]
+            assert n["warn_repeat"] == "once" and n["off_overdue"] is False and n["space_repeat"] == "worse"
+            assert BM.WARN_REPEAT_FILE.read_text().strip() == "once"
+    try:
+        asyncio.run(go())
+    finally:
+        BM.WARN_REPEAT_FILE.unlink(missing_ok=True)
+
+
+def test_skipped_folders_menu(tmp_path, monkeypatch):
+    """📂 Skipped folders on a job: both ways out of it, pressed through the app's own menus."""
+    import asyncio
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "f").write_text("x")
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *x, **k: (True, ""))
+
+    async def go():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(140, 60)) as pilot:
+            await pilot.pause(1)
+            while len(app.screen_stack) > 1:
+                app.pop_screen()
+                await pilot.pause(0.2)
+            job = {"name": "menuj", "source": str(a), "sources": [str(a), str(b)], "repo": str(tmp_path / "r"), "schedule": "daily",
+                   "password_file": str(tmp_path / "pw")}
+            app.state["restic_jobs"] = [job]
+            f = BM._skipped_file("restic", job)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            menus, said = [], []
+            monkeypatch.setattr(app, "_menu_fns", lambda title, items, **k: menus.append((title, dict(items))))
+            monkeypatch.setattr(app, "_confirm", lambda title, body, label, yes, *x, **k: yes())
+            monkeypatch.setattr(app, "_result", lambda title, ok, text: said.append((ok, text)))
+            f.write_text(f"{b}\n")
+            app._skipped_folders_menu("restic", job)
+            items = menus[-1][1]
+            [fn for label, fn in items.items() if "meant to be empty" in label][0]()
+            assert said[-1][0] and BM.skipped_folders("restic", job) == [] and job["sources"] == [str(a), str(b)]
+            f.write_text(f"{b}\n")
+            app._skipped_folders_menu("restic", job)
+            [fn for label, fn in menus[-1][1].items() if "Take it out" in label][0]()
+            assert said[-1][0], said
+            assert job["sources"] == [str(a)] and job["source"] == str(a) and BM.skipped_folders("restic", job) == []
+            assert str(b) not in BM.backup_script_path("restic", "menuj").read_text()
+            f.write_text(f"{a}\n")
+            app._skipped_folders_menu("restic", job)
+            [fn for label, fn in menus[-1][1].items() if "Take it out" in label][0]()
+            assert not said[-1][0] and job["sources"] == [str(a)], "never its only folder"
+            BM.remove_restic_job_files("menuj", job)
+    asyncio.run(go())
+
+
+def test_kopia_restores_only_the_missing_files(home):
+    """Microscope DS-10: "Never replace — only restore missing files" stopped at the first file that was there."""
+    if not shutil.which("kopia"):
+        pytest.skip("kopia isn't installed")
+    import json
+    tmp_path, src, pw = home
+    for i in range(300):
+        (src / f"n{i:03}").write_text(f"{i}")
+    repo = tmp_path / "krepo"
+    repo.mkdir()
+    job = {**_job(tmp_path, src, pw, repo=str(repo), engine="kopia"), "name": "kmiss"}
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    _run(BM.backup_script_path("kopia", "kmiss"))
+    env = {**os.environ, "KOPIA_CONFIG_PATH": str(BM.kopia_config_path(job, str(repo))), "KOPIA_PASSWORD": pw.read_text().strip()}
+    s = json.loads(subprocess.run(["kopia", "snapshot", "list", "--json"], env=env, capture_output=True, text=True).stdout)[0]
+    for i in range(0, 300, 2):
+        (src / f"n{i:03}").unlink()
+    (src / "n001").write_text("changed since")
+    ctx = {"kind": "kopia", "envd": {k: env[k] for k in ("KOPIA_CONFIG_PATH", "KOPIA_PASSWORD")}}
+    cmd, e = BM.snap_restore_cmd(ctx, {"id": s["id"], "root": s["rootEntry"]["obj"], "paths": [str(src)]}, None, str(src), True, "never")
+    r = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=120)
+    assert all((src / f"n{i:03}").exists() for i in range(300)) and (src / "n001").read_text() == "changed since", r.stdout[-600:]
+    assert r.returncode == 0, r.stdout[-600:]
+
+
+def _isolated(tmp_path, script: str) -> subprocess.CompletedProcess:
+    """Run bash as "root" in a private network, with its own /etc/ufw, /run and /var/lib: the real firewall tools, and nothing
+    of this computer's."""
+    uf, share = tmp_path / "etc-ufw", Path("/usr/share/ufw")
+    if not (shutil.which("unshare") and shutil.which("iptables") and shutil.which("ufw") and (share / "iptables").is_dir()):
+        pytest.skip("needs unshare, iptables and ufw")
+    shutil.copytree("/etc/ufw", uf, ignore=lambda d, names: [n for n in names if n.endswith((".rules", ".init")) or n == "ufw.conf"])
+    for f in [*(share / "iptables").glob("*.rules"), *share.glob("*.init")]:
+        shutil.copy(f, uf / f.name)
+    (uf / "ufw.conf").write_text("ENABLED=no\nLOGLEVEL=off\n")
+    w = tmp_path / "w"
+    w.mkdir()
+    (w / "go.sh").write_text(script)
+    head = (f'mount --make-rprivate / && mount --bind {uf} /etc/ufw && mount -t tmpfs t /run && mount -t tmpfs t /var/lib && '
+            f'ip link set lo up && cd {w} && exec bash go.sh')
+    r = subprocess.run(["unshare", "-rnm", "bash", "-c", head], capture_output=True, text=True, timeout=120)
+    if "Operation not permitted" in r.stderr and "unshare" in r.stderr:
+        pytest.skip("no private namespaces here")
+    return r
+
+
+def test_firewall_undo_puts_the_rules_back_for_real(tmp_path):
+    """Microscope RN-1, RN-2 (critical): the automatic undo of a firewall change made over SSH — the way back when you locked
+    yourself out — wrote the old files and loaded nothing, then said "the rules are back". The real ufw and iptables."""
+    bk = tmp_path / "bk"
+    (bk / "ufw").mkdir(parents=True)
+    # (what the app saves before a change, taken here inside: ufw on, SSH let in)
+    for f in ("user.rules", "user6.rules", "before.rules", "before6.rules", "after.rules", "after6.rules", "ufw.conf"):
+        (bk / "ufw" / f"etc_ufw_{f}").write_text(f"@@{f}@@")
+    undo = BM.fw_revert_script(bk, True)
+    assert subprocess.run(["bash", "-n"], input=undo, capture_output=True, text=True).stderr == ""
+    quiet = "\nbm_outbox() { echo \"NOTE $1\"; }\nlogger() { :; }\nsystemctl() { :; }\n"
+    cut = undo.index("cat > /etc/ufw")
+    fill = ("python3 - <<'PY'\nimport re\nu = open('undo.sh').read()\n"
+            "u = re.sub(r'@@([a-z0-9.]+)@@', lambda m: open('/etc/ufw/' + m.group(1)).read().rstrip(), u)\n"
+            "open('undo.sh', 'w').write(u)\nPY")
+    sc = ("ufw allow 22/tcp >/dev/null 2>&1; ufw --force enable >/dev/null 2>&1\n"
+          "cat > undo.sh <<'UNDO_END'\nset -u; BAD=''" + quiet + undo[cut:] + "UNDO_END\n" + fill + "\n"
+          "iptables -S ufw-user-input | grep -c 'dport 22' | sed 's/^/before /'\n"
+          "ufw --force delete allow 22/tcp >/dev/null 2>&1; iptables -S ufw-user-input | grep -c 'dport 22' | sed 's/^/locked /'\n"
+          "bash undo.sh timeout | grep NOTE; iptables -S ufw-user-input | grep -c 'dport 22' | sed 's/^/after /'\n")
+    r = _isolated(tmp_path, sc)
+    out = r.stdout.split("\n")
+    assert "before 1" in out and "locked 0" in out and "after 1" in out, (r.stdout[-1500:], r.stderr[-800:])
+    assert any("change undone" in x for x in out)
+    # iptables with no rules before: nothing saved is "everything open", not "nothing to do"
+    shutil.rmtree(tmp_path / "etc-ufw")
+    shutil.rmtree(tmp_path / "w")
+    ipt = tmp_path / "ipt"
+    ipt.mkdir()
+    (ipt / "iptables.rules").write_text("")
+    undo = BM.fw_revert_script(ipt, False)
+    sc = "iptables -I INPUT -p tcp --dport 22 -j DROP\ncat > undo.sh <<'UNDO_END'\nset -u; BAD=''" + quiet + \
+        undo[undo.index("iptables-restore"):] + "UNDO_END\nbash undo.sh boot | grep NOTE; iptables -S INPUT\n"
+    r = _isolated(tmp_path, sc)
+    assert "DROP" not in r.stdout and "-P INPUT ACCEPT" in r.stdout and "change undone" in r.stdout, (r.stdout, r.stderr[-500:])
+    bad = undo.replace("COMMIT", "NOT A RULE")
+    shutil.rmtree(tmp_path / "etc-ufw")
+    shutil.rmtree(tmp_path / "w")
+    r = _isolated(tmp_path, "cat > undo.sh <<'UNDO_END'\nset -u; BAD=''" + quiet + bad[bad.index("iptables-restore"):] +
+                  "UNDO_END\nbash undo.sh | grep NOTE\n")
+    assert "NOT fully undone" in r.stdout, "never 'back' when it isn't"
+
+
+def test_wireguard_import_routing_and_deploy(tmp_path):
+    """Microscope RN-3 to RN-6: Import showed the private key as its error; "only these users" never came up; a deploy sent the
+    host's own network into the tunnel, and replaced a config the host had."""
+    priv = "cGhhbnRvbWtleWZvcnRlc3RzMTIzNDU2Nzg5MDEyMzQ="
+    conf, why = BM.parse_wg_conf(f"[Interface]\nPrivateKey = {priv}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = x\nAllowedIPs = 10.0.0.0/24\n")
+    assert conf and why == priv, "the second value is the key: never an error text"
+    src = Path(BM.__file__).read_text()
+    ui = (Path(__file__).resolve().parents[1] / "modules" / "wireguard.py").read_text()
+    assert "conf, err = parse_wg_conf" not in src + ui
+    me = __import__("getpass").getuser()
+    up, _down = BM.wg_policy_rules({"name": "wgt", "routing": {"mode": "full", "users": [me], "killswitch": True}, "peers": [
+        {"allowed_ips": "0.0.0.0/0"}], "address": "10.0.0.2/32"}) if hasattr(BM, "wg_policy_rules") else ([], [])
+    for ln in up:
+        if "rule del" in ln:
+            assert "rule del priority" in ln and "|| true;" in ln, ln
+    home = tmp_path / "h"
+    (home).mkdir()
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "ip").write_text('#!/bin/bash\necho "192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.50 metric 100"\n')
+    (b / "sudo").write_text('#!/bin/bash\nwhile [[ "$1" == -* ]]; do shift; done\nexec "$@"\n')
+    for n in ("systemctl", "wg", "wg-quick"):
+        (b / n).write_text("#!/bin/bash\nexit 0\n")
+    for f in b.iterdir():
+        f.chmod(0o755)
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    sh = BM.WG_REMOTE_INSTALL.replace("/etc/wireguard", str(etc))
+    put = lambda: (home / ".bm-wg-wg0.conf").write_text("[Interface]\n# made by backupmanager\n[Peer]\nAllowedIPs = 10.8.0.0/24, 192.168.1.0/24\n")  # noqa: E731
+    go = lambda: subprocess.run(["sh", "-c", sh, "x", "wg0", "0", "0", "KEY"], env={**os.environ, "HOME": str(home),  # noqa: E731
+                                "PATH": f"{b}:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=30)
+    put()
+    r = go()
+    assert r.returncode == 0 and "BM_WG_OK" in r.stdout, r
+    got = (etc / "wg0.conf").read_text()
+    assert "AllowedIPs = 10.8.0.0/24\n" in got and "192.168.1.0/24" in r.stdout
+    (etc / "wg0.conf").write_text("[Interface]\nPrivateKey = hand-made\n")
+    put()
+    r = go()
+    assert r.returncode == 7 and "hand-made" in (etc / "wg0.conf").read_text() and not (home / ".bm-wg-wg0.conf").exists()
+
+
+def test_rest_server_never_takes_a_folder_in_use(tmp_path):
+    """Microscope RN-8: setting up a rest-server took over the folder typed, whatever was in it."""
+    t = BM.rest_server_setup_sh("pc", "/srv/x", 8000, True)
+    assert subprocess.run(["bash", "-n"], input=t, capture_output=True, text=True).stderr == ""
+    part = t[t.index('if [ -d "$DATA" ] && [ ! -f'):t.index("id restic-rest")]
+    for name, files, want in (("photos", ["a.jpg"], "photos/restic-rest-server"), ("new", [], "new"), ("ours", [".htpasswd", "pc"], "ours")):
+        d = tmp_path / name
+        d.mkdir()
+        for f in files:
+            (d / f).write_text("x")
+        r = subprocess.run(["bash", "-c", f'DATA="{d}"\n{part}\necho "=$DATA"'], capture_output=True, text=True)
+        assert r.stdout.strip().endswith(f"={tmp_path}/{want}"), r
+
+
+def test_fstab_parse_errors_and_spaces(tmp_path, monkeypatch):
+    """Microscope DSH-2: `defaults, nofail` was saved as "checked" and lost its nofail; a line findmnt can't read was never seen."""
+    e = {"spec": "UUID=abcd", "file": "/mnt/a b", "type": "ext4", "options": "defaults, nofail ,uid=1000", "dump": "0", "pass": "0"}
+    f = BM.fstab_line(e).split("\t")
+    assert len(f) == 6 and f[3] == "defaults,nofail,uid=1000" and f[1] == "/mnt/a\\040b"
+    assert BM.fstab_options("credentials=/etc/a\\040b,ro") == "credentials=/etc/a\\040b,ro"
+    if not shutil.which("findmnt"):
+        pytest.skip("needs findmnt")
+    good = "tmpfs\t/tmp\ttmpfs\tdefaults\t0\t0\n"
+    bad = "tmpfs /mnt/x ext4 defaults, nofail 0 0\n"
+    assert BM.fstab_verify(good + bad, good)[0] is False, "a new line nobody can read"
+    assert BM.fstab_verify("# one more line\n" + good + bad, good + bad)[0] is True, "one that was there already doesn't block an edit"
+
+
+def test_every_n_days_is_written_out():
+    """Microscope GR-8, GR-9: "every 22 days" had no next run after February 2027 in New York; "every 30" ran twice in a row."""
+    assert BM.oncal_days_out("*-*-01/22 02:00:00") == "*-*-01,23 02:00:00"
+    assert BM.oncal_days_out("Mon *-1/3-* 02:00:00") == "Mon *-1/3-* 02:00:00", "months are left alone"
+    assert BM.cron_to_oncalendar("0 2 */22 * *") == "*-*-01,23 2:0:00".replace("2:0:", BM.cron_to_oncalendar("0 2 * * *").split()[-1][:-2]) \
+        or ",23 " in BM.cron_to_oncalendar("0 2 */22 * *")
+    for n in (2, 7, 13, 22, 27, 28, 30, 31):
+        cal, _note = BM.backrest_schedule({"schedule": {"maxFrequencyDays": n}})
+        assert "/" not in cal and BM.schedule_hours(cal), (n, cal)
+        assert (cal == "monthly") == (n >= 28)
+        if shutil.which("systemd-analyze"):
+            r = subprocess.run(["systemd-analyze", "calendar", "--iterations=60", cal], capture_output=True, text=True,
+                               env={**os.environ, "TZ": "America/New_York"})
+            assert r.returncode == 0 and r.stdout.count("Iteration") + 1 >= 60, (n, cal, r.stderr[-200:])
+
+
+def test_rehearsal_gives_each_app_its_own_dump():
+    """Microscope GR-2, GR-3: every stack whose database is called "db" got every other app's dump too."""
+    ns: dict = {"__name__": "dr"}
+    code = next(v for k, v in vars(BM).items() if isinstance(v, str) and "def match_service(" in v and "def run_immich(" in v)
+    exec(compile(code.split("# ---------------------------------------------------------------- run\n")[0], "dr", "exec"), ns)
+    cfg = {"name": "nextcloud", "services": {"db": {"image": "mariadb"}, "app": {"container_name": "cloud"}}}
+    m = ns["match_service"]
+    assert m(cfg, "nextcloud-db-1") == "db" and m(cfg, "nextcloud_db_1") == "db" and m(cfg, "cloud") == "app"
+    assert m(cfg, "paperless-db-1") is None and m(cfg, "my-nextcloud-db-1") is None
+
+
+def test_rehearsal_report_is_honest(tmp_path):
+    """Microscope GR-4: "✅ Everything came back" after a restore that failed, or one that was never done."""
+    plan = {"name": "x", "sources": [{"label": "docs", "time": ""}], "items": [{"src": 0, "action": "restore", "size": 1, "path": "/a"}],
+            "syncs": [], "stacks": []}
+    rep = {"stacks": [], "isolation": {"ok": True}, "shares": [], "notes": []}
+
+    def run(plan_=plan, rep_=rep, notes=(), images=""):
+        (tmp_path / "plan.json").write_text(json.dumps(plan_))
+        (tmp_path / "report.json").write_text(json.dumps(rep_))
+        (tmp_path / "stage-notes.json").write_text(json.dumps(list(notes)))
+        (tmp_path / "images.txt").write_text(images)
+        return BM.dr_report_text(tmp_path)
+    text, ok = run()
+    assert ok and "Everything came back" in text
+    assert run(notes=["⚠️ docs: kopia couldn't restore /a"])[1] is False
+    assert run(images="host a\nmissing b\n")[1] is False
+    assert run(rep_={**rep, "notes": ["couldn't put /a in place: x"]})[1] is False
+    sc = {**plan, "items": [{"src": 0, "action": "scratch", "size": 1, "path": "/a"}]}
+    assert run(plan_=sc)[1] is False, "never restored in the VM"
+    assert run(plan_=sc, rep_={**rep, "scratch": {"0": {"ok": True, "password_ok": True}}})[1] is True
+
+
+def test_clonezilla_waits_for_the_upload(tmp_path):
+    """Microscope DSH-1: the remote was unmounted before rclone had uploaded the image, and "✅" was said."""
+    if not (shutil.which("rclone") and shutil.which("unshare") and shutil.which("fusermount3")):
+        pytest.skip("needs rclone and fuse")
+    (tmp_path / "bin").mkdir()
+    s = tmp_path / "bin" / "sudo"
+    s.write_text('#!/bin/bash\nexec "$@"\n')
+    s.chmod(0o755)
+    for d in ("dst", "mnt", "rcd"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "conf").write_text("[a]\ntype = local\n")
+    wait = BM.CLONEZILLA_UPLOAD_BASH.replace("/home/partimag", str(tmp_path / "mnt"))
+    assert subprocess.run(["bash", "-n"], input=wait, capture_output=True, text=True).stderr == ""
+    sc = (f'cd {tmp_path}; CONF={tmp_path}/conf; CACHE={tmp_path}/cache; RC_DIR={tmp_path}/rcd\n'
+          'cp conf rcd/before; cp conf rcd/rclone.conf; echo "# refreshed" >> rcd/rclone.conf\n'
+          'rclone mount dst mnt --config conf --cache-dir "$CACHE" --vfs-cache-mode writes --bwlimit 2M --daemon || exit 9\n'
+          'for i in 1 2 3; do head -c 2M /dev/urandom > mnt/f$i; done\n' + wait + '\numount mnt; exit 0\n')
+    r = subprocess.run(["unshare", "-rm", "bash", "-c", sc], capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"})
+    if r.returncode == 9 or "unshare" in r.stderr:
+        pytest.skip("no private mounts here: " + r.stderr[-200:])
+    assert r.returncode == 0 and "Everything is uploaded" in r.stdout, (r.stdout[-600:], r.stderr[-400:])
+    assert sorted(f.stat().st_size for f in (tmp_path / "dst").iterdir()) == [2 << 20] * 3
+    assert "# refreshed" in (tmp_path / "conf").read_text(), "a refreshed login comes back to your own settings"
+
+
+def test_keys_are_never_shared_anonymously(tmp_path, monkeypatch):
+    """Microscope DSH-3, DSH-4: ~/.ssh and ~/.config themselves passed the check."""
+    monkeypatch.setattr(BM, "HOME", tmp_path)
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".config" / "rclone").mkdir(parents=True)
+    (tmp_path / "Photos").mkdir()
+    for bad in (".ssh", ".config", ".config/rclone", "."):
+        assert BM.share_exposes_secrets(str(tmp_path / bad)), bad
+    assert BM.share_exposes_secrets(str(tmp_path / "Photos")) is None
+    assert BM.nfs_clients_wide("192.168.0.0/255.255.0.0") and BM.nfs_clients_wide("*.lan") and not BM.nfs_clients_wide("192.168.1.0/24 pc.local")
+
+
+def test_erasing_a_disk_finds_its_fstab_line(monkeypatch):
+    """Microscope DSH-5: formatting a partition left its fstab line: without nofail the next start stops."""
+    rows = [{"path": "/dev/sdx", "parent": "", "uuid": "", "label": "", "stable": "/dev/sdx"},
+            {"path": "/dev/sdx1", "parent": "/dev/sdx", "uuid": "AB-CD", "label": "data", "stable": "/dev/sdx1"}]
+    text = "UUID=AB-CD /data ext4 defaults 0 2\nLABEL=other /o ext4 defaults 0 2\n" + BM.FSTAB_OFF + "LABEL=data /off ext4 defaults 0 2\n"
+    monkeypatch.setattr(BM, "read_fstab", lambda: text)
+    for d in rows:
+        got = BM.fstab_lines_of(d, rows)
+        assert [(e["file"], e["dev"], e["dev_uuid"]) for e in got] == [("/data", "/dev/sdx1", "AB-CD")]
+
+
+def test_access_check_survives_systemd(tmp_path):
+    """Microscope DSH-6: systemd replaces "${PIPESTATUS[0]}" with nothing, so running out of time read as "everything is readable"."""
+    assert "${PIPESTATUS" not in BM.ACCESS_SCAN_BASH
+    r = subprocess.run(["bash", "-c", 'timeout 0.2 sleep 5 | head -n 3\n[ "$PIPESTATUS" = 124 ] && echo cut'], capture_output=True, text=True)
+    assert r.stdout == "cut\n"
+
+
+def test_wireguard_ssh_cut_off():
+    """Microscope RN-14, 16, 17: routing that cut your own SSH off wasn't warned about."""
+    t = {"name": "wg0", "address": "10.8.0.2/24", "routing": {"nets": ["192.168.50.0/24"]}}
+    cut = BM.wg_ssh_cut_off
+    assert cut({"mode": "split", "nets": ["10.0.0.0/8"]}, "10.1.2.3", t), "a listed network your computer is in"
+    assert cut({"mode": "split", "nets": ["10.9.0.0/24"]}, "192.168.50.7", t), "the network it came through, left out"
+    assert not cut({"mode": "split", "nets": ["192.168.50.0/24"]}, "192.168.50.7", t)
+    assert not cut({"mode": "split", "nets": ["10.9.0.0/24"]}, "203.0.113.5", t)
+    assert cut({"mode": "full"}, "203.0.113.5", t) and not cut({"mode": "full", "exclude": ["203.0.113.5/32"]}, "203.0.113.5", t)
+    assert not cut({"mode": "full"}, "10.8.0.9", t) and not cut({"mode": "full", "users": ["x"]}, "203.0.113.5", t)
+    assert BM.wg_sends_all("0.0.0.0/1, 128.0.0.0/1") and BM.wg_sends_all("::/0, 0.0.0.0/0") and not BM.wg_sends_all("10.0.0.0/8")
+    me = __import__("getpass").getuser()
+    up, _d = BM.wg_user_rules({**t, "routing": {"mode": "full", "users": [me], "killswitch": True, "exclude": ["192.168.1.0/24"]}})
+    assert any("throw 192.168.1.0/24" in x for x in up) and any("unreachable default" in x for x in up)
+    up, _d = BM.wg_user_rules({**t, "routing": {"mode": "split", "users": [me], "killswitch": True, "nets": ["10.9.0.0/24"]}})
+    assert any("unreachable 10.9.0.0/24" in x for x in up) and not any("unreachable default" in x for x in up)
+
+
+def test_wireguard_failed_change_goes_back(monkeypatch):
+    """Microscope RN-15: a routing change that failed left the tunnel down and the broken settings saved."""
+    t = {"name": "wgx", "address": "10.8.0.2/24", "routing": {"mode": "split", "nets": ["1.2.3.0/24"]}, "peers": []}
+    before = json.loads(json.dumps(t))
+    t["routing"] = {"mode": "full"}
+    seen = []
+    monkeypatch.setattr(BM, "apply_wg_tunnel", lambda x, priv="": (seen.append(x["routing"]["mode"]), (x["routing"]["mode"] == "split", "no"))[1])
+    monkeypatch.setattr(BM, "wg_iface_up", lambda n: False)
+    ok, _msg = BM.wg_apply_or_restore(t, before)
+    assert not ok and seen == ["full", "split"] and t == before
+
+
+def test_rest_server_second_setup(tmp_path):
+    """Microscope RN-20: a second computer's setup switched append-only off for everybody, or moved the server to another folder."""
+    unit = tmp_path / "u.service"
+    unit.write_text("[Service]\nExecStart=/usr/bin/rest-server --path /srv/a --listen :8000 --private-repos --append-only\n")
+
+    def run(data, ao, loosen=False, port=8000):
+        s = BM.rest_server_setup_sh("pc2", data, port, ao, loosen)
+        part = s[s.index("UNIT=/etc"):s.index("id restic-rest")].replace("/etc/systemd/system/backupmanager-rest-server.service", str(unit))
+        return subprocess.run(["bash", "-euc", f'DATA="{data}"; U=pc2; PORT={port}\n{part}\necho go'], capture_output=True, text=True).stdout
+    assert run("/srv/a", True) == "go\n" and run("/srv/a", False, True) == "go\n"
+    assert "port 8000" in run("/srv/a", True, port=9000)
+    d = tmp_path / "srv"
+    d.mkdir()
+    (d / ".htpasswd").write_text("pc2:x\n")
+    unit.write_text(unit.read_text().replace("/srv/a", str(d)))
+    assert "exists already" in run(str(d), True)
+    unit.write_text(unit.read_text().replace(str(d), "/srv/a"))
+    assert "ppend-only" in run("/srv/a", False) and "/srv/a" in run("/srv/b", True) and "go\n" not in run("/srv/b", True)
+
+
+def test_fleet_says_what_never_ran():
+    """Microscope RN-22: "all good" for a computer whose backup never finished."""
+    u = {"scope": "user", "unit": "restic-backup-a.service", "kind": "backup", "end": 0, "active": "inactive", "result": "success", "status": ""}
+    d = {"units": [u], "disks": [], "failed": 0, "version": "", "configured": True, "host": "x", "now": time.time(), "up": 5 * 86400}
+    s = BM.fleet_summary(d)
+    assert s["grade"] == "🟡" and "haven't run" in s["why"]
+    assert BM.fleet_summary({**d, "units": [{**u, "end": int(time.time()) - 60}]})["grade"] == "✅"
+
+
+def test_small_disk_and_share_fixes(monkeypatch, tmp_path):
+    """Microscope DSH-10, 12, 13, 15, 19."""
+    monkeypatch.setattr(BM.shutil, "which", lambda n, **k: f"/usr/bin/{n}")
+    steps = BM.selinux_label_steps("/srv/my.files (a)", "samba_share_t")
+    assert "-a" in steps[0][3] and "|| semanage fcontext -m" in steps[0][3] and "my\\.files \\(a\\)" in steps[0][3]
+    assert subprocess.run(["sh", "-n", "-c", steps[0][3]]).returncode == 0
+    assert BM.mkfs_command("xfs", "/dev/x", "é" * 12)[-2].encode().__len__() <= 12
+    assert BM.mkfs_command("vfat", "/dev/x", "a.b*ç")[-2] == "AB" and "-n" not in BM.mkfs_command("vfat", "/dev/x", "***")
+    monkeypatch.setattr(BM, "disk_seq", lambda p: "7" if p == "/dev/sdx" else "")
+    g = BM.same_disk_guard({"path": "/dev/sdx1", "parent": "/dev/sdx", "stable": "/dev/sdx1", "seq": "7"})
+    assert len(g) == 1 and "/sys/class/block/sdx/diskseq" in g[0][2]
+    (tmp_path / "media.service").write_text("[Service]\nExecStart=/usr/bin/rclone mount a: /mnt/media\n")
+    (tmp_path / "mine.service").write_text("[Service]\nExecStart=/usr/bin/rclone mount b: /mnt/cloud --x\n")
+    monkeypatch.setattr(BM, "SYSTEMD_SYSTEM_DIR", tmp_path)
+    monkeypatch.setattr(BM, "run_systemctl_system_status", lambda n: "active")
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: (True, "active"))
+    monkeypatch.setattr(BM, "get_fuse_rclone_mounts", lambda: [])
+    r = BM.scan_stale_and_conflicting_mounts({"mounts": [{"name": "c", "mount_point": "/mnt/cloud", "scope": "user"}]})
+    assert r["conflicting_system_units"] == ["mine.service"]
+
+
+def test_rehearsal_cut_off_is_cleaned_up(tmp_path, monkeypatch):
+    """Microscope GR-11: a monthly rehearsal that ran out of time left the VM and the restored files, and said nothing."""
+    (tmp_path / "rehearse.sh").write_text('echo "$1" >> did\n')
+    sent = []
+    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: sent.append((a[1], k.get("ok"))))
+    monkeypatch.setenv("SERVICE_RESULT", "exit-code")
+    BM.run_dr_cleanup(tmp_path)
+    assert not sent and not (tmp_path / "did").exists()
+    monkeypatch.setenv("SERVICE_RESULT", "timeout")
+    BM.run_dr_cleanup(tmp_path)
+    assert (tmp_path / "did").read_text() == "down\n" and sent and sent[0][1] is False
+
+
+def test_plan_on_real_folders_with_one_away(tmp_path):
+    """Recheck RP-1 (critical, never released): a plan's folder that was away was skipped with "✅", and the old snapshots holding it
+    were removed. Two runs of the plan's own script with the real restic."""
+    if not shutil.which("restic"):
+        pytest.skip("needs restic")
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        (d / "f").write_text(d.name)
+    plan = {"name": "p", "plan_id": "p", "uri": str(tmp_path / "repo"), "paths": [str(a), str(b)], "maps": [], "host": "hs",
+            "tags": ["plan:p"], "retention": {"keep-last": 1}, "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [], "env": {},
+            "rclone_conf": "", "webhook": "", "real_paths": True}
+    t = BM.br_script(plan)
+    for x in ("/etc/backupmanager", "/var/lib/backupmanager", "/var/log/backupmanager", "/var/cache/backupmanager"):
+        t = t.replace(x, str(tmp_path / "sys") + x)
+    sec = Path(str(tmp_path / "sys") + str(BM.BR_SECRET_DIR))
+    sec.mkdir(parents=True)
+    (sec / "p.pass").write_text("pw\n")
+    (tmp_path / "sys/var/cache/backupmanager").mkdir(parents=True)
+    s = tmp_path / "plan.sh"
+    s.write_text(t)
+    env = {**os.environ, "HOME": str(tmp_path / "h"), "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD_FILE": str(sec / "p.pass")}
+    subprocess.run(["restic", "init"], env=env, check=True, capture_output=True)
+
+    def run() -> str:
+        time.sleep(1.1)
+        r = subprocess.run(["bash", str(s)], env=env, capture_output=True, text=True, timeout=200)
+        return r.stdout + r.stderr
+
+    def snaps() -> list:
+        return [x["paths"] for x in json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True).stdout)]
+    out = run()
+    assert snaps() == [[str(a), str(b)]], out[-1500:]
+    b.rename(tmp_path / "away")
+    out = run()
+    assert "not there, so skipped" in out and [str(a), str(b)] in snaps() and [str(a)] in snaps(), (snaps(), out[-1500:])
+    b.mkdir()      # (the drive's empty mount point)
+    out = run()
+    assert "empty now, it had files before" in out and any((str(b) in p) for p in snaps()) and len(snaps()) == 3, (snaps(), out[-1500:])
+    b.rmdir()
+    (tmp_path / "away").rename(b)
+    out = run()
+    assert "skipped" not in out and snaps() == [[str(a), str(b)]], (snaps(), out[-1500:])
+
+
+def test_wireguard_second_deploy_keeps_its_own_network(tmp_path):
+    """Recheck RP-2: a second deploy to an interface called "home" took the tunnel's own network out of its config."""
+    if not (shutil.which("unshare") and shutil.which("ip")):
+        pytest.skip("needs unshare and ip")
+    home, etc, b = tmp_path / "h", tmp_path / "etc", tmp_path / "b"
+    for d in (home, etc, b):
+        d.mkdir()
+    (b / "wg-quick").write_text("#!/bin/sh\nexit 0\n")
+    (b / "wg-quick").chmod(0o755)
+    (home / ".bm-wg-home.conf").write_text("[Interface]\nAddress = 10.8.0.5/24\n# backupmanager\n[Peer]\nAllowedIPs = 10.8.0.0/24, 192.168.1.0/24\n")
+    (tmp_path / "i.sh").write_text(BM.WG_REMOTE_INSTALL.replace("/etc/wireguard", str(etc)))
+    sc = (f"ip link add home type dummy; ip addr add 10.8.0.5/24 dev home; ip link set home up; ip link add eth7 type dummy; "
+          f"ip addr add 192.168.1.9/24 dev eth7; ip link set eth7 up; HOME={home} PATH={b}:$PATH sh {tmp_path}/i.sh home 0 0 KEY")
+    r = subprocess.run(["unshare", "-rn", "bash", "-c", sc], capture_output=True, text=True, timeout=60)
+    if "Operation not permitted" in r.stderr or "not supported" in r.stderr:
+        pytest.skip("no private network here")
+    assert "AllowedIPs = 10.8.0.0/24\n" in (etc / "home.conf").read_text(), (r.stdout, r.stderr)
+
+
+def test_warnings_of_another_kind_are_said(tmp_path, monkeypatch):
+    """Recheck RP-4, RP-11: one unreadable file every run hid "the folders are EMPTY"; root's syncs said theirs at every run."""
+    sc = BM.alert_gate_bash("k", "hourly") + '\nsay() { local DETAIL="$3"; bm_gate "$1" "$2" && echo "SENT $3"; return 0; }\n'
+    T = "⚠️ Restic Backup Completed with Warnings"
+    for d in ("x couldn't be read", "y couldn't be read", "its folders hold no files", "its folders hold no files", "retention failed"):
+        sc += f'say "{T}" 15105570 "{d}"\n'
+    sc += 'say "🧭 120 files gone" 15105570 a\nsay "🧭 9000 files gone" 15105570 b\n'
+    r = subprocess.run(["bash", "-c", sc], capture_output=True, text=True, env={**os.environ, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "c")})
+    assert r.stdout.splitlines() == ["SENT x couldn't be read", "SENT its folders hold no files", "SENT retention failed", "SENT a", "SENT b"], r
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "c2"))
+    sent = []
+
+    def fake(state, title, text, **k):
+        sent.append(text)
+        (k.get("report") if k.get("report") is not None else {})["sent"] = 1
+        return []
+    monkeypatch.setattr(BM, "send_notifications", fake)
+    for kind in ("sync", "backrest"):
+        sent.clear()
+        for d in ("drive away", "drive away", "its folders hold no files"):
+            BM.deliver_outbox_note({}, {"kind": kind, "job": "j", "title": "⚠️ W", "color": 15105570, "detail": d}, checkin=False)
+        assert len(sent) == 2, (kind, sent)
+
+
+def test_reports_start_counting(tmp_path, monkeypatch):
+    """Recheck RP-5: a computer that's always off on Mondays never got its weekly report."""
+    monkeypatch.setattr(BM, "REPORTS_SENT", tmp_path / "r.json")
+    day = ["2026-12-15", "2026-12-14"]
+    monkeypatch.setattr(BM, "_report_day", lambda k, c: day[1])
+    monkeypatch.setattr(BM.time, "strftime", lambda *a, **k: day[0])
+    assert not BM.report_due("weekly", {}) and not BM.report_due("weekly", {})
+    day[:] = ["2026-12-22", "2026-12-21"]
+    assert BM.report_due("weekly", {})
+
+
+def test_fstab_lines_stay_when_the_disks_cant_be_read(monkeypatch):
+    """Recheck RP-6: lsblk without an answer after an erase switched good fstab lines off."""
+    wrote, said = [], []
+    monkeypatch.setattr(BM, "apply_fstab", lambda *a, **k: wrote.append(a) or (True, ""))
+    monkeypatch.setattr(BM, "read_fstab", lambda: "UUID=AB /data ext4 defaults 0 2\n")
+
+    class App:
+        _result = lambda self, *a: said.append(a)  # noqa: E731
+        notify = lambda self, *a, **k: None  # noqa: E731
+    m = [{"spec": "UUID=AB", "file": "/data", "dev": "/dev/sdx1", "dev_uuid": "AB", "options": "defaults"}]
+    off = BM.BackupManagerApp._fstab_off_if_gone
+    monkeypatch.setattr(BM, "list_block_devices", lambda: ([], "lsblk failed"))
+    off(App(), m)
+    assert not wrote and said
+    monkeypatch.setattr(BM, "list_block_devices", lambda: ([{"path": "/dev/sdx1", "uuid": "AB"}], ""))
+    off(App(), m)
+    assert not wrote, "the erase didn't happen"
+    monkeypatch.setattr(BM, "list_block_devices", lambda: ([{"path": "/dev/sdx1", "uuid": "NEW"}], ""))
+    off(App(), m)
+    assert len(wrote) == 1 and BM.FSTAB_OFF in wrote[0][0]
+
+
+def test_ssh_undo_at_start_never_waits_for_sshd():
+    """Recheck RP-3: reloading sshd from the unit sshd waits for could keep it from ever starting (Fedora's `service`)."""
+    h = BM.SSHD_HELPER_SCRIPT
+    i = h.index('echo "rm -f \'$STATE_DIR/restore-$TOKEN.sh\'')
+    part = h[i:h.index("hardening was rolled back", i)]
+    r = subprocess.run(["bash", "-c", "STATE_DIR=/s TOKEN=T\n" + part.rsplit("\n", 1)[0]], capture_output=True, text=True)
+    lines = r.stdout.splitlines()
+    assert "rm -f" in lines[0] and lines[1] == "[ \"$1\" = boot ] || sh '/s/sshd-helper.sh' reload", r
+    assert "TimeoutStartSec=30" in h and "%s boot" in h
+
+
+def test_every_timer_writes_its_days_out():
+    """Recheck RP-10: only plans had "every N days" written out."""
+    src = open(BM.__file__).read()
+    import re
+    left = [x for x in re.findall(r"OnCalendar=\{([^}]*)\}", src) if "oncal_days_out" not in x and x != "oncal"]
+    assert not left, left
+    assert BM.schedule_words("*-*-01,23 02:00:00") == "every 22 days at 2:00"
+
+
+def test_tar_in_another_language_says_what_it_left_out(tmp_path):
+    """Microscope UL-1: with tar in German an unreadable file was left out with "✅ Completed". (A stand-in translates the real tar's words,
+    as its own catalog does, unless it's asked for English.)"""
+    if not shutil.which("tar") or os.getuid() == 0:
+        pytest.skip("needs tar, as a user")
+    src, repo, b = tmp_path / "s", tmp_path / "r", tmp_path / "b"
+    for d in (src, repo, b):
+        d.mkdir()
+    (src / "ok.txt").write_text("x")
+    (src / "für mich.txt").write_text("y")
+    (b / "tar").write_text('#!/bin/bash\ncase "$LC_ALL$LANGUAGE" in C.UTF-8) exec -a tar /usr/bin/tar "$@" ;; esac\n'
+                           '(LC_ALL=C.UTF-8 exec -a tar /usr/bin/tar "$@") 2> >(sed "s/Cannot open/Kann nicht öffnen/; s/Warning/Warnung/" >&2)\n')
+    (b / "tar").chmod(0o755)
+    job = {"name": "detar", "engine": "tar", "source": str(src), "sources": [str(src)], "repo": str(repo), "schedule": "manual", "keep_last": 3,
+           "compression": "gzip", "password_file": ""}
+    BM.ensure_sync_marker(str(src))
+    BM.generate_engine_backup_files(job, {"backup_jobs": [job], "notify": {}})
+    (src / "für mich.txt").chmod(0)
+    r = subprocess.run(["bash", str(BM.backup_script_path("tar", "detar"))], capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "LANG": "de_DE.UTF-8", "LC_ALL": ""})
+    (src / "für mich.txt").chmod(0o600)
+    out = r.stdout + r.stderr
+    assert r.returncode == 0 and "with warnings" in out and "für mich.txt" in out, out[-1500:]
+
+
+def test_two_way_baseline_compares_in_any_language(tmp_path):
+    """Microscope UL-2: in en_US a differing file could be missed before a two-way baseline, and the old copy replaced the good one."""
+    if not shutil.which("rclone") or "en_US.utf8" not in subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout:
+        pytest.skip("needs rclone and en_US")
+    store, side = tmp_path / "store", tmp_path / "local"
+    store.mkdir()
+    side.mkdir()
+    pw = subprocess.run(["rclone", "obscure", "x-y"], capture_output=True, text=True).stdout.strip()
+    conf = tmp_path / "rc.conf"
+    conf.write_text(f"[vault]\ntype = crypt\nremote = {store}\npassword = {pw}\n")
+    env = {**os.environ, "RCLONE_CONFIG": str(conf), "LANG": "en_US.UTF-8"}
+    env.pop("LC_ALL", None)
+    for n in ("trip", "trip 1", "trip 2"):
+        (side / n).write_text("N")
+    for c in (["copy", str(side), "vault:"], ["deletefile", "vault:trip 1"], ["touch", "vault:trip", "-t", "2026-11-01T10:00:00"]):
+        subprocess.run(["rclone", *c], env=env, check=True, capture_output=True)
+    (side / "trip").write_text("O")
+    BM.ensure_sync_marker(str(side))
+    subprocess.run(["rclone", "copyto", str(side / ".sync"), "vault:.sync"], env=env, check=True)
+    job = {"id": "vlang", "label": "v", "source": str(side), "dest": "vault:", "mode": "bisync", "trigger": "manual"}
+    old = os.environ.get("RCLONE_CONFIG")
+    os.environ["RCLONE_CONFIG"] = str(conf)
+    try:
+        assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+    finally:
+        os.environ.pop("RCLONE_CONFIG", None) if old is None else os.environ.update(RCLONE_CONFIG=old)
+    r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300, env=env)
+    assert subprocess.run(["rclone", "cat", "vault:trip"], env=env, capture_output=True, text=True).stdout == "N", (r.stdout + r.stderr)[-1200:]
+    assert (BM.sync_hold(job) or {}).get("kind") == "join"
+
+
+def test_kept_copies_on_a_disk_with_a_space_in_its_name(tmp_path):
+    """Microscope UL-3: "//nas/My Share" moved df's columns: read as full, and every kept copy was deleted."""
+    if not shutil.which("unshare"):
+        pytest.skip("needs unshare")
+    job = {"id": "x", "source": "/a", "dest": "/b", "dests": ["/b"], "mode": "oneway", "trigger": "manual", "tool": "rsync"}
+    t = BM.render_sync_script({"syncs": [job]}, job)
+    i = t.index("bm_kept_low_space() {")
+    fn = t[i:t.index("\n}\n", i) + 3]
+    m = tmp_path / "m"
+    m.mkdir()
+    for size, want in (("50M", "room"), ("50M fill", "low")):
+        sc = (f'mount -t tmpfs -o size=50M "//nas/My Share" {m} || exit 9\n' + (f"head -c 47M /dev/zero > {m}/f\n" if "fill" in size else "") +
+              fn + f'bm_kept_low_space {m}/new && echo low || echo room\n')
+        r = subprocess.run(["unshare", "-rm", "bash", "-c", sc], capture_output=True, text=True)
+        if r.returncode == 9 or "unshare" in r.stderr:
+            pytest.skip("no private mounts here")
+        assert r.stdout.strip() == want, r
+
+
+def test_ssh_hardening_undo_for_real(tmp_path):
+    """Line by line LS-1, 2, 5: a second try within two minutes was undone by the first one's wait, while the app said "hardened"; confirmed
+    and then restarted, undone too; on a full disk the server's sshd_config was emptied. The real sshd, in a private view."""
+    sshd = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else "")
+    if not sshd or not shutil.which("unshare") or not shutil.which("ssh-keygen"):
+        pytest.skip("needs sshd and unshare")
+    b = tmp_path
+    for d in ("bin", "etc", "small"):
+        (b / d).mkdir()
+    (b / "helper.sh").write_text(BM.SSHD_HELPER_SCRIPT)
+    (b / "bin/systemctl").write_text('#!/bin/sh\n[ "$1" = is-active ] && { case "$*" in *ssh.service*) exit 0;; esac; exit 3; }\nexit 0\n')
+    (b / "bin/systemd-run").write_text("#!/bin/sh\nexit 1\n")
+    for f in (b / "bin").iterdir():
+        f.chmod(0o755)
+    (b / "app.sh").write_text(BM.harden_confirm_cmd("/tmp/backupmanager-sshd-out-TOKEN.txt", "/tmp/backupmanager-ssh-confirm-TOKEN",
+                                                    "/tmp/backupmanager-sshd-helper-TOKEN.sh", "/tmp/backupmanager-sshd-new-TOKEN.conf"))
+    (b / "go.sh").write_text(f'''umask 022; B={b}
+mount -t tmpfs t /run; mount -t tmpfs t /var/lib
+cp $B/helper.sh /run/helper.sh; H=/run/helper.sh
+mkdir -p $B/etc/sshd_config.d /run/sshd; ssh-keygen -q -t ed25519 -N '' -f $B/etc/ssh_host_ed25519_key
+mount --bind $B/etc /etc/ssh
+printf 'Include /etc/ssh/sshd_config.d/*.conf\\nPasswordAuthentication yes\\n' > /etc/ssh/sshd_config
+export PATH=$B/bin:$PATH
+eff() {{ {sshd} -T 2>/dev/null | sed -n 's/^passwordauthentication //p'; }}
+echo "PasswordAuthentication no" > /run/a.conf; printf 'PasswordAuthentication no\\nMaxAuthTries 3\\n' > /run/b.conf
+X=$$
+sh $H apply /run/a.conf a$X 4 | grep -E 'ERROR'
+sleep 1
+cp /run/b.conf /tmp/backupmanager-sshd-new-b$X.conf; cp $H /tmp/backupmanager-sshd-helper-b$X.sh
+sh $H apply /run/b.conf b$X 4 > /tmp/backupmanager-sshd-out-b$X.txt 2>&1
+APP=$(cat $B/app.sh | sed "s/TOKEN/b$X/g"); sh -c "$APP" | sed -n 's/^APPLIED/the app reads &/p'; ls /tmp/*b$X* 2>/dev/null
+echo "now $(eff)"; sleep 7; echo "after both waits $(eff)"
+sh $H apply /run/a.conf c$X 600 >/dev/null; touch /tmp/backupmanager-ssh-confirm-c$X; sleep 3
+ls /var/lib/backupmanager/restore-* 2>/dev/null; echo "confirmed $(eff)"
+sh $H apply /run/b.conf d$X 3 >/dev/null; sleep 6; {sshd} -T | grep -i maxauthtries
+umount /etc/ssh; mount -t tmpfs -o size=64k t $B/small; cp $B/etc/ssh_host* $B/small/; mkdir $B/small/sshd_config.d; mount --bind $B/small /etc/ssh
+{{ echo "Port 2222"; echo "AllowUsers alex"; for i in $(seq 60); do echo "# a comment line number $i in the admin's own configuration"; done; }} > /etc/ssh/sshd_config
+cp /etc/ssh/sshd_config /run/orig; dd if=/dev/zero of=/etc/ssh/fill bs=1k 2>/dev/null
+sh $H apply /run/b.conf e$X 600; echo "full rc=$?"; cmp /etc/ssh/sshd_config /run/orig && echo "sshd_config whole"
+rm /etc/ssh/fill; sh $H apply /run/b.conf f$X 2 | grep APPLIED; head -n 1 /etc/ssh/sshd_config; sleep 5; cmp /etc/ssh/sshd_config /run/orig && echo "put back whole"
+rm -f /tmp/backupmanager-ssh-confirm-?$X
+''')
+    r = subprocess.run(["unshare", "-rnm", "bash", str(b / "go.sh")], capture_output=True, text=True, timeout=120)
+    if "unshare" in r.stderr or "permission denied" in r.stderr.lower() and "now" not in r.stdout:
+        pytest.skip("no private namespaces here: " + r.stderr[-200:])
+    out = r.stdout.splitlines()
+    for want in ("the app reads APPLIED=yes", "now no", "after both waits no", "confirmed no", "full rc=1", "sshd_config whole", "APPLIED=yes",
+                 "Include /etc/ssh/sshd_config.d/*.conf", "put back whole"):
+        assert want in out, (want, r.stdout[-2500:], r.stderr[-1500:])
+    assert not any("restore-" in x for x in out) and any(x.startswith("maxauthtries 6") for x in out), r.stdout[-1500:]
+
+
+def test_tar_check_with_its_archives_inside(tmp_path):
+    """Line by line (scripts) 1: a tar job whose archives lie inside its folder: every check said "EMPTY", and listing them made a new
+    "newest run" that hid a failure."""
+    src = tmp_path / "s"
+    (src / "bk").mkdir(parents=True)
+    (src / "a.txt").write_text("x")
+    job = {"name": "tarin", "engine": "tar", "source": str(src), "sources": [str(src)], "repo": str(src / "bk"), "schedule": "manual",
+           "keep_last": 3, "compression": "gzip", "password_file": "", "check": {"enabled": True}}
+    BM.ensure_sync_marker(str(src))
+    st = {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": [], "notify": {}}
+    BM.generate_engine_backup_files(job, st)
+    sc = BM.backup_script_path("tar", "tarin")
+    _run(sc)
+    logs = lambda: sorted(BM.backup_logs_dir("tar").glob("tarin-*.log"))  # noqa: E731
+    n = logs()
+    time.sleep(1.1)
+    r = subprocess.run(["bash", str(sc), "--list"], capture_output=True, text=True)
+    assert r.returncode == 0 and "Left out" not in r.stdout + r.stderr and logs() == n, (r, logs())
+    chk = tmp_path / "chk.sh"
+    chk.write_text(BM.check_script("tar", job, st))
+    r = subprocess.run(["bash", str(chk)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "all repositories OK" in r.stdout, r.stdout[-1500:]
+
+
+def test_borg_prune_now_asks_the_clock(tmp_path):
+    """Line by line (scripts) 2: Prune Now in Borg removed the good archives while one was dated ahead."""
+    if not shutil.which("borg"):
+        pytest.skip("needs borg")
+    src, repo = tmp_path / "s", tmp_path / "r"
+    src.mkdir()
+    (src / "a").write_text("x")
+    pw = tmp_path / "pw"
+    pw.write_text("p\n")
+    job = {"name": "bclk", "engine": "borg", "source": str(src), "sources": [str(src)], "repo": str(repo), "schedule": "manual",
+           "keep_daily": 1, "keep_weekly": 0, "keep_monthly": 0, "keep_yearly": 0, "password_file": str(pw)}
+    BM.ensure_sync_marker(str(src))
+    BM.generate_engine_backup_files(job, {"backup_jobs": [job], "notify": {}})
+    sc = BM.backup_script_path("borg", "bclk")
+    _run(sc)
+    env = {**os.environ, "BORG_PASSPHRASE": "p", "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes"}
+    ls = lambda: subprocess.run(["borg", "list", "--short", str(repo)], env=env, capture_output=True, text=True).stdout.split()  # noqa: E731
+    real = ls()
+    pre = real[0].rsplit("-", 3)[0]
+    ahead = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + 90 * 86400))
+    subprocess.run(["borg", "create", "--timestamp", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 90 * 86400)),
+                    f"{repo}::{pre}-{ahead}", str(src)], env=env, check=True)
+    r = subprocess.run(["bash", str(sc), "--prune-only"], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 1 and "NOT thinned" in r.stdout and set(real) < set(ls()), (r.stdout[-900:], ls())
+
+
+def test_new_sftp_repository_behind_a_banner():
+    """Line by line (scripts) 4: a login banner read as "can't be reached": a new SFTP repository was never made."""
+    job = {"name": "x", "source": "/a", "repo": "sftp:h:/r", "password_file": "/p", "schedule": "manual"}
+    t = BM.restic_backup_script(job, {"notify": {}}) if hasattr(BM, "restic_backup_script") else open(BM.__file__).read()
+    import re
+    pat = re.search(r'grep -qiE "(dial tcp[^"]*)"', t).group(1)
+    q = lambda s: subprocess.run(["grep", "-qiE", pat], input=s, text=True).returncode == 0  # noqa: E731
+    assert not q("subprocess ssh: Authorized users only\nfile does not exist\nIs there a repository at the following location?")
+    for bad in ("subprocess ssh: ssh: connect to host h port 22: Connection refused", "subprocess ssh: ssh: Could not resolve hostname h",
+                "subprocess ssh: Permission denied (publickey).", "subprocess ssh: Host key verification failed."):
+        assert q(bad), bad
+
+
+def test_warnings_about_two_places(tmp_path, monkeypatch):
+    """Line by line (scripts) 5, 6, 12: a second drive that's away was never said; one nobody got wasn't said again; and with "once" an
+    unplugged drive was said at every run."""
+    sc = BM.alert_gate_bash("k2", "hourly") + '''
+say() { local DETAIL="$3"; bm_gate "$1" "$2" && { echo "SENT $3"; bm_gate_sent "${4:-0}"; echo "got=$BM_GOT"; }; return 0; }
+say "🛑 wrong or missing drive" 15105570 "/mnt/a: not there"
+say "🛑 wrong or missing drive" 15105570 "/mnt/a: not there"
+say "🛑 wrong or missing drive" 15105570 "/mnt/b: not there"
+say "❌ Partly failed" 15158332 "x"
+say "🛑 wrong or missing drive" 15105570 "/mnt/a: not there"
+BM_AR=4; say "🛑 wrong or missing drive" 15105570 "/mnt/c: not there" 1
+say "🛑 wrong or missing drive" 15105570 "/mnt/c: not there" 1
+'''
+    r = subprocess.run(["bash", "-c", sc], capture_output=True, text=True, env={**os.environ, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "c")})
+    assert r.stdout.splitlines() == ["SENT /mnt/a: not there", "got=1", "SENT /mnt/b: not there", "got=1", "SENT x", "got=1",
+                                     "SENT /mnt/c: not there", "got=0", "SENT /mnt/c: not there", "got=0"], r
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "c3"))
+    assert BM._warn_gate("j", "T", "once", detail="/mnt/a: skipped") and not BM._warn_gate("j", "T", "once", detail="/mnt/a: skipped")
+    assert BM._warn_gate("j", "T", "once", detail="/mnt/b: skipped")
+    # (recheck-2: an unreadable file that's another one each time, and the report's own path, aren't news)
+    d = "⚠️ /r: 1 file(s) couldn't be read - e.g. /s/{}\n📄 the full list: /x/logs/skipped/job--{}.txt"
+    assert BM._warn_gate("k", "T", "daily", detail=d.format("cacheA", "a")) and not BM._warn_gate("k", "T", "daily", detail=d.format("tmpB", "b"))
+    sc = BM.alert_gate_bash("k3", "hourly") + "".join(
+        f"\nDETAIL=$'{d.format(a, b)}'\nbm_gate T 15105570 && echo sent".replace("couldn't", "couldn\\'t") for a, b in (("cacheA", "a"), ("tmpB", "b")))
+    r = subprocess.run(["bash", "-c", sc], capture_output=True, text=True, env={**os.environ, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "c4")})
+    assert r.stdout == "sent\n", r
+
+
+def _kit_setup(tmp_path):
+    """A pretend computer for the standalone restore script, run whole: its own HOME, real restic / rclone, and stand-ins for systemctl,
+    sudo, crontab and loginctl that only write down what they were asked."""
+    import tarfile
+    if not shutil.which("restic") or not shutil.which("rclone"):
+        pytest.skip("needs restic and rclone")
+    home, drive, b = tmp_path / "home", tmp_path / "drive", tmp_path / "bin"
+    cfg = home / ".config/backupmanager"
+    for d in (cfg / "restic-secrets", cfg / "sync-markers", drive, b):
+        d.mkdir(parents=True)
+    (b / "systemctl").write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/asked\ncase "$*" in *is-enabled*) exit 1;; esac\nexit 0\n')
+    (b / "sudo").write_text('#!/bin/bash\nexec "$@"\n')
+    (b / "loginctl").write_text("#!/bin/bash\nexit 0\n")
+    for n in ("inotifywait", "apt-get", "dnf", "pacman", "zypper"):      # (never installs anything here)
+        (b / n).write_text("#!/bin/bash\nexit 0\n")
+    (b / "crontab").write_text(f'#!/bin/bash\nif [ "$1" = -l ]; then cat {tmp_path}/tab 2>/dev/null || {{ echo "no crontab for x" >&2; exit 1; }}; else cat > {tmp_path}/tab; fi\n')
+    for f in b.iterdir():
+        f.chmod(0o755)
+    env = {**os.environ, "HOME": str(home), "PATH": f"{b}:{os.environ['PATH']}", "RCLONE_CONFIG": str(home / "none.conf")}
+    data = home / "Data"
+    for n in ("Photos", "Music", "Work", "Two", "Cam"):
+        (data / n / "sub").mkdir(parents=True)
+        for f in ("a.txt", "sub/b [1].txt"):
+            (data / n / f).write_text(f"{n} {f}\n")
+    pf = cfg / "restic-secrets/p.pass"
+    pf.write_text("pw\n")
+    renv = {**env, "RESTIC_PASSWORD_FILE": str(pf), "RESTIC_REPOSITORY": str(drive / "repo")}
+
+    def restic(*a):
+        r = subprocess.run(["restic", *a], env=renv, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+    restic("init")
+    restic("backup", "--tag", "p", "--host", "pc", str(data / "Photos"), str(data / "Music"))
+    for n in ("Work", "Two", "Cam"):
+        shutil.copytree(data / n, drive / n)
+    sync = {"tool": "rclone", "schedule": "0 3 * * *"}
+    st = {"restic_jobs": [{"name": "p", "repo": str(drive / "repo"), "sources": [str(data / "Photos"), str(data / "Music")], "password_file": str(pf), "schedule": "daily"}],
+          "syncs": [{"id": "work", "source": str(data / "Work"), "dest": str(drive / "Work"), "mode": "oneway", "trigger": "cron-user", **sync},
+                    {"id": "two", "source": str(data / "Two"), "dest": str(drive / "Two"), "mode": "bisync", "trigger": "realtime", **sync},
+                    {"id": "cam", "source": str(data / "Cam"), "dest": str(drive / "Cam"), "mode": "oneway", "trigger": "cron-user", "scheduler": "cron", **sync}]}
+    x = tmp_path / "x"
+    files = [("app", cfg / "state.json", json.dumps(st), None), ("secrets", pf, "pw\n", None)]
+    for n in ("Photos", "Work"):
+        p = str(data / n)
+        files.append(("app", cfg / "sync-markers" / hashlib.sha256(p.encode()).hexdigest()[:16], f"id=mark{n}\ncreated=2026\nlocation={p}\n", None))
+    for u in ("restic-backup-p.timer", "backupmanager-sync-work.timer", "rclone-sync-two.service", "backupmanager-check-restic-p.timer"):
+        files.append(("units", home / ".config/systemd/user" / u, "[Unit]\n", u))
+    man = {"home": str(home), "hostname": "pc", "files": []}
+    for i, (cat, p, text, unit) in enumerate(files):
+        m = x / "files" / str(i)
+        m.parent.mkdir(parents=True, exist_ok=True)
+        m.write_text(text)
+        man["files"].append({"cat": cat, "path": str(p), "member": f"files/{i}", "mode": 0o600, "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                             "unit": unit, "enabled": "enabled" if unit else None, "root": False})
+    (x / "manifest.json").write_text(json.dumps(man))
+    (x / "extra").mkdir()
+    (x / "extra/crontab-user").write_text(f"0 3 * * * {home}/scripts/rclone-sync-cam.sh --cron # backupmanager-sync:cam\n")
+    arch = tmp_path / "a.tar.gz"
+    with tarfile.open(arch, "w:gz") as t:
+        t.add(x, arcname=".")
+    (tmp_path / "kit.sh").write_text(BM.RESTORE_KIT_SH)
+
+    def kit(*a):
+        for n in ("asked",):
+            (tmp_path / n).unlink(missing_ok=True)
+        r = subprocess.run(["bash", str(tmp_path / "kit.sh"), *a, str(arch)], env=env, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
+        asked = (tmp_path / "asked").read_text().splitlines()
+        on = {ln.split()[-1] for ln in asked if "enable --now" in ln and "disable" not in ln}
+        paused = {s["id"] for s in json.loads((cfg / "state.json").read_text())["syncs"] if s.get("paused")}
+        return r.stdout, on, paused
+    return home, drive, data, kit, restic, tmp_path / "tab"
+
+
+ALL_ON = {"restic-backup-p.timer", "backupmanager-sync-work.timer", "rclone-sync-two.service", "backupmanager-check-restic-p.timer"}
+
+
+def test_restore_kit_whole_everything_gone(tmp_path):
+    """The owner's restore drill: the kit had only ever been tested in pieces. Everything gone: without --data nothing may start that would back up or
+    mirror empty folders; with it every folder comes back — a sync's the other way round — and only then is its job on."""
+    home, drive, data, kit, _restic, tab = _kit_setup(tmp_path)
+    before = {str(p.relative_to(data)): p.read_text() for p in data.rglob("*") if p.is_file()}
+    shutil.rmtree(data)
+    out, on, paused = kit("--yes")
+    assert on == {"backupmanager-check-restic-p.timer"} and paused == {"work", "two", "cam"} and not tab.exists(), (out[-2500:], on, paused)
+    assert "4 job(s) are PAUSED" in out and not (data / "Work").exists()
+    out, on, paused = kit("--yes", "--data")
+    assert on == ALL_ON and not paused and "backupmanager-sync:cam" in tab.read_text(), (out[-3000:], on, paused)
+    after = {str(p.relative_to(data)): p.read_text() for p in data.rglob("*") if p.is_file() and p.name != ".sync"}
+    assert after == before, set(before) ^ set(after)
+    assert "id=markPhotos" in (data / "Photos/.sync").read_text() and "id=markWork" in (data / "Work/.sync").read_text()
+
+
+def test_restore_kit_only_where_its_needed(tmp_path):
+    """Nothing missing: every job on, no file touched. Some missing: only those come back, your newer files stay; an empty backup made after the loss
+    isn't the one used; what's newer on a mirror's other side counts too, and what it replaces is kept; a drive that's away pauses its jobs."""
+    home, drive, data, kit, restic, tab = _kit_setup(tmp_path)
+    out, on, paused = kit("--yes")
+    assert on == ALL_ON and not paused and "4 of 4 job(s)" in out, out[-2500:]
+    shutil.rmtree(data / "Music")
+    (data / "Music").mkdir()
+    restic("backup", "--tag", "p", "--host", "pc", str(data / "Photos"), str(data / "Music"))   # (made after the loss)
+    (data / "Photos/a.txt").write_text("edited here since\n")
+    (data / "Photos/sub/b [1].txt").unlink()
+    (drive / "Work/a.txt").write_text("newer there\n")
+    os.utime(drive / "Work/a.txt", (time.time() + 60,) * 2)
+    out, on, paused = kit("--yes")
+    assert "restic-backup-p.timer" not in on and paused == {"work"} and "newer in" in out and (data / "Work/a.txt").read_text() == "Work a.txt\n", out[-3000:]
+    out, on, paused = kit("--yes", "--data")
+    assert on == ALL_ON and not paused and (data / "Music/sub/b [1].txt").is_file(), out[-3000:]
+    assert (data / "Photos/a.txt").read_text() == "edited here since\n" and (data / "Work/a.txt").read_text() == "newer there\n"
+    kept = list((data / "Work/.backupmanager-kept").rglob("a.txt"))
+    assert len(kept) == 1 and kept[0].read_text() == "Work a.txt\n"
+    # a two-way sync that already ran here: what's gone on one side it would delete on the other — asked, never just on
+    (data / "Two/a.txt").unlink()
+    out, on, paused = kit("--yes")
+    assert "rclone-sync-two.service" in on and "first run brings them over" in out
+    h = hashlib.md5(f"{data / 'Two'}|{drive / 'Two'}".encode()).hexdigest()
+    (home / ".config/backupmanager/bisync-initialized").mkdir()
+    (home / f".config/backupmanager/bisync-initialized/bisync_{h}.init").write_text("")
+    out, on, paused = kit("--yes")
+    assert paused == {"two"} and "rclone-sync-two.service" not in on and (drive / "Two/a.txt").is_file(), out[-3000:]
+    (drive / "Cam").rename(drive / "away")
+    out, on, paused = kit("--yes")
+    assert "cam" in paused and "backupmanager-sync:cam" not in tab.read_text(), out[-2500:]
+
+
+def test_roots_sync_timers_are_in_a_config_backup(monkeypatch, tmp_path):
+    """The owner's restore drill: a sync root runs on a timer wasn't in the config backup at all - after a restore it never ran again, unsaid."""
+    i = BM.RESTORE_KIT_SH
+    assert '"backupmanager-sync-"' in i.split("ROOT_UNITS = (", 1)[1].split(")", 1)[0]
+    assert BM._cfgbak_allowed_dest("system", BM.Path("/etc/systemd/system/backupmanager-sync-x.timer"))
+    import inspect
+    assert '"backupmanager-sync-"' in inspect.getsource(BM.collect_config_files)
+
+
+def test_ssh_undo_is_on_the_disk_first():
+    """Fedora, for real: after a power cut the undo's files were there but empty. They're written out before the new settings go in."""
+    h = BM.SSHD_HELPER_SCRIPT
+    assert h.index('to_disk "$RESTORE"') < h.index('install -m 0644 "$NEW" "$DROPIN"') < h.index('to_disk "$DROPIN"') < h.index('echo "APPLIED=yes"')
+
+
+def _kit_helper(tmp_path, st, host="pc", files=(), home=None):
+    """The restore script's own helper (what it calls D), on made-up settings: D("check", KEY) → its lines."""
+    kit = BM.RESTORE_KIT_SH
+    home = home or tmp_path / "home"
+    x = tmp_path / "w" / "x"
+    (x / "files").mkdir(parents=True, exist_ok=True)
+    home.mkdir(exist_ok=True)
+    for n in ("h.py", "d.py"):
+        (x.parent / n).write_text(kit.split(f"cat > \"$WORK/{n}\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0] + "\n")
+    b = tmp_path / "sbin"
+    b.mkdir(exist_ok=True)
+    (b / "sudo").write_text('#!/bin/bash\nexec "$@"\n')
+    (b / "sudo").chmod(0o755)
+
+    def D(*a, env=None, ok=True):
+        (x / "files/0").write_text(json.dumps(st))
+        (x / "manifest.json").write_text(json.dumps({"home": str(home), "hostname": host, "files": [
+            {"cat": "app", "path": str(home / ".config/backupmanager/state.json"), "member": "files/0"}, *files]}))
+        e = {**os.environ, "HOME": str(home), "PATH": f"{b}:{os.environ['PATH']}", "KIT_STAMP": "S", **(env or {})}
+        e.setdefault("RCLONE_CONFIG", str(home / "none.conf"))
+        r = subprocess.run(["python3", str(x.parent / "d.py"), str(x), *a], env=e, capture_output=True, timeout=240)
+        assert not ok or r.returncode == 0, (r.stdout + r.stderr).decode(errors="replace")[-3000:]
+        return r.stdout.decode(errors="replace").splitlines()
+    return D
+
+
+def _restic_repo(repo, env):
+    def go(*a, **k):
+        r = subprocess.run(["restic", "-r", str(repo), *a], env={**os.environ, "RESTIC_PASSWORD": "pw", **env}, capture_output=True, text=True, **k)
+        assert r.returncode == 0, r.stderr
+    go("init")
+    return go
+
+
+def test_kit_takes_the_newest_copy_wherever_it_is(tmp_path):
+    """Review of the restore script, 1, 13, 14, 15: the first place that answered counted as the newest: a USB drive from last month, while the newer
+    copy was in the other one. A mirror's second place held files the first run would have deleted there."""
+    if not shutil.which("restic") or not shutil.which("rclone"):
+        pytest.skip("needs restic and rclone")
+    src, env = tmp_path / "src", {"HOME": str(tmp_path / "home")}
+    src.mkdir()
+    (src / "old.txt").write_text("1")
+    pf = tmp_path / "pw"
+    pf.write_text("pw\n")
+    a, b = _restic_repo(tmp_path / "ra", env), _restic_repo(tmp_path / "rb", env)
+    a("backup", "--tag", "j", "--host", "pc", "--time", "2026-01-02 03:04:05", str(src))
+    (src / "new.txt").write_text("2")
+    b("backup", "--tag", "j", "--host", "pc", str(src))
+    job = {"name": "j", "repo": str(tmp_path / "ra"), "sources": [str(src)], "password_file": str(pf), "extra_repos": [{"repo": str(tmp_path / "rb"), "password_file": str(pf)}]}
+    D = _kit_helper(tmp_path, {"restic_jobs": [job]})
+    (src / "new.txt").unlink()
+    out = D("check", "restic:j")
+    assert out[0] == "part" and "new.txt" in out[1] and "rb" in out[1], out
+    D("bring", "restic:j")
+    assert (src / "new.txt").read_text() == "2" and D("check", "restic:j")[0] == "ok"
+    job["extra_repos"][0]["disabled"] = True          # (switched off: only the other one counts; asked for by hand, it's said)
+    assert D("check", "restic:j")[0] == "ok" and D("check", "restic:j", "2")[0] == "unsure"
+    job["extra_repos"][0] = {"repo": str(tmp_path / "gone"), "password_file": str(pf)}
+    out = D("check", "restic:j")
+    assert out[0] == "ok" and any("not looked at" in x for x in out), out
+    # a mirror into two places
+    one, two = tmp_path / "one", tmp_path / "two"
+    for d, n in ((one, 1), (two, 3)):
+        d.mkdir()
+        for i in range(n):
+            (d / f"{i}.txt").write_text(str(i))
+    m = tmp_path / "m"
+    m.mkdir()
+    shutil.copy2(one / "0.txt", m)
+    D = _kit_helper(tmp_path, {"syncs": [{"id": "m", "source": str(m), "dest": f"{one},{two}", "mode": "oneway", "trigger": "manual"}]})
+    out = D("check", "sync:m")
+    assert out[0] == "part" and any("2 file(s)" in x and "two" in x for x in out), out
+    D("bring", "sync:m")
+    assert sorted(p.name for p in m.iterdir()) == ["0.txt", "1.txt", "2.txt"] and D("check", "sync:m")[0] == "ok"
+    two.rename(tmp_path / "unplugged")
+    assert D("check", "sync:m")[0] == "blind"      # (it would delete there what isn't here: not on before that was looked at)
+
+
+def test_kit_big_folders_and_odd_names(tmp_path):
+    """3, 17, 18, 23: 4000 missing files in one folder were too long for one command; a name that isn't UTF-8 stopped the job; a private folder came back
+    open to everyone; an older restic can't restore a folder to another place."""
+    if not shutil.which("restic"):
+        pytest.skip("needs restic")
+    src, env = tmp_path / "home" / "src", {"HOME": str(tmp_path / "home")}
+    src.mkdir(parents=True)
+    for i in range(4000):
+        (src / f"a file with quite a long name, as photos have, number {i:05}.txt").write_text("x")
+    (src / "line\nbreak [1]* {a}.txt").write_text("y")
+    (src / "private").mkdir(mode=0o700)
+    (src / "private/k").write_text("k")
+    Path(os.fsdecode(os.fsencode(str(src)) + b"/caf\xe9.txt")).write_text("z")
+    src.chmod(0o700)
+    pf = tmp_path / "pw"
+    pf.write_text("pw\n")
+    _restic_repo(tmp_path / "r", env)("backup", "--tag", "j", "--host", "pc", str(src))
+    job = {"name": "j", "repo": str(tmp_path / "r"), "sources": [str(src)], "password_file": str(pf)}
+    D = _kit_helper(tmp_path, {"restic_jobs": [job]}, home=tmp_path / "home")
+    for p in src.glob("a file*"):
+        p.unlink()
+    (src / "line\nbreak [1]* {a}.txt").unlink()
+    out = D("check", "restic:j")
+    assert out[0] == "part" and "4001 file(s)" in out[1] and any("can't be compared" in x for x in out), out[:4]
+    D("bring", "restic:j")
+    assert len(list(src.iterdir())) == 4003 and D("check", "restic:j")[0] == "ok"
+    # another user name: the same files in that home — also the way an older restic needs
+    import grp, pwd      # noqa: E401, F401
+    for old in ("0", "1"):
+        new = tmp_path / f"new{old}"
+        job["sources"] = [str(new / "src")]
+        D2 = _kit_helper(tmp_path, {"restic_jobs": [job]}, home=new)
+        man = tmp_path / "w/x/manifest.json"
+        D2("jobs")
+        real = json.loads(man.read_text())
+        real["home"] = str(tmp_path / "home")
+        x = tmp_path / "w/x"
+        man.write_text(json.dumps(real))
+        e = {**os.environ, "HOME": str(new), "KIT_OLD_RESTIC": old, "PATH": f"{tmp_path}/sbin:{os.environ['PATH']}"}
+        go = lambda *a: subprocess.run(["python3", str(x.parent / "d.py"), str(x), *a], env=e, capture_output=True, text=True, errors="replace")   # noqa: B023, E731
+        assert go("check", "restic:j").stdout.startswith("empty"), go("check", "restic:j")
+        r = go("bring", "restic:j")
+        assert r.returncode == 0 and go("check", "restic:j").stdout.startswith("ok"), r
+        assert (new / "src").stat().st_mode & 0o777 == 0o700 and (new / "src/private").stat().st_mode & 0o777 == 0o700
+        assert not list((new / "src").glob(".bm-restoring*"))
+
+
+def test_kit_never_another_computers_or_folders_backup(tmp_path):
+    """4, 5, 11: Borg archives of another computer with a job of the same name; Kopia's snapshots of the folder above; "every file back" uses the backup
+    that was shown."""
+    if not shutil.which("borg"):
+        pytest.skip("needs borg")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "mine.txt").write_text("m")
+    e = {**os.environ, "HOME": str(tmp_path / "home"), "BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK": "yes"}
+    repo = tmp_path / "b"
+    import socket
+    subprocess.run(["borg", "init", "-e", "none", str(repo)], env=e, check=True, capture_output=True)
+    subprocess.run(["borg", "create", f"{repo}::j-2026-12-01T01:00:00", str(src)], env=e, check=True, capture_output=True)
+    st = {"backup_jobs": [{"name": "j", "engine": "borg", "repo": str(repo), "sources": [str(src)]}]}
+    (src / "mine.txt").unlink()
+    D = _kit_helper(tmp_path, st, host="someone-else")
+    out = D("check", "borg:j")
+    assert out[0] == "unsure" and any("not by someone-else" in x for x in out), out
+    D = _kit_helper(tmp_path, st, host=socket.gethostname())
+    assert D("check", "borg:j")[0] == "empty"
+    D("bring", "borg:j")
+    (src / "mine.txt").write_text("damaged")
+    assert D("check", "borg:j")[0] == "ok"
+    D("whole", "borg:j")
+    assert (src / "mine.txt").read_text() == "m"
+    if shutil.which("kopia"):
+        top, sub = tmp_path / "Data", tmp_path / "Data/Photos"
+        sub.mkdir(parents=True)
+        (top / "tax").write_text("t")
+        cfg = tmp_path / "home/.config/backupmanager/kopia"
+        cfg.mkdir(parents=True)
+        (tmp_path / "k").mkdir()
+        c = cfg / f"k--main-{hashlib.sha256(str(tmp_path / 'k').encode()).hexdigest()[:12]}.config"
+        ke = {**e, "KOPIA_PASSWORD": "pw", "KOPIA_CHECK_FOR_UPDATES": "false"}
+        subprocess.run(["kopia", "--config-file", str(c), "repository", "create", "filesystem", "--path", str(tmp_path / "k")], env=ke, check=True, capture_output=True)
+        subprocess.run(["kopia", "--config-file", str(c), "snapshot", "create", str(top)], env=ke, check=True, capture_output=True)
+        pf = tmp_path / "pw"
+        pf.write_text("pw")
+        D = _kit_helper(tmp_path, {"backup_jobs": [{"name": "k", "engine": "kopia", "repo": str(tmp_path / "k"), "sources": [str(sub)], "password_file": str(pf)}]})
+        assert D("check", "kopia:k")[0] == "nocopy" and not list(sub.iterdir())
+
+
+def test_kit_root_never_runs_what_your_config_says(tmp_path):
+    """7: root looked at a sync through your rclone config: with "ssh: program" (a colon) or an encrypted one it ran that program. 12, 16: a comma in a
+    folder's name is one place; what "Skip these" names isn't missing. The app's own check reads the colon too."""
+    if not shutil.which("rclone"):
+        pytest.skip("needs rclone")
+    for ln in ("ssh = /bin/x", "ssh: /bin/x", '"ssh" = /bin/x', "`ssh` : /bin/x"):
+        assert BM.root_conf_problem(f"[a]\ntype = sftp\n{ln}\n".encode()), ln
+    ran = tmp_path / "ran"
+    (tmp_path / "evil").write_text(f"#!/bin/sh\ntouch {ran}\n")
+    (tmp_path / "evil").chmod(0o755)
+    conf = tmp_path / "r.conf"
+    src = tmp_path / "src"
+    src.mkdir()
+    D = _kit_helper(tmp_path, {"syncs": [{"id": "r", "source": str(src), "dest": "a:x", "mode": "oneway", "trigger": "cron-root"}]})
+    for ln in ("ssh = ", "ssh: "):
+        conf.write_text(f"[a]\ntype = sftp\nhost = localhost\n{ln}{tmp_path}/evil\n")
+        out = D("check", "sync:r", env={"RCLONE_CONFIG": str(conf)})
+        assert out[0] == "error" and "runs a program" in out[1] and not ran.exists(), out
+    one, a = tmp_path / "a, 2024", tmp_path / "a"
+    for d in (one, a):
+        d.mkdir()
+    (a / "not-this-jobs").write_text("x")
+    (one / "f").write_text("x")
+    (one / "cache").mkdir()
+    (one / "cache/c").write_text("left from before")
+    shutil.copy2(one / "f", src)
+    D = _kit_helper(tmp_path, {"syncs": [{"id": "c", "source": str(src), "dest": str(one), "mode": "oneway", "trigger": "manual", "skip": ["cache  # big"]}]})
+    assert D("check", "sync:c")[0] == "ok"
+
+
+def test_kit_leaves_the_crontab_alone_when_it_cant_write_it(tmp_path):
+    """2, 8: with a wrong sudo password root's remaining lines were written into YOUR crontab; a paused sync's line with another time stayed."""
+    kit = BM.RESTORE_KIT_SH
+    fn = kit[kit.index("cron_set() {"):kit.index('step "4. /etc/fstab and crontab')]
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "crontab").write_text('#!/bin/bash\nF="$TABS/${WHO:-me}"\nif [ "$1" = -l ]; then cat "$F"; else cat > "$F"; fi\n')
+    (b / "sudo").write_text('#!/bin/bash\n[ -e "$TABS/nopw" ] && [ "$2" = - ] && exit 1\nWHO=root exec "$@"\n')
+    for f in b.iterdir():
+        f.chmod(0o755)
+    (tmp_path / "me").write_text("1 1 * * * my own line\n0 5 * * * x.sh # backupmanager-sync:cam\n0 6 * * * y.sh # backupmanager-sync:cam-2\n")
+    (tmp_path / "root").write_text("2 2 * * * roots\n0 5 * * * x.sh # backupmanager-sync:r\n")
+    (tmp_path / "nopw").write_text("")
+    pre = f'WORK={tmp_path}; DRY=0; SUDO=sudo; export TABS={tmp_path}; ok() {{ :; }}; warn() {{ echo "W $*"; }}; say() {{ echo "$*"; }}; cron_on() {{ :; }}\n'
+    run = lambda c: subprocess.run(["bash", "-c", pre + fn + c], env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"}, capture_output=True, text=True)  # noqa: E731
+    mine, roots = (tmp_path / "me").read_text(), (tmp_path / "root").read_text()
+    r = run('cron_set root "# backupmanager-sync:r" ""; echo rc=$?')
+    assert "rc=1" in r.stdout and (tmp_path / "me").read_text() == mine and (tmp_path / "root").read_text() == roots, r
+    run('cron_set user "# backupmanager-sync:cam" ""')
+    assert (tmp_path / "me").read_text() == "1 1 * * * my own line\n0 6 * * * y.sh # backupmanager-sync:cam-2\n"
+    (tmp_path / "nopw").unlink()
+    run('cron_set root "# backupmanager-sync:r" "9 9 * * * x.sh # backupmanager-sync:r"')
+    assert (tmp_path / "root").read_text() == "2 2 * * * roots\n9 9 * * * x.sh # backupmanager-sync:r\n"

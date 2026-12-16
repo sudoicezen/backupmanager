@@ -1,4 +1,4 @@
-class SyncJobModal(ModalScreen[dict | None]):
+class SyncJobModal(EscModal):   # → dict | None
     """Add / edit a sync job: pick local or an rclone remote for each side, then type the path in it."""
 
     TRIGGER_HINTS = {
@@ -49,6 +49,7 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def _side(self, key: str, title: str, loc: str) -> ComposeResult:
         kind, path = self._split(loc)
+        self.__dict__.setdefault("_kind_was", {})[key] = kind
         yield Label(f"[bold]{title}[/bold]")
         with Horizontal(classes="form-row"):
             yield Select(self._kind_options(kind), value=kind, allow_blank=False, id=f"s-{key}-kind",
@@ -86,8 +87,8 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield from self._side("dst", "Path 2 — to (destination)", dests[0] if dests else "")
             yield Label("Also send Path 1 to (optional, one-way/copy only — full locations, comma-separated):")
             # (separated by commas — or by ; when one of them has a comma in its name)
-            yield Input(value="; ".join(dests[1:]) + ";" if any("," in d for d in dests[1:]) else ", ".join(dests[1:]),
-                        id="s-extra",
+            self._extra_text = "; ".join(dests[1:]) + ";" if any("," in d for d in dests[1:]) else ", ".join(dests[1:])
+            yield Input(value=self._extra_text, id="s-extra",
                         placeholder="e.g. /mnt/usb/photos, me@nas:/backup/photos" if self.tool == "rsync"
                         else "e.g. gdrive:Backups/Photos, /mnt/usb/photos")
             yield Label("[bold]Skip these[/bold] — one per line: a name (node_modules), a path from the top of Path 1 "
@@ -160,7 +161,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Checkbox("Also send to email / ntfy / other services", value=af[1]["value"], id="s-alert-extras")
             yield Label(af[2]["label"])
             yield Select(af[2]["options"], value=af[2]["value"], allow_blank=False, id="s-alert-repeat")
-            yield Label("The ones set up on the Notifications page (not for 'as root' cron jobs).", classes="check-hint")
+            yield Label("The ones set up on the Notifications page.", classes="check-hint")
             yield Checkbox("Create the .sync safety markers now", value=True, id="s-marker")
             yield Label("Puts a .sync file in Path 1 and Path 2. A job only runs when BOTH sides have one — "
                         "this protects against syncing an unmounted drive or the wrong folder.", classes="check-hint")
@@ -203,7 +204,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             return os.path.expanduser(raw) if raw else ""
         if is_rclone_remote(raw):  # a full remote:path was pasted in
             return raw
-        return join_location(kind, raw.strip("/"))
+        return kind + remote_path(raw)
 
     def _app_state(self) -> dict:
         return getattr(self.app, "state", None) or {}
@@ -274,7 +275,11 @@ class SyncJobModal(ModalScreen[dict | None]):
         if sid in ("s-src-kind", "s-dst-kind"):
             key = sid.split("-")[1]
             inp = self.query_one(f"#s-{key}-path", Input)
-            if self._kind(key) != LOCAL_SOURCE and inp.value.startswith(("/", "~")):
+            # (only when YOU change it from this computer to a remote: the list also reports its first value as the form opens, and a
+            # server's /srv/photos was wiped then — saving would have synced with the whole remote)
+            kind, was = self._kind(key), self._kind_was.get(key)
+            self._kind_was[key] = kind
+            if was == LOCAL_SOURCE and kind != was and inp.value.startswith(("/", "~")):
                 inp.value = ""
             self._update_side_hint(key)
             self._update_trigger_ui()
@@ -414,6 +419,8 @@ class SyncJobModal(ModalScreen[dict | None]):
                 return
         ev = self.query_one("#s-extra", Input).value
         extra = [x.strip() for x in ev.split(";" if ";" in ev else ",") if x.strip()]
+        if self.existing and ev == self._extra_text:      # (not touched: as it is, also with a ; or , in a folder's name)
+            extra = list(sync_dests(self.existing))[1:]
         extra = [x if is_remote_location(x) else os.path.expanduser(x) for x in extra]
         if any(not is_remote_location(x) and not os.path.isabs(x) for x in extra):
             self.app.notify("Extra destinations must be full paths (/…), remote:path or user@host:/path.", severity="error")
@@ -509,7 +516,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "alert": str(self.query_one("#s-alert", Select).value),
             "alert_extras": self.query_one("#s-alert-extras", Checkbox).value,
             "alert_repeat": str(self.query_one("#s-alert-repeat", Select).value),
-            "source": src.rstrip("/") if src != "/" else src,
+            "source": src if src == "/" or src.endswith(":/") else src.rstrip("/"),      # (nas:/ is the server's top, nas: your home there)
             # (the list is what counts — '~/Photos, 2024' is one place; "dest" is the same joined, for showing)
             "dests": [dst] + extra,
             "dest": ",".join([dst] + extra),
@@ -579,7 +586,7 @@ def protect_override_split(existing: dict | None, risky_locs: list[str]) -> tupl
     return sorted(set(risky_locs) & approved), [x for x in risky_locs if x not in approved]
 
 
-class NetworkScanModal(ModalScreen[dict | None]):
+class NetworkScanModal(EscModal):   # → dict | None
     """Find SSH servers on the local network, or type a host; returns {"target", "port"}."""
 
     def __init__(self) -> None:
@@ -795,7 +802,7 @@ class NetworkScanModal(ModalScreen[dict | None]):
                           "count": len(targets)})
 
 
-class CopyModal(ModalScreen[dict | None]):
+class CopyModal(EscModal):   # → dict | None
     """Pick a source and a destination (local disk or any remote), each typed or browsed."""
 
     def __init__(self, remotes: list[dict], src: dict | None = None, dst: dict | None = None):
@@ -820,6 +827,7 @@ class CopyModal(ModalScreen[dict | None]):
                 cur = self.init[side]
                 kind = cur["kind"] if cur["kind"] in values else (LOCAL_SOURCE if side == "src" else
                                                                      (values[1] if len(values) > 1 else LOCAL_SOURCE))
+                self.__dict__.setdefault("_kind_was", {})[side] = kind
                 with Horizontal(classes="ns-row"):
                     yield Label(title, classes="ns-label")
                     yield Select(opts, value=kind, allow_blank=False, id=f"cp-{side}-kind")
@@ -874,10 +882,13 @@ class CopyModal(ModalScreen[dict | None]):
         kind = str(event.value)
         path_input = self.query_one(f"#cp-{side}-path", Input)
         path_input.placeholder = self._placeholder(kind)
-        if kind == LOCAL_SOURCE:
+        was, self._kind_was[side] = self._kind_was.get(side), kind
+        if kind == was:      # (its first value, reported as the form opens: what's typed stays)
+            pass
+        elif kind == LOCAL_SOURCE:
             if not path_input.value.startswith(("/", "~")):
                 path_input.value = str(HOME)
-        elif path_input.value.startswith(("/", "~")):
+        elif was == LOCAL_SOURCE and path_input.value.startswith(("/", "~")):
             path_input.value = ""
         self._update_preview()
 
@@ -911,10 +922,6 @@ class CopyModal(ModalScreen[dict | None]):
                 self.app.notify("From and To are the same place.", severity="error")
                 return
             save = self.query_one("#cp-save", Checkbox).value
-            if save and is_rclone_remote(src):
-                self.app.notify("Real-time mappings need a local source (changes are watched on this computer).",
-                                severity="error", timeout=8)
-                return
             if not is_rclone_remote(src) and not Path(src).exists():
                 self.app.notify(f"{src} doesn't exist.", severity="error")
                 return
@@ -944,8 +951,10 @@ class FolderBrowserModal(ModalScreen):
         self.dismiss(None)
 
     def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan",
-                 files: bool = False, browse_only: bool = False, show_files: bool = False, multi: bool = False):
-        """files: also list files, and picking returns a file (Enter on a folder opens it).
+                 files: bool = False, browse_only: bool = False, show_files: bool = False, multi: bool = False,
+                 rooted: bool = True):
+        """rooted: on a remote, a folder starting with / is the server's own /srv/…, not one in your home folder there (False:
+        where the place is always kept without it, like a config backup's). files: also list files, and picking returns a file (Enter on a folder opens it).
         browse_only: just look around (files and folders, with sizes) — nothing is picked.
         show_files: picks a folder, but lists the files in it too (dimmed, with sizes) — so you see what's there.
         multi: tick several folders (Space), even in different places — returns a list of them."""
@@ -957,22 +966,27 @@ class FolderBrowserModal(ModalScreen):
         self.source = source
         self.source_label = source_label
         self.local = source == LOCAL_SOURCE
-        self.current = (os.path.expanduser(start) if start else str(HOME)) if self.local else start.strip("/")
+        self.rooted = rooted
+        self.current = (os.path.expanduser(start) if start else str(HOME)) if self.local else self._far(start)
         self.folders: list[str] = []
         self.browse_only = browse_only
         self.files_mode = files or browse_only
         self.entries: list[tuple[str, bool, str]] = []    # (name, is a folder, size) in files mode
 
+    def _far(self, path: str) -> str:
+        return remote_path(path) if self.rooted else path.strip("/")
+
     def _shown(self, path: str) -> str:
         return path if self.local else source_location(self.source, path)
 
     def _child(self, name: str) -> str:
-        return os.path.join(self.current, name) if self.local else "/".join(p for p in (self.current, name) if p)
+        return os.path.join(self.current, name) if self.local else remote_child(self.current, name)
 
     def _parent_path(self) -> str:
         if self.local:
             return str(Path(self.current).parent)
-        return self.current.rpartition("/")[0]
+        up = self.current.rpartition("/")[0]
+        return up or ("/" if self.current.startswith("/") else "")
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
@@ -1014,7 +1028,7 @@ class FolderBrowserModal(ModalScreen):
 
     def _load(self, path: str) -> None:
         self.current = path
-        self.folders = []
+        self.folders, self.entries = [], []      # (while it lists, the old folder's names aren't there to pick)
         self.query_one("#fb-current", Label).update(f"Current folder: [bold]{self._shown(path)}[/bold]")
         self.query_one("#fb-status", Label).update("⏳ Listing folders…" + ("" if self.local else " (asking rclone)"))
         self.query_one("#fb-table", DataTable).clear()
@@ -1208,7 +1222,7 @@ class FolderBrowserModal(ModalScreen):
         else:
             if val.startswith(self.source):
                 val = val[len(self.source):]
-            self._load(val.strip("/"))
+            self._load(self._far(val))
         event.input.value = ""
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -1246,8 +1260,8 @@ def browse_on_remote(select_id: str):
 
         def chosen(path) -> None:
             if path is not None:
-                inp.value = path.strip("/")
-        modal.app.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip().strip("/"),
+                inp.value = path
+        modal.app.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip(),
                                                  title=f"☁️ Choose a folder on {remote.rstrip(':')}", show_files=True),
                               chosen)
     return browse
@@ -1269,8 +1283,7 @@ def browse_location(screen, inp, keep_name: bool = False) -> None:
         def chosen(path) -> None:
             if path is not None:
                 if name:                          # (a FILE box: the folder is browsed, the file name is kept)
-                    path = os.path.join(path, name) if src == LOCAL_SOURCE else "/".join(
-                        p for p in (path.strip("/"), name) if p)
+                    path = os.path.join(path, name) if src == LOCAL_SOURCE else remote_child(path, name)
                 inp.value = path if src == LOCAL_SOURCE else source_location(src, path)
         screen.app.push_screen(FolderBrowserModal(src, "This computer" if src == LOCAL_SOURCE else src, start,
                                                   title="📂 Choose a Folder", show_files=True), chosen)
@@ -1284,7 +1297,8 @@ def browse_location(screen, inp, keep_name: bool = False) -> None:
         return
     items = [("💻 This computer (a folder, a second disk, a USB drive)", lambda: on(LOCAL_SOURCE, local_start()))]
     for r in remotes:
-        start = (bare[len(r):].rsplit("/", 1)[0] if keep_name else bare[len(r):]).strip("/") if r == cur_remote else ""
+        far = remote_path(bare[len(r):]) if r == cur_remote else ""
+        start = ((far.rpartition("/")[0] or ("/" if far.startswith("/") else "")) if keep_name else far)
         items.append((f"☁️ {r.rstrip(':')}" + ("  (where it points now)" if r == cur_remote else ""),
                       lambda r=r, start=start: on(r, start)))
     if cur_remote:                       # (where it points now first)
@@ -1560,6 +1574,10 @@ class FormModal(ModalScreen[dict | None]):
         if bid != "form-ok":
             return
         values = self.collect()
+        err = password_file_problem(values["passfile"]) if isinstance(values.get("passfile"), str) else None
+        if err:
+            self.app.notify(err, severity="error", timeout=12)
+            return
         if self.validate:
             err = self.validate(values)
             if err:
@@ -1567,7 +1585,7 @@ class FormModal(ModalScreen[dict | None]):
                 return
         need = self.agree(values) if callable(self.agree) else self.agree
         if need:
-            notes = [re.sub(r"\[/?[a-z ]+\]", "", f["value"]) for f in self.fields if f["kind"] == "note"][:6]
+            notes = [bm_plain(f["value"]) for f in self.fields if f["kind"] == "note"][:6]
             body = "\n\n".join(n for n in notes if n.strip()) or self.title_text
             footer = self.agree_footer(values) if callable(self.agree_footer) else self.agree_footer
 
@@ -1590,6 +1608,11 @@ class FormModal(ModalScreen[dict | None]):
         self.call_after_refresh(self._remember_start)
 
     def _remember_start(self) -> None:
+        if self.confirm_variant == "warning" and all(f["kind"] in ("note", "text") for f in self.fields):
+            with contextlib.suppress(Exception):     # (a warning to read: Enter alone says no)
+                self.query_one("#form-cancel", Button).focus(scroll_visible=False)
+        with contextlib.suppress(Exception):         # (the button in focus scrolled a long question's first lines out of sight)
+            self.call_after_refresh(self.query_one("#modal-box-wide").scroll_home, animate=False)
         # (the first thing focused is never a tick box: Enter there would untick it instead of going on)
         if isinstance(self.focused, Checkbox):
             try:
@@ -1603,6 +1626,7 @@ class FormModal(ModalScreen[dict | None]):
             self._esc_armed = True
             self.app.notify("Press Esc again to close" + (" — this ends it." if self.esc_asks else
                                                           " without saving."), timeout=4)
+            self.set_timer(4, lambda: setattr(self, "_esc_armed", False))      # (asked again later, not only the first time)
             return
         self.dismiss(None)
 

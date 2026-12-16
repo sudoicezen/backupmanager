@@ -157,6 +157,12 @@
                        extra_msg: str = "") -> None:
         if not self._prime_sudo():
             return
+        # (a config made by hand, just not up now: it was overwritten unsaid, and the next save took its only copy)
+        for ext in ("conf", "key"):
+            if _run_quiet(["sudo", "-n", "test", "-e", str(WG_DIR / f"{t['name']}.{ext}")], timeout=15)[0] == 0:
+                self._result("🔒 WireGuard", False, f"{WG_DIR}/{t['name']}.{ext} exists already: a tunnel that isn't set up here, or "
+                             "was. Nothing was changed. Choose another name, or bring it in with 🔍 Add Existing Tunnels.")
+                return
         t["table_offset"] = max([x.get("table_offset", 0) for x in self._wg_tunnels()] + [0]) + 1
         ok, msg = apply_wg_tunnel(t, priv)
         if not ok:
@@ -235,7 +241,7 @@
                 ipaddress.ip_interface(v["address"].strip())
             except ValueError:
                 return "Address must look like 10.8.0.1/24."
-            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+            if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
                 return "Port must be 1–65535."
             if v["nat"] and not v["wan"].strip():
                 return "Enter the network interface for NAT (e.g. eth0)."
@@ -337,14 +343,18 @@
             bad = wg_iface_problem(name)
             if bad or name in names:
                 return bad or f"A tunnel named {name} exists — type another interface name."
-            conf, err = parse_wg_conf(f.read_text(errors="replace"))
-            if err:
-                return err
-            full = any("0.0.0.0/0" in p.get("allowed_ips", "") or "::/0" in p.get("allowed_ips", "")
+            # (the second value is the PRIVATE KEY, or why it can't be read: it was shown on the screen as the error, and no
+            # config could ever be imported)
+            conf, why = parse_wg_conf(f.read_text(errors="replace"))
+            if not conf:
+                return why
+            full = any(wg_sends_all(p.get("allowed_ips", "")) or "::/0" in p.get("allowed_ips", "")
                        for p in conf["peers"])
-            keep = v.get("keep_ssh") and ":" not in client
-            if client and full and (v["start"] or v["boot"]) and not keep and not v.get("agree_ssh"):
-                return (f"You're connected over SSH from {client}, and this config sends everything through the "
+            keep = full and v.get("keep_ssh") and ":" not in client
+            hit = full or any(wg_covers(p.get("allowed_ips", ""), client) for p in conf["peers"])
+            if client and hit and (v["start"] or v["boot"]) and not keep and not v.get("agree_ssh") and \
+                    not wg_covers(wg_network(conf["address"].split(",")[0].strip()), client):
+                return (f"You're connected over SSH from {client}, and this config sends that address through the "
                         "tunnel — starting it would cut you off. Keep this SSH connection direct, or tick "
                         "'I understand'.")
             return None
@@ -360,14 +370,14 @@
             except (OSError, subprocess.CalledProcessError):
                 self._show_text("Bad key", "The PrivateKey in that file isn't valid.")
                 return
-            full = any("0.0.0.0/0" in p.get("allowed_ips", "") for p in conf["peers"])
+            full = any(wg_sends_all(p.get("allowed_ips", "")) for p in conf["peers"])
             t = {"name": name, "role": "client", "address": conf["address"], "dns": conf.get("dns", ""),
                  "mtu": conf.get("mtu", ""), "public_key": pub, "peers": conf["peers"],
                  "routing": {"mode": "full" if full else "imported"}}
             for i, p in enumerate(t["peers"]):
                 p.setdefault("name", "server" if i == 0 else f"peer{i + 1}")
             note = f"Imported from {f}. You can delete that file now."
-            gw = next((p for p in t["peers"] if "0.0.0.0/0" in p.get("allowed_ips", "")), None)
+            gw = next((p for p in t["peers"] if wg_sends_all(p.get("allowed_ips", ""))), None)
             if full and gw and client and v.get("keep_ssh") and ":" not in client and not wg_via_tunnel(client, t):
                 # 'Everything' except this SSH session (and the server itself, or the packets would loop)
                 host = gw.get("endpoint", "").rsplit(":", 1)[0].strip("[]")
@@ -437,9 +447,10 @@
             return {"mode": v["mode"], "users": users, "exclude": ex}
 
         def validate(v: dict) -> str | None:
-            if client and wg_ssh_cut_off(routing_of(v), client, t) and not v.get("agree_ssh"):
-                return (f"You're connected over SSH from {client}. 'Everything' would send this session's replies "
-                        "into the tunnel and cut you off. Keep this SSH connection direct, or tick 'I understand'.")
+            if client and not v.get("agree_ssh") and \
+                    wg_ssh_cut_off({**routing_of(v), "nets": resolve_targets(v["nets"])[0] if v["mode"] == "split" else []}, client, t):
+                return (f"You're connected over SSH from {client}. This routing would cut the session off: its replies would go "
+                        "the wrong way (into the tunnel, or no longer through it). Keep this SSH connection direct, or tick 'I understand'.")
             nets, err = resolve_targets(v["nets"])
             if err:
                 return err
@@ -474,22 +485,19 @@
                 host = t["peers"][0].get("endpoint", "").rsplit(":", 1)[0].strip("[]")
                 ips, _err = resolve_targets(host)
                 routing["exclude"] = routing["exclude"] + [x for x in ips if ":" not in x]
-            old = t.get("routing") or {}
-            if old.get("users"):
-                # clear the previous per-user rules (a kill switch leaves them in place on purpose)
-                base = 10000 + (t.get("table_offset") or 0) * 50
-                table = WG_TABLE_BASE + 100 + (t.get("table_offset") or 0)
-                cmds = [f"ip {f} rule del priority {base + i} 2>/dev/null" for i in range(len(old["users"]))
-                        for f in ("-4", "-6")] + [f"ip {f} route flush table {table} 2>/dev/null" for f in ("-4", "-6")]
-                _run_quiet(["sudo", "-n", "sh", "-c", "; ".join(cmds) + "; true"], timeout=20)
+            before = json.loads(json.dumps(t))
+            wg_clear_user_rules(t)
             t["routing"] = routing
             t["dns"] = v["dns"].strip()
             if t["peers"]:
                 t["peers"][0]["allowed_ips"] = wg_allowed_ips(routing, wg_network(t["address"]))
-            ok, msg = apply_wg_tunnel(t)
+            ok, msg = wg_apply_or_restore(t, before)
             save_state(self.state)
             self.refresh_wg_page()
-            self.set_status(f"✅ Routing updated. {msg}" if ok else f"❌ {msg}")
+            if not ok:
+                self._result("🧭 Routing", False, msg)
+                return
+            self.set_status(f"✅ Routing updated. {msg}")
 
         self.push_screen(FormModal(f"🧭 Routing for {t['name']}", fields, "Apply", "success", validate), go)
 
@@ -572,12 +580,12 @@
             if via and not v.get("ok_cut"):
                 return "This SSH session runs through this tunnel — tick the box if you have another way in."
             m = v["mtu"].strip()
-            if m and (not m.isdigit() or not 1280 <= int(m) <= 9000):
+            if m and (not m.isdecimal() or not 1280 <= int(m) <= 9000):
                 return "MTU: a number from 1280 to 9000, or blank for automatic."
             if client:
                 if self._wg_endpoint_problem(v["endpoint"]):
                     return "Server address: host:port, e.g. vpn.example.com:51820."
-                if not v["keepalive"].strip().isdigit() or int(v["keepalive"]) > 3600:
+                if not v["keepalive"].strip().isdecimal() or int(v["keepalive"]) > 3600:
                     return "Keep-alive: seconds, 0 to 3600."
             return None
 
@@ -752,10 +760,16 @@
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
+            before = json.loads(json.dumps(t))
             peer, conf = self._wg_make_peer(t, v["name"].strip(), v, v["behind"].strip())
-            ok, msg = apply_wg_tunnel(t)
+            ok, msg = wg_apply_or_restore(t, before)
             save_state(self.state)
             self.refresh_wg_page()
+            if not ok:
+                if peer.get("conf_file"):
+                    Path(peer["conf_file"]).unlink(missing_ok=True)
+                self._result("➕ Add a device", False, f"{msg}\n\nThe device wasn't added.")
+                return
             text = (f"{msg}\n\nConfig for {peer['name']} (saved as {peer['conf_file']} — copy it to the device, "
                     "then delete it; it contains the device's private key):\n\n" + conf)
             if shutil.which("qrencode"):
@@ -807,7 +821,7 @@
                 # reach over the internet (a VPS) drops off the network, and stays off after a reboot
                 return ("🌍 Everything sends ALL of each host's traffic through this tunnel — its SSH replies too. "
                         "A host you reach over the internet would become unreachable (also after a reboot). "
-                        "Pick 'Only the tunnel network' or '+ LAN' for servers, or tick the 'I understand' box.")
+                        "Pick 'Only the tunnel network' for servers, or tick the 'I understand' box.")
             return wg_iface_problem(v["iface"].strip()) or self._wg_endpoint_problem(v["endpoint"])
 
         def go(v: dict | None) -> None:
@@ -859,7 +873,7 @@
                         rc = -1
                     # (3/4/5: stopped before the config was installed — nothing changed there. 6, a lost connection, a
                     # timeout: the host may already use the new key — a restart over the tunnel cuts this very SSH)
-                    if rc in (3, 4, 5):
+                    if rc in (3, 4, 5, 7):      # (7: it has a config of its own by that name — left alone)
                         installed_maybe = False
                     self._remote_close(h)
                     if rc != 0 and installed_maybe:
@@ -896,7 +910,7 @@
                             print(f"    ⚠️ Not confirmed (exit {rc}), and the host doesn't answer. " + (
                                   "Its tunnel address stays with its OLD key. If the host already uses the new config, "
                                   "its tunnel is down until you deploy again or put the old config back there "
-                                  f"(/etc/wireguard/{iface}.conf.bak-backupmanager)." if old else
+                                  f"(/etc/wireguard/{iface}.conf.bak-<date>)." if old else
                                   "Its new key is allowed here; deploy again when you can reach it."))
                     else:
                         # (the new peer goes; the old one, if any, stays — the host keeps working as before)
@@ -1011,10 +1025,17 @@
             t2 = {**{k: v for k, v in t.items() if k not in ("external", "source", "conf_path")}, **new,
                   "name": t["name"], "public_key": pub_key, "taken_over_from": bak}
             t2["table_offset"] = max([x.get("table_offset", 0) for x in self._wg_tunnels()] + [0]) + 1
+            was_up = wg_iface_up(t["name"])
             ok, msg = apply_wg_tunnel(t2, priv)
             if not ok:
-                _run_quiet(["sudo", "-n", "cp", "-p", bak, conf], timeout=15)
-                self._result("🛠 Take over", False, f"{msg}\n\nThe original config was put back.")
+                rc, _o = _run_quiet(["sudo", "-n", "cp", "-p", bak, conf], timeout=15)
+                back = "The original config was put back." if rc == 0 else f"⚠️ The original couldn't be put back: it's in {bak}."
+                if was_up and not wg_iface_up(t["name"]):     # (and the tunnel itself: it stayed down, unsaid)
+                    unit = f"wg-quick@{t['name']}"
+                    _run_quiet(["sudo", "-n", "systemctl", "restart", unit] if run_systemctl_system_enabled(unit) else
+                               ["sudo", "-n", "wg-quick", "up", t["name"]], timeout=60)
+                    back += " The tunnel is up again." if wg_iface_up(t["name"]) else " ⚠️ The tunnel is DOWN."
+                self._result("🛠 Take over", False, f"{msg}\n\n{back}")
                 return
             self.state["wg_tunnels"] = [t2 if x is t else x for x in self._wg_tunnels()]
             save_state(self.state)
@@ -1101,10 +1122,11 @@
             def go_del() -> None:
                 if not self._prime_sudo():
                     return
+                before = json.loads(json.dumps(t))
                 t["peers"] = [x for x in t["peers"] if x is not p]
-                if p.get("conf_file"):
+                ok, msg = wg_apply_or_restore(t, before)
+                if ok and p.get("conf_file"):
                     Path(p["conf_file"]).unlink(missing_ok=True)
-                ok, msg = apply_wg_tunnel(t)
                 save_state(self.state)
                 self.refresh_wg_page()
                 self.set_status(f"✅ Removed {p.get('name')}. {msg}" if ok else f"❌ {msg}")
@@ -1159,6 +1181,7 @@
                 _run_quiet(["sudo", "-n", "systemctl", "disable", "--now", unit], timeout=60)
                 if wg_iface_up(t["name"]):
                     _run_quiet(["sudo", "-n", "wg-quick", "down", t["name"]], timeout=60)
+                wg_clear_user_rules(t)      # (a kill switch outlived its tunnel, with no page left to turn it off)
                 _run_quiet(["sudo", "-n", "rm", "-f", str(WG_DIR / f"{t['name']}.conf"),
                             str(WG_DIR / f"{t['name']}.key")] + [p["psk_file"] for p in t.get("peers", [])
                                                                 if p.get("psk_file")], timeout=15)

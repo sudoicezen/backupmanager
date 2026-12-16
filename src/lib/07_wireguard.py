@@ -146,23 +146,45 @@ def wg_via_tunnel(client: str, t: dict) -> bool:
     return False
 
 
+def _wg_nets(text: str) -> list:
+    out = []
+    for x in (text or "").split(","):
+        with contextlib.suppress(ValueError):
+            if x.strip():
+                out.append(ipaddress.ip_network(x.strip(), strict=False))
+    return out
+
+
+def wg_sends_all(allowed: str) -> bool:
+    """All IPv4 traffic? Written as 0.0.0.0/0, or in halves (0.0.0.0/1, 128.0.0.0/1: many providers do)."""
+    return any(n.prefixlen == 0 for n in ipaddress.collapse_addresses([x for x in _wg_nets(allowed) if x.version == 4]))
+
+
+def wg_covers(allowed: str, client: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(client)
+    except ValueError:
+        return False
+    return any(ip in n for n in _wg_nets(allowed))
+
+
 def wg_ssh_cut_off(routing: dict, client: str, t: dict | None = None) -> bool:
-    """Would this routing send the replies to your SSH session into the tunnel (cutting it off)? 'Everything' for
-    everyone, with your address not in the networks kept direct — unless the session comes through the tunnel."""
-    if not client or routing.get("mode") != "full" or routing.get("users"):
+    """Would this routing cut your SSH session off? Its replies go into the tunnel though it didn't come through it
+    ('Everything', or a listed network your computer is in), or it came through the tunnel and its network isn't in there
+    any more."""
+    if not client:
         return False
-    if t and wg_via_tunnel(client, t):
+    via = bool(t) and wg_via_tunnel(client, t)
+    own = wg_network(t["address"]) if t and t.get("address") else ""
+    if routing.get("users"):       # (only their traffic: the networks listed aren't sent through it for anyone else)
+        return via and not wg_covers(own, client)
+    if routing.get("mode") != "full":
+        return wg_covers(", ".join([own] + [str(n) for n in routing.get("nets") or []]), client) != via
+    if via:
         return False
-    ip = ipaddress.ip_address(client)
-    if ip.version == 6:
+    if ipaddress.ip_address(client).version == 6:
         return True   # (IPv6 'everything' has no exclusion list here)
-    for n in routing.get("exclude") or []:
-        try:
-            if ip in ipaddress.ip_network(n, strict=False):
-                return False
-        except ValueError:
-            pass
-    return True
+    return not wg_covers(", ".join(str(n) for n in routing.get("exclude") or []), client)
 
 
 def wg_allowed_ips(routing: dict, tunnel_net: str) -> str:
@@ -192,9 +214,12 @@ def wg_user_rules(t: dict) -> tuple[list[str], list[str]]:
         up.append(f"{ip} route replace {d} dev %i table {table}")
     if r.get("mode") == "full":
         up.append(f"ip -6 route replace default dev %i table {table}")
+        for n in r.get("exclude") or []:      # ("keep my local network direct": for these users too. throw = look in the normal table)
+            up.append(f"ip {'-6' if ':' in str(n) else '-4'} route replace throw {n} table {table}")
     if r.get("killswitch"):
-        up.append(f"ip -4 route replace unreachable default metric 4096 table {table}")
-        up.append(f"ip -6 route replace unreachable default metric 4096 table {table}")
+        # (only what goes through the tunnel: "unreachable default" with "only these networks" blocked all their other traffic)
+        for d in (["default", "::/0"] if r.get("mode") == "full" else dests):
+            up.append(f"ip {'-6' if ':' in d else '-4'} route replace unreachable {'default' if d == '::/0' else d} metric 4096 table {table}")
     for i, u in enumerate(users):
         try:
             uid = pwd.getpwnam(u).pw_uid
@@ -202,10 +227,12 @@ def wg_user_rules(t: dict) -> tuple[list[str], list[str]]:
             continue
         prio = 10000 + (t.get("table_offset") or 0) * 50 + i
         for fam in ("-4", "-6"):
-            up.append(f"ip {fam} rule del priority {prio} 2>/dev/null; ip {fam} rule add uidrange {uid}-{uid} "
+            up.append(f"ip {fam} rule del priority {prio} 2>/dev/null || true; ip {fam} rule add uidrange {uid}-{uid} "
                       f"lookup {table} priority {prio}")
             if not r.get("killswitch"):
                 down.append(f"ip {fam} rule del priority {prio} 2>/dev/null || true")
+    # (answers for these users come in here while everybody else's way is another one: with a strict check they were dropped)
+    up.append("sysctl -q -w net.ipv4.conf.%i.rp_filter=2 2>/dev/null || true")
     for fam in ("-4", "-6"):
         if not r.get("killswitch"):
             down.append(f"ip {fam} route flush table {table} 2>/dev/null || true")
@@ -291,6 +318,7 @@ def wg_takeover_plan(text: str) -> tuple[dict, str, dict, list[str], list[str]]:
         if cur is not None and cur is not t and not cur.get("name") and note:
             cur["name"] = note
         note = ""
+        line = line.split("#", 1)[0].strip()      # (as wg-quick reads it: "PublicKey = … # laptop" took its comment along, and lost the key after it)
         if "=" not in line or cur is None:
             continue
         k, v = (x.strip() for x in line.split("=", 1))
@@ -506,7 +534,10 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
             return False, f"Couldn't write the key: {err}"
     conf = WG_DIR / f"{t['name']}.conf"
     subprocess.run(["sudo", "-n", "sh", "-c", f"[ -f {shlex.quote(str(conf))} ] && cp -p {shlex.quote(str(conf))} "
-                                              f"{shlex.quote(str(conf))}.bak-backupmanager || true"],
+                                              f"{shlex.quote(str(conf))}.bak-backupmanager; "
+                                              # (and the very first one, which no later save replaces)
+                                              f"[ -f {shlex.quote(str(conf))} ] && cp -pn {shlex.quote(str(conf))} "
+                                              f"{shlex.quote(str(conf))}.first-backupmanager || true"],
                    capture_output=True)
     ok, err = _sudo_install_bytes(wg_render_conf(t).encode(), conf, 0o600)
     if not ok:
@@ -549,6 +580,32 @@ def wg_setup_notes(t: dict) -> list[str]:
     return notes
 
 
+def wg_clear_user_rules(t: dict) -> None:
+    """The per-user rules and their table, gone (a kill switch leaves them in place on purpose when the tunnel stops)."""
+    users = (t.get("routing") or {}).get("users") or []
+    if not users:
+        return
+    base = 10000 + (t.get("table_offset") or 0) * 50
+    table = WG_TABLE_BASE + 100 + (t.get("table_offset") or 0)
+    cmds = [f"ip {f} rule del priority {base + i} 2>/dev/null" for i in range(len(users)) for f in ("-4", "-6")] + \
+           [f"ip {f} route flush table {table} 2>/dev/null" for f in ("-4", "-6")]
+    _run_quiet(["sudo", "-n", "sh", "-c", "; ".join(cmds) + "; true"], timeout=20)
+
+
+def wg_apply_or_restore(t: dict, before: dict) -> tuple[bool, str]:
+    """Apply t; when that fails, the settings from before again — on disk, in t, and the tunnel up if it was."""
+    was_up = wg_iface_up(t["name"])
+    ok, msg = apply_wg_tunnel(t)
+    if ok:
+        return True, msg
+    if (t.get("routing") or {}) != (before.get("routing") or {}):
+        wg_clear_user_rules(t)
+    _ok, back = wg_restore_tunnel(before, was_up)
+    t.clear()
+    t.update(before)
+    return False, f"{msg}\n\n{back[:1].upper() + back[1:]}."
+
+
 def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:
     """A change that failed: the old settings back on disk AND the tunnel up again if it was (a failed restart leaves
     it down — a server's devices, or an SSH session through it, would be cut off)."""
@@ -567,6 +624,42 @@ def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:
 WG_REMOTE_INSTALL = r"""
 S=; [ "$(id -u)" = 0 ] || S=sudo
 IF="$1"; START="$2"; INSTALL="$3"; KEY="$4"
+# (a network this computer is on itself is never sent through the tunnel: its own neighbours - and the WireGuard server, when it's
+# one of them - would be out of reach, also after a restart)
+if command -v ip >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  # (not this tunnel's own network, nor another WireGuard one's, whatever they're called: on a second deploy the running tunnel is such
+  # a route too, and its own network was taken out of its config)
+  WGS=" $IF $(ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | tr '\n' ' ') "
+  HERE=$(ip -o route show scope link 2>/dev/null | awk -v w="$WGS" '{d=""; for (i = 1; i < NF; i++) if ($i == "dev") d = $(i + 1)} d != "" && index(w, " " d " ") == 0 && d !~ /^(wg|docker|br-|veth|virbr)/ {print $1}')
+  python3 - "$HOME/.bm-wg-$IF.conf" $HERE <<'PY' || true
+import ipaddress as I, os, re, sys
+f = sys.argv[1]; here = []
+for x in sys.argv[2:]:
+    try: here.append(I.ip_network(x, strict=False))
+    except ValueError: pass
+out, left, mine = [], [], []
+for ln in open(f):
+    m = re.match(r"\s*Address\s*=\s*(.*)", ln, re.I)
+    if m:
+        mine += [I.ip_interface(x.strip()).network for x in m.group(1).split(",") if x.strip()]
+for ln in open(f):
+    m = re.match(r"(\s*AllowedIPs\s*=\s*)(.*)", ln, re.I)
+    if m:
+        keep = []
+        for a in [x.strip() for x in m.group(2).split(",") if x.strip()]:
+            n = I.ip_network(a, strict=False)
+            own = any(n.version == h.version and n.overlaps(h) for h in mine)
+            if not own and n.prefixlen and any(n.version == h.version and n.overlaps(h) for h in here): left.append(a)
+            else: keep.append(a)
+        ln = m.group(1) + ", ".join(keep) + "\n"
+    out.append(ln)
+if left:
+    t = f + ".new"
+    with os.fdopen(os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh: fh.writelines(out)
+    os.replace(t, f)
+    print("    Not sent through the tunnel (this computer is on it directly): " + ", ".join(left))
+PY
+fi
 # (the device's private key in your home folder: gone whatever happens below — installed or not)
 trap 'rm -f "$HOME/.bm-wg-$IF.conf"' EXIT
 if ! command -v wg-quick >/dev/null 2>&1; then
@@ -583,7 +676,16 @@ if ! command -v wg-quick >/dev/null 2>&1; then
   fi
 fi
 $S install -d -m 700 /etc/wireguard || exit 4
-[ -f "/etc/wireguard/$IF.conf" ] && $S cp -p "/etc/wireguard/$IF.conf" "/etc/wireguard/$IF.conf.bak-backupmanager"
+if $S test -f "/etc/wireguard/$IF.conf"; then
+  # (ours = a device's config this very server made: that computer's own backupmanager may have made a server there, or another one
+  # a config — replaced, its devices were cut off)
+  SRV=$(sed -n 's/^ *PublicKey *= *//p' "$HOME/.bm-wg-$IF.conf" | head -n 1)
+  if ! $S grep -qi "made by backupmanager" "/etc/wireguard/$IF.conf" || { [ -n "$SRV" ] && ! $S grep -qF -- "$SRV" "/etc/wireguard/$IF.conf"; }; then
+    echo "!!! This computer has a WireGuard config of its own called $IF (/etc/wireguard/$IF.conf). Nothing was changed there: deploy again with another interface name."; exit 7
+  fi
+  # (a dated copy, never over an earlier one: the second deploy overwrote the only copy of the first)
+  $S cp -p "/etc/wireguard/$IF.conf" "/etc/wireguard/$IF.conf.bak-$(date +%Y%m%d-%H%M%S)" || exit 5
+fi
 $S install -m 600 "$HOME/.bm-wg-$IF.conf" "/etc/wireguard/$IF.conf" || exit 5
 rm -f "$HOME/.bm-wg-$IF.conf"
 # (which key is in place now — its PUBLIC half, left there: asked for when this connection is lost, also at the very

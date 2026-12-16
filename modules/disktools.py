@@ -11,7 +11,7 @@ def partition_path(disk: str, n: int) -> str:
     """Kernel name of partition n: sda→sda1, nvme0n1→nvme0n1p1, zd0→zd0p1, /dev/zvol/x/y→/dev/zvol/x/y-part1."""
     if disk.startswith("/dev/zvol/") or disk.startswith("/dev/disk/"):
         return f"{disk}-part{n}"
-    return f"{disk}p{n}" if disk[-1].isdigit() else f"{disk}{n}"
+    return f"{disk}p{n}" if disk[-1].isdecimal() else f"{disk}{n}"
 
 
 def parted_free_space(disk: str) -> tuple[str, list[tuple[float, float]], list[dict], str]:
@@ -24,7 +24,7 @@ def parted_free_space(disk: str) -> tuple[str, list[tuple[float, float]], list[d
         f = line.rstrip(";").split(":")
         if len(f) >= 6 and f[0].startswith("/dev/"):
             table = f[5]
-        elif len(f) >= 5 and f[0].isdigit():
+        elif len(f) >= 5 and f[0].isdecimal():
             start, end = float(f[1].rstrip("MiB")), float(f[2].rstrip("MiB"))
             if f[4] == "free":
                 if end - start >= 2:
@@ -282,7 +282,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             """(table, [(size MiB or None = rest, fs, label, flag)]) or an error."""
             if layout in ("data", "usb", "crypt"):
                 fs = v["fs"]
-                return ("msdos" if layout == "usb" else "gpt",
+                return ("msdos" if layout == "usb" and d["size"] < 2 << 40 else "gpt",      # (MBR ends at 2 TiB: it failed after the erase)
                         [(None, "luks:" + fs if layout == "crypt" else fs, v.get("label", "").strip(), "")])
             if layout == "linux":
                 esp, swap = parse_size_mib(v["esp"]), parse_size_mib(v["swap"]) if v["swap"].strip() != "0" else 0
@@ -417,6 +417,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
              "label": f"I understand every file on {d['stable']} ({short}) will be destroyed forever"},
             {"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""},
         ]
+        mounts = fstab_lines_of(d, getattr(self, "disk_rows", []))
+        if mounts:      # (its line left behind: without nofail the next start stops in emergency mode)
+            fields[-1:-1] = self._fstab_off_fields(mounts)
 
         def validate(v: dict) -> str | None:
             if not v.get("sure"):
@@ -444,6 +447,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 return
             ok = self._run_terminal_steps(steps, f"☢ NUKING {d['stable']} ({dev}). Ctrl+C stops it (whatever "
                                                  "was already overwritten stays gone).")
+            if v.get("fstab_off"):
+                self._fstab_off_if_gone(mounts)
             self.set_status(f"☢ {d['stable']} has been zeroed." if ok else "⚠️ Stopped — see the terminal output.")
             self.refresh_disks_page()
 

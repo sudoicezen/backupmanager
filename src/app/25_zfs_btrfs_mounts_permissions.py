@@ -114,8 +114,10 @@
                 return "A protected device is ticked — tick the override box if you really mean it."
             if zfs:
                 if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,60}", v["name"]) or \
-                        v["name"] in ("mirror", "raidz", "raidz1", "raidz2", "raidz3", "spare", "log", "cache"):
+                        re.match(r"(mirror|raidz|draid|spare)", v["name"]) or v["name"] in ("log", "cache", "special", "dedup"):
                     return "Pool name: start with a letter; letters, digits, _ . : - (not mirror / raidz / spare…)."
+                if v["name"] in _quiet_out(["zpool", "list", "-H", "-o", "name"]).split():      # (said before anything is erased)
+                    return f"There's a pool called {v['name']} already: choose another name."
                 if v["mp"].strip() and not v["mp"].strip().startswith("/"):
                     return "The mount point must start with /."
             parents = {x["path"]: x.get("parent") for x in devs}
@@ -127,6 +129,7 @@
             if not v or not all(self._disk_still_same(x) for x in picked(v)) or not self._prime_sudo():
                 return
             devs = picked(v)
+            mounts = [e for x in devs for e in fstab_lines_of(x, [y for y, _w in cands])]
             n = len(devs)
             wipe = [s for x in devs for s in wipe_all_steps(x)]
             if zfs:
@@ -143,9 +146,10 @@
                 cmd.append(v["name"])
                 if v["layout"] not in ("single", "stripe"):
                     cmd.append(v["layout"])
-                cmd += [x["stable"] for x in devs]
+                cmd += [disk_target(x) for x in devs]      # (a name from what was ON it is gone after the erase)
                 ok = self._run_terminal_steps(wipe + [cmd], f"Creating ZFS pool '{v['name']}' ({v['layout']}) on "
                                                             f"{n} disk(s).")
+                self._fstab_off_if_gone(mounts)
                 self.set_status(f"✅ ZFS pool {v['name']} created." if ok else "⚠️ Stopped — see the terminal output.")
                 self.refresh_disks_page()
                 try:
@@ -160,6 +164,7 @@
                        "-m", meta] + [x["path"] for x in devs]
                 ok = self._run_terminal_steps(wipe + [cmd], f"Creating a Btrfs filesystem ({v['layout']}) on {n} "
                                                             "disk(s).")
+                self._fstab_off_if_gone(mounts)
                 self.set_status("✅ Btrfs filesystem created." if ok else "⚠️ Stopped — see the terminal output.")
                 first = devs[0]
                 self._disk_after(first.get("parent") or first["path"], ok and v["mount"], first["path"])
@@ -181,9 +186,15 @@
             return
         members = []
         for pl in pools:
+            bad_at = None      # (a RAID-Z's, a cache's, a spare's disk can't be mirrored this way)
             for line in _quiet_out(["sudo", "-n", "zpool", "status", "-P", pl]).splitlines():
+                ind = len(line) - len(line.lstrip())
+                if bad_at is not None and line.strip() and ind <= bad_at:
+                    bad_at = None
+                if re.match(r"\s*(raidz|draid|cache|logs|spares|special|dedup)", line):
+                    bad_at = ind
                 m = re.match(r"\s+(/dev/\S+)\s+(\S+)", line)
-                if m:
+                if m and bad_at is None:
                     members.append((f"{pl}: mirror {m.group(1).rsplit('/', 1)[-1]} ({m.group(2)})", f"{pl}|{m.group(1)}"))
         if not members:
             self._show_text("No devices found", "Couldn't read the pools' devices (zpool status).")
@@ -198,7 +209,7 @@
         def go(v: dict) -> None:
             pool, dev = v["target"].split("|", 1)
             ok = self._run_terminal_steps([*wipe_all_steps(d),
-                                           ["sudo", "zpool", "attach", "-f", pool, dev, d["stable"]]],
+                                           ["sudo", "zpool", "attach", "-f", pool, dev, disk_target(d)]],
                                           f"Adding {d['stable']} to {pool} as a mirror of {dev}.")
             self.set_status(f"✅ Added to {pool} — resilvering." if ok else "⚠️ Stopped — see the terminal output.")
             self.refresh_disks_page()
@@ -365,12 +376,17 @@
             self._show_text("Nothing to mount", "No drive with a filesystem was found. Format one first on "
                                                 "Storage → Disks & Partitions.")
             return
-        pre = next((d for d in cands if d["path"] == preselect or d["stable"] == preselect), None)
+        pre = next((d for d in cands if d["path"] == preselect or d["stable"] == preselect or
+                    d["path"] == os.path.realpath(preselect or "/-")), None)
         if preselect and not pre:
             raw = next((d for d in devices if d["path"] == preselect), None)
             if raw and not raw["fstype"]:
                 self._show_text("No filesystem", f"{raw['stable']} has no filesystem yet — format it first.")
                 return
+            # (never another one in its place: after unlocking a disk, the first partition of the list was offered instead)
+            self._show_text("Not found yet", f"{preselect} has no filesystem this page can see yet. Refresh 💽 Disks & Partitions, then "
+                                             "pick it there and mount it.")
+            return
         pre = pre or cands[0]
         in_fstab = {}
         try:

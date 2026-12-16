@@ -56,7 +56,7 @@ fail() {{
     echo "REPLICATION FAILED: $*"
     # (ZFS) the snapshot this run made never got there: removed, so failed runs don't pile up and pin deleted data
     [ -n "$SNAP_MADE" ] && zfs destroy "$SNAP_MADE" >/dev/null 2>&1
-    bm_outbox "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" fail   # sent on as you (📮 outbox)
+    bm_outbox "❌ Replication {job['name']} failed on $(uname -n)" 15158332 "$*" fail   # sent on as you (📮 outbox)
     exit 1
 }}
 echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
@@ -94,7 +94,7 @@ token_ok() {{
     [[ "$TN" == "$SRC@{REP_PREFIX}-"* && -n "$TG" ]] || return 1
     LG=$(zfs get -Hp -o value guid "$TN" 2>/dev/null) || return 1
     command -v python3 >/dev/null 2>&1 || return 1      # (guids are 64-bit: compared exactly, never by shell arithmetic)
-    python3 -c 'import sys; sys.exit(0 if int(sys.argv[1], 0) == int(sys.argv[2], 0) else 1)' "$TG" "$LG" || return 1
+    python3 -I -c 'import sys; sys.exit(0 if int(sys.argv[1], 0) == int(sys.argv[2], 0) else 1)' "$TG" "$LG" || return 1
     E=$(zfs get -H -o value encryption "$SRC" 2>/dev/null)
     if [ -n "$E" ] && [ "$E" != off ] && [ "$E" != - ]; then
         printf '%s\n' "$INFO" | grep -qE '^[[:space:]]*rawok' || return 1
@@ -414,7 +414,7 @@ def install_replication(job: dict) -> tuple[bool, str]:
               f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart=/bin/bash {script}\n",
               Path(f"/etc/systemd/system/{base}.service"), "0644")]
     if job.get("schedule") and job["schedule"] != "manual":
-        steps.append((f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"
+        steps.append((f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(job['schedule'])}\n"
                       "Persistent=true\nRandomizedDelaySec=2m\n\n[Install]\nWantedBy=timers.target\n",
                       Path(f"/etc/systemd/system/{base}.timer"), "0644"))
     for content, dest, mode in steps:

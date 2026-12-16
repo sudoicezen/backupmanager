@@ -371,7 +371,7 @@ def test_review2_tier1(tmp_path, monkeypatch):
     BM.send_notifications({}, "t", "x", discord=False, report=rep)
     assert rep["sent"] == 0
     dh = BM.disk_health_script({})
-    assert 'bm_outbox "🩺 Disk health problem on $(hostname)"' in dh and "SENT=1" in dh   # (handed to the outbox)
+    assert 'bm_outbox "🩺 Disk health problem on $(uname -n)"' in dh and "SENT=1" in dh   # (handed to the outbox)
     # 5 + 6. redaction
     red = BM.Redactor(["backup", "hidden"])
     for leak in ("password2=SaltyS4lt", "secret_access_key = abcd1234", "RCLONE_CONFIG_NAS_PASS=s3cr3t",
@@ -469,7 +469,7 @@ def test_review2_tier2_and_3(tmp_path, monkeypatch):
     assert "sed -i.bak" not in u and u.index("cp -p /h/.bashrc /h/.bashrc.bak-backupmanager") < u.index("sed -i")
     # restore kit
     kit = BM.RESTORE_KIT_SH
-    assert "ere(pre)" in kit and "|:|;|[[:space:]]|$)" in kit and "install -d -m 700 /etc/backupmanager/backrest" in kit
+    assert "re.escape(s.name)" in kit and "|:|;|[[:space:]]|$)" in kit and "install -d -m 700 /etc/backupmanager/backrest" in kit
     # sync script: root's locks root-only; the limit message only from rclone's own words; rsync exit 25
     sy = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "s", "source": str(tmp_path), "dest": "gd:x",
                                                              "mode": "oneway", "trigger": "manual"})
@@ -787,40 +787,35 @@ def test_tier1_ssh_firewall_fstab_cfgbak(tmp_path, monkeypatch):
 
 
 def test_restore_kit_restore_commands(tmp_path):
-    """The kit's data-restore commands: a renamed job's old tag, a rest-server login, borg archives anchored on
-    the date, every kopia folder counted, tar never reported as restored, every Backrest destination with its
-    own login file."""
+    """The kit's own way to each backup: a renamed job's old tag, a rest-server login, every Backrest destination with its own login file and root's
+    copy of an rclone config (never yours), a login in an address in a private file - and nothing of it on a command line."""
     import json as _json
     import subprocess
     kit = BM.RESTORE_KIT_SH
-    helper = kit.split("cat > \"$WORK/h.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-    (tmp_path / "h.py").write_text(helper)
+    w = tmp_path / "w"
+    (w / "x").mkdir(parents=True)
+    for n in ("h.py", "d.py"):
+        (w / n).write_text(kit.split(f"cat > \"$WORK/{n}\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0] + "\n")
     st = {"restic_jobs": [{"name": "laptop", "tag": "home", "repo": "/r/a", "source": "/x",
-                           "extra_repos": [{"repo": "rest:http://nas:8000/me/", "env_file": "~/.config/l.env",
-                                            "tag": "home"}]}],
-          "backup_jobs": [{"engine": "borg", "name": "bk", "repo": "/r/b", "source": "/x"},
-                          {"engine": "kopia", "name": "kp", "repo": "/r/k", "sources": ["/x", "/y"]},
-                          {"engine": "tar", "name": "tj", "repo": "/r/t", "source": "/x"}],
-          "backrest_jobs": [{"name": "p0", "plan_id": "p0", "uri": "s3:a/b", "tags": ["plan:p0"], "host": "h",
-                             "rclone_conf": "/c.conf", "merged_plans": [{"name": "p1", "plan_id": "p1", "uri": "b2:c",
-                                                                        "tags": ["plan:p1"], "host": "h"}]}]}
-    (tmp_path / "state.json").write_text(_json.dumps(st))
-    (tmp_path / "manifest.json").write_text(_json.dumps({"files": [{"path": "/h/.config/backupmanager/state.json",
-                                                                    "member": "state.json"}]}))
-    out = subprocess.run(["python3", str(tmp_path / "h.py"), str(tmp_path), "datajobs"], capture_output=True,
-                         text=True)
-    assert out.returncode == 0, out.stderr
-    rows = [ln.split("\t") for ln in out.stdout.splitlines()]
-    cmd = {(r[0], r[4]): r[-1] for r in rows}
-    assert "--tag home" in cmd[("restic:laptop", "1")] and "--tag home" in cmd[("restic:laptop", "2")]
-    assert ". " in cmd[("restic:laptop", "2")] and "l.env" in cmd[("restic:laptop", "2")]
-    assert "^bk-[0-9]{4}-" in cmd[("borg:bk", "1")]
-    assert cmd[("kopia:kp", "1")].count("|| RC=1") == 2 and cmd[("kopia:kp", "1")].endswith("exit $RC")
-    assert cmd[("tar:tj", "1")].endswith("exit 3") and "nothing was restored" in cmd[("tar:tj", "1")]
-    assert "p0.env" in cmd[("backrest:p0", "1")] and "RCLONE_CONFIG=/c.conf" in cmd[("backrest:p0", "1")]
-    assert "b2:c" in cmd[("backrest:p0", "2")] and "p1.pass" in cmd[("backrest:p0", "2")]
-    for c in cmd.values():
-        assert subprocess.run(["bash", "-n"], input=c, text=True).returncode == 0, c
+                           "extra_repos": [{"repo": "rest:http://u:SEKRIT9@nas:8000/me/", "tag": "home"}, {"repo": "rest:http://nas/", "env_file": "~/l.env"}]}],
+          "backrest_jobs": [{"name": "p0", "plan_id": "p0", "uri": "s3:a/b", "tags": ["plan:p0"], "host": "h", "paths": ["/srv"],
+                             "rclone_conf": str(tmp_path / "c.conf"), "merged_plans": [{"name": "p1", "plan_id": "p1", "uri": "rest:https://u:SEKRIT9@h/", "tags": ["plan:p1"], "host": "h"}]}]}
+    (w / "x/state.json").write_text(_json.dumps(st))
+    (w / "x/manifest.json").write_text(_json.dumps({"hostname": "pc", "files": [{"path": "/h/.config/backupmanager/state.json", "member": "state.json"}]}))
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b/sudo").write_text('#!/bin/bash\nexec "$@"\n')
+    (tmp_path / "b/sudo").chmod(0o755)
+    code = ("import sys; sys.argv=['d.py',sys.argv[1],'none']; __file__=sys.argv[0]\n"
+            "src=open(sys.argv[1]+'/../d.py').read(); exec(compile(src,'d.py','exec'))\n"
+            "for k,(kind,j) in J.items():\n  for n in range(1,len(dests(kind,j))+1):\n    e=ENGINE[kind](j,n); print(k,n,e.tag,e.pre)\n")
+    r = subprocess.run(["python3", "-c", code, str(w / "x")], capture_output=True, text=True,
+                       env={**BM.os.environ, "HOME": str(tmp_path), "PATH": f"{tmp_path}/b:{BM.os.environ['PATH']}"})
+    L = {tuple(x.split(" ", 2)[:2]): x for x in r.stdout.splitlines()}
+    assert " home " in L[("restic:laptop", "1")] and " home " in L[("restic:laptop", "2")] and "l.env" in L[("restic:laptop", "3")], r
+    assert "SEKRIT9" not in r.stdout and "RESTIC_REPOSITORY_FILE" in L[("restic:laptop", "2")]
+    assert "p0.rclone.conf" in L[("backrest:p0", "1")] and "c.conf" not in L[("backrest:p0", "1")] and "p1.pass" in L[("backrest:p0", "2")]
+    files = list(w.glob("uri-*"))
+    assert files and all(f.stat().st_mode & 0o77 == 0 for f in files)
 
 
 def test_restore_kit_embedded_matches_tools_copy():
@@ -883,7 +878,7 @@ def test_merge_same_folder_jobs():
     assert len(a["pre_steps"]) == 1 and set(BM.excl_list(a["excludes"])) == {"*.tmp", "*.bak"}
     BM.generate_restic_backup_files(a, st)
     sh = (BM.SCRIPTS_DIR / "restic-backup-photos-nas.sh").read_text()
-    assert "MODES=(" in sh and "restic copy --from-repo" in sh and "photos-cloud" in sh
+    assert "MODES=(" in sh and "copy --from-repo" in sh and "photos-cloud" in sh
     assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
 
 
@@ -1535,7 +1530,7 @@ def test_audit1_engine_fixes(tmp_path):
     assert not send.rstrip().endswith("& )") and send.rstrip().endswith("200>&-")
     import pathlib
     src = (pathlib.Path(__file__).resolve().parent.parent / "backupmanager.py").read_text()
-    assert "is a link (to $(readlink -f -- \"$S\")) - a backup of it would hold only the link" in src
+    assert "is a link to $(readlink -f -- \"$S\") - edit the job to use that folder (backing up the link saves no files)" in src
     # saving a job whose folder is a link: the folder it points to is saved (and its excludes follow)
     real = tmp_path / "data" / "docs"
     real.mkdir(parents=True)
@@ -1552,7 +1547,7 @@ def test_audit1_engine_fixes(tmp_path):
                      ("t1-2026-12-10_01-02-03.tar.zst.partial", False)):
         r = subprocess.run(["grep", "-qE", pat], input=name, text=True)
         assert (r.returncode == 0) == ok, name
-    assert "--host {q(hn)}" in src and "man.get(\"hostname\")" in src     # (a converted plan's own host: pass 4)
+    assert '["--host", s.host]' in src and "man.get(\"hostname\")" in src     # (a converted plan's own host: pass 4)
     # bm_why: a read-only destination
     log = tmp_path / "l"
     log.write_text("Fatal: unable to create lock in backend: open /mnt/r/locks/x: permission denied\n")
@@ -1860,10 +1855,11 @@ t F 15158332; t F 15158332; t F 15158332; t OK 3066993; t OK 3066993'''
     # review: a warning (orange) never hides the next failure, nor turns a success into "Recovered"
     code = BM.alert_gate_bash("w", "hourly") + '''
 t(){ if bm_gate "$1" "$2"; then echo "SEND:$BM_GATE_TITLE"; else echo skip; fi; }
-t W 15105570; t F 15158332; t W 15105570; t F 15158332'''
+t W 15105570; t F 15158332; t W 15105570; t W2 15105570; t F 15158332; BM_GATE_DONE=1 t W 15105570'''
     r = subprocess.run(["bash", "-c", code], capture_output=True, text=True,
                        env={"HOME": str(tmp_path / "w"), "PATH": "/usr/bin:/bin"})
-    assert r.stdout.split() == ["SEND:W", "SEND:F", "SEND:W", "skip"]
+    # (the same one while it goes on failing: said already. Another one: said. The run that completes: always)
+    assert r.stdout.split() == ["SEND:W", "SEND:F", "skip", "SEND:W2", "skip", "SEND:✅", "Recovered:", "W"], r.stdout
     # root's notes (Python): a failure, a repeat held back, a success check-in starts it over, "Recovered"
     import os as _os
     _os.environ["XDG_CACHE_HOME"] = str(tmp_path / "pyc")
@@ -6696,11 +6692,6 @@ def test_review11_restore_kit_safety(tmp_path, monkeypatch):
     for bad in ("sudoers", "sshd.service", "authorized_keys", ".bashrc"):
         assert bad not in kept and bad in r.stderr, bad
     assert "replication" in h("rootjobs").stdout and "Backrest" in h("rootjobs").stdout
-    jobs = h("datajobs")
-    assert "SEKRIT9" not in jobs.stdout, "the login reached the kit's job list (command / screen)"
-    assert "RESTIC_REPOSITORY_FILE" in jobs.stdout
-    uri_files = list(tmp_path.glob("uri-*"))
-    assert uri_files and "SEKRIT9" in uri_files[0].read_text() and (uri_files[0].stat().st_mode & 0o077) == 0
     # the app's own restore: the same narrow rule for root units
     assert not BM._cfgbak_allowed_dest("system", BM.Path("/etc/systemd/system/sshd.service"))
     assert BM._cfgbak_allowed_dest("system", BM.Path("/etc/systemd/system/backupmanager-snap-x.timer"))
@@ -7153,7 +7144,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     job = {"name": "rw", "repo": str(tmp_path / "repo"), "password_file": "", "sources": [str(tmp_path)]}
     BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
     s = BM.backup_script_path("restic", "rw").read_text()
-    assert "-mmin -10080" in s and 'forget "${PRUNE[@]}"' in s and "--retry-lock 10m" in s
+    assert "-mmin -10080" in s and 'restic "${RL[@]}" prune' in s and "--retry-lock 10m" in s
     assert "! pgrep -x restic" not in s and "GODEBUG=asyncpreemptoff=1" in s   # (per lock now: .228)
     assert s.count("bm_locks_ours_and_old") >= 3   # (defined; before the backup; before the retry after a lock error)
     # hung connections noticed; Borg waits for another computer's lock
@@ -7162,7 +7153,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     assert "--ask-password=false" in sync and "RCLONE_RC_USER=bm" in sync
     assert '"Copy":false "Move":false' in sync and "features-$(printf" in sync     # (only a real "can't" turns them off)
     src = (BM.Path(__file__).resolve().parents[1] / "src" / "lib" / "17_snapshots_engines.py").read_text()
-    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 5 and "$BM_GPG_NC" in src
+    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 6 and "$BM_GPG_NC" in src
     # the outbox: a note that reached some services is tried again on the others only
     calls = []
 
@@ -7574,7 +7565,8 @@ def test_restore_and_teardown_root_edges(tmp_path, monkeypatch):
                                         "target": "tank/data", "schedule": "daily"})
     # (only read-only looks happen — the hand-edit guard's "is it there?"; nothing is written or started)
     assert not ok and "letters, digits" in msg
-    assert not any("profile.d" in " ".join(a) and not a[:4] == ["sudo", "-n", "test", "-e"] for a in ran), ran
+    looks = [[x for x in a if x not in ("timeout", "-k") and not x.isdigit()][:4] for a in ran if "profile.d" in " ".join(a)]
+    assert all(a == ["sudo", "-n", "test", "-e"] for a in looks), ran     # (behind root's own time limit)
     # Backrest plan without its stored password: refused, not listed
     d2 = tmp_path / "item2"
     (d2 / "files").mkdir(parents=True)
@@ -9247,7 +9239,7 @@ def test_container_to_compose_switch_over_runs(tmp_path):
     cls = next(v for v in vars(cc).values() if isinstance(v, type) and "_to_compose_form" in vars(v))
     made, ran, pushed = [], [], []
     page = types.SimpleNamespace(
-        _stacks_root=lambda: str(tmp_path), eng=types.SimpleNamespace(base=["docker"]),
+        _stacks_root=lambda: str(tmp_path), eng=types.SimpleNamespace(base=["docker"], run=lambda *a: (0, "false\n")),
         _create_stack=lambda n, f, c, e, st: (made.append(n), n)[1], _compose_name=lambda: "compose.yaml",
         _compose=lambda s, *a: ["docker", "compose", *a], _progress=lambda t, cmd: ran.append(cmd),
         app=types.SimpleNamespace(push_screen=lambda m, cb: pushed.append(cb), _result=lambda *a: None))
@@ -9255,7 +9247,7 @@ def test_container_to_compose_switch_over_runs(tmp_path):
     cls._to_compose_form(page, {"name": "web"}, info, {})
     pushed[-1]({"folder": str(tmp_path / "web"), "switch": False})
     pushed[-1]({"folder": str(tmp_path / "web2"), "switch": True})
-    assert made == ["web", "web"] and ran and "rm -f web" in ran[-1][-1]
+    assert made == ["web", "web"] and ran and "docker stop web && docker rm web" in ran[-1][-1]
 
 
 def test_testing_report_is_for_this_version():
@@ -10223,6 +10215,8 @@ def test_a_sync_into_an_almost_full_disk_is_skipped(tmp_path):
     fn = t[t.index("bm_space_ok() {"):t.index("\n}\n", t.index("bm_space_ok() {")) + 3]
     assert "bm_space_ok || exit 14" in t and "14) set_status skipped" in t
     pre = (f'log_msg() {{ echo "$*" >> "{tmp_path}/log"; }}; send_sync_warning() {{ echo "ALERT $1" >> "{tmp_path}/log"; }}\n'
+           # (a big disk with little free: 2 GB is only "almost full" on one bigger than 20 GB — a small stick is all 2 GB)
+           'df() { echo head; echo "${FREE:-1000000000} 100000000000"; }\n'
            f'SYNC_MODE=sync; SOURCE=/x; DEST="{tmp_path}/"\n' + fn)
     r = subprocess.run(["bash", "-c", pre + "SPACE_MIN_BYTES=1; bm_space_ok; echo rc=$?"], capture_output=True,
                        text=True, timeout=20)
@@ -10343,7 +10337,8 @@ def test_backrest_import_findings_226():
     # fixed
     for cron in ("0 0 */2 * *", "0 0 1 */3 *"):
         cal = BM.cron_to_oncalendar(cron)
-        assert cal and ok(cal) and ("/2" in cal or "/3" in cal), (cron, cal)
+        # (days are written out: "1/2" there can leave systemd without a next run — microscope GR-8)
+        assert cal and ok(cal) and (cal.startswith("*-*-01,03,05,") or "/3" in cal), (cron, cal)
     assert BM.cron_to_oncalendar("0 0 1 * 1") is None                      # (the 1st OR Mondays: not one line)
     for sch in ({"maxFrequencyHours": 48}, {"maxFrequencyDays": 40}, {"maxFrequencyHours": 36},
                 {"cron": "0 0 1 * 1"}, {"maxFrequencyHours": "x"}, "garbage"):

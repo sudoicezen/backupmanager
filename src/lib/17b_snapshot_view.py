@@ -25,8 +25,8 @@ _bm_view_start() {
     for S in "$@"; do
         S=$(realpath -m -- "$S"); S="${S%/}"
         [[ -d "$S" ]] || { BM_VIEW_WHY="$S isn't there"; return 1; }
-        FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null)
-        MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null)
+        FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null | tail -n 1); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null | tail -n 1)
+        MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null | tail -n 1)
         # (a folder not on ZFS is read live, as without 📸 — said in the log; only when NONE is on ZFS is there nothing
         # to freeze)
         if [[ "$FS" != zfs ]]; then BM_VIEW_LIVE+="${BM_VIEW_LIVE:+, }$S"; continue; fi

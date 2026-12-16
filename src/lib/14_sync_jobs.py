@@ -2207,8 +2207,35 @@ def root_read_foreign_folders(job: dict) -> list[str]:
 
 
 # (programs rclone runs on THIS computer — never the server-side ones sftp's own setup saves: md5sum_command,
-# sha1sum_command and server_command run on the server)
-ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|(?!(md5sum|sha1sum|server)_command$).*_command)$", re.I)
+# sha1sum_command… and server_command run on the server)
+ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|metadata_mapper|(?!((md5|sha1|sha256|crc32|blake3|xxh3|xxh128)sum|server)"
+                                    r"_command$).*_command)$", re.I)
+# (a line of it: opening, key, closing — rclone reads "key: value", quoted keys and dotted ones (global.x, override.x) too)
+RCLONE_CONF_LINE = re.compile(r"^(\s*[\"'`]*)([A-Za-z0-9_.\-]+)([\"'`]*\s*[=:]\s*)(.+?)\s*$")
+
+
+def rclone_conf_key(key: str) -> str:
+    """The setting a config line is about: "global." and "override." only say where it counts."""
+    return re.sub(r"^((global|override)\.)+", "", key.lower()).replace("-", "_")
+
+
+def rclone_wrapped_settings(val: str) -> bool:
+    """Does the address a remote wraps (alias, crypt, union, combine…) carry settings of its own — "nas,ssh=…:x",
+    ":sftp,ssh=…:x"? rclone obeys those, so they can make it run a program too."""
+    import csv
+    bare = val.strip().strip("\"'`")
+    items = [bare]
+    for v in (val, bare):      # (union and combine: several, with spaces between, each maybe in quotes)
+        with contextlib.suppress(csv.Error):
+            items += next(csv.reader([v], delimiter=" "), [])
+        items += [x.strip("\"'`") for x in v.split()]
+    items += [x.split("=", 1)[1] for x in items if "=" in x]       # (combine: folder=address)
+    for x in items:
+        x = x.strip().strip("\"'`")
+        head = x[1:] if x.startswith(":") else x
+        if not x.startswith("/") and "," in head.split(":", 1)[0] and (x.startswith(":") or ":" in head):
+            return True
+    return False
 
 
 def _rclone_conf_plain(data: bytes) -> str | None:
@@ -2244,22 +2271,32 @@ def root_conf_problem(data: bytes) -> str | None:
         if text is None:
             return None
     encrypted = rclone_conf_encrypted(data.decode("utf-8", "replace"))
-    for ln in text.splitlines():
-        kv = re.match(r"^\s*[\"'`]*([A-Za-z0-9_]+)[\"'`]*\s*[=:]\s*(.+?)\s*$", ln)     # (rclone reads "key: value" and quoted keys too)
-        if kv and ROOT_CONF_COMMAND_KEYS.match(kv.group(1)):
-            return (f"its setting `{kv.group(1)} = …` makes rclone run a program — root would run it at every run. "
+    for ln in text.split("\n"):     # (only there, as rclone does: other "line ends" are just spaces to it)
+        kv = RCLONE_CONF_LINE.match(ln)
+        if not kv:
+            continue
+        shown, key, val = kv.group(2), rclone_conf_key(kv.group(2)), kv.group(4)
+        if re.search(r"%\([^)]*\)s", val):     # (rclone puts another line's value there: what it says can't be checked)
+            return (f"its `{shown}` uses `%(…)s`, which stands for another line of the config. Write the value itself "
+                    "there, or run this job as you")
+        if key in ("remote", "remotes", "upstreams") and rclone_wrapped_settings(val):
+            return (f"its `{shown} = {val[:40]}…` has rclone settings inside the address, and those can make rclone "
+                    "run a program. Put them in the remote it names instead (rclone config: a line of their own there, "
+                    "like `shared_with_me = true`), or run this job as you")
+        if ROOT_CONF_COMMAND_KEYS.match(key):
+            return (f"its setting `{shown} = …` makes rclone run a program — root would run it at every run. "
                     "Use rclone's own SSH (key_file) for that remote, or run this job as you")
-        if kv and kv.group(1).lower() in ("shared_credentials_file", "config_file"):
-            f = os.path.expanduser(kv.group(2))
+        if key in ("shared_credentials_file", "config_file"):
+            f = os.path.expanduser(val)
             if b"credential_process" in (read_bytes_maybe_root(f) or b"" if os.path.lexists(f) else b""):
-                return (f"its `{kv.group(1)}` ({f}) has a credential_process line — a program root would run. Put the "
+                return (f"its `{shown}` ({f}) has a credential_process line — a program root would run. Put the "
                         "keys in the remote itself, or run this job as you")
         # (an encrypted config can't be given root's own copies of the files it names — root_rclone_conf_copy
         # rewrites plain text only: a key file root may not use as it is would be read from your folders)
-        if encrypted and kv and kv.group(1).lower().endswith("_file"):
-            val = os.path.expanduser(kv.group(2))
+        if encrypted and key.endswith("_file"):
+            val = os.path.expanduser(val)
             if val.startswith("/") and not os.path.isdir(val) and not root_may_read(val):
-                return (f"it's encrypted and its `{kv.group(1)}` is {val} — a file root would read from your folders "
+                return (f"it's encrypted and its `{shown}` is {val} — a file root would read from your folders "
                         "at every run. Move that file somewhere only root can change, or use a config that isn't "
                         "encrypted, or run this job as you")
     return None
@@ -2274,11 +2311,11 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
     if rclone_conf_encrypted(text):
         return data, []   # (encrypted: can't be read here — copied as it is)
     out, extra, section = [], [], ""
-    for ln in text.splitlines():
+    for ln in text.removesuffix("\n").split("\n"):
         m = re.match(r"^\s*\[(.+)\]\s*$", ln)
         if m:   # (a short hash too: [a b] and [a_b] must never share a file)
             section = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1)) + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:6]
-        kv = re.match(r"^(\s*[\"'`]*)([A-Za-z0-9_]+)([\"'`]*\s*[=:]\s*)(.+?)\s*$", ln)
+        kv = RCLONE_CONF_LINE.match(ln)
         if kv and section:
             val = os.path.expanduser(kv.group(4))
             # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt

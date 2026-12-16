@@ -139,6 +139,8 @@ class SyncJobModal(EscModal):   # → dict | None
             with Horizontal(classes="form-row"):
                 yield Label("Keep what it deletes or replaces:")
                 kd = sync_keep_days(s)
+                # (the list reports its first value as the form opens: only a change is your choice — or a saved one)
+                self._keepdays_was, self._keepdays_chosen = str(kd), "keep_deleted_days" in s
                 yield Select([("for 7 days", "7"), ("for 14 days", "14"), ("for 30 days", "30"), ("no — delete it", "0")]
                              + ([(f"for {kd} days", str(kd))] if kd not in (0, 7, 14, 30) else []),
                              value=str(kd), allow_blank=False, id="s-keepdays")
@@ -301,10 +303,12 @@ class SyncJobModal(EscModal):   # → dict | None
                 # (how long kept copies stay: that mode's own default — two-way 30 days, others 14 — unless you chose)
                 if not getattr(self, "_keepdays_chosen", False):
                     with contextlib.suppress(Exception):   # (7 / 14 / 30 / off are always among the choices)
-                        self.query_one("#s-keepdays", Select).value = str(sync_keep_days({"mode": mode}))
+                        self._keepdays_was = str(sync_keep_days({"mode": mode}))
+                        self.query_one("#s-keepdays", Select).value = self._keepdays_was
             self._update_trigger_ui()
         elif sid == "s-keepdays":
-            self._keepdays_chosen = True
+            if str(event.value) != getattr(self, "_keepdays_was", None):
+                self._keepdays_was, self._keepdays_chosen = str(event.value), True
         elif sid == "s-tool":
             if str(event.value) == "rsync":
                 mode_sel = self.query_one("#s-mode", Select)

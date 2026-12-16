@@ -721,6 +721,8 @@ def fh_move_copies(old: Path, new: Path) -> str:
     with FH_LOCK:
         a = fh_load(old)
         new.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if old.is_dir() and os.path.samefile(old, new):      # (the same folder by another name, a link: "the old ones" are the only ones)
+            return ""
         if not a["files"] and not a["versions"]:
             return f"⚠ The copies in {old} have no readable list (index.json), so they stay there." if any((old / "v").glob("*")) else ""
         b = fh_load(new)
@@ -749,8 +751,11 @@ def fh_move_copies(old: Path, new: Path) -> str:
         got = fh_load(new)
         if len(got["versions"]) != len(b["versions"]) or set(got["files"]) != set(b["files"]):
             raise OSError(errno.EIO, "not all of them could be written there")
+        there = {(v.get("id"), v.get("path")): _fh_stored_path(v, new) for v in got["versions"] if v.get("stored")}
         for v in [v for v in a["versions"] if v.get("stored")]:
-            _fh_stored_path(v, old).unlink(missing_ok=True)
+            src, dst = _fh_stored_path(v, old), there.get((v.get("id"), v.get("path")))
+            if dst is not None and src.exists() and not os.path.samefile(src, dst):     # (its "v" may be a link to this one)
+                src.unlink(missing_ok=True)
         (old / "index.json").unlink(missing_ok=True)
         for d in (old / "v", old / "originals" / "v", old / "originals", old):
             with contextlib.suppress(OSError):

@@ -480,8 +480,8 @@
             self._result("↩ Undo", True, "\n".join(notes))
         self._confirm("↩ Undo this change?",
                       f"{a.get('what', '')}\n\n" + (
-                          f"{name} wasn't there before that change, so it's taken away again: its settings, script, timer and stored "
-                          "password, where it has them. What it backed up, copied or took stays." if added else
+                          f"{name} wasn't there before that change, so it's taken away again: its settings, script and timer, "
+                          "where it has them (and a config backup's stored passphrase: its archives still need it). What it backed up, copied or took stays." if added else
                           f"This puts {name} back the way it was before that change "
                           f"({time.strftime('%Y-%m-%d %H:%M', time.localtime(a.get('t', 0)))}). Later edits to it are "
                           "replaced. Today's version is logged here too, so you can undo the undo."),

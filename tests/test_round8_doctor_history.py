@@ -41,7 +41,8 @@ def app_like(state, sudo=False):
         yes()
     a._confirm = confirm
     for n in ("_act_undo", "_fh_settings_apply", "_fh_view_now", "_fh_read_now", "_fh_restore", "_fh_choices", "_fh_data", "_split_restic"):
-        setattr(a, n, types.MethodType(getattr(BM.BackupManagerApp, n), a))
+        if hasattr(BM.BackupManagerApp, n):      # (on older code a test must fail for its own reason)
+            setattr(a, n, types.MethodType(getattr(BM.BackupManagerApp, n), a))
     return a
 
 
@@ -166,6 +167,19 @@ def test_a_copies_folder_with_your_own_files_gets_a_folder_of_its_own(quiet, mon
     assert str(conf) in BM.fh_load()["files"] and BM.fh_dir() == BM.FH_DIR_DEFAULT
 
 
+def test_the_same_folder_by_another_name_loses_no_copy(quiet, monkeypatch):
+    """A link to the folder in use (/home → /var/home) isn't another folder: "moving" the copies there deleted them all."""
+    monkeypatch.setattr(BM, "save_state", lambda st: None)
+    conf = quiet / "my.txt"
+    conf.write_text("mine\n")
+    BM.fh_keep(str(conf), "a change", b"new\n")
+    (quiet / "link").symlink_to(BM.FH_DIR_DEFAULT)
+    a = app_like({})
+    a._fh_settings_apply({"dir": str(quiet / "link")})
+    idx = BM.fh_load()
+    assert str(conf) in idx["files"] and [BM.fh_version_data(v) for v in idx["versions"]] == [b"mine\n"]
+
+
 def test_copies_that_cant_be_moved_keep_the_old_folder(quiet, monkeypatch):
     monkeypatch.setattr(BM, "save_state", lambda st: None)
     conf = quiet / "my.txt"
@@ -237,6 +251,23 @@ def test_a_syncs_cron_line_is_its_own(monkeypatch, table, ok, cron, unread):
     monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: "/usr/bin/" + n)
     lines, un = BM.sync_cron_lines({"id": "photos", "trigger": "cron-root"})
     assert len(lines) == cron and un is unread and asked == [True]
+
+
+@pytest.mark.parametrize("trigger,ok,table,missing", [
+    ("cron-root", False, "sudo: a password is required", False), ("cron-user", False, "not allowed", False),
+    ("cron-user", True, "0 2 * * * /home/alex/photos-index.sh", True), ("cron-user", True, "0 1 * * * /b/x.sh {m}photos", False)])
+def test_the_doctor_calls_a_cron_line_missing_only_when_it_is(quiet, monkeypatch, trigger, ok, table, missing):
+    table = table.replace("{m}", BM.CRON_MARK)
+    real = BM._run_quiet
+    monkeypatch.setattr(BM, "crontab_read", lambda root=False: (ok, table))
+    monkeypatch.setattr(BM, "_run_quiet", lambda c, **k: ((0 if ok else 1, table) if "crontab" in c else real(c, **k)))
+    which = BM.shutil.which
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: "/usr/bin/crontab" if n == "crontab" else which(n, *a, **k))
+    job = {"id": "photos", "label": "photos", "source": str(quiet), "dest": str(quiet / "d"), "trigger": trigger, "mode": "copy",
+           "schedule": "0 1 * * *"}
+    assert BM.sync_on_cron(job)
+    got = [r["problem"] for r in BM.doctor_checks({"syncs": [job]})]
+    assert bool([p for p in got if "crontab line is missing" in p]) is missing
 
 
 # --- 6, 13: the security check ---

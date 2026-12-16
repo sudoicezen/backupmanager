@@ -1375,8 +1375,21 @@ exit 0
 
 def write_restore_kit(folder: Path) -> Path:
     p = Path(folder) / RESTORE_KIT_NAME
-    p.write_text(RESTORE_KIT_SH)
-    p.chmod(0o755)
+    with contextlib.suppress(OSError, ValueError):
+        if not p.is_symlink() and p.read_text(encoding="utf-8") == RESTORE_KIT_SH:
+            return p                # (it's there already: one another user or computer put there needn't be writable)
+    # (a new file of its own, moved into place: never written through a link someone placed at its name)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".bm-kit-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(RESTORE_KIT_SH)
+        with contextlib.suppress(OSError):      # (a share or USB stick that keeps no permissions: "bash <script>" works all the same)
+            os.chmod(tmp, 0o755)
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     return p
 
 
@@ -1641,6 +1654,70 @@ def cfgbak_not_in_it(state: dict) -> list[str]:
     return out
 
 
+def cfgbak_ssh_key_files(state: dict) -> set[Path]:
+    """The SSH keys a config backup takes along: the pairs in ~/.ssh, and the key of each saved host."""
+    key_files: set[Path] = set()
+    if SSH_DIR.is_dir():
+        for pub in SSH_DIR.glob("*.pub"):
+            key_files.add(pub)
+            priv = pub.with_suffix("")
+            if priv.exists():
+                key_files.add(priv)
+    for h in state.get("ssh_hosts", []):
+        if h.get("key_file"):
+            kp = Path(os.path.expanduser(h["key_file"]))
+            key_files.update({kp, kp.with_name(kp.name + ".pub")})
+    return key_files
+
+
+def cfgbak_ssh_keys_left(state: dict) -> list[str]:
+    """SSH keys your logins use that a config backup doesn't hold: one named in ~/.ssh/config, or ssh's own id_*, without
+    a .pub beside it. Named only — taking more private keys along is your choice."""
+    have = {str(p) for p in cfgbak_ssh_key_files(state)}
+    names: list[Path] = []
+    with contextlib.suppress(OSError):
+        for line in (SSH_DIR / "config").read_text(errors="replace").splitlines():
+            m = re.match(r"""(?i)\s*IdentityFile(?:\s*=\s*|\s+)(?:"([^"]+)"|(\S+))""", line)
+            if m:
+                names.append(Path(os.path.expanduser((m.group(1) or m.group(2)).replace("%d", str(HOME)))))
+    with contextlib.suppress(OSError):
+        names += sorted(SSH_DIR.glob("id_*"))
+    out: list[str] = []
+    for p in names:
+        if not p.is_absolute() or str(p) in have or str(p) in out or str(p).startswith(str(CONFIG_DIR) + "/"):
+            continue
+        with contextlib.suppress(OSError):
+            with open(p, "rb") as fh:
+                if CFGBAK_SSH_KEY_RE.match(fh.read(4096)):
+                    out.append(str(p))
+    return out
+
+
+def cfgbak_left_outside(state: dict, cats: set[str]) -> list[str]:
+    """What the jobs need that this config backup doesn't hold, because it lies elsewhere (only of the kinds you chose)."""
+    return (cfgbak_not_in_it(state) if "secrets" in cats else []) + (cfgbak_ssh_keys_left(state) if "sshkeys" in cats else [])
+
+
+def cfgbak_plan_files(state: dict) -> list[Path]:
+    """The private files root keeps for imported Backrest plans, worked out from the settings — for when their folder can't
+    be looked into (no password at hand): they're then named as left out, never quietly missing."""
+    out: list[Path] = []
+    for job in state.get("backrest_jobs") or []:
+        for d in br_dests(job):
+            if not d.get("name"):
+                continue
+            names = [f"{d['name']}.pass"] + ([f"{d['name']}.env"] if d.get("env") else [])
+            if br_repo_file(d):
+                names.append(f"{d['name']}.repo")
+            with contextlib.suppress(OSError):
+                if br_rclone_conf(d).startswith(str(BR_SECRET_DIR) + "/"):
+                    names.append(Path(br_rclone_conf(d)).name)
+            if d is job and job.get("pre_steps"):
+                names.append(f"{d['name']}.pre.sh")
+            out += [BR_SECRET_DIR / n for n in names if BR_SECRET_DIR / n not in out]
+    return out
+
+
 def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[dict]:
     """Every file backupmanager created or depends on, grouped by category.
 
@@ -1726,18 +1803,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
 
     for name in ("config", "known_hosts", "authorized_keys"):
         add("ssh", SSH_DIR / name)
-    key_files: set[Path] = set()
-    if SSH_DIR.is_dir():
-        for pub in SSH_DIR.glob("*.pub"):
-            key_files.add(pub)
-            priv = pub.with_suffix("")
-            if priv.exists():
-                key_files.add(priv)
-    for h in state.get("ssh_hosts", []):
-        if h.get("key_file"):
-            kp = Path(os.path.expanduser(h["key_file"]))
-            key_files.update({kp, kp.with_name(kp.name + ".pub")})
-    for kp in sorted(key_files):
+    for kp in sorted(cfgbak_ssh_key_files(state)):
         add("sshkeys", kp)
 
     sysd = Path("/etc/systemd/system")
@@ -1754,8 +1820,11 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     add("reference", Path("/etc/fstab"), root=True)
     if state.get("backrest_jobs"):   # migrated Backrest plans: their password / env files live in a root folder
         rc, out = _run_quiet(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-type", "f"], timeout=15)
-        for line in out.splitlines() if rc == 0 else []:
-            p = Path(line.strip())
+        # (couldn't look — no password at hand, on a timer: the files the plans must have, so the backup says they aren't in
+        # it. They were left out without a word, and a restored plan couldn't open its repository)
+        for p in [Path(x.strip()) for x in out.splitlines()] if rc == 0 else cfgbak_plan_files(state):
+            if ".bak-" in p.name:     # (the copy a restore made of what it replaced)
+                continue
             # (.rclone.conf / .repo: root's own copies of an rclone config and of a login address the plans use)
             if p.suffix in (".pass", ".env", ".sh", ".strict", ".repo") or p.name.endswith((".pre.sh", ".rclone.conf")) \
                     or ".rclone-" in p.name:   # (root's copies of key files an rclone config names)
@@ -1787,9 +1856,8 @@ def path_exists(p: Path, root: bool = False) -> bool:
         os.stat(p)
         return True
     except PermissionError:
-        if root:
-            return subprocess.run(["sudo", "-n", "test", "-e", str(p)], capture_output=True).returncode == 0
-        return True
+        # (sudo itself refused: can't tell, so counted as there — "not there" let a restore write over a newer password)
+        return not root or _run_quiet(["sudo", "-n", "test", "-e", str(p)])[0] == 0 or _run_quiet(["sudo", "-n", "true"])[0] != 0
     except OSError:
         return False
 
@@ -1828,6 +1896,7 @@ def _gpg_run(args: list[str], passphrase: str) -> tuple[bool, str]:
             [gpg, "--homedir", gh, "--batch", "--yes", "--no-symkey-cache", "--pinentry-mode", "loopback",
              "--passphrase-fd", "0", *args],
             input=passphrase + "\n", capture_output=True, text=True,
+            env={**os.environ, "LC_ALL": "C.UTF-8", "LANGUAGE": ""},   # (its messages are read: a wrong passphrase, a damaged file)
         )
     if res.returncode != 0:
         err = (res.stderr or res.stdout).strip().splitlines()
@@ -1836,15 +1905,15 @@ def _gpg_run(args: list[str], passphrase: str) -> tuple[bool, str]:
 
 
 def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, passphrase: str = "",
-                         progress=None, tag: str = "") -> tuple[bool, str, Path | None, str]:
+                         progress=None, tag: str = "", left: list[str] | None = None) -> tuple[bool, str, Path | None, str]:
     """Write the .tar.gz (or .tar.gz.gpg) into workdir. Returns (ok, summary or error, path, archive name).
-    A tag (scheduled job name) is added after the timestamp so rotation only touches that job's archives."""
+    A tag (scheduled job name) is added after the timestamp so rotation only touches that job's archives.
+    left: filled with the paths that couldn't be read."""
     chosen = [e for e in entries if e["cat"] in cats]
     if not chosen:
         return False, "Nothing selected to back up.", None, ""
-    host = re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname() or "host")
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    name = f"{CFGBAK_PREFIX}{host}-{stamp}" + (f"-{tag}" if tag else "") + ".tar.gz" + (".gpg" if passphrase else "")
+    stamp, mark = time.strftime("%Y%m%d-%H%M%S"), cfgbak_mark()
+    name = f"{CFGBAK_PREFIX}{cfgbak_host()}" + (f"-m{mark}" if mark else "") + f"-{stamp}" + (f"-{tag}" if tag else "") + ".tar.gz" + (".gpg" if passphrase else "")
     manifest = {
         "format": CFGBAK_FORMAT, "app_version": APP_VERSION, "created": time.strftime("%Y-%m-%d %H:%M:%S %z"),
         "hostname": socket.gethostname(), "user": os.environ.get("USER", ""), "home": str(HOME),
@@ -1931,6 +2000,8 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
         if not ok:
             return False, f"Encryption failed: {err}", None, ""
         final = enc
+    if left is not None:
+        left += [x["path"] for x in manifest["skipped"]]
     n_ok, n_skip, n_reb = len(manifest["files"]), len(manifest["skipped"]), len(manifest["rebuilt"])
     summary = f"{n_ok} file(s)" + (f", {n_skip} unreadable and skipped" if n_skip else "")
     if n_skip:   # (named: which ones, and why — a scheduled run says it as a ⚠️, never a quiet "ok")
@@ -1944,7 +2015,7 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
 
 def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, progress=None,
                            create_dir: bool = True) -> tuple[bool, str, str]:
-    """Copy a built archive to a local folder or a remote. Returns (ok, error, final location)."""
+    """Copy a built archive to a local folder or a remote. Returns (ok, error — or a note when it's ok, final location)."""
     if source == LOCAL_SOURCE:
         out_dir = Path(os.path.expanduser(dest_dir or str(CFGBAK_DEFAULT_DIR)))
         try:
@@ -1965,10 +2036,15 @@ def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, pr
                 with contextlib.suppress(OSError):
                     tmp.unlink()
                 raise
-            os.chmod(dest, 0o600)
-            write_restore_kit(out_dir)   # so the archive can be restored without backupmanager
+            with contextlib.suppress(OSError):   # (made private already; a share or USB stick may refuse any change of it)
+                os.chmod(dest, 0o600)
         except OSError as ex:
             return False, f"Couldn't write to {out_dir}: {ex.strerror or ex}", ""
+        try:
+            write_restore_kit(out_dir)   # so the archive can be restored without backupmanager
+        except OSError as ex:            # (the archive is whole and in place: said, never a failed backup)
+            return True, (f"the restore script {RESTORE_KIT_NAME} couldn't be put next to it ({ex.strerror or ex}) - "
+                          "there's one inside the archive"), str(dest)
         return True, "", str(dest)
     if not shutil.which("rclone"):
         return False, "rclone is not installed", ""
@@ -2034,15 +2110,29 @@ def create_config_backup(entries: list[dict], cats: set[str], dest_dir: str, sou
         if not ok or path is None:
             return False, summary, ""
         ok, err, where = deliver_config_archive(path, name, source, dest_dir, progress)
-        return (True, summary, where) if ok else (False, err, "")
+        return (True, summary + (f"\n   ℹ️ {err}" if err else ""), where) if ok else (False, err, "")
+
+
+# <host>, then -m and six hex digits of this computer's own mark: two computers with the same name share
+# a folder without rotating each other's archives. Older ones have none; older versions read it as part of the name.
+CFGBAK_HOST_RE = re.escape(CFGBAK_PREFIX) + r"(.+?)(?:-m([0-9a-f]{6}))?-(\d{8}-\d{6})"
+
+
+def cfgbak_mark() -> str:
+    """Six hex digits only this computer has, made from its machine id ("" = it has none). Never the id itself."""
+    try:
+        mid = Path("/etc/machine-id").read_text().strip()
+    except (OSError, ValueError):
+        return ""
+    return hashlib.sha256(b"backupmanager config backup " + mid.encode()).hexdigest()[:6] if re.fullmatch(r"[0-9a-f]{32}", mid) else ""
 
 
 def cfgbak_name_info(name: str) -> dict:
     """host, timestamp and schedule name from a config backup's file name."""
-    m = re.match(rf"^{re.escape(CFGBAK_PREFIX)}(.+?)-(\d{{8}}-\d{{6}})(?:-(.+?))?\.tar\.gz(?:\.gpg)?$", name)
+    m = re.match(rf"^{CFGBAK_HOST_RE}(?:-(.+?))?\.tar\.gz(?:\.gpg)?$", name)
     if not m:
         return {"host": "", "stamp": "", "schedule": ""}
-    return {"host": m.group(1), "stamp": m.group(2), "schedule": m.group(3) or ""}
+    return {"host": m.group(1), "stamp": m.group(3), "schedule": m.group(4) or ""}
 
 
 def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
@@ -2050,13 +2140,18 @@ def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
     out: list[dict] = []
     if source == LOCAL_SOURCE:
         d = Path(os.path.expanduser(folder or str(CFGBAK_DEFAULT_DIR)))
-        if not d.is_dir():
-            return [], f"{d} doesn't exist yet"
-        for p in d.iterdir():
-            if p.name.startswith(CFGBAK_PREFIX) and p.name.endswith((".tar.gz", ".tar.gz.gpg")) and p.is_file():
+        try:     # (a folder that may not be opened, a share that went away: said — it ended the app each time the page opened)
+            if not d.is_dir():
+                return [], f"{d} doesn't exist yet"
+            names = [p for p in d.iterdir() if p.name.startswith(CFGBAK_PREFIX) and p.name.endswith((".tar.gz", ".tar.gz.gpg"))]
+        except OSError as e:
+            return [], f"can't be looked into ({e.strerror or type(e).__name__})"
+        for p in names:
+            with contextlib.suppress(OSError):
                 st = p.stat()
-                out.append({"name": p.name, "location": str(p), "size": st.st_size,
-                            "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
+                if stat.S_ISREG(st.st_mode):
+                    out.append({"name": p.name, "location": str(p), "size": st.st_size,
+                                "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
     else:
         if not shutil.which("rclone"):
             return [], "rclone is not installed"
@@ -2137,18 +2232,17 @@ def cfgbak_pass_file(job: dict) -> Path:
 
 
 def cfgbak_archive_info(name: str, host: str | None = None) -> dict | None:
-    """Parse backupmanager-config-<host>-<YYYYmmdd-HHMMSS>[-<job>].tar.gz[.gpg]."""
-    m = re.match(r"^" + re.escape(CFGBAK_PREFIX) + r"(.+?)-(\d{8}-\d{6})(?:-([A-Za-z0-9_.-]+?))?\.tar\.gz(\.gpg)?$",
-                 name)
+    """Parse backupmanager-config-<host>[-m<mark>]-<YYYYmmdd-HHMMSS>[-<job>].tar.gz[.gpg]."""
+    m = re.match(rf"^{CFGBAK_HOST_RE}(?:-([A-Za-z0-9_.-]+?))?\.tar\.gz(\.gpg)?$", name)
     if not m:
         return None
     if host is not None and m.group(1) != host:
         return None
     try:
-        ts = time.mktime(time.strptime(m.group(2), "%Y%m%d-%H%M%S"))
+        ts = time.mktime(time.strptime(m.group(3), "%Y%m%d-%H%M%S"))
     except ValueError:
         return None
-    return {"host": m.group(1), "time": ts, "tag": m.group(3) or "", "encrypted": bool(m.group(4))}
+    return {"host": m.group(1), "mark": m.group(2) or "", "time": ts, "tag": m.group(4) or "", "encrypted": bool(m.group(5))}
 
 
 def cfgbak_host() -> str:
@@ -2156,16 +2250,23 @@ def cfgbak_host() -> str:
 
 
 def plan_config_prune(archives: list[dict], keep: int, max_days: int, tag: str | None = None,
-                      host: str | None = None, now: float | None = None) -> tuple[list[dict], list[dict]]:
+                      host: str | None = None, now: float | None = None, mark: str | None = None,
+                      unmarked: bool = True, protect: frozenset[str] | set[str] = frozenset()) -> tuple[list[dict], list[dict]]:
     """Which archives to delete. keep = newest N to keep (0 = no count limit); max_days = delete anything older
     (0 = no age limit). The newest matching archive is never deleted. tag None = every archive of the host,
-    "" = manual ones only, a name = that scheduled job's only. Returns (delete, keep)."""
+    "" = manual ones only, a name = that scheduled job's only. An archive with another computer's mark is never touched;
+    unmarked: also the older ones that carry only the computer's name (another one may have the same: only where you see
+    the list first). protect: names never deleted. Returns (delete, keep)."""
     now = now or time.time()
+    mark = cfgbak_mark() if mark is None else mark
     host = host if host is not None else cfgbak_host()
     matching = []
     for a in archives:
         info = cfgbak_archive_info(a["name"], host)
         if not info or (tag is not None and info["tag"] != tag):
+            continue
+        theirs = info.get("mark", "")
+        if theirs != mark and (theirs or not unmarked):
             continue
         matching.append({**a, **info})
     # (dated in the future: made while the clock was wrong — never "newer" than today's, which went instead)
@@ -2174,13 +2275,16 @@ def plan_config_prune(archives: list[dict], keep: int, max_days: int, tag: str |
     for i, a in enumerate(matching):
         too_many = keep > 0 and i >= keep
         too_old = max_days > 0 and (now - a["time"]) > max_days * 86400
-        (delete if i > 0 and (too_many or too_old) else kept).append(a)
+        (delete if i > 0 and (too_many or too_old) and a["name"] not in protect else kept).append(a)
     return delete, kept
 
 
 def delete_config_archive(location: str) -> tuple[bool, str]:
     if is_rclone_remote(location):
-        res = subprocess.run(["rclone", "deletefile", location], capture_output=True, text=True, timeout=300)
+        try:
+            res = subprocess.run(["rclone", "deletefile", location], capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return False, "rclone didn't answer within 5 minutes"
         return res.returncode == 0, (res.stderr or res.stdout).strip()[-200:]
     try:
         Path(location).unlink()
@@ -2189,13 +2293,31 @@ def delete_config_archive(location: str) -> tuple[bool, str]:
         return False, str(e.strerror or e)
 
 
+def cfgbak_whole_names() -> set[str]:
+    """Each schedule's newest archive that had everything in it: never rotated away while newer ones lack files (a run on a
+    timer can't read root's own) — it may be the only one with those passwords."""
+    out = set()
+    with contextlib.suppress(OSError):
+        for f in CFGBAK_STATUS_DIR.glob("*.json"):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                out.add(str(json.loads(f.read_text()).get("whole") or ""))
+    return out - {""}
+
+
 def prune_config_backups(source: str, folder: str, keep: int, max_days: int, tag: str | None = None,
-                         dry_run: bool = False) -> tuple[list[str], list[str], list[str]]:
-    """Returns (deleted or would-delete names, kept names, errors)."""
+                         dry_run: bool = False, unmarked: bool = True,
+                         stay: list[str] | None = None, whole: set[str] | None = None) -> tuple[list[str], list[str], list[str]]:
+    """Returns (deleted or would-delete names, kept names, errors). unmarked=False (nobody sees the list first): the older
+    ones without a computer's mark stay; the ones that would have gone are added to stay.
+    whole: archives never deleted (None = each schedule's newest whole one)."""
     archives, err = list_config_backups(source, folder)
     if err:
         return [], [], [err]
-    delete, kept = plan_config_prune(archives, keep, max_days, tag)
+    whole = cfgbak_whole_names() if whole is None else whole
+    delete, kept = plan_config_prune(archives, keep, max_days, tag, unmarked=unmarked, protect=whole)
+    if stay is not None and not unmarked:
+        gone = {a["name"] for a in delete}
+        stay += [a["name"] for a in plan_config_prune(archives, keep, max_days, tag, protect=whole)[0] if a["name"] not in gone]
     done, errors = [], []
     for a in delete:
         if dry_run:
@@ -2396,13 +2518,19 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
         if pw is not None and not gpg_binary():
             say("❌ gpg is not installed, so the backup can't be encrypted.")
             pw = None
+    if pw is not None and not job.get("dests"):
+        say("❌ This schedule has no place to save to, so nothing was backed up. Edit it and add one.")
+        pw = None
     ok_all = pw is not None
+    old = read_cfgbak_status(job)
+    old = old if isinstance(old, dict) else {}
+    whole, left = old.get("whole") or "", []     # left: what isn't in it (a path each)
     if ok_all:
         entries = collect_config_files(state)
         cats = set(job.get("cats") or [])
         with tempfile.TemporaryDirectory(prefix="bm-cfgbak-") as td:
             os.chmod(td, 0o700)
-            ok, summary, path, name = build_config_archive(entries, cats, Path(td), pw or "", None, job["name"])
+            ok, summary, path, name = build_config_archive(entries, cats, Path(td), pw or "", None, job["name"], left=left)
             if not ok or path is None:
                 say(f"❌ {summary}")
                 ok_all = False
@@ -2412,8 +2540,15 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                     # (root-only files without cached sudo, on a timer: the restore kit would lack them — the run
                     # still delivers what it has, but it's not "ok": a ⚠️ alert names them)
                     say("⚠️ Not everything is in it: the files above couldn't be read. Root-only ones need your "
-                        "password: run it once by hand (🛡 Config Backup › Run now), or keep them in a root job.")
+                        "password: run it by hand (🛡 Config Backup › ▶ Run Now asks for it), again whenever such a "
+                        "password changed. That whole archive is kept until there's a newer whole one.")
                     ok_all = None
+                    left = left or ["(files it couldn't read)"]
+                outside = cfgbak_left_outside(state, cats)
+                if outside:
+                    say("ℹ️ Not in it: files your jobs or logins use from outside backupmanager's own folder — keep a copy "
+                        "of them too: " + ", ".join(outside))
+                stored = False
                 for d in job.get("dests", []):
                     label = cfgbak_dest_label(d)
                     if d["source"] == LOCAL_SOURCE and d.get("mount") and not os.path.ismount(d["mount"]):
@@ -2441,13 +2576,24 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                                 fd_["folder"] = used
                                 save_state(fresh)
                     say(f"✅ {where}")
+                    if err:
+                        say(f"   ℹ️ {err}")
+                    if not left:
+                        stored = True
                     keep, days = int(job.get("keep", 0) or 0), int(job.get("max_days", 0) or 0)
                     if keep or days:
-                        gone, kept, errs = prune_config_backups(d["source"], d["folder"], keep, days, job["name"])
+                        stay: list[str] = []
+                        gone, kept, errs = prune_config_backups(d["source"], d["folder"], keep, days, job["name"],
+                                                                unmarked=False, stay=stay, whole=None if left else {name})
                         say(f"   rotation: {len(kept)} kept, {len(gone)} removed"
                             + (f" ({', '.join(gone)})" if gone else ""))
+                        if stay:
+                            say(f"   ℹ️ {len(stay)} older one(s) stay: their names don't say which computer made them, and "
+                                "another may have the same name. 🧹 Prune Now shows the list and removes them.")
                         for e in errs:
                             say(f"   ⚠️ {e}")
+                whole = name if stored else whole
+                left += [x for x in outside if x not in left]
     # sync jobs made for this schedule (🛡 Also Back Up / Sync the Archives) run right after it, so the new
     # archive goes out straight away instead of waiting for the sync's own schedule
     warned = ok_all is None
@@ -2456,7 +2602,8 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
         for sj in cfgbak_linked_syncs(state, job):
             script = sync_run_script(state, sj)
             if not script.exists():
-                say(f"⚠️ sync '{sj.get('label') or sj['id']}': its script is missing — open the job and Save it once")
+                say(f"⚠️ sync '{sj.get('label') or sj['id']}': its script is missing, so the archive wasn't copied — open the job and Save it once")
+                ok_all = False
                 continue
             try:
                 r = subprocess.run((["sudo", "-n"] if sj.get("trigger") == "cron-root" else []) + [str(script),
@@ -2471,21 +2618,32 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
             except subprocess.TimeoutExpired:
                 say(f"❌ sync '{sj.get('label') or sj['id']}': still running after an hour — stopped waiting")
                 ok_all = False
-    status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "warned": warned and ok_all, "log": lines[-40:]}
-    try:
-        CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
-        status["last_ok"] = time.time() if ok_all else read_cfgbak_status(job).get("last_ok")   # (the daily check reads it)
-        (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(status, indent=1))
-    except OSError:
-        pass
-    if not ok_all or warned:
+    # (files left out are an alert when the list grows, not every night: an alert that always comes is soon ignored)
+    told = [x for x in old.get("told") or [] if x in left]
+    status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "warned": warned and ok_all, "log": lines[-40:],
+              "whole": whole, "told": told, "last_ok": time.time() if ok_all else old.get("last_ok")}   # (last_ok: the daily check reads it)
+    write_cfgbak_status(job, status)
+    if not ok_all or set(left) - set(told):
         title = (f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems" if not ok_all else
                  f"⚠️ Config backup '{job['name']}' on {socket.gethostname()}: made, but files were left out")
-        _post_discord(job_webhook(state, job), title, "\n".join(lines), False)
-        if job_extras(state, job):
-            with contextlib.suppress(Exception):
-                send_notifications(state, title, "\n".join(lines), ok=False, discord=False, source="Config backup")
+        if cfgbak_alert(state, job, title, "\n".join(lines)) and left:   # (not sent: said again next time)
+            write_cfgbak_status(job, {**status, "told": left})
     return ok_all, lines
+
+
+def write_cfgbak_status(job: dict, status: dict) -> None:
+    with contextlib.suppress(OSError):
+        CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
+        (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(status, indent=1))
+
+
+def cfgbak_alert(state: dict, job: dict, title: str, text: str) -> bool:
+    """A schedule's alert, to the places it's set to. Did it reach any?"""
+    sent, report = not _post_discord(job_webhook(state, job), title, text, False), {}
+    if job_extras(state, job):
+        with contextlib.suppress(Exception):
+            send_notifications(state, title, text, ok=False, discord=False, source="Config backup", report=report)
+    return sent or bool(report.get("sent"))
 
 
 def cfgbak_linked_syncs(state: dict, job: dict) -> list[dict]:
@@ -2495,27 +2653,30 @@ def cfgbak_linked_syncs(state: dict, job: dict) -> list[dict]:
     return [j for j in state.get("syncs", []) if j.get("id") in ids or j.get("label") == label]
 
 
+def run_config_backup_safely(job: dict, state: dict, log=print) -> tuple[bool, list[str]]:
+    """run_config_backup_job, for the timer and ▶ Run Now alike: anything that stops it half-way is a failed run — said,
+    written down and alerted."""
+    try:
+        return run_config_backup_job(job, state, log)
+    except Exception as e:  # noqa: BLE001 — a full disk, say: it ended here without a word, and the page kept its last ✅
+        why = f"❌ It stopped: {type(e).__name__}: {e}"
+        old = read_cfgbak_status(job)
+        write_cfgbak_status(job, {**(old if isinstance(old, dict) else {}), "ok": False,
+                                  "time": time.strftime("%Y-%m-%d %H:%M"), "log": [why]})
+        why += "\nIs the disk (or /tmp) full?"
+        cfgbak_alert(state, job, f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} failed", why)
+        return False, why.splitlines()
+
+
 def run_scheduled_config_backup(name: str) -> int:
     state = load_state()
     job = next((j for j in state.get("cfgbak_jobs", []) if j.get("name") == name), None)
     if not job:
         print(f"No scheduled config backup named '{name}'.", file=sys.stderr)
         return 2
-    try:
-        ok, _ = run_config_backup_job(job, state)
-    except Exception as e:  # noqa: BLE001 — a full disk, say: it ended here without a word, and the page kept its last ✅
-        ok, why = False, f"❌ It stopped: {type(e).__name__}: {e}"
-        print(why, file=sys.stderr)
-        with contextlib.suppress(OSError):
-            old = read_cfgbak_status(job)
-            CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
-            (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(
-                {**old, "ok": False, "time": time.strftime("%Y-%m-%d %H:%M"), "log": [why]}, indent=1))
-        title = f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} failed"
-        _post_discord(job_webhook(state, job), title, why + "\nIs the disk (or /tmp) full?", False)
-        if job_extras(state, job):
-            with contextlib.suppress(Exception):
-                send_notifications(state, title, why, ok=False, discord=False, source="Config backup")
+    ok, lines = run_config_backup_safely(job, state)
+    if not ok and lines and lines[0].startswith("❌ It stopped"):
+        print(lines[0], file=sys.stderr)
     return 0 if ok else 1
 
 
@@ -2637,9 +2798,50 @@ def cfgbak_dest_for(entry: dict) -> Path:
 
 
 def remap_home(data: bytes, old_home: str, new_home: str) -> bytes:
+    """The old home folder's path → this one's, in a file's text. Only where a path of this computer starts: the same
+    words inside a place on a server, cloud or other drive (nas:/home/alex/docs, /mnt/usb/home/alex) stay as they are."""
+    old_home = old_home.rstrip("/")
     if not old_home or old_home == new_home:
         return data
-    return re.sub(re.escape(old_home.encode()) + rb"(?=[/\"'\s:]|$)", new_home.encode(), data)
+    new = new_home.encode()
+    return re.sub(re.escape(old_home.encode()) + rb"(?=[/\"'\s:;]|$)",
+                  lambda m: new if _local_path_starts(data, m.start()) else m.group(0), data)
+
+
+def _local_path_starts(data: bytes, i: int) -> bool:
+    """Does a path of this computer start at data[i] — or is it the rest of a longer path, or of an address?"""
+    c, before = data[i - 1:i] if i else b"", data[max(0, i - 300):max(0, i - 1)]
+    if c == b":":
+        # "/a:/home/alex" is a list (PATH=, a container's -v); "nas:/home/alex" and "alex@nas:/home/alex" are elsewhere
+        head = re.split(rb"[\s\"'=,;(|<>`]", before)[-1]
+        last = head.rsplit(b":", 1)[-1]
+        if b"@" in last and b"/" not in last:
+            return False
+        return head in (b"", b".") or any(x in head for x in (b"/", b"$", b"~")) or last in (b"local", b"file")
+    if c in (b"n", b"r", b"t") and before[-1:] == b"\\":            # ("\n/home/alex" in a quoted text)
+        return True
+    if c and c in b"-+@!":      # (systemd's ExecStart=-/…, bash's ${X:-/…})
+        return before[-1:] in b"=:-+@! \t\n\"'"
+    if data[max(0, i - 7):i] == b"file://" or re.search(rb"(?:^|[\s\"'])-[A-Za-z]$", data[max(0, i - 3):i]):
+        return True             # (-I/home/alex/key: an option and its value in one)
+    return re.match(rb"[A-Za-z0-9._~/)\]}\x80-\xff]", c) is None
+
+
+def remap_home_json(data: bytes, old_home: str, new_home: str) -> bytes:
+    """remap_home for a JSON file: value by value (a name that isn't plain ASCII is written as \\u00e9 in the file)."""
+    if not old_home or old_home.rstrip("/") == new_home:
+        return data
+
+    def walk(v):
+        if isinstance(v, str):
+            return remap_home(v.encode("utf-8", "surrogatepass"), old_home, new_home).decode("utf-8", "surrogatepass")
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return {walk(k): walk(x) for k, x in v.items()} if isinstance(v, dict) else v
+    try:
+        return json.dumps(walk(json.loads(data)), indent=2).encode()
+    except (ValueError, RecursionError):
+        return remap_home(data, old_home, new_home)
 
 
 def _drop_plugin_approvals(data: bytes) -> bytes:
@@ -2663,7 +2865,7 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
         dest = cfgbak_dest_for(f)
         data = blobs.get(f["member"], b"")
         if f["cat"] in CFGBAK_REMAP_CATS or (f["cat"] == "secrets" and f["path"].endswith(".json")):
-            data = remap_home(data, old_home, str(HOME))
+            data = (remap_home_json if f["path"].endswith(".json") else remap_home)(data, old_home, str(HOME))
         if dest == STATE_FILE:
             data = _drop_plugin_approvals(data)
         item = {**f, "dest": str(dest), "data": data}
@@ -2687,10 +2889,24 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
     return plan
 
 
+def _sudo_keep_copy(data: bytes, dest: Path, suffix: str) -> tuple[bool, str]:
+    """Before root writes data over a file that says something else: a copy of it beside it. Looked at now, as root — what
+    was seen without your password isn't known. Returns (may it be written over, the copy's path or why not)."""
+    if not path_exists(dest, True) or read_bytes_maybe_root(str(dest)) == data:
+        return True, ""
+    rc, out = _run_quiet(["sudo", "-n", "cp", "-p", "--", str(dest), f"{dest}{suffix}"], timeout=60)
+    if rc == 0:
+        return True, f"{dest}{suffix}"
+    _run_quiet(["sudo", "-n", "rm", "-f", "--", f"{dest}{suffix}"])
+    return False, f"left as it was: no copy of the present one could be made first ({out.strip()[-200:]})"
+
+
 def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") -> tuple[bool, str]:
     fh_keep(dest, "", data)       # 🗂 keep the original / this version first
-    if keep_bak and path_exists(dest, True):
-        subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
+    if keep_bak:
+        ok, why = _sudo_keep_copy(data, dest, keep_bak)
+        if not ok:
+            return False, why
     if str(dest).startswith(str(BR_SECRET_DIR) + "/"):   # Backrest's secrets: the folder stays root-only too
         subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
     res = root_install(data, dest, f"{mode:o}")
@@ -2699,14 +2915,37 @@ def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") 
     return res.returncode == 0, (res.stderr or res.stdout or b"").decode("utf-8", "replace").strip()
 
 
+def merge_fh_index(have: bytes, came: bytes, since: float) -> bytes:
+    """🗂 Changed Files' list from a config backup, put into the one that's here: every version and file either knows. A
+    file both know keeps this computer's record — unless the restore itself made it just now (since)."""
+    try:
+        a, b = json.loads(have), json.loads(came)
+    except ValueError:
+        return came
+    if not (isinstance(a, dict) and isinstance(b, dict) and isinstance(a.get("versions"), list) and
+            isinstance(b.get("versions"), list) and isinstance(a.get("files"), dict) and isinstance(b.get("files"), dict)):
+        return came
+
+    def when(v, key: str) -> float:
+        t = v.get(key) if isinstance(v, dict) else None
+        return float(t) if isinstance(t, (int, float)) else 0.0
+    seen = {(v.get("path"), v.get("id")) for v in a["versions"] if isinstance(v, dict)}
+    more = [v for v in b["versions"] if isinstance(v, dict) and (v.get("path"), v.get("id")) not in seen]
+    files = {**b["files"], **{k: r for k, r in a["files"].items() if k not in b["files"] or when(r, "first") < since}}
+    return json.dumps({**b, **a, "files": files, "versions": sorted(a["versions"] + more, key=lambda v: when(v, "when"))},
+                      indent=1).encode()
+
+
 def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reenable: bool,
                          progress=None) -> dict:
     """Write the chosen categories back. Returns counts and per-file notes for the report."""
     rep = {"written": [], "same": 0, "refused": [], "failed": [], "baks": 0, "enabled": [],
            "enable_failed": [], "skipped_enable": [], "reference": []}
-    suffix = ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+    suffix, t0 = ".bak-" + time.strftime("%Y%m%d-%H%M%S"), time.time()
     user_units = system_units = False
-    for i, it in enumerate(p for p in plan if p["cat"] in cats):
+    # (🗂 Changed Files' list last: a version it names whose copy isn't there yet would be dropped from it)
+    for i, it in enumerate(sorted((p for p in plan if p["cat"] in cats),
+                                  key=lambda p: p["cat"] == "history" and p["path"].endswith("/index.json"))):
         if progress:
             progress(f"Restoring {i + 1}: {it['path']}")
         st = it["status"]
@@ -2724,8 +2963,11 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                 rep["reference"].append(str(dest))
                 continue
             if it.get("root"):
-                ok, err = _sudo_install_bytes(it["data"], dest, it["mode"] or 0o644,
-                                              suffix if keep_bak and st == "changed" else "")
+                # (a repository password that differs: always copied first, like yours below)
+                ok, err = _sudo_keep_copy(it["data"], dest, suffix) if keep_bak or it["cat"] == "secrets" else (True, "")
+                if ok:
+                    rep["baks"] += bool(err)
+                    ok, err = _sudo_install_bytes(it["data"], dest, it["mode"] or 0o644)
                 if not ok:
                     rep["failed"].append(f"{it['path']}: {err}")
                     continue
@@ -2741,12 +2983,16 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                 if st == "changed" and (keep_bak or dest.suffix == ".pass" or it.get("cat") == "secrets"):
                     shutil.copy2(dest, dest.with_name(dest.name + suffix))
                     rep["baks"] += 1
-                tmp = dest.with_name(f".{dest.name}.restore-tmp")
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(it["data"])
-                os.chmod(tmp, it["mode"] or 0o600)
-                os.replace(tmp, dest)
+                with FH_LOCK if it["cat"] == "history" and dest.name == "index.json" else contextlib.nullcontext():
+                    data = it["data"]
+                    if it["cat"] == "history" and dest.name == "index.json" and dest.exists():
+                        data = merge_fh_index(dest.read_bytes(), data, t0)   # (replaced, it forgot every version kept since)
+                    tmp = dest.with_name(f".{dest.name}.restore-tmp")
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                    os.chmod(tmp, it["mode"] or 0o600)
+                    os.replace(tmp, dest)
                 user_units |= bool(it.get("unit"))
             rep["written"].append(it["path"])
         except OSError as e:

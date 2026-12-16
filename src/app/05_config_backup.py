@@ -264,21 +264,34 @@
             pw = v["pw1"] if v["encrypt"] == "gpg" else ""
             if pw and not self.require_dep_ids(["gpg"], "Encrypt config backup"):
                 return
+            self._cfgbak_sudo_first(cats)
             self.set_status("💾 Creating config backup…")
-            self._cfgbak_create_worker(entries, cats, folder, src, pw)
+            self._cfgbak_create_worker(cats, folder, src, pw)
 
         self.push_screen(FormModal("💾 Back Up backupmanager Configuration", fields, "Create Backup",
                                    "success", validate), go)
 
+    def _cfgbak_sudo_first(self, cats: set[str]) -> None:
+        """Made by hand: ask for your password when a file only root can read is wanted (a plan's repository password) —
+        without it the archive lacks it, and says so. (Root's job scripts can be made again: no question for those.)"""
+        if ("secrets" in cats and self.state.get("backrest_jobs")) or any(
+                e["root"] and not e["readable"] and e["cat"] in cats and not cfgbak_rebuildable(e)
+                for e in getattr(self, "cfgbak_entries", None) or []):
+            self._prime_sudo()
+
     @work(thread=True, exclusive=True, group="cfgbak-run")
-    def _cfgbak_create_worker(self, entries: list[dict], cats: set[str], folder: str, src: str, pw: str) -> None:
+    def _cfgbak_create_worker(self, cats: set[str], folder: str, src: str, pw: str) -> None:
         def progress(msg: str) -> None:
             self.call_from_thread(self.set_status, f"💾 {msg}")
 
-        ok, msg, where = create_config_backup(entries, cats, folder, src, pw, progress)
-        self.call_from_thread(self._cfgbak_created, ok, msg, where, bool(pw))
+        try:     # (the files as they are now: the page's list is from when it was opened, maybe without your password)
+            ok, msg, where = create_config_backup(collect_config_files(self.state), cats, folder, src, pw, progress)
+            outside = cfgbak_left_outside(self.state, cats)
+        except Exception as e:  # noqa: BLE001 — a full disk: said, it ended the whole app
+            ok, msg, where, outside = False, f"It stopped: {type(e).__name__}: {e}\nIs the disk (or /tmp) full?", "", []
+        self.call_from_thread(self._cfgbak_created, ok, msg, where, bool(pw), outside)
 
-    def _cfgbak_created(self, ok: bool, msg: str, where: str, encrypted: bool) -> None:
+    def _cfgbak_created(self, ok: bool, msg: str, where: str, encrypted: bool, outside: list[str]) -> None:
         if not ok:
             self.set_status(f"⚠️ Config backup failed: {msg}")
             self.push_screen(ResticSnapshotsModal("Config Backup Failed", msg))
@@ -287,9 +300,9 @@
         self._cfgbak_list_archives()
         self.push_screen(ResticSnapshotsModal("Config Backup Saved", "\n".join([
             f"Saved {msg} to:", f"  {where}", "",
-            *(["⚠️ NOT in it — password files that jobs use from outside backupmanager's own folder. Keep a copy of them too, or those "
-               "backups can't be opened on a new computer:", *[f"  • {x}" for x in cfgbak_not_in_it(self.state)], ""]
-              if cfgbak_not_in_it(self.state) else []),
+            *(["⚠️ NOT in it — password files and SSH keys that your jobs or logins use from outside backupmanager's own folder. "
+               "Keep a copy of them too, or those backups can't be opened on a new computer:", *[f"  • {x}" for x in outside], ""]
+              if outside else []),
             "🔒 Encrypted with your passphrase." if encrypted else
             "⚠️ NOT encrypted — it contains passwords and private keys. Store it somewhere safe.",
             "",
@@ -359,17 +372,20 @@
 
     @work(thread=True, exclusive=True, group="cfgbak-run")
     def _cfgbak_load_worker(self, arch: dict, pw: str) -> None:
-        with tempfile.TemporaryDirectory(prefix="bm-cfgrestore-") as td:
-            os.chmod(td, 0o700)
-            tar_path, err = fetch_config_backup(arch["location"], Path(td), pw)
-            manifest, blobs, plan = None, {}, []
-            if tar_path:
-                manifest, blobs, err = read_config_backup(tar_path)
-                if manifest:
-                    try:     # (a hand-made or damaged entry: said, never a crash in the middle of a recovery)
-                        plan = plan_config_restore(manifest, blobs)
-                    except Exception as e:  # noqa: BLE001
-                        manifest, plan, err = None, [], f"This config backup's list of files is damaged ({e}) — try an older backup."
+        manifest, blobs, plan, err = None, {}, [], ""
+        try:
+            with tempfile.TemporaryDirectory(prefix="bm-cfgrestore-") as td:
+                os.chmod(td, 0o700)
+                tar_path, err = fetch_config_backup(arch["location"], Path(td), pw)
+                if tar_path:
+                    manifest, blobs, err = read_config_backup(tar_path)
+                    if manifest:
+                        try:     # (a hand-made or damaged entry: said, never a crash in the middle of a recovery)
+                            plan = plan_config_restore(manifest, blobs)
+                        except Exception as e:  # noqa: BLE001
+                            manifest, plan, err = None, [], f"This config backup's list of files is damaged ({e}) — try an older backup."
+        except Exception as e:  # noqa: BLE001 — no room to unpack it, say: said, never the end of the app in a recovery
+            manifest, plan, err = None, [], f"It couldn't be opened: {type(e).__name__}: {e}\nIs the disk (or /tmp) full?"
         self.call_from_thread(self._cfgbak_show_plan, arch, manifest, plan, err)
 
     def _cfgbak_show_plan(self, arch: dict, manifest: dict | None, plan: list[dict], err: str) -> None:
@@ -1086,13 +1102,14 @@
         j = self._cfgbak_sched_selected()
         if not j:
             return
+        self._cfgbak_sudo_first(set(j.get("cats") or []))
         self.set_status(f"💾 Running scheduled config backup '{j['name']}'…")
         self._cfgbak_sched_run_worker(j)
 
     @work(thread=True, exclusive=True, group="cfgbak-run")
     def _cfgbak_sched_run_worker(self, job: dict) -> None:
-        ok, lines = run_config_backup_job(job, self.state,
-                                          log=lambda m: self.call_from_thread(self.set_status, f"💾 {m}"))
+        ok, lines = run_config_backup_safely(job, self.state,
+                                             log=lambda m: self.call_from_thread(self.set_status, f"💾 {m}"))
         self.call_from_thread(self._cfgbak_sched_ran, job, ok, lines)
 
     def _cfgbak_sched_ran(self, job: dict, ok: bool, lines: list[str]) -> None:
@@ -1190,8 +1207,9 @@
         fields = [
             {"kind": "note", "value": f"Delete old config backups of [bold]{cfgbak_host()}[/bold] in "
                                       f"[bold]{source_location(src, folder)}[/bold]. Backups of other computers "
-                                      "in the same folder are left alone. You'll see the list before anything "
-                                      "is deleted."},
+                                      "in the same folder are left alone — but older archives carry only the "
+                                      "computer's name: those of another one with the same name look the same. "
+                                      "You'll see the list before anything is deleted."},
             {"kind": "select", "id": "scope", "label": "Which backups:", "value": "manual",
              "options": [("Ones made by hand (💾 Back Up Config Now)", "manual"),
                          ("All of this computer's backups, including scheduled ones", "all")]},

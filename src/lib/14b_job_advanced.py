@@ -132,13 +132,18 @@ def keeps_extra(paths: list[str]) -> bool:
 
 
 # ----- a command of yours that ROOT will run: shown, and asked about, before it's installed -----
+STEP_KINDS = ("postgres", "mysql", "sqlite", "mongodb", "redis", "quiesce", "wake", "vm")   # (any other step: a command)
 ROOT_CMDS_OK: set[tuple[str, str]] = set()   # (job, command) you just said yes to
 
 
 def root_commands(kind: str, job: dict) -> list[str]:
-    """Your own commands among a root job's steps, as they'll run."""
-    return [str(s.get("command") or "").strip() for s in job.get("pre_steps") or []
-            if isinstance(s, dict) and s.get("type") == "command" and str(s.get("command") or "").strip()] if _root_hook(kind, job) else []
+    """Your own commands among a root job's steps, as they'll run: a command step's (a step of a kind this version doesn't know is written
+    as one too), and what a Wake-on-LAN step runs afterwards."""
+    if not _root_hook(kind, job):
+        return []
+    cmds = [str((s.get("sleep_after") if s.get("type") == "wake" else "" if s.get("type") in STEP_KINDS else s.get("command")) or "").strip()
+            for s in job.get("pre_steps") or [] if isinstance(s, dict)]
+    return [c for c in cmds if c]
 
 
 def root_commands_new(kind: str, job: dict) -> list[str]:
@@ -150,7 +155,8 @@ def root_commands_new(kind: str, job: dict) -> list[str]:
     have = (read_bytes_maybe_root(str(pre_hook_path(kind, job))) or b"").decode(errors="replace")
     known = {ln[len(ROOT_CMD_MARK):] for ln in have.splitlines() if ln.startswith(ROOT_CMD_MARK)}
     # (a file from before this was asked: what it runs already, as whole lines)
-    runs = [] if known else [c for c in cmds if f"\nbash -c {shlex.quote(c)} || {{ echo" in have]
+    runs = [] if known else [c for c in cmds if f"\nbash -c {shlex.quote(c)} || {{ echo" in have or
+                             f"\n        echo {shlex.quote(c)} > \"${{BM_AFTER_FILE:-" in have]
     return [c for c in dict.fromkeys(cmds) if root_cmd_id(c) not in known and c not in runs and (job_stem(kind, job), c) not in ROOT_CMDS_OK]
 
 

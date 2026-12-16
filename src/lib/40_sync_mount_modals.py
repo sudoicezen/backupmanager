@@ -396,7 +396,7 @@ class SyncJobModal(EscModal):   # → dict | None
                 self.app.notify(why + " Remove the steps, or change the job's settings.", severity="warning",
                                 timeout=12)
             work = {"id": (self.existing or {}).get("id") or "new-sync",
-                    "name": self.query_one("#s-label", Input).value.strip() or "sync",
+                    "name": self.query_one("#s-label", Input).value.strip() or "sync", "trigger": probe["trigger"],
                     "sources": [src] if src and not is_remote_location(src) else [], **self.draft}
 
             def changed() -> None:

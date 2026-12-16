@@ -146,7 +146,7 @@
                 return
             disks = vm_disks(v["vm"])
             covered = [d for d in disks if any(d == f or d.startswith(f.rstrip("/") + "/") for f in folders)]
-            unread = [d for d in disks if kind != "backrest" and not os.access(d, os.R_OK)]
+            unread = [d for d in disks if not _root_hook(kind, job) and not os.access(d, os.R_OK)]
             st = {"type": "vm", "vm": v["vm"], "mode": v["mode"], "uri": "qemu:///system",
                   "folder": os.path.expanduser(v["folder"].strip()),
                   "label": f"VM {v['vm']}: {dict(snapshot='live snapshot', pause='paused', shutdown='shut down')[v['mode']]}"
@@ -278,18 +278,24 @@
                 draft_cb()
                 self.set_status("✅ " + (msg or "Updated.") + " Saved with the job when you press Save.")
             else:
+                def without(why: str) -> None:      # (the steps are as they were when this menu opened, like root's file)
+                    job["pre_steps"] = steps
+                    steps[:] = opened
+                    job["pre_strict"] = bool(strict)
+                    save_state(self.state)
+                    self.set_status(why)
                 if _root_hook(kind, job) and not self._prime_sudo():
+                    without("❌ Nothing was changed: root runs these steps, so saving them needs your sudo password.")
                     return
                 new = root_commands_new(kind, job)
                 if new:
-                    def without() -> None:      # (declined: the steps are as they were when this menu opened)
-                        steps[:] = opened
-                        job["pre_strict"] = bool(strict)
-                        save_state(self.state)
-                        self.set_status("Nothing was changed: root doesn't run " + ("it." if len(new) == 1 else "them."))
-                    self._root_commands_ask([(kind, job, new)], lambda: saved(msg, reopen), without)
+                    self._root_commands_ask([(kind, job, new)], lambda: saved(msg, reopen), lambda: without(
+                        "Nothing was changed: root doesn't run " + ("it." if len(new) == 1 else "them.")))
                     return
                 ok, out = install_pre_hook(kind, job)
+                if not ok and _root_hook(kind, job):      # (listed as a step, and never run)
+                    without(f"❌ Nothing was changed: {out}")
+                    return
                 save_state(self.state)
                 if ok and any(st.get("type") == "quiesce" for st in job.get("pre_steps") or []):
                     out2 = self._quiesce_script_update(kind, job)
@@ -348,7 +354,10 @@
                     hook = Path(tmp)
                     want = hashlib.sha256(text.encode()).hexdigest()
                 else:
-                    install_pre_hook(kind, job)
+                    ok, out = install_pre_hook(kind, job)
+                    if not ok:      # (an older file of these steps would be tested)
+                        self._result("🗄️ Testing pre-backup steps", False, out)
+                        return
                     hook = pre_hook_path(kind, job)
                     want = ""
                 if kind == "backrest" and want:
@@ -361,7 +370,8 @@
                     cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "bash", str(hook)]
                 else:
                     cmd = ["bash", str(hook)]
-                self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, {**os.environ, "BM_PRESTEP_TEST": "1"})
+                self._engine_restore_run("🗄️ Testing pre-backup steps" + (
+                    " — as you (the job itself runs them as root)" if kind != "backrest" and _root_hook(kind, job) else ""), cmd, {**os.environ, "BM_PRESTEP_TEST": "1"})
 
         self.push_screen(ActionMenuModal(items, None, title), go)
 
@@ -464,7 +474,7 @@
         if not cli:
             fields.append({"kind": "note", "value": "[yellow]Docker / Podman isn't available — enter the container "
                                                     "name by hand.[/yellow]"})
-        elif kind != "backrest" and not plain:
+        elif not _root_hook(kind, job) and not plain:
             fields.append({"kind": "note", "value": "[yellow]⚠️ Your user can't run docker without sudo, and this job "
                                                     "runs as you, so the dump would fail. Add yourself to the docker "
                                                     "group (sudo usermod -aG docker $USER, then log out and in).[/yellow]"})
@@ -475,8 +485,8 @@
             {"kind": "select", "id": "type", "label": "Database:", "value": found[0]["kind"] if found else "postgres",
              "options": [("PostgreSQL (Immich, Nextcloud, Paperless…) — pg_dumpall", "postgres"),
                          ("MySQL / MariaDB — dump of all databases", "mysql")]},
-            {"kind": "input", "id": "user", "label": "Database user (Postgres: usually postgres; MySQL: root, or the app's user):",
-             "value": "postgres"},
+            {"kind": "input", "id": "user", "label": "Database user (empty = postgres for PostgreSQL, root for MySQL; or the app's user):",
+             "value": ""},
             {"kind": "input", "id": "folder", "value": default_folder, "browse": "folder",
              "label": "Save dumps in (any folder — if this job doesn't back it up, you're offered to add it):"},
             {"kind": "input", "id": "keep", "label": "Keep the newest N dumps there:", "value": "3"},
@@ -534,7 +544,7 @@
         if not cli:
             self._result("⏸ Pause containers", False, "Docker / Podman isn't available (or needs a password).")
             return
-        if kind not in ("backrest",) and cli[0] == "sudo":
+        if not _root_hook(kind, job) and cli[0] == "sudo":
             self._result("⏸ Pause containers", False,
                          "Your user can't run docker without sudo, and this job runs as you — it couldn't stop or "
                          "start them. Add yourself to the docker group (sudo usermod -aG docker $USER, then log out "
@@ -592,7 +602,7 @@
 
     def _presteps_add_cmd(self, kind: str, job: dict, saved) -> None:
         fields = [{"kind": "input", "id": "cmd", "label": "Command (runs with bash; "
-                                                         + ("as root" if _root_hook(kind, {"trigger": "manual", "id": "new", **job}) else "as you") + "):",
+                                                         + ("as root" if _root_hook(kind, job) else "as you") + "):",
                    "value": "", "placeholder": "e.g. docker stop paperless"},
                   {"kind": "input", "id": "label", "label": "Short description (optional):", "value": ""}]
 

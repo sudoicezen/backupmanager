@@ -836,10 +836,12 @@ def _empty_dir(p: str) -> bool:
 def _kopia_connected_to(cfg: Path, repo: str) -> bool | None:
     """Does this Kopia connection file lead to that repository (its address is written in it)? None: there's none, or it
     can't be read."""
-    where = (repo[len("rclone:"):] if repo.startswith("rclone:") else repo).rstrip("/")
+    # (~ and // are the same place: taken for another one, the run and the app looked for different connection files)
+    same = lambda p: os.path.normpath(os.path.expanduser(p))  # noqa: E731
+    where = same(repo[len("rclone:"):] if repo.startswith("rclone:") else repo)
     try:
         conf = json.loads(cfg.read_text())["storage"]["config"]
-        return where in [v.rstrip("/") for v in conf.values() if isinstance(v, str)]
+        return where in [same(v) for v in conf.values() if isinstance(v, str) and v]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -1060,6 +1062,31 @@ restore_current() {{ kopia snapshot restore "$1" "$2"; }}
 """ + _engine_driver("Kopia", "snapshots")
 
 
+def tar_slash_excludes(excludes: list[str], srcs: list[str], top: str) -> tuple[list[str], list[str]]:
+    """Excludes with a / at the end (node_modules/, as .gitignore has it) as tar takes them: (match anywhere, match from the
+    archive's top). tar matches nothing with that / there, so the folder was in every archive. Just cut off, such a
+    pattern took more than it said: data/ in a job for …/data matched the job's own folder (an empty archive), */ matched
+    everything, .*/ files like .env too."""
+    free, fixed = [], []
+    for ex in excludes:
+        x = ex.rstrip("/")
+        if x == ex or x.startswith("/"):
+            free += [x] if x else []
+            continue
+        if not re.sub(r"[*?/]", "", x) and "*" in x:     # (*/ : every folder there is — nobody's backup should be that)
+            continue
+        tail = "/*" if re.search(r"[*?\[]", x) else ""    # (with a wildcard: what's in such folders, never files of that name)
+        names = [s[len(top):].strip("/").split("/") for s in srcs]
+        if any(fnmatch.fnmatchcase("/".join(n[i:j]), x) for n in names for i in range(len(n)) for j in range(i + 1, len(n) + 1)):
+            inner = re.sub(r"^(\*\*/)+", "", x)
+            for n in names:
+                lit = re.sub(r"([\[\]*?\\])", r"\\\1", "/".join(n))
+                fixed += [f"{lit}/{inner}{tail}", f"{lit}/*/{inner}{tail}"]
+        else:
+            free.append(x + tail)
+    return free, fixed
+
+
 def _tar_script_body(job: dict) -> str:
     slug = job["name"]
     comp = job.get("compression", "zstd")
@@ -1067,17 +1094,16 @@ def _tar_script_body(job: dict) -> str:
     ext, comp_cmd, _ = TAR_COMPRESSION.get(comp, TAR_COMPRESSION["zstd"])
     encrypt = bool(job.get("encrypt"))
     full_ext = f".tar{ext}{'.gpg' if encrypt else ''}"
-    # (tar matches nothing with a / at the end — node_modules/, as .gitignore has it: the folder was in every archive)
-    excludes = [x.rstrip("/") for x in excl_list(job.get("excludes", "")) if x.rstrip("/")]
     # (a full path inside a folder it backs up: as tar sees it — from the archive's top, anchored. Given as it was, it
     # matched nothing, and what you left out was in every archive)
     srcs = [os.path.expanduser(s).rstrip("/") for s in job_sources(job)]
     top = os.path.dirname(srcs[0]).rstrip("/") if len(srcs) == 1 else ""
+    excludes, inside = tar_slash_excludes(excl_list(job.get("excludes", "")), srcs, top)
     full = [ex for ex in excludes if any(ex.startswith(s + "/") for s in srcs)]
     flag = lambda x: '--exclude="' + _bash_dq(x) + '"'  # noqa: E731
     exclude_flags = " ".join([flag(ex) for ex in excludes if ex not in full] +
-                             (["--anchored", *(flag(ex[len(top) + 1:].rstrip("/")) for ex in full), "--no-anchored"]
-                              if full else []))
+                             (["--anchored", *(flag(ex[len(top) + 1:].rstrip("/")) for ex in full), *map(flag, inside), "--no-anchored"]
+                              if full or inside else []))
     repos = restic_repos(job)
     dests = [r["repo"] for r in repos]
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in destination keeps its old job's file names

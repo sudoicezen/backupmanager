@@ -451,3 +451,39 @@ elif "restore" in a:
     r, note = go(6, [{**dest, "show": "r0", "maps": None}, dest])       # (something that breaks inside one destination)
     assert r.returncode == 1 and "RESULT: 4 identical, 0 changed since the backup, 1 failed" in r.stdout, r.stdout + r.stderr
     assert "failed" in note["title"] and "r0" in note["detail"] and "r1" not in note["detail"]
+
+
+@pytest.mark.parametrize("several", [False, True])
+def test_tar_exclude_with_a_slash_never_takes_more_than_it_says(world, several):
+    """"data/" in a job for …/data became a pattern for the job's own folder: an empty archive, "made". "*/" took everything,
+    ".*/" files like .env."""
+    needs("tar")
+    tmp, src, _pw, job = world
+    for f in ("data/x", "deep/data/x", "keep/f", ".cache/x"):
+        (src / f).parent.mkdir(parents=True, exist_ok=True)
+        (src / f).write_text("x")
+    (src / ".env").write_text("x")
+    extra = {}
+    if several:
+        two = tmp / "two"
+        two.mkdir()
+        (two / "b.txt").write_text("x")
+        assert BM.ensure_sync_marker(str(two))[0]
+        extra["sources"] = [str(src), str(two)]
+    dest = tmp / "t"
+    run(job("tar", "r8more", dest, excludes="data/\n*/\n.*/\n", compression="none", **extra))
+    names = subprocess.run(["tar", "-tf", str(next(dest.glob("r8more-*.tar")))], capture_output=True, text=True).stdout.split()
+    has = lambda f: any(n.endswith("/data/" + f) or n == "data/" + f for n in names)  # noqa: E731
+    assert has("a.txt") and has("keep/f") and has(".env"), names
+    assert not has("data/x") and not has("deep/data/x") and not has(".cache/x"), names
+    assert not several or any(n.endswith("two/b.txt") for n in names), names
+
+
+def test_kopia_connection_of_the_same_place_written_otherwise(tmp_path, monkeypatch):
+    """~/k is written into Kopia's file as the full path: taken for another repository, the app and the script named
+    different connection files."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = tmp_path / "c.config"
+    cfg.write_text(json.dumps({"storage": {"type": "filesystem", "config": {"path": str(tmp_path / "k")}}}))
+    assert BM._kopia_connected_to(cfg, "~/k") is True and BM._kopia_connected_to(cfg, f"{tmp_path}//k/") is True
+    assert BM._kopia_connected_to(cfg, f"{tmp_path}/k2") is False

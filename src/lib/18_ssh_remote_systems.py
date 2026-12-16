@@ -342,10 +342,8 @@ def ssh_config_hosts(path: Path | None = None) -> list[dict]:
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        key, _, val = line.partition(" ")
-        if "=" in key:
-            key, _, val = line.partition("=")
-        key, val = key.strip().lower(), val.strip()
+        key, val = (re.split(r"\s*=\s*|\s+", line, maxsplit=1) + [""])[:2]      # ("Host nas", "Host<tab>nas", "Host = nas": ssh takes them all)
+        key, val = key.lower(), val.strip()
         if key == "match":
             current = []
         elif key == "host":
@@ -423,6 +421,25 @@ lines.append(END)
 block = "\n".join(lines) + "\n"
 pat = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.S)
 shell = os.path.basename(os.environ.get("SHELL", ""))
+
+
+def put(f, text, like):
+    # beside the real file (a link stays a link), then swapped in: a full disk leaves the old one whole
+    real = f.resolve()
+    tmp = real.with_name(f"{real.name}.bm-new-{os.getpid()}")
+    try:
+        with open(tmp, "w", errors="surrogateescape") as fh:
+            if like.exists():
+                os.chmod(tmp, like.stat().st_mode & 0o7777)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, real)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
 targets = [home / ".bashrc"]
 if (home / ".zshrc").exists() or shell == "zsh":
     targets.append(home / ".zshrc")
@@ -436,8 +453,8 @@ for f in targets:
     if new != old:
         bak = f.with_name(f.name + ".bak-backupmanager")
         if f.exists() and not bak.exists():
-            bak.write_text(old, errors="surrogateescape")
-        f.write_text(new, errors="surrogateescape")
+            put(bak, old, f)
+        put(f, new, f)
         print(f"BM_EDITED={f}")
 if mode != "remove" and add_cmd and script.exists():
     if link.is_file() and not link.is_symlink() and "# backupmanager's launcher" in link.read_text(errors="replace"):
@@ -604,10 +621,11 @@ SSH_KEY_SETUP_HINT = ("Set up a key first: Remote & Security → SSH → 🔑 Ho
 
 
 def ssh_key_login_problem(user: str, host: str, port: str | int = 22, key_file: str = "",
-                          alias: str = "") -> str | None:
-    """None if `user@host` lets us in with an SSH key (no password); otherwise why not."""
+                          alias: str = "", shell: bool = True) -> str | None:
+    """None if `user@host` lets us in with an SSH key (no password); otherwise why not. shell=False: the key is enough — an
+    account that only takes files (SFTP only, "borg serve") refuses every command, and backups to it work."""
     who = alias or (f"{user}@{host}" if user else host)
-    ck = f"{who}|{port}|{key_file}"
+    ck = f"{who}|{port}|{key_file}|{shell}"      # (apart: "the key is accepted" never stands for "it runs commands")
     if time.time() - _SSH_KEY_OK.get(ck, 0) < 600:
         return None
     if not shutil.which("ssh"):
@@ -621,14 +639,18 @@ def ssh_key_login_problem(user: str, host: str, port: str | int = 22, key_file: 
         args += ["-i", os.path.expanduser(key_file)]
     args += [who, "true"]
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=20)
+        r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=20, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return f"{who} didn't answer over SSH."
-    if r.returncode == 0:
+    # (255 = ssh itself couldn't connect or log in; anything else is the answer of the computer that let us in)
+    if r.returncode == 0 or (not shell and r.returncode > 0 and r.returncode != 255):
         _SSH_KEY_OK[ck] = time.time()
         return None
     if ssh_key_changed(r.stderr or ""):
         return ssh_key_changed_text(who)
+    if r.returncode > 0 and r.returncode != 255:
+        return (f"🔒 {who} accepts your SSH key, but this login can't run commands there (an account for files only?). "
+                "This needs a login with a normal shell.")
     err = (r.stderr or "").strip().splitlines()[-1:] or [""]
     if re.search(r"permission denied|no more authentication|publickey", err[0], re.I) or not err[0]:
         return f"🔒 {who} doesn't accept an SSH key from you yet (it would need a password). {SSH_KEY_SETUP_HINT}"
@@ -644,6 +666,20 @@ def rclone_remote_settings(name: str) -> dict[str, str]:
                 k, v = line.split("=", 1)
                 conf[k.strip()] = v.strip()
     return conf
+
+
+def rclone_sftp_key_problem(name: str, conf: dict[str, str]) -> str | None:
+    """An SFTP remote whose key has a passphrase that rclone knows: ssh itself can't open that key, so rclone is asked."""
+    name = name.rstrip(":")
+    # (a password beside the key is left out of this one try: it has to be the key that lets us in)
+    where = f"{name},pass=:" if conf.get("pass") else f"{name}:"
+    rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", "--retries", "1", "--contimeout", "10s", where], timeout=60, input="")
+    # (it logged in, but the folder the login starts in can't be listed or isn't there: the key is fine)
+    if rc == 0 or "error in ListJSON" in out:
+        return None
+    last = (out.strip().splitlines() or ["no answer"])[-1][-200:]
+    return (f"🔒 The rclone remote {name}: couldn't log in to {conf.get('host', 'its SSH server')} with its key ({last}). "
+            "Check the key file and its passphrase (Remote Setup → Edit).")
 
 
 def rclone_signed_in(name: str) -> bool:
@@ -663,25 +699,32 @@ def ssh_policy_problem(locations: list[str]) -> str | None:
         target = None
         if is_ssh_location(loc):                                        # rsync: user@host:/path
             target = (loc.split("@", 1)[0], loc.split("@", 1)[1].split(":", 1)[0], "", "")
-        m = re.match(r"^sftp:(?://)?(?:([^@/]+)@)?([^:/]+)(?::(\d+))?[:/]", loc)   # restic sftp:
+        host = r"(?:([^@/]+)@)?(\[[^\]/]+\]|[^:/]+)(?::(\d+))?"      # (an IPv6 address stands in [ ]; ssh wants it without)
+        m = (re.match(rf"^sftp:(?://)?{host}[:/]", loc)                # restic sftp:
+             or re.match(rf"^ssh://{host}/", loc))                     # borg ssh://
         if m:
-            target = (m.group(1) or "", m.group(2), m.group(3) or "", "")
-        m = re.match(r"^ssh://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?/", loc)              # borg ssh://
-        if m:
-            target = (m.group(1) or "", m.group(2), m.group(3) or "", "")
+            target = (m.group(1) or "", m.group(2).strip("[]"), m.group(3) or "", "")
         rm = re.match(r"^(?:rclone:)?([^/:\s][^:]*):", loc)
         if target is None and rm and (is_rclone_remote(loc) or loc.startswith("rclone:")):
             conf = rclone_remote_settings(rm.group(1))
             if conf.get("type") == "sftp":
                 keyed = conf.get("key_file") or conf.get("key_pem") or conf.get("key_use_agent", "").lower() == "true"
+                if not keyed and not conf.get("pass") and conf.get("ask_password", "").lower() != "true":
+                    return (f"🔒 The rclone remote {rm.group(1)}: names no key file, so it relies on the ssh-agent of your login. "
+                            "Scheduled jobs usually can't reach that. Edit the remote (Remote Setup → Edit) and set its "
+                            "key file. " + SSH_KEY_SETUP_HINT)
                 if not keyed:
                     return (f"🔒 The rclone remote {rm.group(1)}: logs in to {conf.get('host', 'its SSH server')} with "
                             "a password. Mounts, sync jobs and backups only use SSH remotes that log in with a key — "
                             "edit the remote (Remote Setup → Edit) to use a key file instead. " + SSH_KEY_SETUP_HINT)
-                if conf.get("key_file"):
+                if conf.get("key_file") and conf.get("key_file_pass"):
+                    why = rclone_sftp_key_problem(rm.group(1), conf)
+                    if why:
+                        return why
+                elif conf.get("key_file"):
                     target = (conf.get("user", ""), conf.get("host", ""), conf.get("port") or 22, conf["key_file"])
         if target and target[1]:
-            why = ssh_key_login_problem(*target)
+            why = ssh_key_login_problem(*target, shell=False)
             if why:
                 return why
     return None

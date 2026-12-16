@@ -48,7 +48,7 @@ def wg_next_address(t: dict) -> str:
                     pass
     for host in net.hosts():
         if str(host) not in used:
-            return f"{host}/32"
+            return f"{host}/{host.max_prefixlen}"
     return ""
 
 
@@ -253,6 +253,24 @@ def wg_nat_rules(t: dict) -> tuple[list[str], list[str]]:
     return up, down
 
 
+def wg_device_ips(t: dict, allowed: str) -> str:
+    """One device's addresses as written to a config. An IPv6 device got "/32" (its whole network: the last device added took
+    everyone's traffic) from earlier versions: put right where it's an address of the tunnel itself. A /32 network behind a
+    device stays, also when it was typed with a host part (2001:db8::1/32)."""
+    out, own = [], []
+    for a in str(t.get("address", "")).split(","):
+        with contextlib.suppress(ValueError):
+            own.append(ipaddress.ip_interface(a.strip()).network)
+    for a in (x.strip() for x in allowed.split(",")):
+        with contextlib.suppress(ValueError):
+            i = ipaddress.ip_interface(a)
+            if i.version == 6 and i.network.prefixlen == 32 and i.ip != i.network.network_address and \
+                    any(i.ip in n for n in own):
+                a = f"{i.ip}/128"
+        out.append(a)
+    return ", ".join(out)
+
+
 def wg_render_conf(t: dict) -> str:
     """The local /etc/wireguard/<name>.conf. The private key lives in <name>.key next to it (root only) and is
     loaded by PostUp, so the config can be regenerated without ever reading the key back."""
@@ -284,7 +302,7 @@ def wg_render_conf(t: dict) -> str:
     for pr in t.get("peers", []):
         lines += ["", f"# {pr.get('name', 'peer')}", "[Peer]", f"PublicKey = {pr['public_key']}"]
         if pr.get("allowed_ips"):
-            lines.append(f"AllowedIPs = {pr['allowed_ips']}")
+            lines.append(f"AllowedIPs = {wg_device_ips(t, pr['allowed_ips']) if t.get('role') == 'server' else pr['allowed_ips']}")
         if pr.get("endpoint"):
             lines.append(f"Endpoint = {pr['endpoint']}")
         if pr.get("keepalive"):
@@ -389,9 +407,21 @@ def wg_client_conf(t: dict, peer: dict, peer_priv: str, endpoint: str, routing: 
     return "\n".join(lines) + "\n"
 
 
+def wg_join(have: str, more: str) -> str:
+    """A setting that may stand on several lines: all of them, in one."""
+    return ", ".join(x.strip() for x in f"{have},{more}".split(",") if x.strip())
+
+
+def wg_left_out(line: str) -> str:
+    """A line that isn't taken over, as shown on the screen: never a key that stands in the wrong place."""
+    k = line.split("=", 1)[0].strip()
+    return f"{k} = (a key, not shown)" if k.lower().endswith("key") else line[:90]
+
+
 def parse_wg_conf(text: str) -> tuple[dict, str]:
-    """A wg-quick config (e.g. from a VPN provider) → interface dict + peers, plus the private key."""
-    iface: dict = {"peers": []}
+    """A wg-quick config (e.g. from a VPN provider) → interface dict + peers, plus the private key.
+    iface["left_out"]: the lines that aren't taken over — to be said (a provider's kill switch is in PostUp)."""
+    iface: dict = {"peers": [], "left_out": []}
     cur = None
     priv = ""
     for raw in text.splitlines():
@@ -412,13 +442,17 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
         if cur is iface:
             if k == "privatekey":
                 priv = v
-            elif k in ("address", "dns", "listenport", "mtu", "table"):
-                iface[{"listenport": "listen_port"}.get(k, k)] = v
+            elif k in ("address", "dns"):      # (may stand on several lines: the last one alone left IPv4 outside the tunnel)
+                iface[k] = wg_join(iface.get(k, ""), v)
+            elif k == "mtu":
+                iface[k] = v
+            elif not (k == "saveconfig" and v.lower() != "true") and not (k == "table" and v.lower() == "auto"):
+                iface["left_out"].append(wg_left_out(line))
         else:
             if k == "publickey":
                 cur["public_key"] = v
             elif k == "allowedips":
-                cur["allowed_ips"] = v
+                cur["allowed_ips"] = wg_join(cur.get("allowed_ips", ""), v)
             elif k == "endpoint":
                 cur["endpoint"] = v
             elif k == "persistentkeepalive":
@@ -426,6 +460,8 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
             elif k == "presharedkey":
                 return {}, "This config uses a PresharedKey, which the guided setup doesn't support yet — " \
                            "copy it to /etc/wireguard yourself."
+            else:
+                iface["left_out"].append(wg_left_out(line))
     if not priv or not iface.get("address") or not iface["peers"]:
         return {}, "That doesn't look like a WireGuard client config (needs [Interface] with PrivateKey and " \
                    "Address, and at least one [Peer])."
@@ -505,7 +541,9 @@ def wg_parse_any(text: str) -> dict:
         k, v = (x.strip() for x in line.split("=", 1))
         k = k.lower()
         if cur is iface:
-            if k in ("address", "dns", "listenport", "mtu"):
+            if k in ("address", "dns"):
+                iface[k] = wg_join(iface.get(k, ""), v)
+            elif k in ("listenport", "mtu"):
                 iface[{"listenport": "listen_port"}.get(k, k)] = v
             elif k in ("postup", "preup"):
                 iface["has_hooks"] = True
@@ -513,7 +551,7 @@ def wg_parse_any(text: str) -> dict:
             key = {"publickey": "public_key", "allowedips": "allowed_ips", "endpoint": "endpoint",
                    "persistentkeepalive": "keepalive"}.get(k)
             if key:
-                cur[key] = v
+                cur[key] = wg_join(cur.get(key, ""), v) if key == "allowed_ips" else v
             elif k == "presharedkey":
                 cur["psk"] = True
     return iface
@@ -521,6 +559,15 @@ def wg_parse_any(text: str) -> dict:
 
 def wg_iface_up(name: str) -> bool:
     return Path(f"/sys/class/net/{name}").exists()
+
+
+# $1 = the interface. wg-quick takes a tunnel's DNS server out of openresolv on the way down only when the config it reads then
+# still has a DNS line (the name's prefix as wg-quick's resolvconf_iface_prefix makes it)
+WG_DNS_GONE = r"""
+command -v resolvconf >/dev/null 2>&1 || exit 0
+P=$(sed -n 's/^\([A-Za-z0-9-]\{1,\}\)\*$/\1./p' /etc/resolvconf/interface-order 2>/dev/null | head -n 1)
+resolvconf -d "$P$1" -f
+"""
 
 
 def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
@@ -533,13 +580,15 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
         if not ok:
             return False, f"Couldn't write the key: {err}"
     conf = WG_DIR / f"{t['name']}.conf"
+    had_dns = _run_quiet(["sudo", "-n", "grep", "-qiE", r"^[[:space:]]*DNS[[:space:]]*=", str(conf)], timeout=15)[0] == 0
     subprocess.run(["sudo", "-n", "sh", "-c", f"[ -f {shlex.quote(str(conf))} ] && cp -p {shlex.quote(str(conf))} "
                                               f"{shlex.quote(str(conf))}.bak-backupmanager; "
                                               # (and the very first one, which no later save replaces)
                                               f"[ -f {shlex.quote(str(conf))} ] && cp -pn {shlex.quote(str(conf))} "
                                               f"{shlex.quote(str(conf))}.first-backupmanager || true"],
                    capture_output=True)
-    ok, err = _sudo_install_bytes(wg_render_conf(t).encode(), conf, 0o600)
+    text = wg_render_conf(t)
+    ok, err = _sudo_install_bytes(text.encode(), conf, 0o600)
     if not ok:
         return False, f"Couldn't write {conf}: {err}"
     notes = "".join("\n⚠️ " + n for n in wg_setup_notes(t))
@@ -550,6 +599,8 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
         else:
             rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"wg-quick down {shlex.quote(t['name'])}; "
                                                             f"wg-quick up {shlex.quote(t['name'])}"], timeout=60)
+        if had_dns and "\nDNS = " not in text:
+            _run_quiet(["sudo", "-n", "sh", "-c", WG_DNS_GONE, "sh", t["name"]], timeout=20)
         if rc != 0:
             return False, f"Saved, but restarting the tunnel failed: {out.strip()[-300:]}{notes}"
         return True, f"Saved and restarted {t['name']}.{notes}"

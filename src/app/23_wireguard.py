@@ -310,7 +310,7 @@
                             "allowed_ips": wg_network(v["address"].strip()), "keepalive": "25"}]}
             self._wg_finish_new(t, priv, v["start"], v["boot"], [],
                                 f"This computer's public key: {pub}\nAdd it on the server as a peer with "
-                                f"AllowedIPs = {str(ipaddress.ip_interface(t['address']).ip)}/32.")
+                                f"AllowedIPs = {(me := ipaddress.ip_interface(t['address']).ip)}/{me.max_prefixlen}.")
 
         self.push_screen(FormModal("🔌 New WireGuard client", fields, "Create", "success", validate), go)
 
@@ -325,6 +325,8 @@
             {"kind": "checkbox", "id": "boot", "value": False, "label": "Start at boot"},
             {"kind": "note", "value": "[dim]The private key goes into /etc/wireguard/<name>.key (root only). Delete "
                                       "the downloaded file afterwards.[/dim]"},
+            {"kind": "checkbox", "id": "ok_left", "value": False,
+             "label": "Import it even if some of its lines can't be taken over (you're told which ones first)"},
         ]
         client = wg_ssh_client()
         if client:
@@ -348,6 +350,10 @@
             conf, why = parse_wg_conf(f.read_text(errors="replace"))
             if not conf:
                 return why
+            if conf["left_out"] and not v.get("ok_left"):
+                return ("These lines of the file wouldn't be taken over: " + " · ".join(conf["left_out"]) + " — a kill switch is often "
+                        "in PostUp / PreDown. Tick 'Import it even if…' to go on without them, or copy the file to /etc/wireguard "
+                        "yourself and use 🔍 Add Existing Tunnels, which keeps them.")
             full = any(wg_sends_all(p.get("allowed_ips", "")) or "::/0" in p.get("allowed_ips", "")
                        for p in conf["peers"])
             keep = full and v.get("keep_ssh") and ":" not in client
@@ -377,6 +383,9 @@
             for i, p in enumerate(t["peers"]):
                 p.setdefault("name", "server" if i == 0 else f"peer{i + 1}")
             note = f"Imported from {f}. You can delete that file now."
+            if conf["left_out"]:
+                note = (f"Imported from {f}. Keep that file: these lines of it were NOT taken over (a kill switch in them doesn't work "
+                        "here):\n" + "\n".join(f"  {x}" for x in conf["left_out"]))
             gw = next((p for p in t["peers"] if wg_sends_all(p.get("allowed_ips", ""))), None)
             if full and gw and client and v.get("keep_ssh") and ":" not in client and not wg_via_tunnel(client, t):
                 # 'Everything' except this SSH session (and the server itself, or the packets would loop)
@@ -474,7 +483,11 @@
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            nets, _ = resolve_targets(v["nets"])
+            # (looked up again here: a name that can't be found now would quietly be left out)
+            nets, err = resolve_targets(v["nets"])
+            if err:
+                self._result("🧭 Routing", False, f"{err} Nothing was changed.")
+                return
             users, _ = parse_user_list(v["users"])
             routing = {"mode": v["mode"], "nets": nets, "users": users, "killswitch": bool(v["kill"]) and bool(users),
                        "full_except_lan": bool(v["lan"]), "exclude": routing_of(v)["exclude"]}
@@ -483,7 +496,12 @@
                 # with an exclusion list wg-quick can't use its fwmark trick, so the server itself must stay
                 # outside the tunnel or the encrypted packets would loop back into it
                 host = t["peers"][0].get("endpoint", "").rsplit(":", 1)[0].strip("[]")
-                ips, _err = resolve_targets(host)
+                ips, err = resolve_targets(host)
+                if host and not ips:
+                    self._result("🧭 Routing", False, f"The server's address ({host}) can't be looked up right now. With 'Everything' "
+                                 "and something kept direct, the server must stay out of the tunnel, or nothing gets through — so "
+                                 "nothing was changed. Try again when the name can be found (or use its IP address).")
+                    return
                 routing["exclude"] = routing["exclude"] + [x for x in ips if ":" not in x]
             before = json.loads(json.dumps(t))
             wg_clear_user_rules(t)

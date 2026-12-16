@@ -79,7 +79,7 @@ def ssh_key_advice(k: dict) -> list[str]:
     elif f["type"] == "ssh-rsa" and 0 < f["bits"] < 3072:
         out.append(f"RSA {f['bits']} bits: weaker than recommended (3072+). Make a new Ed25519 key.")
     label = f["comment"].strip('"\'')
-    host = label.rsplit("@", 1)[1].split()[0].strip('"\'') if "@" in label else ""
+    host = (label.rsplit("@", 1)[1].split() or [""])[0].strip('"\'') if "@" in label else ""
     me = os.uname().nodename
     # (an e-mail address as the label — many guides say to — or localhost isn't a computer's name)
     if host and "." not in host and host.lower() not in ("localhost", me.split(".")[0].lower()):

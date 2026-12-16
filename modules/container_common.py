@@ -666,16 +666,50 @@ def _unquote(v: str) -> str:
     return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
 
 
+def _env_value_end(lines: list[str], i: int) -> int:
+    """The index of the last line of the value that starts on line i: a quoted value may go on over several lines (a
+    key, a certificate). i itself when it doesn't, or when its quote is never closed."""
+    v = lines[i].split("=", 1)[1].strip() if "=" in lines[i] else ""
+    q = v[:1]
+    if not q or q not in "'\"" or q in v[1:]:
+        return i
+    for j in range(i + 1, len(lines)):
+        if q in lines[j]:
+            # (NAME="… on that line: another value starts there, so the first one was never closed)
+            again = re.match(rf"^\s*(export\s+)?[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*{q}", lines[j])
+            return i if again or not re.search(rf"{q}\s*(#.*)?$", lines[j]) else j
+    return i
+
+
+def _env_entries(text: str):
+    """(1-based line, the line, ends on another line?) for every setting or stray line of a .env file."""
+    lines, i = text.splitlines(), 0
+    while i < len(lines):
+        t = lines[i].strip()
+        if not t or t.startswith("#"):
+            i += 1
+            continue
+        end = _env_value_end(lines, i)
+        yield i + 1, t, end > i
+        i = end + 1
+
+
 def parse_env_text(text: str) -> dict[str, int]:
     """KEY → 1-based line of a .env file."""
     keys: dict[str, int] = {}
-    for n, line in enumerate(text.splitlines(), 1):
-        t = line.strip()
-        if not t or t.startswith("#") or "=" not in t:
-            continue
-        k = t[7:] if t.startswith("export ") else t
-        keys[k.split("=", 1)[0].strip()] = n
+    for n, t, _more in _env_entries(text):
+        if "=" in t:
+            k = t[7:] if t.startswith("export ") else t
+            keys[k.split("=", 1)[0].strip()] = n
     return keys
+
+
+def env_setting(text: str, key: str) -> str:
+    """One setting's value in a .env file, '' when it isn't there (the last one wins, as compose reads it)."""
+    n = parse_env_text(text).get(key)
+    v = text.splitlines()[n - 1].split("=", 1)[1].strip() if n else ""
+    quoted = re.match(r"""^(['"])(.*?)\1\s*(#.*)?$""", v)
+    return quoted.group(2) if quoted else _unquote(v)
 
 
 def _prob(sev, target, line, msg, hint="", fix=None) -> dict:
@@ -684,10 +718,7 @@ def _prob(sev, target, line, msg, hint="", fix=None) -> dict:
 
 def lint_env(text: str) -> list[dict]:
     out, seen = [], {}
-    for n, line in enumerate(text.splitlines(), 1):
-        t = line.strip()
-        if not t or t.startswith("#"):
-            continue
+    for n, t, more in _env_entries(text):
         body = t[7:] if t.startswith("export ") else t
         if "=" not in body:
             out.append(_prob("❌", "env", n, f"'{t[:40]}' has no '=' — every line must be NAME=value.",
@@ -704,7 +735,7 @@ def lint_env(text: str) -> list[dict]:
             out.append(_prob("❌", "env", n, f"'{k}' isn't a valid variable name.",
                              "Use letters, digits and _ only, and don't start with a digit."))
         vs = v.strip()
-        if vs[:1] in "'\"" and (len(vs) < 2 or not vs.rstrip().endswith(vs[0])) and "#" not in vs[1:]:
+        if not more and vs[:1] in "'\"" and (len(vs) < 2 or not vs.rstrip().endswith(vs[0])) and "#" not in vs[1:]:
             out.append(_prob("❌", "env", n, f"The value of {k} opens a {vs[0]} quote that's never closed.",
                              f"Add the closing {vs[0]} at the end of the line."))
         if k in seen:
@@ -715,8 +746,9 @@ def lint_env(text: str) -> list[dict]:
 
 
 def _key_tree(lines: list[str]):
-    """(line index, indent, key, value, path) for every 'key: value' line, skipping list items and block text."""
-    stack: list[tuple[int, str]] = []
+    """(line index, indent, key, value, path, scope) for every 'key: value' line, skipping list items and block text.
+    scope: the path with the list item a key is in — two items of a list may each have a source:."""
+    stack: list[tuple[int, str | None, str]] = []      # (indent, key — None for a list item, its name in scope)
     block_indent = None
     out = []
     for i, raw in enumerate(lines):
@@ -729,10 +761,13 @@ def _key_tree(lines: list[str]):
             block_indent = None
         st = raw.strip()
         is_item = st.startswith("- ") or st == "-"
-        while stack and (stack[-1][0] > ind if is_item else stack[-1][0] >= ind):
+        while stack and (stack[-1][0] > ind if is_item and stack[-1][1] is not None else stack[-1][0] >= ind):
             stack.pop()      # a list may sit at the same indent as its key ("ports:" / "- 80:80")
+        path, scope = [k for _, k, _s in stack if k is not None], [s for _, _k, s in stack]
+        if is_item:
+            stack.append((ind, None, f"- {i}"))
         if st.startswith("- "):
-            out.append((i, ind, None, st[2:].strip(), [k for _, k in stack]))
+            out.append((i, ind, None, st[2:].strip(), path, scope))
             m = re.match(r"^-\s+([A-Za-z0-9_.\-]+)\s*:(\s|$)", st)
             if m and st.rstrip().endswith(("|", ">", "|-", ">-", "|+", ">+")):
                 block_indent = ind
@@ -743,15 +778,16 @@ def _key_tree(lines: list[str]):
         if not m:
             continue
         key, val = m.group(2), (m.group(4) or "").strip()
-        out.append((i, ind, key, val, [k for _, k in stack] + [key]))
-        stack.append((ind, key))
+        out.append((i, ind, key, val, path + [key], scope + [key]))
+        stack.append((ind, key, key))
         if re.match(r"^[|>][-+0-9]*(\s+#.*)?$", val):
             block_indent = ind
     return out
 
 
 def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: str = "docker",
-                 rootless: bool = False) -> list[dict]:
+                 rootless: bool = False, partial: bool = False) -> list[dict]:
+    """partial: this is one of several files a stack is made of — what's missing here can be in another one."""
     out: list[dict] = []
     lines = text.splitlines()
     if not text.strip():
@@ -797,14 +833,18 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: s
     seen_paths: dict[tuple, int] = {}
     services: dict[str, dict] = {}
     top_vols, top_nets, cnames = set(), set(), {}
-    for i, ind, key, val, path in tree:
+    # ("<<: *common" — YAML's merge — brings settings in from elsewhere in the file: there, nothing is called missing)
+    merged: set[tuple] = {tuple(path[:-1]) for _i, _n, key, _v, path, _s in tree if key == "<<"}
+    for i, ind, key, val, path, scope in tree:
         if key is None:
             continue
-        tp = tuple(path)
+        tp = tuple(scope)
         if tp in seen_paths:
             out.append(_prob("❌", "compose", i + 1, f"'{'.'.join(path)}' is defined twice (also line "
                              f"{seen_paths[tp]}).", "Compose refuses duplicate keys — merge the two into one."))
         seen_paths[tp] = i + 1
+        if key == "<<":
+            continue
         if len(path) == 1:
             if key == "version":
                 out.append(_prob("💡", "compose", i + 1, "'version:' is obsolete and ignored by Compose v2.",
@@ -824,6 +864,8 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: s
             if key in SERVICE_KEYS:
                 out.append(_prob("⚠️", "compose", i + 1, f"'{key}' sits where a service name goes.",
                                  "If it's a setting, indent it under the service above it."))
+            if val.startswith(("*", "{")):         # (app: *other, or all of it on one line: not looked into here)
+                merged.add(("services", key))
             services[key] = {"line": i + 1, "keys": set(), "deps": [], "vols": [], "nets": [], "image": "",
                              "puid": False, "ind": None}
         elif len(path) == 2 and path[0] == "volumes":
@@ -872,7 +914,7 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: s
                                  f'Put it in quotes: {key}: "{val}" (🪄 Fix does it).',
                                  {"line": i, "new": lines[i].replace(f": {val}", f': "{val}"', 1)}))
     # list items
-    for i, ind, key, val, path in tree:
+    for i, ind, key, val, path, _scope in tree:
         if key is not None or len(path) != 3 or path[0] != "services" or path[1] not in services:
             continue
         svc, item = services[path[1]], val
@@ -896,22 +938,25 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: s
                              "Or use NAME: value lines without the '-'."))
     names = set(services)
     for sname, svc in services.items():
-        if not ({"image", "build", "extends"} & svc["keys"]):
+        mixed = ("services", sname) in merged
+        if not mixed and not partial and not ({"image", "build", "extends"} & svc["keys"]):
             out.append(_prob("❌", "compose", svc["line"], f"Service '{sname}' has neither image: nor build:.",
                              "Add image: name:tag (or build: ./folder) so Compose knows what to run."))
         for d, ln in svc["deps"]:
-            if d not in names and "$" not in d:
+            if d not in names and "$" not in d and not partial and ("services",) not in merged:
                 sug = _closest(d, names)
                 out.append(_prob("❌", "compose", ln, f"{sname} depends on '{d}', which isn't a service here.",
                                  f"Did you mean '{sug}'?" if sug else "Fix the name or remove the line."))
         for n, ln in svc["nets"]:
-            if n not in top_nets and n != "default" and "$" not in n:
+            if n not in top_nets and n != "default" and "$" not in n and not partial and ("networks",) not in merged:
                 out.append(_prob("❌", "compose", ln, f"Network '{n}' isn't declared.",
                                  f"Add it under a top-level networks: section ({n}: with external: true if it was "
                                  "made outside this file)."))
         for v, ln in svc["vols"]:
             src = v.split(":", 1)[0] if ":" in v else ""
             if src and not src.startswith(("/", ".", "~", "$")) and src not in top_vols:
+                if partial or ("volumes",) in merged:
+                    continue
                 out.append(_prob("❌", "compose", ln, f"Named volume '{src}' isn't declared.",
                                  f"Add '{src}:' under a top-level volumes: section — or write ./{src} if you meant "
                                  "a folder next to the compose file."))
@@ -929,13 +974,17 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: s
         has_puid = svc["puid"] or "PUID" in env_keys
         if plan["how"]:
             ind = " " * (svc["ind"] if svc["ind"] is not None else 4)
-            if plan["how"] == "user" and not ({"user", "userns_mode"} & svc["keys"]) and not has_puid:
+            if mixed or ("services", sname, "environment") in merged:
+                pass            # (its user: or PUID may come with what's merged in)
+            elif plan["how"] == "user" and not ({"user", "userns_mode"} & svc["keys"]) and not has_puid:
                 ln = svc["line"] - 1
                 out.append(_prob("💡", "compose", svc["line"], f"{sname} writes into your folders as root (no user: "
                                  "and no PUID) — a backup running as you can't read what it makes.",
                                  f'Add user: "{os.getuid()}:{os.getgid()}" (🪄 Fix does it); if it then won\'t '
                                  "start, the image needs root: take it out again.",
-                                 {"line": ln, "new": lines[ln] + "\n" + "\n".join(run_as_compose_lines(plan, ind))}))
+                                 # (ask: a choice — not every image starts that way — so never part of Fix All)
+                                 {"line": ln, "new": lines[ln] + "\n" + "\n".join(run_as_compose_lines(plan, ind)),
+                                  "ask": True}))
             elif (plan["how"] == "puid" and not has_puid) or \
                     (plan["how"] == "keepid-puid" and not ({"userns_mode", "user"} <= svc["keys"] and has_puid)):
                 extra = [x.strip() for x in run_as_compose_lines(plan, ind)]
@@ -944,7 +993,7 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: s
                                  + " — a backup running as you can't read what it makes.",
                                  (f"Add PUID={os.getuid()} and PGID={os.getgid()} to its environment" if not has_puid
                                   else "Keep its PUID") + (" and " + ", ".join(extra) if extra else "") + "."))
-    if ("services",) not in seen_paths and not any(p["sev"] == "❌" and p["msg"].startswith("YAML") for p in out):
+    if ("services",) not in seen_paths and not partial and not any(p["sev"] == "❌" and p["msg"].startswith("YAML") for p in out):
         out.append(_prob("❌", "compose", 0, "There's no services: section.", "Every compose file needs one."))
     # variables
     for i, l in enumerate(lines):
@@ -982,6 +1031,15 @@ def apply_fix(text: str, fix: dict) -> str:
     return "\n".join(lines)
 
 
+# (the names `docker compose` adds by itself, in its order: the first one found is read on top of the compose file)
+OVERRIDE_NAMES = ("compose.override.yml", "compose.override.yaml", "docker-compose.override.yml",
+                  "docker-compose.override.yaml")
+
+
+def find_override_file(folder: str) -> str:
+    return next((f for n in OVERRIDE_NAMES for f in [os.path.join(folder, n)] if os.path.isfile(f)), "")
+
+
 def find_compose_file(folder: str) -> str:
     for n in COMPOSE_NAMES:
         f = os.path.join(folder, n)
@@ -990,16 +1048,28 @@ def find_compose_file(folder: str) -> str:
     return ""
 
 
-def read_text(path: str) -> tuple[str | None, str]:
-    """(text, error). text is None when it can't be read even with sudo -n; '' when the file doesn't exist."""
+NOT_UTF8 = "not UTF-8"
+
+
+def read_text(path: str, strict: bool = False) -> tuple[str | None, str]:
+    """(text, error). text is None when it can't be read even with sudo -n; '' when the file doesn't exist. strict (for
+    a text that will be saved again): a byte that isn't UTF-8 is an error, never swapped for another character."""
+    errors = "strict" if strict else "replace"
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors=errors) as fh:
             return fh.read(), ""
+    except UnicodeDecodeError:
+        return None, NOT_UTF8
     except FileNotFoundError:
         return "", ""
     except PermissionError:
-        r = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
-        return (r.stdout, "") if r.returncode == 0 else (None, "permission")
+        r = subprocess.run(["sudo", "-n", "cat", path], capture_output=True)
+        if r.returncode != 0:
+            return None, "permission"
+        try:
+            return r.stdout.decode("utf-8", errors).replace("\r\n", "\n"), ""
+        except UnicodeDecodeError:
+            return None, NOT_UTF8
     except OSError as e:
         return None, e.strerror or str(e)
 
@@ -1161,7 +1231,7 @@ class ComposeEditor(bm.ModalScreen):
         c, e = self._texts()
         eng = getattr(self.page, "eng", None)
         self.problems = lint_compose(c, e, self.stack.get("dir", ""), getattr(eng, "name", "docker"),
-                                     getattr(eng, "rootless", False)) + lint_env(e)
+                                     getattr(eng, "rootless", False), len(self.others) > 1) + lint_env(e)
         t = self.query_one("#ce-problems", bm.DataTable)
         t.clear()
         for p in self.problems:
@@ -1217,8 +1287,11 @@ class ComposeEditor(bm.ModalScreen):
             else:
                 self._apply_fixes([self.problems[r]])
         elif bid == "ce-fixall":
-            n = self._apply_fixes(self.problems)
-            self.app.notify(f"🪄 Fixed {n} thing(s)." if n else "Nothing here has a safe automatic fix.", timeout=5)
+            ask = sum(bool(p["fix"] and p["fix"].get("ask")) for p in self.problems)
+            n = self._apply_fixes([p for p in self.problems if p["fix"] and not p["fix"].get("ask")])
+            self.app.notify((f"🪄 Fixed {n} thing(s)." if n else "Nothing here has a safe automatic fix.") +
+                            (f" {ask} tip(s) left for you to decide: pick one and press 🪄 Fix Selected." if ask else ""),
+                            timeout=8 if ask else 5)
         elif bid in ("ce-save", "ce-apply"):
             self._save(apply=bid == "ce-apply")
         elif bid == "ce-hist":
@@ -1329,7 +1402,7 @@ class ComposeEditor(bm.ModalScreen):
                (f"\n\nThe previous version is kept in {hist} (🕘 Earlier Versions brings it back)." if wrote else "")
         if apply:
             self.dismiss(None)
-            self.page._managed(self.stack, "Apply the changes", lambda: self.page._stack_cmd(
+            self.page._managed(self.stack, "Apply the changes", lambda: self.page._up(
                 self.stack, f"▶ {name}: applying the changes", "up", "-d", "--remove-orphans"))
         else:
             self.app._result("💾 Save", True, note + "\n\nThe running containers use the old settings until you "
@@ -1386,7 +1459,7 @@ class Page:
         self.networks: list[dict] = []
         self.updates: set[str] = set()          # container names whose image has a newer pull
         self._busy = False
-        self._last = 0.0
+        self._last = -60.0             # (time.monotonic: a clock change never stops the refreshing)
 
     # -- building
     def mount(self) -> None:
@@ -1445,7 +1518,7 @@ class Page:
 
     # -- data
     def refresh(self, force: bool = False) -> None:
-        if self._busy or (not force and time.time() - self._last < 5):
+        if self._busy or (not force and time.monotonic() - self._last < 5):
             return
         self._busy = True
         self.app.run_worker(self._load, thread=True, group=f"{self.p}-load")
@@ -1470,7 +1543,7 @@ class Page:
             self.app.call_from_thread(self._render, cs, ims, vols)
         finally:
             self._busy = False
-            self._last = time.time()
+            self._last = time.monotonic()
 
     def _show_problem(self) -> None:
         self.app.query_one(f"#{self.p}-status", bm.Label).update(f"❌ {self.eng.problem}")
@@ -1894,7 +1967,7 @@ class Page:
         if find_compose_file(folder):
             self.app._result("➕ New", False, f"{folder} already has a compose file — use 📂 Open instead.")
             return ""
-        if env and os.path.exists(os.path.join(folder, ".env")):   # (someone's settings and passwords: never replaced)
+        if env and os.path.lexists(os.path.join(folder, ".env")):   # (someone's settings and passwords: never replaced)
             self.app._result("➕ New", False, f"{folder} already has a .env file — move it away first, or pick another "
                              "folder.")
             return ""
@@ -1904,7 +1977,7 @@ class Page:
             with open(cf, "w", encoding="utf-8") as fh:
                 fh.write(compose)
             if env:
-                fd = os.open(os.path.join(folder, ".env"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                fd = os.open(os.path.join(folder, ".env"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as fh:
                     fh.write(env)
         except OSError as e:
@@ -1913,7 +1986,7 @@ class Page:
         self._remember(name, folder, cf)
         s = {"name": name, "dir": folder, "files": cf, "containers": [], "running": 0, "down": True}
         if start:
-            self._stack_cmd(s, f"▶ {name} up", "up", "-d")
+            self._up(s, f"▶ {name} up", "up", "-d")
         else:
             self.refresh(True)
             self.edit_stack(s)
@@ -2140,16 +2213,19 @@ class Page:
         if not stacks or not self.eng.compose:
             self.app._result("⬆ Update", True, "No running stacks." if self.eng.compose else "Compose isn't installed.")
             return
-        cmds, going = [], []
+        cmds, going = ["bad="], []
         for s in stacks:
             pull, up = self._compose(s, "pull"), self._compose(s, "up", "-d")
             if not pull or not up:      # (its compose file is gone: said above; the others go on)
                 continue
             going.append(s)
+            # (the others go on when one fails — but the whole then ends as failed, with the names last)
             cmds.append(f"echo {shlex.quote('>>> ' + s['name'])} && {shlex.join(pull)} && {shlex.join(up)} || "
-                        f"echo {shlex.quote('❌ ' + s['name'] + ' failed')}")
+                        f"{{ echo {shlex.quote('❌ ' + s['name'] + ' failed')}; "
+                        f"bad=\"${{bad:+$bad, }}\"{shlex.quote(s['name'])}; }}")
         if not going:
             return
+        cmds.append('[ -z "$bad" ] || { echo "❌ Not updated: $bad"; exit 1; }')
         stacks = going
         self.app._confirm(f"⬆ Update {len(stacks)} stack(s)?", "Pulls newer images for every running stack and "
                           "recreates the containers whose image changed (a short restart each):\n\n"
@@ -2166,7 +2242,8 @@ class Page:
                 if c is None:
                     out.append(f"🔒 {s['name']}: {f} — only root can read it (open it with 📝 Edit)")
                     continue
-                probs = lint_compose(c, e or "", s.get("dir", ""), self.eng.name, self.eng.rootless) + \
+                probs = lint_compose(c, e or "", s.get("dir", ""), self.eng.name, self.eng.rootless,
+                                     len(self._stack_files(s)) > 1) + \
                     lint_env(e or "")
                 errs = [p for p in probs if p["sev"] == "❌"]
                 bad += bool(errs)
@@ -2557,7 +2634,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
             mv = mv + [("🔄 Move it to Podman (rootless) — checks first, the Docker copy kept…",
                         lambda: self._managed(s, "Move", lambda: self.move_to_podman(s)))]
         if s.get("down"):
-            return mv + [("▶ Up (start / create everything)", lambda: self._managed(s, "Start", lambda: self._stack_cmd(
+            return mv + [("▶ Up (start / create everything)", lambda: self._managed(s, "Start", lambda: self._up(
                         s, f"▶ {nm} up", "up", "-d"))),
                     ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                     ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
@@ -2654,6 +2731,18 @@ echo ">>> ✅ Restored {name} — start its containers again."
             return
 
         def prep() -> None:
+            try:
+                undo = record()
+            except Exception as e:  # noqa: BLE001 — (an error in a worker ends the whole app)
+                self.app.call_from_thread(self.app._result, f"🔄 {nm}", False, "Couldn't write down who owns its files "
+                                          f"(needed for the undo script) — nothing was changed.\n\n{e}")
+                return
+            # (outside the try: from here on things do change — an error there must never be called "nothing was changed")
+            if undo:
+                self.app.call_from_thread(self._podman_steps, s, info, pcompose, names, undo)
+
+        def record() -> str:
+            """The undo script's path, '' when it couldn't be made (said)."""
             owners: list[tuple[str, str]] = []
             for d in info["folders"]:
                 r = subprocess.run(["sudo", "-n", "find", d, "-printf", "%U:%G\\0%p\\0"], capture_output=True,
@@ -2663,16 +2752,17 @@ echo ">>> ✅ Restored {name} — start its containers again."
                                               f"Couldn't record who owns the files in {d} (needed for the undo "
                                               "script) — nothing was changed.\n\n" +
                                               r.stderr.decode("utf-8", "replace")[-400:])
-                    return
+                    return ""
                 parts = r.stdout.decode("utf-8", "surrogateescape").split("\0")
                 owners += list(zip(parts[0::2], parts[1::2]))
             mdir = bm.CONFIG_DIR / "podman-moves"
             mdir.mkdir(parents=True, exist_ok=True, mode=0o700)
             undo = mdir / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', nm)}-undo-{time.strftime('%Y-%m-%d_%H-%M-%S')}.sh"
             fd = os.open(undo, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as fh:
+            # (names as find gave them, also the bytes that aren't UTF-8: old photos, files from Windows)
+            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
                 fh.write(podman_undo_script(owners, uid, gid, info["folders"]))
-            self.app.call_from_thread(self._podman_steps, s, info, pcompose, names, str(undo))
+            return str(undo)
         self.app.run_worker(prep, thread=True, group=f"{self.p}-op")
 
     def _podman_up_cmd(self, s: dict, pcompose: list[str], *args: str) -> list[str]:
@@ -2853,14 +2943,21 @@ echo ">>> ✅ Restored {name} — start its containers again."
             return
         path = path or files[0]
         env_path = os.path.join(s.get("dir") or os.path.dirname(path), ".env")
-        c, ce = read_text(path)
-        e, ee = read_text(env_path)
+        c, ce = read_text(path, strict=True)
+        e, ee = read_text(env_path, strict=True)
         if (c is None and ce == "permission") or (e is None and ee == "permission"):
             if not self.app._prime_sudo():
                 self.app._result("📝 Edit", False, "These files are only readable by root, and sudo wasn't given.")
                 return
-            c, ce = read_text(path)
-            e, ee = read_text(env_path)
+            c, ce = read_text(path, strict=True)
+            e, ee = read_text(env_path, strict=True)
+        if NOT_UTF8 in (ce, ee):
+            # (shown with the odd characters swapped for �, it would have been saved like that: a password changed unsaid)
+            self.app._result("📝 Edit", False, f"{path if ce == NOT_UTF8 else env_path} holds characters that aren't "
+                             "UTF-8 (a special letter saved the old way, for example in a password). Edited here, they'd "
+                             "be changed for good, so it isn't opened. Save it as UTF-8 in another editor first; "
+                             "nothing was changed.")
+            return
         if c is None or e is None:
             self.app._result("📝 Edit", False, f"Couldn't read {path if c is None else env_path}: {ce or ee}")
             return
@@ -2876,11 +2973,43 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 self.app._result("📂 Open", False, f"No compose file in {folder} (looked for "
                                  f"{', '.join(COMPOSE_NAMES)}). ➕ New Stack creates one.")
                 return
+            s = next((x for x in self.stacks if x["dir"] == folder), None)
+            if s:
+                self.edit_stack(s)
+                return
+            envp = os.path.join(folder, ".env")
+            over = find_override_file(folder)
+            texts = [read_text(x) for x in (f, envp, over) if x]
+            if any(err == "permission" for _t, err in texts) and self.app._prime_sudo():
+                texts = [read_text(x) for x in (f, envp, over) if x]
+            if any(t is None for t, _err in texts):
+                self.app._result("📂 Open", False, f"Couldn't read the compose file or .env in {folder} — only root may, or it's "
+                                 "damaged. They say the stack's name and files, so nothing was added.")
+                return
+            env = texts[1][0] or ""
+            # (what `docker compose` itself goes by in that folder: the files and the name in .env, an override file)
+            listed, pname = env_setting(env, "COMPOSE_FILE"), env_setting(env, "COMPOSE_PROJECT_NAME")
+            if listed and os.path.normpath(os.path.join(folder, listed)) != os.path.normpath(f):
+                self.app._result("📂 Open", False, f"This stack's .env names the files it's made of (COMPOSE_FILE={listed}). From "
+                                 f"here it would be started with {os.path.basename(f)} alone — parts missing (volumes, ports, "
+                                 "whole services) — so it wasn't added. Start it once by hand, in its folder, with "
+                                 f"`{self.eng.name} compose up -d`: then it's listed here with all its files.")
+                return
+            if listed:
+                over = ""       # (a file list given there: compose adds no override of its own)
+            if pname and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", pname):
+                self.app._result("📂 Open", False, f"This stack's .env gives it the name '{pname}' (COMPOSE_PROJECT_NAME), which "
+                                 "can't be used from here: a name is small letters, digits, - and _. Under another name it "
+                                 "would start on new, empty volumes, so it wasn't added.")
+                return
             name = re.sub(r"[^a-z0-9_-]", "", os.path.basename(folder.rstrip("/")).lower()) or "stack"
-            # (the name its own file gives it — Immich's does: under another one, compose makes new, empty volumes)
-            own = re.search(r"(?m)^name:\s*[\"']?([a-z0-9][a-z0-9_-]*)[\"']?\s*(#.*)?$", read_text(f)[0] or "")
-            if own:
-                name = own.group(1)
+            # (the name its own file gives it — Immich's does: under another one, compose makes new, empty volumes. The
+            # override file is read last, and .env goes before both)
+            for t in [texts[0][0]] + ([texts[2][0]] if over else []):
+                own = re.search(r"(?m)^name:\s*[\"']?([a-z0-9][a-z0-9_-]*)[\"']?\s*(#.*)?$", t or "")
+                if own:
+                    name = own.group(1)
+            name = pname or name
             taken = next((x for x in self.stacks if x["name"] == name and x.get("dir") and
                           os.path.realpath(x["dir"]) != os.path.realpath(folder)), None)
             if taken:      # (Save & Apply would have replaced that one's containers)
@@ -2888,11 +3017,13 @@ echo ">>> ✅ Restored {name} — start its containers again."
                                  f"name replace each other's containers: rename this folder, or write another name: line at the "
                                  f"top of {f}.")
                 return
-            s = next((x for x in self.stacks if x["dir"] == folder), None)
-            if not s:
-                self._remember(name, folder, f)
-                s = {"name": name, "dir": folder, "files": f, "containers": [], "running": 0, "down": True}
-                self.refresh(True)
+            files = f"{f},{over}" if over else f
+            self._remember(name, folder, files)
+            s = {"name": name, "dir": folder, "files": files, "containers": [], "running": 0, "down": True}
+            self.refresh(True)
+            if over:
+                self.app.notify(f"{name} is made of two files, read in this order: {os.path.basename(f)}, then "
+                                f"{os.path.basename(over)}.", timeout=12)
             self.edit_stack(s)
         self.app.push_screen(bm.FolderBrowserModal(bm.LOCAL_SOURCE, "Local disk", self._stacks_root() or str(bm.HOME),
                                                    title="📂 The folder with the compose file"), chosen)
@@ -3352,18 +3483,28 @@ echo ">>> ✅ Restored {name} — start its containers again."
             except (IndexError, OSError):
                 tz = "UTC"
 
+        def in_use(folder: str) -> bool:
+            """Somebody's files are there already: never written over. (Said.)"""
+            why = (f"{folder} already has a compose file — use 📂 Open instead." if find_compose_file(folder) else
+                   f"{folder} already has a .env file (settings and passwords) but no compose file — move it away first, "
+                   "or pick another name." if os.path.lexists(os.path.join(folder, ".env")) else "")
+            if why:
+                self.app._result("➕ New Stack", False, why)
+            return bool(why)
+
         def go(v) -> None:
             if not v:
                 return
             name = v["name"]
             folder = os.path.join(os.path.expanduser(v["parent"]), name)
-            if find_compose_file(folder):
-                self.app._result("➕ New Stack", False, f"{folder} already has a compose file — use 📂 Open instead.")
+            if in_use(folder):
                 return
             image = v['image'] or 'nginx:latest'
             self._with_plan(image, lambda plan: finish(v, name, folder, image, plan))
 
         def finish(v, name, folder, image, plan) -> None:
+            if in_use(folder):       # (asked again: pulling the image may have taken minutes)
+                return
             who = "".join(f"\n{ln}" for ln in run_as_compose_lines(plan))
             if who and plan["how"] == "user":   # (not every image starts as a plain user: yours to switch on)
                 who = ("\n    # take the # off the next line so the files it writes are yours (a backup running as you "
@@ -3391,7 +3532,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
     volumes:
       - ./data:/data         # a folder next to this file, so a backup of the folder includes it
 """)
-                fd = os.open(os.path.join(folder, ".env"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                fd = os.open(os.path.join(folder, ".env"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as fh:
                     fh.write(f"# Variables used in the compose file as ${{NAME}}\nTZ={tz}\n")
             except OSError as e:
@@ -3443,51 +3584,97 @@ echo ">>> ✅ Restored {name} — start its containers again."
         if not self.ready:
             self.refresh(True)
             return
-        allf = []
+        def here(path: str) -> bool:
+            """On this computer? (One path that isn't made tar fail, and nothing was saved. What only root can look at
+            may well be there: kept.)"""
+            try:
+                os.lstat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+            except OSError:
+                pass
+            return True
+        allf: list[str] = []
+        unseen: list[str] = []          # (.env files nobody but root can tell are there)
+        lost_files, lost_dirs, n_files = [], [], 0      # (stacks whose file / folder isn't here: a manager's, or deleted)
         for s in self.stacks:
-            allf += self._stack_files(s)
-            if s.get("dir") and os.path.exists(os.path.join(s["dir"], ".env")):
-                allf.append(os.path.join(s["dir"], ".env"))
+            fs = self._stack_files(s)
+            got = [f for f in fs if here(f)]
+            if len(got) < len(fs) or not fs:
+                lost_files.append(s["name"])
+            if s.get("dir") and not here(s["dir"]):
+                lost_dirs.append(s["name"])
+            envp = os.path.join(s["dir"], ".env") if s.get("dir") else ""
+            if envp and os.path.exists(envp):
+                got.append(envp)
+            elif envp and here(envp) and not os.path.lexists(envp):
+                unseen.append(envp)     # (its folder is closed to you: named in the list, a missing one makes tar fail)
+            n_files += bool(got)
+            allf += got
+        allf = list(dict.fromkeys(allf))
+        without = lambda names: f" — WITHOUT {', '.join(names)}" if names else ""  # noqa: E731
         scopes = []
         if allf:
-            scopes.append((f"Every stack's compose file(s) + .env ({len(allf)} files from {len(self.stacks)} stacks)",
-                           "files", allf))
+            scopes.append((f"Every stack's compose file(s) + .env ({len(allf)} files from {n_files} stacks)" +
+                           without(lost_files), "files", allf))
         root = self._stacks_root()
         if root:
             have = len([x for x in self.stacks if x.get("dir") and self._inside(x["dir"], root)])
             scopes.append((f"The stacks folder: {root} (holds {have} of your {len(self.stacks)} stacks)", "root",
                            [root]))
-        dirs = sorted({s["dir"] for s in self.stacks if s.get("dir")})
+        dirs = sorted({s["dir"] for s in self.stacks if s.get("dir") and here(s["dir"])})
         if dirs and (not root or any(os.path.dirname(d.rstrip("/")) != root for d in dirs)):
-            scopes.append((f"Every stack's whole folder ({len(dirs)} folders)", "dirs", dirs))
+            scopes.append((f"Every stack's whole folder ({len(dirs)} folders)" + without(lost_dirs), "dirs", dirs))
+        lost = list(dict.fromkeys(lost_files + lost_dirs))
         if not scopes:
-            self.app._result("💾 Back up", False, "No compose stacks found yet (📂 Open a Compose Folder adds one).")
+            self.app._result("💾 Back up", False, "No compose stacks found yet (📂 Open a Compose Folder adds one)." if not lost
+                             else f"None of these stacks' files are on this computer: {', '.join(lost)}.")
             return
-        self._backup_scan(f"{self.eng.name}-stacks", scopes)
+        said = [] if not lost else [
+            f"⚠️ Left out: {', '.join(lost)} — their compose file or folder isn't (all) on this computer. They're "
+            "kept by another program (Portainer keeps its own: back those up there), or were deleted "
+            "(then ✖ Forget takes them off the list)."]
+        if unseen:
+            said.append(f"⚠️ Only root can look into these folders, so a .env there (settings and passwords) is not in the list of "
+                        f"files: {', '.join(os.path.dirname(x) for x in unseen)}. Pick the whole folders to have it in too.")
+        self._backup_scan(f"{self.eng.name}-stacks", scopes, "\n\n".join(said))
 
-    def _backup_scan(self, label: str, scopes: list) -> None:
+    def _backup_scan(self, label: str, scopes: list, left_out: str = "") -> None:
         def work() -> None:
             info = {}
             for _l, key, paths in scopes:
                 size, unreadable = 0, False
+                tenv, shut = {**os.environ, "LC_ALL": "C"}, "Permission denied"
+                for p in paths:      # (a place you can't even look into, like /var/lib/docker/volumes: root's)
+                    try:
+                        os.lstat(p)
+                    except PermissionError:
+                        unreadable = True
+                    except OSError:
+                        pass
+                hidden = unreadable
                 try:
-                    r = subprocess.run(["du", "-scb", *paths], capture_output=True, text=True, timeout=30)
+                    r = subprocess.run(["du", "-scb", *paths], capture_output=True, text=True, errors="replace", timeout=30,
+                                       env=tenv)
+                    hidden = hidden or shut in r.stderr
                     size = int((r.stdout.strip().splitlines() or ["0"])[-1].split()[0])
                 except (subprocess.TimeoutExpired, ValueError, OSError):
                     size = -1
                 try:
                     r = subprocess.run(["find", *paths, "!", "-readable", "-print", "-quit"],
-                                       capture_output=True, text=True, timeout=30)
-                    unreadable = bool(r.stdout.strip())
+                                       capture_output=True, text=True, errors="replace", timeout=30, env=tenv)
+                    unreadable = unreadable or bool(r.stdout.strip()) or shut in r.stderr
                 except (subprocess.TimeoutExpired, OSError):
                     pass
-                info[key] = (size, unreadable)
-            self.app.call_from_thread(self._backup_form, label, scopes, info)
+                info[key] = (-2 if hidden else size, unreadable or hidden)
+            self.app.call_from_thread(self._backup_form, label, scopes, info, left_out)
         self.app.set_status("💾 Measuring what would be backed up…")
         self.app.run_worker(work, thread=True, group=f"{self.p}-bk")
 
-    def _backup_form(self, label: str, scopes: list, info: dict) -> None:
+    def _backup_form(self, label: str, scopes: list, info: dict, left_out: str = "") -> None:
         def sz(n: int) -> str:
+            if n == -2:
+                return "size unknown"
             if n < 0:
                 return "size unknown (took too long to measure)"
             for u in ("B", "KB", "MB", "GB", "TB"):
@@ -3515,6 +3702,8 @@ echo ">>> ✅ Restored {name} — start its containers again."
             {"kind": "note", "value": "[dim]🔑 .env files usually hold passwords — keep copies encrypted, or in an "
                                       "encrypted backup (restic / borg / kopia always are).[/dim]"},
         ]
+        if left_out:
+            fields.insert(0, {"kind": "note", "value": left_out})
         if any(k in ("dir", "root", "dirs", "data", "vol") for _l, k, _p in scopes):
             fields.append({"kind": "note", "value": "[dim]⚠️ Database files (Postgres, MariaDB…) inside these folders "
                                                     "can't be copied safely while the container runs. For a backup "
@@ -3535,6 +3724,10 @@ echo ">>> ✅ Restored {name} — start its containers again."
             paths = next(p for _l, k, p in scopes if k == v["what"])
             needs_root = info[v["what"]][1]
             how = v["how"]
+            warn = (" ⚠️ Some of these files only root may read, and this job runs as you: it would leave them out. Give "
+                    "yourself the right to read them first, or use a tarball made with sudo instead.") if needs_root else ""
+            if warn and (how == "job" or how.startswith("sync-")):      # (the others say it in their form)
+                self.app.notify(warn.strip(), timeout=20)
             if how == "tar":
                 self._tar_form(label, paths, needs_root)
             elif how == "job":
@@ -3543,17 +3736,14 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 self.app.push_screen(bm.ResticJobModal(prefill={
                     "_new": True, "name": bm.sanitize_slug(f"{label}-compose"), "source": paths[0], "sources": paths,
                     "pre_steps": [], "schedule": "*-*-* 02:30:00"},
-                    notice="Prefilled with the compose stack's files — pick the repository and Save." +
-                           (" ⚠️ Some of these files only root may read, and this job runs as you: it would leave them out. Give "
-                            "yourself the right to read them first, or use a tarball made with sudo instead."
-                            if needs_root else "")),
+                    notice="Prefilled with the compose stack's files — pick the repository and Save." + warn),
                     lambda r: r and self.app._save_restic_entry(r))
             elif how.startswith("new-"):
                 eng = how[4:]
                 self.app._open_backup_job_modal(eng, prefill={"name": bm.sanitize_slug(f"{label}-compose"),
                                                               "source": paths[0], "sources": paths},
                                                 notice="Prefilled with the compose stack's files — pick where it "
-                                                       "goes and Save.")
+                                                       "goes and Save." + warn)
             else:
                 self.app._open_sync_editor(prefill={"tool": "rsync" if how == "sync-rsync" else "rclone",
                                                     "source": paths[0], "mode": "copy",
@@ -3731,6 +3921,50 @@ rm -f "$out"
         cmd = self._compose(s, *args)
         if cmd:
             self._progress(title, cmd)
+
+    def _up(self, s: dict, title: str, *args: str) -> None:
+        """Start a stack from what's written in its folder. One that's down and was remembered with less than
+        `docker compose up` reads there (an override file, the project name or file list in its .env) would start without
+        its volumes and ports, or on new, empty ones: asked first. One that runs has its files from its containers."""
+        go = lambda: self._stack_cmd(s, title, *args)  # noqa: E731
+        files = [x for x in (s.get("files") or "").split(",") if x]
+        d = s.get("dir") or ""
+        if not s.get("down") or not d or len(files) != 1 or os.path.basename(files[0]) not in COMPOSE_NAMES or \
+                os.path.realpath(os.path.dirname(files[0])) != os.path.realpath(d):
+            go()
+            return
+        env = read_text(os.path.join(d, ".env"))[0] or ""
+        own, listed = env_setting(env, "COMPOSE_PROJECT_NAME"), env_setting(env, "COMPOSE_FILE")
+        over = find_override_file(d) if not listed else ""
+        says = []
+        if own and own != s["name"]:
+            says.append(f"its .env names the stack {own} (COMPOSE_PROJECT_NAME), and here it's listed as {s['name']}. Started "
+                        f"under this name, it gets new, empty named volumes — not {own}'s. To use that name: ✖ Forget it here, "
+                        "then 📂 Open the folder again.")
+        if listed and os.path.normpath(os.path.join(d, listed)) != os.path.normpath(files[0]):
+            says.append(f"its .env names the files it's made of (COMPOSE_FILE={listed}), and from here it's started with "
+                        f"{files[0]} alone: what the other files add (volumes, ports, services) would be missing.")
+
+        def with_it() -> None:
+            s["files"] = f"{files[0]},{over}"
+            self._known().setdefault(s["name"], {"dir": d})["files"] = s["files"]
+            bm.save_state(self.app.state)
+            go()
+
+        def files_ask() -> None:
+            if not over:
+                go()
+                return
+            b = os.path.basename(over)
+            self.app._menu_fns(f"▶ {s['name']}: there's a {b} next to its compose file", [
+                (f"▶ Start it with {b} too — what `docker compose up` in that folder does", with_it),
+                (f"▶ Start it without {b} — its volumes, ports and services are left out", go),
+                ("✖ Don't start it now", lambda: None)])
+        if says:
+            self.app._confirm(f"▶ Start {s['name']} like this?", "Started by hand in its folder, this stack would be another "
+                              "one:\n\n" + "\n\n".join(f"• {x}" for x in says), "Start It Anyway", files_ask, "warning")
+        else:
+            files_ask()
 
     # -- deleting a stack (its compose file + .env are kept for ↩ Bring Back a Removed Stack)
     def delete_stack(self, s: dict) -> None:

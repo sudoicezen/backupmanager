@@ -52,6 +52,12 @@ def watch_check(m: dict) -> tuple[bool, str, float | None]:
                 cred = f"{urllib.parse.unquote(u.username)}:{urllib.parse.unquote(u.password or '')}"
                 auth = "Basic " + base64.b64encode(cred.encode()).decode()
                 target = urllib.parse.urlunsplit(u._replace(netloc=u.netloc.rsplit("@", 1)[1]))
+            # (a letter outside ASCII or a space in the address, as a browser shows it: sent the way a browser sends
+            # it — urllib refused it, and a working page was "down". What's encoded already stays; never the host)
+            u = urllib.parse.urlsplit(target)
+            safe = "/%:=&?~#+!$,;'@()*[]"
+            target = urllib.parse.urlunsplit(u._replace(path=urllib.parse.quote(u.path, safe=safe),
+                                                        query=urllib.parse.quote(u.query, safe=safe), fragment=""))
             req = urllib.request.Request(target, headers={"User-Agent": "backupmanager-uptime"})
             if auth:
                 req.add_unredirected_header("Authorization", auth)
@@ -196,6 +202,18 @@ def _save_watch_state(ws: dict) -> None:
 
 
 
+def watch_clock_fix(st: dict, now: float) -> None:
+    """Times that lie ahead of now were noted while the computer's clock was wrong: until that date came, the monitor
+    wasn't checked any more, or stayed 'pending' with no alert. Checked again now; up / down counts from now."""
+    for k in ("last_check", "cert_checked"):
+        if st.get(k, 0) > now:
+            st.pop(k)
+    for k in ("up_since", "down_since", "last_alert"):
+        if st.get(k, 0) > now:
+            st[k] = now
+
+
+
 def run_watch() -> int:
     """One round of checks (the timer runs this every minute)."""
     state = load_state()
@@ -212,6 +230,7 @@ def run_watch() -> int:
                     if (ws.get(m["id"]) or {}).get("back_pending")}
     for m in mons:
         st = ws.setdefault(m["id"], {})
+        watch_clock_fix(st, now)
         every = max(1, int(m.get("every_min", 1))) * 60
         if now - st.get("last_check", 0) < every - 5:
             continue
@@ -458,8 +477,9 @@ def make_status_server(bind: str, port: int, key: str, state_fn=None, action_key
 
     def data() -> dict:
         with lock:
-            if cache["d"] is None or time.time() - cache["t"] > 15:
-                cache["d"], cache["t"] = status_data(state_fn()), time.time()
+            # (monotonic: a clock put back must not freeze the page on its old answer)
+            if cache["d"] is None or time.monotonic() - cache["t"] > 15:
+                cache["d"], cache["t"] = status_data(state_fn()), time.monotonic()
             return cache["d"]
 
     class Handler(BaseHTTPRequestHandler):
@@ -639,8 +659,8 @@ def status_action(state: dict, body: dict, recent: dict) -> tuple[int, dict]:
         return 403, {"error": "actions are switched off"}
     a = str(body.get("action") or "")
     target = str(body.get("job") or body.get("monitor") or "")
-    now, k = time.time(), f"{a}:{target}"
-    if now - recent.get(k, 0) < (120 if a == "backup" else 15):
+    now, k = time.monotonic(), f"{a}:{target}"    # (counts since start-up: a clock change must not matter)
+    if k in recent and now - recent[k] < (120 if a == "backup" else 15):
         return 429, {"error": "too soon — the same action was just asked for"}
     if a == "report" and cfg.get("act_report"):
         recent[k] = now

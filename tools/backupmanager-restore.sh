@@ -178,7 +178,7 @@ def path_starts(before):   # is this where a path starts? (backupmanager's _path
     if re.search(rb"[A-Za-z0-9._~/\-})\x80-\xff]\Z", before): return False
     if not before.endswith(b":"): return True
     word = re.search(rb"[^\s\"'`,;=(|&<>]*\Z", before[:-1]).group()     # (/a:/home/alex/b is a list of paths)
-    return (b"/" in word and b"://" not in word) or bool(re.search(rb"(?:PATH\}?|:local)\Z", word))
+    return (b"/" in word and b"://" not in word) or bool(re.search(rb"(?:PATH\}?|(?:^|:)local)\Z", word))
 def remap(data, old, new):
     return re.sub(re.escape(old) + rb"(?=[/\"'\s:;\\]|$)", lambda m: new if path_starts(data[max(0, m.start() - 500):m.start()]) else m.group(), data)
 def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak_allowed_dest)

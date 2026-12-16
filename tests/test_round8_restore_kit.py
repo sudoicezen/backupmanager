@@ -331,6 +331,7 @@ def test_a_single_file_is_found_and_comes_back(tmp_path, engine):
 
 # ---------- 5: another user name ----------
 HOMES = [  # before → after, /home/alex becoming /home/sam
+    ("local:/home/alex/r", "local:/home/sam/r"), ("rclone:local:/home/alex/r", "rclone:local:/home/sam/r"), ("notlocal:/home/alex/r", None),
     ("/home/alex/a", "/home/sam/a"), ("/home/alexander/a", None), ('"/home/alex"', '"/home/sam"'), ("cd /home/alex; x", "cd /home/sam; x"),
     ("alex@nas:/home/alex/Copy", None), ('"sftp:alex@nas:/home/alex/r"', None), ("nas:/home/alex/r", None), ("What=nas:/home/alex/r", None),
     ("/mnt/usb/home/alex/x", None), ("/mnt/\u00fc/home/alex/x", None), ("ssh://alex@nas/home/alex/r", None), ("ssh://alex@nas:22/home/alex/r", None),

@@ -874,16 +874,21 @@ def crumbs_forget(kind: str, job: dict) -> None:
                 (CRUMB_STATE_DIR / f"{c['id']}.seen").unlink(missing_ok=True)
 
 
+def _mount_path(field: str) -> str:
+    """A folder as /proc/mounts writes it (a space is \\040; letters like ü are written as they are)."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field)
+
+
 def crumb_scan_roots() -> list[str]:
     """Mounted filesystems worth looking through (real disks, pools, USB drives — not /proc, /sys, snaps)."""
     keep = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "f2fs",
             "jfs", "reiserfs", "hfsplus", "apfs", "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.mergerfs"}
     out = []
     try:
-        for line in Path("/proc/mounts").read_text().splitlines():
+        for line in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines():
             f = line.split()
             if len(f) > 2 and f[2] in keep:
-                mp = f[1].encode().decode("unicode_escape")
+                mp = _mount_path(f[1])
                 if not mp.startswith(("/proc", "/sys", "/dev", "/snap", "/boot", "/var/lib/docker", "/run/user")):
                     out.append(mp)
     except OSError:
@@ -901,7 +906,7 @@ def _snapshot_mounts() -> set[str]:
         for line in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines():
             f = line.split()
             if len(f) > 2 and f[2] == "zfs" and "@" in f[0]:
-                out.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), f[1]))
+                out.add(_mount_path(f[1]))
     return out
 
 

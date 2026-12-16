@@ -1,4 +1,5 @@
 """Round 8, ui-core: each test runs the thing a finding was about."""
+import contextlib
 import os
 import shutil
 import subprocess
@@ -69,6 +70,32 @@ while :; do sleep 0.1; done
         assert BM._proc_name_parent(int((tmp_path / "pid").read_text()))[0] == ""      # the helper is gone too
     finally:
         if p.poll() is None:
+            os.killpg(p.pid, 9)
+
+
+def test_stop_leaves_the_jump_host_of_ssh_alone_too(tmp_path):
+    """ssh through a jump host is ssh -> ssh (or a shell -> a proxy): ending the inner one cuts the engine off as well."""
+    _script(tmp_path / "proxy", "trap 'exit 0' INT TERM\nwhile :; do sleep 0.1; done\n")
+    _script(tmp_path / "ssh", f'"{tmp_path / "proxy"}" & echo $! >"{tmp_path / "pid"}"\n'
+                              "trap 'exit 0' INT TERM\nwhile :; do sleep 0.1; done\n")
+    _script(tmp_path / "borg", f"""trap 'kill -0 "$(cat "{tmp_path / 'pid'}")" 2>/dev/null && r=unlocked || r="lock left"
+echo "$r" >"{tmp_path / 'out'}"; exit 130' INT
+"{tmp_path / 'ssh'}" &
+while :; do sleep 1; done
+""")
+    p = subprocess.Popen([str(tmp_path / "borg")], start_new_session=True)
+    try:
+        for _ in range(100):
+            if (tmp_path / "pid").exists() and (tmp_path / "pid").read_text().strip():
+                break
+            time.sleep(0.05)
+        time.sleep(0.5)
+        BM.cancel_process_tree(p.pid)
+        p.wait(10)
+        assert (tmp_path / "out").read_text().strip() == "unlocked"
+        assert BM._proc_name_parent(int((tmp_path / "pid").read_text()))[0] == ""
+    finally:
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(p.pid, 9)
 
 
@@ -151,6 +178,10 @@ def test_crumb_scan_skips_snapshots(tmp_path, monkeypatch):
     got = {f["path"] for f in BM.crumb_scan([str(tmp_path)])[cid]}
     assert got == {str(tmp_path / "first"), str(tmp_path / "moved")}
     assert BM.crumb_scan([str(tmp_path / ".snapshots"), str(tmp_path / "snapmnt")]) == {}
+
+
+def test_mount_names_are_read_right():
+    assert BM._mount_path("/media/alex/B\u00fcro\\040disk") == "/media/alex/B\u00fcro disk"
 
 
 def test_readonly_root_hides_nothing(tmp_path, monkeypatch):

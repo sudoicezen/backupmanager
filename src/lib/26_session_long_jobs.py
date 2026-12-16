@@ -339,13 +339,20 @@ def _proc_name_parent(pid: int) -> tuple[str, int]:
 
 
 def engine_helpers(pids: list[int]) -> dict[int, tuple[str, int]]:
-    """Of these processes, the rclone / ssh that a restic or borg started to reach its repository:
-    {pid: (its name, the engine's pid)}. A sync's own rclone isn't one."""
+    """Of these processes, what a restic or borg started to reach its repository (rclone, ssh, and what those started
+    themselves: ssh's jump host or proxy command): {pid: (its name, the engine's pid)}. A sync's own rclone isn't one."""
     out = {}
-    for p in pids:
-        name, parent = _proc_name_parent(p)
-        if name in ("rclone", "ssh") and _proc_name_parent(parent)[0] in ("restic", "borg"):
-            out[p] = (name, parent)
+    procs = {p: _proc_name_parent(p) for p in pids}
+    for p, (name, parent) in procs.items():
+        if not name or name in ("restic", "borg"):
+            continue
+        seen = {p}
+        while parent in procs and parent not in seen:
+            if procs[parent][0] in ("restic", "borg"):
+                out[p] = (name, parent)
+                break
+            seen.add(parent)
+            parent = procs[parent][1]
     return out
 
 

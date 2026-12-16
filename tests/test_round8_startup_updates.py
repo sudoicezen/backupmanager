@@ -232,6 +232,7 @@ def test_an_update_leaves_your_own_modules_folder_alone(tmp_path, monkeypatch):
 def test_names_with_other_letters_are_found():
     class App:
         state = {"backrest_jobs": [{"name": "p", "repo": "rclone:müsik:b"}]}
+        remotes_list: list = []
     assert BM.BackupManagerApp._remote_users(App(), "müsik") == ["Backrest p"]
     st = {"syncs": [{"label": "s", "source": "/mnt/Bücher/a"}], "smb_shares": [{"name": "t", "path": "/mnt/Bücher"}],
           "compose_stacks": {"docker": {"web": {"dir": "/mnt/Bücher/web"}}}}

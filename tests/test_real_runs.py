@@ -4114,7 +4114,7 @@ def test_os_alerts_wait_until_somebody_heard(tmp_path, monkeypatch):
     t = next(v for k, v in vars(BM).items() if isinstance(v, str) and "@@UNITS@@" in v)
     import re
     s = re.sub(r"@@UNITS@@|@@ZFS@@|@@JOURNAL@@", "0", t).replace("@@DISK@@", "90").replace("@@EXTRAS@@@@ALERT@@", "BM_AR=5")
-    s = re.sub(r"(?m)^STATE_DIR=.*$", f'STATE_DIR="{tmp_path}/st"', s)
+    s = re.sub(r"(?m)^STATE_DIR=.*$", f'STATE_DIR="{tmp_path}/st"', s, count=1)      # (the setting; the copy it works on is another)
     s = re.sub(r"(?m)^WEBHOOK=.*$", "WEBHOOK=https://x/y", s)
     s = re.sub(r"@@[A-Z_]+@@", "", s)
     go = lambda: subprocess.run(["bash", "-c", "bm_tag() { printf '%s' \"$1\"; }\n" + s], env={  # noqa: E731

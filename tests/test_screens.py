@@ -469,7 +469,7 @@ def test_review2_tier2_and_3(tmp_path, monkeypatch):
     assert "sed -i.bak" not in u and u.index("cp -p /h/.bashrc /h/.bashrc.bak-backupmanager") < u.index("sed -i")
     # restore kit
     kit = BM.RESTORE_KIT_SH
-    assert "re.escape(s.name)" in kit and "|:|;|[[:space:]]|$)" in kit and "install -d -m 700 /etc/backupmanager/backrest" in kit
+    assert "re.escape(s.name)" in kit and "path_starts(data, m.start())" in kit and "install -d -m 700 /etc/backupmanager/backrest" in kit
     # sync script: root's locks root-only; the limit message only from rclone's own words; rsync exit 25
     sy = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "s", "source": str(tmp_path), "dest": "gd:x",
                                                              "mode": "oneway", "trigger": "manual"})
@@ -4726,7 +4726,7 @@ def test_outbox_notes_are_sent_on_as_you(monkeypatch, tmp_path):
     py = BM.br_drill_script(plan)
     ns = {"__name__": "drill"}
     exec(compile(py.replace("sys.exit(main())", ""), "drill.py", "exec"), ns)
-    ns["alert"](["/repo"])
+    ns["alert"](["/repo"], [])
     assert BM.deliver_outbox(st) == 1 and "Restore drill failed" in sent[-1][0]
 
 

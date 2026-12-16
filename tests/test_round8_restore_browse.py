@@ -555,5 +555,7 @@ def test_a_snapshot_copy_into_a_folder_that_cant_be_made(monkeypatch, tmp_path):
     got = catch(app, monkeypatch)
     app._ff_restore({"kind": "fs"}, {"path": "/x/a", "src": str(tmp_path / "snap" / "a"), "type": "file",
                                      "snap": {"id": "s", "short_id": "s", "time": ""}})
+    app._in_background = lambda work, done, *_a: done(work())
+    app.set_status = lambda *_a: None
     got["forms"].pop()[1]({"where": "folder", "target": str(tmp_path / "file" / "sub")})
     assert got["results"] and not got["results"][0][0] and "can't be made" in got["results"][0][1]

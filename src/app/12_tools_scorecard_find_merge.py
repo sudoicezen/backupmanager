@@ -516,7 +516,7 @@
                 if v["where"] != "original":      # (with mkdir, as root when needed: a folder you can't write in ended the app)
                     rc, out = _run_quiet(sudo + ["mkdir", "-p", "--", os.path.dirname(dest)], timeout=60)
                     if rc != 0:
-                        return rc, out
+                        return rc, f"The folder {os.path.dirname(dest)} can't be made: {out.strip()[-200:]}. Nothing was copied — pick another folder."
                 return _run_quiet(sudo + (["cp", "-a", "--", m["src"], dest] if m["type"] != "dir" else
                                           ["cp", "-a", "-T", "--", m["src"], dest]), timeout=3600)
 

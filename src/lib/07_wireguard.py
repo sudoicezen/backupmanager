@@ -35,6 +35,16 @@ def wg_network(address: str) -> str:
     return str(ipaddress.ip_interface(first).network)
 
 
+def wg_lone_address(address: str) -> str:
+    """Why an address can't stand for the tunnel's network ("" = it can): 10.8.0.2 or 10.8.0.2/32 is this computer alone,
+    and a tunnel that carries only that comes up and reaches nothing."""
+    ip = ipaddress.ip_interface(address.split(",")[0].strip())
+    if ip.network.prefixlen < ip.max_prefixlen:
+        return ""
+    return (f"{ip.ip} without the size of the tunnel's network is only this computer itself. Add the size — "
+            f"{ip.ip}/{24 if ip.version == 4 else 64} is the usual one (the server's admin knows).")
+
+
 def wg_next_address(t: dict) -> str:
     net = ipaddress.ip_interface(t["address"].split(",")[0].strip()).network
     used = {str(ipaddress.ip_interface(t["address"].split(",")[0].strip()).ip)}
@@ -450,14 +460,17 @@ def wg_find_existing(known: set[str]) -> list[dict]:
         links = []
     for l in links:
         add(l.get("ifname", ""), running=True)
+    seen_only = set(found)      # (known only as a running interface, so far: no service, no config file)
     # wg-quick@ units (enabled or known to systemd)
     for line in _quiet_out(["systemctl", "list-unit-files", "wg-quick@*", "--no-legend", "--no-pager"]).splitlines():
         m = re.match(r"wg-quick@(.+?)\.service\s+(\S+)", line.strip())
         if m and m.group(1):
+            seen_only.discard(m.group(1))
             add(m.group(1), boot="yes" if m.group(2) == "enabled" else "no")
     for line in _quiet_out(["systemctl", "list-units", "wg-quick@*", "--all", "--no-legend", "--no-pager"]).splitlines():
         m = re.search(r"wg-quick@(.+?)\.service", line)
         if m:
+            seen_only.discard(m.group(1))
             add(m.group(1))
     # /etc/wireguard/*.conf (the folder is usually root-only: readable directly, or with a cached sudo)
     names = []
@@ -469,23 +482,28 @@ def wg_find_existing(known: set[str]) -> list[dict]:
         pass
     for f in names:
         if f.endswith(".conf"):
+            seen_only.discard(f[:-5])
             add(f[:-5], conf=str(WG_DIR / f))
     # NetworkManager WireGuard connections
     for line in _quiet_out(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE,AUTOCONNECT", "connection", "show"]).splitlines():
         parts = re.split(r"(?<!\\):", line)
         if len(parts) >= 2 and parts[1] == "wireguard":
             nm = parts[0].replace("\\:", ":")
-            add(nm, source="NetworkManager", running=bool(len(parts) > 2 and parts[2]),
+            dev = parts[2] if len(parts) > 2 else ""
+            if dev != nm and dev in seen_only:      # ("Office VPN" on wg0 is one tunnel, not a second one called wg0)
+                found.pop(dev, None)
+            add(nm, source="NetworkManager", running=bool(dev), device=dev,
                 boot="yes" if len(parts) > 3 and parts[3] == "yes" else "no")
     for f in found.values():
-        if f["source"] == "wg-quick" and not f.get("conf") and (WG_DIR / f"{f['name']}.conf").exists():
+        if f["source"] == "wg-quick" and not f.get("conf") and \
+                os.path.exists(WG_DIR / f"{f['name']}.conf"):      # (Path.exists fails where it isn't allowed to look)
             f["conf"] = str(WG_DIR / f"{f['name']}.conf")
         try:
-            a = json.loads(_quiet_out(["ip", "-j", "addr", "show", "dev", f["name"]]) or "[]")
+            a = json.loads(_quiet_out(["ip", "-j", "addr", "show", "dev", f.get("device") or f["name"]]) or "[]")
             f["address"] = ", ".join(f"{x['local']}/{x['prefixlen']}" for x in (a[0].get("addr_info") or [])) if a else ""
         except (ValueError, KeyError, IndexError):
             pass
-        f["running"] = f["running"] or wg_iface_up(f["name"])
+        f["running"] = f["running"] or wg_iface_up(f.get("device") or f["name"])
     return sorted(found.values(), key=lambda f: f["name"])
 
 
@@ -517,6 +535,14 @@ def wg_parse_any(text: str) -> dict:
             elif k == "presharedkey":
                 cur["psk"] = True
     return iface
+
+
+def wg_device(t: dict) -> str:
+    """The network interface of a tunnel: its name — or what NetworkManager calls it ("Office VPN" is on wg0)."""
+    if t.get("source") != "NetworkManager":
+        return t["name"]
+    return (_quiet_out(["nmcli", "-g", "connection.interface-name", "connection", "show", t["name"]]).strip()
+            or t.get("device") or t["name"])
 
 
 def wg_iface_up(name: str) -> bool:
@@ -697,6 +723,9 @@ if [ "$START" = 1 ]; then
   $S systemctl restart "wg-quick@$IF" || exit 6
   echo "    Started wg-quick@$IF (and enabled at boot)"
   $S wg show "$IF" 2>/dev/null | head -n 12
+elif [ -e "/sys/class/net/$IF" ]; then
+  echo "    Not started, as asked: the tunnel that's up there goes on with its OLD config until it's restarted."
+  exit 8
 fi
 echo BM_WG_OK
 """

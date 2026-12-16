@@ -19,7 +19,7 @@
             else:
                 route = {"full": "everything", "split": "only some networks", "tunnel": "tunnel network",
                          "imported": "as imported"}.get(r.get("mode", ""), r.get("mode", "?"))
-                if r.get("full_except_lan"):
+                if r.get("full_except_lan") and r.get("mode") == "full":
                     route += " except LAN"
                 if r.get("users"):
                     route += f" · users: {', '.join(r['users'])}" + (" · kill switch" if r.get("killswitch") else "")
@@ -28,7 +28,7 @@
                                                                "show", tun["name"]]).strip(), "?")
                     if tun.get("source") == "NetworkManager" else run_systemctl_user_enabled_system(f"wg-quick@{tun['name']}"))
             t.add_row(tun["name"], tun.get("role", "client"), tun["address"], where, str(len(tun.get("peers", []))),
-                      route, "● up" if wg_iface_up(tun["name"]) else "○ down", boot)
+                      route, "● up" if wg_iface_up(wg_device(tun)) else "○ down", boot)
             for p in tun.get("peers", []):
                 self.wg_peer_rows.append((tun, p))
                 pt.add_row(tun["name"], p.get("name", ""), p.get("allowed_ips", ""), p.get("endpoint", ""),
@@ -47,6 +47,9 @@
         try:
             found = wg_find_existing({t["name"] for t in self._wg_tunnels()} |
                                      set(self.state.get("wg_ignored", [])))
+        except Exception:  # noqa: BLE001 — (only a look around: it must never end the app)
+            debug_swallowed("looking for WireGuard tunnels")
+            return
         finally:
             self._wg_scanning = False
         if [f["name"] for f in found] != [f["name"] for f in getattr(self, "wg_found", [])]:
@@ -66,7 +69,11 @@
         if not self._prime_sudo():
             self._result("🔍 Existing tunnels", False, "Reading /etc/wireguard needs sudo.")
             return
-        found = wg_find_existing({t["name"] for t in self._wg_tunnels()})
+        try:
+            found = wg_find_existing({t["name"] for t in self._wg_tunnels()})
+        except Exception as e:  # noqa: BLE001
+            self._result("🔍 Existing tunnels", False, f"Couldn't look for them: {e}")
+            return
         self.wg_found = [f for f in found if f["name"] not in self.state.get("wg_ignored", [])]
         if not found:
             self._result("🔍 Existing tunnels", True, "No WireGuard tunnels found outside this tool (looked at "
@@ -86,6 +93,8 @@
                     continue
                 t = {"name": f["name"], "external": True, "source": f["source"], "conf_path": f.get("conf", ""),
                      "role": "client", "address": f.get("address", ""), "peers": []}
+                if f.get("device"):
+                    t["device"] = f["device"]
                 if f.get("conf"):
                     text = _quiet_out(["sudo", "-n", "cat", f["conf"]])
                     c = wg_parse_any(text)
@@ -239,6 +248,8 @@
                 return "A tunnel with that name exists."
             try:
                 ipaddress.ip_interface(v["address"].strip())
+                if wg_lone_address(v["address"].strip()):
+                    return wg_lone_address(v["address"].strip())
             except ValueError:
                 return "Address must look like 10.8.0.1/24."
             if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
@@ -288,6 +299,8 @@
                 return bad or "A tunnel with that name exists."
             try:
                 ipaddress.ip_interface(v["address"].strip())
+                if wg_lone_address(v["address"].strip()):
+                    return wg_lone_address(v["address"].strip())
             except ValueError:
                 return "Address must look like 10.8.0.2/24."
             if not re.fullmatch(r"\[?[A-Za-z0-9.:-]+\]?:\d{1,5}", v["endpoint"].strip()):
@@ -407,10 +420,15 @@
             return
         r = t.get("routing") or {}
         lan = local_lan_networks()
+        # (an imported tunnel opened as "Everything": a change of its DNS sent all traffic through it, and its own networks
+        # were gone)
+        imported = r.get("mode") not in ("full", "split", "tunnel")
+        now = ", ".join(x for x in (p.get("allowed_ips", "") for p in t["peers"]) if x)
         fields = [
-            {"kind": "select", "id": "mode", "label": "What goes through the tunnel?", "value": r.get("mode", "tunnel")
-             if r.get("mode") in ("full", "split", "tunnel") else "full",
-             "options": [("🌍 Everything (all internet traffic)", "full"),
+            {"kind": "select", "id": "mode", "label": "What goes through the tunnel?", "value": "imported" if imported else r["mode"],
+             "options": ([(f"✋ Keep it as imported: {now[:60] or 'nothing'}{'…' if len(now) > 60 else ''}", "imported")]
+                         if imported else []) +
+                        [("🌍 Everything (all internet traffic)", "full"),
                          ("🎯 Only the networks / hosts listed below", "split"),
                          ("🔒 Only the tunnel's own network", "tunnel")]},
             {"kind": "checkbox", "id": "lan", "value": bool(r.get("full_except_lan", True)),
@@ -446,14 +464,23 @@
             users, _ = parse_user_list(v["users"])
             return {"mode": v["mode"], "users": users, "exclude": ex}
 
+        def nets_of(v: dict) -> list[str]:
+            return [str(n) for p in t["peers"] for n in _wg_nets(p.get("allowed_ips", ""))] if v["mode"] == "imported" else \
+                resolve_targets(v["nets"])[0]
+
         def validate(v: dict) -> str | None:
-            if client and not v.get("agree_ssh") and \
-                    wg_ssh_cut_off({**routing_of(v), "nets": resolve_targets(v["nets"])[0] if v["mode"] == "split" else []}, client, t):
+            same = v["mode"] == "imported" and routing_of(v)["users"] == (r.get("users") or [])      # (it goes on as it does now)
+            if client and not v.get("agree_ssh") and not same and \
+                    wg_ssh_cut_off({**routing_of(v), "nets": nets_of(v) if v["mode"] != "tunnel" else []}, client, t):
                 return (f"You're connected over SSH from {client}. This routing would cut the session off: its replies would go "
                         "the wrong way (into the tunnel, or no longer through it). Keep this SSH connection direct, or tick 'I understand'.")
             nets, err = resolve_targets(v["nets"])
             if err:
                 return err
+            if v["mode"] == "tunnel" and wg_lone_address(t["address"]):
+                return ("This tunnel's address is only this computer's own, so 'only the tunnel's own network' would reach "
+                        "nothing. Pick 'Only the networks / hosts listed below' and list the tunnel's network there "
+                        "(e.g. 10.8.0.0/24).")
             if v["mode"] == "split" and not nets:
                 return "List at least one network or host for 'only these'."
             users, err = parse_user_list(v["users"])
@@ -474,7 +501,7 @@
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            nets, _ = resolve_targets(v["nets"])
+            nets = nets_of(v)
             users, _ = parse_user_list(v["users"])
             routing = {"mode": v["mode"], "nets": nets, "users": users, "killswitch": bool(v["kill"]) and bool(users),
                        "full_except_lan": bool(v["lan"]), "exclude": routing_of(v)["exclude"]}
@@ -489,7 +516,7 @@
             wg_clear_user_rules(t)
             t["routing"] = routing
             t["dns"] = v["dns"].strip()
-            if t["peers"]:
+            if t["peers"] and v["mode"] != "imported":
                 t["peers"][0]["allowed_ips"] = wg_allowed_ips(routing, wg_network(t["address"]))
             ok, msg = wg_apply_or_restore(t, before)
             save_state(self.state)
@@ -876,7 +903,7 @@
                     if rc in (3, 4, 5, 7):      # (7: it has a config of its own by that name — left alone)
                         installed_maybe = False
                     self._remote_close(h)
-                    if rc != 0 and installed_maybe:
+                    if rc not in (0, 8) and installed_maybe:
                         # (never guessed — only one of the two keys can have the address: the host is asked which it
                         # uses. First as it is (the old key has the address); no answer: perhaps it switched and this
                         # SSH goes through the tunnel — the address goes to the new key, and it's asked again)
@@ -892,7 +919,17 @@
                             installed_maybe = False
                         elif got:
                             self._wg_peer_last(t, peer)
-                    if rc == 0:
+                    if rc == 8:
+                        # (installed, but the tunnel there still runs with its old key: that one keeps the address, or the
+                        # host is cut off — and this SSH with it, when it goes through the tunnel)
+                        peer["deployed"] = who
+                        if old:
+                            self._wg_peer_last(t, old)
+                        print("    ✅ Installed, not started. " + (
+                              "The tunnel there goes on with its old key. To switch it to the new one: deploy again with "
+                              "'Start it there' ticked." if old else
+                              f"It counts once the tunnel is restarted there: sudo systemctl restart wg-quick@{iface}"))
+                    elif rc == 0:
                         peer["deployed"] = who
                         print("    ✅ Done")
                         for o in olds:   # (its replacement works: the old keys go — the address is the new one's)
@@ -919,7 +956,7 @@
                             os.unlink(peer["conf_file"])
                         print(f"    ❌ Failed (exit {rc}) — nothing changed for this host" +
                               (" (its working tunnel stays as it was)" if old else ""))
-                    results.append((who, rc == 0))
+                    results.append((who, rc in (0, 8)))
                     print()
                 ok, msg = apply_wg_tunnel(t)   # (only the peers that made it — and the old ones kept)
                 try:
@@ -1062,7 +1099,7 @@
                                 or "nmcli couldn't show it.")
                 return True
             if bid == "btn-wg-status":
-                out = _quiet_out(["sudo", "-n", "wg", "show", name]) if self._prime_sudo() else ""
+                out = _quiet_out(["sudo", "-n", "wg", "show", wg_device(t)]) if self._prime_sudo() else ""
                 self._show_text(f"📊 {name}", out.strip() or "The tunnel is down (or wg isn't installed).")
                 return True
             cmd = {"btn-wg-up": ["nmcli", "connection", "up", name], "btn-wg-down": ["nmcli", "connection", "down", name],

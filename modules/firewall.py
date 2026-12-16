@@ -224,6 +224,95 @@ def ssh_port() -> str:
     return (ssh_ports() or ["22"])[0]
 
 
+def ufw_rule_cmds(action: str, port: str, proto: str, src: str, note: str = "", apps: list[str] | None = None) -> list[list[str]]:
+    """The ufw commands that add one rule (without sudo). A block or limit goes to the top: the first rule that fits
+    wins. "ufw prepend" leaves a rule for the same port, protocol and sender where and as it is, whatever its action
+    ("Skipping inserting existing rule", exit 0): that one is deleted first (deleting one that isn't there is fine)."""
+    number = port.replace(":", "").isdecimal()
+    tail: list[str] = []
+    is_app = not number and any(port.lower() == a.lower() for a in apps or [])
+    served = []
+    if not number and not is_app:
+        for p in ("tcp", "udp"):
+            with contextlib.suppress(OSError):
+                socket.getservbyname(port, p)
+                served.append(p)
+    if number or served:      # (a service name, like http, is a port to ufw: "app http" is a profile it doesn't have)
+        if proto != "any" and (number or proto in served):
+            tail += ["proto", proto]
+        tail += ["from", src or "any", "to", "any", "port", port]
+    elif src:
+        tail += ["from", src, "to", "any", "app", port]
+    else:
+        tail.append(port)
+    say = ["comment", note[:60]] if note else []
+    if action == "allow":      # (changes the same rule in place)
+        return [["ufw", action, *tail, *say]]
+    return [["ufw", "--force", "delete", a, *tail] for a in UFW_ACTIONS] + [["ufw", "prepend", action, *tail, *say]]
+
+
+UFW_ACTIONS = ("allow", "limit", "deny", "reject")
+
+
+def ufw_put_back(done: list[tuple[list[str], str]]) -> list[list[str]]:
+    """The commands that add again what "ufw delete <action> …" took away, from [(command, its output)]."""
+    back = []
+    for cmd, out in done:
+        if cmd[:3] == ["ufw", "--force", "delete"] and len(cmd) > 4 and cmd[3] in UFW_ACTIONS and \
+                re.search(r"^Rules? (deleted|updated)", out, re.M):      # (ufw that's off says "Rules updated")
+            back.append(["ufw"] + (["prepend"] if cmd[3] != "allow" else []) + cmd[3:])
+    return back
+
+
+def ufw_settings(verbose: str, root: str = "/") -> dict:
+    """{"in", "out", "log"} as ufw has them now ("" = couldn't tell). ufw that's off says nothing about them: then from
+    its own files."""
+    now = {"in": "", "out": "", "log": ""}
+    m = re.search(r"^Default: (.*)$", verbose, re.M)
+    if m:
+        for word, key in (("incoming", "in"), ("outgoing", "out")):
+            w = re.search(rf"(allow|deny|reject) \({word}\)", m.group(1))
+            now[key] = w.group(1) if w else ""
+        m = re.search(r"^Logging: (?:on \((\w+)\)|(off))", verbose, re.M)
+        now["log"] = (m.group(1) or m.group(2)) if m else ""
+        return now
+    for name, rows in (("etc/default/ufw", (("DEFAULT_INPUT_POLICY", "in"), ("DEFAULT_OUTPUT_POLICY", "out"))),
+                       ("etc/ufw/ufw.conf", (("LOGLEVEL", "log"),))):
+        try:
+            text = (Path(root) / name).read_text(errors="replace")
+        except OSError:
+            continue
+        for var, key in rows:
+            m = re.search(rf"^\s*{var}=[\"']?(\w+)", text, re.M)
+            w = m.group(1).lower() if m else ""
+            now[key] = {"accept": "allow", "drop": "deny"}.get(w, w)
+    return now
+
+
+def ipt_save_plan() -> dict:
+    """How to keep the iptables rules on this system: {"cmds", "files", "unit", "on"} — unit: what loads the files when
+    the computer starts ("" = nothing does), on: is it switched on?"""
+    if shutil.which("netfilter-persistent"):
+        unit = "netfilter-persistent.service"
+        return {"cmds": [["netfilter-persistent", "save"]], "files": "/etc/iptables/rules.v4 and rules.v6", "unit": unit,
+                "on": run_systemctl_system_enabled(unit)}
+    text = _quiet_out(["systemctl", "cat", "iptables.service"])
+    unit = "iptables.service"
+    if "/etc/iptables/iptables.rules" in text:        # Arch
+        f4, f6 = "/etc/iptables/iptables.rules", "/etc/iptables/ip6tables.rules"
+    elif "iptables.init" in text:                     # Fedora / RHEL: the iptables-services package
+        f4, f6 = "/etc/sysconfig/iptables", "/etc/sysconfig/ip6tables"
+    else:
+        f4, f6, unit = "/etc/iptables/rules.v4", "/etc/iptables/rules.v6", ""
+    # (written beside it first: a save that fails half-way never empties the file the computer starts with)
+    steps = [f"umask 077; mkdir -p {os.path.dirname(f4)}"]
+    for tool, f in (("iptables-save", f4), ("ip6tables-save", f6)):
+        steps.append(f"{tool} > {f}.bm-new && mv -f {f}.bm-new {f} || {{ rm -f {f}.bm-new; exit 1; }}")
+    steps.append(f"if command -v restorecon >/dev/null 2>&1; then restorecon {f4} {f6}; fi; true")
+    return {"cmds": [["sh", "-c", "\n".join(steps)]], "files": f"{f4} and {f6}", "unit": unit,
+            "on": bool(unit) and run_systemctl_system_enabled(unit) and run_systemctl_system_enabled("ip6tables.service")}
+
+
 def firewall_report(root_ok: bool) -> dict:
     """What's active, the rules, and every collision we can see."""
     r: dict = {"ufw": None, "firewalld": run_systemctl_system_active("firewalld"),
@@ -248,12 +337,16 @@ def firewall_report(root_ok: bool) -> dict:
             rc, out = _sudo_out("ufw", "status", "verbose")
             m = re.search(r"Default: (.*)", out)
             r["ufw_defaults"] = m.group(1).strip() if m else ""
+            r["ufw_now"] = ufw_settings(out)
+            rc, out = _sudo_out("ufw", "app", "list")
+            r["ufw_apps"] = [l.strip() for l in out.splitlines()[1:] if l.strip()] if rc == 0 else []
         elif run_systemctl_system_active("ufw"):
             r["ufw"] = "active?"         # the service runs; reading its rules needs sudo
     rc, out = _run_quiet(["iptables", "-V"], timeout=10)
     r["variant"] = "nf_tables" if "nf_tables" in out else ("legacy" if "legacy" in out else "")
     if root_ok:
         r["ssh_ports"] = ssh_ports()
+        r["ipt_save"] = ipt_save_plan()
         r["ssh_port"] = ",".join(r["ssh_ports"]) or "22"
         rc, out = _sudo_out("iptables", "-S", "INPUT")
         r["ipt_rules"] = [l for l in out.splitlines() if l.startswith("-A INPUT")] if rc == 0 else []
@@ -599,11 +692,19 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 armed, why = fw_revert_arm(backup, ufw)
                 if not armed:
                     outs.append(f"(the automatic undo couldn't be set up: {why})")
+            done = []
             for c in cmds:
                 rc, out = _sudo_out(*c, timeout=60)
+                if rc == 0 and c[0] == "ufw" and "Skipping inserting" in out:   # (exit 0, and nothing was changed)
+                    rc = 1
+                    out += "\nufw left the rule that was there as it is: this one was NOT added."
+                done.append((c, out))
                 outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
                 if rc != 0:
                     break
+            for c in ufw_put_back(done) if rc != 0 and not armed else []:
+                _rc, out = _sudo_out(*c, timeout=60)
+                outs.append(f"(the rule from before, put back)\n$ {shlex.join(c)}\n{out.strip()}")
             if armed and rc != 0:   # (the change failed: nothing new to keep — the undo puts back what was there)
                 _run_quiet(["sudo", "-n", "/bin/bash", str(fw_revert_path()), "failed"], timeout=60)
                 _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
@@ -788,18 +889,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             if not v:
                 return
             pt, src = v["port"].strip(), v["src"].strip()
-            # (the first rule that fits wins: a "deny" added at the end did nothing when the port was open already)
-            cmd = ["ufw"] + (["prepend"] if v["action"] != "allow" else []) + [v["action"]]
-            if src or pt.replace(":", "").isdecimal():
-                if v["proto"] != "any" and pt.replace(":", "").isdecimal():
-                    cmd += ["proto", v["proto"]]
-                cmd += ["from", src or "any", "to", "any"]
-                cmd += ["port", pt] if pt.replace(":", "").isdecimal() else ["app", pt]
-            else:
-                cmd.append(pt)
-            if v["comment"].strip():
-                cmd += ["comment", v["comment"].strip()[:60]]
-            self._fw_run(f"ufw {v['action']} {pt}", [cmd])
+            self._fw_run(f"ufw {v['action']} {pt}",
+                         ufw_rule_cmds(v["action"], pt, v["proto"], src, v["comment"].strip(), r.get("ufw_apps")))
         self.push_screen(FormModal("➕ ufw rule", fields, "Add Rule", "primary", validate), go)
 
     def _ufw_defaults(self, r: dict | None = None) -> None:
@@ -808,14 +899,22 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             return
         if not r:
             return
+        now = {"in": "", "out": "", "log": "", **(r.get("ufw_now") or {})}
+
+        def pick(key: str, label: str, options: list[tuple[str, str]]) -> dict:   # (starts as it is now, never at "our" value)
+            known = now[key] in [o[1] for o in options]
+            return {"kind": "select", "id": key, "label": label, "value": now[key] if known else "keep",
+                    "options": options if known else [(f"leave as it is ({now[key] or 'unknown'})", "keep")] + options}
+        was = r.get("ufw_defaults") or f"incoming {now['in'] or 'unknown'}, outgoing {now['out'] or 'unknown'} (ufw is off)"
         fields = [
-            {"kind": "note", "value": f"Now: {r.get('ufw_defaults') or 'unknown (ufw is off)'}"},
-            {"kind": "select", "id": "in", "label": "Incoming (nothing matches a rule):", "value": "deny",
-             "options": [("deny — recommended", "deny"), ("reject", "reject"), ("allow — no protection", "allow")]},
-            {"kind": "select", "id": "out", "label": "Outgoing:", "value": "allow",
-             "options": [("allow — recommended", "allow"), ("deny — you must allow everything you use", "deny")]},
-            {"kind": "select", "id": "log", "label": "Logging:", "value": "low",
-             "options": [("off", "off"), ("low", "low"), ("medium", "medium"), ("high", "high")]},
+            {"kind": "note", "value": f"Now: {was} · logging {now['log'] or 'unknown'}\nOnly what you change here is changed."},
+            pick("in", "Incoming (nothing matches a rule):",
+                 [("deny — recommended", "deny"), ("reject", "reject"), ("allow — no protection", "allow")]),
+            pick("out", "Outgoing:",
+                 [("allow — recommended", "allow"), ("deny — you must allow everything you use", "deny"),
+                  ("reject — the same, but programs are told at once", "reject")]),
+            pick("log", "Logging:",
+                 [("off", "off"), ("low", "low"), ("medium", "medium"), ("high", "high"), ("full", "full")]),
         ]
 
         over_ssh = bool(os.environ.get("SSH_CONNECTION"))
@@ -832,14 +931,21 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                         "label": "I understand — apply anyway"}]
 
         def validate(v: dict) -> str | None:
-            if over_ssh and not ssh_ok and v["in"] != "allow" and not v.get("agree"):
+            if over_ssh and not ssh_ok and v["in"] not in ("allow", "keep", now["in"]) and not v.get("agree"):
                 return "Add an SSH rule first, or tick 'I understand'."
             return None
 
         def go(v: dict | None) -> None:
-            if v:
-                self._fw_run("ufw defaults", [["ufw", "default", v["in"], "incoming"],
-                                              ["ufw", "default", v["out"], "outgoing"], ["ufw", "logging", v["log"]]])
+            if not v:
+                return
+            cmds = [["ufw", "default", v[k], word] for k, word in (("in", "incoming"), ("out", "outgoing"))
+                    if v[k] not in ("keep", now[k])]
+            if v["log"] not in ("keep", now["log"]):
+                cmds.append(["ufw", "logging", v["log"]])
+            if cmds:
+                self._fw_run("ufw defaults", cmds)
+            else:
+                self.set_status("Nothing to change: the defaults and logging are as they were.")
         self.push_screen(FormModal("⚙ ufw defaults & logging", fields, "Apply", "warning", validate), go)
 
     def _ufw_reset(self, r: dict | None = None) -> None:
@@ -920,21 +1026,25 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         if not r:
             return
         manager = "ufw" if r["ufw"] == "active" else ("firewalld" if r["firewalld"] else "")
-        body = ("Saves the current iptables rules so they're loaded again at boot (iptables-persistent / "
-                "netfilter-persistent).")
+        plan = r.get("ipt_save") or ipt_save_plan()
+        body = f"Saves the current iptables rules to {plan['files']}"
+        if plan["unit"] and plan["on"]:
+            body += f", which {plan['unit']} loads again at every start."
+        elif plan["unit"]:
+            units = plan["unit"] + (" ip6tables.service" if plan["unit"] == "iptables.service" else "")
+            body += (f".\n\n[bold yellow]⚠️ {plan['unit']}, which loads them when the computer starts, isn't switched on "
+                     "(or not for IPv6 too): after a restart the rules are gone.[/bold yellow] Switch it on afterwards: "
+                     f"sudo systemctl enable {units}")
+        else:
+            body += (".\n\n[bold yellow]⚠️ Nothing on this computer loads that file when it starts: after a restart the "
+                     "rules are gone.[/bold yellow] To have them loaded, install 'iptables-persistent' (Debian / Ubuntu) "
+                     "or 'iptables-services' (Fedora / RHEL) first, then come back here. Saving now only keeps a copy.")
         if manager:
             body += (f"\n\n[bold red]⚠️ {manager} is active.[/bold red] Saving its rules with iptables-persistent too "
                      f"means both load rules at boot — duplicates and contradictions. Use {manager}'s own rules "
                      "instead unless you know you want this.")
-        if not shutil.which("netfilter-persistent"):
-            body += ("\n\nnetfilter-persistent isn't installed — install the 'iptables-persistent' package (Debian / "
-                     "Ubuntu) or 'iptables-services' (Fedora / RHEL) first; this saves to /etc/iptables/rules.v4 / "
-                     "rules.v6 either way.")
-        cmds = [["netfilter-persistent", "save"]] if shutil.which("netfilter-persistent") else \
-            [["sh", "-c", "mkdir -p /etc/iptables && iptables-save > /etc/iptables/rules.v4 && "
-                          "ip6tables-save > /etc/iptables/rules.v6"]]
         self._confirm("💾 Make iptables rules permanent?", body, "Save Rules",
-                      lambda: self._fw_run("iptables save", cmds), "error" if manager else "warning")
+                      lambda: self._fw_run("iptables save", plan["cmds"]), "error" if manager else "warning")
 
     # -- delete a rule (either kind)
     def _fw_delete(self, kind: str, preset: tuple | None = None, r: dict | None = None) -> None:

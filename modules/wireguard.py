@@ -43,6 +43,16 @@ def wg_network(address: str) -> str:
     return str(ipaddress.ip_interface(first).network)
 
 
+def wg_lone_address(address: str) -> str:
+    """Why an address can't stand for the tunnel's network ("" = it can): 10.8.0.2 or 10.8.0.2/32 is this computer alone,
+    and a tunnel that carries only that comes up and reaches nothing."""
+    ip = ipaddress.ip_interface(address.split(",")[0].strip())
+    if ip.network.prefixlen < ip.max_prefixlen:
+        return ""
+    return (f"{ip.ip} without the size of the tunnel's network is only this computer itself. Add the size — "
+            f"{ip.ip}/{24 if ip.version == 4 else 64} is the usual one (the server's admin knows).")
+
+
 def wg_next_address(t: dict) -> str:
     net = ipaddress.ip_interface(t["address"].split(",")[0].strip()).network
     used = {str(ipaddress.ip_interface(t["address"].split(",")[0].strip()).ip)}
@@ -56,7 +66,7 @@ def wg_next_address(t: dict) -> str:
                     pass
     for host in net.hosts():
         if str(host) not in used:
-            return f"{host}/32"
+            return f"{host}/{host.max_prefixlen}"
     return ""
 
 
@@ -261,6 +271,24 @@ def wg_nat_rules(t: dict) -> tuple[list[str], list[str]]:
     return up, down
 
 
+def wg_device_ips(t: dict, allowed: str) -> str:
+    """One device's addresses as written to a config. An IPv6 device got "/32" (its whole network: the last device added took
+    everyone's traffic) from earlier versions: put right where it's an address of the tunnel itself. A /32 network behind a
+    device stays, also when it was typed with a host part (2001:db8::1/32)."""
+    out, own = [], []
+    for a in str(t.get("address", "")).split(","):
+        with contextlib.suppress(ValueError):
+            own.append(ipaddress.ip_interface(a.strip()).network)
+    for a in (x.strip() for x in allowed.split(",")):
+        with contextlib.suppress(ValueError):
+            i = ipaddress.ip_interface(a)
+            if i.version == 6 and i.network.prefixlen == 32 and i.ip != i.network.network_address and \
+                    any(i.ip in n for n in own):
+                a = f"{i.ip}/128"
+        out.append(a)
+    return ", ".join(out)
+
+
 def wg_render_conf(t: dict) -> str:
     """The local /etc/wireguard/<name>.conf. The private key lives in <name>.key next to it (root only) and is
     loaded by PostUp, so the config can be regenerated without ever reading the key back."""
@@ -292,7 +320,7 @@ def wg_render_conf(t: dict) -> str:
     for pr in t.get("peers", []):
         lines += ["", f"# {pr.get('name', 'peer')}", "[Peer]", f"PublicKey = {pr['public_key']}"]
         if pr.get("allowed_ips"):
-            lines.append(f"AllowedIPs = {pr['allowed_ips']}")
+            lines.append(f"AllowedIPs = {wg_device_ips(t, pr['allowed_ips']) if t.get('role') == 'server' else pr['allowed_ips']}")
         if pr.get("endpoint"):
             lines.append(f"Endpoint = {pr['endpoint']}")
         if pr.get("keepalive"):
@@ -397,9 +425,21 @@ def wg_client_conf(t: dict, peer: dict, peer_priv: str, endpoint: str, routing: 
     return "\n".join(lines) + "\n"
 
 
+def wg_join(have: str, more: str) -> str:
+    """A setting that may stand on several lines: all of them, in one."""
+    return ", ".join(x.strip() for x in f"{have},{more}".split(",") if x.strip())
+
+
+def wg_left_out(line: str) -> str:
+    """A line that isn't taken over, as shown on the screen: never a key that stands in the wrong place."""
+    k = line.split("=", 1)[0].strip()
+    return f"{k} = (a key, not shown)" if k.lower().endswith("key") else line[:90]
+
+
 def parse_wg_conf(text: str) -> tuple[dict, str]:
-    """A wg-quick config (e.g. from a VPN provider) → interface dict + peers, plus the private key."""
-    iface: dict = {"peers": []}
+    """A wg-quick config (e.g. from a VPN provider) → interface dict + peers, plus the private key.
+    iface["left_out"]: the lines that aren't taken over — to be said (a provider's kill switch is in PostUp)."""
+    iface: dict = {"peers": [], "left_out": []}
     cur = None
     priv = ""
     for raw in text.splitlines():
@@ -420,13 +460,17 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
         if cur is iface:
             if k == "privatekey":
                 priv = v
-            elif k in ("address", "dns", "listenport", "mtu", "table"):
-                iface[{"listenport": "listen_port"}.get(k, k)] = v
+            elif k in ("address", "dns"):      # (may stand on several lines: the last one alone left IPv4 outside the tunnel)
+                iface[k] = wg_join(iface.get(k, ""), v)
+            elif k == "mtu":
+                iface[k] = v
+            elif not (k == "saveconfig" and v.lower() != "true") and not (k == "table" and v.lower() == "auto"):
+                iface["left_out"].append(wg_left_out(line))
         else:
             if k == "publickey":
                 cur["public_key"] = v
             elif k == "allowedips":
-                cur["allowed_ips"] = v
+                cur["allowed_ips"] = wg_join(cur.get("allowed_ips", ""), v)
             elif k == "endpoint":
                 cur["endpoint"] = v
             elif k == "persistentkeepalive":
@@ -434,6 +478,8 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
             elif k == "presharedkey":
                 return {}, "This config uses a PresharedKey, which the guided setup doesn't support yet — " \
                            "copy it to /etc/wireguard yourself."
+            else:
+                iface["left_out"].append(wg_left_out(line))
     if not priv or not iface.get("address") or not iface["peers"]:
         return {}, "That doesn't look like a WireGuard client config (needs [Interface] with PrivateKey and " \
                    "Address, and at least one [Peer])."
@@ -458,14 +504,17 @@ def wg_find_existing(known: set[str]) -> list[dict]:
         links = []
     for l in links:
         add(l.get("ifname", ""), running=True)
+    seen_only = set(found)      # (known only as a running interface, so far: no service, no config file)
     # wg-quick@ units (enabled or known to systemd)
     for line in _quiet_out(["systemctl", "list-unit-files", "wg-quick@*", "--no-legend", "--no-pager"]).splitlines():
         m = re.match(r"wg-quick@(.+?)\.service\s+(\S+)", line.strip())
         if m and m.group(1):
+            seen_only.discard(m.group(1))
             add(m.group(1), boot="yes" if m.group(2) == "enabled" else "no")
     for line in _quiet_out(["systemctl", "list-units", "wg-quick@*", "--all", "--no-legend", "--no-pager"]).splitlines():
         m = re.search(r"wg-quick@(.+?)\.service", line)
         if m:
+            seen_only.discard(m.group(1))
             add(m.group(1))
     # /etc/wireguard/*.conf (the folder is usually root-only: readable directly, or with a cached sudo)
     names = []
@@ -477,23 +526,28 @@ def wg_find_existing(known: set[str]) -> list[dict]:
         pass
     for f in names:
         if f.endswith(".conf"):
+            seen_only.discard(f[:-5])
             add(f[:-5], conf=str(WG_DIR / f))
     # NetworkManager WireGuard connections
     for line in _quiet_out(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE,AUTOCONNECT", "connection", "show"]).splitlines():
         parts = re.split(r"(?<!\\):", line)
         if len(parts) >= 2 and parts[1] == "wireguard":
             nm = parts[0].replace("\\:", ":")
-            add(nm, source="NetworkManager", running=bool(len(parts) > 2 and parts[2]),
+            dev = parts[2] if len(parts) > 2 else ""
+            if dev != nm and dev in seen_only:      # ("Office VPN" on wg0 is one tunnel, not a second one called wg0)
+                found.pop(dev, None)
+            add(nm, source="NetworkManager", running=bool(dev), device=dev,
                 boot="yes" if len(parts) > 3 and parts[3] == "yes" else "no")
     for f in found.values():
-        if f["source"] == "wg-quick" and not f.get("conf") and (WG_DIR / f"{f['name']}.conf").exists():
+        if f["source"] == "wg-quick" and not f.get("conf") and \
+                os.path.exists(WG_DIR / f"{f['name']}.conf"):      # (Path.exists fails where it isn't allowed to look)
             f["conf"] = str(WG_DIR / f"{f['name']}.conf")
         try:
-            a = json.loads(_quiet_out(["ip", "-j", "addr", "show", "dev", f["name"]]) or "[]")
+            a = json.loads(_quiet_out(["ip", "-j", "addr", "show", "dev", f.get("device") or f["name"]]) or "[]")
             f["address"] = ", ".join(f"{x['local']}/{x['prefixlen']}" for x in (a[0].get("addr_info") or [])) if a else ""
         except (ValueError, KeyError, IndexError):
             pass
-        f["running"] = f["running"] or wg_iface_up(f["name"])
+        f["running"] = f["running"] or wg_iface_up(f.get("device") or f["name"])
     return sorted(found.values(), key=lambda f: f["name"])
 
 
@@ -513,7 +567,9 @@ def wg_parse_any(text: str) -> dict:
         k, v = (x.strip() for x in line.split("=", 1))
         k = k.lower()
         if cur is iface:
-            if k in ("address", "dns", "listenport", "mtu"):
+            if k in ("address", "dns"):
+                iface[k] = wg_join(iface.get(k, ""), v)
+            elif k in ("listenport", "mtu"):
                 iface[{"listenport": "listen_port"}.get(k, k)] = v
             elif k in ("postup", "preup"):
                 iface["has_hooks"] = True
@@ -521,14 +577,31 @@ def wg_parse_any(text: str) -> dict:
             key = {"publickey": "public_key", "allowedips": "allowed_ips", "endpoint": "endpoint",
                    "persistentkeepalive": "keepalive"}.get(k)
             if key:
-                cur[key] = v
+                cur[key] = wg_join(cur.get(key, ""), v) if key == "allowed_ips" else v
             elif k == "presharedkey":
                 cur["psk"] = True
     return iface
 
 
+def wg_device(t: dict) -> str:
+    """The network interface of a tunnel: its name — or what NetworkManager calls it ("Office VPN" is on wg0)."""
+    if t.get("source") != "NetworkManager":
+        return t["name"]
+    return (_quiet_out(["nmcli", "-g", "connection.interface-name", "connection", "show", t["name"]]).strip()
+            or t.get("device") or t["name"])
+
+
 def wg_iface_up(name: str) -> bool:
     return Path(f"/sys/class/net/{name}").exists()
+
+
+# $1 = the interface. wg-quick takes a tunnel's DNS server out of openresolv on the way down only when the config it reads then
+# still has a DNS line (the name's prefix as wg-quick's resolvconf_iface_prefix makes it)
+WG_DNS_GONE = r"""
+command -v resolvconf >/dev/null 2>&1 || exit 0
+P=$(sed -n 's/^\([A-Za-z0-9-]\{1,\}\)\*$/\1./p' /etc/resolvconf/interface-order 2>/dev/null | head -n 1)
+resolvconf -d "$P$1" -f
+"""
 
 
 def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
@@ -541,13 +614,15 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
         if not ok:
             return False, f"Couldn't write the key: {err}"
     conf = WG_DIR / f"{t['name']}.conf"
+    had_dns = _run_quiet(["sudo", "-n", "grep", "-qiE", r"^[[:space:]]*DNS[[:space:]]*=", str(conf)], timeout=15)[0] == 0
     subprocess.run(["sudo", "-n", "sh", "-c", f"[ -f {shlex.quote(str(conf))} ] && cp -p {shlex.quote(str(conf))} "
                                               f"{shlex.quote(str(conf))}.bak-backupmanager; "
                                               # (and the very first one, which no later save replaces)
                                               f"[ -f {shlex.quote(str(conf))} ] && cp -pn {shlex.quote(str(conf))} "
                                               f"{shlex.quote(str(conf))}.first-backupmanager || true"],
                    capture_output=True)
-    ok, err = _sudo_install_bytes(wg_render_conf(t).encode(), conf, 0o600)
+    text = wg_render_conf(t)
+    ok, err = _sudo_install_bytes(text.encode(), conf, 0o600)
     if not ok:
         return False, f"Couldn't write {conf}: {err}"
     notes = "".join("\n⚠️ " + n for n in wg_setup_notes(t))
@@ -558,6 +633,8 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
         else:
             rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"wg-quick down {shlex.quote(t['name'])}; "
                                                             f"wg-quick up {shlex.quote(t['name'])}"], timeout=60)
+        if had_dns and "\nDNS = " not in text:
+            _run_quiet(["sudo", "-n", "sh", "-c", WG_DNS_GONE, "sh", t["name"]], timeout=20)
         if rc != 0:
             return False, f"Saved, but restarting the tunnel failed: {out.strip()[-300:]}{notes}"
         return True, f"Saved and restarted {t['name']}.{notes}"
@@ -705,6 +782,9 @@ if [ "$START" = 1 ]; then
   $S systemctl restart "wg-quick@$IF" || exit 6
   echo "    Started wg-quick@$IF (and enabled at boot)"
   $S wg show "$IF" 2>/dev/null | head -n 12
+elif [ -e "/sys/class/net/$IF" ]; then
+  echo "    Not started, as asked: the tunnel that's up there goes on with its OLD config until it's restarted."
+  exit 8
 fi
 echo BM_WG_OK
 """
@@ -741,7 +821,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             else:
                 route = {"full": "everything", "split": "only some networks", "tunnel": "tunnel network",
                          "imported": "as imported"}.get(r.get("mode", ""), r.get("mode", "?"))
-                if r.get("full_except_lan"):
+                if r.get("full_except_lan") and r.get("mode") == "full":
                     route += " except LAN"
                 if r.get("users"):
                     route += f" · users: {', '.join(r['users'])}" + (" · kill switch" if r.get("killswitch") else "")
@@ -750,7 +830,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                                                                "show", tun["name"]]).strip(), "?")
                     if tun.get("source") == "NetworkManager" else run_systemctl_user_enabled_system(f"wg-quick@{tun['name']}"))
             t.add_row(tun["name"], tun.get("role", "client"), tun["address"], where, str(len(tun.get("peers", []))),
-                      route, "● up" if wg_iface_up(tun["name"]) else "○ down", boot)
+                      route, "● up" if wg_iface_up(wg_device(tun)) else "○ down", boot)
             for p in tun.get("peers", []):
                 self.wg_peer_rows.append((tun, p))
                 pt.add_row(tun["name"], p.get("name", ""), p.get("allowed_ips", ""), p.get("endpoint", ""),
@@ -769,6 +849,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         try:
             found = wg_find_existing({t["name"] for t in self._wg_tunnels()} |
                                      set(self.state.get("wg_ignored", [])))
+        except Exception:  # noqa: BLE001 — (only a look around: it must never end the app)
+            debug_swallowed("looking for WireGuard tunnels")
+            return
         finally:
             self._wg_scanning = False
         if [f["name"] for f in found] != [f["name"] for f in getattr(self, "wg_found", [])]:
@@ -788,7 +871,11 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         if not self._prime_sudo():
             self._result("🔍 Existing tunnels", False, "Reading /etc/wireguard needs sudo.")
             return
-        found = wg_find_existing({t["name"] for t in self._wg_tunnels()})
+        try:
+            found = wg_find_existing({t["name"] for t in self._wg_tunnels()})
+        except Exception as e:  # noqa: BLE001
+            self._result("🔍 Existing tunnels", False, f"Couldn't look for them: {e}")
+            return
         self.wg_found = [f for f in found if f["name"] not in self.state.get("wg_ignored", [])]
         if not found:
             self._result("🔍 Existing tunnels", True, "No WireGuard tunnels found outside this tool (looked at "
@@ -808,6 +895,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     continue
                 t = {"name": f["name"], "external": True, "source": f["source"], "conf_path": f.get("conf", ""),
                      "role": "client", "address": f.get("address", ""), "peers": []}
+                if f.get("device"):
+                    t["device"] = f["device"]
                 if f.get("conf"):
                     text = _quiet_out(["sudo", "-n", "cat", f["conf"]])
                     c = wg_parse_any(text)
@@ -961,6 +1050,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 return "A tunnel with that name exists."
             try:
                 ipaddress.ip_interface(v["address"].strip())
+                if wg_lone_address(v["address"].strip()):
+                    return wg_lone_address(v["address"].strip())
             except ValueError:
                 return "Address must look like 10.8.0.1/24."
             if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
@@ -1010,6 +1101,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 return bad or "A tunnel with that name exists."
             try:
                 ipaddress.ip_interface(v["address"].strip())
+                if wg_lone_address(v["address"].strip()):
+                    return wg_lone_address(v["address"].strip())
             except ValueError:
                 return "Address must look like 10.8.0.2/24."
             if not re.fullmatch(r"\[?[A-Za-z0-9.:-]+\]?:\d{1,5}", v["endpoint"].strip()):
@@ -1032,7 +1125,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                             "allowed_ips": wg_network(v["address"].strip()), "keepalive": "25"}]}
             self._wg_finish_new(t, priv, v["start"], v["boot"], [],
                                 f"This computer's public key: {pub}\nAdd it on the server as a peer with "
-                                f"AllowedIPs = {str(ipaddress.ip_interface(t['address']).ip)}/32.")
+                                f"AllowedIPs = {(me := ipaddress.ip_interface(t['address']).ip)}/{me.max_prefixlen}.")
 
         self.push_screen(FormModal("🔌 New WireGuard client", fields, "Create", "success", validate), go)
 
@@ -1047,6 +1140,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             {"kind": "checkbox", "id": "boot", "value": False, "label": "Start at boot"},
             {"kind": "note", "value": "[dim]The private key goes into /etc/wireguard/<name>.key (root only). Delete "
                                       "the downloaded file afterwards.[/dim]"},
+            {"kind": "checkbox", "id": "ok_left", "value": False,
+             "label": "Import it even if some of its lines can't be taken over (you're told which ones first)"},
         ]
         client = wg_ssh_client()
         if client:
@@ -1070,6 +1165,10 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             conf, why = parse_wg_conf(f.read_text(errors="replace"))
             if not conf:
                 return why
+            if conf["left_out"] and not v.get("ok_left"):
+                return ("These lines of the file wouldn't be taken over: " + " · ".join(conf["left_out"]) + " — a kill switch is often "
+                        "in PostUp / PreDown. Tick 'Import it even if…' to go on without them, or copy the file to /etc/wireguard "
+                        "yourself and use 🔍 Add Existing Tunnels, which keeps them.")
             full = any(wg_sends_all(p.get("allowed_ips", "")) or "::/0" in p.get("allowed_ips", "")
                        for p in conf["peers"])
             keep = full and v.get("keep_ssh") and ":" not in client
@@ -1099,6 +1198,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             for i, p in enumerate(t["peers"]):
                 p.setdefault("name", "server" if i == 0 else f"peer{i + 1}")
             note = f"Imported from {f}. You can delete that file now."
+            if conf["left_out"]:
+                note = (f"Imported from {f}. Keep that file: these lines of it were NOT taken over (a kill switch in them doesn't work "
+                        "here):\n" + "\n".join(f"  {x}" for x in conf["left_out"]))
             gw = next((p for p in t["peers"] if wg_sends_all(p.get("allowed_ips", ""))), None)
             if full and gw and client and v.get("keep_ssh") and ":" not in client and not wg_via_tunnel(client, t):
                 # 'Everything' except this SSH session (and the server itself, or the packets would loop)
@@ -1129,10 +1231,15 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             return
         r = t.get("routing") or {}
         lan = local_lan_networks()
+        # (an imported tunnel opened as "Everything": a change of its DNS sent all traffic through it, and its own networks
+        # were gone)
+        imported = r.get("mode") not in ("full", "split", "tunnel")
+        now = ", ".join(x for x in (p.get("allowed_ips", "") for p in t["peers"]) if x)
         fields = [
-            {"kind": "select", "id": "mode", "label": "What goes through the tunnel?", "value": r.get("mode", "tunnel")
-             if r.get("mode") in ("full", "split", "tunnel") else "full",
-             "options": [("🌍 Everything (all internet traffic)", "full"),
+            {"kind": "select", "id": "mode", "label": "What goes through the tunnel?", "value": "imported" if imported else r["mode"],
+             "options": ([(f"✋ Keep it as imported: {now[:60] or 'nothing'}{'…' if len(now) > 60 else ''}", "imported")]
+                         if imported else []) +
+                        [("🌍 Everything (all internet traffic)", "full"),
                          ("🎯 Only the networks / hosts listed below", "split"),
                          ("🔒 Only the tunnel's own network", "tunnel")]},
             {"kind": "checkbox", "id": "lan", "value": bool(r.get("full_except_lan", True)),
@@ -1168,14 +1275,23 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             users, _ = parse_user_list(v["users"])
             return {"mode": v["mode"], "users": users, "exclude": ex}
 
+        def nets_of(v: dict) -> list[str]:
+            return [str(n) for p in t["peers"] for n in _wg_nets(p.get("allowed_ips", ""))] if v["mode"] == "imported" else \
+                resolve_targets(v["nets"])[0]
+
         def validate(v: dict) -> str | None:
-            if client and not v.get("agree_ssh") and \
-                    wg_ssh_cut_off({**routing_of(v), "nets": resolve_targets(v["nets"])[0] if v["mode"] == "split" else []}, client, t):
+            same = v["mode"] == "imported" and routing_of(v)["users"] == (r.get("users") or [])      # (it goes on as it does now)
+            if client and not v.get("agree_ssh") and not same and \
+                    wg_ssh_cut_off({**routing_of(v), "nets": nets_of(v) if v["mode"] != "tunnel" else []}, client, t):
                 return (f"You're connected over SSH from {client}. This routing would cut the session off: its replies would go "
                         "the wrong way (into the tunnel, or no longer through it). Keep this SSH connection direct, or tick 'I understand'.")
             nets, err = resolve_targets(v["nets"])
             if err:
                 return err
+            if v["mode"] == "tunnel" and wg_lone_address(t["address"]):
+                return ("This tunnel's address is only this computer's own, so 'only the tunnel's own network' would reach "
+                        "nothing. Pick 'Only the networks / hosts listed below' and list the tunnel's network there "
+                        "(e.g. 10.8.0.0/24).")
             if v["mode"] == "split" and not nets:
                 return "List at least one network or host for 'only these'."
             users, err = parse_user_list(v["users"])
@@ -1196,7 +1312,12 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            nets, _ = resolve_targets(v["nets"])
+            # (looked up again here: a name that can't be found now would quietly be left out)
+            _n, err = resolve_targets(v["nets"])
+            if err:
+                self._result("🧭 Routing", False, f"{err} Nothing was changed.")
+                return
+            nets = nets_of(v)
             users, _ = parse_user_list(v["users"])
             routing = {"mode": v["mode"], "nets": nets, "users": users, "killswitch": bool(v["kill"]) and bool(users),
                        "full_except_lan": bool(v["lan"]), "exclude": routing_of(v)["exclude"]}
@@ -1205,13 +1326,18 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 # with an exclusion list wg-quick can't use its fwmark trick, so the server itself must stay
                 # outside the tunnel or the encrypted packets would loop back into it
                 host = t["peers"][0].get("endpoint", "").rsplit(":", 1)[0].strip("[]")
-                ips, _err = resolve_targets(host)
+                ips, err = resolve_targets(host)
+                if host and not ips:
+                    self._result("🧭 Routing", False, f"The server's address ({host}) can't be looked up right now. With 'Everything' "
+                                 "and something kept direct, the server must stay out of the tunnel, or nothing gets through — so "
+                                 "nothing was changed. Try again when the name can be found (or use its IP address).")
+                    return
                 routing["exclude"] = routing["exclude"] + [x for x in ips if ":" not in x]
             before = json.loads(json.dumps(t))
             wg_clear_user_rules(t)
             t["routing"] = routing
             t["dns"] = v["dns"].strip()
-            if t["peers"]:
+            if t["peers"] and v["mode"] != "imported":
                 t["peers"][0]["allowed_ips"] = wg_allowed_ips(routing, wg_network(t["address"]))
             ok, msg = wg_apply_or_restore(t, before)
             save_state(self.state)
@@ -1598,7 +1724,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     if rc in (3, 4, 5, 7):      # (7: it has a config of its own by that name — left alone)
                         installed_maybe = False
                     self._remote_close(h)
-                    if rc != 0 and installed_maybe:
+                    if rc not in (0, 8) and installed_maybe:
                         # (never guessed — only one of the two keys can have the address: the host is asked which it
                         # uses. First as it is (the old key has the address); no answer: perhaps it switched and this
                         # SSH goes through the tunnel — the address goes to the new key, and it's asked again)
@@ -1614,7 +1740,17 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                             installed_maybe = False
                         elif got:
                             self._wg_peer_last(t, peer)
-                    if rc == 0:
+                    if rc == 8:
+                        # (installed, but the tunnel there still runs with its old key: that one keeps the address, or the
+                        # host is cut off — and this SSH with it, when it goes through the tunnel)
+                        peer["deployed"] = who
+                        if old:
+                            self._wg_peer_last(t, old)
+                        print("    ✅ Installed, not started. " + (
+                              "The tunnel there goes on with its old key, until it or that computer is restarted: then it has "
+                              "the new key and can't connect. Before that, deploy again with 'Start it there' ticked." if old else
+                              f"It counts once the tunnel is restarted there: sudo systemctl restart wg-quick@{iface}"))
+                    elif rc == 0:
                         peer["deployed"] = who
                         print("    ✅ Done")
                         for o in olds:   # (its replacement works: the old keys go — the address is the new one's)
@@ -1641,7 +1777,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                             os.unlink(peer["conf_file"])
                         print(f"    ❌ Failed (exit {rc}) — nothing changed for this host" +
                               (" (its working tunnel stays as it was)" if old else ""))
-                    results.append((who, rc == 0))
+                    results.append((who, rc in (0, 8)))
                     print()
                 ok, msg = apply_wg_tunnel(t)   # (only the peers that made it — and the old ones kept)
                 try:
@@ -1784,7 +1920,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                                 or "nmcli couldn't show it.")
                 return True
             if bid == "btn-wg-status":
-                out = _quiet_out(["sudo", "-n", "wg", "show", name]) if self._prime_sudo() else ""
+                out = _quiet_out(["sudo", "-n", "wg", "show", wg_device(t)]) if self._prime_sudo() else ""
                 self._show_text(f"📊 {name}", out.strip() or "The tunnel is down (or wg isn't installed).")
                 return True
             cmd = {"btn-wg-up": ["nmcli", "connection", "up", name], "btn-wg-down": ["nmcli", "connection", "down", name],

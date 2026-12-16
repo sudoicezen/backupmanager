@@ -4,24 +4,24 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 8,
-   "sha256": "212e49ecb15bdb88b6e41b3d86a8d17b0f86f25a2c46decbf9872f16843926fa",
+   "version": 9,
+   "sha256": "ac4a7cb555b7e5465ab7c6e390546bc85e2b09a91871fdb52554fe881e1678c1",
    "core_min": "2026.12.16.1",
-   "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/…) is read for the check through sudo — never an empty one. Picks the right Backrest container (a running one, the closest mount). A repository with no env, or a plan with one path as text, no longer crashes. Uses the app's own number reader instead of a copy of it (a copy with the same name replaced the app's for everything while the add-on was on). A conversion to a normal job that's cut off half-way is said by the Setup Doctor: the plan's timer was off and nothing backed its folders up. Freshly imported plans can be converted to a normal job; \"every 22 days\" schedules keep running."
+   "notes": "a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows"
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 10,
-   "sha256": "4c4ac616c5662152539df65eceecda88ec9a3ac985087acf181fd0e4fe6f04e8",
+   "version": 11,
+   "sha256": "bb19a54f7f902f395061b4e8dd13483187dfdf51de8889a1e864cc5ec0d9f65d",
    "core_min": "2026.12.16.1",
-   "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too. A stack that isn't running isn't moved to Podman (start it under Docker first). The Podman page uses podman-compose when it's there. A volume restore reads the whole tarball before emptying anything. Save images: a quote in the folder name is safe. The Podman page works with podman-compose (it has no --project-directory: run from the stack's folder); a stack's compose files are kept as full paths; a move whose steps failed is put back at once. Deleting a stack's folder never goes into a disk or share mounted inside it. A stack made of compose files outside its folder (or links) keeps all of them; with one missing, nothing is started half. Two stacks in one folder: neither's delete or move touches the other. Data in unnamed volumes is backed up and kept when a container becomes a stack. Restoring a volume takes only its own data from a tarball, and keeps what was in it. Delete stops when a copy couldn't be made or containers are still there."
+   "notes": "a new stack never replaces an existing .env; a compose override file and the project name in .env count; Up asks about an override it did not know"
   },
   "disktools.py": {
    "id": "disktools",
-   "version": 5,
-   "sha256": "bdbf702f779cc9c778c207d14cef0d8ac785b50c738507d644399926da4cbaf3",
+   "version": 6,
+   "sha256": "9e61c7a35290bbc35b1ec7f388ca5180f70ad54a4300cfece58539e4d2373764",
    "core_min": "2026.12.16.1",
-   "notes": "Every step that writes to a drive checks first that it's still the same drive (now built into the step itself, so no tool can miss it); Add a Partition formats only the one partition it made. Delete Partition takes the partition's number from the kernel, not from its name (multipath and fake-RAID disks). A USB drive over 2 TiB gets a partition table that can hold it."
+   "notes": "drives and their fstab lines are matched more strictly; a changed or busy drive is asked about again"
   },
   "docker.py": {
    "id": "docker",
@@ -32,10 +32,10 @@
   },
   "firewall.py": {
    "id": "firewall",
-   "version": 2,
-   "sha256": "563e94f144e65adb3cfbdb7ce01f347eb2186c29350f68339b97df092beaeb77",
+   "version": 3,
+   "sha256": "b5a672bee05e244c392597acc6979b04b22dbac0b95a74e469f934ff5ac9de03",
    "core_min": "2026.12.16.1",
-   "notes": "The automatic undo of a change made over SSH really puts the old rules back (ufw that was on, and iptables that had none), also when the computer is started again first, and says so only when it worked."
+   "notes": "ufw: changing an open port to deny, reject or limit really changes it"
   },
   "podman.py": {
    "id": "podman",
@@ -46,38 +46,38 @@
   },
   "remotehealth.py": {
    "id": "remotehealth",
-   "version": 1,
-   "sha256": "b4636326e792e6a55e97789a9bdab0631f47d3d9f6365a2cac7ec5baab53768c",
+   "version": 2,
+   "sha256": "b537c820ad80bc20d9d21b1efb8f63844c253aec7b4bf5fb2168bad3d19a5240",
    "core_min": "2026.12.10.254",
-   "notes": ""
+   "notes": "a changed host key is said, not \"needs a key login\""
   },
   "sharing.py": {
    "id": "sharing",
-   "version": 4,
-   "sha256": "d11b23500a4bb8fb7bb6197ae81224d6348a77f803807c4d912fad31f281cacb",
+   "version": 5,
+   "sha256": "ed6c8500c11981949c85ca2c4c6985643b422bf53170033f5a1fa7552a1e7c8b",
    "core_min": "2026.12.16.1",
-   "notes": "Shares made here are no longer listed a second time as \"other (smb.conf)\". Anonymous access never acts as root: a root-owned folder's guests (Samba) and clients (NFS) act as nobody. Folders with your keys in them (~/.ssh, ~/.config, your home folder) can't be shared anonymously, over NFS either."
+   "notes": "share and export files that are not plain text are read and kept as they are"
   },
   "uptime.py": {
    "id": "uptime",
-   "version": 2,
-   "sha256": "cf0c59cb91853c279b8be96a8f6ffa08e75c40457438daaff60d33c6f56f897c",
+   "version": 3,
+   "sha256": "1f46eda54238288663b25bc057372085b9dbebdb173439bedcc3767d709f3e18",
    "core_min": "2026.12.16.1",
-   "notes": "Virtual machines with spaces in their name."
+   "notes": "checks and the status page: fixes from the review of 2026-12-16"
   },
   "vmlab.py": {
    "id": "vmlab",
-   "version": 4,
-   "sha256": "07eec4d534667cec0c6d02f3b86a3c46b9dbdc529a016d73bd89debd72591284",
+   "version": 5,
+   "sha256": "e43ac539ccd06e173f589cc7260ad4a3b0185eff84812a63c0c3598488f2f801",
    "core_min": "2026.12.16.1",
-   "notes": "Removing or ending a rehearsal says exactly what couldn't be removed (restored files, a disk) and keeps it listed to end again — it said \"gone\" whatever happened; the monthly run's report says so too. Plus version 2's fixes. Each app gets only its own database dump, and \"Everything came back\" is said only when every restore and check worked."
+   "notes": "the rehearsal: fixes from the review of 2026-12-16"
   },
   "wireguard.py": {
    "id": "wireguard",
-   "version": 7,
-   "sha256": "25e10706e00733e3bb47e13c2534a5d9ec6e6164c05a77144292f3c9be302a3c",
+   "version": 8,
+   "sha256": "e38596b64426dec3368c93a81a9b9aae2dd9466780e8c42d62056b02f31dffe5",
    "core_min": "2026.12.16.1",
-   "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused — the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed); every older key of that host goes once the new one works. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed; when the connection is lost, the host is asked which key it uses, never guessed); every older key of that host goes once the new one works. Setting a host up again through its own tunnel no longer cuts it off: what was installed is still there to be asked for after the connection is lost. 📥 Import works (it showed the private key as an error). \"Only these users\" routing comes up. A deploy never replaces a config the host had of its own, and never sends a network the host is on itself through the tunnel. A new tunnel never overwrites a config that's there."
+   "notes": "importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key"
   }
  }
 }

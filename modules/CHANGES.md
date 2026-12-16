@@ -5,6 +5,7 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **11** (not released yet) — a new stack never replaces an existing .env; a compose override file and the project name in .env count; Up asks about an override it did not know.
 - **10** (not released yet) — all of a stack's compose files are used, also ones outside its folder; stacks sharing a folder
   are safe from each other's delete and move; unnamed volumes are data; a volume is restored only from its own data, and
   what was in it is kept; deleting stops when the copy or taking it down failed.
@@ -38,6 +39,7 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Firewall (`firewall`)
 
+- **3** (not released yet) — ufw: changing an open port to deny, reject or limit really changes it.
 - **2** (not released yet) — the automatic undo of a change made over SSH puts the old rules back for real (ufw that was on,
   iptables that had none), also after a restart, and says "back" only when that worked.
 
@@ -52,12 +54,14 @@ versions in backupmanager 2026.12.10.254.
 
 ## Sharing (`sharing`)
 
+- **5** (not released yet) — share and export files that are not plain text are read and kept as they are.
 - **3** (2026-12-15) — anonymous access never acts as root: a root-owned folder's guests (Samba)
   and clients (NFS) act as nobody (before, every client was root there).
 - **2** (2026-12-15) — shares made here were listed twice (the second as "other (smb.conf)").
 
 ## Backrest importer (`backrestimport`)
 
+- **9** (not released yet) — a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows.
 - **7** (not released yet) — a conversion to a normal job that's cut off half-way is said by the Setup Doctor (the plan's
   timer was already off, so nothing backed its folders up).
 - **6** (2026-12-15) — uses the app's own number reader instead of a copy with the same name
@@ -74,6 +78,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Rehearsal (`vmlab`)
 
+- **5** (not released yet) — the rehearsal: fixes from the review of 2026-12-16.
 - **3** (2026-12-15) — ending or removing a rehearsal names what couldn't be removed (restored
   files, a disk) and keeps it listed; the monthly run's report says so.
 - **2** (2026-12-15) — two rehearsals whose names come out the same (`bmdr-<name>`, cut to 24
@@ -83,6 +88,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Disk tools (`disktools`)
 
+- **6** (not released yet) — drives and their fstab lines are matched more strictly; a changed or busy drive is asked about again.
 - **4** (not released yet) — Delete Partition takes the partition's number from the kernel, not from its name.
 - **3** (2026-12-15) — the same-drive check is part of every drive-writing step (no tool can miss
   it); Add a Partition formats only the single partition it made.
@@ -91,6 +97,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **8** (not released yet) — importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key.
 - **7** (not released yet) — 📥 Import works (it showed the private key on the screen as the error); "only these users" routing
   comes up; a deploy never replaces the host's own config, nor sends a network it is on itself into the tunnel; a new tunnel
   never overwrites a config that's there.
@@ -105,3 +112,11 @@ versions in backupmanager 2026.12.10.254.
   place; the key copied to a host is removed even when installing fails.
 - **2** (2026-12-15) — two device names that make the same file name are refused (the second
   overwrote the first one's config and key).
+
+## Remote health (`remotehealth`)
+
+- **2** (not released yet) — a changed host key is said, not "needs a key login".
+
+## Uptime monitor (`uptime`)
+
+- **3** (not released yet) — checks and the status page: fixes from the review of 2026-12-16.

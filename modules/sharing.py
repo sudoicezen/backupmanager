@@ -18,11 +18,13 @@ def selinux_enforcing() -> bool:
     return out.strip() == "Enforcing"
 
 
-def share_path_problem(path: str) -> str | None:
+def share_path_problem(path: str, samba: bool = False) -> str | None:
     """A folder that can't be written into Samba's / NFS's config as it is: a line break would add settings of its own
     (run as root), a double quote would end the NFS path early."""
     if re.search(r'[\x00-\x1f\x7f"]', path or ""):
         return "That folder's name has a line break, a control character or a double quote — rename it to share it."
+    if samba and (path or "").rstrip().endswith("\\"):      # (there: "goes on on the next line" — the next setting was lost)
+        return "That folder's name ends in a backslash, which Samba can't have — rename it to share it."
     return None
 
 
@@ -62,13 +64,17 @@ def nfs_clients_wide(clients: str) -> bool:
 
 
 def _ini_safe(s: str) -> str:
-    return re.sub(r"[\[\]\n\r]", "", s).strip()
+    # (a backslash at the end means "goes on on the next line": the setting after it was lost)
+    return re.sub(r"[\\\s]+$", "", re.sub(r"[\[\]\n\r]", "", s)).strip()
 
 
 def smb_share_section(sh: dict) -> str:
+    path = re.sub(r'[\x00-\x1f\x7f]', '', sh['path'])   # (never a line of its own)
+    if path.rstrip().endswith("\\"):
+        path += "/"      # (a share saved earlier: the same folder, without a line that goes on on the next one)
     lines = [f"[{_ini_safe(sh['name'])}]",
              f"   # managed by backupmanager — edit it there",
-             "   path = " + re.sub(r'[\x00-\x1f\x7f]', '', sh['path'])]   # (never a line of its own)
+             "   path = " + path]
     if sh.get("comment"):
         lines.append(f"   comment = {_ini_safe(sh['comment'])}")
     anon_ro = bool(sh.get("anon_ro")) and not sh.get("guest")
@@ -173,7 +179,8 @@ def nfs_exports_text(exports: list[dict]) -> str:
 
 
 def write_temp(text: str, suffix: str = "") -> str:
-    with tempfile.NamedTemporaryFile("w", delete=False, suffix=suffix, prefix="backupmanager-") as tmp:
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=suffix, prefix="backupmanager-",
+                                     errors="surrogateescape") as tmp:      # (smb.conf's own bytes go back as they were)
         tmp.write(text)
         os.chmod(tmp.name, 0o644)
         return tmp.name
@@ -412,7 +419,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 return "Choose exactly one folder."
             if v["path"][0] in ("/", "/etc", "/root", "/boot", "/usr", "/var"):
                 return "Don't share a system folder."
-            bad = share_path_problem(v["path"][0])
+            bad = share_path_problem(v["path"][0], samba=True)
             if bad:
                 return bad
             if v.get("anon") in ("ro", "rw"):
@@ -575,7 +582,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             if not share.get("hosts_allow"):
                 warn += "\nYou left 'Only allow this network' empty — consider going back and setting it."
             try:
-                cur_conf = SMB_CONF.read_text() if SMB_CONF.exists() else ""
+                cur_conf = SMB_CONF.read_text(errors="replace") if SMB_CONF.exists() else ""
             except OSError:
                 cur_conf = ""
             mtg = smb_map_to_guest(cur_conf)
@@ -746,7 +753,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             if f == NFS_EXPORTS_FILE:
                 continue
             try:
-                for line_ in f.read_text().splitlines():
+                for line_ in f.read_text(errors="replace").splitlines():
                     s_ = line_.strip()
                     if s_ and not s_.startswith("#"):
                         parts = s_.split(None, 1)

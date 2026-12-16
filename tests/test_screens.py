@@ -10320,18 +10320,7 @@ def test_two_way_sync_holds_when_many_files_changed_like_ransomware(tmp_path):
         if f.is_file():
             f.unlink()
     assert "go-on" in run("bm_many_changed && echo held || echo go-on")
-    # ↩ bring-back: this side the same as the other again; what it replaced is moved aside, nothing destroyed
-    here, other = tmp_path / "here", tmp_path / "other"
-    here.mkdir()
-    other.mkdir()
-    (other / "doc.txt").write_text("good")
-    (here / "doc.txt").write_text("ENCRYPTED")
-    (here / "mine-new.txt").write_text("made meanwhile")
-    cmd = BM.manychanged_restore_cmd({"source": str(here), "dest": str(other), "mode": "bisync", "id": "x"}, 1, "S")
-    assert subprocess.run(cmd, capture_output=True, timeout=60).returncode == 0
-    kept = here / ".backupmanager-kept" / "replaced-S"
-    assert (here / "doc.txt").read_text() == "good" and (kept / "doc.txt").read_text() == "ENCRYPTED"
-    assert (kept / "mine-new.txt").read_text() == "made meanwhile" and not (here / "mine-new.txt").exists()
+    # (↩ bring-back: test_bringing_files_back_never_deletes_the_good_copies, a real run)
     h = tmp_path / "held"
     h.write_text("manychanged 12 30 2\nremote:b\n")
     assert BM.sync_hold.__doc__

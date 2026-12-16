@@ -426,26 +426,25 @@
         stamp = time.strftime("%Y-%m-%d_%H%M%S")
 
         def go() -> None:
-            def work() -> None:
-                rc, out = _run_quiet(manychanged_restore_cmd(job, h["side"], stamp), timeout=6 * 3600)
-                self.call_from_thread(done, rc, out)
-
-            def done(rc: int, out: str) -> None:
-                if rc != 0:
-                    self._result("↩ Bring the files back", False, f"Copying back from {other} failed:\n"
-                                 f"{out.strip()[-500:]}\nWhat was already replaced is in {here}/.backupmanager-kept/"
-                                 f"replaced-{stamp}.")
-                    return
-                log_activity("Sync", f"Brought the files back for {job.get('label') or job['id']}",
-                             f"{other} → {here}; replaced files in .backupmanager-kept/replaced-{stamp}")
-                # (both sides the same now: one approved run renews the lists)
-                self.trigger_manual_sync(job, allow_deletes=-1, allow_dest=h.get("dest", ""))
-                self._result("↩ Files brought back", True, f"{here} is the same as {other} again. Every file that was "
-                             f"replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} (hidden, "
-                             "never synced) — an edit of yours made meanwhile is in there too. It's cleared after the "
-                             f"job's {sync_keep_days(job) or 1} day(s), like its other kept copies. The sync runs again.")
-            self.set_status(f"⏳ Bringing the files back from {other}…")
-            self.run_worker(work, thread=True, group="sync-emptied")
+            # (by the job's own script, with its locks: a run starting meanwhile saw the files not back yet as deleted, and
+            # deleted the good copies too. Cut off, its next run finishes this first)
+            def after(rc: int | None) -> None:
+                if rc == 0:
+                    log_activity("Sync", f"Brought the files back for {job.get('label') or job['id']}",
+                                 f"{other} → {here}; replaced files in .backupmanager-kept/replaced-{stamp}")
+                    self._result("↩ Files brought back", True, f"{here} is the same as {other} again, and the sync ran. Every "
+                                 f"file that was replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} "
+                                 "(hidden, never synced) — an edit of yours made meanwhile is in there too. It's cleared "
+                                 f"after the job's {sync_keep_days(job) or 1} day(s), like its other kept copies.")
+                elif rc in (3, 4, 12, 13, 14):
+                    self._result("↩ Bring the files back", False, "Not started: another run is going, or a side isn't there or "
+                                 "is full (see the line at the bottom). Nothing was changed. Try again in a few minutes.")
+                else:
+                    self._result("↩ Bring the files back", False, f"It didn't finish: some files may not be back in {here} yet. "
+                                 f"Nothing is deleted in {other}: the next run of this sync goes on with this first, before it "
+                                 f"syncs anything. What was replaced is in {here}/.backupmanager-kept/replaced-{stamp}. Why it "
+                                 "stopped: 📜 its log.")
+            self.trigger_manual_sync(job, bring=(int(h["side"]), stamp), allow_dest=h.get("dest", ""), after=after)
         self._confirm("↩ Bring the files back from the other side?",
                       f"{h.get('changed', '?')} files on {here} were changed or deleted, and you didn't mean it. This "
                       f"makes {here} the same as {other} again (where the files are still as they were). Every file on "
@@ -1066,16 +1065,25 @@
     # --- ONE-SHOT MANUAL SYNC & RESTIC WORKERS ---
     @work(group="sync-now")
     async def trigger_manual_sync(self, job: dict, force_resync: bool = False, allow_deletes: int = 0,
-                                  allow_dest: str = "") -> None:
+                                  allow_dest: str = "", bring: tuple[int, str] | None = None, after=None) -> None:
+        """bring: (side, stamp) — ↩ first make that side the same as the other. after(exit code or None): when it ended."""
         script = sync_run_script(self.state, job)
-        if job.get("trigger") != "cron-root" and not script.exists():
+
+        def knows() -> bool:      # (a script from before 2026.12.15.4 would take it for an ordinary run)
+            with contextlib.suppress(OSError):
+                return "--bring-back" in script.read_text(errors="replace")
+            return False
+        if job.get("trigger") != "cron-root" and (not script.exists() or (bring and not knows())):
             ok, msg = await asyncio.to_thread(apply_sync_job, self.state, job, dict(job))
             save_state(self.state)
             if not ok:
                 self.set_status(f"❌ Couldn't create the job's script: {msg}")
+                if after:
+                    after(None)
                 return
             script = sync_run_script(self.state, job)
-        cmd = [str(script)] + (["--resync"] if force_resync else
+        cmd = [str(script)] + (["--bring-back", str(bring[0]), bring[1], allow_dest] if bring else
+                               ["--resync"] if force_resync else
                                ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest] if allow_deletes else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd
@@ -1125,8 +1133,12 @@
                 hint = failure_hint(err + "\n" + sync_last_run(job))
                 self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}"
                                 + (f" — How to fix: {hint}" if hint else ""))
+            if after:
+                after(proc.returncode)
         except Exception as e:
             self.set_status(f"❌ Error launching sync: {e}")
+            if after:
+                after(None)
 
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
                                         restic: bool, job_key: str = "", repair_key: str = "", detach: bool = True,

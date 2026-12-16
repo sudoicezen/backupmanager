@@ -994,10 +994,13 @@ def shared_mirror_dest(res: dict, syncs: list[dict], mounts: list[dict], editing
         return a.get("mode", "oneway") == "oneway" and x[0] == y[0] and \
             (x[1] == y[1] or not x[1] or (y[1].rstrip("/") + "/").startswith(x[1].rstrip("/") + "/"))
     for j in syncs:
-        if j is editing or j.get("mode") == "bisync" or res.get("mode") == "bisync":
+        if j is editing or (j.get("mode") == "bisync" and res.get("mode") == "bisync"):
             continue
-        for d in sync_dests(res):
-            for jd in sync_dests(j):
+        # (a two-way sync brings files to BOTH its sides: a mirror into one of them deletes them, and the two-way sync then
+        # deletes them on its other side as well)
+        both = lambda x: sync_dests(x) + ([x["source"]] if x.get("mode") == "bisync" else [])  # noqa: E731
+        for d in both(res):
+            for jd in both(j):
                 if wipes(res, d, jd):
                     out.append(f"this sync's mirror into {d} would delete what '{j.get('label') or j.get('id')}' puts in {jd}")
                 if wipes(j, jd, d):

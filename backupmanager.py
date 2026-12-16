@@ -8787,6 +8787,14 @@ bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole
     fi
     [[ "$FT" == '"Copy":false "Move":false' ]] && return 0
     D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
+    # (a folder of yours inside one you may not write in: no place beside it. Tried before the run — found out in the middle
+    # of a two-way run, rclone drops its saved state: deleted files came back, an edit stopped the sync for good)
+    local KB="$R:$A${D:+$D/}.backupmanager-kept" KC
+    KC="$BISYNC_STATE_DIR/keepable-$(printf '%s' "$KB" | md5sum | cut -c1-12)"
+    if [[ ! -f "$KC" || -z "$(find "$KC" -mmin -10080 2>/dev/null)" ]]; then
+        rclone mkdir "$KB/$B" >/dev/null 2>&1 || return 0
+        : > "$KC" 2>/dev/null
+    fi
     printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
 }
 # one-way and copy runs: what a run deletes or overwrites in the destination is MOVED into a dated folder INSIDE it —
@@ -8893,7 +8901,7 @@ bm_keep_setup() {   # sets KEEPM (rclone's --backup-dir), KDM (this run's folder
 bm_keep_after() {   # bm_keep_after copy|sync [extra flags]: kept folders past their days go (failed run or not); a
     # storage that can't take the kept folder → the same run again without it (rclone's own words only)
     local MODE="$1"; shift
-    if [ "$EXIT_CODE" -ne 0 ] && (( ${#KEEPM[@]} )) && grep -qE "ERROR.*(can't use --backup-dir|\.backupmanager-kept/[0-9]{4}-)" "$RUN_LOG" 2>/dev/null; then
+    if [ "$EXIT_CODE" -ne 0 ] && (( ${#KEEPM[@]} )) && grep -qE "ERROR.*(can't use --backup-dir|\.backupmanager-kept/[0-9]{4}-)|--backup-dir mustn.t overlap" "$RUN_LOG" 2>/dev/null; then   # (the last: rclone before 1.59, Ubuntu 22.04's)
         log_msg "Note: $DEST can't keep deleted / replaced files - ran again without keeping them"
         KEEPM=(); KDM=""
         @@VR@@rclone "$MODE" "$SOURCE" "$DEST" "${OPTS[@]}" "$@" --log-file="$RUN_LOG"
@@ -8903,7 +8911,9 @@ bm_keep_after() {   # bm_keep_after copy|sync [extra flags]: kept folders past t
 }
 # a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
 # — an earlier try's "too many deletes" must never be what decides the next step
-bm_bisync() { BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; }
+bm_bisync() { BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); local BR
+    # (rclone's own exit 7 — a critical stop, 1.69 and newer — is not this script's 7, "held for you to decide")
+    rclone bisync "$@"; BR=$?; (( BR == 7 )) && BR=107; return $BR; }
 bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
@@ -8981,6 +8991,8 @@ set_status() {
     give_back "${STATUS_FILE%/*}"
     echo "$(date +%s)|$1|$2|$3" > "$STATUS_FILE.tmp.$$" && mv -f "$STATUS_FILE.tmp.$$" "$STATUS_FILE"
     give_back "$STATUS_FILE"
+    # (when it last really synced: one that ends "busy" or "skipped" every time is overdue, however often it runs)
+    [[ "$1" == ok ]] && { date +%s > "${STATUS_FILE%.last}.ok"; give_back "${STATUS_FILE%.last}.ok"; }
     case "$1" in ok) ckin ok ;; error) ckin fail ;; esac
 }
 @@CHECKIN_FN@@
@@ -9073,7 +9085,7 @@ hub_lock() {   # DEST — 0: ours (or the hub can't hold a lock: as before); 1: 
         if (( RC == 0 )); then
             read -r M _ P T <<<"$C"
             # (fresh and someone else's: wait — a run of this computer whose process is gone (a crash) is stale)
-            if [[ "$T" =~ ^[0-9]+$ ]] && (( $(date +%s) - T < 900 )) && \
+            if [[ "$T" =~ ^[0-9]+$ ]] && (( $(date +%s) - T < 900 && T - $(date +%s) < 900 )) && \
                ! { [[ "$M" == "${HUB_LOCK_ME%% *}" && "$P" =~ ^[0-9]+$ ]] && [[ ! -d /proc/$P ]]; }; then
                 N=$((N + 1)); sleep "${HUB_LOCK_WAIT:-10}"; continue
             fi
@@ -9361,7 +9373,7 @@ bm_space_ok() {
         while [[ ! -d "$P" && "$P" == /?* ]]; do P=$(dirname -- "$P"); done   # (not made yet: the disk it'll be on)
         read -r A S < <(df -B1 --output=avail,size -- "$P" 2>/dev/null | tail -n 1)
         [[ "$A" =~ ^[0-9]+$ && "$S" =~ ^[0-9]+$ ]] || continue
-        if (( A < SPACE_MIN_BYTES || A * 200 < S )); then
+        if (( (A < SPACE_MIN_BYTES && A * 10 < S) || A * 200 < S )); then      # (a small stick: 2 GB is all of it)
             local FREE
             FREE=$(numfmt --to=iec "$A" 2>/dev/null || echo "$A bytes")
             log_msg "SKIPPED $SOURCE -> $DEST: the disk of $P is almost full ($FREE free) - free some space there"
@@ -9948,6 +9960,36 @@ sync_worker() {
             # when rclone then sees every file as changed
             local CMP_SIG="${BISYNC_EXTRA[*]}" CMP_CHANGED=0
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER.compare" 2>/dev/null)" != "$CMP_SIG" ]] && CMP_CHANGED=1
+            # ↩ bringing the files back (after a "many files changed" hold you didn't mean): that side is made the same as
+            # the other again, here, with every lock held. While it runs — or after it was cut off — the files not back yet
+            # look deleted, and a two-way run would delete the good copies too: so it's noted first, and until it's done
+            # every run of this pair finishes it before it syncs anything. What's replaced is moved aside.
+            local BRING="${STATUS_FILE%.last}.bringing.${PAIR_HASH:0:12}" BS="" BH BO
+            if [[ -n "${BRING_SIDE:-}" && ( -z "${ALLOW_DEST:-}" || "$ALLOW_DEST" == "$DEST" ) ]]; then
+                printf '%s\n' "$BRING_SIDE" > "$BRING" || { log_msg "ERROR: couldn't note that files are being brought back ($BRING) - nothing was changed"; rm -f "$RUN_LOG"; exit 1; }
+                sync -- "$BRING" 2>/dev/null
+            fi
+            [[ -e "$BRING" ]] && { read -r BS < "$BRING" || true; }
+            if [[ -e "$BRING" ]]; then
+                if [[ "$BS" == 1 ]]; then BH="$SOURCE"; BO="$DEST"; elif [[ "$BS" == 2 ]]; then BH="$DEST"; BO="$SOURCE"; else
+                    log_msg "ERROR: files were being brought back, and the note of which side is damaged ($BRING). Nothing is synced: check both sides, then remove that file."
+                    rm -f "$RUN_LOG"; exit 1
+                fi
+                BT="${BRING_STAMP:-$(date +%Y-%m-%d_%H%M%S)}"
+                log_msg "Bringing the files back: $BO -> $BH (what's replaced there goes to .backupmanager-kept/replaced-$BT)"
+                rclone sync "$BO" "$BH" "${OPTS[@]}" --backup-dir "$(if [[ "$BH" == *: ]]; then printf '%s' "$BH"; else printf '%s/' "${BH%/}"; fi).backupmanager-kept/replaced-$BT" --log-file="$RUN_LOG"
+                EXIT_CODE=$?
+                if (( EXIT_CODE != 0 )); then
+                    log_msg "ERROR: bringing the files back to $BH didn't finish (exit $EXIT_CODE): $(bm_why "$RUN_LOG"). Nothing was synced; the next run goes on with it first."
+                    append_log_file "$RUN_LOG"
+                    send_discord_error "$SOURCE" "$DEST" "bringing files back" "$EXIT_CODE" "$RUN_LOG"
+                    rm -f "$RUN_LOG"
+                    tool_exit $EXIT_CODE
+                fi
+                rm -f "$BRING"
+                log_msg "The files are back: $BH is the same as $BO again"
+                ALLOWED=1; ALLOW_DELETES=1
+            fi
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
                 if [[ -n "${KD1:-}${KD2:-}" ]]; then
                     log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy; the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)}"
@@ -9985,7 +10027,7 @@ sync_worker() {
                     if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $SOURCE " >/dev/null 2>&1; then
                         log_msg "Removing stale bisync lock left by an interrupted run: $LCK"
                         rm -f "$LCK"
-                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
                         EXIT_CODE=$?
                     else
                         log_msg "Bisync lock is held by another running rclone bisync of these paths - try again when it finishes"
@@ -10271,7 +10313,12 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
-ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_DEST=""
+ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_DEST="" BRING_SIDE="" BRING_STAMP=""
+if [[ "${1:-}" == --bring-back ]]; then      # --bring-back 1|2 STAMP DEST: make that side the same as the other, then sync
+    [[ "${2:-}" =~ ^[12]$ && "${3:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ ]] || { echo "usage: $0 --bring-back 1|2 DATE DEST" >&2; exit 2; }
+    BRING_SIDE="$2" BRING_STAMP="$3" ALLOW_DEST="${4:-}"
+    set -- "bringing files back"
+fi
 if [[ "${1:-}" == --allow-deletes ]]; then   # approved in backupmanager: more deletions than the limit, this run only -
     ALLOW_DELETES=1                           # and no more than the number you approved
     [[ "${2:-}" =~ ^[0-9]+$ ]] && ALLOW_MAX="$2"
@@ -10401,7 +10448,9 @@ fi
 run_change() {
     local RJ RT=0 W="${BM_RETRY_SECS:-60}"
     run_job 0; RJ=$?
-    while (( RJ == 4 || ((RJ == 12 || RJ == 13) && RT < 10) )); do
+    # (also one that failed or was skipped — the network or a drive away for a moment: ten tries over an hour and a half;
+    # not a held one (7), which waits for you)
+    while (( RJ == 4 || (RJ != 0 && RJ != 7 && RJ != 130 && RJ != 143 && RT < 10) )); do
         sleep "$W"
         RT=$((RT + 1))
         (( RJ != 12 && W < 600 )) && W=$(( W * 2 > 600 ? 600 : W * 2 ))
@@ -10431,16 +10480,26 @@ if (( ${#WATCH_LOCAL[@]} == 0 )); then
     exit $?
 fi
 
+BURST=0
 while read -r -u 3 FIRST_CHANGED; do
+    BURST=1
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
     START=$SECONDS
     while read -r -u 3 -t "$SETTLE_SECONDS" _; do
+        BURST=$((BURST + 1))
         if (( SECONDS - START >= MAX_WAIT_SECONDS )); then
             log_msg "Max wait (${MAX_WAIT_SECONDS}s) reached - syncing now."
             break
         fi
     done
     run_change
+    # (the kernel keeps 16384 changes at most while a run goes on; past that it drops them without a word — new folders
+    # among them, which are then never watched. After such a burst: a fresh watcher, which starts with a run)
+    if (( BURST >= 16000 )); then
+        log_msg "Very many changes at once ($BURST) - starting the watcher afresh, so no new folder is missed."
+        kill -TERM "$INW_PID" 2>/dev/null
+        break
+    fi
 done
 kill "$WATCHDOG_PID" 2>/dev/null
 if ! grep -q "Watches established" "$INW_ERR" 2>/dev/null; then
@@ -11928,8 +11987,18 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                                                                        job.get("mode")):
         try:              # (a hold — "everything deleted on one side" — was about the old two places)
             (sync_run_dirs(old)["status"] / f"{old.get('id')}.emptied").unlink(missing_ok=True)
+            for f in sync_run_dirs(old)["status"].glob(f"{old.get('id')}.held.*"):
+                f.unlink(missing_ok=True)
         except (OSError, KeyError):
             pass
+        # (what a two-way sync knew is from before it was something else: files deleted meanwhile in Copy mode, which
+        # promises to delete nothing, were deleted on the other side by its first two-way run. It starts afresh, which
+        # never deletes; files that differ are shown to you first)
+        if job.get("mode") == "bisync" and job.get("trigger") != "cron-root":
+            for d in sync_dests(job):
+                h = hashlib.md5(f"{job['source']}|{d}".encode()).hexdigest()
+                with contextlib.suppress(OSError, KeyError):
+                    (sync_run_dirs(job)["bisync"] / f"bisync_{h}.init").unlink(missing_ok=True)
     if job.get("paused"):
         # ⏸ paused: what starts it (watcher / cron line) is taken away FIRST — nothing can refuse that and leave it
         # running; then its script is written with the job's current settings, so ▶ Sync now never runs an old
@@ -12254,20 +12323,6 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,
                     "total": nums[1] if len(nums) > 1 else 0, "side": nums[2] if len(nums) > 2 else 0}
     return None
-
-
-def manychanged_restore_cmd(job: dict, side: int, stamp: str) -> list[str]:
-    """↩ After a "many files changed" hold you didn't mean: make that side the same as the other side again — every
-    file there that's replaced or removed is MOVED into a hidden .backupmanager-kept/replaced-<date> folder on it
-    (never synced, never destroyed: an edit of yours made meanwhile is in there too)."""
-    here, other = (job["source"], job["dest"]) if side == 1 else (job["dest"], job["source"])
-    excl = rclone_job_excludes(job)   # (the run's own list: what it leaves alone never counts here either)
-    local = not is_rclone_remote(here)
-    if local:
-        excl += [f"/{os.path.relpath(mp, here).strip('/')}/**" for mp, _t in net_mounts_inside(here)]
-    kept = (here if here.endswith(":") else here.rstrip("/") + "/") + f".backupmanager-kept/replaced-{stamp}"
-    return (["rclone", "sync", other, here, "--backup-dir", kept] + (["--one-file-system"] if local else [])
-            + [x for p in excl for x in ("--exclude", p)])
 
 
 def emptied_move_cmd(job: dict, stamp: str) -> list[str]:
@@ -13625,10 +13680,13 @@ def shared_mirror_dest(res: dict, syncs: list[dict], mounts: list[dict], editing
         return a.get("mode", "oneway") == "oneway" and x[0] == y[0] and \
             (x[1] == y[1] or not x[1] or (y[1].rstrip("/") + "/").startswith(x[1].rstrip("/") + "/"))
     for j in syncs:
-        if j is editing or j.get("mode") == "bisync" or res.get("mode") == "bisync":
+        if j is editing or (j.get("mode") == "bisync" and res.get("mode") == "bisync"):
             continue
-        for d in sync_dests(res):
-            for jd in sync_dests(j):
+        # (a two-way sync brings files to BOTH its sides: a mirror into one of them deletes them, and the two-way sync then
+        # deletes them on its other side as well)
+        both = lambda x: sync_dests(x) + ([x["source"]] if x.get("mode") == "bisync" else [])  # noqa: E731
+        for d in both(res):
+            for jd in both(j):
                 if wipes(res, d, jd):
                     out.append(f"this sync's mirror into {d} would delete what '{j.get('label') or j.get('id')}' puts in {jd}")
                 if wipes(j, jd, d):
@@ -26546,12 +26604,15 @@ def sync_overdue(state: dict) -> list[str]:
         gap = cron_max_gap_days(j.get("schedule") or "")
         if gap is None:
             continue
+        if word != "ok":      # (it ran, but did it sync? Its last good run counts — known since 2026.12.15.4)
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                last = float((sync_run_dirs(j)["status"] / f"{j['id']}.ok").read_text())
         try:    # (never ran: counted from when its script was written)
             since = last if last else script.stat().st_mtime
         except OSError:
             since = 0
         if now - since > (max(gap, 1) + slack) * 86400:
-            out.append(f"{name} (sync): " + (f"last run {fmt_age((now - last) / 86400)}" + (
+            out.append(f"{name} (sync): " + (f"last {'good ' if word != 'ok' else ''}run {fmt_age((now - last) / 86400)}" + (
                 f", it ended with '{word}'" if word and word != "ok" else "") if last else "hasn't run yet"))
     # replications and snapshot schedules: root leaves a note after each good run; kept when it's delivered
     for kind, j, base in [("replication", j, rep_unit_base(j)) for j in state.get("replications", []) if j.get("name")] + \
@@ -43814,26 +43875,25 @@ class BackupManagerApp(App):
         stamp = time.strftime("%Y-%m-%d_%H%M%S")
 
         def go() -> None:
-            def work() -> None:
-                rc, out = _run_quiet(manychanged_restore_cmd(job, h["side"], stamp), timeout=6 * 3600)
-                self.call_from_thread(done, rc, out)
-
-            def done(rc: int, out: str) -> None:
-                if rc != 0:
-                    self._result("↩ Bring the files back", False, f"Copying back from {other} failed:\n"
-                                 f"{out.strip()[-500:]}\nWhat was already replaced is in {here}/.backupmanager-kept/"
-                                 f"replaced-{stamp}.")
-                    return
-                log_activity("Sync", f"Brought the files back for {job.get('label') or job['id']}",
-                             f"{other} → {here}; replaced files in .backupmanager-kept/replaced-{stamp}")
-                # (both sides the same now: one approved run renews the lists)
-                self.trigger_manual_sync(job, allow_deletes=-1, allow_dest=h.get("dest", ""))
-                self._result("↩ Files brought back", True, f"{here} is the same as {other} again. Every file that was "
-                             f"replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} (hidden, "
-                             "never synced) — an edit of yours made meanwhile is in there too. It's cleared after the "
-                             f"job's {sync_keep_days(job) or 1} day(s), like its other kept copies. The sync runs again.")
-            self.set_status(f"⏳ Bringing the files back from {other}…")
-            self.run_worker(work, thread=True, group="sync-emptied")
+            # (by the job's own script, with its locks: a run starting meanwhile saw the files not back yet as deleted, and
+            # deleted the good copies too. Cut off, its next run finishes this first)
+            def after(rc: int | None) -> None:
+                if rc == 0:
+                    log_activity("Sync", f"Brought the files back for {job.get('label') or job['id']}",
+                                 f"{other} → {here}; replaced files in .backupmanager-kept/replaced-{stamp}")
+                    self._result("↩ Files brought back", True, f"{here} is the same as {other} again, and the sync ran. Every "
+                                 f"file that was replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} "
+                                 "(hidden, never synced) — an edit of yours made meanwhile is in there too. It's cleared "
+                                 f"after the job's {sync_keep_days(job) or 1} day(s), like its other kept copies.")
+                elif rc in (3, 4, 12, 13, 14):
+                    self._result("↩ Bring the files back", False, "Not started: another run is going, or a side isn't there or "
+                                 "is full (see the line at the bottom). Nothing was changed. Try again in a few minutes.")
+                else:
+                    self._result("↩ Bring the files back", False, f"It didn't finish: some files may not be back in {here} yet. "
+                                 f"Nothing is deleted in {other}: the next run of this sync goes on with this first, before it "
+                                 f"syncs anything. What was replaced is in {here}/.backupmanager-kept/replaced-{stamp}. Why it "
+                                 "stopped: 📜 its log.")
+            self.trigger_manual_sync(job, bring=(int(h["side"]), stamp), allow_dest=h.get("dest", ""), after=after)
         self._confirm("↩ Bring the files back from the other side?",
                       f"{h.get('changed', '?')} files on {here} were changed or deleted, and you didn't mean it. This "
                       f"makes {here} the same as {other} again (where the files are still as they were). Every file on "
@@ -44454,16 +44514,25 @@ class BackupManagerApp(App):
     # --- ONE-SHOT MANUAL SYNC & RESTIC WORKERS ---
     @work(group="sync-now")
     async def trigger_manual_sync(self, job: dict, force_resync: bool = False, allow_deletes: int = 0,
-                                  allow_dest: str = "") -> None:
+                                  allow_dest: str = "", bring: tuple[int, str] | None = None, after=None) -> None:
+        """bring: (side, stamp) — ↩ first make that side the same as the other. after(exit code or None): when it ended."""
         script = sync_run_script(self.state, job)
-        if job.get("trigger") != "cron-root" and not script.exists():
+
+        def knows() -> bool:      # (a script from before 2026.12.15.4 would take it for an ordinary run)
+            with contextlib.suppress(OSError):
+                return "--bring-back" in script.read_text(errors="replace")
+            return False
+        if job.get("trigger") != "cron-root" and (not script.exists() or (bring and not knows())):
             ok, msg = await asyncio.to_thread(apply_sync_job, self.state, job, dict(job))
             save_state(self.state)
             if not ok:
                 self.set_status(f"❌ Couldn't create the job's script: {msg}")
+                if after:
+                    after(None)
                 return
             script = sync_run_script(self.state, job)
-        cmd = [str(script)] + (["--resync"] if force_resync else
+        cmd = [str(script)] + (["--bring-back", str(bring[0]), bring[1], allow_dest] if bring else
+                               ["--resync"] if force_resync else
                                ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest] if allow_deletes else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd
@@ -44513,8 +44582,12 @@ class BackupManagerApp(App):
                 hint = failure_hint(err + "\n" + sync_last_run(job))
                 self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}"
                                 + (f" — How to fix: {hint}" if hint else ""))
+            if after:
+                after(proc.returncode)
         except Exception as e:
             self.set_status(f"❌ Error launching sync: {e}")
+            if after:
+                after(None)
 
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
                                         restic: bool, job_key: str = "", repair_key: str = "", detach: bool = True,

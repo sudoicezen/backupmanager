@@ -3443,3 +3443,127 @@ def test_kopia_files_it_couldnt_read_are_named(home):
         'Snapshotting me@pc:/home/me/data ...\n ! Error when processing "sub dir/secret": open /home/me/data/sub dir/secret: '
         "permission denied\n")).stdout
     assert "/home/me/data/sub dir/secret" in out and out.startswith("denied"), out
+
+
+def _pair(tmp_path, name, n=40, **kw):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    for i in range(n):
+        (a / f"f{i:02}").write_bytes(b"GOOD" + os.urandom(3000))
+    b.mkdir()
+    for d in (a, b):
+        assert BM.ensure_sync_marker(str(d))[0]
+    job = {"id": name, "label": name, "source": str(a), "dest": str(b), "mode": "bisync", "trigger": "manual", **kw}
+    ok, msg = BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)
+    assert ok, msg
+    return a, b, job
+
+
+def _sync_run(job, *args, **env):
+    return subprocess.run(["bash", job["script_path"], *args], capture_output=True, text=True, timeout=200,
+                          env={**os.environ, "HUB_LOCK_SETTLE": "0", "HUB_LOCK_TRIES": "2", "HUB_LOCK_WAIT": "0", **env})
+
+
+def _good(d):
+    return sum(f.read_bytes()[:4] == b"GOOD" for f in d.glob("f??"))
+
+
+@pytest.mark.parametrize("keep", [14, 0])
+def test_bringing_files_back_never_deletes_the_good_copies(home, tmp_path, keep):
+    """Microscope S1 (critical): ↩ "Bring the files back" ran beside the job. A run starting meanwhile — or after it was cut
+    off — took the files not back yet for deleted, and deleted the good copies on the other side. Now it's the job's own
+    run: another one waits its turn, and after a cut-off the next run finishes it first. Real rclone."""
+    import signal
+    import time
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    a, b, job = _pair(tmp_path, f"back{keep}", keep_deleted_days=keep)
+    assert _sync_run(job).returncode == 0 and _good(b) == 40
+    time.sleep(1.1)
+    for i in range(30):
+        (a / f"f{i:02}").write_bytes(b"EVIL" + os.urandom(3000))
+    _sync_run(job)
+    h = BM.sync_hold(job)
+    assert h and h["kind"] == "manychanged" and h["side"] == 1 and _good(b) == 40
+    # cut off half-way (slowed down, then killed whole), with another run tried meanwhile
+    stamp = time.strftime("%Y-%m-%d_%H%M%S")              # (today's: an old one is cleared after the job's days)
+    p = subprocess.Popen(["bash", job["script_path"], "--bring-back", "1", stamp, h["dest"]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                         env={**os.environ, "HUB_LOCK_SETTLE": "0", "RCLONE_BWLIMIT": "8k", "RCLONE_TRANSFERS": "1"})
+    kept = a / ".backupmanager-kept" / f"replaced-{stamp}"
+    for _ in range(200):
+        if kept.is_dir() and len(list(kept.iterdir())) >= 5:
+            break
+        time.sleep(0.1)
+    assert _sync_run(job).returncode == 4, "another run meanwhile waits its turn"
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+    assert len(list(a.glob("f??"))) < 40 or _good(a) < 40, "it was cut off before the end"
+    assert _good(b) == 40
+    r = _sync_run(job)                                    # (an ordinary run: finishes it, then syncs)
+    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-500:]
+    assert _good(a) == 40 and _good(b) == 40
+    evil = [f for f in (a / ".backupmanager-kept").rglob("f??") if f.read_bytes()[:4] == b"EVIL"]
+    assert len({f.name for f in evil}) == 30, "what was replaced is kept aside"
+    (a / "f00").unlink()                                  # (and afterwards it's an ordinary sync again)
+    assert _sync_run(job).returncode == 0 and not (b / "f00").exists() and _good(b) == 39
+
+
+def test_two_way_where_nothing_can_be_kept_beside(home, tmp_path):
+    """Microscope S2: a remote folder inside one you can't write in: the kept-copies folder failed in the middle of the run, so
+    a deleted file came back ("ok") and the first edit stopped the sync for good."""
+    import time
+    if not shutil.which("rclone") or os.geteuid() == 0:
+        pytest.skip("rclone isn't installed (or root: nothing is read-only)")
+    parent = tmp_path / "srv"
+    (parent / "share").mkdir(parents=True)
+    a = tmp_path / "a"
+    a.mkdir()
+    for n in ("one", "two", "three", "four", "five", "six"):
+        (a / n).write_text(n)
+    for d in (a, parent / "share"):
+        assert BM.ensure_sync_marker(str(d))[0]
+    env = {"RCLONE_CONFIG_NAS_TYPE": "alias", "RCLONE_CONFIG_NAS_REMOTE": str(parent)}
+    old = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        job = {"id": "noplace", "label": "noplace", "source": str(a), "dest": "nas:share", "mode": "bisync", "trigger": "manual"}
+        ok, msg = BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)
+        assert ok, msg
+        parent.chmod(0o555)
+        assert _sync_run(job).returncode == 0
+        time.sleep(1.1)
+        (a / "one").unlink()
+        r = _sync_run(job)
+        assert r.returncode == 0 and not (a / "one").exists() and not (parent / "share" / "one").exists(), r.stdout[-1500:]
+        (a / "two").write_text("edited")
+        r = _sync_run(job)
+        assert r.returncode == 0 and (parent / "share" / "two").read_text() == "edited", r.stdout[-1500:]
+    finally:
+        parent.chmod(0o755)
+        for k, v in old.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+def test_two_way_after_copy_mode_deletes_nothing(home, tmp_path):
+    """Microscope S9, S7: files deleted while the job was in Copy mode ("never deletes") were deleted on the other side by its
+    first two-way run. And a lock dated in the future (a computer whose clock was ahead) blocked the pair for as long."""
+    import time
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    a, b, job = _pair(tmp_path, "modes", n=8)
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    assert _sync_run(job).returncode == 0
+    for mode in ("copy", "bisync"):
+        old = dict(job)
+        job["mode"] = mode
+        ok, msg = BM.apply_sync_job(st, job, old)
+        assert ok, msg
+        if mode == "copy":
+            (a / "f01").unlink()
+            assert _sync_run(job).returncode == 0 and (b / "f01").exists()
+    lock = b / ".backupmanager-kept" / "sync.lock"
+    lock.parent.mkdir(exist_ok=True)
+    lock.write_text(f"gone-machine tok 1 {int(time.time()) + 86400 * 30}\n")
+    r = _sync_run(job)
+    assert r.returncode == 0 and (b / "f01").exists() and (a / "f01").exists(), r.stdout[-1500:]

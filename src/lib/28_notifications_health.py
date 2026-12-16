@@ -485,12 +485,15 @@ def sync_overdue(state: dict) -> list[str]:
         gap = cron_max_gap_days(j.get("schedule") or "")
         if gap is None:
             continue
+        if word != "ok":      # (it ran, but did it sync? Its last good run counts — known since 2026.12.15.4)
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                last = float((sync_run_dirs(j)["status"] / f"{j['id']}.ok").read_text())
         try:    # (never ran: counted from when its script was written)
             since = last if last else script.stat().st_mtime
         except OSError:
             since = 0
         if now - since > (max(gap, 1) + slack) * 86400:
-            out.append(f"{name} (sync): " + (f"last run {fmt_age((now - last) / 86400)}" + (
+            out.append(f"{name} (sync): " + (f"last {'good ' if word != 'ok' else ''}run {fmt_age((now - last) / 86400)}" + (
                 f", it ended with '{word}'" if word and word != "ok" else "") if last else "hasn't run yet"))
     # replications and snapshot schedules: root leaves a note after each good run; kept when it's delivered
     for kind, j, base in [("replication", j, rep_unit_base(j)) for j in state.get("replications", []) if j.get("name")] + \

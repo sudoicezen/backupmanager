@@ -1253,7 +1253,10 @@ def test_pass7_two_mirrors_into_one_place():
     a = {"id": "a", "source": "/a", "dest": "/b/x", "mode": "oneway"}
     meet = lambda mode, d, old=a: BM.shared_mirror_dest({"source": "/c", "dest": d, "mode": mode}, [old], [])  # noqa: E731
     assert meet("oneway", "/b/x") and meet("copy", "/b/x/in") and meet("oneway", "/b")
-    assert not meet("oneway", "/b/y") and not meet("copy", "/b") and not meet("bisync", "/b/x")
+    assert not meet("oneway", "/b/y") and not meet("copy", "/b")
+    # (Microscope S4: a mirror into one side of a two-way sync — it deletes there, and so on the third place)
+    two = {"id": "t", "source": "/b/x", "dest": "/far", "mode": "bisync"}
+    assert meet("oneway", "/b/x", two) and meet("oneway", "/far", two) and meet("bisync", "/b/x") and not meet("copy", "/b/x", two)
     assert not meet("copy", "/b/x", {**a, "mode": "copy"}) and not BM.shared_mirror_dest(a, [a], [], a)
 
 

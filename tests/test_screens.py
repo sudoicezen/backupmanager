@@ -7630,7 +7630,7 @@ def test_kopia_connection_follows_its_repository_and_vm_snapshot_pieces():
     assert lines.index("definition not saved") < lines.index("dumpxml --inactive")
     assert "merged back when this run ends" in lines and "a leftover snapshot file is in the way" in lines
     t = BM.vm_restore_script("web", ["/vm/web disk.qcow2"], "/srv/d/web.xml", "/tmp/r", bases=["/vm/base.qcow2"])
-    assert "if [[ ! -e /vm/base.qcow2 ]]" in t
+    assert "if ! here /vm/base.qcow2" in t
     import subprocess
     assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
 

@@ -22,7 +22,8 @@
             size = sum(d["size"] or 0 for d in r["disks"])
             kinds = {d["type"] for d in r["disks"]}
             t.add_row(r["mark"], r["name"], r["state"], f"{len(r['disks'])} " + ("zvol/LVM" if kinds == {"block"} else
-                                                                              "file" if kinds == {"file"} else "mixed"),
+                                                                              "file" if kinds == {"file"} else "mixed" if kinds else "files") +
+                      (f" +{len(r['unseen'])} other" if r.get("unseen") else ""),
                       human_size(size) if size else "?", r["why"][:70],
                       fmt_age((time.time() - r["last"]) / 86400) if r["last"] else "—")
         if not shutil.which("virsh"):
@@ -121,12 +122,16 @@
         lines = [f"{r['mark']} {r['name']}  ({r['state']})", "", "Disks:"]
         for d in r["disks"]:
             lines.append(f"  • {d['target']}: {d['path']}  ({d['type']}, {human_size(d['size']) if d['size'] else 'size ?'}"
-                         + ("" if d["readable"] else ", only root can read it") + ")")
+                         + ("" if d["readable"] else ", only root can read it or look into its folder") + ")")
+        if r.get("unseen"):
+            lines.append(f"  ⚠️ not files, so this page can't follow them: {vm_unseen_text(r)}")
         lines += ["", "Backed up by:" if r["prot"] else "No backup job freezes and copies it."]
         for p in r["prot"]:
             covered = all(_vm_inside(d["path"], p["folders"]) for d in r["disks"])
             lines.append(f"  • {job_title(p['kind'], p['job'])} — {p['step'].get('label', '')}"
-                         + ("" if covered else "  ⚠️ its disk files aren't in this job's folders"))
+                         + ("" if covered else "  ⚠️ its disk files aren't in this job's folders") + "".join(
+                             f"  ⚠️ it leaves out {d['path']}" for d in r["disks"]
+                             if covered and job_leaves_out(p["kind"], p["job"], d["path"])))
         lines += ["", f"Status: {r['why']}"]
         self._show_text(f"🖥 {r['name']}", "\n".join(lines))
 
@@ -148,10 +153,14 @@
                 if k in ("restic", "borg", "kopia", "tar")]
         opts = [("🆕 A new Restic job just for VMs (recommended)", "new:restic")] + jobs
         disks = [d["path"] for d in r["disks"]]
-        unread = [d for d in disks if not os.access(d, os.R_OK)]
+        # (with the base images they're built on, wherever those are: without them a restored VM doesn't start)
+        files = list(dict.fromkeys(disks + [b for d in r["disks"] for b in d.get("backing") or []]))
+        unread = [f for f in files if not vm_can_read(f)]
         defs = str(HOME / "vm-definitions")
         fields = [
-            {"kind": "note", "value": f"[bold]{r['name']}[/bold] — disks: " + ", ".join(disks) + "\n\nBefore each "
+            {"kind": "note", "value": f"[bold]{r['name']}[/bold] — disks: " + escape_markup(", ".join(files)) + (
+                "\n\n⚠️ Not all of its disks are files, and this job won't have these: " + escape_markup(vm_unseen_text(r)) if r.get("unseen")
+                else "") + "\n\nBefore each "
                                       "backup the VM is made still (so the copy boots), its definition is saved, and "
                                       "the disks are added to the job. The job's editor opens to check and Save."},
             {"kind": "select", "id": "job", "label": "Back it up with:", "value": opts[0][1], "options": opts},
@@ -162,7 +171,7 @@
             {"kind": "input", "id": "folder", "label": "Save its definition (XML) in:", "value": defs},
         ]
         if unread:
-            fields.append({"kind": "note", "value": "[yellow]⚠️ Only root can read its disk files. Next you can "
+            fields.append({"kind": "note", "value": "[yellow]⚠️ Only root can read its disk files or look into their folder. Next you can "
                                                     "let your user read them (shown first), or skip that.[/yellow]"})
 
         def go(v: dict | None) -> None:
@@ -172,7 +181,7 @@
             step = {"type": "vm", "vm": r["name"], "mode": v["mode"], "uri": r.get("uri") or VM_URI, "folder": folder,
                     "label": f"VM {r['name']}: " + dict(snapshot="live snapshot", pause="paused",
                                                          shutdown="shut down")[v["mode"]] + " during the backup"}
-            dirs = sorted({os.path.dirname(d) for d in disks})
+            dirs = sorted({os.path.dirname(d) for d in files})
             add = dirs + [folder]
             kind, name = v["job"].split(":", 1)
 
@@ -192,8 +201,19 @@
                 srcs = job_sources(job)
                 new = srcs + [p for p in add if not _vm_inside(p, srcs)]
                 steps = [s for s in job.get("pre_steps") or [] if not (s.get("type") == "vm" and s.get("vm") == r["name"])]
+                # (a job the guide made for another VM leaves out every other file in that folder, by name: this one's too)
+                excl = excl_list(job.get("excludes") or [])
+                back = [e for e in excl if re.sub(r"\\(.)", r"\1", e).rstrip("/") in files]
                 pf = dict(job, sources=new, source=new[0], pre_steps=steps + [step])
+                if back:
+                    pf["excludes"] = excl_text([e for e in excl if e not in back])
                 note = f"Added {r['name']}: its disk folder(s) and the step that keeps it still — check and Save."
+                if back:
+                    note += " This job left its disk out until now — taken off the Leave out list: " + escape_markup(", ".join(back)) + "."
+                still = [(f, e) for f in files if (e := job_leaves_out(kind, pf, f))]
+                if still:
+                    note += (f" Its disk would still NOT be backed up: the line {escape_markup(still[0][1])} under Leave out "
+                             f"matches {escape_markup(still[0][0])} — take that line out.")
                 if kind == "restic":
                     self.push_screen(ResticJobModal(existing=job, prefill=pf, notice=note),
                                      lambda x: x and self._save_restic_entry(x))
@@ -201,16 +221,16 @@
                     self._open_backup_job_modal(kind, existing=job, prefill=pf, notice=note)
             Path(folder).mkdir(parents=True, exist_ok=True) if folder.startswith(str(HOME)) else None
             if unread:
-                self._vm_offer_read_access(r, dirs, open_editor)
+                self._vm_offer_read_access(r, files, open_editor)
             else:
                 open_editor()
         self.push_screen(FormModal(f"🛡 Back up {r['name']}", fields, "Next ›", "success"), go)
 
-    def _vm_offer_read_access(self, r: dict, dirs: list[str], then) -> None:
-        user = getpass_user()
+    def _vm_offer_read_access(self, r: dict, files: list[str], then) -> None:
+        user, dirs = getpass_user(), sorted({os.path.dirname(f) for f in files})
         cmds = [["sudo", "setfacl", "-m", f"u:{user}:rx", d] for d in dirs] + \
                [["sudo", "setfacl", "-d", "-m", f"u:{user}:r", d] for d in dirs] + \
-               [["sudo", "setfacl", "-m", f"u:{user}:r", x["path"]] for x in r["disks"]]
+               [["sudo", "setfacl", "-m", f"u:{user}:r", f] for f in files]
         body = (f"Your backup job runs as [bold]{user}[/bold], but only root can read {r['name']}'s disk files. This "
                 "adds a read-only permission for you (an ACL) — it changes nothing else, and the VM keeps "
                 "working:\n\n" + "\n".join("  " + shlex.join(c) for c in cmds) +
@@ -285,7 +305,8 @@
                         if snap == "latest" else "")
                 fetch += [f"restic restore {q(snap)}{filt} --target \"$R\" " +
                           " ".join(f"--include {q(restic_literal(x))}" for x in disks + bases + [xml])]
-            text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch, bases)
+            text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch, bases,
+                                     vm_unseen_text(r))
             SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
             path = SCRIPTS_DIR / f"restore-vm-{sanitize_slug(r['name']) or 'vm'}.sh"
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o700)   # (private from the start:

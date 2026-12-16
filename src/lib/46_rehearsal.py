@@ -23,6 +23,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -75,10 +76,57 @@ def is_safe(p):
     return any(p == t or p.startswith(t + "/") for t in SAFE_TOP)
 
 
+def literal(p):
+    """A real name for restic's --include, which reads a pattern: [ ] * ? and \\ match themselves."""
+    return re.sub(r"([\[\]*?\\])", r"\\\1", p)
+
+
+def literal_line(p):
+    """The same as a line of an --include-file: restic trims each line and reads $NAME in it ($$ is a plain $)."""
+    p = literal(p).replace("$", "$$").replace("\n", "?")
+    return p[:-1] + "[" + p[-1] + "]" if p[-1:].isspace() else p
+
+
 # ---------------------------------------------------------------- place
+def move_in(src, dst, top=True):
+    """Put a restored file or folder at its place: moved, not copied (a copy needed the disk space twice), joined with
+    a folder that's there already. Returns what went wrong ([] = all of it is there)."""
+    isdir = os.path.isdir(src) and not os.path.islink(src)
+    try:
+        if isdir and os.path.isdir(dst) and (top or not os.path.islink(dst)):
+            bad = []
+            for c in sorted(os.listdir(src)):
+                bad += move_in(os.path.join(src, c), os.path.join(dst, c), False)
+            if not bad:
+                s = os.stat(src)
+                os.chown(dst, s.st_uid, s.st_gid)
+                os.chmod(dst, s.st_mode & 0o7777)
+                os.utime(dst, ns=(s.st_atime_ns, s.st_mtime_ns))
+                os.rmdir(src)
+            return bad
+        if not (isdir and os.path.lexists(dst)):
+            os.rename(src, dst)
+            return []
+    except OSError:
+        pass      # (another file system, or something else in the way: rsync does it, and says why it can't)
+    if not isdir and os.path.isdir(dst) and not os.path.islink(dst):
+        return [f"{dst}: there is a folder of that name"]
+    rc, _o, err = run(["rsync", "-a", "--numeric-ids", "--remove-source-files", src + ("/" if isdir else ""),
+                       dst + ("/" if isdir else "")], timeout=86400)
+    return [f"{dst}: {err.strip()[-160:] or 'rsync ended with code ' + str(rc)}"] if rc else []
+
+
 def cmd_place():
     src = DR + "/restore"
-    placed, aside = [], []
+    placed, aside, failed = [], [], []
+
+    why = []
+
+    def note_failed(p, bad):
+        for b in bad:
+            log(f"couldn't place {b}")
+        if bad:
+            why.append(f"couldn't put {p} in place: {bad[0]}" + (f" (and {len(bad) - 1} more)" if len(bad) > 1 else ""))
 
     def place(rel):
         p = "/" + rel
@@ -86,10 +134,9 @@ def cmd_place():
         isdir = os.path.isdir(full) and not os.path.islink(full)
         if is_safe(p):
             os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
-            rc, _o, err = run(["rsync", "-a", "--numeric-ids", full + ("/" if isdir else ""), p + ("/" if isdir else "")])
-            (placed if rc == 0 else aside).append(p)
-            if rc:
-                log(f"couldn't place {p}: {err.strip()[-200:]}")
+            bad = move_in(full, p)
+            (failed if bad else placed).append(p)
+            note_failed(p, bad)
             return
         if isdir and any(t.startswith(p + "/") for t in SAFE_TOP):
             for c in sorted(os.listdir(full)):
@@ -97,15 +144,17 @@ def cmd_place():
             return
         dest = DR + "/from-backup" + p
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        run(["rsync", "-a", "--numeric-ids", full + ("/" if isdir else ""), dest + ("/" if isdir else "")])
-        aside.append(p)
+        bad = move_in(full, dest)
+        (failed if bad else aside).append(p)
+        note_failed(p, bad)
 
     if os.path.isdir(src):
         for c in sorted(os.listdir(src)):
             place(c)
     with open(DR + "/placed.json", "w") as fh:
-        json.dump({"placed": placed, "aside": aside}, fh)
-    log(f"placed {len(placed)} folder(s); kept {len(aside)} system folder(s) aside in {DR}/from-backup")
+        json.dump({"placed": placed, "aside": aside, "failed": failed, "why": why}, fh)      # ("why" goes in the report)
+    log(f"placed {len(placed)} folder(s); kept {len(aside)} system folder(s) aside in {DR}/from-backup" +
+        (f"; {len(failed)} could NOT be put in place" if failed else ""))
     return 0
 
 
@@ -137,7 +186,9 @@ def place_full():
                 return
             if os.path.islink(full):
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
-                run(["cp", "-a", full, dest])
+                rc2, _o2, err2 = run(["cp", "-a", full, dest])
+                if rc2:
+                    REPORT["notes"].append(f"couldn't put {p} in place: {err2.strip()[-160:]}")
                 return
             if isdir:
                 os.makedirs(dest, exist_ok=True)
@@ -302,29 +353,73 @@ def load_dump(cid, kind, user, path, immich=False):
     return rc, (f"{len(errors)} error line(s), e.g. {errors[0][:160]}" if errors else "no errors"), len(errors)
 
 
-def db_tables(cid, kind, user, dbname=""):
-    """{database: number of tables}"""
+def db_tables(cid, kind, user, dbname="", every=False):
+    """{database: number of tables} (None = it couldn't be asked). every: the database called "postgres" too."""
     out = {}
     if kind == "postgres":
         rc, dbs, _e = run(["docker", "exec", cid, "psql", "-U", user or "postgres", "-d", dbname or "postgres", "-Atc",
-                           "select datname from pg_database where not datistemplate and datname <> 'postgres'"],
-                          timeout=60)
-        for d in dbs.split() if rc == 0 else []:
+                           "select datname from pg_database where not datistemplate" +
+                           ("" if every else " and datname <> 'postgres'")], timeout=60)
+        if rc:
+            return None
+        for d in dbs.splitlines():
             rc2, n, _e = run(["docker", "exec", cid, "psql", "-U", user or "postgres", "-d", d, "-Atc",
                               "select count(*) from information_schema.tables where table_schema not in "
                               "('pg_catalog','information_schema')"], timeout=60)
             if rc2 == 0 and n.strip().isdecimal():
                 out[d] = int(n.strip())
+            elif every:
+                return None
     elif kind == "mysql":
         inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot -N'
         sql = (b"select table_schema, count(*) from information_schema.tables where table_schema not in "
                b"('mysql','information_schema','performance_schema','sys') group by table_schema;\n")
         rc, txt, _e = run(["docker", "exec", "-i", cid, "sh", "-c", inner], timeout=60, inp=sql)
-        for line in txt.splitlines() if rc == 0 else []:
+        if rc:
+            return None
+        for line in txt.splitlines():
             p = line.split()
             if len(p) == 2 and p[1].isdecimal():
                 out[p[0]] = int(p[1])
+    else:
+        return None
     return out
+
+
+def load_checked(cid, kind, user, path, immich=False):
+    """Load a dump and look at what came out of it, before the app can make tables of its own: psql carries on after
+    errors and ends well, so an empty database counted as loaded."""
+    rc, detail, nerr = load_dump(cid, kind, user, path, immich)
+    res = {"dump": path, "loaded": rc == 0, "detail": detail, "errors": nerr}
+    if rc == 0:
+        t = db_tables(cid, kind, user, every=True)
+        if t is not None and not sum(t.values()):
+            res.update(loaded=False, detail=f"{os.path.basename(path)} was loaded, but there isn't one table in the database "
+                                            f"afterwards ({detail})")
+    return res
+
+
+def empty_in_place(src):
+    """A database's restored data folder → an empty one at the same place. Returns where the restored one is now."""
+    aside, n = src.rstrip("/") + ".from-backup", 2
+    while os.path.lexists(aside):          # (checked a second time: the first one stays)
+        aside, n = f"{src.rstrip('/')}.from-backup-{n}", n + 1
+    st = os.stat(src)
+    try:
+        os.rename(src, aside)
+        os.makedirs(src, exist_ok=True)
+        return aside
+    except OSError:
+        pass
+    # (it's a mount itself — the full restore's data disk, a shared folder — and can't be renamed: an empty folder goes over it)
+    os.makedirs(DR + "/fresh", exist_ok=True)
+    new = tempfile.mkdtemp(dir=DR + "/fresh")
+    os.chown(new, st.st_uid, st.st_gid)
+    os.chmod(new, st.st_mode & 0o7777)
+    rc, _o, err = run(["mount", "--bind", new, src])
+    if rc:
+        raise OSError(f"{src} couldn't be emptied for the dump: {err.strip()[-160:]}")
+    return "still in the restored data, under an empty folder"
 
 
 def fresh_data(svc_cfg, notes):
@@ -335,9 +430,8 @@ def fresh_data(svc_cfg, notes):
         tgt, src = v.get("target", ""), v.get("source", "")
         if tgt.rstrip("/") in ("/var/lib/postgresql/data", "/var/lib/postgresql", "/var/lib/mysql", "/data/db") \
                 and os.path.isdir(src) and os.listdir(src):
-            os.rename(src, src.rstrip("/") + ".from-backup")
-            os.makedirs(src, exist_ok=True)
-            notes.append(f"its database files from the backup were moved aside ({src}.from-backup) — the dump is "
+            where = empty_in_place(src)
+            notes.append(f"its database files from the backup were moved aside ({where}) — the dump is "
                          "loaded into a fresh one")
 
 
@@ -371,10 +465,17 @@ def probe(port, path="/"):
         return 0, str(e)[:120]
 
 
-def summarize(st, res):
+def one_shot_done(cfg, r):
+    """A container that did its one job (a migration, a permissions fix) and ended well: not a problem."""
+    svc = ((cfg or {}).get("services") or {}).get(r.get("Service")) or {}
+    again = svc.get("restart") or ((svc.get("deploy") or {}).get("restart_policy") or {}).get("condition") or "no"
+    return r.get("State") == "exited" and str(r.get("ExitCode")) == "0" and again not in ("always", "unless-stopped", "any")
+
+
+def summarize(st, res, cfg=None):
     rows = wait_up(st)
     res["containers"] = [{"name": r.get("Name", ""), "service": r.get("Service", ""), "state": r.get("State", ""),
-                          "health": r.get("Health", "")} for r in rows]
+                          "health": r.get("Health", ""), "done": one_shot_done(cfg, r)} for r in rows]
     for r in rows:
         for p in r.get("Publishers") or []:
             if p.get("PublishedPort") and p.get("Protocol", "tcp") == "tcp" and \
@@ -383,8 +484,8 @@ def summarize(st, res):
     for p in res["ports"]:
         code, _b = probe(p["port"])
         p["http"] = code
-    bad = [c for c in res["containers"] if c["state"] != "running" or c["health"] == "unhealthy"]
-    res["ok"] = bool(res["containers"]) and not bad and all(d.get("loaded", True) for d in res["dbs"])
+    bad = [c for c in res["containers"] if not c["done"] and (c["state"] != "running" or c["health"] == "unhealthy")]
+    res["ok"] = any(c["state"] == "running" for c in res["containers"]) and not bad and all(d.get("loaded", True) for d in res["dbs"])
     if bad:
         res["notes"].append("not running / unhealthy: " + ", ".join(f"{c['service']} ({c['state']}"
                                                                     f"{', ' + c['health'] if c['health'] else ''})"
@@ -435,12 +536,11 @@ def run_stack(st):
                 res["dbs"].append({"service": svc, "dump": dump, "loaded": False, "detail": "the database didn't start"})
                 continue
             log(f"loading {os.path.basename(dump)} into {svc}")
-            rc, detail, nerr = load_dump(cid, kind, d.get("user"), dump)
-            res["dbs"].append({"service": svc, "dump": dump, "loaded": rc == 0, "detail": detail, "errors": nerr})
+            res["dbs"].append({"service": svc, **load_checked(cid, kind, d.get("user"), dump)})
         rc, out, err = run(compose_cmd(st) + ["up", "-d", *svcs], timeout=1800)
         if rc:
             res["notes"].append("starting it reported: " + (err or out).strip()[-400:])
-    summarize(st, res)
+    summarize(st, res, cfg)
     for n in svcs:
         img = (cfg["services"][n].get("image") or "")
         if DB_RE.search(img):
@@ -512,17 +612,15 @@ def run_immich(st, cfg, svcs, res):
     run(compose_cmd(st) + ["create", *svcs], timeout=900)
     if dumps and svc_db:
         if os.path.isdir(dbdata) and os.listdir(dbdata):
-            os.rename(dbdata, dbdata.rstrip("/") + ".from-backup")
-            res["notes"].append(f"Immich's database files from the backup were moved aside ({dbdata}.from-backup)")
+            where = empty_in_place(dbdata)
+            res["notes"].append(f"Immich's database files from the backup were moved aside ({where})")
         os.makedirs(dbdata, exist_ok=True)
         run(compose_cmd(st) + ["up", "-d", svc_db], timeout=600)
         cid = container_of(st, svc_db)
         if wait_db(cid, "postgres", user):
             im["dump"] = dumps[-1]
             log(f"loading Immich's database from {os.path.basename(dumps[-1])} (Immich's documented restore steps)")
-            rc, detail, nerr = load_dump(cid, "postgres", user, dumps[-1], immich=True)
-            res["dbs"].append({"service": svc_db, "dump": dumps[-1], "loaded": rc == 0, "detail": detail,
-                               "errors": nerr})
+            res["dbs"].append({"service": svc_db, **load_checked(cid, "postgres", user, dumps[-1], immich=True)})
         else:
             res["dbs"].append({"service": svc_db, "loaded": False, "detail": "the database didn't start"})
     elif svc_db:
@@ -535,7 +633,7 @@ def run_immich(st, cfg, svcs, res):
     rc, out, err = run(compose_cmd(st) + ["up", "-d", *svcs], timeout=1800)
     if rc:
         res["notes"].append("starting it reported: " + (err or out).strip()[-400:])
-    summarize(st, res)
+    summarize(st, res, cfg)
     port = next((p["port"] for p in res["ports"] if p["service"] == svc_srv), 2283)
     im["port"] = port
     end = time.time() + 420
@@ -679,6 +777,7 @@ def cmd_images():
         cfg, err = stack_config(st)
         if cfg is None:
             log(f"{st['name']}: {err}")
+            print("!" + re.sub(r"[^\w.-]+", "_", st["name"]))      # (said in the report: its images can't be fetched later)
             continue
         for n in wanted(st, cfg):
             i = (cfg["services"][n].get("image") or "").strip()
@@ -720,7 +819,7 @@ def cmd_prepare():
                   f"    export RESTIC_REPOSITORY=rest:http://127.0.0.1:{8900 + si}/",
                   "    restic --no-lock snapshots                 # asks for the password",
                   f"    sudo -E restic --no-lock restore {src.get('short_id', 'latest')} --target /dr/scratch/{si} "
-                  + " ".join("--include " + q(p) for it in items[:6] for p in (it.get("files_only") or [it["path"]])[:3])
+                  + " ".join("--include " + q(literal(p)) for it in items[:6] for p in (it.get("files_only") or [it["path"]])[:3])
                   + (" …" if len(items) > 6 else "")]
     lines += ["", "When you're done, log out (exit): everything is then started and checked, and the report says how it",
               "went. Big folders marked 'share' are already here, read-only.", ""]
@@ -775,35 +874,41 @@ def cmd_restore():
         t0 = time.time()
         if restic_ver() >= (0, 17):
             with open(DR + "/incl.txt", "w") as fh:
-                fh.write("\n".join(incl) + "\n")
+                fh.write("\n".join(literal_line(p) for p in incl) + "\n")
             cmd = ["restic", "--no-lock", "restore", src["snap_id"], "--target", tgt, "--include-file", DR + "/incl.txt"]
         else:
             cmd = ["restic", "--no-lock", "restore", src["snap_id"], "--target", tgt] + \
-                [a for p in incl for a in ("--include", p)]
+                [a for p in incl for a in ("--include", literal(p))]
         print("   restoring… (restic's own progress below)", flush=True)
         r = subprocess.run(cmd, env=env)
         rec["secs"] = round(time.time() - t0)
         rec["rc"] = r.returncode
         rec["ok"] = r.returncode in (0, 3)
-        maps = {it["path"]: it["target"] for it in items}
+        missing, bad = [], []
         for it in items:
             for p in it.get("files_only") or [it["path"]]:
                 got = tgt + p
                 if not os.path.lexists(got):
+                    missing.append(p)
                     continue
                 t = it["target"] + p[len(it["path"]):] if p.startswith(it["path"]) else p
                 dest = t if is_safe(t) else DR + "/from-backup" + t
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
-                isdir = os.path.isdir(got) and not os.path.islink(got)
-                run(["rsync", "-a", "--numeric-ids", got + ("/" if isdir else ""), dest + ("/" if isdir else "")],
-                    timeout=86400)
-        run(["rm", "-rf", tgt], timeout=3600)
+                bad += move_in(got, dest)
+        if missing or bad:
+            rec["ok"] = False
+            rec["problem"] = "; ".join(([f"{len(missing)} of {len(incl)} didn't come back, e.g. {missing[0]}"] if missing else []) +
+                                       ([f"couldn't put {len(bad)} in place, e.g. {bad[0]}"] if bad else []))
+            print("   ⚠️ " + rec["problem"])
+        if bad:      # (what's not in its place yet is only here)
+            print(f"   The restored files that couldn't be moved are still in {tgt}")
+        else:
+            run(["rm", "-rf", tgt], timeout=3600)
         _rc, du, _e = run(f"du -sb {' '.join(q(i['target']) for i in items if os.path.exists(i['target']))} "
                           "2>/dev/null | awk '{s+=$1} END {print s+0}'", timeout=3600)
         rec["bytes"] = int((du.strip() or "0").split()[0]) if du.strip() else 0
         result[key] = rec
         print(f"   {'✅' if rec['ok'] else '⚠️'} done in {rec['secs']} s (restic exit code {r.returncode})")
-        del maps
     with open(SCRATCH_RESULT, "w") as fh:
         json.dump(result, fh, indent=1)
     print("\nLog out (exit) when you're ready: everything is then started and checked.")
@@ -827,6 +932,7 @@ def cmd_run():
     if PLAN.get("mode") == "full":
         log("putting the fully restored files in place")
         place_full()
+    REPORT["notes"] += load("placed.json", {}).get("why") or []
     log("mounting the shared folders (read-only)")
     mount_shares()
     try:
@@ -927,6 +1033,12 @@ def dr_sources(state: dict) -> list[tuple[str, dict, list[str]]]:
     return out
 
 
+def restic_include_line(path: str) -> str:
+    """A real name as a line of restic's --include-file: restic trims each line and reads $NAME in it ($$ is a plain $)."""
+    p = restic_literal(path).replace("$", "$$").replace("\n", "?")
+    return p[:-1] + "[" + p[-1] + "]" if p[-1:].isspace() else p
+
+
 def dr_walk(ctx: dict, snap: dict) -> tuple[list[tuple[str, str, int]], str]:
     """Every file and folder in a snapshot: (path, 'dir'|'file', size)."""
     kind = ctx.get("kind", "restic")
@@ -934,12 +1046,12 @@ def dr_walk(ctx: dict, snap: dict) -> tuple[list[tuple[str, str, int]], str]:
     if kind == "restic":
         rc, txt = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", snap["id"]), timeout=7200)
         for n in restic_json_lines(txt):
-            if n.get("struct_type", "node") == "node" and "path" in n:
+            if n.get("struct_type", "node") == "node" and "path" in n and n.get("type") != "socket":   # (a socket is never restored)
                 out.append((n["path"], "dir" if n.get("type") == "dir" else "file", int(n.get("size") or 0)))
         return out, "" if rc == 0 else txt[-400:]
     if kind == "borg":
         r = subprocess.run(["borg", "list", "--json-lines", f"::{snap['id']}"], capture_output=True, text=True,
-                           env=_ctx_env(ctx), timeout=7200)
+                           errors="replace", env=_ctx_env(ctx), timeout=7200)
         for line in r.stdout.splitlines():
             try:
                 it = json.loads(line)
@@ -950,7 +1062,7 @@ def dr_walk(ctx: dict, snap: dict) -> tuple[list[tuple[str, str, int]], str]:
         return out, "" if r.returncode == 0 else (r.stderr or "")[-400:]
     src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
     r = subprocess.run(["kopia", "ls", "-l", "-r", snap["root"]], capture_output=True, text=True, env=_ctx_env(ctx),
-                       timeout=7200)
+                       errors="replace", timeout=7200)
     for line in r.stdout.splitlines():
         m = re.match(r"^(\S+)\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+\S+\s+\S+\s+(.+)$", line)
         if m:
@@ -967,12 +1079,12 @@ def dr_read(ctx: dict, snap: dict, path: str) -> str | None:
             rc, txt = _run_quiet(restic_ctx_cmd(ctx, "dump", snap["id"], path), timeout=300)
         elif kind == "borg":
             r = subprocess.run(["borg", "extract", "--stdout", f"::{snap['id']}", path.lstrip("/")], capture_output=True,
-                               text=True, env=_ctx_env(ctx), timeout=300)
+                               text=True, errors="replace", env=_ctx_env(ctx), timeout=300)
             rc, txt = r.returncode, r.stdout
         else:
             src = (snap.get("paths") or ["/"])[0].rstrip("/")
             r = subprocess.run(["kopia", "show", snap["root"] + path[len(src):]], capture_output=True, text=True,
-                               env=_ctx_env(ctx), timeout=300)
+                               errors="replace", env=_ctx_env(ctx), timeout=300)
             rc, txt = r.returncode, r.stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -996,10 +1108,11 @@ def dr_sizes(entries: list[tuple[str, str, int]]) -> tuple[dict[str, int], dict[
 
 
 def dr_plan_items(entries: list[tuple[str, str, int]], roots: list[str], skip: set[str], threshold: int,
-                  stack_dirs: set[str] = frozenset()) -> list[dict]:
+                  stack_dirs: set[str] = frozenset(), most: int = 2000) -> list[dict]:
     """What to do with each folder: 'restore' (copied into the VM), 'share' (read-only, too big) or 'skip'.
     A big folder is shared whole — unless a container stack or database files are inside: then it's looked into, its
-    small parts restored and its big parts shared."""
+    small parts restored and its big parts shared. most: how many files lying directly in such a folder can be named
+    (they go on a command line, or with a newer restic in a list); more than that are left out, counted in "more"."""
     sizes, kids = dr_sizes(entries)
     files_in: dict[str, list[tuple[str, int]]] = {}
     for path, typ, size in entries:
@@ -1025,14 +1138,17 @@ def dr_plan_items(entries: list[tuple[str, str, int]], roots: list[str], skip: s
             return
         loose = files_in.get(d, [])
         if loose:
-            out.append({"path": d, "size": sum(s for _p, s in loose), "action": "restore",
-                        "files_only": [p for p, _s in loose][:2000]})
+            out.append({"path": d, "size": sum(s for _p, s in loose[:most]), "action": "restore",
+                        "files_only": [p for p, _s in loose[:most]]})
+            if len(loose) > most:
+                out[-1].update(more=len(loose) - most, why=f"only {most} of the {len(loose)} files directly in it")
         for k in sub:
             visit(k, depth + 1)
 
-    for r in roots:
-        r = "/" + r.strip("/")
-        if r in sizes:
+    tops = list(dict.fromkeys("/" + r.strip("/") for r in roots))
+    for r in tops:
+        # (a job with a folder and one inside it: planned twice, its second copy "didn't come back" — the first was moved)
+        if r in sizes and not any(o != r and o in sizes and _inside(r, o) for o in tops):
             visit(r, 0)
     return out
 
@@ -1268,6 +1384,10 @@ images() {
     IMGS=$(vm "$IP_BUILD" "sudo env $ROOTV python3 /dr/dr-inside.py images") || die "reading the compose files failed"
     : > images.txt
     for i in $IMGS; do
+        if [[ "$i" == "!"* ]]; then
+            echo "  the images of ${i#!}: unknown — docker compose can't read its files (see above)"
+            echo "missing the images of ${i#!} (docker compose can't read its files)" >> images.txt; continue
+        fi
         if docker image inspect "$i" >/dev/null 2>&1 && docker save "$i" | vm "$IP_BUILD" "sudo docker load -q" >/dev/null; then
             echo "  $i — copied from this computer (the version you run)"; echo "host $i" >> images.txt; continue
         fi

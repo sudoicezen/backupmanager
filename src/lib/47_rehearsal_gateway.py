@@ -211,6 +211,61 @@ def _dr_sudo() -> list[str]:
     return ["sudo", "-n"] if os.environ.get("BM_UNATTENDED") == "1" else ["sudo"]
 
 
+def dr_compose_refs(text: str) -> list[str]:
+    """The files a compose file can't be read without: what it names under env_file, include and extends."""
+    out: list[str] = []
+
+    def add(v: str) -> None:
+        v = re.sub(r"\s+#.*$", "", v.strip()).strip()
+        for x in v.strip("[]").split(",") if v.startswith("[") else [v]:
+            x = re.sub(r"^\{?\s*(?:path|file)\s*:\s*", "", x.strip()).strip("{} ").strip("\"'")
+            if x and "$" not in x and "://" not in x and not re.match(r"[\w-]+\s*:(\s|$)", x) and x not in out:
+                out.append(x)
+    key, depth = "", -1
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        ind = len(line) - len(line.lstrip())
+        if key and (ind > depth or (ind == depth and line.lstrip().startswith("-"))):
+            m = re.match(r"\s*(?:-\s*)?(path|file|env_file)\s*:\s*(.+)$", line)
+            if m:
+                add(m.group(2))
+            elif key != "extends" and re.match(r"\s*-\s+", line):
+                add(re.sub(r"^\s*-\s+", "", line))
+            continue
+        key = ""
+        m = re.match(r"\s*(env_file|include|extends)\s*:\s*(.*)$", line)
+        if m and re.sub(r"#.*$", "", m.group(2)).strip():
+            rest = m.group(2).strip()
+            if m.group(1) != "extends":
+                add(rest)
+            elif f := re.search(r"\bfile\s*:\s*([^,}]+)", rest):
+                add(f.group(1))
+        elif m:
+            key, depth = m.group(1), ind
+    return out
+
+
+def dr_compose_files(st: dict, read) -> list[tuple[str, str]]:
+    """[(path, text)] of everything docker compose reads for one stack: its file, its .env, and the files those name.
+    read(path) → its text, or None (not in the backup)."""
+    out: dict[str, str] = {}
+    todo, seen = [st["file"], st["dir"] + "/.env"], set()
+    while todo and len(seen) < 60:
+        f = os.path.normpath(todo.pop(0))
+        if f in seen:
+            continue
+        seen.add(f)
+        text = read(f)
+        if text is None or len(text) > 1 << 20:
+            continue
+        out[f] = text
+        if f.endswith((".yml", ".yaml")):
+            here = os.path.dirname(f)
+            todo += [os.path.join(here, x) for x in dr_compose_refs(text)] + [here + "/.env"]
+    return list(out.items())
+
+
 def dr_stage(folder: Path) -> int:
     """On this computer: restore the chosen folders, open the big ones read-only, list what the VM shares."""
     plan = json.loads((folder / "plan.json").read_text())
@@ -227,6 +282,17 @@ def dr_stage(folder: Path) -> int:
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(stage, 0o700)
     shares, notes, rc_all, tagn = [], [], 0, 0
+
+    def there(p: Path) -> bool:
+        # (restored by root with its own permissions: perhaps in a folder you can't look into)
+        try:
+            os.lstat(p)
+            return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return (stage / ".root").exists() and \
+                subprocess.run(_dr_sudo() + ["test", "-e", str(p), "-o", "-L", str(p)]).returncode == 0
     for si, src in enumerate(plan["sources"]):
         ctx = dr_ctx(state, src)
         if not ctx:
@@ -236,16 +302,14 @@ def dr_stage(folder: Path) -> int:
         items = [it for it in plan["items"] if it.get("src") == si]
         rest = [it for it in items if it["action"] == "restore"]
         if plan.get("mode") == "scratch" and ctx["kind"] == "restic":
-            hints = []
+            def hint(f: str, ctx=ctx, items=items, src=src) -> str | None:
+                sp = dr_unmap(f, ctx.get("maps") or [])
+                if any(it["action"] == "scratch" and (sp == it["path"] or sp.startswith(it["path"].rstrip("/") + "/"))
+                       for it in items):
+                    return dr_read(ctx, {"id": src["snap_id"]}, sp)
+                return None
             for st in plan.get("stacks") or []:
-                for f in (st["file"], st["dir"] + "/.env"):
-                    sp = dr_unmap(f, ctx.get("maps") or [])
-                    if any(it["action"] == "scratch" and (sp == it["path"] or sp.startswith(it["path"].rstrip("/") + "/"))
-                           for it in items):
-                        hints.append((sp, f))
-            for sp, real in hints:
-                txt = dr_read(ctx, {"id": src["snap_id"]}, sp)
-                if txt is not None:
+                for real, txt in dr_compose_files(st, hint):
                     hp = stage / "hint" / real.lstrip("/")
                     hp.parent.mkdir(parents=True, exist_ok=True)
                     hp.write_text(txt)
@@ -258,12 +322,12 @@ def dr_stage(folder: Path) -> int:
                 (stage / ".root").write_text("1")
             fd, lst = tempfile.mkstemp(prefix="bmdr-incl-")
             with os.fdopen(fd, "w") as fh:
-                fh.write("\n".join(incl) + "\n")
+                fh.write("\n".join(restic_include_line(p) for p in incl) + "\n")
             os.chmod(lst, 0o644)
             cmd = restic_ctx_cmd(ctx, "--no-lock", "restore", src["snap_id"], "--target", str(restore), "--include-file",
                                  lst) if restic_version() >= (0, 17, 0) else \
                 restic_ctx_cmd(ctx, "--no-lock", "restore", src["snap_id"], "--target", str(restore),
-                               *[a for p in incl for a in ("--include", p)])
+                               *[a for p in incl for a in ("--include", restic_literal(p))])
             if ctx.get("sudo"):
                 cmd = _dr_sudo() + cmd[2:]      # interactive: sudo may ask for your password
             r = subprocess.run(cmd)
@@ -287,11 +351,18 @@ def dr_stage(folder: Path) -> int:
                     notes.append(f"⚠️ {src['label']}: kopia couldn't restore {p}")
                     rc_all = 1
         maps = ctx.get("maps") or []
+        gone = []
+        for it in items:
+            if it.get("more") and it["action"] in ("restore", "scratch"):
+                notes.append(f"⚠️ {it['path']}: {it['more']} more files lie directly in it than a rehearsal can name one by one — "
+                             "those were left out here (they are in the backup)")
         for it in rest:
             for p in it.get("files_only") or [it["path"]]:
                 got = restore / p.lstrip("/")
                 dest = tree / dr_target(p, maps).lstrip("/")
-                if got.exists() or got.is_symlink():
+                if not there(got):
+                    gone.append(p)
+                else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         os.replace(got, dest)
@@ -304,6 +375,9 @@ def dr_stage(folder: Path) -> int:
                             notes.append(f"⚠️ {p}: not moved — " + (
                                 "a link on the way leads out of the rehearsal's folder" if rc == 3 else
                                 f"the move failed (code {rc}: a folder already there, or sudo needs a password)"))
+        if gone:      # (whatever the tool said: it ends well when a name matched nothing)
+            notes.append((f"⚠️ {src['label']}: {len(gone)} of {len(incl)} didn't come back from the backup: " + ", ".join(gone[:3]) +
+                          (" …" if len(gone) > 3 else "")).encode("utf-8", "replace").decode())
         big = [it for it in items if it["action"] == "share"]
         if big:
             mp = mnt / f"src{si}"
@@ -366,11 +440,19 @@ def dr_stage(folder: Path) -> int:
         notes.append(f"⚠️ {hf['name']}: its compose file isn't in your backups — taken from this computer for the "
                      "rehearsal (in a real disaster it would be gone)")
     if full:   # what goes into the VM before the data disk does: the compose files (to know the images)
-        mins = []
-        for st in plan.get("stacks") or []:
-            for f in (st["file"], st["dir"] + "/.env"):
-                if (tree / f.lstrip("/")).exists():
-                    mins.append(f.lstrip("/"))
+        def restored(f: str) -> str | None:
+            p = tree / f.lstrip("/")
+            try:
+                if os.stat(p).st_size > 1 << 20:
+                    return None
+                return p.read_text(errors="replace")
+            except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+                return None
+            except OSError:      # (root's: it was restored with its own permissions)
+                r = subprocess.run(_dr_sudo() + ["head", "-c", "1048577", "--", str(p)], capture_output=True, text=True,
+                                   errors="replace") if (stage / ".root").exists() else None
+                return r.stdout if r and r.returncode == 0 else None
+        mins = [f.lstrip("/") for st in plan.get("stacks") or [] for f, _t in dr_compose_files(st, restored)]
         (work / "min-files.txt").write_text("\n".join(mins) + "\n")
     (stage / "shares.json").write_text(json.dumps(shares, indent=1))
     (folder / "stage-notes.json").write_text(json.dumps(notes))
@@ -509,7 +591,8 @@ def dr_report_text(folder: Path) -> tuple[str, bool]:
         cs = s.get("containers") or []
         if cs:
             run_n = sum(1 for c in cs if c["state"] == "running" and c["health"] != "unhealthy")
-            L.append(f"     containers: {run_n} of {len(cs)} running")
+            fin = sum(1 for c in cs if c.get("done"))
+            L.append(f"     containers: {run_n} of {len(cs)} running" + (f", {fin} did its one job and ended" if fin else ""))
         for d in s.get("dbs") or []:
             if d.get("check"):
                 L.append(f"     🗄 {d['service']}: " + ", ".join(f"{k} {v} tables" for k, v in d["tables"].items()))
@@ -557,7 +640,8 @@ def dr_report_text(folder: Path) -> tuple[str, bool]:
                          "password sheet: in a real disaster this backup would be locked.")
             else:
                 L.append(f"   {'✅' if r.get('ok') else '⚠️'} {src['label']}: {human_size(r.get('bytes') or 0)} in "
-                         f"{_fmt_dur(r.get('secs') or 0)}" + (f" (restic exit code {r.get('rc')})" if not r.get("ok") else ""))
+                         f"{_fmt_dur(r.get('secs') or 0)}" + ("" if r.get("ok") else f" ({r['problem']})" if r.get("problem") else
+                                                                     f" (restic exit code {r.get('rc')})"))
             if g:
                 L.append(f"      through the read-only gateway: {human_size(g.get('bytes') or 0)} read, "
                          f"{g.get('requests', 0)} requests, {g.get('refused', 0)} attempt(s) to change the repository "

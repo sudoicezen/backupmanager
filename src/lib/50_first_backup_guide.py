@@ -328,9 +328,9 @@ def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[st
         return None, f"{item['name']} has no disk files to back up."
     bases = [b for d in item.get("disks") or [] for b in d.get("backing") or []]
     mine = set(disks) | set(bases)
-    unread = [d for d in sorted(mine) if not os.access(d, os.R_OK)]
+    unread = [d for d in sorted(mine) if not vm_can_read(d)]
     if unread:
-        return None, (f"Only root can read {item['name']}'s disk files ({', '.join(unread[:3])}), so a backup running as "
+        return None, (f"Only root can read {item['name']}'s disk files ({', '.join(unread[:3])}) or look into their folder, so a backup running as "
                       "you would save its definition and none of its disks. 💻 Virtual Machines › this VM › 🛡 "
                       "Protect offers to let your user read them (shown before it's done) — then come back here.")
     defs = str(HOME / "vm-definitions")
@@ -351,6 +351,8 @@ def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[st
     note = (f"{item['name']}: its disk(s)" + (" and the base image(s) they're layered on" if bases else "") +
             f", and its definition (saved to {defs}); the VM is " +
             dict(snapshot="snapshotted live", pause="paused", shutdown="shut down")[mode] + " while it's copied." +
-            (f" Other files in its disk folder are left out ({len(others)})." if others else ""))
+            (f" Other files in its disk folder are left out ({len(others)})." if others else "") +
+            (f" ⚠️ Not all of its disks are files, and these are NOT in this backup: {vm_unseen_text(item)}. Back them up from "
+             "inside the VM." if item.get("unseen") else ""))
     return {"title": f"VM {item['name']}", "name": f"vm-{item['name']}", "sources": dirs + [defs],
             "pre_steps": [step], "pre_strict": False, "excludes": sorted(others) + ["*.bm-backup"], "note": note}, ""

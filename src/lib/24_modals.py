@@ -694,7 +694,8 @@ class ResticJobModal(EscModal):   # → dict | None
         excludes = excl_text(self.query_one("#r-excludes", TextArea).text.splitlines())
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value
-        why = password_file_problem(custom_pass_file)
+        why = password_file_problem(custom_pass_file) or \
+            typed_password_problem(raw_pass, self.query_one("#r-import", Checkbox).value or bool(self.existing))
         if why:
             self.app.notify(why, severity="error", timeout=12)
             return

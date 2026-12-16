@@ -132,6 +132,10 @@
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")
             needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
+            # (a new one's only: an existing Borg or tar backup may really have such a password, and its file keeps the space)
+            why = typed_password_problem(v.get("rawpass") or "") if needs_pass and not editing and not v.get("import") else None
+            if why:
+                return why
             if needs_pass and v.get("import") and not v.get("rawpass"):
                 pf = v.get("passfile") or ""
                 if not pf or not Path(os.path.expanduser(pf)).exists():

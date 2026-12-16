@@ -732,6 +732,7 @@
                     return "The two passwords aren't the same."
                 if "\n" in v["pw1"]:
                     return "The password can't have a line break."
+                return typed_password_problem(v["pw1"])
             return None
 
         def ok(v: dict) -> None:

@@ -176,6 +176,17 @@ def glob_escape(s: str) -> str:
     return re.sub(r"([*?[])", r"[\1]", s)
 
 
+def typed_password_problem(pw: str, exists: bool = False) -> str | None:
+    """A password typed for a backup. restic (and Kopia here) leaves out spaces at the ends of what's in a password file,
+    so the backup's real password wasn't the one you chose — and on a rescue computer yours "was wrong"."""
+    if pw == pw.strip():
+        return None
+    if exists:
+        return ("That password starts or ends with a space, and a password file can't hold one there. If the space isn't really part "
+                "of it, leave it out. If it is, add a password without it first (restic key add).")
+    return "The password can't start or end with a space: it would be left out, and what you typed wouldn't open the backup later."
+
+
 def password_file_problem(path: str) -> str | None:
     """Can this be a job's password file? (Only root may open it, or it's a folder: the app ended, or every run failed.)"""
     p = Path(os.path.expanduser((path or "").strip()))

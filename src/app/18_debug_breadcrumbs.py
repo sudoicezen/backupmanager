@@ -57,22 +57,17 @@
 
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
-        """A killed restic / borg leaves its lock behind: remove the stale ones for these repositories."""
+        """A killed restic leaves its lock behind: remove the stale ones for these repositories. Never Borg's: `borg
+        break-lock` also breaks one another computer is using right now (two writers damage the repository), and borg
+        itself clears a lock whose program on this computer is gone."""
         for kind, job in all_jobs(self.state):
-            if kind in ("restic", "borg", "backrest") and job_repo_set(self.state, kind, job) & repos:
+            if kind in ("restic", "backrest") and job_repo_set(self.state, kind, job) & repos:
                 try:
-                    if kind == "borg":
-                        for i in range(1, len(restic_repos(job)) + 1):
-                            ctx = self._engine_ctx("borg", job, i)
-                            if _norm_repo(ctx["repo"]) in repos:
-                                _run_quiet(["env"] + [f"{k}={v}" for k, v in ctx["envd"].items()] +
-                                           ["borg", "break-lock"], timeout=120)
-                    else:
-                        ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
-                            [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
-                        for c in ctxs:
-                            if _norm_repo(c.get("repo_id") or c["repo"]) in repos:
-                                _run_quiet(restic_ctx_cmd(c, "unlock"), timeout=120)
+                    ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+                        [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
+                    for c in ctxs:
+                        if _norm_repo(c.get("repo_id") or c["repo"]) in repos:
+                            _run_quiet(restic_ctx_cmd(c, "unlock"), timeout=120)
                 except Exception:  # noqa: BLE001
                     continue
 
@@ -103,7 +98,7 @@
             if not cands:
                 lost.append(f"• {title}: {c['role']} {c['path']} — {c['why']}; not found on any mounted disk")
                 continue
-            for f in cands[:3]:
+            for f in cands:
                 fs = f["crumb"].get("fs") or {}
                 what = fs.get("label") or fs.get("zfs_dataset") or fs.get("device") or ""
                 items.append((f"📍 {title}: {c['role']} {c['path']}  →  now at {f['path']}" + (f"  ({what})" if what
@@ -156,5 +151,6 @@
             self._doctor_run()
         self._confirm(f"Point everything at {new}?",
                       f"Jobs, mounts and syncs using {old} are changed to {new}, and their scripts rewritten. The "
-                      "breadcrumb there proves it's the same folder / drive.", "📍 Update", go, variant="primary")
+                      "same breadcrumb is there - but a copy of the folder has it too, so check that this is the "
+                      "place you use now.", "📍 Update", go, variant="primary")
 

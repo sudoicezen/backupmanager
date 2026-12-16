@@ -172,15 +172,25 @@ import re
 STORED = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")   # (a saved version's name in 🗂 file history)
 SSHKEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
                     rb"---- BEGIN SSH2 PUBLIC KEY ----|(ssh|ecdsa|sk-ssh|sk-ecdsa)-\S+ AAAA)")
-def path_starts(before):   # is this where a path starts? (backupmanager's _path_starts_here: keep them the same)
-    # not inside another path (/mnt/usb/home/alex), and not after the ":" of another computer or a remote (alex@nas:/home/alex)
-    if re.search(rb"(?:\\[nrt]|[=:]-|file://)\Z", before): return True
-    if re.search(rb"[A-Za-z0-9._~/\-})\x80-\xff]\Z", before): return False
-    if not before.endswith(b":"): return True
-    word = re.search(rb"[^\s\"'`,;=(|&<>]*\Z", before[:-1]).group()     # (/a:/home/alex/b is a list of paths)
-    return (b"/" in word and b"://" not in word) or bool(re.search(rb"(?:PATH\}?|(?:^|:)local)\Z", word))
+def path_starts(data, i):      # (backupmanager's _local_path_starts, word for word)
+    """Does a path of this computer start at data[i] — or is it the rest of a longer path, or of an address?"""
+    c, before = data[i - 1:i] if i else b"", data[max(0, i - 300):max(0, i - 1)]
+    if c == b":":
+        # "/a:/home/alex" is a list (PATH=, a container's -v); "nas:/home/alex" and "alex@nas:/home/alex" are elsewhere
+        head = re.split(rb"[\s\"'=,;(|<>`]", before)[-1]
+        last = head.rsplit(b":", 1)[-1]
+        if b"@" in last and b"/" not in last:
+            return False
+        return head in (b"", b".") or any(x in head for x in (b"/", b"$", b"~")) or last in (b"local", b"file")
+    if c in (b"n", b"r", b"t") and before[-1:] == b"\\":            # ("\n/home/alex" in a quoted text)
+        return True
+    if c and c in b"-+@!":      # (systemd's ExecStart=-/…, bash's ${X:-/…})
+        return before[-1:] in b"=:-+@!# \t\n\"'"      # (and "#!/home/…", a script's first line)
+    if data[max(0, i - 7):i] == b"file://" or re.search(rb"(?:^|[\s\"'])-[A-Za-z]$", data[max(0, i - 3):i]):
+        return True             # (-I/home/alex/key: an option and its value in one)
+    return re.match(rb"[A-Za-z0-9._~/)\]}\x80-\xff]", c) is None
 def remap(data, old, new):
-    return re.sub(re.escape(old) + rb"(?=[/\"'\s:;\\]|$)", lambda m: new if path_starts(data[max(0, m.start() - 500):m.start()]) else m.group(), data)
+    return re.sub(re.escape(old) + rb"(?=[/\"'\s:;\\]|$)", lambda m: new if path_starts(data, m.start()) else m.group(), data)
 def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak_allowed_dest)
     d, n = os.path.dirname(p), os.path.basename(p)
     if any(ord(c) < 32 or ord(c) == 127 for c in p):      # (a line break in a name was read as a second file)

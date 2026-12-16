@@ -251,7 +251,7 @@ class BtrfsEditTuneModal(EscModal):   # → dict | None
             yield Input(value="noatime,compress=zstd:3", id="bt-mount-opts")
 
             yield Checkbox("Persist mount entry in /etc/fstab", value=False, id="bt-fstab")
-            yield Label("A backup copy is kept as /etc/fstab.bak.backupmanager.", classes="check-hint")
+            yield Label("A backup copy is kept as /etc/fstab.bak-backupmanager-<date>.", classes="check-hint")
 
             with Horizontal(classes="modal-buttons"):
                 yield Button("Apply Btrfs Settings", variant="primary", id="save")

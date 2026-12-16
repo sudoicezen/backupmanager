@@ -214,7 +214,7 @@
             af[0]["value"] = "_own"
         fields += af + [
             {"kind": "checkbox", "id": "prune", "value": True,
-             "label": "Prune once a week (Sunday) — frees space after retention, like Backrest's prune schedule"},
+             "label": "Prune once a week (with the first run after 7 days) — frees space after retention, like Backrest's prune schedule"},
             {"kind": "checkbox", "id": "timers", "value": True, "label": "Turn the schedules on now"},
             {"kind": "checkbox", "id": "userconf", "value": True,
              "label": "Use this computer's rclone config (recommended) — Backrest's remotes are copied into yours, so "

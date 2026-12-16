@@ -327,12 +327,49 @@ def tasks_cleanup(days: int = 14) -> None:
             continue
 
 
+def _proc_name_parent(pid: int) -> tuple[str, int]:
+    """(program name, parent's pid) of a running process; ("", 0) when it's gone or only waits to be cleared away."""
+    try:
+        with open(f"/proc/{pid}/stat", errors="replace") as fh:
+            head, rest = fh.read().rsplit(")", 1)
+        f = rest.split()
+        return ("", 0) if f[0] in ("Z", "X") else (head.split("(", 1)[1], int(f[1]))
+    except (OSError, ValueError, IndexError):
+        return "", 0
+
+
+def engine_helpers(pids: list[int]) -> dict[int, tuple[str, int]]:
+    """Of these processes, what a restic or borg started to reach its repository (rclone, ssh, and what those started
+    themselves: ssh's jump host or proxy command): {pid: (its name, the engine's pid)}. A sync's own rclone isn't one."""
+    out = {}
+    procs = {p: _proc_name_parent(p) for p in pids}
+    for p, (name, parent) in procs.items():
+        if not name or name in ("restic", "borg"):
+            continue
+        seen = {p}
+        while parent in procs and parent not in seen:
+            if procs[parent][0] in ("restic", "borg"):
+                out[p] = (name, parent)
+                break
+            seen.add(parent)
+            parent = procs[parent][1]
+    return out
+
+
 def cancel_process_tree(pid: int) -> None:
     """Stop a running backup: SIGINT then SIGTERM to the whole tree (restic, borg… clean up their locks on
-    either). Processes running as root (sudo jobs) are signalled through sudo."""
+    either). Processes running as root (sudo jobs) are signalled through sudo. The rclone / ssh a restic or borg talks
+    through is left alone at first: without it they can't remove their lock. It ends with them."""
+    tree = process_tree(pid)
+    helpers = engine_helpers(tree)
     for sig in (signal.SIGINT, signal.SIGTERM):
         need_sudo = []
-        for p in process_tree(pid):
+        if sig == signal.SIGINT:
+            targets = [p for p in tree if p not in helpers]
+        else:      # (what's left - also a helper whose restic / borg is gone, so no longer in the tree)
+            targets = process_tree(pid)
+            targets += [p for p, (name, _e) in helpers.items() if p not in targets and _proc_name_parent(p)[0] == name]
+        for p in targets:
             try:
                 os.kill(p, sig)
             except PermissionError:
@@ -342,6 +379,11 @@ def cancel_process_tree(pid: int) -> None:
         if need_sudo:
             subprocess.run(["sudo", "-n", "kill", f"-{sig.name[3:]}", *need_sudo], capture_output=True)
         time.sleep(2)
+        if sig == signal.SIGINT:      # (removing a lock far away takes a moment)
+            end = time.monotonic() + 8
+            while time.monotonic() < end and any(_proc_name_parent(e)[0] in ("restic", "borg")
+                                                 for _n, e in helpers.values()):
+                time.sleep(0.2)
 
 
 def progress_detail(lines: list[str]) -> str:

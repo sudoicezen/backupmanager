@@ -21,7 +21,7 @@
             {"kind": "textarea", "id": "excludes", "label": "Leave out — one name or pattern per line (a comma is part of it):",
              "value": "\n".join(job.get("excludes") or [])},
             *alert_fields(self.state, job, "this plan"),
-            {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
+            {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune once a week (with the first run after 7 days)"},
             {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
              "label": "🔓 Always remove stale locks before each backup and prune — on every destination"},
         ]

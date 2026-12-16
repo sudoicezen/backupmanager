@@ -9,7 +9,7 @@ Both copy and sync folders; they're good at different things.
 | Where it copies | 70+ cloud services and protocols (Google Drive, OneDrive, S3, Seafile, SFTP, WebDAV…) plus local folders | Local folders, other disks, and other machines over **SSH** (`user@host:/path`) |
 | Two-way sync | ✅ `bisync` (Real-Time Sync & Jobs, mode Two-Way) | ❌ one direction only (mirror or copy) |
 | Changed files | Re-copies whole files | Sends only the **changed parts** of a file (delta transfer) — much faster for big files that change a little |
-| Linux details | Times and (with options) permissions; no hard links, owners or ACLs on most clouds | Keeps permissions, owners, times and symlinks (`-a`). Not kept: hard links (they become separate files), ACLs and extended attributes |
+| Linux details | Times and (with options) permissions; no hard links, owners or ACLs on most clouds | Keeps permissions, owners, times and symlinks (`-a`). Hard links, ACLs and extended attributes too when that is ticked under ⚙️ Advanced (new jobs between two Linux disks start with it on); otherwise hard links become separate files |
 | Encryption / mounting | Can encrypt (crypt remotes) and mount remotes as folders | No; relies on SSH for encryption in transit |
 | Setup | An rclone remote per service | Nothing but SSH access (keys) to the other machine |
 
@@ -821,7 +821,7 @@ last snapshot as the parent and only reads and uploads what changed; retention k
 snapshots as one series. The empty mount-point folders (e.g. `/sonarr`) stay behind on your system.
 
 - Secrets are stored root-only in `/etc/backupmanager/backrest/`; logs in `/var/log/backupmanager/`.
-- Retention runs after each backup (`forget` for the plan's tag), and `prune` once a week (Sunday).
+- Retention runs after each backup (`forget` for the plan's tag), and `prune` once a week (with the first run after 7 days).
 - **📸 Back up from a snapshot (ZFS)** — ✏️ Edit the plan and tick it: each folder (and every dataset nested inside)
   is snapshotted at one moment (per pool) after the pre-backup steps, backed up at its usual paths, then removed;
   apps keep running, and what a step paused is started again right after the snapshot. If a snapshot can't be taken, the live files are backed up and the alert says why. More in
@@ -990,7 +990,7 @@ it back after reinstalling your OS or moving to a new computer.
 
 - **Back up:** choose a local folder/USB drive or a remote, tick what to include, and set a
   passphrase (strongly recommended — the archive holds passwords and private keys).
-- **Restore:** pick the folder, **List Backups in Folder**, select one, **Restore**. You'll see
+- **Restore:** pick the folder, **Refresh the Backups List**, select one, **Restore**. You'll see
   which files are new or would replace something (replaced files are kept as `.bak-<date>`);
   services and timers are turned back on and missing tools are offered for install.
 - After a reinstall, copy the archive over (or reconnect its remote once with `rclone config`).

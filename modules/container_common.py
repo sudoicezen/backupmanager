@@ -2732,12 +2732,17 @@ echo ">>> ✅ Restored {name} — start its containers again."
 
         def prep() -> None:
             try:
-                record()
+                undo = record()
             except Exception as e:  # noqa: BLE001 — (an error in a worker ends the whole app)
                 self.app.call_from_thread(self.app._result, f"🔄 {nm}", False, "Couldn't write down who owns its files "
                                           f"(needed for the undo script) — nothing was changed.\n\n{e}")
+                return
+            # (outside the try: from here on things do change — an error there must never be called "nothing was changed")
+            if undo:
+                self.app.call_from_thread(self._podman_steps, s, info, pcompose, names, undo)
 
-        def record() -> None:
+        def record() -> str:
+            """The undo script's path, '' when it couldn't be made (said)."""
             owners: list[tuple[str, str]] = []
             for d in info["folders"]:
                 r = subprocess.run(["sudo", "-n", "find", d, "-printf", "%U:%G\\0%p\\0"], capture_output=True,
@@ -2747,7 +2752,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
                                               f"Couldn't record who owns the files in {d} (needed for the undo "
                                               "script) — nothing was changed.\n\n" +
                                               r.stderr.decode("utf-8", "replace")[-400:])
-                    return
+                    return ""
                 parts = r.stdout.decode("utf-8", "surrogateescape").split("\0")
                 owners += list(zip(parts[0::2], parts[1::2]))
             mdir = bm.CONFIG_DIR / "podman-moves"
@@ -2757,7 +2762,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
             # (names as find gave them, also the bytes that aren't UTF-8: old photos, files from Windows)
             with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
                 fh.write(podman_undo_script(owners, uid, gid, info["folders"]))
-            self.app.call_from_thread(self._podman_steps, s, info, pcompose, names, str(undo))
+            return str(undo)
         self.app.run_worker(prep, thread=True, group=f"{self.p}-op")
 
     def _podman_up_cmd(self, s: dict, pcompose: list[str], *args: str) -> list[str]:
@@ -3590,6 +3595,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 pass
             return True
         allf: list[str] = []
+        unseen: list[str] = []          # (.env files nobody but root can tell are there)
         lost_files, lost_dirs, n_files = [], [], 0      # (stacks whose file / folder isn't here: a manager's, or deleted)
         for s in self.stacks:
             fs = self._stack_files(s)
@@ -3598,8 +3604,11 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 lost_files.append(s["name"])
             if s.get("dir") and not here(s["dir"]):
                 lost_dirs.append(s["name"])
-            if s.get("dir") and os.path.exists(os.path.join(s["dir"], ".env")):
-                got.append(os.path.join(s["dir"], ".env"))
+            envp = os.path.join(s["dir"], ".env") if s.get("dir") else ""
+            if envp and os.path.exists(envp):
+                got.append(envp)
+            elif envp and here(envp) and not os.path.lexists(envp):
+                unseen.append(envp)     # (its folder is closed to you: named in the list, a missing one makes tar fail)
             n_files += bool(got)
             allf += got
         allf = list(dict.fromkeys(allf))
@@ -3621,10 +3630,14 @@ echo ">>> ✅ Restored {name} — start its containers again."
             self.app._result("💾 Back up", False, "No compose stacks found yet (📂 Open a Compose Folder adds one)." if not lost
                              else f"None of these stacks' files are on this computer: {', '.join(lost)}.")
             return
-        self._backup_scan(f"{self.eng.name}-stacks", scopes, "" if not lost else
-                          f"⚠️ Left out: {', '.join(lost)} — their compose file or folder isn't (all) on this computer. They're "
-                          "kept by another program (Portainer keeps its own: back those up there), or were deleted "
-                          "(then ✖ Forget takes them off the list).")
+        said = [] if not lost else [
+            f"⚠️ Left out: {', '.join(lost)} — their compose file or folder isn't (all) on this computer. They're "
+            "kept by another program (Portainer keeps its own: back those up there), or were deleted "
+            "(then ✖ Forget takes them off the list)."]
+        if unseen:
+            said.append(f"⚠️ Only root can look into these folders, so a .env there (settings and passwords) is not in the list of "
+                        f"files: {', '.join(os.path.dirname(x) for x in unseen)}. Pick the whole folders to have it in too.")
+        self._backup_scan(f"{self.eng.name}-stacks", scopes, "\n\n".join(said))
 
     def _backup_scan(self, label: str, scopes: list, left_out: str = "") -> None:
         def work() -> None:

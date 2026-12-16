@@ -467,7 +467,41 @@ def test_an_error_before_the_move_to_podman_is_said(page, tmp_path, monkeypatch)
     assert page.app.said and page.app.said[0][0] is False and "nothing was changed" in page.app.said[0][1]
 
 
+def test_an_error_during_the_move_isnt_called_nothing_changed(page, tmp_path, monkeypatch):
+    """The steps stop containers and give folders away: an error there isn't one "before anything changed"."""
+    monkeypatch.setattr(page.app, "_prime_sudo", lambda: True, raising=False)
+
+    def steps(*_a):
+        raise RuntimeError("half-way")
+    page._podman_steps = steps
+    with pytest.raises(RuntimeError, match="half-way"):
+        page._podman_run(_down("app", tmp_path, ""), {"folders": []}, ["podman-compose"], [])
+    assert not any("nothing was changed" in text for _ok, text in page.app.said)
+
+
 # ---- 9: what only root can look into ----
+
+@pytest.mark.skipif(AS_ROOT, reason="root can look everywhere")
+def test_backup_all_says_which_env_it_couldnt_look_for(page, tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        (d / "compose.yaml").write_text("services: {}\n")
+    (a / ".env").write_text("PW=1\n")
+    page.stacks = [_down("a", a, a / "compose.yaml"), _down("b", b, b / "compose.yaml")]
+    got = []
+    page._backup_scan = lambda _label, scopes, left="": got.append((scopes, left))
+    page.backup_all()
+    assert got[-1][1] == ""                  # (b has none: nothing to say)
+    a.chmod(0)
+    try:
+        page.backup_all()
+    finally:
+        a.chmod(0o755)
+    scopes, left = got[-1]
+    assert str(a) in left and str(b) not in left and ".env" in left
+    assert str(a / "compose.yaml") in scopes[0][2] and str(a / ".env") not in scopes[0][2]
+
 
 @pytest.mark.skipif(AS_ROOT, reason="root can look everywhere")
 def test_a_folder_you_cant_look_into_needs_root(page, tmp_path):

@@ -6,6 +6,8 @@ import subprocess
 import time
 import types
 
+import pytest
+
 from conftest import load_bm
 
 BM = load_bm()
@@ -2216,6 +2218,8 @@ def test_root_steps_at_merge_save_and_decline(monkeypatch):
 
 def test_a_yes_for_root_is_for_one_job(monkeypatch):
     """Third review, 1: a second new root sync with the same command wasn't asked about, and was saved without its steps."""
+    if not BM.shutil.which("rsync"):
+        pytest.skip("needs rsync (the app asks for it first)")
     files, saved = {}, []
     monkeypatch.setattr(BM, "_sudo_install_file", lambda text, dest, mode: (files.__setitem__(str(dest), text), (True, ""))[1])
     monkeypatch.setattr(BM, "read_bytes_maybe_root", lambda p: files[p].encode() if p in files else None)

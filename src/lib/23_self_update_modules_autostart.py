@@ -42,7 +42,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "e6e38b43599d6d5d50abb6d05150b29cdce0f560f416b7c0471d23935b750399", "requires": [], "view": "",
+                         "sha256": "309ff9f38e2d93757fc1742f249204ac9e11b98a60e3a76378a7d32e03ab8435", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -57,7 +57,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "d9e8525771d4f25d3f95e18e0aa50ab97dbe6db7efaa4ea0a6ab674312553b6d", "requires": [],
+                  "sha256": "914ee5fbfab6bf5b2a7cbc556ec9d00129c927b3da0cc9afd1a440878601db21", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -75,12 +75,12 @@ MODULE_INDEX: dict[str, dict] = {
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
     "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
-                       "sha256": "f65c2baf574799728d4cb51569687a809f5c99c3a3eacc48a9bb58d1e45684a5", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "sha256": "396f7849e0a3bc4048347b4c6e6665aeffbb3da199ed317e357bd02989add621", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
     "disktools": {"title": "Disk tools", "file": "disktools.py",
-                  "sha256": "5ba40df0ddaf58a2bd3a1e4fb50f60752166914ee8a2513f2c789de33f9ffc14", "requires": [],
+                  "sha256": "3e251a58698f11a8f265281bf1662938199c06c4d6d6de6901e76dc35009a7f0", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["disktools"],
                   "about": "Partitioning (guided layouts, partition tables, adding and deleting partitions), Wipe and "
                            "NUKE (zero a whole drive). Format, the terminal partition editor and the bootable USB stay "
@@ -103,7 +103,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 8, "docker": 1, "podman": 1, "vmlab": 3, "wireguard": 5, "firewall": 1, "sharing": 3, "backrestimport": 6, "disktools": 3, "remotehealth": 1, "uptime": 1}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 9, "docker": 1, "podman": 1, "vmlab": 3, "wireguard": 6, "firewall": 1, "sharing": 3, "backrestimport": 7, "disktools": 4, "remotehealth": 1, "uptime": 1}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 

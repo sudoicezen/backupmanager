@@ -1,26 +1,26 @@
 {
  "format": 1,
- "core": "2026.12.15.2",
+ "core": "2026.12.15.3",
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
    "version": 7,
    "sha256": "396f7849e0a3bc4048347b4c6e6665aeffbb3da199ed317e357bd02989add621",
-   "core_min": "2026.12.15.2",
+   "core_min": "2026.12.15.3",
    "notes": "Hidden folders in a plan's paths and excludes keep their dot; a plan inside nested mounts maps to the right (innermost) folder — it backed up the outer mount's empty mountpoint folder before; a plan path of / works. A plan's rclone config root keeps (/root/…) is read for the check through sudo — never an empty one. Picks the right Backrest container (a running one, the closest mount). A repository with no env, or a plan with one path as text, no longer crashes. Uses the app's own number reader instead of a copy of it (a copy with the same name replaced the app's for everything while the add-on was on). A conversion to a normal job that's cut off half-way is said by the Setup Doctor: the plan's timer was off and nothing backed its folders up."
   },
   "container_common.py": {
    "id": "container_common",
    "version": 9,
    "sha256": "309ff9f38e2d93757fc1742f249204ac9e11b98a60e3a76378a7d32e03ab8435",
-   "core_min": "2026.12.15.2",
+   "core_min": "2026.12.15.3",
    "notes": "Review fixes: a stack's folder and files from labels count only inside that folder (an image's own labels could name any file for Delete); files to be deleted are listed; a converted container keeps $ in its command (compose filled it from this computer); a move of a stack with nothing running says it wasn't checked running; the undo skips files whose folder now leads elsewhere; folder names quoted in shell lines. Plus version 4's fixes. The undo puts back the stack folder's own owner too. A stack that isn't running isn't moved to Podman (start it under Docker first). The Podman page uses podman-compose when it's there. A volume restore reads the whole tarball before emptying anything. Save images: a quote in the folder name is safe. The Podman page works with podman-compose (it has no --project-directory: run from the stack's folder); a stack's compose files are kept as full paths; a move whose steps failed is put back at once. Deleting a stack's folder never goes into a disk or share mounted inside it."
   },
   "disktools.py": {
    "id": "disktools",
    "version": 4,
    "sha256": "3e251a58698f11a8f265281bf1662938199c06c4d6d6de6901e76dc35009a7f0",
-   "core_min": "2026.12.15.2",
+   "core_min": "2026.12.15.3",
    "notes": "Every step that writes to a drive checks first that it's still the same drive (now built into the step itself, so no tool can miss it); Add a Partition formats only the one partition it made. Delete Partition takes the partition's number from the kernel, not from its name (multipath and fake-RAID disks)."
   },
   "docker.py": {
@@ -76,7 +76,7 @@
    "id": "wireguard",
    "version": 6,
    "sha256": "914ee5fbfab6bf5b2a7cbc556ec9d00129c927b3da0cc9afd1a440878601db21",
-   "core_min": "2026.12.15.2",
+   "core_min": "2026.12.15.3",
    "notes": "Two device names that come out the same as a file name (\"My Phone\" / \"My-Phone\") are refused — the second overwrote the first one's config and key. Every device gets its own config file, never another's (deploy to hosts too). A re-deploy keeps the host's working tunnel until the new one is in place. The key copied to a host is removed even when installing fails. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed); every older key of that host goes once the new one works. A re-deploy keeps the host's tunnel address (the old key keeps it until the new one is confirmed; when the connection is lost, the host is asked which key it uses, never guessed); every older key of that host goes once the new one works. Setting a host up again through its own tunnel no longer cuts it off: what was installed is still there to be asked for after the connection is lost."
   }
  }

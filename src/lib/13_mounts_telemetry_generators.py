@@ -8,6 +8,25 @@ def _decode_proc_mount_path(raw_path: str) -> str:
     )
 
 
+def decode_findmnt(text: str) -> str:
+    """A name as `findmnt -r` writes it: a space is \\x20 and é its two bytes, \\xc3\\xa9 — put back as bytes first, then
+    read as text (each \\xNN as a letter of its own made "DonnÃ©es" of "Données")."""
+    raw = re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]), text.encode("utf-8", "surrogateescape"))
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def shown_path(path: str) -> str:
+    """A path for the screen: a byte that isn't text shows as ? (the terminal can't print it)."""
+    return path.encode("utf-8", "replace").decode("utf-8")
+
+
+def btrfs_mount_points() -> list[tuple[str, str]]:
+    """(where, device) of every Btrfs mount, names put back as they are."""
+    rc, out = _run_quiet(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET,SOURCE"], timeout=15)
+    rows = [(ln.split() + [""])[:2] for ln in out.splitlines() if ln.strip()] if rc == 0 else []
+    return [(decode_findmnt(mp), decode_findmnt(src)) for mp, src in rows]
+
+
 def _proc_mounts() -> list[tuple[str, str, str]]:
     """(source, mount point, type) of everything mounted now — read from /proc, so a stale network mount
     can't hang us the way os.path.ismount() can."""
@@ -103,7 +122,31 @@ def check_mount_point_health(mount_point: str) -> tuple[str, str]:
         return "stale", f"OS error ({os.strerror(e.errno)})"
 
 
+SYSTEMD_STATE_WORDS = ("active", "inactive", "failed", "activating", "deactivating", "reloading", "refreshing",
+                       "maintenance", "unknown")
+
+
+def active_conflicting_system_units(state: dict) -> list[str]:
+    """Running system units that mount the same folder as a mount of yours. (Only those: any other rclone mount set up by
+    hand was called "conflicting" too, and switched off or advised against.)"""
+    out: list[str] = []
+    folders = [m["mount_point"].rstrip("/") for m in state.get("mounts", [])
+               if m.get("scope", "user") == "user" and m["mount_point"].rstrip("/")]
+    for unit_file in sorted(SYSTEMD_SYSTEM_DIR.glob("*.service")) if folders and SYSTEMD_SYSTEM_DIR.exists() else []:
+        try:
+            content = unit_file.read_text(errors="replace")
+        except OSError:
+            continue
+        if "rclone" in content and "mount" in content and any(
+                re.search(r"(?<![\w./-])" + re.escape(f) + r"/?(?![\w./-])", content) for f in folders):
+            if run_systemctl_system_status(unit_file.name) in ("active", "activating", "restarting"):
+                out.append(unit_file.name)
+    return out
+
+
 def scan_stale_and_conflicting_mounts(state: dict) -> dict:
+    """What's wrong with the rclone mounts. An issue's "auto" says whether the start-up fix may clear it by itself: never a
+    system service's mount (it isn't ours, and nothing would mount it again), nor one whose service can't be asked or started."""
     active_fuse = get_fuse_rclone_mounts()
     fuse_by_target: dict[str, list[dict]] = {}
     for item in active_fuse:
@@ -113,19 +156,21 @@ def scan_stale_and_conflicting_mounts(state: dict) -> dict:
     issues: list[dict] = []
     seen_targets: set[str] = set()
 
+    units: list[tuple[str, str, str, str]] = []
     for m in state.get("mounts", []):
         mp = m["mount_point"].rstrip("/") or "/"
-        seen_targets.add(mp)
         svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
         scope = m.get("scope", "user")
+        unit_state = run_systemctl_user("is-active", svc)[1] if scope == "user" else run_systemctl_system_status(svc)
+        units.append((mp, svc, scope, unit_state.split("\n")[0].strip()))
+    running = {mp for mp, _svc, _scope, st in units if st == "active"}     # (two entries for one folder: one of them runs it)
+
+    for mp, svc, scope, unit_state in units:
+        seen_targets.add(mp)
         health, detail = check_mount_point_health(mp)
         mounted_entries = fuse_by_target.get(mp, [])
-
-        if scope == "user":
-            ok, unit_state = run_systemctl_user("is-active", svc)
-        else:
-            unit_state = run_systemctl_system_status(svc)
-            ok = unit_state == "active"
+        # (no state at all — "Failed to connect to bus", as after `sudo -u` — isn't a failed service: the mount may be fine)
+        auto = scope == "user" and unit_state in SYSTEMD_STATE_WORDS
 
         if health == "stale":
             issues.append({
@@ -135,6 +180,7 @@ def scan_stale_and_conflicting_mounts(state: dict) -> dict:
                 "category": "Stale FUSE Endpoint",
                 "detail": detail,
                 "restart_user_unit": scope == "user",
+                "auto": auto,
             })
         elif len(mounted_entries) > 1:
             issues.append({
@@ -144,8 +190,9 @@ def scan_stale_and_conflicting_mounts(state: dict) -> dict:
                 "category": "Duplicate Stacked Mount",
                 "detail": f"{len(mounted_entries)} stacked rclone mounts on same path",
                 "restart_user_unit": scope == "user",
+                "auto": auto,
             })
-        elif len(mounted_entries) == 1 and not ok:
+        elif len(mounted_entries) == 1 and unit_state in ("inactive", "failed") and mp not in running:
             issues.append({
                 "mount_point": mp,
                 "service": svc,
@@ -153,6 +200,7 @@ def scan_stale_and_conflicting_mounts(state: dict) -> dict:
                 "category": "Blocking Mount (Service Failed)",
                 "detail": f"Already mounted ({mounted_entries[0]['source']}) while {svc} is '{unit_state}'",
                 "restart_user_unit": scope == "user",
+                "auto": auto,
             })
 
     for mp, entries in fuse_by_target.items():
@@ -169,26 +217,10 @@ def scan_stale_and_conflicting_mounts(state: dict) -> dict:
                 "restart_user_unit": False,
             })
 
-    conflicting_system_units: list[str] = []
-    if SYSTEMD_SYSTEM_DIR.exists():
-        for unit_file in sorted(SYSTEMD_SYSTEM_DIR.glob("*.service")):
-            try:
-                content = unit_file.read_text(errors="replace")
-            except Exception:
-                continue
-            # (only one that mounts the same folder as a mount of yours: any other was called "conflicting" too, and the window's
-            # button switched it off)
-            if "rclone" in content and "mount" in content and any(
-                    re.search(r"(?<![\w./-])" + re.escape(m["mount_point"].rstrip("/")) + r"/?(?![\w./-])", content)
-                    for m in state.get("mounts", []) if m.get("scope", "user") == "user" and m["mount_point"].rstrip("/")):
-                status = run_systemctl_system_status(unit_file.name)
-                if status in ("active", "activating", "restarting"):
-                    conflicting_system_units.append(unit_file.name)
-
     return {
         "active_fuse": active_fuse,
         "issues": issues,
-        "conflicting_system_units": conflicting_system_units,
+        "conflicting_system_units": active_conflicting_system_units(state),
     }
 
 
@@ -213,18 +245,7 @@ def diagnose_mount_crash_history(state: dict) -> dict:
     causes: list[dict] = []
     evidence_lines: list[str] = []
 
-    sys_units = []
-    if SYSTEMD_SYSTEM_DIR.exists():
-        for uf in sorted(SYSTEMD_SYSTEM_DIR.glob("*.service")):
-            try:
-                txt = uf.read_text(errors="replace")
-                if "rclone" in txt and "mount" in txt:
-                    st = run_systemctl_system_status(uf.name)
-                    sys_units.append((uf.name, st))
-            except Exception:
-                continue
-
-    active_sys = [u for u, st in sys_units if st in ("active", "activating", "restarting")]
+    active_sys = active_conflicting_system_units(state)
     if active_sys:
         causes.append({
             "title": "Duplicate System-Level vs. User-Level Mount Units",
@@ -871,6 +892,12 @@ def scan_existing_services(state: dict) -> dict:
     existing_by_name = {m["name"]: m for m in state.get("mounts", [])}
     new_mounts_added = 0
     for fm in found_mounts:
+        # (your own service of that name — in the list, or just found — stays: the system one you took it over from, its file still
+        # there, replaced it at every start, and the healthy mount was then "blocking" and taken down)
+        mine = existing_by_name.get(fm["name"])
+        if fm.get("scope") == "system" and mine and mine.get("scope", "user") == "user" and \
+                not str(mine.get("unit_path") or "").startswith(f"{SYSTEMD_SYSTEM_DIR}/"):
+            continue
         if fm["name"] in existing_by_name:
             existing_by_name[fm["name"]] = {**existing_by_name[fm["name"]], **fm}
         else:

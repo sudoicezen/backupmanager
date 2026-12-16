@@ -615,7 +615,7 @@ for (( i = 0; i < N_REPOS; i++ )); do
         log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
         NOTES+=$'\n'"⚠️ $TARGET_NAME: old {kind_word} weren't removed (retention failed) - it keeps growing until that's fixed"
     fi
-    [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
+    [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -s "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     OK_REPOS+=("$TARGET_NAME")
 done

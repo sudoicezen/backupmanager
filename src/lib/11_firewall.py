@@ -512,7 +512,8 @@ def run_systemctl_system_status(unit: str) -> str:
         res = subprocess.run(
             ["systemctl", "is-active", unit], capture_output=True, text=True
         )
-        return res.stdout.strip() or "inactive"
+        # (no answer, only an error — the system's manager can't be reached: not known, never "inactive")
+        return res.stdout.strip() or ("unknown" if (res.stderr or "").strip() else "inactive")
     except Exception:
         return "unknown"
 

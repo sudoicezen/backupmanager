@@ -51,6 +51,19 @@ def fb_engines(dest_kind: str, ssh_has_borg: bool = True, more: set | None = Non
     return out
 
 
+def ssh_repo_address(engine: str, user: str, host: str, port: object, path: str) -> str:
+    """A folder on an SSH server as restic or Borg wants it. port: '' = not named (your ssh settings decide). A path without
+    a leading / (or with ~/) is in the user's home there."""
+    path = path.strip()
+    path = path[1:].lstrip("/") if path == "~" or path.startswith("~/") else path
+    absolute, rel = path.startswith("/"), path.strip("/")
+    rel = rel or ("" if absolute else ".")
+    if engine == "restic":   # (restic's own SFTP: uses your ssh settings and keys)
+        root = "/" if absolute else ""
+        return f"sftp://{user}@{host}:{port}/{root}{rel}" if port else f"sftp:{user}@{host}:{root}{rel}"
+    return f"ssh://{user}@{host}{f':{port}' if port else ''}{'/' if absolute else '/./'}{rel}"
+
+
 def fb_repo(engine: str, dest: dict, host: str, name: str = "my-files") -> str:
     """Where this job's backup goes, as the job wants it: a folder of its own (<host>-<engine>, plus the job's name
     when it isn't the first one) inside the place picked — two jobs never share one (each would refuse the other's
@@ -63,13 +76,10 @@ def fb_repo(engine: str, dest: dict, host: str, name: str = "my-files") -> str:
         raw = dest.get("path") or "backups"
         absolute = raw.startswith("/")
         path = raw.strip("/") or "backups"
-        if engine == "restic":   # (restic's own SFTP: uses your ssh settings and keys)
-            port = str(dest.get("port") or "22")
-            if port == "22":
-                return f"sftp:{dest['user']}@{dest['host']}:{'/' if absolute else ''}{path}/{sub}"
-            return f"sftp://{dest['user']}@{dest['host']}:{port}/{'/' if absolute else ''}{path}/{sub}"
-        if engine == "borg":
-            return f"ssh://{dest['user']}@{dest['host']}:{dest.get('port') or 22}{'/' if absolute else '/./'}{path}/{sub}"
+        port = str(dest.get("port") or "22")
+        if engine in ("restic", "borg"):
+            return ssh_repo_address(engine, dest["user"], dest["host"], "" if engine == "restic" and port == "22" else port,
+                                    f"{'/' if absolute else ''}{path}/{sub}")
         return f"{dest['remote']}:{'/' if absolute else ''}{path}/{sub}"   # (kopia / tar: an rclone SFTP remote)
     loc = f"{dest['remote']}:{remote_child(dest.get('path') or 'backups', sub)}"
     return f"rclone:{loc}" if engine == "restic" else loc

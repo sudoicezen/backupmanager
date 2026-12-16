@@ -58,9 +58,7 @@
                 def ssh(host=host, user=user, port=h.get("port")) -> None:
                     def go(v: dict | None) -> None:
                         if v and v.get("path", "").strip():
-                            p = v["path"].strip()
-                            hp = f"{host}:{port}" if port and str(port) != "22" and kind == "borg" else host
-                            done(f"sftp:{user}@{host}:{p}" if kind == "restic" else f"ssh://{user}@{hp}{p}", None)
+                            done(ssh_repo_address(kind, user, host, port if str(port or "22") != "22" else "", v["path"]), None)
                     self.push_screen(FormModal(f"🖥 {user}@{host}", [
                         {"kind": "note", "value": "The folder on that server (it's made on the first backup). "
                                                   "Key login only — set it up on the SSH page first."},
@@ -94,7 +92,8 @@
         folder for this job is made inside it, so a repository never lands among other files."""
         p = Path(path)
         try:
-            is_repo = (p / "config").is_file() and (p / "data").is_dir()
+            is_repo = any((p / f).is_file() for f in ("kopia.repository.f", "kopia.repository")) if sub.startswith("kopia-") \
+                else (p / "config").is_file() and (p / "data").is_dir()
             empty = p.is_dir() and not any(p.iterdir())
         except OSError:
             is_repo = empty = False
@@ -141,8 +140,7 @@
 
         def handle(chosen: list[tuple[str, bool]] | None) -> None:
             if chosen:
-                self.set_status(f"⏳ Making {len(chosen)} .sync marker(s)…")
-                self._reestablish_worker(chosen)
+                self._reestablish_chosen(chosen)
             elif after_save:
                 self.set_status("⚠️ Not done — the job won't run until its .sync markers are there "
                                 "(Enter on the job › 🧷 .sync Markers).")

@@ -92,9 +92,13 @@
             self._result("🧭 Breadcrumbs", True, "Every source and local destination is where its jobs expect it "
                          "(or hasn't been given a breadcrumb yet).")
             return
-        items, lost = [], []
+        items, lost, other = [], [], []
         for c in probs:
             title = job_title(c["kind"], c["job"])
+            if c["why"] == CRUMB_OTHER and c["path"] not in other:
+                other.append(c["path"])
+                items.append((f"🔁 {c['path']}: the drive or folder there now is a new one, on purpose…",
+                              lambda c=c: self._crumb_other_drive(c["path"])))
             cands = [f for f in found.get(c["id"], []) if os.path.normpath(f["path"]) != os.path.normpath(c["path"])]
             if not cands:
                 lost.append(f"• {title}: {c['role']} {c['path']} — {c['why']}; not found on any mounted disk")
@@ -110,6 +114,31 @@
                           lambda: self._show_text("🧭 Not found", "\n".join(lost))))
         items.append(("Close", lambda: None))
         self._menu_fns("🧭 Breadcrumbs: pick one to point its jobs at the new place", items)
+
+    def _crumb_other_drive(self, path: str) -> None:
+        def go() -> None:
+            notes = []
+            for kind, job, was in crumb_accept(self.state, path):
+                if kind == "sync":      # (its script doesn't check the note: only the Doctor does)
+                    ensure_job_crumbs(kind, job)
+                    ok, msg = True, ""
+                else:
+                    ok, msg = self._regenerate_job(kind, job)
+                if not ok:      # (its script still knows the old one: the Doctor goes on saying so)
+                    job["crumbs"] = was
+                notes.append(("✅ " if ok else "❌ ") + job_title(kind, job) + ("" if ok else f": {msg} — open its ✏️ Edit and save it once"))
+            save_state(self.state)
+            log_activity("Breadcrumbs", f"{path}: another drive or folder, on purpose", "\n".join(notes))
+            self.refresh_all()
+            self._result("🧭 New drive", bool(notes) and not any(n.startswith("❌") for n in notes),
+                         f"These jobs now use what's at {path}:\n\n" + "\n".join(notes) if notes else
+                         f"Nothing was changed: there's no breadcrumb at {path} any more. Scan again.")
+            self._doctor_run()
+        self._confirm(f"Use what's at {path} from now on?",
+                      "Its breadcrumb belongs to another drive or folder than the one your jobs know, so they skip it. Say yes "
+                      "only if you changed it on purpose (a new drive, say). If the wrong drive is plugged in, plug in the right one "
+                      "instead: nothing needs changing then.\n\nA folder that's backed up or synced also needs its new .sync marker "
+                      "(Enter on the job › 🧷 .sync Markers).", "Use It", go, variant="warning")
 
     def _crumb_move(self, old: str, new: str) -> None:
         def go() -> None:

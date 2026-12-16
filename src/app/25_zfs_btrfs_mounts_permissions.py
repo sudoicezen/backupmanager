@@ -221,19 +221,22 @@
     def _disk_btrfs_add(self, d: dict) -> None:
         if not self.require_dep_ids(["btrfs", "sudo"], "Add to Btrfs"):
             return
-        mounts = sorted({l.split()[0] for l in _quiet_out(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET"]).splitlines()
-                         if l.strip()})
+        mounts = sorted({mp for mp, _src in btrfs_mount_points()})
         if not mounts:
             self._show_text("No Btrfs filesystem mounted", "Mount the Btrfs filesystem you want to grow first.")
             return
         extra = [{"kind": "select", "id": "mnt", "label": "Add it to the filesystem mounted at:",
-                  "options": [(m, m) for m in mounts], "value": mounts[0]},
+                  "options": [(shown_path(m), m) for m in mounts], "value": mounts[0]},
                  {"kind": "select", "id": "after", "label": "Then:", "value": "balance", "options": [
                      ("Spread the existing data over all devices (balance — runs in the background)", "balance"),
                      ("Turn it into RAID1 — two copies of everything (needs 2+ devices; takes a while)", "raid1"),
                      ("Nothing — new data uses the space as it comes", "none")]}]
 
         def go(v: dict) -> None:
+            if v["mnt"] not in {mp for mp, _src in btrfs_mount_points()}:     # (asked again: the next step erases the disk)
+                self._result("🌳 Add to a Btrfs filesystem", False, f"{shown_path(v['mnt'])} isn't mounted any more, so nothing was erased "
+                             "or added. Mount it, then try again.")
+                return
             if not self._prime_sudo():
                 return
             steps = [*wipe_all_steps(d), ["sudo", "btrfs", "device", "add", "-f", d["path"], v["mnt"]]]

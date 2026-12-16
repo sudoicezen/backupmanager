@@ -202,10 +202,20 @@ zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{RE
             'fail "$SRC leads somewhere else now than when this replication was saved - not sent. If you moved it, save the '
             'replication again"\n')
         body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
+# (a disk mounted at its own folder, /mnt/data: the folder beside it is on another disk, and Btrfs can't put a snapshot
+# there - its snapshots go in a folder inside it instead)
+fs_of() {{ findmnt -nvo UUID -T "$1" 2>/dev/null | tail -n 1; }}
+FS=$(fs_of "$SRC")
+if [ -n "$FS" ] && [ "$FS" != "$(fs_of "$(dirname "$SRC")")" ]; then
+    SNAPDIR="$SRC/.{REP_PREFIX}"
+    echo "(the snapshots are kept in $SNAPDIR - leave it out of other backups of $SRC)"
+fi
+# (its own ending: two jobs, or two computers, sending to one folder in the same second took each other's name there)
+NOW="$NOW-$(printf '%s' "$(uname -n) "{q(job['name'])} | md5sum | cut -c1-4)"
 {ROOT_DIR_GUARD_BASH}
 # root's own folder, worked in by name only (./…): nothing in a folder your user owns can aim its deletes elsewhere
 bm_enter_root_dir "$SNAPDIR" 700 || fail "can't use $SNAPDIR safely"
-{same_place}KIDS=$(btrfs subvolume list -o "$SRC" 2>/dev/null | sed 's/^.* path //' | head -n 20 | paste -sd ' ')
+{same_place}KIDS=$(btrfs subvolume list -o "$SRC" 2>/dev/null | sed 's/^.* path //' | grep -vE '(^|/)\\.{REP_PREFIX}/{REP_PREFIX}-' | head -n 20 | paste -sd ' ')
 [ -n "$KIDS" ] && echo "NOT in this replication (subvolumes inside $SRC arrive as empty folders, each needs its own): $KIDS"
 btrfs subvolume snapshot -r "$SRC" "./$NOW" >/dev/null || fail "couldn't snapshot $SRC"
 sync
@@ -218,13 +228,20 @@ QDST="'$RDST'"   # (a target can't contain quotes or spaces: the form refuses th
 # (this job's own list: another replication of the same subvolume shares this folder — its sends aren't ours)
 OKLIST={q('./.sent-ok-' + job['name'])}
 [ ! -f "$OKLIST" ] && [ -f ./.sent-ok ] && cp ./.sent-ok "$OKLIST"   # (from before lists were per job)
+# what this job sent and is still there, oldest first. Only these are ever deleted there: the folder may hold another
+# job's copies, or another computer's, under the same kind of name. (A job from before this list: what it sent lately)
+THERELIST={q('./.sent-there-' + job['name'])}; SENDING={q('./.sending-' + job['name'])}
+if [ ! -f "$THERELIST" ]; then {{ [ -f "$OKLIST" ] && cat "$OKLIST"; }} > "$THERELIST"; fi
 cleanup_failed() {{
     "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
     btrfs subvolume delete "./$NOW" >/dev/null 2>&1
 }}
 THERE=$("${{R[@]}}" "ls -1 $QDST" 2>/dev/null | grep "^{REP_PREFIX}-")
-PREV=$(ls -1 . | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\\n' "$THERE") |
-       {{ if [ -f "$OKLIST" ]; then grep -Fxf "$OKLIST"; else cat; fi; }} | tail -1)
+HERE=$(ls -1 . | grep "^{REP_PREFIX}-" | sort | grep -vxF "$NOW")
+# (the last one sent — the list's order, not the date in the name: the clock may have been ahead for a while)
+PREV=$({{ if [ -f "$OKLIST" ]; then cat "$OKLIST"; else printf '%s\\n' "$HERE"; fi; }} | grep -Fxf <(printf '%s\\n' "$HERE") |
+       grep -Fxf <(printf '%s\\n' "$THERE") | tail -1)
+echo "$NOW" >> "$SENDING"   # (cut off half-way: the half copy there is known as ours, and a later run removes it)
 if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
     if ! btrfs send -q -p "./$PREV" "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR"; then
@@ -239,21 +256,38 @@ else
     echo "full copy of $NOW"
     btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR" || {{ cleanup_failed; fail "send/receive failed$(rx_why)"; }}
 fi
+echo "$NOW" >> "$THERELIST"
 echo "$NOW" >> "$OKLIST"
+# the snapshots here, in the order they were made. One dated later than this run's comes from days the clock was ahead:
+# it's older all the same (by name alone, every new one was "the oldest", and deleted right after it was sent)
+by_age() {{ ls -1 . | grep "^{REP_PREFIX}-" | LC_ALL=C sort | LC_ALL=C awk -v now="$NOW" '($0 "") > (now "") {{print; next}} {{a[++n] = $0}} END {{for (i = 1; i <= n; i++) print a[i]}}'; }}
 # keep the newest $KEEP — and every replication's newest sent one (the base of its next run)
 # (and the shared list from before lists were per job — another replication may not have run since — for 30 days
 # after it was last written; then it goes, so it can't keep a snapshot forever)
 [ -f ./.sent-ok ] && [ -z "$(find ./.sent-ok -mtime -30 2>/dev/null)" ] && rm -f ./.sent-ok
 NEEDED=$(for f in ./.sent-ok ./.sent-ok-*; do [ -f "$f" ] && tail -n 1 "$f"; done)
-ls -1 . | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | grep -vxF -f <(printf '%s\\n' "$NEEDED") | \\
+by_age | head -n -"$KEEP" | grep -vxF -f <(printf '%s\\n' "$NEEDED") | \\
     while read -r s; do [ -L "./$s" ] || btrfs subvolume delete -c "./$s" >/dev/null; done
 # forget the ones pruned here
 if ls -1 . | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
     grep -Fxf "$OKLIST.new" "$OKLIST" > "$OKLIST.tmp"; mv -f "$OKLIST.tmp" "$OKLIST"
 fi
 rm -f "$OKLIST.new"
-"${{R[@]}}" "ls -1 $QDST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
-    while read -r s; do {rs}btrfs subvolume delete $QDST/\\$s >/dev/null; done" || {{ echo "(couldn't prune on {job['host']})"; bm_outbox "⚠️ Replication {job['name']}: old snapshots stay on {job['host']}" 15105570 "The new snapshot arrived, but old ones there couldn't be removed. They keep using space until that's fixed - see the replication log." || true; }}
+# there: the newest $KEEP of what this job sent stay; older ones go, and what a cut-off run left half-sent
+THERE=$("${{R[@]}}" "ls -1 $QDST" 2>/dev/null | grep "^{REP_PREFIX}-"); PRUNED=1
+OLD=$({{ grep -Fxf <(printf '%s\\n' "$THERE") "$THERELIST" | head -n -"$KEEP"
+         grep -vxFf "$THERELIST" "$SENDING" | grep -Fxf <(printf '%s\\n' "$THERE"); }} |
+      grep -vxF "$NOW" | grep -xE '[A-Za-z0-9-]+' | head -n 200 | paste -sd ' ')
+[ -n "$THERE" ] || PRUNED=""      # (no answer)
+if [ -n "$OLD" ]; then
+    GONE=$("${{R[@]}}" "for s in $OLD; do {rs}btrfs subvolume delete $QDST/\\$s >/dev/null && echo \\$s; done" | grep "^{REP_PREFIX}-")
+    [ "$(wc -w <<< "$GONE")" -eq "$(wc -w <<< "$OLD")" ] || PRUNED=""
+    if [ -n "$GONE" ]; then
+        for f in "$THERELIST" "$SENDING"; do grep -vxFf <(printf '%s\\n' "$GONE") "$f" > "$f.tmp"; mv -f "$f.tmp" "$f"; done
+    fi
+fi
+[ -n "$THERE" ] && {{ grep -vxFf "$THERELIST" "$SENDING" | grep -Fxf <(printf '%s\\n' "$THERE") > "$SENDING.tmp"; mv -f "$SENDING.tmp" "$SENDING"; }}
+[ -n "$PRUNED" ] || {{ echo "(couldn't prune on {job['host']})"; bm_outbox "⚠️ Replication {job['name']}: old snapshots stay on {job['host']}" 15105570 "The new snapshot arrived, but old ones there couldn't be removed. They keep using space until that's fixed - see the replication log." || true; }}
 """
     # (a success says so too: the repeat rule starts over — a later failure is reported, not taken for "still
     # failing" or dropped — and a check-in service hears it worked)
@@ -366,7 +400,9 @@ REP_SHELL_SPECIAL = re.compile(r"[\s;&|<>()*?\[\]{}!#'\"`$\\]")
 
 
 def rep_name_chars_problem(v: str) -> str | None:
-    if not v or REP_SHELL_SPECIAL.search(v):
+    if not v:
+        return "is empty"
+    if REP_SHELL_SPECIAL.search(v):
         return "can't have spaces, quotes or any of ; & | < > ( ) * ? [ ] { } ! # $ ` \\"
     if v.startswith(("-", "~")):
         return "can't start with - or ~"
@@ -431,7 +467,9 @@ def install_replication(job: dict) -> tuple[bool, str]:
     return True, f"Installed — runs only when you start it ({base}.service)."
 
 
-def remove_replication(job: dict) -> None:
+def remove_replication(job: dict, renamed_to: str = "") -> None:
+    """Take its timer, script and notes away. renamed_to: it goes on under that name, and its lists of what it sent too
+    (without them, what is there already would never be thinned)."""
     base = rep_unit_base(job)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     if job.get("fs") == "zfs" and not rep_names_problem(job):
@@ -442,9 +480,12 @@ def remove_replication(job: dict) -> None:
                         f"while read -r s; do zfs release {tag} \"$s\" 2>/dev/null; done"], capture_output=True)
     if job.get("fs") == "btrfs" and not rep_names_problem(job):   # (its own list of what it sent)
         src = job["source"].rstrip("/")
-        snapdir = os.path.join(os.path.dirname(src), f".{REP_PREFIX}-{os.path.basename(src)}")
-        subprocess.run(["sudo", "-n", "rm", "-f", "--", os.path.join(snapdir, f".sent-ok-{job['name']}")],
-                       capture_output=True)
+        for snapdir in (os.path.join(os.path.dirname(src), f".{REP_PREFIX}-{os.path.basename(src)}"),
+                        os.path.join(src, f".{REP_PREFIX}")):      # (inside it: a disk mounted at its own folder)
+            for lst in (".sent-ok-", ".sent-there-", ".sending-"):
+                f = os.path.join(snapdir, lst + job["name"])
+                subprocess.run(["sudo", "-n", "mv", "-f", "--", f, os.path.join(snapdir, lst + renamed_to)] if renamed_to
+                               else ["sudo", "-n", "rm", "-f", "--", f], capture_output=True)
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
                     f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh"),
                     *map(str, rep_root_files(job))], capture_output=True)

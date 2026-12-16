@@ -157,7 +157,7 @@ def _measure_env(r: dict) -> dict:
     env = {**os.environ, **read_env_file(r.get("env_file") or ""), "RCLONE_ASK_PASSWORD": "false"}
     if not env.get("RCLONE_CONFIG_PASS"):
         with contextlib.suppress(OSError):
-            pw = RCLONE_PASS_FILE.read_text().strip()
+            pw = RCLONE_PASS_FILE.read_text().rstrip("\r\n")
             if pw:
                 env["RCLONE_CONFIG_PASS"] = pw
     return env

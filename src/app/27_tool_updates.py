@@ -251,7 +251,7 @@
             new = v["new"].strip()
             carry = how == "rename" and v.get("carry", False)
             if carry and any(j for j in self.state.get("backrest_jobs", []) if _remote_ref_re(name).search(
-                    json.dumps(j))) and not self._prime_sudo():
+                    json.dumps(j, ensure_ascii=False))) and not self._prime_sudo():
                 self.set_status("Rename cancelled — the Backrest plans that use this remote need your sudo password.")
                 return
             cok, out = rclone_conf_rename(str(rclone_config_path()), name, new, copy=how == "copy")
@@ -565,7 +565,7 @@
     def _maybe_auto_check_tools(self) -> None:
         if not self.state.get("tool_update_check", True):
             return
-        if time.time() - float(self.state.get("last_tool_check") or 0) < TOOL_CHECK_INTERVAL:
+        if 0 <= time.time() - float(self.state.get("last_tool_check") or 0) < TOOL_CHECK_INTERVAL:   # (a time still to come: the clock was wrong)
             return
         self._tool_check_worker(False)
 

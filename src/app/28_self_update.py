@@ -73,7 +73,7 @@
     def _maybe_auto_check_updates(self) -> None:
         if not self.state.get("update_check", True):
             return
-        if time.time() - float(self.state.get("last_update_check") or 0) < UPDATE_CHECK_INTERVAL:
+        if 0 <= time.time() - float(self.state.get("last_update_check") or 0) < UPDATE_CHECK_INTERVAL:   # (a time still to come: the clock was wrong)
             return
         self._update_check_worker(False)
 
@@ -230,7 +230,7 @@
             self._confirm(f"Install backupmanager {info['latest']}?",
                           f"Downloads backupmanager.py {info['latest']} from GitHub and replaces "
                           f"[bold]{running_script_path()}[/bold]. Your current version is kept as "
-                          f"{running_script_path().name}.bak-{APP_VERSION}, and your settings and jobs are untouched."
+                          f"{running_script_path().name}.bak-{_script_version(running_script_path()) or APP_VERSION}, and your settings and jobs are untouched."
                           + ("\n\n🔏 It's only installed if it was signed by a key you trust."
                              if release_signers(self.state) else
                              "\n\n[dim]Signatures aren't checked (no trusted key — 🔏 Signed Updates…).[/dim]")
@@ -420,7 +420,7 @@
             self.restart_after_exit = True
             self.exit()
 
-        self._confirm("Update installed", f"{msg}\nThe previous version was saved as {backup}.\n\n"
+        self._confirm("Update installed", msg + (f"\nThe previous version was saved as {backup}." if backup else "") + "\n\n"
                       "Restart backupmanager now to use it?", "Restart Now", restart, variant="success")
 
     def action_open_menu(self) -> None:

@@ -74,10 +74,7 @@
                 return
             with self.suspend():
                 ok = run_admin_steps(steps)
-                try:
-                    input("\nPress Enter to return to Backup Manager...")
-                except EOFError:
-                    pass
+                press_enter()
             post_scan = scan_dependencies(dep_ids=dep_ids)
             still_missing = [m["id"] for m in post_scan if not m["installed"]]
             self.refresh_all()

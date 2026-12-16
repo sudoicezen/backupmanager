@@ -2299,7 +2299,7 @@ def _rclone_conf_plain(data: bytes) -> str | None:
     """An encrypted rclone config's settings, read with the password stored for jobs (RCLONE_PASS_FILE) — through
     rclone's environment, never a command line; a private temporary copy. None when it can't be read."""
     try:
-        pw = RCLONE_PASS_FILE.read_text().strip()
+        pw = RCLONE_PASS_FILE.read_text().rstrip("\r\n")
     except OSError:
         return None
     if not pw or not shutil.which("rclone"):
@@ -2403,6 +2403,23 @@ def rclone_pass_bash(root: bool = False) -> str:
             f'[ -r {f} ] && [ -z "${{RCLONE_CONFIG_PASS:-}}" ] && RCLONE_CONFIG_PASS="$(cat {f})" && '
             f'export RCLONE_CONFIG_PASS   # (an encrypted rclone config: its password, stored for jobs that run '
             f'without you)')
+
+
+# (what timers and services start: nobody is there to answer a password question)
+SCREENLESS_FLAGS = ("--watch", "--status-web", "--deliver-outbox", "--health-alerts", "--restore-drill", "--notify",
+                    "--run-config-backup")
+
+
+def rclone_pass_env(args: list[str]) -> None:
+    """At start: an encrypted rclone config with its password stored is opened by every rclone (and restic) this
+    program starts — the scheduled config backups and restore drills too, not only the app."""
+    if not os.environ.get("RCLONE_CONFIG_PASS"):
+        with contextlib.suppress(OSError, ValueError):
+            pw = RCLONE_PASS_FILE.read_text().rstrip("\r\n")     # (a space at its end belongs to it, as in the scripts)
+            if pw:
+                os.environ["RCLONE_CONFIG_PASS"] = pw
+    if set(SCREENLESS_FLAGS) & set(args):
+        os.environ["RCLONE_ASK_PASSWORD"] = "false"
 
 
 def rclone_config_encrypted() -> bool:

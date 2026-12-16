@@ -152,9 +152,12 @@ def _upgrade_venv_textual(python_bin: str) -> bool:
 
 def _try_build_venv() -> bool:
     with _VenvLock():
-        if VENV_PYTHON.exists() and _bsrun([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
-                                                   capture_output=True).returncode == 0:
-            return True   # another start just built it
+        try:
+            if VENV_PYTHON.exists() and _bsrun([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+                                               capture_output=True).returncode == 0:
+                return True   # another start just built it
+        except OSError:       # (an empty python in there, or one that may not be run: made again)
+            pass
         return _build_venv()
 
 

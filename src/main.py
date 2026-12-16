@@ -166,7 +166,7 @@ if __name__ == "__main__":
         with contextlib.suppress(Exception):
             write_prom_metrics(_st)
         with contextlib.suppress(Exception):
-            anomaly_alerts(_st)
+            anomaly_alerts(_st, wait=False)
         sys.exit(_rc)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")

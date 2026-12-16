@@ -320,7 +320,9 @@ ANOMALY_HINT = ("If you didn't expect this, look before anything else happens: r
                 "made before this.")
 
 
-def anomaly_alerts(state: dict) -> int:
+def anomaly_alerts(state: dict, wait: bool = True) -> int:
+    """Tell about unusual backups, each once — counted as said when somebody got it. wait: try for a few minutes (the daily
+    check, right after waking from sleep); never at the end of a backup, which would be held up."""
     if not notify_cfg(state).get("anomaly_alerts", True):
         return 0
     try:
@@ -331,12 +333,22 @@ def anomaly_alerts(state: dict) -> int:
     for a in backup_anomalies(state):
         if a["log"] in seen:
             continue
-        seen.add(a["log"])
         if (a.get("job") or {}).get("alert") == "off":
+            seen.add(a["log"])
             continue
-        send_notifications(state, f"🧐 Unusual backup: {a['name']} on {socket.gethostname()}",
-                           "\n".join("• " + w for w in a["why"]) + "\n\n" + ANOMALY_HINT, source="Unusual-backup check")
-        n += 1
+        title, text = f"🧐 Unusual backup: {a['name']} on {socket.gethostname()}", \
+            "\n".join("• " + w for w in a["why"]) + "\n\n" + ANOMALY_HINT
+        if wait:
+            told = send_overdue(state, title, text, source="Unusual-backup check")
+            wait = told          # (nobody reached in all that time: the next ones aren't waited for again)
+        else:
+            rep: dict = {}
+            told = not send_notifications(state, title, text, source="Unusual-backup check", report=rep) or bool(rep.get("sent"))
+        if told:
+            seen.add(a["log"])
+            n += 1
+    with contextlib.suppress(OSError, ValueError):     # (a backup that ended while this waited for the network told of its own)
+        seen |= set(json.loads(ANOMALY_SEEN.read_text()))
     try:
         ANOMALY_SEEN.write_text(json.dumps(sorted(seen)[-500:]))
     except OSError:

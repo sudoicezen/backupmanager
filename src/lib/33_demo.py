@@ -480,15 +480,17 @@ def svg_give_size(path: Path) -> None:
     path.write_text(t[:at] + f' width="{w}" height="{h}"' + t[at:])
 
 
-def send_overdue(state: dict, title: str, text: str) -> None:
+def send_overdue(state: dict, title: str, text: str, source: str = "Overdue check") -> bool:
     """The daily "this didn't run" alert: the last thing that would tell you, so it waits for the network (this check
-    also runs right after waking from sleep) instead of being tried once."""
-    only = None
+    also runs right after waking from sleep) instead of being tried once. True = somebody got it (or nothing is set up)."""
+    only, got = None, 0
     for wait in (30, 60, 120, None):
-        errs = send_notifications(state, title, text, source="Overdue check", only=only)
-        only = {e.split(":", 1)[0] for e in errs} - {"desktop"}
+        rep: dict = {}
+        errs = send_notifications(state, title, text, source=source, only=only, report=rep) or []
+        got += rep.get("sent") or 0
+        only = alert_unsent(errs, lasting=True)
         if not only or wait is None:
-            return
+            return bool(got) or not errs
         time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))
 
 
@@ -619,10 +621,9 @@ def run_health_alerts() -> int:
             print(f"sync space check: {e}", file=sys.stderr)
     anomaly_alerts(state)
     with contextlib.suppress(Exception):
-        wait = sync_reminders(state)
-        if wait:
-            send_notifications(state, f"✋ A sync still waits for your answer on {host}", "Nothing is copied until you decide (Enter on it, in the app):\n" +
-                               "\n".join(f"⚠️ {x}" for x in wait), source="Sync reminder")
+        sync_reminders(state, lambda wait: send_overdue(
+            state, f"✋ A sync still waits for your answer on {host}", "Nothing is copied until you decide (Enter on it, in the app):\n" +
+            "\n".join(f"⚠️ {x}" for x in wait), source="Sync reminder"))
     # (the day it's due, or the first day after it that this computer is on: switched off on Mondays, it never came)
     if cfg.get("digest") and report_due("digest", cfg):
         text, nbad = everything_report(state)

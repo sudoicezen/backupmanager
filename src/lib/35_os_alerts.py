@@ -14,27 +14,53 @@ CHECK_JOURNAL=@@JOURNAL@@
 CHECK_UNITS=@@UNITS@@
 DISK_PCT=@@DISK@@
 CHECK_ZFS=@@ZFS@@
-IGNORE_RE="@@IGNORE@@"
+IGNORE=@@IGNORE@@
 HOST=$(uname -n)
 mkdir -p "$STATE_DIR"
 REAL_STATE="$STATE_DIR"
-if [[ "${1:-}" != "--dry-run" ]]; then
-    # (what was seen counts only once it was said: worked out on a copy, put in place when at least one service took it. A
-    # pool that broke while the internet was away was never reported)
-    STATE_DIR=$(mktemp -d "$REAL_STATE/.new-XXXXXX") || exit 1
-    trap 'rm -rf -- "$STATE_DIR"' EXIT
-    find "$REAL_STATE" -maxdepth 1 -type f -exec cp -a -- {} "$STATE_DIR"/ \; 2>/dev/null
-    find "$REAL_STATE" -maxdepth 1 -name '.new-*' -type d -mmin +120 -exec rm -rf -- {} + 2>/dev/null
-fi
-said() { find "$STATE_DIR" -maxdepth 1 -type f -exec cp -a -- {} "$REAL_STATE"/ \; ; [[ -e "$STATE_DIR/zfs.sig" ]] || rm -f "$REAL_STATE/zfs.sig"; }
-if [[ "${1:-}" == "--dry-run" ]]; then
-    # a preview works on a copy of what's been seen: it must never use up what the timer will report
-    PREVIEW=$(mktemp -d)
-    cp -a "$STATE_DIR"/. "$PREVIEW"/ 2>/dev/null
-    STATE_DIR="$PREVIEW"
-    trap 'rm -rf "$PREVIEW"' EXIT
-fi
-MSG=()
+# (what was seen counts only once it was said: worked out on a copy, put in place when at least one service took it. A
+# pool that broke while the internet was away was never reported. A preview never puts it in place.)
+# The copy is kept in memory (your session's own folder) where there is one: on a full disk - one of the things to report -
+# nothing could be written, and the check ended before it looked at anything.
+RUN="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+SPARE=""   # what was said while the disk was full, until it can be written to your settings folder again
+[[ -d "$RUN" && -O "$RUN" && -w "$RUN" ]] && SPARE="$RUN/backupmanager-os-alerts-$(cksum <<< "$REAL_STATE" | cut -d' ' -f1)" || RUN=""
+FROM="$REAL_STATE"
+[[ -n "$SPARE" && -d "$SPARE" ]] && FROM="$SPARE"
+WORK=""
+for D in "$RUN" "$REAL_STATE" "${TMPDIR:-/tmp}"; do
+    [[ -n "$D" && -d "$D" ]] || continue
+    find "$D" -maxdepth 1 -name '.new-bm-os-alerts-*' -type d -user "$UID" -mmin +120 -exec rm -rf -- {} + 2>/dev/null
+    W=$(mktemp -d "$D/.new-bm-os-alerts-XXXXXX" 2>/dev/null) || continue
+    [[ -z "$WORK" ]] || rm -rf -- "$WORK"
+    WORK="$W"
+    # (a folder can often still be made on a full disk, but the copies in it are empty: what was told is told again, and
+    # the whole log counts as new. Then the next place)
+    find "$FROM" -maxdepth 1 -type f ! -name '.*' -exec cp -a -t "$WORK" -- {} + 2>/dev/null && break
+done
+[[ -n "$WORK" ]] || { echo "No folder to work in (is every disk full?)"; exit 1; }
+trap 'rm -rf -- "$WORK"' EXIT
+export TMPDIR="$WORK"   # (bash keeps long texts in a file there)
+STATE_DIR="$WORK"
+keep_in() {   # keep_in FOLDER: what was seen, each file swapped in whole
+    local F T="$1/.tmp-$$"
+    mkdir -p -- "$1" 2>/dev/null || return 1
+    for F in "$STATE_DIR"/*; do
+        [[ -f "$F" ]] || continue
+        cmp -s -- "$F" "$1/${F##*/}" && continue
+        { cp -- "$F" "$T" && mv -f -- "$T" "$1/${F##*/}"; } 2>/dev/null || { rm -f -- "$T"; return 1; }
+    done
+    [[ -e "$STATE_DIR/zfs.sig" ]] || rm -f -- "$1/zfs.sig"
+}
+said() {
+    if keep_in "$REAL_STATE"; then [[ -z "$SPARE" ]] || rm -rf -- "$SPARE"
+    elif [[ -n "$SPARE" ]]; then keep_in "$SPARE" || rm -rf -- "$SPARE"; fi
+}
+# fit BYTES: as many lines as there's room for, then how many more there were
+fit() { cut -c1-160 | LC_ALL=C awk -v m="$1" '{ if (!n && u + length($0) + 1 <= m) { print; u += length($0) + 1 } else n++ } END { if (n) print "... and " n " more" }'; }
+# (what is broken comes first, the log last and only in the room that's left: a message holds 1800 bytes, and a dying disk's
+# log lines pushed out the pool that had just gone bad - which then counted as told)
+MSG=(); LOGN=0; LOGS=""
 
 add() { MSG+=("$1"); }
 
@@ -45,12 +71,15 @@ if [[ "$CHECK_JOURNAL" == 1 ]]; then
         journalctl --system -n 1 -q --cursor-file="$CUR" >/dev/null 2>&1
     else
         OUT=$(journalctl --system -p err..emerg -q -o short-iso --no-pager --cursor-file="$CUR" 2>/dev/null)
-        [[ -n "$IGNORE_RE" ]] && OUT=$(grep -viE "$IGNORE_RE" <<< "$OUT")
+        # (your words as they are, one a line: as a pattern, "[drm" was an error that hid every line)
+        if [[ -n "$IGNORE" ]]; then
+            LEFT=$(grep -aviF -e "$IGNORE" <<< "$OUT")
+            [[ $? -le 1 ]] && OUT="$LEFT"
+        fi
         OUT=$(grep -v '^$' <<< "$OUT")
         if [[ -n "$OUT" ]]; then
-            N=$(wc -l <<< "$OUT")
-            add "**$N new error(s) in the system log:**"
-            add "$(tail -n 12 <<< "$OUT" | cut -c1-180)"
+            LOGN=$(wc -l <<< "$OUT")
+            LOGS=$(tail -n 12 <<< "$OUT" | cut -c1-180)
         fi
     fi
 fi
@@ -63,7 +92,7 @@ if [[ "$CHECK_UNITS" == 1 ]]; then
     echo "$NOW" > "$STATE_DIR/failed-units"
     if [[ -n "$NEW" ]]; then
         add "**Service(s) failed:**"
-        add "$NEW"
+        add "$(fit 450 <<< "$NEW")"
     fi
 fi
 
@@ -72,23 +101,27 @@ if [[ "$DISK_PCT" -gt 0 ]]; then
     FULL=$(timeout 60 df --output=pcent,target -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk -v t="$DISK_PCT" \
         'NR>1 { p=$1; sub("%","",p); sub(/^ *[^ ]+ /,""); if (p+0 >= t) print $0 " is " p "% full" }')
     TODAY=$(date +%F)
+    NEW=""
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         KEY=$(echo "${line% is *}" | md5sum | cut -c1-12)
         if [[ "$(cat "$STATE_DIR/disk-$KEY" 2>/dev/null)" != "$TODAY" ]]; then   # once a day per disk
-            add "**Disk almost full:** $line"
+            NEW+="**Disk almost full:** $line"$'\n'
             echo "$TODAY" > "$STATE_DIR/disk-$KEY"
         fi
     done <<< "$FULL"
+    [[ -n "$NEW" ]] && add "$(fit 400 <<< "${NEW%$'\n'}")"
 fi
 
 if [[ "$CHECK_ZFS" == 1 ]] && command -v zpool >/dev/null 2>&1; then
     Z=$(zpool status -x 2>/dev/null)
     if [[ -n "$Z" && "$Z" != "all pools are healthy" && "$Z" != "no pools available" ]]; then
-        SIG=$(echo "$Z" | md5sum | cut -c1-12)
+        # (without how far a resilver or scrub has come: that changes all the time, and each check said it again)
+        SIG=$(awk '/^ *[a-z]+:/ { s = ($0 ~ /^ *(scan|remove|expand|checkpoint):/) } !s' <<< "$Z" | md5sum | cut -c1-12)
         if [[ "$(cat "$STATE_DIR/zfs.sig" 2>/dev/null)" != "$SIG" ]]; then
-            add "**ZFS pool problem:**"
-            add "$(head -n 12 <<< "$Z")"
+            # (first each pool with its state: the details hold only the first one)
+            POOLS=$(awk '/^ *pool:/ { p = $2 } /^ *state:/ { print p ": " $2 }' <<< "$Z")
+            MSG=("**ZFS pool problem:**" "$( { [[ $(wc -l <<< "$POOLS") -gt 1 ]] && printf '%s\n' "$POOLS"; head -n 12 <<< "$Z"; } | fit 600)" "${MSG[@]}")
             echo "$SIG" > "$STATE_DIR/zfs.sig"
         fi
     else
@@ -97,7 +130,12 @@ if [[ "$CHECK_ZFS" == 1 ]] && command -v zpool >/dev/null 2>&1; then
 fi
 
 if [[ "$1" == "--test" ]]; then
-    MSG=("This is a test message from backupmanager's OS error alerts on $HOST.")
+    MSG=("This is a test message from backupmanager's OS error alerts on $HOST."); LOGN=0
+fi
+if [[ "$LOGN" -gt 0 ]]; then
+    add "**$LOGN new error(s) in the system log:**"
+    ROOM=$(( 1790 - $(printf '%s\n' "${MSG[@]}" | wc -c) ))
+    add "$(LC_ALL=C awk -v m="$ROOM" '{ l[NR] = $0 } END { i = NR; while (i > 0 && u + length(l[i]) + 1 <= m) { u += length(l[i]) + 1; i-- } for (i++; i <= NR; i++) print l[i] }' <<< "$LOGS")"
 fi
 if [[ "$1" == "--dry-run" ]]; then
     printf '%s\n' "${MSG[@]:-Nothing to report.}"
@@ -132,7 +170,7 @@ def journal_readable() -> bool:
 
 def write_os_alerts_script(state: dict) -> Path:
     cfg = os_alerts_settings(state)
-    ignore = "|".join(p.strip() for p in cfg["ignore"].split(",") if p.strip())
+    ignore = "\n".join(p.strip() for p in str(cfg["ignore"] or "").split(",") if p.strip())
     script = (OS_ALERTS_TEMPLATE.replace("@@WEBHOOK@@", job_webhook_bash(state, cfg))
               .replace("@@EXTRAS@@", "" if job_extras(state, cfg) else "false && ")
               .replace("@@BMTAG@@", bm_tag_bash("OS error alerts", "system journal & disks"))
@@ -141,16 +179,27 @@ def write_os_alerts_script(state: dict) -> Path:
               .replace("@@UNITS@@", "1" if cfg["failed_units"] else "0")
               .replace("@@DISK@@", str(int(cfg["disk_pct"] or 0)))
               .replace("@@ZFS@@", "1" if cfg["zfs"] else "0")
-              .replace("@@IGNORE@@", _bash_dq(ignore))
               .replace("@@ALERT@@", alert_call_bash('"🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST"',
                                                      "BM_CHECKIN=0 "))
-              .replace("@@BMPY@@", _bash_dq(app_python())))
+              .replace("@@BMPY@@", _bash_dq(app_python()))
+              .replace("@@IGNORE@@", shlex.quote(ignore)))     # (last: your own words are never filled in further)
     install_job_script_copy()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-    OS_ALERTS_SCRIPT.write_text(script)
-    OS_ALERTS_SCRIPT.chmod(0o755)
+    swap_in_script(OS_ALERTS_SCRIPT, script, 0o755)
     return OS_ALERTS_SCRIPT
+
+
+def os_alerts_go_to(state: dict, cfg: dict) -> list[str]:
+    """Where OS error alerts arrive with these settings ([] = nowhere)."""
+    ch = job_channel(state, cfg)
+    out = [f"Discord webhook '{ch}'"] if ch else []
+    if job_extras(state, cfg):
+        nc, sec = notify_cfg(state), notify_secrets()
+        out += [n for n, on in (("desktop", nc.get("desktop")), ("ntfy", nc.get("ntfy_url")),
+                                ("Gotify", nc.get("gotify_url")), ("email", nc.get("email_to")),
+                                ("the JSON webhook", sec.get("webhook_url")), ("Apprise", sec.get("apprise_urls"))) if on]
+    return out
 
 
 def apply_os_alerts(state: dict) -> tuple[bool, str]:
@@ -163,10 +212,7 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
             f.unlink(missing_ok=True)
         run_systemctl_user("daemon-reload")
         return True, "OS error alerts are off."
-    nc = notify_cfg(state)
-    if not (job_channel(state, cfg) or (job_extras(state, cfg) and (
-            nc.get("desktop") or nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or
-            notify_secrets().get("webhook_url")))):
+    if not os_alerts_go_to(state, cfg):
         return False, ("Set up somewhere to send them first: a Discord webhook or ntfy / Gotify / email under "
                        "🔔 Notifications — and pick it here.")
     write_os_alerts_script(state)
@@ -209,9 +255,7 @@ def _write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         path.parent.chmod(0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(text.strip() + "\n")
+    swap_in_private(path, text.strip() + "\n")
 
 
 def write_default_channel_file(state: dict) -> None:
@@ -223,26 +267,39 @@ def write_default_channel_file(state: dict) -> None:
         DEFAULT_CHANNEL_FILE.unlink(missing_ok=True)
 
 
-def save_channel(state: dict, name: str, url: str) -> str:
-    """Add a channel (or change its URL). Returns its name."""
+def save_channel(state: dict, name: str, url: str, make_default: bool | None = None) -> str:
+    """Add a channel (or change its URL). Returns its name. make_default: None = the first one becomes the default;
+    False = never (you said so: every job without its own would have sent there)."""
     name = channel_slug(name)
     _write_private(channel_file(name), url)
     n = state.setdefault("notify", {})
-    if name not in (n.get("channels") or []):
+    new = name not in (n.get("channels") or [])
+    if new:
         n["channels"] = list(n.get("channels") or []) + [name]
-    if not default_channel(state):
+    if make_default or (make_default is None and new and not default_channel(state)):
         n["default_channel"] = name          # the first channel becomes the default
     write_default_channel_file(state)
     _remember_state(state)
     return name
 
 
-def remove_channel(state: dict, name: str) -> int:
-    """Forget a channel; jobs that sent to it go back to the default. Returns how many jobs that was."""
+def channel_followers(state: dict, name: str) -> list[str]:
+    """The jobs that send to this channel only because it's the default one."""
+    return [_target_name(k, j) for k, _l, j in alert_targets(state) if j.get("alert") != name and job_channel(state, j) == name]
+
+
+def _target_name(key: str, job: dict) -> str:
+    return str(job.get("label") or job.get("plan_id") or job.get("name") or job.get("id") or
+               ("OS error alerts" if key == "os_alerts" else key))
+
+
+def remove_channel(state: dict, name: str, then: str = "") -> int:
+    """Forget a channel; jobs that sent to it go back to the default. Returns how many jobs that was.
+    then: the channel that's the default from now on, when this one was."""
     n = state.setdefault("notify", {})
     n["channels"] = [c for c in n.get("channels") or [] if c != name]
     if n.get("default_channel") == name:
-        n["default_channel"] = ""
+        n["default_channel"] = then if then in n["channels"] else ""
     channel_file(name).unlink(missing_ok=True)
     moved = 0
     for _key, _label, j in alert_targets(state):
@@ -458,8 +515,16 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
         skipped += (len(state.get("backrest_jobs", [])) + len(state.get("replications", []))
                     + len(state.get("snapshot_jobs", [])))
     if OS_ALERTS_SCRIPT.exists():
-        write_os_alerts_script(state)
-        n += 1
+        ok, _m = each("OS error alerts", lambda: (bool(write_os_alerts_script(state)), ""))
+        n += ok
+        if not ok:
+            notes.append(f"⚠️ {_m}")
+    cc = checkin_cfg()
+    if cc["kind"] != "off":      # (its helper was only ever written when you saved the check-ins: no fix reached it)
+        ok, _m = each("check-ins", checkin_install, cc)
+        n += ok
+        if not ok:
+            notes.append(f"⚠️ {_m}")
     notes.append(f"Rewrote {n} script(s).")
     if skipped:
         notes.append(f"{skipped} root-owned script(s) weren't changed (no sudo) — run 🩺 Setup Doctor › "

@@ -150,6 +150,27 @@ def _multipart(fields: dict, files: list) -> tuple[bytes, str]:
     return out + f"--{b}--\r\n".encode(), f"multipart/form-data; boundary={b}"
 
 
+def alert_unsent(errors: list, lasting: bool = False) -> set:
+    """The services worth another try, from what went wrong. Not: a popup nobody was there to see (it'd pop up out of the
+    blue later), and addresses the mail server refused for good while others took the mail — those got it again and again.
+    lasting: leave out answers that won't change in two minutes too (a revoked token, a deleted address)."""
+    return {e.split(":", 1)[0] for e in errors if not (lasting and re.search(r"HTTP (Error )?4(?!08|29)[0-9][0-9]", e))} \
+        - {"desktop", EMAIL_REFUSED}
+
+
+EMAIL_REFUSED = "email (some addresses)"
+
+
+def _mail_refused(refused: dict) -> list[str]:
+    """What to say of addresses the server refused: those it may take later (a 4xx answer) each on its own — tried again alone."""
+    def code(v) -> int:
+        return int(v[0]) if isinstance(v, (tuple, list)) and v and str(v[0]).isdecimal() else 0
+    late = [a for a, v in refused.items() if 400 <= code(v) < 500]
+    gone = [a for a in refused if a not in late]
+    return [f"email to {a}: refused for now ({code(refused[a])})" for a in late] + \
+        ([f"{EMAIL_REFUSED}: refused for " + ", ".join(gone)] if gone else [])
+
+
 def send_notifications(*a, **k) -> list[str]:
     """Send to every configured channel (see _send_notifications) — and what couldn't be sent is written down: a
     wrong mail password or a revoked token used to lose every alert without a trace. 🩺 Setup Doctor shows it."""
@@ -270,8 +291,13 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                 try:  # the text alone; any other failure isn't tried twice, so it never arrives two times)
                     post(cfg["ntfy_url"], att[1], {**h, "Filename": att[0], "Message": "=?UTF-8?B?" + base64.b64encode(
                         body[:2000].decode("utf-8", "ignore").encode()).decode() + "?="})
-                except urllib.error.HTTPError as e:
-                    if not 400 <= e.code < 500:
+                except Exception as e:
+                    # (or it hung up in the middle of a report that's too big for it: that came back as a broken pipe, not as
+                    # its answer, and no try ever got through)
+                    import ssl
+                    hung_up = isinstance(e if isinstance(e, ConnectionError) else getattr(e, "reason", None),
+                                         (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError))
+                    if not hung_up and not (isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500):
                         raise
                     post(cfg["ntfy_url"], body, h)
             else:
@@ -287,9 +313,11 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                  {"Content-Type": "application/json", "X-Gotify-Key": sec["gotify_token"]})
         except Exception as e:
             errors.append(f"Gotify: {e}")
-    if want("email") and cfg.get("email_to") and cfg.get("smtp_host"):
+    mail_to = [] if only is None else [c[9:] for c in sorted(only) if c.startswith("email to ")]   # (those addresses alone)
+    if (want("email") or mail_to) and cfg.get("email_to") and cfg.get("smtp_host"):
         try:
             import smtplib
+            mail_to = [] if want("email") else mail_to
             from email.message import EmailMessage
             m = EmailMessage()
             from email.utils import formatdate, make_msgid
@@ -319,16 +347,20 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                         raise RuntimeError("not sent: with Security 'None' your mail login would go unencrypted — "
                                            "choose STARTTLS or SSL (Notifications › Email)")
                     srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
-                refused = srv.send_message(m)
-                report["sent"] += 1
-                if refused:
-                    errors.append("email: refused for " + ", ".join(refused))
+                try:
+                    refused = srv.send_message(m, to_addrs=mail_to or None)
+                    report["sent"] += 1
+                except smtplib.SMTPRecipientsRefused as e:
+                    if not mail_to:       # (nobody has it: all of it is tried again)
+                        raise
+                    refused = e.recipients
+                errors.extend(_mail_refused(refused))
                 with contextlib.suppress(Exception):      # (it has the mail: a server that just hangs up is no failure — it was sent 4 times)
                     srv.quit()
             finally:
                 srv.close()
         except Exception as e:
-            errors.append(f"email: {e}")
+            errors.extend([f"email to {a}: {e}" for a in mail_to] or [f"email: {e}"])
     if want("Webhook") and sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
         try:
             post(sec["webhook_url"], json.dumps({
@@ -589,13 +621,13 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True, only: set
                                 color=color, extras=job_extras(state, job) if job is not None else True, only=only,
                                 attach=str(outbox_dir() / os.path.basename(str(note["attach"]))) if note.get("attach") else "")
     if left is not None and rep.get("sent") and errors:
-        # (a popup that couldn't show — nobody logged in — isn't tried again later: it'd pop up out of the blue)
-        left.extend(sorted({e.split(":", 1)[0] for e in errors} - {"desktop"}))
+        left.extend(sorted(alert_unsent(errors)))
     if ruled and (rep.get("sent") or not errors):
         _alert_gate(gkey, policy, ok)        # (it went out: now it counts)
     if warns and (rep.get("sent") or not errors):
         _warn_gate(gkey, said, how, detail=str(note.get("detail") or ""))
-    return bool(rep.get("sent")) or not errors
+    # (tried again, and all that's left will never take it: done)
+    return bool(rep.get("sent")) or not errors or (only is not None and not alert_unsent(errors))
 
 
 def deliver_outbox(state: dict, budget: float | None = None) -> int:
@@ -785,8 +817,7 @@ def alert_main(argv: list) -> int:
                 got += rep.get("sent") or 0      # (each try counts its own: one service that's broken for good hid that the
                 # others had it all along — "once" was forgotten, and "Recovered" never said)
                 # (an answer that won't change in two minutes — a revoked token, a deleted address — isn't tried again)
-                only = {e.split(":", 1)[0] for e in errs if not re.search("HTTP (Error )?4(?!08|29)[0-9][0-9]", e)} - {"desktop"}
-                left = {e.split(":", 1)[0] for e in errs} - {"desktop"}
+                only, left = alert_unsent(errs, lasting=True), alert_unsent(errs)
                 if not only or wait is None:
                     break
                 time.sleep(float(os.environ.get("BM_RETRY_WAIT") or wait))

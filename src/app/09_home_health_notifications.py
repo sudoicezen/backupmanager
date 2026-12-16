@@ -206,7 +206,8 @@
                    "heartbeat": bool(v["heartbeat"]), "minutes": int(v["minutes"])}
             sec = notify_secrets()
             sec["checkin"] = new
-            save_notify_secrets(sec)
+            if not self._saved_to_disk("📡 Check-ins", lambda: save_notify_secrets(sec)):
+                return
             ok, msg = checkin_install(new)
             if new["kind"] != "off":
                 install_job_script_copy()
@@ -385,11 +386,6 @@
                        anomaly_alerts=bool(v.get("anomaly_alerts")),
                        anomaly_factor=float(v.get("anomaly_factor") or 5),
                        channels=discord_channels(self.state), default_channel=v.get("default_channel", ""), **adv)
-            self.state["notify"] = {**(self.state.get("notify") or {}), **new}
-            _remember_state(self.state)
-            write_default_channel_file(self.state)     # jobs on 'the default' read it: no script rewrite needed
-            write_discord_levels(new["discord_levels"])
-            write_warn_repeat(str(new.get("warn_repeat") or "daily"))
             sec2 = dict(sec)
             for k in ("ntfy_token", "gotify_token", "smtp_pass"):
                 if v[k]:
@@ -402,14 +398,33 @@
                 sec2.pop("apprise_urls", None)
             elif v.get("apprise_urls", "").strip():
                 sec2["apprise_urls"] = v["apprise_urls"].strip()
-            save_notify_secrets(sec2)
-            save_state(self.state)
+
+            def write() -> None:
+                save_notify_secrets(sec2)     # (first: can't it be written, nothing of the form is taken over)
+                self.state["notify"] = {**(self.state.get("notify") or {}), **new}
+                _remember_state(self.state)
+                write_default_channel_file(self.state)     # jobs on 'the default' read it: no script rewrite needed
+                write_discord_levels(new["discord_levels"])
+                write_warn_repeat(str(new.get("warn_repeat") or "daily"))
+                save_state(self.state)
+            if not self._saved_to_disk("🔔 Notifications", write):
+                return
             write_prom_metrics(self.state)
             ok, msg = install_health_timer(self.state)
             self._notify_show()
             self.set_status(("✅ Saved. " if ok else "⚠️ Saved, but: ") + msg)
 
         self.push_screen(FormModal("🔔 Notifications & Alerts", fields, "Save", "success", validate), go)
+
+    def _saved_to_disk(self, title: str, write) -> bool:
+        """Run write() (it saves settings files); a file that can't be written is said, not a crash."""
+        try:
+            write()
+            return True
+        except OSError as e:
+            self._result(title, False, f"Couldn't save: {e.strerror or e}. The passwords and addresses saved before are still "
+                                       "there. Is the disk full? Make some room, then save again.")
+            return False
 
     def _notify_apply_all(self, prefix: str = "") -> None:
         """Rewrite every job's script so the webhook choice and the source headers take effect."""
@@ -419,8 +434,11 @@
 
         def work_() -> None:
             notes = rewrite_all_job_files(self.state, root_ok)
-            self.call_from_thread(self._result, "🔔 Notifications", True, prefix + " ".join(notes) +
-                                  "\n\nEvery job now sends to the webhook chosen on 📋 Who Alerts Where.")
+            ok = (root_ok or not root) and not any(x.startswith("⚠️") for x in notes)
+            self.call_from_thread(self._result, "🔔 Notifications", ok, prefix + " ".join(notes) + "\n\n" + (
+                "Every job now sends to the webhook chosen on 📋 Who Alerts Where." if ok else
+                "Not every job could be changed: those still send where they did before. Put right what's said above, "
+                "then 🩺 Setup Doctor › 🔄 Rewrite All Job Files."))
         self._root_commands_first(root_ok, lambda: self.run_worker(work_, thread=True, group="notify-apply"))
 
     def _doctor_rewrite_all(self) -> None:
@@ -488,17 +506,20 @@
             if not v:
                 return
             url = v.get("url", "").strip() or channel_url(name)
-            nm = save_channel(self.state, name or v["name"], url)
-            if v.get("make_default"):
-                self.state["notify"]["default_channel"] = nm
-                write_default_channel_file(self.state)
-                _remember_state(self.state)
-            save_state(self.state)
+            nm = name or channel_slug(v["name"])
+
+            def write() -> None:     # (unticked: not the universal one, also when it's the first)
+                save_channel(self.state, nm, url, None if name else bool(v.get("make_default")))
+                save_state(self.state)
+            if not self._saved_to_disk("💬 Discord webhook", write):
+                return
+            none = "" if default_channel(self.state) else \
+                " — no webhook is the universal one: jobs without their own send nothing to Discord"
             log_activity("Notifications", f"Discord webhook '{nm}' {'changed' if name else 'added'}")
             if notify_cfg(self.state).get("stale_alerts"):   # (the page says "daily": its timer, now)
                 threading.Thread(target=install_health_timer, args=(self.state,), daemon=True).start()
             self._notify_show()
-            self._menu_fns(f"💬 Webhook '{nm}' saved", [("🧪 Send a test message to it", lambda: self._discord_channel_test(nm)),
+            self._menu_fns(f"💬 Webhook '{nm}' saved{none}", [("🧪 Send a test message to it", lambda: self._discord_channel_test(nm)),
                                                ("📋 Choose which jobs send to it…", self._alerts_who_where),
                                                ("✅ Done", lambda: None)])
         self.push_screen(FormModal("💬 " + (f"Change webhook '{name}'" if name else "Add a Discord webhook"), fields, "Save",
@@ -514,28 +535,60 @@
                  ("✏️ Change its webhook URL…", lambda: self._discord_channel_form(name))]
         if name != default_channel(self.state):
             def make_default() -> None:
-                self.state["notify"]["default_channel"] = name
-                write_default_channel_file(self.state)
-                _remember_state(self.state)
-                save_state(self.state)
+                def write() -> None:
+                    self.state["notify"]["default_channel"] = name
+                    write_default_channel_file(self.state)
+                    _remember_state(self.state)
+                    save_state(self.state)
+                if not self._saved_to_disk("💬 Discord webhook", write):
+                    return
                 self._notify_show()
                 self.set_status(f"⭐ '{name}' is the universal webhook now.")
             items.append(("⭐ Make it the universal webhook", make_default))
 
-        def remove() -> None:
-            moved = remove_channel(self.state, name)
-            save_state(self.state)
+        items.append(("🗑 Remove this webhook…", lambda: self._discord_channel_remove(name, users)))
+        n = len(users) + len(channel_followers(self.state, name))
+        self._menu_fns(f"💬 Webhook '{name}'" + (f" — used by {n} job(s)" if n else ""), items)
+
+    def _discord_channel_remove(self, name: str, users: list[str]) -> None:
+        """Ask before a webhook is forgotten: which jobs send to it, and where those send afterwards."""
+        universal = name == default_channel(self.state)
+        others = [c for c in discord_channels(self.state) if c != name]
+        everyone = users + channel_followers(self.state, name)      # (the universal one: every job without its own too)
+        named = ", ".join(everyone[:12]) + (f" and {len(everyone) - 12} more" if len(everyone) > 12 else "")
+
+        def remove(then: str = "") -> None:
+            moved = [0]
+
+            def write() -> None:
+                moved[0] = remove_channel(self.state, name, then)
+                save_state(self.state)
+            if not self._saved_to_disk("💬 Discord webhook", write):
+                return
             log_activity("Notifications", f"Discord webhook '{name}' removed")
             self._notify_show()
-            if moved:
-                self._notify_apply_all(f"'{name}' removed: {moved} job(s) went back to the universal webhook. ")
+            now = default_channel(self.state)
+            goes = f"the universal webhook ('{now}')" if now else "no Discord webhook: none is the universal one now"
+            if moved[0]:
+                self._notify_apply_all(f"'{name}' removed: {moved[0]} job(s) that had it as their own now use {goes}. ")
             else:
-                self.set_status(f"🗑 Webhook '{name}' removed.")
-        items.append(("🗑 Remove this webhook…", lambda: self._confirm(
-            f"🗑 Remove webhook '{name}'?", "backupmanager forgets this webhook (the channel in Discord stays). "
-            + (f"These send to it now and go back to the universal webhook: {', '.join(users)}." if users else
-               "No job sends to it."), "Remove", remove, "warning")))
-        self._menu_fns(f"💬 Webhook '{name}'" + (f" — used by {len(users)} job(s)" if users else ""), items)
+                self.set_status(f"🗑 Webhook '{name}' removed." + (f" Jobs without their own now use {goes}." if universal else ""))
+
+        def ask(then: str = "") -> None:
+            after = then or ("" if universal else default_channel(self.state))
+            self._confirm(
+                f"🗑 Remove webhook '{name}'?", "backupmanager forgets this webhook (the channel in Discord stays). "
+                + ((f"These send to it now: {named}. " + (f"They will send to '{after}' instead." if after else
+                    "They will send nothing to Discord any more (other services, like email or ntfy, still get their alerts).")) if everyone
+                   else "No job sends to it.")
+                + ("" if not universal else f" The overdue alerts and summaries go to '{after}' too." if after else
+                   " The overdue alerts and summaries won't reach Discord either."), "Remove", lambda: remove(then), "warning")
+        if not universal or not others:
+            ask()
+            return
+        self._menu_fns(f"🗑 '{name}' is the universal webhook: {len(everyone)} job(s) send to it. Which one takes its place?",
+                       [(f"⭐ '{c}' becomes the universal webhook", lambda c=c: ask(c)) for c in others] +
+                       [("🔕 None: jobs without their own send nothing to Discord", ask)])
 
     def _discord_channel_test(self, name: str) -> None:
         url = channel_url(name)

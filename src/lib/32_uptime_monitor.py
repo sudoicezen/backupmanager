@@ -114,7 +114,7 @@ def monitor_rows(state: dict, ws: dict | None = None) -> list[dict]:
                                                           if st.get("cert_days") is not None and st["cert_days"] < 30
                                                           else ""), "ms": st.get("ms"),
                     "uptime": round(100 * hist.count("1") / len(hist), 2) if hist else None,
-                    "for_s": round(now - since) if since and on else None, "last_check": st.get("last_check")})
+                    "for_s": round(max(0, now - since)) if since and on else None, "last_check": st.get("last_check")})
     return out
 
 
@@ -416,18 +416,23 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
             if "repository" in _what:
                 pws[where.split(" → ", 1)[-1]] = secret
     rtypes = {x["name"].rstrip(":"): x["type"] for x in get_rclone_remotes_detailed()}
-    parts = []
+    parts, need = [], []       # need: the programs these backups take, in the order they come up
     for kind, j in picks:
         name = j.get("plan_id") or j["name"]
         what = ", ".join(br_live_paths(j) if kind == "backrest" else job_sources(j))
         repos = [d.get("uri", "") for d in br_dests(j)] if kind == "backrest" else [r["repo"] for r in restic_repos(j)]
         tool = "restic" if kind in ("restic", "backrest") else kind
         rows = []
+        need += [tool] + (["gpg"] if tool == "tar" and j.get("encrypt") else [])
         for full in repos:
             repo = _no_login(full)     # (a login in the address is a password too: only on a page that holds them)
             shown = full if include_pw else repo
-            reach = ("an rclone cloud account '" + repo[7:].split(":")[0] + "' (" +
-                     rtypes.get(repo[7:].split(":")[0], "cloud") + ") — you need its login" if repo.startswith("rclone:")
+            # (a tar job writes its cloud address without "rclone:" — the same rule as its script's is_remote)
+            spec = repo[7:] if repo.startswith("rclone:") else \
+                repo if tool == "tar" and ":" in repo and not repo.startswith(("/", "~")) else ""
+            need += ["rclone"] if spec else []
+            reach = ("an rclone cloud account '" + spec.split(":")[0] + "' (" +
+                     rtypes.get(spec.split(":")[0], "cloud") + ") — you need its login" if spec
                      else "a disk: plug it in" if repo.startswith(("/", "~")) else "a server / cloud — you need its login")
             pw = (pws.get(full) or pws.get(repo)) if include_pw else None
             at = shlex.quote(shown)    # (a folder like "/mnt/My Passport" must survive being pasted)
@@ -436,9 +441,13 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
                    f"{tool} -r {at} snapshots\n{tool} -r {at} restore ID-FROM-THE-LIST --target ~/Recovered"
                    if tool == "restic" else f"borg list {at}\nmkdir -p ~/Recovered && cd ~/Recovered\n"
                    f"borg extract {at}::NAME-FROM-THE-LIST" if tool == "borg" else
-                   f"ls {at}\nmkdir -p ~/Recovered\ntar -xpf {at}/NEWEST-FILE -C ~/Recovered\n"
+                   (f"rclone lsf {at}\nmkdir -p ~/Recovered && cd ~/Recovered\n"
+                    f"rclone copy {at}{'' if shown.endswith((':', '/')) else '/'}NEWEST-FILE .\n"
+                    "tar -xpf NEWEST-FILE\n" if spec else
+                    f"ls {at}\nmkdir -p ~/Recovered\ntar -xpf {at}/NEWEST-FILE -C ~/Recovered\n") +
                    "(a name ending in .gpg: first  gpg -d FILE.gpg > FILE  — it asks for the password)" if tool == "tar" else
                    (f"kopia repository connect filesystem --path {at}" if shown.startswith("/") else
+                    f"kopia repository connect rclone --remote-path={shlex.quote(spec)}" if spec else
                     f"kopia repository connect …   (its address: {shown})") +
                    "\nkopia snapshot list --all\nkopia snapshot restore ID-FROM-THE-LIST ~/Recovered")
             rows.append(f"<li><b>{esc(shown)}</b> — {esc(reach)}" + (" (its address needs your login: user:password@ "
@@ -447,6 +456,19 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
                         f"<pre>{esc(cmd)}</pre></li>")
         parts.append(f"<h2>{esc(name)}</h2><p>What's in it: {esc(what)}</p><p>Copies (any one is enough):</p>"
                      f"<ol>{''.join(rows)}</ol>")
+    install = {
+        "restic": "Install <b>restic</b> (restic.net — Windows, Mac and Linux; it's free).",
+        "borg": "Install <b>Borg</b> (borgbackup.org; on Linux the package is often called borgbackup; it's free). It "
+                "runs on Linux and on a Mac, not in plain Windows: there, use WSL (Linux inside Windows) or borrow a "
+                "Linux computer.",
+        "kopia": "Install <b>kopia</b>, the command-line program (kopia.io — Windows, Mac and Linux; it's free).",
+        "tar": "<b>tar</b> is there already on Linux and on a Mac (Windows: use WSL, Linux inside Windows). For files "
+               "ending in .zst, also install <b>zstd</b>.",
+        "gpg": "Install <b>gpg</b> (gnupg.org; most Linux computers have it) for the files ending in .gpg.",
+        "rclone": "For copies in a cloud account through rclone, install <b>rclone</b> (rclone.org) and run "
+                  "<code>rclone config</code> once to add that account with its login, under the same name as below."}
+    steps = "".join(f"<li>{install[t]}</li>" for t in dict.fromkeys([t for t in need if t != "rclone"] + need)
+                    if t in install)
     warn = ("<p class=warn><b>This page contains passwords.</b> Anyone holding it can read these backups. Keep it "
             "sealed, in a safe place — not on this computer.</p>" if include_pw else
             "<p>This page holds no passwords — they're kept where it says below.</p>")
@@ -457,9 +479,7 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
             "#999}</style></head><body>"
             f"<h1>For {esc(person)}: how to get {esc(owner)}'s files back</h1>{warn}"
             + (f"<p><i>{esc(message)}</i></p>" if message else "") +
-            "<h2>1. Get the program</h2><p>Install <b>restic</b> (restic.net — Windows, Mac and Linux; it's free). For "
-            "copies in a cloud account through rclone, also install <b>rclone</b> (rclone.org) and run "
-            "<code>rclone config</code> once to add that account with its login.</p>"
+            f"<h2>1. Get the programs</h2><ul>{steps}</ul>"
             "<h2>2. Look, then restore</h2><p>Open a terminal (Windows: PowerShell) and use the commands under each "
             "backup below. The first shows the saved copies by date; the second brings the newest back into a folder "
             "called Recovered. It asks for the password.</p>" + "".join(parts) +

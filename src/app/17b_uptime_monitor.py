@@ -19,7 +19,7 @@
             hist = st.get("hist", "")
             upt = f"{100 * hist.count('1') / len(hist):.1f}%" if hist else "—"
             t.add_row(icon, m["name"], WATCH_TYPES.get(m["type"], m["type"]).split(" ", 1)[1], m["target"][:48],
-                      _fmt_dur(now - since) if since else "—", upt,
+                      _fmt_dur(max(0, now - since)) if since else "—", upt,
                       (f"{st['ms']:.0f} ms · " if st.get("ms") else "") + (st.get("detail") or "not checked yet")[:50])
         if not mons:
             t.add_row("", "Nothing watched yet — ➕ Add a Monitor or 🔍 Find Containers & VMs", "", "", "", "", "")

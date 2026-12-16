@@ -304,18 +304,6 @@
                     lambda: self._save_sync_job({**res, "_root_ok": True, "create_marker": create_marker}, existing),
                     "warning")
                 return
-        cmds_ok = list(res.get("_root_cmds") or [])
-        if res.get("trigger") == "cron-root" and not cmds_ok:
-            # (an id of its own for a new job: it has none yet)
-            probe = {**(existing or {}), **res, "id": (existing or {}).get("id") or "new"}
-            cmds = root_commands_new("sync", probe)
-            if cmds:
-                self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], lambda: self._save_sync_job(
-                    {**res, "_root_cmds": cmds, "create_marker": create_marker}, existing),
-                    lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its pre-sync steps, "
-                                         "or let it run as you instead of as root."))
-                return
-        res.pop("_root_cmds", None)
         places_ok_now = bool(res.pop("_places_ok", False))
         if res.get("trigger") == "cron-root" and res.get("root_reads_user") and not places_ok_now:
             changed = sync_place_changes(self.state, {**(existing or {}), **res, "id": (existing or {}).get("id", "")})
@@ -339,28 +327,40 @@
             if not self._prime_sudo():
                 self.set_status("Root-scheduled jobs need sudo; nothing was changed.")
                 return
-        old = dict(existing) if existing else None
-        if existing:
-            existing.update(res)
-            job = existing
-        else:
-            job = {**res}
-            job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
-            self.state["syncs"].append(job)
-            self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
-        if str(job.get("trigger", "")).startswith("cron-") and not str((old or {}).get("trigger", "")).startswith("cron-"):
-            job["scheduler"] = "timer"   # (a new schedule runs on a systemd timer; one already on cron stays until moved)
-        if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
-            SYNC_PLACES_OK.add(job["id"])
-        save_state(self.state)
-        ROOT_CMDS_OK.update((job_stem("sync", job), c) for c in cmds_ok)
-        self.set_status(f"⏳ Saving sync job {job['id']}…")
-        self._sync_save_worker(job, old, create_marker, note)
+        # (a command of yours root doesn't run yet: shown last, when sudo is ready and everything else was answered)
+        probe = {**(existing or {}), **res, "id": (existing or {}).get("id") or "new"}
+        cmds = root_commands_new("sync", probe) if res.get("trigger") == "cron-root" else []
+
+        def commit() -> None:
+            old = dict(existing) if existing else None
+            if existing:
+                existing.update(res)
+                job = existing
+            else:
+                job = {**res}
+                job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
+                self.state["syncs"].append(job)
+                self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
+            if str(job.get("trigger", "")).startswith("cron-") and not str((old or {}).get("trigger", "")).startswith("cron-"):
+                job["scheduler"] = "timer"   # (a new schedule runs on a systemd timer; one already on cron stays until moved)
+            if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
+                SYNC_PLACES_OK.add(job["id"])
+            save_state(self.state)
+            ROOT_CMDS_OK.update((job_stem("sync", job), c) for c in cmds)
+            self.set_status(f"⏳ Saving sync job {job['id']}…")
+            self._sync_save_worker(job, old, create_marker, note)
+
+        if cmds:
+            self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], commit,
+                                    lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its "
+                                                         "pre-sync steps, or let it run as you instead of as root."))
+            return
+        commit()
 
     @work(thread=True, group="sync-save")
     def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:
         marker_errs = []
-        root = _root_hook("sync", job)
+        root = _root_hook("sync", job) or bool(old and _root_hook("sync", old))      # (root's before, or from now on)
         ok_h, msg_h = (True, "") if root else install_pre_hook("sync", job)
         if create_marker:
             for loc in [job["source"]] + sync_dests(job):
@@ -709,7 +709,8 @@
             what = (f"{h['changed']} of the {h['total']} files in {h['dest']} would be REPLACED, because most of {job['source']} changed "
                     "since the last run. Ransomware encrypting files looks like this — open a few of them in "
                     f"{job['source']} first. If the change is right (you re-tagged or converted many files), approving copies it "
-                    "across once; the versions from before go into a dated .backupmanager-kept folder, " + kept + ".")
+                    "across once; the versions from before go into a dated .backupmanager-kept folder, " + kept + "."
+                    + (f"\n\n[bold red]And {h['gone']} files there would be DELETED at the same time.[/bold red]" if h.get("gone") else ""))
         elif h["kind"] == "allchanged":
             what = (f"Every file in one side of {job['source']} ⇄ {h['dest']} changed since the last run, so rclone "
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "

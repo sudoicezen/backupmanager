@@ -687,12 +687,12 @@ notify_discord() {{
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }}]
 }}
-bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving). Started here: it knows only the functions defined above, and it has to be able to tell you
 EOF
 )
     bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
     bm_gate_sent $(( $? != 0 ))
 }}
+bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving). Started here: it knows only the functions defined above, and it has to be able to tell you
 
 BM_ENV_SET=""
 use_repo() {{
@@ -835,7 +835,12 @@ if [[ "$1" == "--restore" ]]; then
     exit $?
 fi
 
-HELD_F="$LOG_DIR/.{slug}.held" HOLDS_F="$LOG_DIR/.{slug}.holds"   # (a backup is set aside; how many runs in a row)
+HELD_F="$LOG_DIR/.{slug}.held" HOLDS_F="$LOG_DIR/.{slug}.holds"   # (which destinations hold a backup set aside; how many runs in a row)
+held_note() {{   # held_note REPO LEFT — 0: none there any more. The file goes with the last one (the app's menu looks at it)
+    local H; H=$(printf '%s' "$1" | md5sum | cut -c1-12)
+    {{ grep -vxF -- "$H" "$HELD_F" 2>/dev/null; (( $2 > 0 )) && echo "$H"; }} > "$HELD_F.new"
+    if [[ -s "$HELD_F.new" ]]; then mv -f -- "$HELD_F.new" "$HELD_F"; else rm -f -- "$HELD_F.new" "$HELD_F"; fi
+}}
 {crumb_bash("restic", job)}
 {SOURCES_BASH}
 if [[ "$1" == "--release-held" ]]; then   # the backups set aside when many files disappeared: thinned like the others again
@@ -844,10 +849,10 @@ if [[ "$1" == "--release-held" ]]; then   # the backups set aside when many file
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         [[ "${{ENABLED[$i]:-1}}" == 1 && "${{APPEND_ONLY[$i]:-0}}" != 1 ]] || continue
         use_repo "$i"
-        if HN=$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" all); then log_line "Released in ${{REPOS[$i]}}: ${{HN%% *}} snapshot(s) that had been set aside"
+        if HN=$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" all); then log_line "Released in ${{REPOS[$i]}}: ${{HN%% *}} snapshot(s) that had been set aside"; held_note "${{REPOS[$i]}}" 0
         else log_line "ERROR: couldn't release the snapshots set aside in ${{REPOS[$i]}} ($(tail -n 1 "$RUN_LOG" | cut -c1-200))"; RC_ALL=1; fi
     done
-    (( RC_ALL )) || rm -f -- "$HELD_F" "$HOLDS_F"
+    (( RC_ALL )) || rm -f -- "$HOLDS_F"
     exit $RC_ALL
 fi
 if [[ "$1" == "--prune-only" ]]; then
@@ -902,7 +907,6 @@ bm_sources Restic "{slug}"
 {pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
 OK_REPOS=()
 FAILED_REPOS=()
-HELD_LEFT=0
 WARN_NOTES=""
 {rclone_pass_bash()}
 # another restic working on the same repository (a check, another job's prune): waited for, up to 10 minutes,
@@ -1072,7 +1076,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
                     (( HELD_DAYS > 0 )) && {{ HTAG+=(--add "bm-until-$(date -d "$HELD_DAYS days" +%Y%m%d)"); HELDSAY="That snapshot is kept for $HELD_DAYS days"; }}
                     HELDSAY+=" (Enter on the job › 🔓 Release it, when you're sure)."
                     if restic "${{RL[@]}}" tag "${{HTAG[@]}}" "${{_S[0]}}" >>"$RUN_LOG" 2>&1; then
-                        : > "$HELD_F"; HELD_LEFT=$((HELD_LEFT + 1))
+                        held_note "${{REPOS[$i]}}" 1
                         log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and the snapshot from before them is set aside (marked bm-held; marking gives it a new id). $HELDSAY"
                     else
                         HELDSAY="It couldn't be marked to keep: restore what you need now."
@@ -1094,6 +1098,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             HID=$(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}" | head -n 1)
         fi
         if [[ -n "$HID" ]] && restic "${{RL[@]}}" tag "${{HTAG[@]}}" "$HID" >>"$RUN_LOG" 2>&1; then
+            held_note "${{REPOS[$i]}}" 1
             log_line "Kept in ${{REPOS[$i]}} too: the snapshot from before the files disappeared (marked bm-held) - release it: Enter on the job › 🔓 Release, or $0 --release-held"
         else
             log_line "WARNING: couldn't mark the snapshot from before the files disappeared in ${{REPOS[$i]}} - nothing is removed this run, but later runs may thin it there: restore what you need now"
@@ -1101,9 +1106,9 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     # (set aside long enough: thinned like the others again. Only those with a day on them — older ones wait for you)
     if [[ -f "$HELD_F" && "${{APPEND_ONLY[$i]:-0}}" != 1 ]]; then
-        read -r HN HL <<<"$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" due)"; HELD_LEFT=$(( HELD_LEFT + ${{HL:-1}} ))
+        read -r HN HL <<<"$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" due)"; held_note "${{REPOS[$i]}}" "${{HL:-1}}"
         (( ${{HN:-0}} > 0 )) && log_line "Released in ${{REPOS[$i]}}: $HN snapshot(s) that had been set aside after many files disappeared"
-    elif [[ -f "$HELD_F" ]]; then HELD_LEFT=$((HELD_LEFT + 1)); fi
+    fi
     read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")
     PRUNE_RC=0
@@ -1187,8 +1192,6 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     OK_REPOS+=("${{REPOS[$i]}}")   # as saved (a login file's address can hold a password)
 done
 unset RESTIC_REPOSITORY
-# (nothing is set aside any more, in any destination: the app's menu says so too)
-[[ -f "$HELD_F" ]] && (( HELD_LEFT == 0 && ${{#FAILED_REPOS[@]}} == 0 )) && [[ " ${{ENABLED[*]}} " != *" 0 "* ]] && rm -f -- "$HELD_F"
 
 if (( ${{#OK_REPOS[@]}} == 0 && ${{#FAILED_REPOS[@]}} == 0 )); then
     # nothing failed, but nothing was backed up either: that's not a success

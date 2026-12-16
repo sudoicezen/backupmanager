@@ -5288,6 +5288,7 @@ def _mirror(tmp_path, n=40, **k):
 
     def run(*a, env=None, **change):
         job.update(change)
+        time.sleep(1.1)      # (kept copies are named by the second: two runs in one would share a folder)
         sc.write_text(BM.render_sync_script({"syncs": [job], "mounts": []}, job).replace("\nsend_discord_error() {", "\nsend_discord_error_() {", 1).replace(
             "\nbm_warn() {", f"\nsend_discord_error() {{ echo \"ERR $4\" >> {tmp_path}/said; }}\nbm_warn() {{ echo \"WARN $1 | $2\" >> {tmp_path}/said; return; ", 1))
         r = subprocess.run(["bash", str(sc), *a], capture_output=True, text=True, env={**os.environ, **(env or {})}, timeout=200)
@@ -5524,6 +5525,15 @@ def test_one_yes_never_lets_the_other_through(tmp_path, tool):
     assert r.returncode != 0 and h["kind"] == "mirrorchanged" and len(list(dst.glob("f*"))) == 100 and "file 99" in (dst / "f 099.txt").read_text(), h
     r, _said = run("--allow-deletes", "30", str(dst), "70")       # (to both, as the window showed them)
     assert r.returncode == 0 and len(list(dst.glob("f*"))) == 70 and "encrypted" in (dst / "f 099.txt").read_text()
+    # more vanished after you looked: held again with the new number, never through on the old yes
+    for f in files[30:60]:
+        f.unlink()
+    r, _said = run("--allow-deletes", "5", str(dst), "0")
+    h = BM.sync_hold(job)
+    assert r.returncode != 0 and (h["kind"], h["n"]) == ("deletes", 30) and len(list(dst.glob("f*"))) == 70, h
+    for f in files[30:60]:
+        f.write_text("encrypted, and longer than before " * 3)
+    assert run()[0].returncode == 0
     for k in range(3):      # (a folder that's always rewritten: said once)
         for f in files[30:]:
             f.write_text(f"night {k} " * (k + 9))
@@ -5546,14 +5556,30 @@ def test_one_yes_never_lets_the_other_through(tmp_path, tool):
         assert r.returncode != 0 and "32 of the 82 files" in "".join(p.read_text() for p in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log"))
 
 
-def test_backup_jobs_can_tell_about_a_stall():
-    """Review of the upgrades, 2: the watchdog was started before the alert function existed: the log said it, nobody was told."""
-    for eng in ("restic", "borg", "kopia", "tar"):
-        job = {"name": f"wd-{eng}", "engine": eng, "repo": "/tmp/r", "source": "/tmp", "sources": ["/tmp"], "password_file": "/tmp/p", "schedule": "manual"}
-        st = {"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}}
-        (BM.generate_restic_backup_files if eng == "restic" else BM.generate_engine_backup_files)(job, st)
-        t = BM.backup_script_path(eng, job["name"]).read_text()
-        assert t.count("\nbm_watchdog log_line") == 1 and t.index("\nnotify_discord() {") < t.index("\nbm_watchdog log_line"), eng
+@pytest.mark.parametrize("eng", ["restic", "borg", "kopia", "tar"])
+def test_backup_jobs_stall_alert_and_message_for_real(home, eng, monkeypatch):
+    """Reviews of the upgrades: the watchdog was started before there was a way to tell you; its fix then landed inside the Discord message's own
+    text, so it never ran (a hung step was never stopped) and every message was broken. The real script: the message is read as Discord reads it."""
+    if not shutil.which(eng):
+        pytest.skip(f"needs {eng}")
+    tmp_path, src, pw = home
+    said = _fake_discord(tmp_path, monkeypatch)
+    monkeypatch.setattr(BM, "job_webhook_bash", lambda *a: '"https://example.invalid/hook"')
+    (tmp_path / "repo").mkdir()
+    job = {**_job(tmp_path, src, pw, repo=str(tmp_path / "repo") if eng in ("tar", "kopia") else str(tmp_path / "new")), "name": f"stall-{eng}", "engine": eng}
+    st = {"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}}
+    (BM.generate_restic_backup_files if eng == "restic" else BM.generate_engine_backup_files)(job, st)
+    sc = BM.backup_script_path(eng, job["name"])
+    # (a program that crawls, in the place of a step: at the very end of the script's own set-up)
+    crawl = tmp_path / "crawl"
+    crawl.write_text("#!/usr/bin/env python3\nimport time\nfor i in range(12):\n    open('/etc/hostname').read(); time.sleep(1)\n")
+    crawl.chmod(0o755)
+    line = next(x for x in sc.read_text().splitlines() if x.startswith("bm_watchdog log_line"))
+    sc.write_text(sc.read_text().replace(line, line + f"\n{crawl}", 1))
+    r = subprocess.run(["bash", str(sc)], capture_output=True, text=True, timeout=200, env={**os.environ, "BM_WATCHDOG_TICK": "1", "BM_WATCHDOG_SECS": "4"})
+    msgs = said()                      # (json.loads of what was posted: a broken message fails here)
+    assert r.returncode == 0 and any("almost stopped moving" in t for t, _d in msgs), (r.stdout[-900:], r.stderr[-400:], msgs)
+    assert len(msgs) >= 2, "and the run's own result"
 
 
 def test_kept_copies_on_a_server_one_login(tmp_path):
@@ -5606,3 +5632,45 @@ def test_restic_release_by_hand_leaves_nothing(tmp_path):
     subprocess.run(["restic", "tag", "--add", "bm-held", "latest"], env=e, check=True, capture_output=True)      # (from before: no day on it)
     (BM.RESTIC_LOGS_DIR / ".byhand.held").write_text("")
     assert subprocess.run(sc, capture_output=True).returncode == 0 and BM.held_backups(job) and any("bm-held" in t for t in tags())
+
+
+def test_a_yes_is_for_one_destination(tmp_path):
+    """Second review, 2, 3, 6: a yes for one place let the replaced files into the others too; what would be deleted at the same time wasn't named; a
+    busy folder never got its yes through."""
+    if not shutil.which("rsync"):
+        pytest.skip("needs rsync")
+    job, src, dst, run = _mirror(tmp_path, n=60, tool="rsync", change_mode="hold")
+    dst2 = tmp_path / "dst2"
+    dst2.mkdir()
+    BM.ensure_sync_marker(str(dst2))
+    BM.set_sync_dests(job, [str(dst), str(dst2)])
+    assert run()[0].returncode == 0
+    for f in src.glob("f*"):
+        f.write_text("encrypted and longer " * 4)
+    for i in range(3):
+        next(src.glob("f*")).unlink()
+    assert run()[0].returncode != 0
+    h = BM.sync_hold(job)
+    assert h["kind"] == "mirrorchanged" and h["gone"] == 3 and h["changed"] == 57, h
+    (src / "f 030.txt").write_text("one more edit meanwhile")
+    run("--allow-deletes", "3", str(dst), "50")                  # (57 now, 50 shown: a busy folder)
+    new = lambda d: sum("file" not in p.read_text() for p in d.glob("f*"))  # noqa: E731
+    assert new(dst) == 57 and new(dst2) == 0, (new(dst), new(dst2))
+    assert BM.sync_hold(job)["dest"] == str(dst2)
+
+
+def test_held_note_per_destination(tmp_path):
+    """Second review, 9, 10: the menu's entry stayed with a switched-off destination; a df that says nothing read as a full disk."""
+    job = {"name": "hn", "repo": "/r/a", "source": "/tmp", "sources": ["/tmp"], "password_file": "/tmp/p", "schedule": "manual"}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "notify": {}})
+    t = BM.backup_script_path("restic", "hn").read_text()
+    fn = t[t.index("held_note() {"):t.index("\n}\n", t.index("held_note() {")) + 3]
+    run = lambda c: subprocess.run(["bash", "-c", f"HELD_F={tmp_path}/h\n{fn}{c}"], check=True)  # noqa: E731
+    run("held_note a 1; held_note b 1; held_note a 1; held_note a 0")
+    assert len((tmp_path / "h").read_text().split()) == 1
+    run("held_note b 0; held_note c 0")
+    assert not (tmp_path / "h").exists() and not list(tmp_path.iterdir())
+    body = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "x", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "manual"})
+    awk = next(x for x in body.splitlines() if "exit !r" in x).split("tail -n 1 | ")[1].split(" || break")[0]
+    for line, want in (("", 1), ("100 97 3000 97%", 0), ("100 102 -5 102%", 0), ("100 50 99999999 50%", 1)):
+        assert subprocess.run(["sh", "-c", awk], input=line, text=True).returncode == want, line

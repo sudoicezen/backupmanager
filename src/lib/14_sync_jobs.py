@@ -221,12 +221,12 @@ bm_kept_low_space() {   # bm_kept_low_space FOLDER [user@host] → true when its
     [[ "$KEEP_LOW" == never ]] && return 1
     if [[ -n "${2:-}" ]]; then      # (rsync over SSH: asked there. No answer: not low, nothing is cleared for that)
         Q=$(printf '%s' "$P" | sed "s/'/'\\\\''/g")
-        read -r _ _ A U < <(ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q'" 2>/dev/null <<'BMDF' | grep -oE '[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+%' | tail -n 1
+        read -r _ _ A U < <(ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q'" 2>/dev/null <<'BMDF' | grep -oE '[0-9]+ +[0-9]+ +-?[0-9]+ +[0-9]+%' | tail -n 1
 p=$1; while [ -n "$p" ] && [ ! -e "$p" ]; do case "$p" in */*) p=${p%/*} ;; *) p=. ;; esac; done
 df -Pk -- "${p:-/}"
 BMDF
 )
-        [[ "$A" =~ ^[0-9]+$ ]] && A=$((A * 1024))
+        [[ "$A" =~ ^-?[0-9]+$ ]] && A=$((A * 1024))
     else
         while [[ -n "$P" && ! -e "$P" ]]; do P=$(dirname -- "$P"); done
         [[ "$P" == /* ]] || return 1
@@ -234,7 +234,7 @@ BMDF
         read -r A U < <(df -B1 --output=avail,pcent -- "$P" 2>/dev/null | tail -n 1)
     fi
     U="${U//[^0-9]/}"
-    [[ "$U" =~ ^[0-9]+$ && "$A" =~ ^[0-9]+$ ]] && (( U >= 90 )) || return 1
+    [[ "$U" =~ ^[0-9]+$ && "$A" =~ ^-?[0-9]+$ ]] && (( U >= 90 )) || return 1
     [[ "$KEEP_LOW" == clear ]] || (( A < 53687091200 ))     # (10% of a big disk is still plenty)
 }
 bm_kept_make_room() {   # bm_kept_make_room FOLDER [user@host] — the oldest goes first, until there's room; the last 7 days stay
@@ -248,7 +248,7 @@ cd -- "$1" 2>/dev/null || { echo 0; exit 0; }
 n=0
 for d in $(ls -1d ????-??-??_?????? ????-??-??_??????-"$3" 2>/dev/null | LC_ALL=C sort); do
     [ "$(printf '%s\n%s\n' "${d%%_*}" "$2" | LC_ALL=C sort | head -n 1)" = "$2" ] && break
-    df -Pk . | grep -oE '[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+%' | tail -n 1 | awk '{ gsub(/%/, "", $4); exit !($4 >= 90 && $3 < 52428800) }' || break
+    df -Pk . | grep -oE '[0-9]+ +[0-9]+ +-?[0-9]+ +[0-9]+%' | tail -n 1 | awk '{ gsub(/%/, "", $4); r = ($4 + 0 >= 90 && $3 + 0 < 52428800) } END { exit !r }' || break
     rm -rf -- "./$d" && n=$((n + 1))
 done
 echo "$n"
@@ -1076,6 +1076,8 @@ sync_worker() {
             : > "$ASKED"; give_back "$ASKED"
             (( FIRST )) && [[ "${1:-}" == seen ]]      # (said by an older version: the days count from now)
         }
+        # (what you approved counts for the destination you saw alone; a busy folder may have gone on a little meanwhile)
+        local CHG_OK=0; (( ALLOWED == 1 && ALLOW_CHG > 0 )) && CHG_OK=$(( ALLOW_CHG + ALLOW_CHG / 10 + 20 ))
         mostly() { (( $1 >= 20 && $1 * 2 > $2 - ${NDF:-0} )); }      # CHANGED OF → more than half of the files that stay
         # (held for its deletions: what would be replaced at the same time is said with it, so one yes never lets the other through unseen)
         chg_too() { mostly "${DCH:-0}" "${DT:-0}" && echo " $DCH $DT"; }
@@ -1129,7 +1131,7 @@ sync_worker() {
             local NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0
             local NDF=0      # (files alone: rsync names the folders it deletes too)
             # (also when you approved something: what changed since you looked is counted again)
-            if [[ "$SYNC_MODE" == "oneway" ]] && { (( ALLOWED == 0 )) || [[ "$CHG_MODE" != off ]]; }; then
+            if [[ "$SYNC_MODE" == "oneway" ]]; then
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
                 # that many and stops, and an emptied source must be caught however few files would go
                 local DRYF; DRYF=$(mktemp)
@@ -1171,11 +1173,13 @@ sync_worker() {
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL$(chg_too)" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
+            elif (( ALLOWED == 1 && ALLOW_MAX > 0 && NDEL > ALLOW_MAX )); then
+                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
                 hold "deletes $NDEL$(chg_too)" "$NDF of the $DT files in $DEST would be deleted (more than $MAX_PCT%)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
-            elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > ALLOW_CHG )); then
+            elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > CHG_OK )); then
                 hold "mirrorchanged $DCH $DT $NDEL" "$DCH of the $DT files in $DEST would be replaced: most of $SOURCE changed at once - nothing was copied. Ransomware looks like this: open a few files first. If it's right, approve it in backupmanager."
             else
                 bm_mostly_changed "$DCH" "$DT"
@@ -1598,7 +1602,8 @@ sync_worker() {
         else
             bm_kept_tidy "$(bm_kept_root "$DEST")"   # (before any hold: a held run clears old copies too)
             local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0 NDF=0
-            if (( ALLOWED == 0 )) || [[ "$CHG_MODE" != off ]]; then
+            # (also when you approved something: what changed since you looked is counted again)
+            {
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
                 # that many and stops, and an emptied source must be caught however few files would go
                 local DRY
@@ -1631,7 +1636,7 @@ sync_worker() {
                     elif (( F1RC != 0 )); then DRC=$F1RC
                     else EMPTIED_SRC=1; rm -f -- "$RUN_LOG.count"; fi
                 fi
-            fi
+            }
             (( ALLOWED == 1 && ALLOW_MAX > 0 )) && MD=(--max-delete "$ALLOW_MAX")
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
@@ -1641,11 +1646,13 @@ sync_worker() {
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL$(chg_too)" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
+            elif (( ALLOWED == 1 && ALLOW_MAX > 0 && NDEL > ALLOW_MAX )); then
+                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
                 hold "deletes $NDEL$(chg_too)" "$NDF of the $DT files in $DEST would be deleted (more than $MAX_PCT%)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
-            elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > ALLOW_CHG )); then
+            elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > CHG_OK )); then
                 hold "mirrorchanged $DCH $DT $NDEL" "$DCH of the $DT files in $DEST would be replaced: most of $SOURCE changed at once - nothing was copied. Ransomware looks like this: open a few files first. If it's right, approve it in backupmanager."
             else
                 bm_mostly_changed "$DCH" "$DT"
@@ -3793,7 +3800,7 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "allchanged", "dest": dest}
         if what[:1] == ["mirrorchanged"]:   # (most files of a mirror changed at once, and the job is set to stop for that)
             nums = [int(x) for x in what[1:4] if x.isdecimal()] + [0, 0, 0]
-            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": max(1, nums[2])}
+            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": max(1, nums[2]), "gone": nums[2]}
         if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
             nums = [int(x) for x in what[1:4] if x.isdecimal()]
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,

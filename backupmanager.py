@@ -9089,12 +9089,12 @@ bm_kept_low_space() {   # bm_kept_low_space FOLDER [user@host] → true when its
     [[ "$KEEP_LOW" == never ]] && return 1
     if [[ -n "${2:-}" ]]; then      # (rsync over SSH: asked there. No answer: not low, nothing is cleared for that)
         Q=$(printf '%s' "$P" | sed "s/'/'\\\\''/g")
-        read -r _ _ A U < <(ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q'" 2>/dev/null <<'BMDF' | grep -oE '[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+%' | tail -n 1
+        read -r _ _ A U < <(ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q'" 2>/dev/null <<'BMDF' | grep -oE '[0-9]+ +[0-9]+ +-?[0-9]+ +[0-9]+%' | tail -n 1
 p=$1; while [ -n "$p" ] && [ ! -e "$p" ]; do case "$p" in */*) p=${p%/*} ;; *) p=. ;; esac; done
 df -Pk -- "${p:-/}"
 BMDF
 )
-        [[ "$A" =~ ^[0-9]+$ ]] && A=$((A * 1024))
+        [[ "$A" =~ ^-?[0-9]+$ ]] && A=$((A * 1024))
     else
         while [[ -n "$P" && ! -e "$P" ]]; do P=$(dirname -- "$P"); done
         [[ "$P" == /* ]] || return 1
@@ -9102,7 +9102,7 @@ BMDF
         read -r A U < <(df -B1 --output=avail,pcent -- "$P" 2>/dev/null | tail -n 1)
     fi
     U="${U//[^0-9]/}"
-    [[ "$U" =~ ^[0-9]+$ && "$A" =~ ^[0-9]+$ ]] && (( U >= 90 )) || return 1
+    [[ "$U" =~ ^[0-9]+$ && "$A" =~ ^-?[0-9]+$ ]] && (( U >= 90 )) || return 1
     [[ "$KEEP_LOW" == clear ]] || (( A < 53687091200 ))     # (10% of a big disk is still plenty)
 }
 bm_kept_make_room() {   # bm_kept_make_room FOLDER [user@host] — the oldest goes first, until there's room; the last 7 days stay
@@ -9116,7 +9116,7 @@ cd -- "$1" 2>/dev/null || { echo 0; exit 0; }
 n=0
 for d in $(ls -1d ????-??-??_?????? ????-??-??_??????-"$3" 2>/dev/null | LC_ALL=C sort); do
     [ "$(printf '%s\n%s\n' "${d%%_*}" "$2" | LC_ALL=C sort | head -n 1)" = "$2" ] && break
-    df -Pk . | grep -oE '[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+%' | tail -n 1 | awk '{ gsub(/%/, "", $4); exit !($4 >= 90 && $3 < 52428800) }' || break
+    df -Pk . | grep -oE '[0-9]+ +[0-9]+ +-?[0-9]+ +[0-9]+%' | tail -n 1 | awk '{ gsub(/%/, "", $4); r = ($4 + 0 >= 90 && $3 + 0 < 52428800) } END { exit !r }' || break
     rm -rf -- "./$d" && n=$((n + 1))
 done
 echo "$n"
@@ -9944,6 +9944,8 @@ sync_worker() {
             : > "$ASKED"; give_back "$ASKED"
             (( FIRST )) && [[ "${1:-}" == seen ]]      # (said by an older version: the days count from now)
         }
+        # (what you approved counts for the destination you saw alone; a busy folder may have gone on a little meanwhile)
+        local CHG_OK=0; (( ALLOWED == 1 && ALLOW_CHG > 0 )) && CHG_OK=$(( ALLOW_CHG + ALLOW_CHG / 10 + 20 ))
         mostly() { (( $1 >= 20 && $1 * 2 > $2 - ${NDF:-0} )); }      # CHANGED OF → more than half of the files that stay
         # (held for its deletions: what would be replaced at the same time is said with it, so one yes never lets the other through unseen)
         chg_too() { mostly "${DCH:-0}" "${DT:-0}" && echo " $DCH $DT"; }
@@ -9997,7 +9999,7 @@ sync_worker() {
             local NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0
             local NDF=0      # (files alone: rsync names the folders it deletes too)
             # (also when you approved something: what changed since you looked is counted again)
-            if [[ "$SYNC_MODE" == "oneway" ]] && { (( ALLOWED == 0 )) || [[ "$CHG_MODE" != off ]]; }; then
+            if [[ "$SYNC_MODE" == "oneway" ]]; then
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
                 # that many and stops, and an emptied source must be caught however few files would go
                 local DRYF; DRYF=$(mktemp)
@@ -10039,11 +10041,13 @@ sync_worker() {
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL$(chg_too)" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
+            elif (( ALLOWED == 1 && ALLOW_MAX > 0 && NDEL > ALLOW_MAX )); then
+                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
                 hold "deletes $NDEL$(chg_too)" "$NDF of the $DT files in $DEST would be deleted (more than $MAX_PCT%)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
-            elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > ALLOW_CHG )); then
+            elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > CHG_OK )); then
                 hold "mirrorchanged $DCH $DT $NDEL" "$DCH of the $DT files in $DEST would be replaced: most of $SOURCE changed at once - nothing was copied. Ransomware looks like this: open a few files first. If it's right, approve it in backupmanager."
             else
                 bm_mostly_changed "$DCH" "$DT"
@@ -10466,7 +10470,8 @@ sync_worker() {
         else
             bm_kept_tidy "$(bm_kept_root "$DEST")"   # (before any hold: a held run clears old copies too)
             local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0 NDF=0
-            if (( ALLOWED == 0 )) || [[ "$CHG_MODE" != off ]]; then
+            # (also when you approved something: what changed since you looked is counted again)
+            {
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
                 # that many and stops, and an emptied source must be caught however few files would go
                 local DRY
@@ -10499,7 +10504,7 @@ sync_worker() {
                     elif (( F1RC != 0 )); then DRC=$F1RC
                     else EMPTIED_SRC=1; rm -f -- "$RUN_LOG.count"; fi
                 fi
-            fi
+            }
             (( ALLOWED == 1 && ALLOW_MAX > 0 )) && MD=(--max-delete "$ALLOW_MAX")
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
@@ -10509,11 +10514,13 @@ sync_worker() {
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
                 hold "deletes $NDEL$(chg_too)" "$SOURCE has no files left (only its .sync marker), so the mirror would delete everything in $DEST ($NDEL files) - nothing was deleted. Did its files vanish by mistake? If it's what you want, approve it in backupmanager."
+            elif (( ALLOWED == 1 && ALLOW_MAX > 0 && NDEL > ALLOW_MAX )); then
+                hold "deletes $NDEL$(chg_too)" "you approved $ALLOW_MAX deletions in $DEST, and by now it would be $NDEL$(chg_said) - nothing was deleted. Look again, then approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
                 hold "deletes $NDEL$(chg_too)" "$NDF of the $DT files in $DEST would be deleted (more than $MAX_PCT%)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
-            elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > ALLOW_CHG )); then
+            elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > CHG_OK )); then
                 hold "mirrorchanged $DCH $DT $NDEL" "$DCH of the $DT files in $DEST would be replaced: most of $SOURCE changed at once - nothing was copied. Ransomware looks like this: open a few files first. If it's right, approve it in backupmanager."
             else
                 bm_mostly_changed "$DCH" "$DT"
@@ -12661,7 +12668,7 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "allchanged", "dest": dest}
         if what[:1] == ["mirrorchanged"]:   # (most files of a mirror changed at once, and the job is set to stop for that)
             nums = [int(x) for x in what[1:4] if x.isdecimal()] + [0, 0, 0]
-            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": max(1, nums[2])}
+            return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": max(1, nums[2]), "gone": nums[2]}
         if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
             nums = [int(x) for x in what[1:4] if x.isdecimal()]
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,
@@ -14979,12 +14986,12 @@ notify_discord() {{
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }}]
 }}
-bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving). Started here: it knows only the functions defined above, and it has to be able to tell you
 EOF
 )
     bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
     bm_gate_sent $(( $? != 0 ))
 }}
+bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving). Started here: it knows only the functions defined above, and it has to be able to tell you
 
 BM_ENV_SET=""
 use_repo() {{
@@ -15127,7 +15134,12 @@ if [[ "$1" == "--restore" ]]; then
     exit $?
 fi
 
-HELD_F="$LOG_DIR/.{slug}.held" HOLDS_F="$LOG_DIR/.{slug}.holds"   # (a backup is set aside; how many runs in a row)
+HELD_F="$LOG_DIR/.{slug}.held" HOLDS_F="$LOG_DIR/.{slug}.holds"   # (which destinations hold a backup set aside; how many runs in a row)
+held_note() {{   # held_note REPO LEFT — 0: none there any more. The file goes with the last one (the app's menu looks at it)
+    local H; H=$(printf '%s' "$1" | md5sum | cut -c1-12)
+    {{ grep -vxF -- "$H" "$HELD_F" 2>/dev/null; (( $2 > 0 )) && echo "$H"; }} > "$HELD_F.new"
+    if [[ -s "$HELD_F.new" ]]; then mv -f -- "$HELD_F.new" "$HELD_F"; else rm -f -- "$HELD_F.new" "$HELD_F"; fi
+}}
 {crumb_bash("restic", job)}
 {SOURCES_BASH}
 if [[ "$1" == "--release-held" ]]; then   # the backups set aside when many files disappeared: thinned like the others again
@@ -15136,10 +15148,10 @@ if [[ "$1" == "--release-held" ]]; then   # the backups set aside when many file
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         [[ "${{ENABLED[$i]:-1}}" == 1 && "${{APPEND_ONLY[$i]:-0}}" != 1 ]] || continue
         use_repo "$i"
-        if HN=$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" all); then log_line "Released in ${{REPOS[$i]}}: ${{HN%% *}} snapshot(s) that had been set aside"
+        if HN=$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" all); then log_line "Released in ${{REPOS[$i]}}: ${{HN%% *}} snapshot(s) that had been set aside"; held_note "${{REPOS[$i]}}" 0
         else log_line "ERROR: couldn't release the snapshots set aside in ${{REPOS[$i]}} ($(tail -n 1 "$RUN_LOG" | cut -c1-200))"; RC_ALL=1; fi
     done
-    (( RC_ALL )) || rm -f -- "$HELD_F" "$HOLDS_F"
+    (( RC_ALL )) || rm -f -- "$HOLDS_F"
     exit $RC_ALL
 fi
 if [[ "$1" == "--prune-only" ]]; then
@@ -15194,7 +15206,6 @@ bm_sources Restic "{slug}"
 {pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
 OK_REPOS=()
 FAILED_REPOS=()
-HELD_LEFT=0
 WARN_NOTES=""
 {rclone_pass_bash()}
 # another restic working on the same repository (a check, another job's prune): waited for, up to 10 minutes,
@@ -15364,7 +15375,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
                     (( HELD_DAYS > 0 )) && {{ HTAG+=(--add "bm-until-$(date -d "$HELD_DAYS days" +%Y%m%d)"); HELDSAY="That snapshot is kept for $HELD_DAYS days"; }}
                     HELDSAY+=" (Enter on the job › 🔓 Release it, when you're sure)."
                     if restic "${{RL[@]}}" tag "${{HTAG[@]}}" "${{_S[0]}}" >>"$RUN_LOG" 2>&1; then
-                        : > "$HELD_F"; HELD_LEFT=$((HELD_LEFT + 1))
+                        held_note "${{REPOS[$i]}}" 1
                         log_line "WARNING: $_RM files that were in the previous backup are gone now - nothing is removed this run, and the snapshot from before them is set aside (marked bm-held; marking gives it a new id). $HELDSAY"
                     else
                         HELDSAY="It couldn't be marked to keep: restore what you need now."
@@ -15386,6 +15397,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             HID=$(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}" | head -n 1)
         fi
         if [[ -n "$HID" ]] && restic "${{RL[@]}}" tag "${{HTAG[@]}}" "$HID" >>"$RUN_LOG" 2>&1; then
+            held_note "${{REPOS[$i]}}" 1
             log_line "Kept in ${{REPOS[$i]}} too: the snapshot from before the files disappeared (marked bm-held) - release it: Enter on the job › 🔓 Release, or $0 --release-held"
         else
             log_line "WARNING: couldn't mark the snapshot from before the files disappeared in ${{REPOS[$i]}} - nothing is removed this run, but later runs may thin it there: restore what you need now"
@@ -15393,9 +15405,9 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     # (set aside long enough: thinned like the others again. Only those with a day on them — older ones wait for you)
     if [[ -f "$HELD_F" && "${{APPEND_ONLY[$i]:-0}}" != 1 ]]; then
-        read -r HN HL <<<"$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" due)"; HELD_LEFT=$(( HELD_LEFT + ${{HL:-1}} ))
+        read -r HN HL <<<"$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" due)"; held_note "${{REPOS[$i]}}" "${{HL:-1}}"
         (( ${{HN:-0}} > 0 )) && log_line "Released in ${{REPOS[$i]}}: $HN snapshot(s) that had been set aside after many files disappeared"
-    elif [[ -f "$HELD_F" ]]; then HELD_LEFT=$((HELD_LEFT + 1)); fi
+    fi
     read -r KD KW KM KY KH KL <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         KEEPX=(); [[ "${{KH:-0}}" != 0 ]] && KEEPX+=(--keep-hourly "$(bm_k "$KH")"); [[ "${{KL:-0}}" != 0 ]] && KEEPX+=(--keep-last "$(bm_k "$KL")")
     PRUNE_RC=0
@@ -15479,8 +15491,6 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     OK_REPOS+=("${{REPOS[$i]}}")   # as saved (a login file's address can hold a password)
 done
 unset RESTIC_REPOSITORY
-# (nothing is set aside any more, in any destination: the app's menu says so too)
-[[ -f "$HELD_F" ]] && (( HELD_LEFT == 0 && ${{#FAILED_REPOS[@]}} == 0 )) && [[ " ${{ENABLED[*]}} " != *" 0 "* ]] && rm -f -- "$HELD_F"
 
 if (( ${{#OK_REPOS[@]}} == 0 && ${{#FAILED_REPOS[@]}} == 0 )); then
     # nothing failed, but nothing was backed up either: that's not a success
@@ -16042,12 +16052,12 @@ notify_discord() {{
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }}]
 }}
-bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving). Started here: it knows only the functions defined above, and it has to be able to tell you
 EOF
 )
     bm_discord_post "$PAYLOAD"   # (the address: not on curl's command line; a report attached when there is one)
     bm_gate_sent $(( $? != 0 ))
 }}
+bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving). Started here: it knows only the functions defined above, and it has to be able to tell you
 
 if ! exec 200>"$LOCK_FILE"; then
     log_line "ERROR: couldn't open the lock file $LOCK_FILE - not backing up."
@@ -46298,18 +46308,6 @@ class BackupManagerApp(App):
                     lambda: self._save_sync_job({**res, "_root_ok": True, "create_marker": create_marker}, existing),
                     "warning")
                 return
-        cmds_ok = list(res.get("_root_cmds") or [])
-        if res.get("trigger") == "cron-root" and not cmds_ok:
-            # (an id of its own for a new job: it has none yet)
-            probe = {**(existing or {}), **res, "id": (existing or {}).get("id") or "new"}
-            cmds = root_commands_new("sync", probe)
-            if cmds:
-                self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], lambda: self._save_sync_job(
-                    {**res, "_root_cmds": cmds, "create_marker": create_marker}, existing),
-                    lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its pre-sync steps, "
-                                         "or let it run as you instead of as root."))
-                return
-        res.pop("_root_cmds", None)
         places_ok_now = bool(res.pop("_places_ok", False))
         if res.get("trigger") == "cron-root" and res.get("root_reads_user") and not places_ok_now:
             changed = sync_place_changes(self.state, {**(existing or {}), **res, "id": (existing or {}).get("id", "")})
@@ -46333,28 +46331,40 @@ class BackupManagerApp(App):
             if not self._prime_sudo():
                 self.set_status("Root-scheduled jobs need sudo; nothing was changed.")
                 return
-        old = dict(existing) if existing else None
-        if existing:
-            existing.update(res)
-            job = existing
-        else:
-            job = {**res}
-            job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
-            self.state["syncs"].append(job)
-            self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
-        if str(job.get("trigger", "")).startswith("cron-") and not str((old or {}).get("trigger", "")).startswith("cron-"):
-            job["scheduler"] = "timer"   # (a new schedule runs on a systemd timer; one already on cron stays until moved)
-        if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
-            SYNC_PLACES_OK.add(job["id"])
-        save_state(self.state)
-        ROOT_CMDS_OK.update((job_stem("sync", job), c) for c in cmds_ok)
-        self.set_status(f"⏳ Saving sync job {job['id']}…")
-        self._sync_save_worker(job, old, create_marker, note)
+        # (a command of yours root doesn't run yet: shown last, when sudo is ready and everything else was answered)
+        probe = {**(existing or {}), **res, "id": (existing or {}).get("id") or "new"}
+        cmds = root_commands_new("sync", probe) if res.get("trigger") == "cron-root" else []
+
+        def commit() -> None:
+            old = dict(existing) if existing else None
+            if existing:
+                existing.update(res)
+                job = existing
+            else:
+                job = {**res}
+                job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
+                self.state["syncs"].append(job)
+                self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
+            if str(job.get("trigger", "")).startswith("cron-") and not str((old or {}).get("trigger", "")).startswith("cron-"):
+                job["scheduler"] = "timer"   # (a new schedule runs on a systemd timer; one already on cron stays until moved)
+            if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
+                SYNC_PLACES_OK.add(job["id"])
+            save_state(self.state)
+            ROOT_CMDS_OK.update((job_stem("sync", job), c) for c in cmds)
+            self.set_status(f"⏳ Saving sync job {job['id']}…")
+            self._sync_save_worker(job, old, create_marker, note)
+
+        if cmds:
+            self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], commit,
+                                    lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its "
+                                                         "pre-sync steps, or let it run as you instead of as root."))
+            return
+        commit()
 
     @work(thread=True, group="sync-save")
     def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:
         marker_errs = []
-        root = _root_hook("sync", job)
+        root = _root_hook("sync", job) or bool(old and _root_hook("sync", old))      # (root's before, or from now on)
         ok_h, msg_h = (True, "") if root else install_pre_hook("sync", job)
         if create_marker:
             for loc in [job["source"]] + sync_dests(job):
@@ -46703,7 +46713,8 @@ class BackupManagerApp(App):
             what = (f"{h['changed']} of the {h['total']} files in {h['dest']} would be REPLACED, because most of {job['source']} changed "
                     "since the last run. Ransomware encrypting files looks like this — open a few of them in "
                     f"{job['source']} first. If the change is right (you re-tagged or converted many files), approving copies it "
-                    "across once; the versions from before go into a dated .backupmanager-kept folder, " + kept + ".")
+                    "across once; the versions from before go into a dated .backupmanager-kept folder, " + kept + "."
+                    + (f"\n\n[bold red]And {h['gone']} files there would be DELETED at the same time.[/bold red]" if h.get("gone") else ""))
         elif h["kind"] == "allchanged":
             what = (f"Every file in one side of {job['source']} ⇄ {h['dest']} changed since the last run, so rclone "
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
@@ -52829,6 +52840,7 @@ class BackupManagerApp(App):
         """A small menu: test, detect databases, add / remove steps, what happens when a step fails.
         With draft_cb (opened from an add / edit form) nothing is written until that form is saved."""
         steps = job.setdefault("pre_steps", [])
+        opened = [dict(x) for x in steps]
         name = job.get("plan_id") or job["name"]
         listing = "\n".join(f"  {i}. {st.get('label', st['type'])}" for i, st in enumerate(steps, 1)) or "  (none yet)"
         title = (f"🗄️ Pre-sync Steps — {name}\nRun before every manual or scheduled sync.\n\n"
@@ -52862,9 +52874,10 @@ class BackupManagerApp(App):
                     return
                 new = root_commands_new(kind, job)
                 if new:
-                    def without() -> None:      # (declined: not left in the list as if root ran it)
-                        job["pre_steps"] = [x for x in job.get("pre_steps") or [] if str(x.get("command") or "").strip() not in new]
-                        saved("Left out: root doesn't run it, and it's no longer a step of this job.", reopen)
+                    def without() -> None:      # (declined: the steps are as they were when this menu opened)
+                        steps[:] = opened
+                        save_state(self.state)
+                        self.set_status("Nothing was changed: root doesn't run " + ("it." if len(new) == 1 else "them."))
                     self._root_commands_ask([(kind, job, new)], lambda: saved(msg, reopen), without)
                     return
                 ok, out = install_pre_hook(kind, job)

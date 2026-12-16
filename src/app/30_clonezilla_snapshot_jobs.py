@@ -714,6 +714,7 @@
                 "extra_new": res.get("extra_new") or [], "extra_known": res.get("extra_known") or {},
                 **{k: res.get(k, (existing or {}).get(k)) for k in ("keep_hourly", "keep_last", "converted_from")
                    if k in res or k in (existing or {})},
+                **(res.get("adv") or {}),      # (⚙️ Advanced… as chosen)
             }
 
             def handle(again: dict | None) -> None:

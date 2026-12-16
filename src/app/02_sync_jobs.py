@@ -1228,7 +1228,7 @@
                         await asyncio.sleep(5)
                     if busy:
                         hard = await self.push_screen_wait(ActionMenuModal([
-                            ("💥 Kill it (it's stuck) — its lock is then broken for you", "kill"),
+                            ("💥 Kill it (it's stuck) — a lock it leaves here is then cleared", "kill"),
                             ("✖ Leave it running and don't start this", "no")], None,
                             "It didn't stop within a minute:\n" + busy_text(busy)))
                         if hard != "kill":

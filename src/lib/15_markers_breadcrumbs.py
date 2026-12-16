@@ -894,12 +894,58 @@ def crumb_scan_roots() -> list[str]:
     return sorted(set(out), key=len)
 
 
+def _snapshot_mounts() -> set[str]:
+    """Where ZFS snapshots are mounted (their source is named pool/dataset@snapshot)."""
+    out = set()
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines():
+            f = line.split()
+            if len(f) > 2 and f[2] == "zfs" and "@" in f[0]:
+                out.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), f[1]))
+    return out
+
+
+def _btrfs_readonly_subvol(path: str) -> bool:
+    """Is this folder the top of a read-only Btrfs subvolume (what snapshot tools make)?"""
+    try:
+        if os.stat(path).st_ino != 256:      # (every subvolume's top folder has this number)
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            flags = fcntl.ioctl(fd, 0x80089419, b"\0" * 8)      # BTRFS_IOC_SUBVOL_GETFLAGS
+        finally:
+            os.close(fd)
+        return bool(int.from_bytes(flags, sys.byteorder) & 2)      # BTRFS_SUBVOL_RDONLY
+    except OSError:
+        return False
+
+
+def in_snapshot(path: str, mounts: set[str] | None = None) -> bool:
+    """Is this folder inside a snapshot — a frozen copy, never the place a job should use?"""
+    mounts = _snapshot_mounts() if mounts is None else mounts
+    p = Path(path)
+    if {".snapshots", ".zfs"} & set(p.parts):
+        return True
+    for d in (p, *p.parents):
+        if d == d.parent:      # (the system's own top folder may be read-only: that says nothing about your folders)
+            return False
+        if str(d) in mounts or _btrfs_readonly_subvol(str(d)):
+            return True
+        if os.path.ismount(d):
+            return False
+    return False
+
+
 def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 90.0) -> dict[str, list[dict]]:
-    """{crumb id: [{'path', 'crumb'}]} for every crumb found (each folder tree walked once)."""
+    """{crumb id: [{'path', 'crumb'}]} for every crumb found (each folder tree walked once; not in snapshots: a
+    frozen copy has the same crumb, and a job moved there would back up the same old files for ever)."""
+    snaps = _snapshot_mounts()
     found: dict[str, list[dict]] = {}
     seen_dirs: set[str] = set()
     deadline = time.time() + budget
     for root in roots or crumb_scan_roots():
+        if in_snapshot(root, snaps):
+            continue
         base = root.rstrip("/").count("/")
         for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
             if time.time() > deadline:
@@ -910,13 +956,14 @@ def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 9
             seen_dirs.add(dirpath)
             if CRUMB_NAME in files:
                 c = crumb_read(dirpath)
-                if c:
+                if c and not in_snapshot(dirpath, snaps):
                     found.setdefault(c["id"], []).append({"path": dirpath, "crumb": c})
             inside_repo = ("config" in files and "data" in dirs and ("keys" in dirs or "README" in files))
             if inside_repo or dirpath.rstrip("/").count("/") - base >= depth:
                 dirs[:] = []        # a restic / borg repository's insides, or deep enough
             else:
-                dirs[:] = [d for d in dirs if d not in (".cache", "node_modules", ".git", ".Trash-1000")]
+                dirs[:] = [d for d in dirs if d not in (".cache", "node_modules", ".git", ".Trash-1000", ".snapshots", ".zfs")
+                           and os.path.join(dirpath, d) not in snaps]
     return found
 
 

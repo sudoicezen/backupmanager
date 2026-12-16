@@ -287,6 +287,11 @@
                 if _root_hook(kind, job) and not self._prime_sudo():
                     without("❌ Nothing was changed: root runs these steps, so saving them needs your sudo password.")
                     return
+                if _root_hook(kind, job):
+                    # (a removed step root never ran stays removed, whatever you say to the others: with two of them, neither could go)
+                    never = [x for x in opened if x not in job["pre_steps"] and
+                             (root_steps_problem([x]) or root_commands_new(kind, {**job, "pre_steps": [x]}))]
+                    opened[:] = [x for x in opened if x not in never]
                 new = root_commands_new(kind, job)
                 if new:
                     self._root_commands_ask([(kind, job, new)], lambda: saved(msg, reopen), lambda: without(

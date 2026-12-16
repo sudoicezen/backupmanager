@@ -1038,7 +1038,8 @@ def place_parts(loc: str) -> tuple[str, str]:
         if s.startswith("sftp:") and not path.startswith("//"):      # (restic: one / is the login's home folder, two the whole disk)
             path = path[1:]
     else:
-        m = re.match(r"^(sftp:)?((?:[^/@\s]*@)?)(\[[^\]]*\]|[^/:@\s]+):(.*)$", s, re.S)
+        # (an rclone remote's name may have spaces; a : or @ further on belongs to the path)
+        m = re.match(r"^(sftp:)?((?:[^/@:]*@)?)(\[[^\]]*\]|[^/:@]+):(.*)$", s, re.S)
         if not m:
             return "", posixpath.normpath(os.path.expanduser(s)) if s else ""
         if not m.group(1) and not m.group(2):      # remote:path
@@ -1053,6 +1054,9 @@ def place_parts(loc: str) -> tuple[str, str]:
 def places_overlap(a: str, b: str) -> bool:
     """Is one of these the same folder as the other, or inside it?"""
     (wa, pa), (wb, pb) = place_parts(a), place_parts(b)
+    if wa != wb and wa.partition(" ")[2].lower() == wb.partition(" ")[2].lower():
+        # nas:/x is also how Borg and rsync write an SSH host without its user: taken for the same place (a job too many, never one too few)
+        (wa, pa), (wb, pb) = ((w, p.strip("/")) for w, p in ((wa, pa), (wa, pb)))
     if wa != wb or (not wa and not (pa and pb)):
         return False
     if wa.startswith("computer ") and pa.startswith("/") != pb.startswith("/"):

@@ -644,6 +644,11 @@ def vm_overlay_excluded(job: dict) -> bool:
     return any(st.get("type") == "vm" and st.get("mode", "snapshot") == "snapshot" for st in job.get("pre_steps") or [])
 
 
+def root_steps_problem(steps: list) -> str | None:
+    """A line break in a setting of root's steps. (A command may have several lines: it's shown and asked about; a label's are taken out.)"""
+    return root_job_problem([{k: v for k, v in s.items() if k not in ("command", "sleep_after", "label")} for s in steps if isinstance(s, dict)])
+
+
 def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
     """Write (or remove) a job's pre-backup steps. Backrest jobs run as root, so theirs are root-owned."""
     steps = job.get("pre_steps") or []
@@ -664,7 +669,7 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
         if kind == "backrest" and (bad := br_plan_problem(job)):
             return False, bad
         # (its lines are how root's file says what you agreed to: no other setting may add one)
-        bad = root_job_problem([{k: v for k, v in s.items() if k not in ("command", "sleep_after", "label")} for s in steps if isinstance(s, dict)])
+        bad = root_steps_problem(steps)
         if bad:
             return False, f"The steps weren't written: {bad}."
         new = root_commands_new(kind, job)
@@ -863,6 +868,13 @@ def check_script(kind: str, job: dict, state: dict) -> str:
 def _no_login(uri: str) -> str:
     """A repository as it may be shown in logs and alerts: rest:https://user:pw@host/x → rest:https://host/x."""
     return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)(?:[^/\s]+|[^/@\s:]*:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]+)@", r"\1", uri or "", flags=re.I)
+
+
+def check_script_again(kind: str, job: dict, state: dict) -> None:
+    """The job was saved: the check script it has goes along (a destination switched on or added since was never checked)."""
+    script = SCRIPTS_DIR / f"{check_unit_base(kind, job)}.sh"
+    if script.is_file():
+        swap_in_script(script, check_script(kind, job, state))
 
 
 def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:

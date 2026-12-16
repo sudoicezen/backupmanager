@@ -400,3 +400,62 @@ def test_nothing_changes_when_the_new_password_cant_be_put_down(repo, monkeypatc
     assert not res["ok"] and not (repo["dir"] / "started").exists() and repo["opens"]()
 
 
+
+
+# ----- the second look: what the fixes themselves got wrong -----
+def test_a_place_is_the_same_however_its_owner_is_written():
+    same = BM.places_overlap
+    assert same("My Drive:", "My Drive:Photos") and same("rclone:My Drive:Photos/repo", "My Drive:Photos")
+    assert not same("My Drive:Photos", "My Other Drive:Photos") and not same("/a/My Drive:x", "My Drive:x")
+    assert same("bob@nas:/d/P", "nas:/d/P/borg") and same("nas:/d", "ssh://bob@NAS:22/d/P")      # (an SSH host without its user)
+    assert not same("bob@nas:/d/P", "nas:/d/Pictures") and not same("bob@nas:/d/P", "other:/d/P")
+    assert BM.place_parts("g:mail/x@y:z") == ("remote g", "mail/x@y:z") and same("g:x@y:z", "g:")
+
+
+async def test_a_step_root_never_ran_can_always_be_removed(bm, monkeypatch):
+    """Two unwanted commands in a restored setup: removing one asked about the other, and a no brought the first back."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        good, a, b, bad = ({"type": "command", "command": c, "label": c} for c in ("good", "evil a", "evil b", "x"))
+        bad.update(type="postgres", container="db\nx", folder="/d")
+        plan = {"name": "pl", "plan_id": "pl", "uri": "/r", "paths": ["/x"], "pre_steps": [good, a, b]}
+        app.state["backrest_jobs"] = [plan]
+        root = f"#!/bin/bash\n{bm.ROOT_CMD_MARK}{bm.root_cmd_id('good')}\n".encode()
+        monkeypatch.setattr(bm, "read_bytes_maybe_root", lambda p: root)
+        monkeypatch.setattr(bm, "ROOT_CMDS_OK", set())
+        monkeypatch.setattr(app, "_prime_sudo", lambda: True)
+        monkeypatch.setattr(app, "_root_commands_ask", lambda found, go, otherwise=None: otherwise())
+
+        async def remove(i: int) -> list[str]:
+            app._presteps_dialog("backrest", plan)
+            await pilot.pause(0.2)
+            app.screen.dismiss("remove")
+            await pilot.pause(0.2)
+            app.screen.dismiss(str(i))
+            await pilot.pause(0.2)
+            return [x["label"] for x in plan["pre_steps"]]
+        assert await remove(1) == ["good", "evil b"]
+        assert await remove(0) == ["good", "evil b"]      # (root runs this one: it stays listed while root's file isn't written)
+        plan["pre_steps"] = [good, dict(bad, label="bad 1"), dict(bad, label="bad 2")]
+        assert await remove(1) == ["good", "bad 2"]
+
+
+def test_a_destination_switched_on_again_is_checked(tmp_path, monkeypatch):
+    """The check's script was only written from its own form: a destination switched on later was never checked."""
+    for name in ("SCRIPTS_DIR", "SYSTEMD_USER_DIR", "RESTIC_LOGS_DIR"):
+        monkeypatch.setattr(BM, name, tmp_path / name)
+        (tmp_path / name).mkdir()
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: (True, ""))
+    for kind, make in (("restic", BM.generate_restic_backup_files), ("borg", BM.generate_engine_backup_files)):
+        job = {"name": "j", "engine": kind, "repo": "/r", "password_file": "/p", "sources": ["/x"], "schedule": "daily",
+               "extra_repos": [{"repo": "/second", "password_file": "/p", "disabled": True}]}
+        script = tmp_path / "SCRIPTS_DIR" / f"{BM.check_unit_base(kind, job)}.sh"
+        make(job, {})
+        assert not script.exists()      # (a job without a check gets none)
+        BM.install_check(kind, job, {})
+        assert "/second: switched off" in script.read_text()
+        job["extra_repos"][0]["disabled"] = False
+        make(job, {})
+        assert "switched off" not in script.read_text() and "/second: OK" in script.read_text()

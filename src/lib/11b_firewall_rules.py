@@ -216,6 +216,94 @@ def ssh_port() -> str:
     return (ssh_ports() or ["22"])[0]
 
 
+def ufw_rule_cmds(action: str, port: str, proto: str, src: str, note: str = "", apps: list[str] | None = None) -> list[list[str]]:
+    """The ufw commands that add one rule (without sudo). A block or limit goes to the top: the first rule that fits
+    wins. "ufw prepend" leaves a rule for the same port, protocol and sender where and as it is, whatever its action
+    ("Skipping inserting existing rule", exit 0): that one is deleted first (deleting one that isn't there is fine)."""
+    number = port.replace(":", "").isdecimal()
+    tail: list[str] = []
+    is_app = not number and any(port.lower() == a.lower() for a in apps or [])
+    served = []
+    if not number and not is_app:
+        for p in ("tcp", "udp"):
+            with contextlib.suppress(OSError):
+                socket.getservbyname(port, p)
+                served.append(p)
+    if number or served:      # (a service name, like http, is a port to ufw: "app http" is a profile it doesn't have)
+        if proto != "any" and (number or proto in served):
+            tail += ["proto", proto]
+        tail += ["from", src or "any", "to", "any", "port", port]
+    elif src:
+        tail += ["from", src, "to", "any", "app", port]
+    else:
+        tail.append(port)
+    say = ["comment", note[:60]] if note else []
+    if action == "allow":      # (changes the same rule in place)
+        return [["ufw", action, *tail, *say]]
+    return [["ufw", "--force", "delete", a, *tail] for a in UFW_ACTIONS] + [["ufw", "prepend", action, *tail, *say]]
+
+
+UFW_ACTIONS = ("allow", "limit", "deny", "reject")
+
+
+def ufw_put_back(done: list[tuple[list[str], str]]) -> list[list[str]]:
+    """The commands that add again what "ufw delete <action> …" took away, from [(command, its output)]."""
+    back = []
+    for cmd, out in done:
+        if cmd[:3] == ["ufw", "--force", "delete"] and len(cmd) > 4 and cmd[3] in UFW_ACTIONS and "Rule deleted" in out:
+            back.append(["ufw"] + (["prepend"] if cmd[3] != "allow" else []) + cmd[3:])
+    return back
+
+
+def ufw_settings(verbose: str, root: str = "/") -> dict:
+    """{"in", "out", "log"} as ufw has them now ("" = couldn't tell). ufw that's off says nothing about them: then from
+    its own files."""
+    now = {"in": "", "out": "", "log": ""}
+    m = re.search(r"^Default: (.*)$", verbose, re.M)
+    if m:
+        for word, key in (("incoming", "in"), ("outgoing", "out")):
+            w = re.search(rf"(allow|deny|reject) \({word}\)", m.group(1))
+            now[key] = w.group(1) if w else ""
+        m = re.search(r"^Logging: (?:on \((\w+)\)|(off))", verbose, re.M)
+        now["log"] = (m.group(1) or m.group(2)) if m else ""
+        return now
+    for name, rows in (("etc/default/ufw", (("DEFAULT_INPUT_POLICY", "in"), ("DEFAULT_OUTPUT_POLICY", "out"))),
+                       ("etc/ufw/ufw.conf", (("LOGLEVEL", "log"),))):
+        try:
+            text = (Path(root) / name).read_text(errors="replace")
+        except OSError:
+            continue
+        for var, key in rows:
+            m = re.search(rf"^\s*{var}=[\"']?(\w+)", text, re.M)
+            w = m.group(1).lower() if m else ""
+            now[key] = {"accept": "allow", "drop": "deny"}.get(w, w)
+    return now
+
+
+def ipt_save_plan() -> dict:
+    """How to keep the iptables rules on this system: {"cmds", "files", "unit", "on"} — unit: what loads the files when
+    the computer starts ("" = nothing does), on: is it switched on?"""
+    if shutil.which("netfilter-persistent"):
+        unit = "netfilter-persistent.service"
+        return {"cmds": [["netfilter-persistent", "save"]], "files": "/etc/iptables/rules.v4 and rules.v6", "unit": unit,
+                "on": run_systemctl_system_enabled(unit)}
+    text = _quiet_out(["systemctl", "cat", "iptables.service"])
+    unit = "iptables.service"
+    if "/etc/iptables/iptables.rules" in text:        # Arch
+        f4, f6 = "/etc/iptables/iptables.rules", "/etc/iptables/ip6tables.rules"
+    elif "iptables.init" in text:                     # Fedora / RHEL: the iptables-services package
+        f4, f6 = "/etc/sysconfig/iptables", "/etc/sysconfig/ip6tables"
+    else:
+        f4, f6, unit = "/etc/iptables/rules.v4", "/etc/iptables/rules.v6", ""
+    # (written beside it first: a save that fails half-way never empties the file the computer starts with)
+    steps = [f"umask 077; mkdir -p {os.path.dirname(f4)}"]
+    for tool, f in (("iptables-save", f4), ("ip6tables-save", f6)):
+        steps.append(f"{tool} > {f}.bm-new && mv -f {f}.bm-new {f} || {{ rm -f {f}.bm-new; exit 1; }}")
+    steps.append(f"if command -v restorecon >/dev/null 2>&1; then restorecon {f4} {f6}; fi; true")
+    return {"cmds": [["sh", "-c", "\n".join(steps)]], "files": f"{f4} and {f6}", "unit": unit,
+            "on": bool(unit) and run_systemctl_system_enabled(unit) and run_systemctl_system_enabled("ip6tables.service")}
+
+
 def firewall_report(root_ok: bool) -> dict:
     """What's active, the rules, and every collision we can see."""
     r: dict = {"ufw": None, "firewalld": run_systemctl_system_active("firewalld"),
@@ -240,12 +328,16 @@ def firewall_report(root_ok: bool) -> dict:
             rc, out = _sudo_out("ufw", "status", "verbose")
             m = re.search(r"Default: (.*)", out)
             r["ufw_defaults"] = m.group(1).strip() if m else ""
+            r["ufw_now"] = ufw_settings(out)
+            rc, out = _sudo_out("ufw", "app", "list")
+            r["ufw_apps"] = [l.strip() for l in out.splitlines()[1:] if l.strip()] if rc == 0 else []
         elif run_systemctl_system_active("ufw"):
             r["ufw"] = "active?"         # the service runs; reading its rules needs sudo
     rc, out = _run_quiet(["iptables", "-V"], timeout=10)
     r["variant"] = "nf_tables" if "nf_tables" in out else ("legacy" if "legacy" in out else "")
     if root_ok:
         r["ssh_ports"] = ssh_ports()
+        r["ipt_save"] = ipt_save_plan()
         r["ssh_port"] = ",".join(r["ssh_ports"]) or "22"
         rc, out = _sudo_out("iptables", "-S", "INPUT")
         r["ipt_rules"] = [l for l in out.splitlines() if l.startswith("-A INPUT")] if rc == 0 else []

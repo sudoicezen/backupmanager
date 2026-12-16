@@ -105,6 +105,9 @@
                 return "Slug and repository/destination are required."
             problem = sources_problem(v.get("source") or []) or \
                 (dest_path_problem(v["repo"]) if v["repo"].strip() != (existing or {}).get("repo") else None)
+            problem = problem or (kopia_address_problem(v["repo"]) if engine == "kopia" else None)
+            if engine == "tar" and any(not s.rstrip("/") for s in v.get("source") or []):
+                problem = "A tar job can't back up / itself — choose the folders in it (/etc, /home…), or use Restic or Borg for the whole system."
             if problem:
                 return problem
             if not editing and any(j["name"] == name for j in self._engine_jobs(engine)):

@@ -593,8 +593,11 @@
 
     # --- Check the repository before saving a job (password safety) ---
     @work(thread=True, group="repo-probe")
-    def _probe_worker(self, kind: str, repo: str, password: str | None, encrypt: bool, on_done) -> None:
-        state, detail = probe_repository(kind, repo, password, encrypt)
+    def _probe_worker(self, kind: str, repo: str, password: str | None, encrypt: bool, on_done, prefix: str = "") -> None:
+        try:
+            state, detail = probe_repository(kind, repo, password, encrypt, prefix)
+        except Exception as e:  # noqa: BLE001  (an error here ended the app, and printed the password with it)
+            state, detail = "error", f"{type(e).__name__}: {e}".replace(password or "\0", "…")[:200]
         self.call_from_thread(on_done, state, detail)
 
     @staticmethod
@@ -609,7 +612,7 @@
         return None
 
     def _check_repo_then(self, kind: str, label: str, repo: str, password: str | None, encrypt: bool,
-                         import_ticked: bool, save, reopen) -> None:
+                         import_ticked: bool, save, reopen, prefix: str = "") -> None:
         """Probe `repo`, then call save(mark_import, force_new) or reopen(notice).
 
         Outcomes:
@@ -632,6 +635,8 @@
                 reopen(f"That password doesn't unlock the {label} repository at {repo}. Check it and try again.")
             elif state == "missing":
                 if not import_ticked:
+                    if detail:
+                        self.notify(f"{repo}: {detail} — this job's own will be added next to them.", timeout=10)
                     save(False, False)
                     return
 
@@ -644,7 +649,7 @@
                 self.push_screen(FormModal(
                     "No repository found",
                     [{"kind": "note", "value": f"You marked this as an existing repository, but nothing was found at "
-                                               f"[bold]{repo}[/bold].\n\nCreate a new {label} repository there instead?"}],
+                                               f"[bold]{repo}[/bold]{' for this job: ' + detail if detail else ''}.\n\nCreate a new {label} repository there instead?"}],
                     "Create New Repository", "warning",
                 ), answer)
             elif state == "error":
@@ -666,7 +671,7 @@
                     self.notify(f"Repository not checked: {detail}", severity="warning", timeout=6)
                 save(import_ticked, False)
 
-        self._probe_worker(kind, repo, password, encrypt, done)
+        self._probe_worker(kind, repo, password, encrypt, done, prefix)
 
     def _save_restic_entry(self, res: dict) -> None:
         existing = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
@@ -784,6 +789,7 @@
                 "pre_steps": v.get("pre_steps") or [], "pre_strict": bool(v.get("pre_strict")),
                 "password_file": v.get("passfile", ""), "import_existing": True,
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
+                "keep_extra": bool(v.get("keep_extra")),     # (the box came back unticked, and the job was saved without it)
                 "limits": {"auto_unlock": bool(v.get("auto_unlock"))},
             }
             for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last"):
@@ -792,6 +798,7 @@
             self._open_backup_job_modal(engine, existing=existing, prefill=job_like, notice=notice)
             self.set_status("⚠️ " + notice)
 
-        self._check_repo_then(engine, eng["label"], repo, password, encrypt,
-                              bool(v.get("import")), save, reopen)
+        # (a job that was renamed or merged keeps its archives' old name)
+        self._check_repo_then(engine, eng["label"], repo, password, encrypt, bool(v.get("import")), save, reopen,
+                              prefix=((existing or {}).get("tag") or name) if engine == "tar" else "")
 

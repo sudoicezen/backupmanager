@@ -411,6 +411,8 @@ def health_flag(r: dict) -> str:
         return "❌"
     if r["stale"] or r.get("warned"):
         return "⚠️"
+    if r.get("running"):   # (past its time, but its script is at work — a first copy that takes days)
+        return "⏳"
     return "○" if r["last_time"] is None else "✅"
 
 
@@ -424,6 +426,8 @@ def health_cell(r: dict) -> str:
             return "❌ index damaged — ≡ Actions → Repair"
         return "❌ last run failed" if r["last_ok"] is False else "❌ " + next(
             x.strip() for x in r["check"].split("·") if "❌" in x).replace("❌", "").strip()
+    if f == "⏳":
+        return f"⏳ running, started {fmt_age((time.time() - r['running']) / 86400)}"
     if f == "⚠️" and not r["stale"]:   # (it ran, but left things out: 📄 the list is in Logs › Skipped files)
         return f"⚠️ made {fmt_age(r['age'])}, not everything — 📄 skipped files"
     if f == "⚠️":

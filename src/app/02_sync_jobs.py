@@ -469,13 +469,16 @@
                                                         "now") + " — nothing was moved. Press ▶ Sync now: it syncs as "
                                           "usual from there.")
                     return
-                rc, out = _run_quiet(emptied_move_cmd(job, stamp), timeout=3600)
+                rc, out = _run_quiet(emptied_move_cmd(job, stamp), timeout=None)   # (as long as it takes: cut off
+                # half-way, the files already moved looked deleted)
                 self.call_from_thread(done, rc, out)
 
             def done(rc: int, out: str) -> None:
                 if rc != 0:
-                    self._result("🗑 Apply the deletion", False, f"Moving the files aside on {other} failed — nothing "
-                                 f"else was changed:\n{out.strip()[-500:]}")
+                    self._result("🗑 Apply the deletion", False, f"Moving the files aside on {other} didn't finish. "
+                                 f"Some may already be in .backupmanager-kept/deleted-{stamp} there; the rest are "
+                                 "where they were. Run this again to move the rest, or move them back out of that "
+                                 f"folder — it's cleared after the job's days.\n\n{out.strip()[-500:]}")
                     return
                 log_activity("Sync", f"Applied 'everything deleted' of {job.get('label') or job['id']}",
                              f"{other} → .backupmanager-kept/deleted-{stamp}")

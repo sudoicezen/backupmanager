@@ -910,3 +910,65 @@ def test_wireguard_redeploy_keeps_the_address_and_never_guesses(tmp_path, monkey
     t = {"peers": [b, a]}
     app._wg_peer_last(t, b)
     assert t["peers"] == [a, b]
+
+
+def test_pass1_wireguard_keeps_what_the_app_asks_for(tmp_path):
+    """Pass 1 of the ten: the install script removed its "installed" note at its very end — after restarting the tunnel,
+    which cuts an SSH going through it. The app asked, found nothing, took the new key back, and the host was cut off.
+    The WHOLE remote script in a throw-away home, then the question."""
+    home, fake = tmp_path / "h", tmp_path / "bin"
+    home.mkdir()
+    fake.mkdir()
+    for c in ("wg-quick", "wg", "systemctl", "sudo"):
+        (fake / c).write_text('#!/bin/sh\n[ "$(basename "$0")" = sudo ] && exec "$@"\nexit 0\n')
+        (fake / c).chmod(0o755)
+    etc = tmp_path / "etc"
+    script = BM.WG_REMOTE_INSTALL.replace("/etc/wireguard", str(etc))
+    (home / ".bm-wg-wg0.conf").write_text("[Interface]\n")
+    env = {**os.environ, "HOME": str(home), "PATH": f"{fake}:{os.environ['PATH']}"}
+    r = subprocess.run(["sh", "-c", script, "bm", "wg0", "1", "0", "NEWKEY="], env=env, capture_output=True, text=True,
+                       timeout=30)
+    assert r.returncode == 0 and (etc / "wg0.conf").exists(), r.stdout + r.stderr
+    out = subprocess.run(["sh", "-c", BM.WG_REMOTE_ASK % ("wg0", "wg0")], env=env, capture_output=True, text=True,
+                         timeout=20).stdout
+    assert BM.wg_installed_answer(out, "NEWKEY=") is True and BM.wg_installed_answer(out, "OLDKEY=") is False
+    assert BM.sync_dests({"dest": "/mnt/a,rclone:backup"}) == ["/mnt/a", "rclone:backup"]
+
+
+def test_pass2_slow_is_not_failed(tmp_path, monkeypatch):
+    """Pass 2 of the ten: a drill on a repository in use waits, and says "in use" (not "couldn't restore"); a job whose
+    script is still running isn't overdue; every upload of a whole archive gives the server its 30 minutes."""
+    monkeypatch.setattr(BM.time, "sleep", lambda s: None)
+    calls = []
+
+    def busy(ctx):
+        calls.append(1)
+        return (None, "unable to create lock in backend: repository is already locked exclusively by PID 9") \
+            if len(calls) < 4 or ctx.get("always") else ([{"id": "x"}], "")
+    monkeypatch.setattr(BM, "snap_list", busy)
+    ctx = {"repo": "/r"}
+    assert BM._drill_list(ctx, lambda s: None)[0] and "why" not in ctx and len(calls) == 4
+    ctx = {"repo": "/r", "always": True}
+    assert BM._drill_list(ctx, lambda s: None)[0] is None and "in use" in ctx["why"]
+    monkeypatch.undo()
+    script = BM.backup_script_path("restic", "longone")
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("sleep 30; true\n")
+    st = {"restic_jobs": [{"name": "longone", "source": "/x", "repo": "/r", "schedule": "daily",
+                           "created": BM.time.time() - 9 * 86400}]}
+    assert BM.backup_health(st)[0]["stale"]
+    p = subprocess.Popen(["bash", str(script)])
+    try:
+        BM.time.sleep(0.5)
+        row = BM.backup_health(st)[0]
+        assert not row["stale"] and BM.health_cell(row).startswith("⏳ running")
+    finally:
+        p.kill()
+        p.wait()
+        script.unlink()
+    job = {"name": "t", "engine": "tar", "repo": "nas:t", "source": "/x", "sources": ["/x"], "password_file": "/p",
+           "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 6, "schedule": "daily"}
+    body = BM._tar_script_body(job)
+    ups = [ln for ln in body.splitlines() if "rclone copyto" in ln or "rclone rcat" in ln or "rclone moveto" in ln]
+    ups = [ln for ln in ups if "PWCHECK" not in ln]      # (a few bytes to check the password with)
+    assert len(ups) >= 3 and all("--timeout=30m" in ln for ln in ups), ups

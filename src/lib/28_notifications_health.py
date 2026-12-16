@@ -439,6 +439,17 @@ def _interval_guess(sc: str) -> float:
     return 1
 
 
+def script_running_since(path: str) -> float | None:
+    """When the running job script at this path started (by its timer, by hand, as root), or None when it isn't."""
+    want = path.encode()
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            with contextlib.suppress(OSError):
+                if want in (d / "cmdline").read_bytes().split(b"\0")[:4]:
+                    return d.stat().st_mtime
+    return None
+
+
 def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """One row per backup job: when it last succeeded, whether that's too long ago, last check, size."""
     cfg = notify_cfg(state)
@@ -461,11 +472,15 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         new = age is None and r["last_time"] is None and bool(j.get("created")) and limit is not None and \
             now - j["created"] < limit * 86400
         stale = not off and not new and limit is not None and (age is None or age > limit)
+        # (a first copy that takes days isn't overdue while it runs — only if its script is really alive)
+        running = script_running_since(str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh") if kind == "backrest" else
+                                       str(backup_script_path(kind, j["name"]))) if stale else None
+        stale = stale and running is None
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
-                     "new": new,
+                     "new": new, "running": running,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
                      "needs_repair": r.get("needs_repair", False), "off": off, "warned": r.get("warned", False),
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),

@@ -643,7 +643,7 @@ def excl_text(items) -> str:
 # Format 41 (review of 2026-12-15): a mirror's "source emptied" check uses the sync's own exclude list; "keep all" on
 # restic < 0.16; the scheduled restic check finds its address; copy destinations thinned by repository 1's host; Kopia
 # keeps every snapshot on a run whose source is empty.
-SETTINGS_FORMAT = 41
+SETTINGS_FORMAT = 42
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -9148,7 +9148,7 @@ bm_space_ok() {
 
 # A global limit on rclone processes shared by every sync job (MAX_CONCURRENT_JOBS slots).
 acquire_slot() {
-    local i
+    local i SAID=0
     while true; do
         for (( i = 1; i <= MAX_CONCURRENT_JOBS; i++ )); do
             lock_file "$LOCK_DIR/slot.$i"
@@ -9158,6 +9158,8 @@ acquire_slot() {
             fi
             exec {SLOT_FD}>&-
         done
+        (( SAID )) || log_msg "Waiting: $MAX_CONCURRENT_JOBS other syncs are running, the most at once (Settings) - this one starts when one of them ends"
+        SAID=1
         sleep 2
     done
 }
@@ -9552,9 +9554,15 @@ sync_worker() {
             # files are listed, you decide in backupmanager. Approved or asked-for baselines go ahead.)
             join_check() {   # 0 go ahead · 7 held (they differ) · 1 couldn't compare (nothing changed, next run tries)
                 [[ "$FORCE_RESYNC" == 1 || "$ALLOW_DELETES" == 1 ]] && return 0
-                [[ -n "$(rclone lsf -R --files-only "$SOURCE" "${OPTS[@]}" 2>/dev/null | head -n 1)" && \
-                   -n "$(rclone lsf -R --files-only "$DEST" "${OPTS[@]}" 2>/dev/null | head -n 1)" ]] || return 0
-                local D E OUT RCC CHK="$HOLD.checked"
+                local D E OUT RCC CHK="$HOLD.checked" SIDE F1 F1RC
+                for SIDE in "$SOURCE" "$DEST"; do   # (a side with no files at all: nothing can differ)
+                    F1=$(set +o pipefail; rclone lsf -R --files-only "$SIDE" "${OPTS[@]}" 2>/dev/null | head -n 1; exit "${PIPESTATUS[0]}"); F1RC=$?
+                    [[ -n "$F1" ]] && continue
+                    (( F1RC == 0 )) && return 0
+                    # (a listing that failed is never "empty": the baseline would let an older copy win unseen)
+                    log_msg "Couldn't list $SIDE before a two-way baseline (rclone exit $F1RC) - nothing was changed; the next run tries again."
+                    return 1
+                done
                 # (still waiting for you: the full comparison at most once an hour — hashing a big tree on every change)
                 if [[ "$WAS_HELD" == join* && -n "$(find "$CHK" -mmin -60 2>/dev/null)" ]]; then
                     hold "join" "Still waiting: files differ between $SOURCE and $DEST - nothing was changed. Decide in backupmanager."
@@ -9571,8 +9579,12 @@ sync_worker() {
                     # (no checksum both sides know: by size AND time then — files whose size or time differs)
                     local A B
                     A=$(mktemp); B=$(mktemp)
-                    rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" 2>/dev/null | sort > "$A"
-                    rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}" 2>/dev/null | sort > "$B"
+                    if ! rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" > "$A" 2>/dev/null || \
+                       ! rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}" > "$B" 2>/dev/null; then
+                        log_msg "Couldn't list both sides to compare them before a two-way baseline - nothing was changed; the next run tries again."
+                        rm -f "$A" "$B" "$D" "$E"; return 1
+                    fi
+                    sort -o "$A" "$A"; sort -o "$B" "$B"
                     join -t $'\t' "$A" "$B" | awk -F'\t' '$2 != $4 || substr($3, 1, 19) != substr($5, 1, 19) {print $1}' >> "$D"
                     rm -f "$A" "$B"
                 fi
@@ -9867,16 +9879,21 @@ sync_worker() {
                 (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
                 # a listing that fails says nothing, so it holds too — the safe side)
-                if (( DRC == 0 && NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" "${SYNC_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
-                    EMPTIED_SRC=1
+                # (and it's said as that: "couldn't list", never "has no files left")
+                if (( DRC == 0 && NDEL > 0 )); then
+                    local F1 F1RC
+                    F1=$(set +o pipefail; @@VR@@rclone lsf -R --files-only "$SOURCE" --timeout=30m "${SYNC_EXCL[@]}" 2>"$RUN_LOG.count" | head -n 1; exit "${PIPESTATUS[0]}"); F1RC=$?
+                    if [[ -n "$F1" ]]; then rm -f -- "$RUN_LOG.count"
+                    elif (( F1RC != 0 )); then DRC=$F1RC
+                    else EMPTIED_SRC=1; rm -f -- "$RUN_LOG.count"; fi
                 fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 MD=(--max-delete "$ALLOW_MAX")
             fi
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
-                log_msg "ERROR: couldn't count what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
-                { echo "ERROR: couldn't count the deletions first (rclone exit $DRC) - nothing was synced"
+                log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
+                { echo "ERROR: couldn't list the folders to count the deletions first (rclone exit $DRC) - nothing was synced"
                   cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
@@ -10087,26 +10104,9 @@ WATCH_DESC=""
 (( ${#WATCH_REMOTE[@]} > 0 )) && WATCH_DESC="${WATCH_DESC:+$WATCH_DESC; }checking ${WATCH_REMOTE[*]} every ${BISYNC_POLL_SECONDS}s"
 log_msg "Real-time: $WATCH_DESC"
 
-run_job 0
-if (( ${#WATCH_REMOTE[@]} > 0 && BISYNC_POLL_SECONDS > 0 )); then
-    (
-        trap '[[ "${BM_RUNNING:-0}" == 1 ]] && set_status error 0 "stopped before it finished"' EXIT
-        trap 'exit 143' TERM INT
-        while true; do
-            echo "$(( $(date +%s) + BISYNC_POLL_SECONDS ))" > "$STATUS_FILE.next"
-            give_back "$STATUS_FILE.next"
-            sleep "$BISYNC_POLL_SECONDS"
-            log_msg "Checking ${WATCH_REMOTE[*]} for changes (every ${BISYNC_POLL_SECONDS}s)"
-            run_job 0
-        done
-    ) &
-    POLL_PID=$!
-fi
-if (( ${#WATCH_LOCAL[@]} == 0 )); then
-    wait "$POLL_PID"
-    exit $?
-fi
-
+if (( ${#WATCH_LOCAL[@]} > 0 )); then
+# (the watcher starts BEFORE the first run: a file saved during a first copy that takes hours, in a folder already
+# passed, was seen by nobody and stayed behind with the status "ok")
 # inotify follows the folders it started on. When a drive or rclone mount is unplugged and comes back, the folder
 # here is a different one and no change would ever be seen again (while the service still looks fine): notice
 # that and restart, so systemd starts watching the real folder again.
@@ -10132,6 +10132,47 @@ INW_PID=$!
     done
 ) &
 WATCHDOG_PID=$!
+for (( _i = 0; _i < 600; _i++ )); do   # (a big tree takes a while to watch: 5 minutes at most, then it runs anyway)
+    grep -q "Watches established" "$INW_ERR" 2>/dev/null && break
+    kill -0 "$INW_PID" 2>/dev/null || break
+    sleep 0.5
+done
+fi
+
+# A run for a change that was already read: one that couldn't go ahead is tried again — the change would be forgotten
+# otherwise (an earlier run of this sync still going, however long it takes; another computer or job using the place)
+run_change() {
+    local RJ RT=0 W="${BM_RETRY_SECS:-60}"
+    run_job 0; RJ=$?
+    while (( RJ == 4 || ((RJ == 12 || RJ == 13) && RT < 10) )); do
+        sleep "$W"
+        RT=$((RT + 1))
+        (( RJ != 12 && W < 600 )) && W=$(( W * 2 > 600 ? 600 : W * 2 ))
+        run_job 0; RJ=$?
+    done
+    return $RJ
+}
+
+run_change
+if (( ${#WATCH_REMOTE[@]} > 0 && BISYNC_POLL_SECONDS > 0 )); then
+    (
+        exec 3<&-   # (the watcher's list of changes is the main loop's)
+        trap '[[ "${BM_RUNNING:-0}" == 1 ]] && set_status error 0 "stopped before it finished"' EXIT
+        trap 'exit 143' TERM INT
+        while true; do
+            echo "$(( $(date +%s) + BISYNC_POLL_SECONDS ))" > "$STATUS_FILE.next"
+            give_back "$STATUS_FILE.next"
+            sleep "$BISYNC_POLL_SECONDS"
+            log_msg "Checking ${WATCH_REMOTE[*]} for changes (every ${BISYNC_POLL_SECONDS}s)"
+            run_job 0
+        done
+    ) &
+    POLL_PID=$!
+fi
+if (( ${#WATCH_LOCAL[@]} == 0 )); then
+    wait "$POLL_PID"
+    exit $?
+fi
 
 while read -r -u 3 FIRST_CHANGED; do
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
@@ -10142,11 +10183,7 @@ while read -r -u 3 FIRST_CHANGED; do
             break
         fi
     done
-    run_job 0
-    # (another computer was syncing with the shared folder: tried again in a minute — the change that started this
-    # run was already read, and nothing else may come along soon)
-    RJ=$?; RT=0
-    while (( RJ == 12 && RT < 10 )); do sleep 60; RT=$((RT + 1)); run_job 0; RJ=$?; done
+    run_change
 done
 kill "$WATCHDOG_PID" 2>/dev/null
 if ! grep -q "Watches established" "$INW_ERR" 2>/dev/null; then
@@ -10175,7 +10212,7 @@ def sync_dests(job: dict) -> list[str]:
     parts = [d.strip() for d in whole.split(",") if d.strip()]
     # (older settings: a comma joined several places — each a full path or a remote. A piece that's neither
     # ("/mnt/nas/Photos, 2024" → " 2024") means the comma was part of ONE folder's name)
-    if len(parts) > 1 and not all(p.startswith(("/", "~")) or is_remote_location(p) for p in parts):
+    if len(parts) > 1 and not all(p.startswith(("/", "~", "rclone:")) or is_remote_location(p) for p in parts):
         return [whole]
     return parts
 
@@ -15460,15 +15497,16 @@ backup_current() {{
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
             cp -- "$BUILT_TARGET" "$TARGET.partial" && bm_flush "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
         elif command -v rclone >/dev/null 2>&1; then
-            rclone copyto "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
-                rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
+            # (--timeout: how long the server may take to answer after the upload — one archive holds everything)
+            rclone copyto --timeout=30m "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
+                rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
         fi
         log_line "Copying failed — making the archive for $DEST from the folders instead."
     fi
     TAR_ERR=$(mktemp)
     if is_remote; then
         tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
-            | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET.partial" 2>>"$RUN_LOG"
+            | $COMPRESS_CMD | encrypt_stream | rclone rcat --timeout=30m "$TARGET.partial" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
         # (the writing side's errors — a read-only or full disk — in the run's log: the reason shown, not a bare "failed")
@@ -15493,7 +15531,7 @@ backup_current() {{
     # finished: only now under its real name (a run cut off midway leaves a .partial, never a short archive that
     # counts as a kept one — and pushes a good older one out); on disk for real before the rename (a power cut)
     if is_remote; then
-        rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 || {{ log_line "couldn't rename $TARGET.partial"; return 1; }}
+        rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 || {{ log_line "couldn't rename $TARGET.partial"; return 1; }}
     else
         # (a disk that fills up at the last moment: never "created" for an archive that isn't there)
         bm_flush "$TARGET.partial"
@@ -25939,6 +25977,17 @@ def _interval_guess(sc: str) -> float:
     return 1
 
 
+def script_running_since(path: str) -> float | None:
+    """When the running job script at this path started (by its timer, by hand, as root), or None when it isn't."""
+    want = path.encode()
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            with contextlib.suppress(OSError):
+                if want in (d / "cmdline").read_bytes().split(b"\0")[:4]:
+                    return d.stat().st_mtime
+    return None
+
+
 def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """One row per backup job: when it last succeeded, whether that's too long ago, last check, size."""
     cfg = notify_cfg(state)
@@ -25961,11 +26010,15 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         new = age is None and r["last_time"] is None and bool(j.get("created")) and limit is not None and \
             now - j["created"] < limit * 86400
         stale = not off and not new and limit is not None and (age is None or age > limit)
+        # (a first copy that takes days isn't overdue while it runs — only if its script is really alive)
+        running = script_running_since(str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh") if kind == "backrest" else
+                                       str(backup_script_path(kind, j["name"]))) if stale else None
+        stale = stale and running is None
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
-                     "new": new,
+                     "new": new, "running": running,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
                      "needs_repair": r.get("needs_repair", False), "off": off, "warned": r.get("warned", False),
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),
@@ -27714,6 +27767,8 @@ def health_flag(r: dict) -> str:
         return "❌"
     if r["stale"] or r.get("warned"):
         return "⚠️"
+    if r.get("running"):   # (past its time, but its script is at work — a first copy that takes days)
+        return "⏳"
     return "○" if r["last_time"] is None else "✅"
 
 
@@ -27727,6 +27782,8 @@ def health_cell(r: dict) -> str:
             return "❌ index damaged — ≡ Actions → Repair"
         return "❌ last run failed" if r["last_ok"] is False else "❌ " + next(
             x.strip() for x in r["check"].split("·") if "❌" in x).replace("❌", "").strip()
+    if f == "⏳":
+        return f"⏳ running, started {fmt_age((time.time() - r['running']) / 86400)}"
     if f == "⚠️" and not r["stale"]:   # (it ran, but left things out: 📄 the list is in Logs › Skipped files)
         return f"⚠️ made {fmt_age(r['age'])}, not everything — 📄 skipped files"
     if f == "⚠️":
@@ -30155,7 +30212,7 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
         line = f"{'❌' if bad else '✅'} {ctx['repo']}: {ok} identical, {changed} changed since the backup, {bad} failed"
         summary.append(line)
         if bad:
-            failed.append(ctx["repo"])
+            failed.append(ctx["repo"] + (f" ({ctx['why']})" if ctx.get("why") else ""))
     if len(ctxs) > 1:
         log("\n" + "\n".join(summary))
     log(f"=== RESULT: {tot_ok} identical, {tot_changed} changed since the backup, {tot_bad} failed ===")
@@ -30167,10 +30224,28 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
     return 1 if tot_bad else 0
 
 
+REPO_BUSY_RE = re.compile(r"already locked|Failed to create/acquire the lock", re.I)
+
+
+def _drill_list(ctx: dict, log, waits: int = 30) -> tuple[list[dict] | None, str]:
+    """The restore points for a drill. A repository that's in use (a check or a clean-up holds it) isn't a failed
+    restore: waited for, half an hour at most — then said as that (ctx["why"])."""
+    for n in range(waits + 1):
+        snaps, err = snap_list(ctx)
+        if snaps is not None or not REPO_BUSY_RE.search(err or ""):
+            return snaps, err
+        if n == 0:
+            log("⏳ The repository is in use (a check or a clean-up) — waiting for it…")
+        if n < waits:
+            time.sleep(60)
+    ctx["why"] = "in use by another run for half an hour, so not tested"
+    return None, err
+
+
 def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int]:
     """One destination: (identical, changed since the backup, failed). Can't list or find files = 1 failure."""
     import random
-    snaps, err = snap_list(ctx)
+    snaps, err = _drill_list(ctx, log)
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
         return 0, 0, 1
@@ -30224,8 +30299,12 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
                                                     *restic_selinux_skip()), timeout=1800)
             else:
                 cmd, env = snap_restore_cmd(ctx, snap, p, tgt, False)
-                r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
-                rc, out = r.returncode, r.stdout + r.stderr
+                try:   # (a tar archive is read from its start for every file: hours for a big one)
+                    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=6 * 3600)
+                    rc, out = r.returncode, r.stdout + r.stderr
+                except subprocess.TimeoutExpired:
+                    ctx["why"] = "reading one file back took over 6 hours, so it couldn't be tested"
+                    rc, out = 124, ctx["why"]
             restored = os.path.join(tgt, p.lstrip("/")) if ctx["kind"] != "tar" else \
                 os.path.join(tgt, tar_snap_base(ctx, snap["id"]).lstrip("/"), os.path.relpath(p, tar_snap_base(ctx, snap["id"])))
             h_rest = _sha256_file(restored, sudo)
@@ -30313,7 +30392,16 @@ def live_path(maps, p):
 
 def one(d):
     cmd = d["cmd"]
-    rc, out = run(cmd + ["snapshots", "--json", *d["filter"]], 600)
+    for n in range(31):   # (in use — a check or a clean-up holds it: waited for, half an hour at most; not a failed restore)
+        rc, out = run(cmd + ["snapshots", "--json", *d["filter"]], 600)
+        if rc == 0 or "already locked" not in (out or ""):
+            break
+        if n == 0:
+            log("⏳ The repository is in use (a check or a clean-up) — waiting for it…")
+        if n == 30:
+            d["why"] = "in use by another run for half an hour, so not tested"
+        else:
+            time.sleep(60)
     try:
         snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
     except ValueError:
@@ -30414,7 +30502,7 @@ def main():
         summary.append(f"{'❌' if res[2] else '✅'} {d['show']}: {res[0]} identical, {res[1]} changed since the "
                        f"backup, {res[2]} failed")
         if res[2]:
-            failed.append(d["show"])
+            failed.append(d["show"] + (f" ({d['why']})" if d.get("why") else ""))
     if len(dests) > 1:
         log("\n" + "\n".join(summary))
     log(f"=== RESULT: {tot[0]} identical, {tot[1]} changed since the backup, {tot[2]} failed ===")
@@ -42944,13 +43032,16 @@ class BackupManagerApp(App):
                                                         "now") + " — nothing was moved. Press ▶ Sync now: it syncs as "
                                           "usual from there.")
                     return
-                rc, out = _run_quiet(emptied_move_cmd(job, stamp), timeout=3600)
+                rc, out = _run_quiet(emptied_move_cmd(job, stamp), timeout=None)   # (as long as it takes: cut off
+                # half-way, the files already moved looked deleted)
                 self.call_from_thread(done, rc, out)
 
             def done(rc: int, out: str) -> None:
                 if rc != 0:
-                    self._result("🗑 Apply the deletion", False, f"Moving the files aside on {other} failed — nothing "
-                                 f"else was changed:\n{out.strip()[-500:]}")
+                    self._result("🗑 Apply the deletion", False, f"Moving the files aside on {other} didn't finish. "
+                                 f"Some may already be in .backupmanager-kept/deleted-{stamp} there; the rest are "
+                                 "where they were. Run this again to move the rest, or move them back out of that "
+                                 f"folder — it's cleared after the job's days.\n\n{out.strip()[-500:]}")
                     return
                 log_activity("Sync", f"Applied 'everything deleted' of {job.get('label') or job['id']}",
                              f"{other} → .backupmanager-kept/deleted-{stamp}")
@@ -60124,7 +60215,7 @@ class BackupManagerApp(App):
             if not self.require_dep_ids(needs, "Send snapshot"):
                 return
             if is_rclone_remote(dest):
-                sink = f"rclone rcat {shlex.quote(dest)}"
+                sink = f"rclone rcat --timeout=30m {shlex.quote(dest)}"
             else:
                 dest = os.path.expanduser(dest)
                 Path(dest).parent.mkdir(parents=True, exist_ok=True)
@@ -61933,7 +62024,7 @@ class BackupManagerApp(App):
         cmd = [
             "rclone", "copy", src, dst, *flags,
             "--exclude", ".sync",
-            "--transfers=4", "--checkers=16", "--retries=3",
+            "--transfers=4", "--checkers=16", "--retries=3", "--timeout=30m",   # (a slow server's answer, as syncs)
             "--rc", f"--rc-addr=127.0.0.1:{port}",          # live progress in the Active Jobs table
             "--stats=1m", "--stats-one-line",
             "--log-level=INFO", f"--log-file={log_file}",

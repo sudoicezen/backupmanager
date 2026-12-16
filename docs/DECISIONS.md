@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [When fixes go round in circles: choose, or let the user choose (decided 2026-12-15)](#when-fixes-go-round-in-circles-choose-or-let-the-user-choose-decided-2026-12-15)
 - [A sync waits up to 30 minutes for a server's answer (decided 2026-12-15)](#a-sync-waits-up-to-30-minutes-for-a-servers-answer-decided-2026-12-15)
 - [Round 7 of the review: what was decided while fixing it (decided 2026-12-15)](#round-7-of-the-review-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [A plan backed up from a ZFS snapshot stays a root plan (decided 2026-12-15)](#a-plan-backed-up-from-a-zfs-snapshot-stays-a-root-plan-decided-2026-12-15)
@@ -83,6 +84,14 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## When fixes go round in circles: choose, or let the user choose (decided 2026-12-15)
+
+The owner: when a fix breaks something else and the next one leads back to the first, stop. Write down what each way costs, then
+either take the lesser of the two evils (the user's data first), or — when the right answer depends on someone's own setup — show
+it as a setting where that backup, sync or remote host is configured, with a safe default and one plain sentence on what each
+choice costs. A setting is for a real trade-off (how long to wait for a slow server, how long to keep copies), never a way
+round fixing a bug. It adds to the earlier rule: fixes at the shared place, a 4th regression in one area goes to the owner.
 
 ## A sync waits up to 30 minutes for a server's answer (decided 2026-12-15)
 

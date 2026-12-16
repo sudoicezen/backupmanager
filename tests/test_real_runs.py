@@ -1626,6 +1626,124 @@ def test_a_server_slow_to_answer_after_an_upload_gets_the_file_once(tmp_path):
         srv.shutdown()
 
 
+def _realtime(tmp_path, jid, n_big=12):
+    """A real-time mirror of a folder with enough in it for a run to take a while (slowed down)."""
+    if not shutil.which("rclone") or not shutil.which("inotifywait"):
+        pytest.skip("needs rclone and inotifywait")
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        assert BM.ensure_sync_marker(str(d))[0]
+    (a / "aa").mkdir()
+    (a / "aa" / "first.txt").write_text("1")
+    (a / "zz.bin").write_bytes(os.urandom(n_big * 512 * 1024))
+    job = {"id": jid, "label": jid, "source": str(a), "dest": str(b), "mode": "oneway", "trigger": "realtime",
+           "tool": "rclone", "bwlimit": 0.5, "settle_seconds": "1", "max_wait_seconds": "5"}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    assert BM.apply_sync_job(st, job)[0]
+    return a, b, job
+
+
+def _until(what, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if what():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def test_realtime_sees_a_file_saved_during_the_first_run(home, tmp_path):
+    """Pass 2 of the ten: the watcher started only after the first run — a file saved meanwhile, in a folder already
+    passed, was never synced and the status said ok. Real script, real inotifywait."""
+    (tmp_path / "x").mkdir()
+    a, b, job = _realtime(tmp_path / "x", "rt-first")
+    p = subprocess.Popen(["bash", job["script_path"], "--watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env={**os.environ, "BM_RETRY_SECS": "2"}, start_new_session=True)
+    try:
+        assert _until(lambda: (b / "aa" / "first.txt").exists(), 60)
+        assert not (b / "zz.bin").exists(), "the first run was over too soon for this test"
+        (a / "aa" / "late.txt").write_text("late")
+        assert _until(lambda: (b / "aa" / "late.txt").exists(), 90), "a file saved during the first run was forgotten"
+    finally:
+        os.killpg(p.pid, 15)
+        p.wait(30)
+
+
+def test_realtime_change_during_a_manual_run_is_not_forgotten(home, tmp_path):
+    """Pass 2 of the ten: a change while ▶ Sync now was running got "already running" and was dropped for good."""
+    (tmp_path / "y").mkdir()
+    a, b, job = _realtime(tmp_path / "y", "rt-busy", n_big=1)
+    env = {**os.environ, "BM_RETRY_SECS": "2"}
+    p = subprocess.Popen(["bash", job["script_path"], "--watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env=env, start_new_session=True)
+    m = None
+    try:
+        assert _until(lambda: (b / "zz.bin").exists(), 60)
+        time.sleep(4)
+        busy = subprocess.run(["grep", "-n", "flock -n 200", job["script_path"]], capture_output=True, text=True).stdout
+        assert busy
+        lock = next(iter(sorted(BM.sync_run_dirs(job)["locks"].glob("*.lock"), key=lambda f: -f.stat().st_mtime)), None) \
+            if "locks" in BM.sync_run_dirs(job) else None
+        if lock is None:
+            found = subprocess.run(["find", os.environ["HOME"], str(tmp_path), "-name", "*.lock", "-mmin", "-2"],
+                                   capture_output=True, text=True).stdout.split()
+            assert found, "no lock file found"
+        m = [subprocess.Popen(["flock", f, "sleep", "15"]) for f in ([str(lock)] if lock else found)]
+        time.sleep(1)
+        (a / "aa" / "while-busy.txt").write_text("x")
+        time.sleep(9)
+        assert not (b / "aa" / "while-busy.txt").exists(), "the lock didn't hold this run"
+        assert _until(lambda: (b / "aa" / "while-busy.txt").exists(), 60), "the change was forgotten"
+    finally:
+        for x in m or []:
+            x.kill()
+        os.killpg(p.pid, 15)
+        p.wait(30)
+
+
+def test_a_failed_listing_is_never_an_empty_side(tmp_path):
+    """Pass 2 of the ten: one listing that failed (a network blip) before a two-way baseline read as "that side is
+    empty" — the baseline went ahead and an old copy with a fresh date won over the real edit. And a mirror's source
+    that couldn't be listed was held as "has no files left". Real script; an rclone that fails one listing."""
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    ver = [int(x) for x in subprocess.run(["rclone", "version"], capture_output=True, text=True, timeout=30)
+           .stdout.split()[1].lstrip("v").split("-")[0].split(".")[:2]]
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "rclone").write_text(f'#!/bin/bash\nif [[ "$1" == lsf && " $* " == *" -R "* && "$*" == *"$BAD"* && -n "$BAD" ]]; '
+                                 f'then echo "couldn\'t connect" >&2; exit 1; fi\nexec {shutil.which("rclone")} "$@"\n')
+    (fake / "rclone").chmod(0o755)
+    for mode in (["bisync"] if ver >= [1, 66] else []) + ["oneway"]:
+        a, b = tmp_path / mode / "a", tmp_path / mode / "b"
+        for d in (a, b):
+            d.mkdir(parents=True)
+            assert BM.ensure_sync_marker(str(d))[0]
+        (a / "doc.txt").write_text("the real edit, longer")
+        (b / "doc.txt").write_text("old copy")
+        os.utime(a / "doc.txt", (time.time() - 86400,) * 2)
+        if mode == "oneway":
+            (b / "doc.txt").unlink()
+            (b / "gone.txt").write_text("x")
+        job = {"id": f"lst-{mode}", "label": mode, "source": str(a), "dest": str(b), "mode": mode, "trigger": "manual",
+               "tool": "rclone"}
+        assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+        s = Path(job["script_path"])       # (the script sets its own safe PATH: the stand-in goes in front there)
+        s.write_text(s.read_text().replace('export PATH="', f'export PATH="{fake}:'))
+        env = {**os.environ, "BAD": str(a)}
+        subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=200, env=env)
+        log = "\n".join(ln for p in BM.sync_run_dirs(job)["log"].glob("*") for ln in p.read_text(errors="replace")
+                        .splitlines() if f"[lst-{mode}]" in ln or "ERROR: couldn" in ln)
+        assert "has no files left" not in log and "ouldn't list" in log, (mode, log[-2500:])
+        assert (a / "doc.txt").read_text() == "the real edit, longer"
+        if mode == "oneway":
+            assert (b / "gone.txt").exists()
+            subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=200,
+                           env={**env, "BAD": ""})
+            assert not (b / "gone.txt").exists() and (b / "doc.txt").exists()      # (and it works again by itself)
+
+
 def test_baseline_hold_without_a_shared_checksum(tmp_path):
     """Review of .208: a side with no checksum both share (an encrypted remote, SFTP without md5sum) — rclone check
     compared sizes only, a same-size edit looked identical, and the old copy won the baseline. By size AND time then.

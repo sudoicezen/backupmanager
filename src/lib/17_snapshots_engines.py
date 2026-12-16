@@ -1123,15 +1123,16 @@ backup_current() {{
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
             cp -- "$BUILT_TARGET" "$TARGET.partial" && bm_flush "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
         elif command -v rclone >/dev/null 2>&1; then
-            rclone copyto "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
-                rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
+            # (--timeout: how long the server may take to answer after the upload — one archive holds everything)
+            rclone copyto --timeout=30m "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
+                rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ echo "$NAME" >> "$(made_list)"; BACKUP_NOTE="copied $NAME"; return 0; }}
         fi
         log_line "Copying failed — making the archive for $DEST from the folders instead."
     fi
     TAR_ERR=$(mktemp)
     if is_remote; then
         tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
-            | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET.partial" 2>>"$RUN_LOG"
+            | $COMPRESS_CMD | encrypt_stream | rclone rcat --timeout=30m "$TARGET.partial" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
         # (the writing side's errors — a read-only or full disk — in the run's log: the reason shown, not a bare "failed")
@@ -1156,7 +1157,7 @@ backup_current() {{
     # finished: only now under its real name (a run cut off midway leaves a .partial, never a short archive that
     # counts as a kept one — and pushes a good older one out); on disk for real before the rename (a power cut)
     if is_remote; then
-        rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 || {{ log_line "couldn't rename $TARGET.partial"; return 1; }}
+        rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 || {{ log_line "couldn't rename $TARGET.partial"; return 1; }}
     else
         # (a disk that fills up at the last moment: never "created" for an archive that isn't there)
         bm_flush "$TARGET.partial"

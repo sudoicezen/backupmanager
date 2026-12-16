@@ -714,7 +714,7 @@ bm_space_ok() {
 
 # A global limit on rclone processes shared by every sync job (MAX_CONCURRENT_JOBS slots).
 acquire_slot() {
-    local i
+    local i SAID=0
     while true; do
         for (( i = 1; i <= MAX_CONCURRENT_JOBS; i++ )); do
             lock_file "$LOCK_DIR/slot.$i"
@@ -724,6 +724,8 @@ acquire_slot() {
             fi
             exec {SLOT_FD}>&-
         done
+        (( SAID )) || log_msg "Waiting: $MAX_CONCURRENT_JOBS other syncs are running, the most at once (Settings) - this one starts when one of them ends"
+        SAID=1
         sleep 2
     done
 }
@@ -1118,9 +1120,15 @@ sync_worker() {
             # files are listed, you decide in backupmanager. Approved or asked-for baselines go ahead.)
             join_check() {   # 0 go ahead · 7 held (they differ) · 1 couldn't compare (nothing changed, next run tries)
                 [[ "$FORCE_RESYNC" == 1 || "$ALLOW_DELETES" == 1 ]] && return 0
-                [[ -n "$(rclone lsf -R --files-only "$SOURCE" "${OPTS[@]}" 2>/dev/null | head -n 1)" && \
-                   -n "$(rclone lsf -R --files-only "$DEST" "${OPTS[@]}" 2>/dev/null | head -n 1)" ]] || return 0
-                local D E OUT RCC CHK="$HOLD.checked"
+                local D E OUT RCC CHK="$HOLD.checked" SIDE F1 F1RC
+                for SIDE in "$SOURCE" "$DEST"; do   # (a side with no files at all: nothing can differ)
+                    F1=$(set +o pipefail; rclone lsf -R --files-only "$SIDE" "${OPTS[@]}" 2>/dev/null | head -n 1; exit "${PIPESTATUS[0]}"); F1RC=$?
+                    [[ -n "$F1" ]] && continue
+                    (( F1RC == 0 )) && return 0
+                    # (a listing that failed is never "empty": the baseline would let an older copy win unseen)
+                    log_msg "Couldn't list $SIDE before a two-way baseline (rclone exit $F1RC) - nothing was changed; the next run tries again."
+                    return 1
+                done
                 # (still waiting for you: the full comparison at most once an hour — hashing a big tree on every change)
                 if [[ "$WAS_HELD" == join* && -n "$(find "$CHK" -mmin -60 2>/dev/null)" ]]; then
                     hold "join" "Still waiting: files differ between $SOURCE and $DEST - nothing was changed. Decide in backupmanager."
@@ -1137,8 +1145,12 @@ sync_worker() {
                     # (no checksum both sides know: by size AND time then — files whose size or time differs)
                     local A B
                     A=$(mktemp); B=$(mktemp)
-                    rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" 2>/dev/null | sort > "$A"
-                    rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}" 2>/dev/null | sort > "$B"
+                    if ! rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" > "$A" 2>/dev/null || \
+                       ! rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}" > "$B" 2>/dev/null; then
+                        log_msg "Couldn't list both sides to compare them before a two-way baseline - nothing was changed; the next run tries again."
+                        rm -f "$A" "$B" "$D" "$E"; return 1
+                    fi
+                    sort -o "$A" "$A"; sort -o "$B" "$B"
                     join -t $'\t' "$A" "$B" | awk -F'\t' '$2 != $4 || substr($3, 1, 19) != substr($5, 1, 19) {print $1}' >> "$D"
                     rm -f "$A" "$B"
                 fi
@@ -1433,16 +1445,21 @@ sync_worker() {
                 (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
                 # (a source emptied but for its .sync marker — rm -rf Folder/*: everything would go, however few;
                 # a listing that fails says nothing, so it holds too — the safe side)
-                if (( DRC == 0 && NDEL > 0 )) && [[ -z "$(@@VR@@rclone lsf -R --files-only "$SOURCE" "${SYNC_EXCL[@]}" 2>/dev/null | head -n 1)" ]]; then
-                    EMPTIED_SRC=1
+                # (and it's said as that: "couldn't list", never "has no files left")
+                if (( DRC == 0 && NDEL > 0 )); then
+                    local F1 F1RC
+                    F1=$(set +o pipefail; @@VR@@rclone lsf -R --files-only "$SOURCE" --timeout=30m "${SYNC_EXCL[@]}" 2>"$RUN_LOG.count" | head -n 1; exit "${PIPESTATUS[0]}"); F1RC=$?
+                    if [[ -n "$F1" ]]; then rm -f -- "$RUN_LOG.count"
+                    elif (( F1RC != 0 )); then DRC=$F1RC
+                    else EMPTIED_SRC=1; rm -f -- "$RUN_LOG.count"; fi
                 fi
             elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
                 MD=(--max-delete "$ALLOW_MAX")
             fi
             if (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
-                log_msg "ERROR: couldn't count what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
-                { echo "ERROR: couldn't count the deletions first (rclone exit $DRC) - nothing was synced"
+                log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
+                { echo "ERROR: couldn't list the folders to count the deletions first (rclone exit $DRC) - nothing was synced"
                   cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
@@ -1653,26 +1670,9 @@ WATCH_DESC=""
 (( ${#WATCH_REMOTE[@]} > 0 )) && WATCH_DESC="${WATCH_DESC:+$WATCH_DESC; }checking ${WATCH_REMOTE[*]} every ${BISYNC_POLL_SECONDS}s"
 log_msg "Real-time: $WATCH_DESC"
 
-run_job 0
-if (( ${#WATCH_REMOTE[@]} > 0 && BISYNC_POLL_SECONDS > 0 )); then
-    (
-        trap '[[ "${BM_RUNNING:-0}" == 1 ]] && set_status error 0 "stopped before it finished"' EXIT
-        trap 'exit 143' TERM INT
-        while true; do
-            echo "$(( $(date +%s) + BISYNC_POLL_SECONDS ))" > "$STATUS_FILE.next"
-            give_back "$STATUS_FILE.next"
-            sleep "$BISYNC_POLL_SECONDS"
-            log_msg "Checking ${WATCH_REMOTE[*]} for changes (every ${BISYNC_POLL_SECONDS}s)"
-            run_job 0
-        done
-    ) &
-    POLL_PID=$!
-fi
-if (( ${#WATCH_LOCAL[@]} == 0 )); then
-    wait "$POLL_PID"
-    exit $?
-fi
-
+if (( ${#WATCH_LOCAL[@]} > 0 )); then
+# (the watcher starts BEFORE the first run: a file saved during a first copy that takes hours, in a folder already
+# passed, was seen by nobody and stayed behind with the status "ok")
 # inotify follows the folders it started on. When a drive or rclone mount is unplugged and comes back, the folder
 # here is a different one and no change would ever be seen again (while the service still looks fine): notice
 # that and restart, so systemd starts watching the real folder again.
@@ -1698,6 +1698,47 @@ INW_PID=$!
     done
 ) &
 WATCHDOG_PID=$!
+for (( _i = 0; _i < 600; _i++ )); do   # (a big tree takes a while to watch: 5 minutes at most, then it runs anyway)
+    grep -q "Watches established" "$INW_ERR" 2>/dev/null && break
+    kill -0 "$INW_PID" 2>/dev/null || break
+    sleep 0.5
+done
+fi
+
+# A run for a change that was already read: one that couldn't go ahead is tried again — the change would be forgotten
+# otherwise (an earlier run of this sync still going, however long it takes; another computer or job using the place)
+run_change() {
+    local RJ RT=0 W="${BM_RETRY_SECS:-60}"
+    run_job 0; RJ=$?
+    while (( RJ == 4 || ((RJ == 12 || RJ == 13) && RT < 10) )); do
+        sleep "$W"
+        RT=$((RT + 1))
+        (( RJ != 12 && W < 600 )) && W=$(( W * 2 > 600 ? 600 : W * 2 ))
+        run_job 0; RJ=$?
+    done
+    return $RJ
+}
+
+run_change
+if (( ${#WATCH_REMOTE[@]} > 0 && BISYNC_POLL_SECONDS > 0 )); then
+    (
+        exec 3<&-   # (the watcher's list of changes is the main loop's)
+        trap '[[ "${BM_RUNNING:-0}" == 1 ]] && set_status error 0 "stopped before it finished"' EXIT
+        trap 'exit 143' TERM INT
+        while true; do
+            echo "$(( $(date +%s) + BISYNC_POLL_SECONDS ))" > "$STATUS_FILE.next"
+            give_back "$STATUS_FILE.next"
+            sleep "$BISYNC_POLL_SECONDS"
+            log_msg "Checking ${WATCH_REMOTE[*]} for changes (every ${BISYNC_POLL_SECONDS}s)"
+            run_job 0
+        done
+    ) &
+    POLL_PID=$!
+fi
+if (( ${#WATCH_LOCAL[@]} == 0 )); then
+    wait "$POLL_PID"
+    exit $?
+fi
 
 while read -r -u 3 FIRST_CHANGED; do
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
@@ -1708,11 +1749,7 @@ while read -r -u 3 FIRST_CHANGED; do
             break
         fi
     done
-    run_job 0
-    # (another computer was syncing with the shared folder: tried again in a minute — the change that started this
-    # run was already read, and nothing else may come along soon)
-    RJ=$?; RT=0
-    while (( RJ == 12 && RT < 10 )); do sleep 60; RT=$((RT + 1)); run_job 0; RJ=$?; done
+    run_change
 done
 kill "$WATCHDOG_PID" 2>/dev/null
 if ! grep -q "Watches established" "$INW_ERR" 2>/dev/null; then
@@ -1741,7 +1778,7 @@ def sync_dests(job: dict) -> list[str]:
     parts = [d.strip() for d in whole.split(",") if d.strip()]
     # (older settings: a comma joined several places — each a full path or a remote. A piece that's neither
     # ("/mnt/nas/Photos, 2024" → " 2024") means the comma was part of ONE folder's name)
-    if len(parts) > 1 and not all(p.startswith(("/", "~")) or is_remote_location(p) for p in parts):
+    if len(parts) > 1 and not all(p.startswith(("/", "~", "rclone:")) or is_remote_location(p) for p in parts):
         return [whole]
     return parts
 

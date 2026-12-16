@@ -26,7 +26,7 @@
         cmd = [
             "rclone", "copy", src, dst, *flags,
             "--exclude", ".sync",
-            "--transfers=4", "--checkers=16", "--retries=3",
+            "--transfers=4", "--checkers=16", "--retries=3", "--timeout=30m",   # (a slow server's answer, as syncs)
             "--rc", f"--rc-addr=127.0.0.1:{port}",          # live progress in the Active Jobs table
             "--stats=1m", "--stats-one-line",
             "--log-level=INFO", f"--log-file={log_file}",

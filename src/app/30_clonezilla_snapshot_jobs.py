@@ -312,7 +312,7 @@
             if not self.require_dep_ids(needs, "Send snapshot"):
                 return
             if is_rclone_remote(dest):
-                sink = f"rclone rcat {shlex.quote(dest)}"
+                sink = f"rclone rcat --timeout=30m {shlex.quote(dest)}"
             else:
                 dest = os.path.expanduser(dest)
                 Path(dest).parent.mkdir(parents=True, exist_ok=True)

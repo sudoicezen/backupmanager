@@ -461,7 +461,7 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
         line = f"{'❌' if bad else '✅'} {ctx['repo']}: {ok} identical, {changed} changed since the backup, {bad} failed"
         summary.append(line)
         if bad:
-            failed.append(ctx["repo"])
+            failed.append(ctx["repo"] + (f" ({ctx['why']})" if ctx.get("why") else ""))
     if len(ctxs) > 1:
         log("\n" + "\n".join(summary))
     log(f"=== RESULT: {tot_ok} identical, {tot_changed} changed since the backup, {tot_bad} failed ===")
@@ -473,10 +473,28 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
     return 1 if tot_bad else 0
 
 
+REPO_BUSY_RE = re.compile(r"already locked|Failed to create/acquire the lock", re.I)
+
+
+def _drill_list(ctx: dict, log, waits: int = 30) -> tuple[list[dict] | None, str]:
+    """The restore points for a drill. A repository that's in use (a check or a clean-up holds it) isn't a failed
+    restore: waited for, half an hour at most — then said as that (ctx["why"])."""
+    for n in range(waits + 1):
+        snaps, err = snap_list(ctx)
+        if snaps is not None or not REPO_BUSY_RE.search(err or ""):
+            return snaps, err
+        if n == 0:
+            log("⏳ The repository is in use (a check or a clean-up) — waiting for it…")
+        if n < waits:
+            time.sleep(60)
+    ctx["why"] = "in use by another run for half an hour, so not tested"
+    return None, err
+
+
 def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int]:
     """One destination: (identical, changed since the backup, failed). Can't list or find files = 1 failure."""
     import random
-    snaps, err = snap_list(ctx)
+    snaps, err = _drill_list(ctx, log)
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
         return 0, 0, 1
@@ -530,8 +548,12 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
                                                     *restic_selinux_skip()), timeout=1800)
             else:
                 cmd, env = snap_restore_cmd(ctx, snap, p, tgt, False)
-                r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
-                rc, out = r.returncode, r.stdout + r.stderr
+                try:   # (a tar archive is read from its start for every file: hours for a big one)
+                    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=6 * 3600)
+                    rc, out = r.returncode, r.stdout + r.stderr
+                except subprocess.TimeoutExpired:
+                    ctx["why"] = "reading one file back took over 6 hours, so it couldn't be tested"
+                    rc, out = 124, ctx["why"]
             restored = os.path.join(tgt, p.lstrip("/")) if ctx["kind"] != "tar" else \
                 os.path.join(tgt, tar_snap_base(ctx, snap["id"]).lstrip("/"), os.path.relpath(p, tar_snap_base(ctx, snap["id"])))
             h_rest = _sha256_file(restored, sudo)
@@ -619,7 +641,16 @@ def live_path(maps, p):
 
 def one(d):
     cmd = d["cmd"]
-    rc, out = run(cmd + ["snapshots", "--json", *d["filter"]], 600)
+    for n in range(31):   # (in use — a check or a clean-up holds it: waited for, half an hour at most; not a failed restore)
+        rc, out = run(cmd + ["snapshots", "--json", *d["filter"]], 600)
+        if rc == 0 or "already locked" not in (out or ""):
+            break
+        if n == 0:
+            log("⏳ The repository is in use (a check or a clean-up) — waiting for it…")
+        if n == 30:
+            d["why"] = "in use by another run for half an hour, so not tested"
+        else:
+            time.sleep(60)
     try:
         snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
     except ValueError:
@@ -720,7 +751,7 @@ def main():
         summary.append(f"{'❌' if res[2] else '✅'} {d['show']}: {res[0]} identical, {res[1]} changed since the "
                        f"backup, {res[2]} failed")
         if res[2]:
-            failed.append(d["show"])
+            failed.append(d["show"] + (f" ({d['why']})" if d.get("why") else ""))
     if len(dests) > 1:
         log("\n" + "\n".join(summary))
     log(f"=== RESULT: {tot[0]} identical, {tot[1]} changed since the backup, {tot[2]} failed ===")

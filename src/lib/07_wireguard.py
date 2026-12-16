@@ -586,7 +586,8 @@ $S install -d -m 700 /etc/wireguard || exit 4
 [ -f "/etc/wireguard/$IF.conf" ] && $S cp -p "/etc/wireguard/$IF.conf" "/etc/wireguard/$IF.conf.bak-backupmanager"
 $S install -m 600 "$HOME/.bm-wg-$IF.conf" "/etc/wireguard/$IF.conf" || exit 5
 rm -f "$HOME/.bm-wg-$IF.conf"
-# (which key is in place now — its PUBLIC half: asked for when this connection is lost before the end)
+# (which key is in place now — its PUBLIC half, left there: asked for when this connection is lost, also at the very
+# end — restarting the tunnel cuts an SSH that goes through it, while this script still runs to its last line)
 printf '%s\n' "$KEY" > "$HOME/.bm-wg-$IF.installed"
 echo "    Installed /etc/wireguard/$IF.conf"
 if [ "$START" = 1 ]; then
@@ -595,7 +596,6 @@ if [ "$START" = 1 ]; then
   echo "    Started wg-quick@$IF (and enabled at boot)"
   $S wg show "$IF" 2>/dev/null | head -n 12
 fi
-rm -f "$HOME/.bm-wg-$IF.installed"
 echo BM_WG_OK
 """
 # After a deploy that wasn't confirmed: was the new config installed? (the copied config goes first: an install still

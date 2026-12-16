@@ -71,6 +71,12 @@ def test_your_own_mount_isnt_replaced_by_the_system_unit_it_came_from(units, tmp
                      "unit_path": str(s / "rclone-gdrive.service")}]
     BM.scan_existing_services(st)
     assert st["mounts"][0]["scope"] == "user"
+    # your service's file is gone (deleted by hand): the system one mounts the folder, and is the one shown
+    gone = {"mounts": [dict(st["mounts"][0])], "syncs": []}
+    (u / "rclone-mount-rclone-gdrive.service").rename(tmp_path / "aside")
+    BM.scan_existing_services(gone)
+    assert [(m["scope"], m["unit_name"]) for m in gone["mounts"]] == [("system", "rclone-gdrive.service")]
+    (tmp_path / "aside").rename(u / "rclone-mount-rclone-gdrive.service")
     # a system mount nobody took over is still found, and kept up to date
     (u / "rclone-mount-rclone-gdrive.service").unlink()
     st = {"mounts": [], "syncs": []}
@@ -304,6 +310,19 @@ def test_another_drive_isnt_taken_for_the_right_one(tmp_path, monkeypatch):
     app._crumb_other_drive = types.MethodType(APP._crumb_other_drive, app)
     APP._crumb_show(app, BM.crumb_problems(st), {})
     pick = next(fn for label, fn in menu.items() if label.startswith("🔁"))
+    # the right drive is back (or a third one is in) by the time of the yes: that yes wasn't for it
+    ask = app._confirm
+    note = usb / BM.CRUMB_NAME
+    was = note.read_text()
+
+    def swapped(title, text, label, go, variant=""):
+        note.write_text(was.replace("otherdrive", "thirddrive"))
+        go()
+        note.write_text(was)
+    app._confirm = swapped
+    pick()
+    assert app.said[-1].startswith("False Nothing was changed") and BM.crumb_problems(st)[0]["id"] == first
+    app._confirm = ask
     menu["fail"] = True
     pick()
     assert app.said[-1].startswith("False") and BM.crumb_problems(st)     # its script still knows the old one: still shown

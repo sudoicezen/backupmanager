@@ -116,8 +116,13 @@
         self._menu_fns("🧭 Breadcrumbs: pick one to point its jobs at the new place", items)
 
     def _crumb_other_drive(self, path: str) -> None:
+        asked = (crumb_read(path) or {}).get("id")
+
         def go() -> None:
             notes = []
+            if not asked or (crumb_read(path) or {}).get("id") != asked:     # (the yes was for the drive that was there then)
+                self._result("🧭 New drive", False, f"Nothing was changed: what's at {path} isn't what was there when you were asked. Scan again.")
+                return
             for kind, job, was in crumb_accept(self.state, path):
                 if kind == "sync":      # (its script doesn't check the note: only the Doctor does)
                     ensure_job_crumbs(kind, job)
@@ -132,7 +137,7 @@
             self.refresh_all()
             self._result("🧭 New drive", bool(notes) and not any(n.startswith("❌") for n in notes),
                          f"These jobs now use what's at {path}:\n\n" + "\n".join(notes) if notes else
-                         f"Nothing was changed: there's no breadcrumb at {path} any more. Scan again.")
+                         f"Nothing was changed: no job knows {path} by another breadcrumb any more. Scan again.")
             self._doctor_run()
         self._confirm(f"Use what's at {path} from now on?",
                       "Its breadcrumb belongs to another drive or folder than the one your jobs know, so they skip it. Say yes "

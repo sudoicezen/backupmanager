@@ -893,10 +893,11 @@ def scan_existing_services(state: dict) -> dict:
     new_mounts_added = 0
     for fm in found_mounts:
         # (your own service of that name — in the list, or just found — stays: the system one you took it over from, its file still
-        # there, replaced it at every start, and the healthy mount was then "blocking" and taken down)
+        # there, replaced it at every start, and the healthy mount was then "blocking" and taken down. Only while your service's own
+        # file is there: without it the system one is the one that mounts the folder, and it's the one to show)
         mine = existing_by_name.get(fm["name"])
         if fm.get("scope") == "system" and mine and mine.get("scope", "user") == "user" and \
-                not str(mine.get("unit_path") or "").startswith(f"{SYSTEMD_SYSTEM_DIR}/"):
+                (SYSTEMD_USER_DIR / (mine.get("unit_name") or f"rclone-mount-{mine['name']}.service")).exists():
             continue
         if fm["name"] in existing_by_name:
             existing_by_name[fm["name"]] = {**existing_by_name[fm["name"]], **fm}

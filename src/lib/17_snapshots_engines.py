@@ -1301,6 +1301,10 @@ backup_current() {{
     if (( TAR_RC > 1 || PIPE_FAIL )); then
         if [[ " ${{RCS[*]}} " == *" 143 "* || " ${{RCS[*]}} " == *" 137 "* ]]; then   # (stopped: the watchdog said why, just above)
             log_line "ERROR: the archive couldn't be made: a step was stopped (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — see the line above"
+        elif [[ " ${{RCS[*]}} " == *" 127 "* ]]; then      # (a program that isn't there: "is the disk full?" sent people looking in the wrong place)
+            local P MISS=""
+            for P in tar "${{COMPRESS_CMD%% *}}" $([[ "$ENCRYPT" == 1 ]] && echo gpg) $(is_remote && echo rclone); do command -v "$P" >/dev/null 2>&1 || MISS+="${{MISS:+, }}$P"; done
+            log_line "ERROR: the archive couldn't be made: ${{MISS:-a program it needs}} isn't installed here - install it, or choose another compression in the job's settings"
         else
             log_line "ERROR: the archive couldn't be made (tar exit $TAR_RC, the rest: ${{RCS[*]:1}}) — is the destination full or read-only?"
         fi

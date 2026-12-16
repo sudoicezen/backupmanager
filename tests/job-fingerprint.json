@@ -15,7 +15,7 @@
   "scripts/borg-backup-fp-sample-borg.sh": "318f1dbc5d1957d0",
   "scripts/kopia-backup-fp-sample-kopia.sh": "cecb7f31a79d8a54",
   "scripts/restic-backup-fp-sample.sh": "71d4991f84c8668f",
-  "scripts/tar-backup-fp-sample-tar.sh": "ed88d7ac825b13eb",
+  "scripts/tar-backup-fp-sample-tar.sh": "02cf14ce4c74d547",
   "snapshot-btrfs": "37a5a94256ad72ad",
   "snapshot-zfs": "183620d9d573da09",
   "sync-cron-root": "cd9e3c9c7bb78e1c",

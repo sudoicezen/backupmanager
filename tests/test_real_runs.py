@@ -20,6 +20,12 @@ from conftest import load_bm
 BM = load_bm()
 
 
+def needs(*tools: str) -> None:
+    for t in tools:
+        if not shutil.which(t):
+            pytest.skip(f"{t} isn't installed")
+
+
 def needs_two_way() -> None:
     """Two-way syncs need rclone 1.66+ (the app says so too; Debian's and Ubuntu's own packages are older)."""
     m = re.search(r"v(\d+)\.(\d+)", subprocess.run(["rclone", "version"], capture_output=True, text=True).stdout) if shutil.which("rclone") else None
@@ -151,6 +157,7 @@ def test_borg_excludes_in_every_way_of_writing_them(home):
 
 
 def test_tar_job_script_writes_a_complete_archive(home):
+    needs("zstd")
     tmp_path, src, pw = home
     dest = tmp_path / "archives"
     dest.mkdir()
@@ -620,6 +627,7 @@ def test_borg_never_makes_a_repository_without_its_password(home):
 
 def test_tar_archives_are_private(home):
     """Test campaign, 2026-12-11: plain tar archives were 644/664 — copies of ~/.ssh and .env readable by every account."""
+    needs("zstd")
     tmp_path, src, pw = home
     dest = tmp_path / "archives-private"
     dest.mkdir()
@@ -635,6 +643,7 @@ def test_tar_emptied_source_never_pushes_out_the_good_archives(home):
     """Test campaign, 2026-12-11: with keep_last=2, two runs after the source was emptied (only its .sync left) left
     only two empty archives — every good copy pruned, each run ✅. Now old archives are kept while the source is
     empty, and the run says so."""
+    needs("zstd")
     import time
     tmp_path, src, pw = home
     dest = tmp_path / "arch-empty"
@@ -1059,6 +1068,7 @@ def test_encrypted_tar_refuses_a_changed_password(home):
     """Test campaign, 2026-12-11: an encrypted tar job took a changed password file without a word — archives under
     two passwords, the older ones lost to whoever only has the new one. A check file in the destination (made with the
     first password) must open, or nothing is backed up. Real tar + gpg."""
+    needs("zstd")
     if not shutil.which("gpg"):
         pytest.skip("gpg isn't installed")
     tmp_path, src, pw = home
@@ -1110,6 +1120,7 @@ def test_two_computers_with_the_same_job_name_never_prune_each_other(home, tmp_p
     (its own list); borg: another host's archives under the same names hold retention (asked of borg, failing
     closed), said in its own warning. Review of .204: an owner file protected only one side. Real tar; borg's check
     with a stand-in."""
+    needs("zstd")
     tmp, src, pw = home
     dest = tmp / "shared"
     dest.mkdir()
@@ -1888,6 +1899,7 @@ def test_pass4_restores_bring_back_the_right_thing(home, tmp_path, monkeypatch):
 def test_tar_retention_survives_a_wrong_clock(home, tmp_path):
     """Pass 8 of the ten: after runs with the clock years ahead, every new archive sorted as the oldest — and was
     deleted in the very run that made it, with ✓. Real script, a date that lies."""
+    needs("zstd")
     tmp, src, pw = home
     d = tmp / "tars"
     d.mkdir()
@@ -2223,6 +2235,8 @@ def test_skipped_files_get_a_report_a_warning_and_it_goes_once_fixed(home, engin
     """A run that can't read some files still makes its backup, but says so as a ⚠️ (never inside a ✅ that may be
     switched off), shows ⚠️ in the job tables, and writes a report of what wasn't backed up and why — which is
     deleted on its own once a run skips nothing."""
+    if engine == "tar":
+        needs("zstd")
     if os.geteuid() == 0:
         pytest.skip("root reads every file")
     if engine == "restic" and not shutil.which("restic"):
@@ -3317,6 +3331,7 @@ def test_a_repository_inside_its_own_folder_isnt_saved_into_itself(home, tmp_pat
 
 def test_tar_leaves_another_computers_half_written_archive(home):
     """Pass 9 of the ten: a tar job deleted every .partial of its name — also one another computer was writing just then."""
+    needs("zstd")
     tmp_path, src, pw = home
     dest = tmp_path / "tars"
     dest.mkdir()
@@ -3606,6 +3621,8 @@ def _fake_discord(tmp_path, monkeypatch):
 def test_a_folder_that_is_away_is_skipped(home, engine, monkeypatch):
     """The owner, 2026-12-15: treat each source folder like a destination. One that's offline — or suddenly empty — is
     skipped, the others are backed up; nothing old is removed meanwhile; said once; picked up again by itself."""
+    if engine == "tar":
+        needs("zstd")
     import json
     import time
     if not shutil.which(engine):
@@ -5352,6 +5369,7 @@ def test_mirror_stops_by_share_and_says_mostly_changed(tmp_path, tool):
 def test_kept_copies_make_room_oldest_first(tmp_path):
     """Upgrades: on a nearly full disk every kept copy went at once, also yesterday's. Now the oldest go first and the last 7 days stay — and 10% of
     a big disk isn't "nearly full"."""
+    needs("rclone")
     b = tmp_path / "bin"
     b.mkdir()
     (b / "df").write_text(f'#!/bin/bash\nN=$(ls -d {tmp_path}/dst/.backupmanager-kept/20* 2>/dev/null | wc -l)\n'
@@ -5394,6 +5412,7 @@ def test_kept_copies_make_room_oldest_first(tmp_path):
 def test_restic_hold_ends_after_30_days_and_thins_after_three(tmp_path):
     """Upgrades: the backup set aside when many files vanish is kept 30 days (it was for ever); a folder that always loses many files is thinned again
     after three holds; it can be released from the app."""
+    needs("restic")
     src = tmp_path / "s"
     src.mkdir()
     BM.ensure_sync_marker(str(src))
@@ -5560,6 +5579,8 @@ def test_one_yes_never_lets_the_other_through(tmp_path, tool):
 def test_backup_jobs_stall_alert_and_message_for_real(home, eng, monkeypatch):
     """Reviews of the upgrades: the watchdog was started before there was a way to tell you; its fix then landed inside the Discord message's own
     text, so it never ran (a hung step was never stopped) and every message was broken. The real script: the message is read as Discord reads it."""
+    if eng == "tar":
+        needs("zstd")
     if not shutil.which(eng):
         pytest.skip(f"needs {eng}")
     tmp_path, src, pw = home
@@ -5705,3 +5726,16 @@ def test_held_note_per_destination(tmp_path):
     awk = next(x for x in body.splitlines() if "exit !r" in x).split("tail -n 1 | ")[1].split(" || break")[0]
     for line, want in (("", 1), ("100 97 3000 97%", 0), ("100 102 -5 102%", 0), ("100 50 99999999 50%", 1)):
         assert subprocess.run(["sh", "-c", awk], input=line, text=True).returncode == want, line
+
+
+def test_tar_names_the_program_that_is_missing(home, monkeypatch):
+    """Going through the tests again, 2026-12-16: without zstd a tar job asked "is the destination full or read-only?"."""
+    tmp_path, src, pw = home
+    (tmp_path / "t").mkdir()
+    job = {**_job(tmp_path, src, pw, repo=str(tmp_path / "t")), "engine": "tar", "name": "nozstd", "keep_last": 2, "alert": "off"}
+    BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": [], "notify": {}})
+    sc = BM.backup_script_path("tar", "nozstd")
+    sc.write_text(sc.read_text().replace("zstd -T0 -q -c", "zstd-that-isnt-here -c"))
+    r = subprocess.run(["bash", str(sc)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "zstd-that-isnt-here isn't installed here" in r.stdout and "read-only?" not in r.stdout, r.stdout
+    assert not list((tmp_path / "t").glob("nozstd-*"))

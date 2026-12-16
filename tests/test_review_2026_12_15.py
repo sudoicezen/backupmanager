@@ -2108,11 +2108,13 @@ def test_advanced_choices_in_the_forms():
     assert (a["remind_days"], a["keep_low"], a["change_mode"], a["max_delete_pct"], a["keep_extra"]) == (7, "room", "hold", 25, False) and "more careful" in said
 
 
-async def asked(app, pilot):      # (a start-up window that came late lies on top: away with it)
-    for _ in range(40):
+async def asked(app, pilot):
+    """The "I agree" window once it's there — a start-up window that came late lies on top: away with it."""
+    for _ in range(200):
         if any(isinstance(x, BM.AgreeModal) for x in app.screen_stack):
             break
         await pilot.pause(0.1)
+    assert any(isinstance(x, BM.AgreeModal) for x in app.screen_stack), app.screen_stack
     while not isinstance(app.screen, BM.AgreeModal):
         app.pop_screen()
         await pilot.pause(0.1)

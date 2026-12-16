@@ -4166,6 +4166,7 @@ esac
     assert "never-reached" not in log.read_text()
     # Fresh lists (refreshed by anyone in the last day) → the install plan doesn't refresh again.
     monkeypatch.setattr(BM, "detect_package_manager", lambda: ("apt", ["sudo", "apt-get", "install", "-y"]))
+    monkeypatch.setattr(BM, "platform_issue", lambda: None)        # (also where no systemd runs)
     monkeypatch.setattr(BM, "apt_lists_fresh", lambda *a: True)
     steps, _ = BM.install_plan([{"id": "xclip", "package": "xclip"}], "debian")
     assert steps == [["sudo", "apt-get", "install", "-y", "xclip"]]

@@ -246,9 +246,12 @@ def wanted(st, cfg):
 
 
 def compose_ps(st):
+    """The stack's containers; None: couldn't be asked (never "there are none")."""
     rc, out, _e = run(compose_cmd(st) + ["ps", "-a", "--format", "json"], timeout=60)
     out = out.strip()
-    if rc != 0 or not out:
+    if rc != 0:
+        return None
+    if not out:
         return []
     try:
         v = json.loads(out)
@@ -317,14 +320,14 @@ def resolve(p, base):
 
 
 # ---------------------------------------------------------------- databases
+DB_READY = @@DB_READY@@
+
+
 def wait_db(cid, kind, user, secs=180):
     end = time.time() + secs
     while time.time() < end:
-        if kind == "postgres":
-            rc, _o, _e = run(["docker", "exec", cid, "pg_isready", "-U", user or "postgres"], timeout=20)
-        elif kind == "mysql":
-            rc, _o, _e = run(["docker", "exec", cid, "sh", "-c", 'A=$(command -v mariadb-admin || command -v mysqladmin);'
-                              ' MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" "$A" ping -uroot --silent'], timeout=20)
+        if kind in DB_READY:
+            rc, _o, _e = run(["docker", "exec", cid, "sh", "-c", DB_READY[kind]], timeout=20)
         else:
             rc, _o, _e = run(["docker", "exec", cid, "sh", "-c", "mongosh --quiet --eval 1 || mongo --quiet --eval 1"],
                              timeout=20)
@@ -449,7 +452,7 @@ def wait_up(st, secs=300):
     rows = []
     while True:
         rows = compose_ps(st)
-        busy = [r for r in rows if r.get("State") not in ("running", "exited") or r.get("Health") == "starting"]
+        busy = rows is None or [r for r in rows if r.get("State") not in ("running", "exited") or r.get("Health") == "starting"]
         if not busy or time.time() > end:
             return rows
         time.sleep(5)
@@ -472,8 +475,16 @@ def one_shot_done(cfg, r):
     return r.get("State") == "exited" and str(r.get("ExitCode")) == "0" and again not in ("always", "unless-stopped", "any")
 
 
-def summarize(st, res, cfg=None):
+def wants_one(svc):
+    """Should this service have a container at all (not one its compose file scales to none)?"""
+    return svc.get("scale", (svc.get("deploy") or {}).get("replicas", 1)) != 0
+
+
+def summarize(st, res, cfg=None, svcs=()):
     rows = wait_up(st)
+    if rows is None:
+        res["notes"].append("docker compose couldn't say what runs, so nothing is proven about this stack")
+        rows, svcs = [], ()
     res["containers"] = [{"name": r.get("Name", ""), "service": r.get("Service", ""), "state": r.get("State", ""),
                           "health": r.get("Health", ""), "done": one_shot_done(cfg, r)} for r in rows]
     for r in rows:
@@ -485,7 +496,12 @@ def summarize(st, res, cfg=None):
         code, _b = probe(p["port"])
         p["http"] = code
     bad = [c for c in res["containers"] if not c["done"] and (c["state"] != "running" or c["health"] == "unhealthy")]
-    res["ok"] = any(c["state"] == "running" for c in res["containers"]) and not bad and all(d.get("loaded", True) for d in res["dbs"])
+    # (one that was never made isn't in the list: the stack was called fine without it)
+    never = [n for n in svcs if n not in {c["service"] for c in res["containers"]} and wants_one((cfg or {}).get("services", {}).get(n) or {})]
+    res["ok"] = any(c["state"] == "running" for c in res["containers"]) and not bad and not never and \
+        all(d.get("loaded", True) for d in res["dbs"])
+    if never:
+        res["notes"].append("never started: " + ", ".join(never))
     if bad:
         res["notes"].append("not running / unhealthy: " + ", ".join(f"{c['service']} ({c['state']}"
                                                                     f"{', ' + c['health'] if c['health'] else ''})"
@@ -511,6 +527,9 @@ def run_stack(st):
     skipped = [n for n in cfg.get("services") or {} if n not in svcs]
     if skipped:
         res["notes"].append("not started on purpose (backup / sync / update tools, or switched off): " + ", ".join(skipped))
+        if not svcs:      # (compose takes "no names" as "all of them": it started exactly what it said it wouldn't)
+            res.update(ok=True, secs=round(time.time() - t0))
+            return res
     run(compose_cmd(st) + ["down", "-v", "--remove-orphans"], timeout=300)
     if st.get("immich"):
         run_immich(st, cfg, svcs, res)
@@ -540,7 +559,7 @@ def run_stack(st):
         rc, out, err = run(compose_cmd(st) + ["up", "-d", *svcs], timeout=1800)
         if rc:
             res["notes"].append("starting it reported: " + (err or out).strip()[-400:])
-    summarize(st, res, cfg)
+    summarize(st, res, cfg, svcs)
     for n in svcs:
         img = (cfg["services"][n].get("image") or "")
         if DB_RE.search(img):
@@ -633,7 +652,7 @@ def run_immich(st, cfg, svcs, res):
     rc, out, err = run(compose_cmd(st) + ["up", "-d", *svcs], timeout=1800)
     if rc:
         res["notes"].append("starting it reported: " + (err or out).strip()[-400:])
-    summarize(st, res, cfg)
+    summarize(st, res, cfg, svcs)
     port = next((p["port"] for p in res["ports"] if p["service"] == svc_srv), 2283)
     im["port"] = port
     end = time.time() + 420
@@ -967,7 +986,7 @@ if __name__ == "__main__":
     cmd = (sys.argv[1:] or ["run"])[0]
     sys.exit({"place": cmd_place, "images": cmd_images, "run": cmd_run, "prepare": cmd_prepare,
               "restore": cmd_restore}.get(cmd, cmd_run)())
-'''
+'''.replace("@@DB_READY@@", repr(DB_READY_SH))
 
 
 def dr_slug(name: str) -> str:
@@ -1290,6 +1309,24 @@ only_one() {
     flock -n 9 || { echo "!!! This rehearsal is running already."; exit 75; }
 }
 
+# (and one rehearsal at a time on this computer: they share one network address. The monthly one waits for another to end)
+others_done() {
+    local W=0 OTHER=""
+    [ "${BM_UNATTENDED:-0}" = 1 ] && W="${BM_DR_WAIT:-10800}"
+    mkdir -p @@LOCKDIR@@ && exec 8>>@@LOCKDIR@@/rehearsal.lock || die "couldn't open the rehearsals' lock file in "@@LOCKDIR@@
+    flock -w "$W" 8 || die "another rehearsal is running on this computer. They share one network address, so only one can run at a time - try again when it has ended"
+    # (its VM, also when it's off: removed a moment after the run ends, or kept by you to try things)
+    W=$(( SECONDS + (W > 600 ? 600 : W) ))
+    while :; do
+        OTHER=$($VIRSH list --all --name) || die "libvirt doesn't answer (virsh list)"
+        OTHER=$(grep '^bmdr-' <<<"$OTHER" | grep -vxF -e "$VM" | tr '\n' ' ')
+        [ -n "$OTHER" ] || return 0
+        [ "$SECONDS" -lt "$W" ] || break
+        sleep "${BM_DR_TICK:-10}"
+    done
+    die "another rehearsal's VM is still there: ${OTHER% }. They share one network address, so this one can't run beside it. End that one first (🧹 End it on the Recovery rehearsal page, or ./rehearse.sh down in its folder)"
+}
+
 down() {
     $VIRSH destroy "$VM" >/dev/null 2>&1 || true
     $VIRSH undefine "$VM" --nvram >/dev/null 2>&1 || $VIRSH undefine "$VM" >/dev/null 2>&1 || true
@@ -1405,12 +1442,12 @@ gateway_start() {   # read-only gateway to your real repositories + an ssh tunne
     rm -f gateway.json gateway-stats.json
     G=("$BM_PY" "$BM" --dr-gateway "$PWD")
     # (as you, never through sudo: root's own settings are empty, and nothing was served)
-    "${G[@]}" > gateway.log 2>&1 9>&- & echo $! > gateway.pid
+    "${G[@]}" > gateway.log 2>&1 8>&- 9>&- & echo $! > gateway.pid
     for _ in $(seq 1 30); do [ -s gateway.json ] && break; sleep 1; done
     [ -s gateway.json ] || die "the read-only gateway didn't start (see gateway.log)"
     FW=$(python3 -c 'import json,sys; print(" ".join("-R %d:127.0.0.1:%d" % (v["vm_port"], v["host_port"]) for v in json.load(open(sys.argv[1])).values()))' gateway.json)
     # shellcheck disable=SC2086
-    ssh "${SSHO[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 $FW "dr@$IP" 9>&- & echo $! > tunnel.pid
+    ssh "${SSHO[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 $FW "dr@$IP" 8>&- 9>&- & echo $! > tunnel.pid
     sleep 2
 }
 
@@ -1469,6 +1506,7 @@ case "${1:-all}" in
     all)
         only_one
         rm -f timings.txt report.json report.txt images.txt
+        others_done
         if $VIRSH dominfo "$VM" >/dev/null 2>&1; then echo "An earlier rehearsal VM is still there — removing it first."; down; fi
         step "build the VM (Ubuntu + Docker — it reaches the internet only now, before anything of yours is in it)"; build
         if [ "$FULL" = 1 ]; then step "make the data disk for the full restore"; datadisk_up; fi
@@ -1502,6 +1540,7 @@ esac
           .replace("@@NAME@@", plan["name"].replace('"', "'")).replace("@@VM@@", vm).replace("@@MAC@@", DR_MAC)
           .replace("@@NETB@@", DR_NET_BUILD).replace("@@NETI@@", DR_NET_ISO).replace("@@STAGE@@", q(stage))
           .replace("@@PY@@", q(py)).replace("@@BM@@", q(bm)).replace("@@NSHARES@@", str(nshares))
+          .replace("@@LOCKDIR@@", q(str(CONFIG_DIR)))
           .replace("@@IMGURL@@", DR_IMAGE_URL).replace("@@DISK@@", str(dr_disk_gb(plan)))
           .replace("@@RAM@@", str(ram)).replace("@@CPUS@@", str(int(plan.get("cpus", 2)))))
     readme = f"""# Disaster-recovery rehearsal: {plan['name']}

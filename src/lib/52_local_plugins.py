@@ -13,7 +13,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "8136fde48fe916d07f4abd58dce394b54dc0a1c516510542a06c33dca8606b1c",
+               "sha256": "2b14690e1201594e19f870f489bd3a7a978bf7ed9ea2f6ad1b87aadfcd90be7b",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)

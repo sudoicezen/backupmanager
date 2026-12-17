@@ -454,7 +454,8 @@
             unread: list[str] = []
             try:
                 rows += [({"kind": "fs", "label": m["snap"]["short_id"], "name": "snapshot"}, m)
-                         for m in search_fs_snapshots(q["pat"], q["icase"], cancel, deadline=time.time() + 300, unread=unread)]
+                         for m in search_fs_snapshots(q["pat"], q["icase"], cancel, deadline=time.time() + 300, unread=unread,
+                                                       jobs=self.state.get("snapshot_jobs"))]
             except Exception as e:  # noqa: BLE001
                 errs.append(f"snapshots: {e}")
             errs += [f"snapshots: {x}" for x in unread]

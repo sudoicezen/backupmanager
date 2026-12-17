@@ -256,6 +256,11 @@
     def _delete_remote_and_cascade(self, remote_name: str, cascade: bool) -> None:
         clean_name = remote_name.rstrip(":")
         prefix = _remote_prefix(remote_name)
+        # (asked before anything goes: without sudo, root's own script goes on copying to a remote that's only gone here)
+        if cascade and any(s.get("trigger") == "cron-root" for _i, s in find_remote_dependents(self.state, remote_name)["syncs"]) and \
+                not self._prime_sudo():
+            self.set_status(f"Nothing was deleted: a sync that uses {prefix} is run by root, and changing it needs your sudo password.")
+            return
         to_edit: list[str] = []   # (jobs whose first destination was on it, but that have others)
 
         fh_keep(rclone_config_path(), f"before deleting the rclone remote {clean_name}:")
@@ -273,13 +278,13 @@
         removed_mounts = 0
         removed_syncs = 0
         removed_restic = 0
-        unchanged: list[str] = []   # syncs with other destinations too, whose script couldn't be changed
+        unchanged: list[str] = []   # jobs with other destinations too, whose script couldn't be changed
         root_kept: list[str] = []   # syncs root still runs (its schedule couldn't be taken down): kept, said
 
         if cascade:
             keep_mounts = []
             for m in self.state.get("mounts", []):
-                if _spec_uses_remote(m.get("remote", ""), prefix):
+                if _spec_uses_remote(m.get("remote", ""), prefix, "mount"):
                     svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
                     system = m.get("scope") == "system"
                     unit = system_mount_unit(m) if system else ""
@@ -314,8 +319,8 @@
 
             for s in list(self.state.get("syncs", [])):
                 dest_parts = sync_dests(s)
-                remaining_dests = [d for d in dest_parts if not _spec_uses_remote(d, prefix)]
-                whole = _spec_uses_remote(s.get("source", ""), prefix) or (dest_parts and not remaining_dests)
+                remaining_dests = [d for d in dest_parts if not _spec_uses_remote(d, prefix, "sync")]
+                whole = _spec_uses_remote(s.get("source", ""), prefix, "sync") or (dest_parts and not remaining_dests)
                 if whole:   # (taken away the one way syncs are: root still running it → stays listed, said)
                     if take_down_sync_job(self.state, s)[0]:
                         removed_syncs += 1
@@ -324,20 +329,20 @@
                 elif len(remaining_dests) < len(dest_parts):   # (only some destinations used it: the rest stay)
                     old = dict(s)
                     set_sync_dests(s, remaining_dests)
-                    if s.get("trigger") == "cron-root":
-                        self._prime_sudo()
-                    if apply_sync_job(self.state, s, old)[0]:
+                    ok, why = apply_sync_job(self.state, s, old)
+                    if ok:
                         removed_syncs += 1
                     else:      # (its script still names it: listed that way, and said)
                         sync_put_back(self.state, s, old)
-                        unchanged.append(s.get("label") or s["id"])
+                        unchanged.append(f"{s.get('label') or s['id']} ({why})")
 
             # (a job's destinations one by one: only those on this remote go — a job whose FIRST destination is on it
             # but that has others is kept as it is and named, to be edited: its other destinations stay protected)
-            uses = lambda r: _spec_uses_remote(r.get("repo", ""), prefix)   # noqa: E731
             for key in ("restic_jobs", "backup_jobs"):
                 keep = []
                 for j in self.state.get(key, []):
+                    kind = "restic" if key == "restic_jobs" else j.get("engine", "borg")
+                    uses = lambda r, k=kind: _spec_uses_remote(r.get("repo", ""), prefix, k)   # noqa: E731
                     main_on = uses(j)
                     extras = [r for r in j.get("extra_repos") or [] if isinstance(r, dict)]
                     extra_on = [r for r in extras if uses(r)]
@@ -352,11 +357,12 @@
                         to_edit.append(j["name"])
                     elif extra_on:
                         j["extra_repos"] = [r for r in extras if not uses(r)]
-                        if key == "restic_jobs":
-                            generate_restic_backup_files(j, self.state)
+                        ok, why = self._regenerate_job(kind, j)
+                        if ok or "but timer enable failed" in why:      # (that one: the script itself is written)
+                            removed_restic += 1
                         else:
-                            generate_engine_backup_files(j, self.state)
-                        removed_restic += 1
+                            j["extra_repos"] = extras
+                            unchanged.append(f"{j['name']} ({why})")
                     keep.append(j)
                 self.state[key] = keep
 

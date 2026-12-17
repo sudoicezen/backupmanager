@@ -756,14 +756,10 @@
                              "auto_unlock": bool(lim.get("auto_unlock"))}
             ok, msg = install_limits(kind, job)
             # make sure the job's script loads them (regenerate it)
-            if kind == "restic":
-                generate_restic_backup_files(job, self.state)
-            elif kind == "backrest":
-                install_br_job(job, None)
-            else:
-                generate_engine_backup_files(job, self.state)
+            ok2, msg2 = self._regenerate_job(kind, job)
             save_state(self.state)
-            self.set_status(("✅ " if ok else "❌ ") + f"Limits & conditions: {msg}")
+            self.set_status(("✅ " if ok and ok2 else "❌ ") + f"Limits & conditions: {msg}" +
+                            ("" if ok2 else f" But writing the job's files again didn't end well, so it may not use them yet: {msg2}"))
 
         self.push_screen(FormModal("🚦 Limits & Conditions", fields, "Save", "success", validate), go)
 

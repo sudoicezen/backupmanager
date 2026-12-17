@@ -25,6 +25,8 @@ def _whole_blocks(txt: str, begin: str, end: str) -> bool:
 def _made_by_us(p: Path) -> bool:
     """A file found by its name only (rclone-mount-*.service is what most rclone guides call theirs): ours only if the
     app recorded writing it, or its own words are in it — never a unit or script you wrote yourself."""
+    if p.name.startswith("rclone-mount-") and p.suffix == ".service":
+        return bool(mount_file_ours(p))      # (a mount of yours in the list is on record too)
     if str(p) in (_gen_db().get("hashes") or {}):
         return True
     try:
@@ -45,8 +47,7 @@ def uninstall_plan(state: dict) -> dict:
             a = job_artifacts(state, kind, job)
         except Exception:  # noqa: BLE001
             continue
-        if kind == "mount" and not (job.get("unit_name") or f"rclone-mount-{job['name']}.service").startswith(
-                "rclone-mount-"):
+        if kind == "mount" and mount_file_ours(mount_unit_path(job)) is False:
             # a mount unit you wrote yourself that backupmanager only found and shows: not ours to delete
             kept.append(f"Your own mount unit {job.get('unit_path') or job.get('unit_name')} (backupmanager only "
                         "showed it)")
@@ -61,6 +62,8 @@ def uninstall_plan(state: dict) -> dict:
         for p in list(SYSTEMD_USER_DIR.glob(g)) if SYSTEMD_USER_DIR.is_dir() else []:
             if p.suffix in (".service", ".timer", ".path") and str(p) not in files:
                 if not _made_by_us(p):
+                    if any(f"{p} (" in k for k in kept):      # (a mount of yours, named above)
+                        continue
                     kept.append(f"{p} (named like ours, but not made by backupmanager)")
                     continue
                 user_units.add(p.name)

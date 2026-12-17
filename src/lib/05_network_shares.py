@@ -290,7 +290,9 @@ def test_mount(source: str, fstype: str, options: str, timeout: int = 40) -> tup
         rc, out = _run_quiet(["sudo", "-n", "mount", "-t", fstype, "-o", opts or "defaults", source, tmp],
                              timeout=timeout)
         if rc == 0:
-            subprocess.run(["sudo", "-n", "umount", tmp], capture_output=True, timeout=30)
+            if _run_quiet(["sudo", "-n", "umount", tmp], timeout=30)[0] != 0 and \
+                    _run_quiet(["sudo", "-n", "umount", "-l", tmp], timeout=30)[0] != 0:
+                return True, f"Connected and mounted successfully, but the test mount couldn't be removed again: sudo umount -l {tmp}"
             return True, "Connected and mounted successfully (test mount removed again)."
         hint = mount_hint(fstype, out)
         return False, (out.strip() or f"mount failed (exit {rc})") + (f"\n\nLikely cause: {hint}." if hint else "")

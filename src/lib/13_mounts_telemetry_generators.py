@@ -616,54 +616,181 @@ def _extract_flag_value(tokens: list[str], flag: str) -> str | None:
     return None
 
 
+# rclone's switches that take no value (of `rclone mount --help` and `rclone help flags`; what isn't here is read from what follows it)
+RCLONE_SWITCHES = frozenset("--" + x for x in (
+    "allow-idmap allow-non-empty allow-other allow-root ask-password async-read auto-confirm daemon debug-fuse default-permissions "
+    "direct-io disable-http-keep-alives disable-http2 dump-bodies dump-headers fast-list human-readable ignore-case ignore-checksum "
+    "ignore-size links log-systemd metadata network-mode no-check-certificate no-checksum no-console no-gzip-encoding no-modtime "
+    "no-seek no-unicode-normalization noappledouble noapplexattr quiet rc rc-enable-metrics rc-no-auth rc-serve read-only "
+    "stats-one-line syslog use-cookies use-json-log use-mmap use-server-modtime verbose vfs-block-norm-dupes vfs-case-insensitive "
+    "vfs-fast-fingerprint vfs-links vfs-refresh vfs-used-is-size write-back-cache").split())
+# the ones the app has a box for, or writes itself
+MOUNT_FORM_FLAGS = {"--vfs-cache-mode", "--vfs-cache-max-size", "--vfs-read-ahead", "--vfs-cache-max-age", "--dir-cache-time",
+                    "--poll-interval", "--buffer-size", "--transfers", "--vfs-read-chunk-size", "--vfs-read-chunk-size-limit",
+                    "--attr-timeout"}
+MOUNT_OWN_FLAGS = {"--vfs-cache-poll-interval": "5m", "--multi-thread-streams": "8"}
+# never carried over: systemd starts and watches the mount itself, and these do nothing on a mount, or ask a question nobody sees
+MOUNT_DROPPED_FLAGS = {"--daemon", "--daemon-wait", "--daemon-timeout", "--fast-list", "--ask-password"}
+
+
+def mount_cmd_parts(tokens: list[str]) -> tuple[list[str], list[tuple[str, str | None]]]:
+    """What comes after "rclone" in a mount command: (remote and folder, [(flag, its value or None)])."""
+    def read(unknown_takes_value: bool) -> tuple[list[str], list[tuple[str, str | None]]]:
+        pos: list[str] = []
+        flags: list[tuple[str, str | None]] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            i += 1
+            if not tok.startswith("-") or tok == "-":
+                if tok != "mount" or pos:
+                    pos.append(tok)
+                continue
+            if "=" in tok and tok.startswith("--"):
+                flags.append((tok.split("=", 1)[0], tok.split("=", 1)[1]))
+                continue
+            nxt, after = (tokens[i:i + 2] + [None, None])[:2]
+            known = tok in MOUNT_FORM_FLAGS or tok in MOUNT_OWN_FLAGS or tok == "-o"
+            takes = nxt is not None and tok not in RCLONE_SWITCHES and (tok.startswith("--") or tok == "-o") and (known or (
+                unknown_takes_value and not nxt.startswith("--") and
+                # ("--some-switch gdrive: /mnt/x": what follows is the mount itself)
+                not (re.match(r"^[^/:=]+:", nxt) and after is not None and after.startswith(("/", "%", "$", "~")))))
+            flags.append((tok, nxt if takes else None))
+            i += takes
+        return pos, flags
+    parts = read(True)
+    if len(parts[0]) < 2 and len(read(False)[0]) == 2:
+        parts = read(False)
+    return parts
+
+
+def mount_extra_flags(flags: list[tuple[str, str | None]]) -> list[str]:
+    """The flags of a mount the app has no box for, as they stand in the unit (one "--flag=value" each)."""
+    out = []
+    for k, v in flags:
+        if k in MOUNT_FORM_FLAGS or k in MOUNT_DROPPED_FLAGS or MOUNT_OWN_FLAGS.get(k, "") == v or \
+                (k == "--password-command" and RCLONE_PASS_FILE.name in (v or "")) or \
+                (k == "--config" and v == str(rclone_config_path())):
+            continue
+        out.append(k if v is None else f"{k}={v}" if k.startswith("--") else f"{k}{v}")
+    return out
+
+
+def rclone_flag_secret(flag: str) -> bool:
+    """Does this "--flag=value" hold a password or key itself?"""
+    name = flag.split("=", 1)[0]
+    return bool(re.search(r"pass|secret|token|-key$|key-pem|credentials$|sas-url|connection-string|^--header", name)) and \
+        not name.endswith(("-command", "-file"))
+
+
+def _unit_rclone_cmd(unit_path: Path) -> tuple[dict[str, list[str]], list[str]] | None:
+    """(directives, the words after "rclone") of a unit that runs `rclone mount`, else None."""
+    try:
+        directives = _unfold_unit_lines(unit_path.read_text(errors="replace"))
+    except OSError:
+        return None
+    cmd = next((c for c in directives.get("ExecStart", []) if "rclone" in c and "mount" in c), None)
+    if not cmd:
+        return None
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    at = next((i for i, x in enumerate(tokens) if os.path.basename(x.lstrip("-@:+!")) == "rclone"), None)
+    if at is None and "mount" in tokens:      # (a program of another name, "rclone-beta": what's before "mount" isn't the remote)
+        at = tokens.index("mount") - 1
+    tokens = tokens[at + 1:] if at is not None else []
+    return (directives, tokens) if "mount" in tokens else None
+
+
+def mount_unit_path(m: dict) -> Path:
+    unit = m.get("unit_name") or f"rclone-mount-{safe_unit_slug(m.get('name', ''))}.service"
+    return Path(m.get("unit_path") or (SYSTEMD_SYSTEM_DIR if m.get("scope") == "system" else SYSTEMD_USER_DIR) / unit)
+
+
+def mount_file_ours(p: Path) -> bool | None:
+    """Did the app write this mount unit? None: there's no such file. One that can't be read isn't ours to replace."""
+    try:
+        return "Description=Rclone Mount (" in p.read_text(errors="replace")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+
+
+def mount_unit_ours(m: dict) -> bool | None:
+    """Is this mount's unit one the app named AND wrote? Only those are ever written again by themselves: a unit you made by hand, or
+    named yourself, keeps your own flags and stays the only one. None: ours by name, but the file isn't there."""
+    if m.get("scope", "user") != "user" or \
+            (m.get("unit_name") and m["unit_name"] != f"rclone-mount-{safe_unit_slug(m.get('name', ''))}.service"):
+        return False
+    return mount_file_ours(mount_unit_path(m))
+
+
+def mount_with_own_flags(m: dict) -> dict:
+    """The mount with the flags its unit has now that the app has no box for ("extra_args"): one added by hand since the last look
+    isn't lost when the unit is written again."""
+    got = _unit_rclone_cmd(mount_unit_path(m))
+    return {**m, "extra_args": mount_extra_flags(mount_cmd_parts(got[1])[1])} if got else m
+
+
+def mount_unit_left_out(m: dict) -> list[str]:
+    """What a unit you made yourself has that the app's own unit won't (shown before it's replaced)."""
+    got = _unit_rclone_cmd(mount_unit_path(m))
+    if not got or mount_unit_ours(m):
+        return []
+    directives, tokens = got
+    out = [k if v is None else f"{k}={v}" for k, v in mount_cmd_parts(tokens)[1] if k in MOUNT_DROPPED_FLAGS]
+    for key, vals in directives.items():
+        for v in vals:
+            if key in ("Description", "Documentation", "Type", "ExecStart", "Wants", "Restart", "RestartSec") or \
+                    (key == "After" and v == "network-online.target") or (key == "WantedBy" and v == "default.target") or \
+                    (key in ("ExecStartPre", "ExecStop") and re.search(r"fusermount|umount|mkdir", v)) or \
+                    (key == "Environment" and v.strip('"') == f"RCLONE_CONFIG={rclone_config_path()}"):
+                continue
+            if key == "Environment":      # (a password in one isn't shown)
+                v = re.sub(r"(\w*(?:PASS|SECRET|TOKEN|KEY)\w*=).*", r"\1…", v, flags=re.I)
+            out.append(f"{key}={v}")
+    return out
+
+
+def rewrite_mount(state: dict, i: int, upd: dict, why: str, report: list[str]) -> None:
+    """Put a mount's changed settings in place (a renamed remote, a moved folder): its unit written again and restarted. A unit that isn't
+    the app's is left as it is, its entry too, and named."""
+    m = state["mounts"][i]
+    if mount_unit_ours(m) is False:
+        report.append(f"⚠️ rclone mount {m.get('name')}: {why}, but its service {mount_unit_path(m)} isn't one backupmanager made, so it "
+                      "wasn't changed. Change it there by hand, then restart it")
+        return
+    try:
+        unit = generate_mount_service(upd)
+        state["mounts"][i] = upd
+        run_systemctl_user("daemon-reload")
+        if upd.get("enable", True):
+            ok, out = run_systemctl_user("restart", unit.name)
+            if not ok:
+                report.append(f"❌ rclone mount {upd['name']}: {upd.get('remote')} at {upd.get('mount_point')}, unit rewritten, but it didn't "
+                              f"restart: {str(out).strip()[-300:]}")
+                return
+        report.append(f"✅ rclone mount {upd['name']}: {upd.get('remote')} at {upd.get('mount_point')}, unit rewritten"
+                      + (" and restarted" if upd.get("enable", True) else ""))
+    except Exception as e:  # noqa: BLE001
+        report.append(f"❌ rclone mount {m.get('name')}: {e}")
+
+
 def parse_mount_unit_file(unit_path: Path, scope: str = "user") -> dict | None:
-    try:
-        raw = unit_path.read_text(errors="replace")
-    except Exception:
+    got = _unit_rclone_cmd(unit_path)
+    if not got:
         return None
-
-    directives = _unfold_unit_lines(raw)
-    exec_starts = directives.get("ExecStart", [])
-    mount_cmd = next((cmd for cmd in exec_starts if "rclone" in cmd and "mount" in cmd), None)
-    if not mount_cmd:
-        return None
-
-    try:
-        tokens = shlex.split(mount_cmd)
-    except ValueError:
-        tokens = mount_cmd.split()
-
-    try:
-        mount_idx = tokens.index("mount")
-    except ValueError:
-        return None
-
-    positionals: list[str] = []
-    skip_next = False
-    value_flags = {
-        "--vfs-cache-mode", "--vfs-cache-max-size", "--vfs-read-ahead",
-        "--vfs-cache-max-age", "--dir-cache-time", "--poll-interval",
-        "--vfs-cache-poll-interval", "--buffer-size", "--transfers",
-        "--checkers", "--multi-thread-streams", "--config", "--log-file",
-        "--log-level", "--umask", "--uid", "--gid", "--attr-timeout",
-        "--vfs-write-back", "--tpslimit", "--bwlimit",
-        "--vfs-read-chunk-size", "--vfs-read-chunk-size-limit",
-    }
-    for tok in tokens[mount_idx + 1:]:
-        if skip_next:
-            skip_next = False
-            continue
-        if tok.startswith("-"):
-            if "=" not in tok and tok in value_flags:
-                skip_next = True
-            continue
-        positionals.append(tok)
-
+    directives, tokens = got
+    positionals, flags = mount_cmd_parts(tokens)
     if len(positionals) < 2:
         return None
 
     # (systemd's own escapes undone: %% → %, $$ → $ — read back as written, never escaped again at the next write)
-    remote, mount_point = (x.replace("%%", "%").replace("$$", "$") for x in positionals[:2])
+    # (%h is your home folder: written back as "%%h" it became a folder called %h)
+    remote, mount_point = (re.sub(r"%([%h])", lambda m: "%" if m[1] == "%" else str(HOME) if scope == "user" else m[0], x)
+                           .replace("$$", "$") for x in positionals[:2])
     unit_filename = unit_path.name
     slug = re.sub(r"^rclone-mount-", "", unit_filename)
     slug = re.sub(r"\.service$", "", slug)
@@ -679,7 +806,7 @@ def parse_mount_unit_file(unit_path: Path, scope: str = "user") -> dict | None:
     read_chunk = _extract_flag_value(tokens, "--vfs-read-chunk-size") or ""
     read_chunk_limit = _extract_flag_value(tokens, "--vfs-read-chunk-size-limit") or ""
     attr_timeout = _extract_flag_value(tokens, "--attr-timeout") or ""
-    has_fast_list = "--fast-list" in tokens
+    has_fast_list = any(k == "--fast-list" for k, _v in flags)
     unit_type = (directives.get("Type") or ["simple"])[-1]
     exec_stops = directives.get("ExecStop", [])
     exec_pres = directives.get("ExecStartPre", [])
@@ -712,6 +839,7 @@ def parse_mount_unit_file(unit_path: Path, scope: str = "user") -> dict | None:
         "has_pre_unmount": has_pre_unmount,
         "has_mkdir_pre": has_mkdir_pre,
         "restart_policy": restart_policy,
+        "extra_args": mount_extra_flags(flags),
     }
 
 
@@ -1143,13 +1271,16 @@ def fix_mount_unit_names(state: dict) -> list[str]:
             continue  # a unit someone else named; leave it
         if re.fullmatch(r"[A-Za-z0-9_-]+", m["name"]) and unit == f"rclone-mount-{m['name']}.service":
             continue
+        old_path = Path(m.get("unit_path") or SYSTEMD_USER_DIR / unit)
+        if mount_file_ours(old_path) is False:
+            continue  # (named like ours, but made by someone else)
         taken.discard(m["name"])
         new = unique_slug(safe_unit_slug(m["name"]) if m["name"].strip(":") else default_mount_name(m["remote"]),
                           taken)
         _, enabled = run_systemctl_user("is-enabled", unit)
         _, active = run_systemctl_user("is-active", unit)
         run_systemctl_user("disable", "--now", unit)
-        old_path = Path(m.get("unit_path") or SYSTEMD_USER_DIR / unit)
+        m.update(mount_with_own_flags(m))
         if old_path.exists() and old_path.parent == SYSTEMD_USER_DIR:
             old_path.unlink()
         m["name"] = new
@@ -1169,6 +1300,8 @@ def fix_mount_unit_names(state: dict) -> list[str]:
 # --- FILE GENERATORS (MOUNT, SYNC & RESTIC BACKUP) ---
 def generate_mount_service(mount: dict) -> Path:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    if mount.get("extra_args") is None:      # (settings from before they were kept: from the unit itself)
+        mount["extra_args"] = mount_with_own_flags(mount).get("extra_args") or []
     mount["name"] = safe_unit_slug(mount["name"])  # e.g. "nas:" made "rclone-mount-nas:.service"
     service_name = f"rclone-mount-{mount['name']}.service"
     service_path = SYSTEMD_USER_DIR / service_name
@@ -1199,6 +1332,14 @@ def generate_mount_service(mount: dict) -> Path:
     # and never a question — a mount used to fail and restart every 5 seconds, for ever
     pw = str(RCLONE_PASS_FILE)
     pwflags = (f' \\\n  --password-command "cat {sd(pw)}"' if " " not in pw else "") + " \\\n  --ask-password=false"
+    # the flags the app has no box for, as they were (%h, $$ and so on are systemd's: not escaped again)
+    extra = [str(x) for x in mount["extra_args"]]
+    extra_flags += "".join(" \\\n  " + (x if re.fullmatch(r"[\w@%+=:,./$-]+", x) else
+                                         '"' + x.replace("\\", "\\\\").replace('"', '\\"') + '"') for x in extra)
+    has = {x.split("=", 1)[0] for x in extra}
+    fixed = {k: "" if k in has else f"  {k} {v} \\\n" for k, v in MOUNT_OWN_FLAGS.items()}
+    if "--password-command" in has:
+        pwflags = " \\\n  --ask-password=false"
     content = f"""[Unit]
 Description=Rclone Mount ({mount['name']})
 After=network-online.target
@@ -1216,10 +1357,8 @@ ExecStart={rclone_bin} mount "{sd(mount['remote'])}" "{sd(mount['mount_point'])}
   --vfs-cache-max-age {cache_age} \\
   --dir-cache-time {dir_cache} \\
   --poll-interval {poll_interval} \\
-  --vfs-cache-poll-interval 5m \\
-  --buffer-size {buffer_size} \\
-  --multi-thread-streams 8 \\
-  --transfers {transfers}{extra_flags}{pwflags}
+{fixed["--vfs-cache-poll-interval"]}  --buffer-size {buffer_size} \\
+{fixed["--multi-thread-streams"]}  --transfers {transfers}{extra_flags}{pwflags}
 ExecStop={fusermount_bin} -uz "{sd(mount['mount_point'])}"
 Restart=on-failure
 RestartSec=5

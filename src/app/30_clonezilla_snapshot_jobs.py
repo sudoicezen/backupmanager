@@ -334,26 +334,40 @@
             needs = ["zstd"] + (["rclone"] if is_rclone_remote(dest) else [])
             if not self.require_dep_ids(needs, "Send snapshot"):
                 return
+            def taken() -> None:
+                self._result(f"📤 Send {snap_id}", False, f"{dest} exists already. Choose another name: it would be replaced.")
+
+            def send() -> None:
+                cmd = snap_send_script(f"sudo {src_cmd}", dest)
+                with self.suspend():
+                    print(f"\n>>> {cmd}\n")
+                    rc = subprocess.run(["bash", "-c", cmd]).returncode
+                    print("\n✅ Sent." if rc == 0 else f"\n❌ Failed (exit {rc}).")
+                    press_enter()
+                self.set_status(f"✅ Sent {snap_id} to {dest}" if rc == 0 else "❌ Snapshot send failed." + (
+                    f" What was sent of it may still be at {dest}.partial: delete that." if rc == 9 else ""))
+
+            def looked(res: tuple[bool | None, str]) -> None:
+                there, why = res
+                if there is None:
+                    self._result(f"📤 Send {snap_id}", False, f"Couldn't look whether {dest} exists already (it would be replaced), so "
+                                 f"nothing was sent:\n\n{why}")
+                else:
+                    (taken if there else send)()
+
             if is_rclone_remote(dest):
-                sink = f"rclone rcat --timeout=30m {shlex.quote(dest)}"
-            else:
-                dest = os.path.expanduser(dest)
-                if os.path.exists(dest):
-                    self._result(f"📤 Send {snap_id}", False, f"{dest} exists already. Choose another name: it would be replaced.")
-                    return
-                try:
-                    Path(dest).parent.mkdir(parents=True, exist_ok=True)
-                except OSError as e:
-                    self._result(f"📤 Send {snap_id}", False, f"Can't write there: {e.strerror or e}")
-                    return
-                sink = f"(umask 077; cat > {shlex.quote(dest)})"      # (a whole dataset: for your eyes only)
-            cmd = f"sudo {src_cmd} | zstd -T0 -c | {sink}"
-            with self.suspend():
-                print(f"\n>>> {cmd}\n")
-                res = subprocess.run(["bash", "-o", "pipefail", "-c", cmd])
-                print("\n✅ Sent." if res.returncode == 0 else f"\n❌ Failed (exit {res.returncode}).")
-                press_enter()
-            self.set_status(f"✅ Sent {snap_id} to {dest}" if res.returncode == 0 else "❌ Snapshot send failed.")
+                self._in_background(lambda: remote_file_there(dest), looked, f"⏳ Looking whether {dest} is there already…")
+                return
+            dest = os.path.expanduser(dest)
+            if os.path.lexists(dest):
+                taken()
+                return
+            try:
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self._result(f"📤 Send {snap_id}", False, f"Can't write there: {e.strerror or e}")
+                return
+            send()
 
         self.push_screen(FormModal(f"📤 Send {snap_id}", [
             {"kind": "note", "value": f"Streams a full send of the snapshot, compressed with zstd.\n"

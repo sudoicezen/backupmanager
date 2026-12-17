@@ -205,12 +205,12 @@
                                else f"rclone couldn't list {name}:\n\n{out.strip()[-1500:]}"))
 
     def _remote_users(self, name: str) -> list[str]:
-        rx = _remote_ref_re(name.rstrip(":"), [r["name"] for r in self.remotes_list])
+        name, others = name.rstrip(":"), [r["name"] for r in self.remotes_list]
         out = []
         for key, word in (("mounts", "mount"), ("syncs", "sync"), ("restic_jobs", "restic"), ("backup_jobs", None),
                           ("backrest_jobs", "Backrest")):
             for j in self.state.get(key, []):
-                if rx.search(json.dumps(j, ensure_ascii=False)):
+                if job_with_remote((word or j.get("engine", "borg")).lower(), j, name, name + "-", others) != j:
                     out.append(f"{word or j.get('engine', 'borg')} {j.get('label') or j.get('name') or j.get('id')}")
         for j in self.state.get("cfgbak_jobs", []):
             if any(d.get("source", "").rstrip(":") == name.rstrip(":") for d in j.get("dests", [])):
@@ -250,8 +250,8 @@
                 return
             new = v["new"].strip()
             carry = how == "rename" and v.get("carry", False)
-            if carry and any(j for j in self.state.get("backrest_jobs", []) if _remote_ref_re(name).search(
-                    json.dumps(j, ensure_ascii=False))) and not self._prime_sudo():
+            if carry and any(job_with_remote("backrest", j, name, name + "-", names) != j
+                             for j in self.state.get("backrest_jobs", [])) and not self._prime_sudo():
                 self.set_status("Rename cancelled — the Backrest plans that use this remote need your sudo password.")
                 return
             cok, out = rclone_conf_rename(str(rclone_config_path()), name, new, copy=how == "copy")
@@ -544,7 +544,7 @@
         lines.append(f"🔁 Sync jobs ({len(deps['syncs'])})")
         for _, j in deps["syncs"]:
             prefix = deps["remote"]
-            here_is_src = _spec_uses_remote(j.get("source", ""), prefix)
+            here_is_src = _spec_uses_remote(j.get("source", ""), prefix, "sync")
             arrow = {"bisync": "⇄", "copy": "⇢"}.get(j.get("mode"), "→")
             runs = SYNC_TRIGGER_SHORT.get(j.get("trigger", "manual"), "manual")
             lines.append(f"   {j.get('label') or j['id']}:  {j['source']}  {arrow}  {j['dest']}")

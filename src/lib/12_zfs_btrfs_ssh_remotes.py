@@ -662,34 +662,39 @@ def zfs_is_encrypted(dataset: str) -> bool | None:
     return out.strip() not in ("", "off", "-")
 
 
-def _spec_uses_remote(spec: str, prefix: str) -> bool:
-    for part in spec.split(","):
-        cleaned = part.strip()
-        if cleaned.startswith("rclone:"):
-            cleaned = cleaned[len("rclone:"):]
-        if cleaned == prefix or cleaned.startswith(prefix):
-            return True
-    return False
+# these name an rclone remote only as rclone:NAME:… — a bare "b2:bucket" is restic's own way to write an address, "nas:/srv" is Borg's
+# for a computer
+RCLONE_PREFIX_KINDS = {"restic", "backrest", "borg", "kopia"}
+
+
+def _spec_uses_remote(spec: str, prefix: str, kind: str) -> bool:
+    """Is this ONE address on the rclone remote "NAME:"? kind: the sort of job it's of (a sync, mount or tar job writes NAME:… alone)."""
+    a = str(spec or "").strip()
+    if a.startswith("rclone:"):
+        a = a[len("rclone:"):]
+    elif kind in RCLONE_PREFIX_KINDS:
+        return False
+    return a.startswith((prefix, prefix[:-1] + ","))      # ("NAME,option=x:path": the same remote with a setting of its own)
 
 
 def find_remote_dependents(state: dict, remote_name: str) -> dict:
     prefix = _remote_prefix(remote_name)
     affected_mounts = [
         m for m in state.get("mounts", [])
-        if _spec_uses_remote(m.get("remote", ""), prefix)
+        if _spec_uses_remote(m.get("remote", ""), prefix, "mount")
     ]
     affected_syncs = []
     for idx, s in enumerate(state.get("syncs", [])):
-        if _spec_uses_remote(s.get("source", ""), prefix) or _spec_uses_remote(s.get("dest", ""), prefix):
+        if any(_spec_uses_remote(x, prefix, "sync") for x in [s.get("source", ""), *sync_dests(s)]):
             affected_syncs.append((idx, s))
     # (every destination of a job — an extra one on this remote counts too)
     affected_restic = [
         rj for rj in state.get("restic_jobs", [])
-        if any(_spec_uses_remote(r.get("repo", ""), prefix) for r in restic_repos(rj))
+        if any(_spec_uses_remote(r.get("repo", ""), prefix, "restic") for r in restic_repos(rj))
     ]
     affected_backups = [
         bj for bj in state.get("backup_jobs", [])
-        if any(_spec_uses_remote(r.get("repo", ""), prefix) for r in restic_repos(bj))
+        if any(_spec_uses_remote(r.get("repo", ""), prefix, bj.get("engine", "borg")) for r in restic_repos(bj))
     ]
     return {
         "remote": prefix,
@@ -699,7 +704,7 @@ def find_remote_dependents(state: dict, remote_name: str) -> dict:
         "backups": affected_backups,
         # (named only: removing the remote with its jobs leaves these two alone)
         "backrest": [bj for bj in state.get("backrest_jobs", [])
-                     if any(_uses_own_rclone_conf(d) and _spec_uses_remote(d.get("uri") or "", prefix) for d in br_dests(bj))],
+                     if any(_uses_own_rclone_conf(d) and _spec_uses_remote(d.get("uri") or "", prefix, "backrest") for d in br_dests(bj))],
         "cfgbak": [cj for cj in state.get("cfgbak_jobs", [])
                    if any(str(d.get("source") or "").rstrip(":") == prefix.rstrip(":") for d in cj.get("dests") or [])],
     }
@@ -716,14 +721,35 @@ def _remote_ref_re(old: str, others=()) -> re.Pattern:
                       re.escape(old) + r":")
 
 
-def _rename_in(obj, rx: re.Pattern, new: str):
-    if isinstance(obj, str):
-        return rx.sub(new.replace("\\", "\\\\") + ":", obj)
-    if isinstance(obj, list):
-        return [_rename_in(x, rx, new) for x in obj]
-    if isinstance(obj, dict):
-        return {k: _rename_in(v, rx, new) for k, v in obj.items()}
-    return obj
+def job_with_remote(kind: str, job: dict, old: str, new: str, others=()) -> dict:
+    """A copy of the job with the rclone remote old called new, wherever it names it: addresses, and commands that run rclone.
+    The same as it was: the job doesn't use that remote. others: the remotes' names (see _remote_ref_re)."""
+    rx, to = _remote_ref_re(old, others), new.replace("\\", "\\\\") + ":"
+    pre = re.compile(r"(?<![\w.-])rclone:" + re.escape(old) + r"(?=[:,])")
+
+    def text(s: str) -> str:
+        if re.search(r"(^|[\s/;&|(])rclone\s", s):      # (a command)
+            return rx.sub(to, s)
+        if kind in RCLONE_PREFIX_KINDS:
+            return pre.sub("rclone:" + to[:-1], s)
+        if s.startswith(("/", "~")):                  # (a folder here may have "nas:" in its name)
+            return s
+        return new + s[len(old):] if s.startswith(old + ",") else rx.sub(to, s)
+
+    def walk(o):
+        if isinstance(o, str):
+            return text(o)
+        if isinstance(o, list):
+            return [walk(x) for x in o]
+        return {k: walk(v) for k, v in o.items()} if isinstance(o, dict) else o
+    upd = walk(job)
+    if kind == "sync":      # (the joined text of several places: each on its own)
+        was = sync_dests(job)
+        now = [text(d) for d in was]
+        upd["dest"] = ",".join(now) if now != was else job.get("dest", "")
+        if upd["dest"] == "" and "dest" not in job:
+            del upd["dest"]
+    return upd
 
 
 def _uses_own_rclone_conf(job: dict) -> bool:
@@ -770,7 +796,7 @@ def br_confs_with_remote(state: dict, name: str) -> dict[str, list[str]]:
     """Backrest plans that use their own rclone.conf which has this remote: {conf path: [plan names]}."""
     out: dict[str, list[str]] = {}
     for j in state.get("backrest_jobs", []):
-        if _uses_own_rclone_conf(j) or not _spec_uses_remote(j.get("uri") or "", name + ":"):
+        if _uses_own_rclone_conf(j) or not _spec_uses_remote(j.get("uri") or "", name + ":", "backrest"):
             continue
         t = read_maybe_root(j["rclone_conf"])
         if t and name in rclone_conf_sections(t):
@@ -871,7 +897,7 @@ def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, st
         mine_path.chmod(0o600)
         mine = mine_path.read_text()
     if name != remote:
-        upd = _rename_in(job, _remote_ref_re(remote, rclone_conf_sections(theirs)), name)
+        upd = job_with_remote("backrest", job, remote, name, rclone_conf_sections(theirs))
         job.clear()
         job.update(upd)
     job["rclone_conf"] = str(mine_path)
@@ -931,30 +957,23 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
     """After `rclone config rename old new`: update mounts, sync jobs, backup jobs (and their scripts,
     timers, kopia connections, check scripts) and config-backup destinations. Returns a report."""
     old, new = old.rstrip(":"), new.rstrip(":")
-    rx = _remote_ref_re(old, rclone_conf_sections(read_maybe_root(str(rclone_config_path())) or ""))
+    names = rclone_conf_sections(read_maybe_root(str(rclone_config_path())) or "")
+    rx = _remote_ref_re(old, names)
     report: list[str] = []
 
-    def changed(item: dict) -> tuple[dict, bool]:
-        upd = _rename_in(item, rx, new)
+    def changed(kind: str, item: dict) -> tuple[dict, bool]:
+        upd = job_with_remote(kind, item, old, new, names)
         return upd, upd != item
 
     # mounts: rewrite the unit and restart it
     for i, m in enumerate(state.get("mounts", [])):
-        upd, ch = changed(m)
-        if not ch:
-            continue
-        state["mounts"][i] = upd
-        try:
-            unit = generate_mount_service(upd)
-            run_systemctl_user("daemon-reload")
-            if upd.get("enable", True) and upd.get("scope", "user") == "user":
-                run_systemctl_user("restart", unit.name)
-            report.append(f"✅ mount {upd['name']}: unit rewritten" + (" and restarted" if upd.get("enable", True) else ""))
-        except Exception as e:  # noqa: BLE001
-            report.append(f"❌ mount {m.get('name')}: {e}")
+        m = mount_with_own_flags(m)
+        upd, ch = changed("mount", m)
+        if ch:
+            rewrite_mount(state, i, upd, f"{old}: is called {new}: now", report)
     # sync jobs: tear the old one down and apply the new one (cron line, real-time service, script)
     for i, j in enumerate(state.get("syncs", [])):
-        upd, ch = changed(j)
+        upd, ch = changed("sync", j)
         if not ch:
             continue
         if upd.get("trigger") == "cron-root" and not root_ok:
@@ -964,7 +983,7 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
         report.append(("✅ " if ok else "❌ ") + f"sync {upd.get('label') or upd['id']}: {msg}")
     # restic jobs
     for i, j in enumerate(state.get("restic_jobs", [])):
-        upd, ch = changed(j)
+        upd, ch = changed("restic", j)
         if not ch:
             continue
         state["restic_jobs"][i] = upd
@@ -974,7 +993,7 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
         report.append(("✅ " if ok else "❌ ") + f"restic job {upd['name']}: script regenerated")
     # borg / kopia / tar jobs
     for i, j in enumerate(state.get("backup_jobs", [])):
-        upd, ch = changed(j)
+        upd, ch = changed(j.get("engine", "borg"), j)
         if not ch:
             continue
         eng = j.get("engine", "borg")
@@ -982,7 +1001,7 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
             for r_old, r_new in zip(restic_repos(j), restic_repos(upd)):
                 a, b = kopia_config_path(j, r_old["repo"]), kopia_config_path(upd, r_new["repo"])
                 try:
-                    if a.exists():
+                    if r_old["repo"] != r_new["repo"] and a.exists():
                         t = rx.sub(new + ":", a.read_text())
                         b.parent.mkdir(parents=True, exist_ok=True)
                         b.write_text(t)
@@ -998,7 +1017,7 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
         report.append(("✅ " if ok else "❌ ") + f"{eng} job {upd['name']}: script regenerated")
     # Backrest plans (root): only those that use this computer's rclone config
     for i, j in enumerate(state.get("backrest_jobs", [])):
-        upd, ch = changed(j)
+        upd, ch = changed("backrest", j)
         if not ch:
             continue
         if not _uses_own_rclone_conf(j) and j.get("rclone_conf") not in also_confs:
@@ -1027,68 +1046,108 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
 
 
 # --- a mount point moved (fstab edit): carry every job that uses paths under it along ---
-def _path_ref_re(old: str) -> re.Pattern:
-    """The local path 'old' (and anything below it) inside any text — not '/old2', not 'host:/old' (remote)."""
-    return re.compile(r"(?<![\w.:/-])" + re.escape(old.rstrip("/")) + r"(?=/|$|[\s\"',;\]\)])")
+def path_mover(state: dict, old: str, new: str):
+    """A function that gives back the same settings (a job, a list, a text) with the local folder old, and everything below it, now
+    at new. A value that's a path is one path, spaces and all ("/media/Backup 2" isn't in "/media/Backup"); only in commands and
+    option text does a space end one — there a name that's known to go on is left alone too."""
+    old, new = old.rstrip("/"), new.rstrip("/")
+    if not old:
+        return lambda o: o
+    # (not '/old2', not 'host:/old': that one is on another computer)
+    rx = re.compile(r"(?<![\w.:/-])" + re.escape(old) + r"(?=/|$|[\s\"',;\]\)])")
+    longer: set[str] = set()      # (folders beside it called the same and then a space: "/media/Backup 2")
 
+    def gather(o) -> None:
+        if isinstance(o, str):
+            o = o.removeprefix("local:")
+            if o.startswith(old + " "):
+                longer.add(old + o[len(old):].split("/")[0].split("\n")[0])
+        elif isinstance(o, dict):
+            for k, v in o.items():
+                if not free_text(k):
+                    gather(v)
+        elif isinstance(o, (list, tuple)):
+            for v in o:
+                gather(v)
 
-def _path_in(obj, rx: re.Pattern, new: str):
-    if isinstance(obj, str):
-        return rx.sub(new.rstrip("/").replace("\\", "\\\\"), obj)
-    if isinstance(obj, list):
-        return [_path_in(x, rx, new) for x in obj]
-    if isinstance(obj, dict):
-        return {k: _path_in(v, rx, new) for k, v in obj.items()}
-    return obj
+    def free_text(key) -> bool:
+        return str(key).endswith(("flags", "command", "cmd", "extra_args", "sleep_after"))      # (sleep_after: what a wake step runs at the end)
+
+    def loose(s: str) -> str:
+        return rx.sub(lambda m: m.group(0) if any(s.startswith(x, m.start()) and s[m.start() + len(x):m.start() + len(x) + 1]
+                                                  in ("", "/", '"', "'", ",", ";", ")", "]", " ", "\n") for x in longer) else new, s)
+
+    def whole(s: str) -> str:
+        head = "local:" if s.startswith("local:") else ""
+        p = s[len(head):]
+        if not p.startswith("/"):
+            return loose(s)
+        return head + new + p[len(old):] if p == old or p.startswith(old + "/") else s
+
+    def walk(o, key=""):
+        if isinstance(o, str):
+            if free_text(key):
+                return loose(o)
+            if key in ("excludes", "iexcludes", "exclude", "files"):      # (several in one text)
+                sep = "\n" if "\n" in o else ","
+                return sep.join(x[:len(x) - len(x.lstrip())] + whole(x.lstrip()) for x in o.split(sep))
+            return whole(o)
+        if isinstance(o, list):
+            return [walk(x, key) for x in o]
+        if not isinstance(o, dict):
+            return o
+        upd = {k: walk(v, k) for k, v in o.items()}
+        if isinstance(o.get("dest"), str) and "source" in o:      # (a sync's places joined: each on its own)
+            was = sync_dests(o)
+            now = [whole(d) for d in was]
+            upd["dest"] = ",".join(now) if now != was else o["dest"]
+        return upd
+    gather(state)
+    try:
+        longer.update(old + n[len(os.path.basename(old)):] for n in os.listdir(os.path.dirname(old) or "/")
+                      if n.startswith(os.path.basename(old) + " "))
+    except OSError:
+        pass
+    walk.text = loose      # type: ignore[attr-defined] — (a whole file's text: a compose file, Kopia's connection)
+    return walk
 
 
 def path_users(state: dict, old: str) -> list[str]:
     """What refers to the folder 'old' (or below it): mounts, sync / backup jobs, schedules, stacks, shares."""
-    rx = _path_ref_re(old)
-    dump = lambda j: json.dumps(j, ensure_ascii=False)  # noqa: E731 — (a folder named Größe stays readable)
+    move = path_mover(state, old, old + "\n")      # (no path ends like that: changed = it's used)
+    uses = lambda j: move(j) != j  # noqa: E731
     out = []
     names = {"mounts": "rclone mount", "syncs": "sync job", "restic_jobs": "Restic job", "backup_jobs": None,
              "backrest_jobs": "Backrest plan", "cfgbak_jobs": "config backup schedule",
              "pbs_jobs": "Proxmox Backup job", "snapshot_jobs": "snapshot schedule", "smb_shares": "SMB share", "nfs_exports": "NFS export"}
     for key, word in names.items():
         for j in state.get(key, []):
-            if rx.search(dump(j)):
+            if uses(j):
                 out.append(f"{word or (j.get('engine', 'borg').capitalize() + ' job')} "
                            f"{j.get('label') or j.get('name') or j.get('id') or j.get('path')}")
-    out += [f"replication {j.get('name')}" for j in state.get("replications", []) if rx.search(str(j.get("source") or ""))]
+    out += [f"replication {j.get('name')}" for j in state.get("replications", []) if uses(str(j.get("source") or ""))]
     # (its source only: the target is a folder on the other computer)
     for eng, stacks in (state.get("compose_stacks") or {}).items():
         for n, st in stacks.items():
-            if rx.search(dump(st)):
+            if uses(st):
                 out.append(f"{eng} compose stack {n}")
     return out
 
 
 def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list[str]:
     """Rewrite every job's settings and scripts from old/… to new/… (a mount point moved)."""
-    rx = _path_ref_re(old)
+    move = path_mover(state, old, new)
     report: list[str] = []
 
     def changed(item: dict) -> tuple[dict, bool]:
-        upd = _path_in(item, rx, new)
+        upd = move(item)
         return upd, upd != item
 
     for i, m in enumerate(state.get("mounts", [])):
+        m = mount_with_own_flags(m)
         upd, ch = changed(m)
-        if not ch:
-            continue
-        if upd.get("scope") == "system":
-            report.append(f"⚠️ rclone mount {m.get('name')}: a system service — change its mount point by hand")
-            continue
-        state["mounts"][i] = upd
-        try:
-            unit = generate_mount_service(upd)
-            run_systemctl_user("daemon-reload")
-            if upd.get("enable", True):
-                run_systemctl_user("restart", unit.name)
-            report.append(f"✅ rclone mount {upd['name']}: now mounts at {upd.get('mount_point')}")
-        except Exception as e:  # noqa: BLE001
-            report.append(f"❌ rclone mount {m.get('name')}: {e}")
+        if ch:
+            rewrite_mount(state, i, upd, f"{old} is {new} now", report)
     for i, j in enumerate(state.get("syncs", [])):
         upd, ch = changed(j)
         if not ch:
@@ -1118,7 +1177,7 @@ def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list
                 try:
                     if a.exists() and a != b:
                         b.parent.mkdir(parents=True, exist_ok=True)
-                        b.write_text(rx.sub(new.rstrip("/"), a.read_text()))
+                        b.write_text(move.text(a.read_text()))
                         b.chmod(0o600)
                         a.unlink()
                 except OSError as e:
@@ -1146,7 +1205,7 @@ def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list
             state["cfgbak_jobs"][i] = upd
             report.append(f"✅ config backup schedule {j.get('name')}: destination updated")
     if state.get("cfgbak_places"):
-        state["cfgbak_places"] = _path_in(state["cfgbak_places"], rx, new)
+        state["cfgbak_places"] = move(state["cfgbak_places"])
     for i, j in enumerate(state.get("snapshot_jobs", [])):
         upd, ch = changed(j)
         if not ch:
@@ -1166,7 +1225,8 @@ def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list
         ok, msg = install_pbs_job(upd)
         report.append(("✅ " if ok else "❌ ") + f"Proxmox Backup job {upd.get('name')}: {msg}")
     for j in state.get("replications", []):
-        if rx.search(str(j.get("source") or "")):
+        src = str(j.get("source") or "")
+        if move(src) != src:
             report.append(f"⚠️ replication {j.get('name')}: it copies {j.get('source')} — remove it and make it again for the "
                           "new folder (🏠 Own Servers & Replication); what was sent stays there")
     for eng, stacks in (state.get("compose_stacks") or {}).items():
@@ -1181,14 +1241,15 @@ def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list
             for f in [x for x in (st.get("files") or "").split(",") if x] + \
                     ([os.path.join(st["dir"], ".env")] if st.get("dir") else []):
                 try:
-                    if rx.search(Path(f).read_text(errors="replace")):
+                    txt = Path(f).read_text(errors="replace")
+                    if move.text(txt) != txt:
                         report.append(f"⚠️ {eng} stack {n}: {os.path.basename(f)} mentions {old} — change it in "
                                       "📝 Edit compose & .env (the editor's checks flag paths that don't exist)")
                 except OSError:
                     pass
     for key, word in (("smb_shares", "SMB share"), ("nfs_exports", "NFS export")):
         for j in state.get(key, []):
-            if rx.search(json.dumps(j, ensure_ascii=False)):
+            if changed(j)[1]:
                 report.append(f"⚠️ {word} {j.get('name') or j.get('path')}: shares a folder there — remove it and "
                               "share the new path (Samba / NFS keep their own config)")
     save_state(state)

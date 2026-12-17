@@ -435,8 +435,11 @@ def dr_stage(folder: Path) -> int:
         for f in hf["files"]:
             if os.path.exists(f):
                 dest = tree / f.lstrip("/")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(f, dest)
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, dest)
+                except OSError as e:
+                    notes.append(f"⚠️ {hf['name']}: {f} couldn't be copied ({e.strerror or e}) - this stack is started without it")
         notes.append(f"⚠️ {hf['name']}: its compose file isn't in your backups — taken from this computer for the "
                      "rehearsal (in a real disaster it would be gone)")
     if full:   # what goes into the VM before the data disk does: the compose files (to know the images)
@@ -744,7 +747,7 @@ def install_dr_timer(r: dict, on: bool) -> tuple[bool, str]:
         f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --dr-auto {shlex.quote(r['dir'])}\n"
         # (cut off — its time was up, a shutdown: the VM and the restored files stayed, unsaid)
         f"ExecStopPost={py} {CFGBAK_JOB_BIN} --dr-cleanup {shlex.quote(r['dir'])}\n"
-        "TimeoutStartSec=6h\nTimeoutStopSec=15min\n")
+        "TimeoutStartSec=10h\nTimeoutStopSec=15min\n")
     timer.write_text("[Unit]\nDescription=Monthly recovery rehearsal\n\n[Timer]\nOnCalendar=Sun *-*-01..07 03:23\n"
                      "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
     run_systemctl_user("daemon-reload")

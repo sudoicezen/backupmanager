@@ -234,16 +234,20 @@ APP_NEVER_WHOLE = ("/", "/usr", "/var", "/var/lib", "/opt", "/srv", "/mnt", "/me
                    "/run", "/etc", "/dev", "/proc", "/sys", "/var/lib/docker", "/var/lib/containers")
 
 
-def _project_mounts(cli: list[str], project: str) -> tuple[list[str], list[str]]:
-    """(data folders, named volumes) the containers of one compose app use."""
+def _project_mounts(cli: list[str], project: str) -> tuple[list[str], list[str]] | None:
+    """(data folders, named volumes) the containers of one compose app use. None: couldn't be asked."""
     rc, ids = _run_quiet(cli + ["ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"], timeout=20)
-    if rc != 0 or not ids.split():
+    if rc != 0:
+        return None
+    if not ids.split():
         return [], []
     rc, out = _run_quiet(cli + ["inspect", *ids.split()], timeout=30)
     try:
-        infos = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else []
+        infos = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
     except ValueError:
-        infos = []
+        infos = None
+    if infos is None:
+        return None
     folders, vols = [], []
     for info in infos:
         for m in info.get("Mounts") or []:
@@ -257,16 +261,18 @@ def _project_mounts(cli: list[str], project: str) -> tuple[list[str], list[str]]
 
 def app_folders(item: dict) -> dict:
     """What a compose app keeps where: {"cli": plain docker/podman (or ""), "dir", "extra": data folders outside its
-    compose folder (offered, ticked by the user), "refused": whole-system ones (never offered), "vols"}."""
+    compose folder (offered, ticked by the user), "refused": whole-system ones (never offered), "vols", "silent": docker /
+    podman couldn't be asked, so its other folders aren't known}."""
     sdir = item["dir"].rstrip("/")
     plain = container_cli_plain()
     cli = [plain] if plain else (_container_cli() or [])
-    data, vols = _project_mounts(cli, item["name"]) if cli else ([], [])
+    got = _project_mounts(cli, item["name"]) if cli else ([], [])
+    data, vols = got or ([], [])
     home = str(HOME).rstrip("/")
     refused = [d for d in data if d.rstrip("/") in APP_NEVER_WHOLE or _inside(home, d)]
     extra = [d for d in data if d not in refused and not _inside(d, sdir)]
     extra = [d for d in extra if not any(_inside(d, o) and d != o for o in extra)]
-    return {"cli": plain, "dir": sdir, "extra": extra, "refused": refused, "vols": vols}
+    return {"cli": plain, "dir": sdir, "extra": extra, "refused": refused, "vols": vols, "silent": got is None}
 
 
 def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[str] | None = None,
@@ -293,9 +299,15 @@ def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[st
                                "label": f"{label} dump of '{item['name']}' → {dumps} (keep 7)"}]}, ""
     if kind == "app":
         info = info or app_folders(item)
+        if info.get("silent"):      # (its data would be left out of the backup, and nothing said so)
+            return None, (f"Docker / Podman didn't answer when asked where {item['name']} keeps its data, so a backup made now could "
+                          "leave it out. Try again in a moment.")
         sdir = info["dir"]
         sources = [sdir] + [d for d in (extra or []) if d in info["extra"]]
         res = detect_databases(sources)
+        if res.get("silent"):      # (the backup was made without its database's dump, and nothing said so)
+            return None, (f"Docker / Podman didn't answer when asked for the databases of {item['name']}, so a backup made now could "
+                          "leave them out. Try again in a moment.\n\n" + "\n".join(res["notes"]))
         # (its databases by the app they belong to — a database in a named volume has no folder in the backup, and
         # it's still this app's)
         dbs = [d for d in res.get("dbs", []) if d.get("related") or

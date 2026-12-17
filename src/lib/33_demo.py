@@ -624,6 +624,13 @@ def run_health_alerts() -> int:
         sync_reminders(state, lambda wait: send_overdue(
             state, f"✋ A sync still waits for your answer on {host}", "Nothing is copied until you decide (Enter on it, in the app):\n" +
             "\n".join(f"⚠️ {x}" for x in wait), source="Sync reminder"))
+    try:
+        down = [x for x in left_stopped() if x["asked"]]
+        if down:
+            send_overdue(state, f"⚠️ Still stopped since a backup on {host}", "\n".join(
+                f"⚠️ {x['name']} ({x['job']}): start it with  {x['cmd']}" for x in down), source="Container check")
+    except Exception as e:  # noqa: BLE001
+        print(f"container check: {e}", file=sys.stderr)
     # (the day it's due, or the first day after it that this computer is on: switched off on Mondays, it never came)
     if cfg.get("digest") and report_due("digest", cfg):
         text, nbad = everything_report(state)

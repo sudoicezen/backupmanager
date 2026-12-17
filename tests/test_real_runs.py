@@ -3940,11 +3940,11 @@ def test_vm_steps_never_guess(tmp_path):
         **os.environ, "PATH": f"{b}:{os.environ['PATH']}", "ST": "NOLIST", "DISK": "x"}, capture_output=True, text=True, timeout=30)
     assert r.returncode == 1
     f = tmp_path / "x.resume"
-    f.write_text("start /bin/false web\n-c bash echo oops; exit 3\n")
+    f.write_text("start /bin/false web\n-c bash echo oops; exit 3\n")      # (no answer from its docker)
     r = subprocess.run(["bash", "-c", BM.RESUME_BASH + f'BM_RESUME_WAIT=0; notify_discord() {{ echo "ALERT $1 | $3" >> {tmp_path}/said; }}\nbm_resume_containers {f}'],
                        capture_output=True, text=True, timeout=30)
     said = (tmp_path / "said").read_text()
-    assert "web is still down" in said and "oops" in said and not f.exists()
+    assert "web is still down" in said and "oops" in said and f.read_text() == "start /bin/false web\n"      # (the next run tries again)
     assert BM.vm_status({"restic_jobs": [{"name": "j", "source": "/v", "repo": "/r", "pre_steps": [{"type": "vm", "vm": "w"}]}]},
                         {"name": "w", "disks": []})[0] == "⚠️"
     s = BM.vm_restore_script("My VM", ["/v/a b.qcow2"], "/v/x.xml", "/tmp/r")

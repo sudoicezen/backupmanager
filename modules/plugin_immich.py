@@ -25,29 +25,49 @@ _CACHE: dict = {}
 
 def _containers(bm) -> list[dict]:
     """Running containers with their image and compose labels — docker AND podman (`inspect`: labels as JSON, not
-    the comma-joined text `ps` gives). Cached for a minute (the Setup Doctor asks often)."""
+    the comma-joined text `ps` gives). Cached for a minute (the Setup Doctor asks often). What couldn't be asked is kept
+    for couldnt_ask(): "no answer" was said as "Immich isn't running"."""
     import json
     import time
     if _CACHE.get("t", 0) > time.time() - 60:
         return _CACHE["rows"]
-    rows = []
+    rows, silent = [], []
     for cli in ("docker", "podman"):
         if not bm.shutil.which(cli):
             continue
         rc, ids = bm._run_quiet([cli, "ps", "-q"], timeout=10)
-        if rc != 0 or not ids.split():
+        if rc != 0:
+            silent.append(f"{cli}: {(ids.strip().splitlines() or ['no answer'])[-1].strip()[:160]}")
             continue
-        rc, out = bm._run_quiet([cli, "inspect", *ids.split()], timeout=15)
+        if not ids.split():
+            continue
+        _rc, out = bm._run_quiet([cli, "inspect", *ids.split()], timeout=15)
         try:
-            data = json.loads(out) if rc == 0 else []
+            # (one that stopped between the two: its error comes along, the others' details are there all the same)
+            data = json.JSONDecoder().raw_decode(out, out.index("["))[0]
         except ValueError:
             data = []
+        if not data:
+            silent.append(f"{cli} inspect: no answer")
         for c in data:
             cfg = c.get("Config") or {}
             rows.append({"cli": cli, "name": (c.get("Name") or "").lstrip("/"), "image": cfg.get("Image") or "",
                          "labels": cfg.get("Labels") or {}, "mounts": c.get("Mounts") or []})
-    _CACHE.update(t=time.time(), rows=rows)
+    # (no answer is remembered for a few seconds only: long enough that the Doctor doesn't wait for a hanging docker at each of
+    # its questions)
+    _CACHE.update(t=time.time() - (50 if silent else 0), rows=rows, silent=silent)
     return rows
+
+
+def couldnt_ask() -> str:
+    """Why the last look for Immich can't say "it isn't running" ('' = everything answered)."""
+    return "; ".join(_CACHE.get("silent") or [])
+
+
+def _not_found(default: str) -> str:
+    why = couldnt_ask()
+    return default if not why else ("Couldn't ask which containers run here, so it isn't known whether Immich does. Can you run docker / "
+                                    f"podman as yourself (the docker group), and is it running?\n\n{why}")
 
 
 def _env(path) -> dict:
@@ -85,17 +105,30 @@ def find_immich(bm) -> dict | None:
     return {"cli": srv["cli"], "server": srv["name"], "image": srv["image"], "db": db["name"] if db else "",
             "dir": wd, "upload": up, "db_user": env.get("DB_USERNAME", "postgres"),
             "db_name": env.get("DB_DATABASE_NAME", "immich"), "db_data": env.get("DB_DATA_LOCATION", ""),
-            "files": files, "external": _external(srv, up, wd)}
+            "files": files, "external": _external(srv, up, wd), "remade": _remade(srv)}
+
+
+# Where Immich's server keeps its own things, in its container (the old name and the new one)
+OWN_PLACES = ("/data", "/usr/src/app/upload")
+
+
+def _remade(srv: dict) -> list:
+    """What Immich makes again from the photos (thumbs, encoded-video), where it's mounted from a place of its own (Immich's
+    "custom locations": often a fast disk). Never backed up, and nothing is missing without it."""
+    mine = {f"{o}/{d}" for o in OWN_PLACES for d in ("thumbs", "encoded-video")}
+    return sorted({str(m.get("Source") or "").rstrip("/") for m in srv.get("mounts") or []
+                   if str(m.get("Destination") or "").rstrip("/") in mine} - {""})
 
 
 def _external(srv: dict, up: str, wd: str) -> list:
-    """Photo folders of external libraries: mounted into Immich's server, but outside its own photo folder. They weren't in
-    the backup, and nothing said so (docs.immich.app › Features › Libraries)."""
+    """Folders with photos mounted into Immich's server from outside its own photo folder: external libraries, and its
+    library / upload / profile / backups when they're kept elsewhere. They weren't in the backup, and nothing said so
+    (docs.immich.app › Features › Libraries)."""
     import os
-    out = []
+    out, remade = [], _remade(srv)
     for m in srv.get("mounts") or []:
-        src, dst = str(m.get("Source") or ""), str(m.get("Destination") or "")
-        if m.get("Type") != "bind" or not os.path.isdir(src) or dst in ("/data", "/usr/src/app/upload") or \
+        src, dst = str(m.get("Source") or ""), str(m.get("Destination") or "").rstrip("/")
+        if m.get("Type") != "bind" or not os.path.isdir(src) or dst in OWN_PLACES or src.rstrip("/") in remade or \
                 src.startswith(("/etc", "/dev", "/proc", "/sys", "/run", "/var/run")):
             continue
         inside = lambda d: bool(d) and (src + "/").startswith(d.rstrip("/") + "/")  # noqa: E731
@@ -126,6 +159,8 @@ def backup_preset(bm, im: dict) -> dict:
     skip = [p for p in ([im.get("db_data")] + [os.path.join(up, d) for d in ("thumbs", "encoded-video")] if up else
                         [im.get("db_data")]) if p]
     skip = [p if p.startswith("/") else os.path.normpath(os.path.join(wd, p)) for p in skip]
+    # (kept in a place of their own, inside a folder that's backed up)
+    skip += [p for p in im.get("remade") or [] if p not in skip and any(under(p, f) and p != f for f in folders)]
     q = bm.shlex.quote
     vf = q(os.path.join(dumps, "immich-version.txt"))
     return {
@@ -137,7 +172,7 @@ def backup_preset(bm, im: dict) -> dict:
         "excludes": skip,
         "note": "Immich: its database (dumped before every backup), the photo folders that matter, its folder (with "
                 "its .env and compose file), and which Immich version made them."
-                + ("\n\n📁 Also its external libraries: " + ", ".join(ext) + ". Backed up elsewhere already? Take them out of the "
+                + ("\n\n📁 Also the photo folders Immich has outside its own: " + ", ".join(ext) + ". Backed up elsewhere already? Take them out of the "
                    "list of folders." if ext else ""),
         "pre_steps": [
             {"type": "postgres", "container": im["db"], "folder": dumps, "user": im["db_user"], "keep": 7,
@@ -197,8 +232,8 @@ def _protect(app):
 
 def _protect_found(app, im):
     if not im:
-        app._result("📸 Immich", False, "No running Immich found (a container from immich-app/immich-server). Start "
-                    "it, and make sure you can run docker / podman as yourself (the docker group), then try again.")
+        app._result("📸 Immich", False, _not_found("No running Immich found (a container from immich-app/immich-server). Start "
+                    "it, and make sure you can run docker / podman as yourself (the docker group), then try again."))
         return
     if not im["upload"] or not BM.os.path.isdir(im["upload"]):
         app._result("📸 Immich", False, f"Found Immich ({im['server']}) but not its photo folder: UPLOAD_LOCATION in "
@@ -496,8 +531,8 @@ def _repair_with(app, im):
     put in (with sudo where the folders are root's); then the job's files written again."""
     import os
     if not im:
-        app._result("🔧 Repair my Immich backup", False, "Immich isn't running here — start it, then try again "
-                    "(its folders are read from the running Immich).")
+        app._result("🔧 Repair my Immich backup", False, _not_found("Immich isn't running here — start it, then try again "
+                    "(its folders are read from the running Immich)."))
         return
     broken = _broken_jobs(app.state, im)
     if not broken:
@@ -571,9 +606,9 @@ def page(app) -> dict:
     im = find_immich(BM)
     acts = actions(app)
     if not im:
-        return {"title": "📸 Immich", "intro": "No running Immich found here (Docker or Podman). Set one up, or start "
-                "yours and press 🔄 Refresh.", "columns": ["What", "State"],
-                "rows": [["Immich", "✗ not running here"]], "actions": acts}
+        return {"title": "📸 Immich", "intro": _not_found("No running Immich found here (Docker or Podman). Set one up, or start "
+                "yours and press 🔄 Refresh."), "columns": ["What", "State"],
+                "rows": [["Immich", "✗ not running here" if not couldnt_ask() else "? couldn't ask"]], "actions": acts}
     dumps = os.path.join(str(BM.Path.home()), "immich-db-dumps")
     ver = ""
     try:
@@ -635,7 +670,12 @@ def doctor_rows(state: dict) -> list:
     """The Setup Doctor: a running Immich with no job that dumps its database first."""
     im = find_immich(BM)
     if not im:
-        return []
+        # (said only where a job here dumps an Immich's database: on any other computer it says nothing)
+        mine = [j for j in state.get("restic_jobs", []) + state.get("backup_jobs", []) for st in j.get("pre_steps") or []
+                if "immich" in str(st.get("label") or "").lower()]
+        return [{"sev": "ℹ️", "job": "Immich", "problem": "Couldn't ask which containers run here, so Immich's backup isn't checked now "
+                 f"({couldnt_ask()[:200]})", "fix": "Is docker / podman running? Look again later", "kind": "all", "ref": {},
+                 "action": ""}] if mine and couldnt_ask() else []
     if _broken_jobs(state, im):
         return [{"sev": "❌", "job": "Immich", "problem": "Immich's backup was made by an older version and fails at "
                  "every run — nothing of Immich is being backed up", "fix": "🧩 Add-ons › Immich (photos) › 🔧 Repair "
@@ -646,7 +686,7 @@ def doctor_rows(state: dict) -> list:
         have = [s.rstrip("/") for j in state.get("restic_jobs", []) + state.get("backup_jobs", []) + state.get("backrest_jobs", [])
                 for s in BM.job_sources(j) + list(BM.br_live_paths(j) if j in state.get("backrest_jobs", []) else [])]
         left = [x for x in im.get("external") or [] if not any((x + "/").startswith(h + "/") for h in have)]
-        return [{"sev": "⚠️", "job": "Immich", "problem": "These photo folders (Immich external libraries) aren't in any backup: "
+        return [{"sev": "⚠️", "job": "Immich", "problem": "These photo folders of Immich aren't in any backup: "
                  + ", ".join(left), "fix": f"Enter on the job '{jobs[0].get('name', '?')}' › ✏️ Edit › add them to its folders",
                  "kind": "all", "ref": {}, "action": ""}] if left else []
     return [{"sev": "⚠️", "job": "Immich", "problem": "Immich runs here, but no backup dumps its database (its photos "

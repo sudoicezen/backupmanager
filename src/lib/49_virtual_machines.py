@@ -204,8 +204,24 @@ def vm_status(state: dict, vm: dict) -> tuple[str, str, list[dict]]:
         return "⚠️", ("not all of its disks are files this page can follow, so it can't say they're backed up: " + vm_unseen_text(vm)
                       + " — check that the job has them, or back them up from inside the VM"), prot
     if any(str(d["path"]).endswith(".bm-backup") for d in disks):
-        return "⚠️", "it runs on the snapshot of a backup that was cut off: its newest data is in a *.bm-backup file, which " \
-                     "backups leave out. Merge it back: virsh blockcommit (see the job's log)", prot
+        going = vm_backup_running(state, vm["name"])
+        if not going:
+            return "⚠️", "it runs on the snapshot of a backup that was cut off: its newest data is in a *.bm-backup file, which " \
+                         "backups leave out. If no backup of it is running now (one started by hand too), merge it back: " \
+                         "virsh blockcommit (see the job's log)", prot
+        # (that's how a live snapshot looks while its backup runs: judged by the disks under it. Merging now would write into
+        # the very file that's being read)
+        under = [d for d in disks if not str(d["path"]).endswith(".bm-backup")]
+        for d in disks:
+            if d not in under and d.get("backing"):
+                b = d["backing"][0]
+                under.append({**d, "path": b, "backing": d["backing"][1:], "readable": b not in (d.get("backing_unread") or []),
+                              "backing_unread": [x for x in d.get("backing_unread") or [] if x != b]})
+        now = f"being backed up now by {going}"
+        if len(under) < len(disks):
+            return "⚠️", f"{now}: its own disks can't be seen until that's done — look again then", prot
+        mark, why, prot = vm_status(state, {**vm, "disks": under})
+        return mark, f"{why} ({now})", prot
     if any(d["type"] == "block" for d in disks):
         return "⚠️", "a disk is a block device (zvol / LVM) — files-based backups can't read it; use ZFS " \
                      "snapshots + replication", prot

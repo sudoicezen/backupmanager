@@ -107,6 +107,9 @@
             {"kind": "checkbox", "id": "safety", "value": True,
              "label": "First save the database as it is now (a safety dump next to the others)"},
         ]
+        if sib is None:
+            fields.append({"kind": "note", "value": f"⚠️ Couldn't ask {cli[-1]} which app uses this database, so nothing is stopped "
+                                                    "for you: stop the app yourself first, or close this and try again."})
         if sib:
             fields.append({"kind": "checkbox", "id": "stop", "value": True,
                            "label": f"Stop the app while loading ({', '.join(sib)}) and start it again after"})
@@ -115,7 +118,7 @@
             if not v:
                 return
             folder = os.path.expanduser(st.get("folder") or "~")
-            script = db_restore_script(st, cli, dump, bool(v.get("safety")), sib if v.get("stop") else [], bool(fetch))
+            script = db_restore_script(st, cli, dump, bool(v.get("safety")), (sib or []) if v.get("stop") else [], bool(fetch))
             cmds = ([fetch] if fetch else []) + [["bash", "-c", script]]
 
             def run() -> None:
@@ -150,9 +153,11 @@
         if not cnames:
             s["layout_unread"] = True
         if names:
-            rc, out = _run_quiet(cli + ["inspect"] + names, timeout=30)
-            try:
-                for info in json.loads(out) if rc == 0 else []:
+            _rc, out = _run_quiet(cli + ["inspect"] + names, timeout=30)
+            told = set()
+            try:      # (one that's gone since: an error line along with the others' details)
+                for info in json.JSONDecoder().raw_decode(out, out.index("["))[0]:
+                    told.add(str(info.get("Name") or "").lstrip("/"))
                     for m in info.get("Mounts") or []:
                         src = m.get("Source") or ""
                         if m.get("Type") == "bind" and m.get("RW", True) and os.path.isdir(src) and \
@@ -160,6 +165,7 @@
                             binds.append(os.path.realpath(src))
             except ValueError:
                 pass
+            s["mounts_unread"] = sorted(set(names) - told)
         folders = [sdir] + sorted({b for b in binds if not (b == sdir or b.startswith(sdir + "/"))})
         jobs = []
         for kind, j in all_jobs(self.state):
@@ -281,8 +287,8 @@
             if svc:
                 # (until it answers: a database starting on a fresh, empty folder takes a while — a fixed wait
                 # loaded nothing on a slow computer)
-                wait = (f"for _ in $(seq 1 60); do {cl} exec {q(st['container'])} pg_isready -q 2>/dev/null && break; "
-                        "sleep 2; done" if st["type"] == "postgres" else "sleep 15")
+                wait = (f"for _ in $(seq 1 60); do {cl} exec {q(st['container'])} sh -c {q(DB_READY_SH[st['type']])} >/dev/null 2>&1 && break; "
+                        "sleep 2; done")
                 lines += [f"    echo 'Starting only the database ({svc}) to load its dump'",
                           f"    {cmp} up -d {q(svc)} || RC=$?", "    " + wait]
             lines += ["    " + db_load_bash(cli, st["container"], st["type"], st.get("user") or "", tmp) + " || RC=$?",
@@ -302,6 +308,8 @@
                 ("\n\n⚠️ Its compose files couldn't be read (gone, or a setting missing from its .env), so only "
                  "what's running is known: if its folder was lost, restore the folder first, then run this again "
                  "to load its database." if s.get("layout_unread") else "") +
+                (f"\n\n⚠️ Couldn't ask {cli[-1]} which folders these containers use: {', '.join(s['mounts_unread'])}. Only the folders "
+                 "its compose files name are put back; close this and try again to be sure." if s.get("mounts_unread") else "") +
                 "\n\nFiles added since then are kept; files that existed then are overwritten. Named Docker volumes "
                 "are only restored if their folder is in the backup.")
 

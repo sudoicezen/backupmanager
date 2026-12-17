@@ -174,15 +174,24 @@
         for st in plan["stacks"]:
             st["dumps"] = dumps
         have_files = {st["file"] for st in plan["stacks"]}
-        for hs in dr_host_stacks():
+        host = dr_host_stacks()
+        if host is None:
+            problems.append("⚠️ Docker / Podman couldn't list the compose stacks that run here: one whose compose file is in no backup isn't "
+                            "named below.")
+        for hs in host or []:
             if hs["file"] in have_files:
                 continue
+            files, envt = [hs["file"]], ""
             try:
                 text = Path(hs["file"]).read_text(errors="replace")
-            except OSError:
+                if os.path.lexists(hs["dir"] + "/.env"):
+                    files.append(hs["dir"] + "/.env")
+                    envt = Path(files[1]).read_text(errors="replace")
+            except OSError as e:      # (root's: without it the stack would start as another one)
+                problems.append(f"⚠️ {hs['name'] or hs['dir']} runs here and its compose file isn't in these backups. It can't be taken from "
+                                f"this computer for the rehearsal either: {files[-1]} can't be read ({e.strerror or e}).")
                 continue
-            files = [hs["file"]] + ([hs["dir"] + "/.env"] if os.path.exists(hs["dir"] + "/.env") else [])
-            st = dr_stack(hs["file"], text, Path(files[1]).read_text(errors="replace") if len(files) > 1 else "", [])
+            st = dr_stack(hs["file"], text, envt, [])
             st.update(name=hs["name"] or st["name"], from_host=True, start=False, dumps=dumps)
             plan["stacks"].append(st)
             plan["host_files"].append({"name": st["name"], "files": files})

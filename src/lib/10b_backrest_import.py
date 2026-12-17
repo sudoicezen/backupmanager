@@ -10,7 +10,7 @@ def find_backrest_containers() -> tuple[list[dict], str]:
     rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"], timeout=30)
     if rc != 0:
         return [], out.strip()
-    found = []
+    found, silent = [], ""
     for line in out.splitlines():
         f = line.split("\t")
         if len(f) >= 3 and ("backrest" in f[2].lower() or "backrest" in f[1].lower()):
@@ -18,6 +18,7 @@ def find_backrest_containers() -> tuple[list[dict], str]:
             try:
                 info = json.loads(js)[0]
             except (ValueError, IndexError):
+                silent = f"Couldn't ask {cli[-1]} about the container {f[1]}: {js.strip()[-200:] or 'no answer'}"
                 continue
             mounts = [{"host": m.get("Source", ""), "container": m.get("Destination", ""), "rw": bool(m.get("RW", True))}
                       for m in info.get("Mounts", []) if m.get("Source") and m.get("Destination")]
@@ -25,7 +26,7 @@ def find_backrest_containers() -> tuple[list[dict], str]:
             found.append({"id": f[0], "name": f[1], "image": f[2], "status": f[3] if len(f) > 3 else "",
                           "running": len(f) > 3 and f[3].startswith("Up"),
                           "mounts": mounts, "env": env, "cli": cli})
-    return found, ""
+    return found, "" if found else silent
 
 
 def backrest_retention(plan: dict) -> dict:

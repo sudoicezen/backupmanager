@@ -2001,9 +2001,21 @@ case "$1" in
         [[ "${1:-}" == --cron && "$SYNC_MODE" == bisync && -z "${BM_NO_JITTER:-}" ]] && sleep $((RANDOM % 90))
         # Steps before the sync (database dumps…) — backupmanager: the job's Edit form → Pre-sync Steps.
         PRE_HOOK="@@PRE_HOOK@@"
+        # (one run at a time from here on: a second one, that only said "already running", started the containers the first had
+        # stopped, while it was still copying them)
+        if [[ -x "$PRE_HOOK" || -s "${PRE_HOOK%.pre.sh}.resume" ]]; then
+            lock_file "$LOCK_DIR/steps_$JOB_ID.lock"
+            if ! { exec 204>>"$LOCK_DIR/steps_$JOB_ID.lock" && flock -n 204; }; then
+                PRE_HOOK=""
+                log_msg "SKIPPED (an earlier run of this sync is still going)"
+                echo "Already running: an earlier run of this sync is still going (see Active Running Sync Jobs)" >&2
+                set_status busy 0 "an earlier run was still going"
+                exit 4
+            fi
+        fi
         if [[ -x "$PRE_HOOK" ]]; then
             log_msg "Running pre-sync steps (database dumps...)"
-            PRE_OUT=$("$PRE_HOOK" 2>&1); PRE_RC=$?
+            PRE_OUT=$(BM_JOB_PID=$$ "$PRE_HOOK" 2>&1 204>&-); PRE_RC=$?
             while IFS= read -r L; do [[ -n "$L" ]] && log_msg "  $L"; done <<<"$PRE_OUT"
             if (( PRE_RC != 0 )); then
                 if [[ -f "${PRE_HOOK%.sh}.strict" ]]; then
@@ -3326,8 +3338,8 @@ def sync_view_vals(job: dict, on: bool) -> dict:
             elif bm_view_start {shlex.quote(tag)} "$SOURCE"; then
                 VIEWRUN=bm_view_run
                 log_msg "📸 Syncing from a snapshot of $SOURCE taken at $(date +%H:%M:%S)$BM_VIEW_NOTE"
-                if [[ -n "${{PRE_HOOK:-}}" && -s "${{PRE_HOOK%.pre.sh}}.resume" ]]; then
-                    log_msg "  (what the pre-sync steps paused runs again now - the snapshot holds it)"
+                if [[ -n "${{PRE_HOOK:-}}" ]] && [[ -s "${{PRE_HOOK%.pre.sh}}.resume" || -s "${{PRE_HOOK%.pre.sh}}.held" ]]; then
+                    [[ -s "${{PRE_HOOK%.pre.sh}}.resume" ]] && log_msg "  (what the pre-sync steps paused runs again now - the snapshot holds it)"
                     bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
                 fi
             else

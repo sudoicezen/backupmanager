@@ -1478,6 +1478,14 @@ def doctor_checks(state: dict) -> list[dict]:
             add("❌", "backrest", j, "its conversion to a normal job was cut off half-way: the plan is switched off, so nothing backs "
                 "these folders up", "Backrest page › Enter on it › ⏯ switch its timer back on, then convert it again", "")
     try:
+        for x in [] if DEMO else left_stopped():
+            out.append({"sev": "❌" if x["asked"] else "⚠️", "job": x["job"], "kind": "all", "ref": {}, "action": "",
+                        "problem": f"it stopped the container {x['name']} for a backup and couldn't start it again" +
+                                   ("" if x["asked"] else " (whether it runs by now couldn't be asked)"),
+                        "fix": f"Start it: {x['cmd']} (the job's next run tries again too)"})
+    except Exception:  # noqa: BLE001
+        debug_swallowed("doctor_checks: containers left stopped")
+    try:
         for sev, kind, job, problem, fix in marker_doctor_rows(state):
             add(sev, kind, job, problem, fix, "markers")
     except Exception:  # noqa: BLE001 — a slow or odd location must not stop the other checks

@@ -256,6 +256,13 @@ else
     echo "full copy of $NOW"
     btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" 2>>"$RXERR" || {{ cleanup_failed; fail "send/receive failed$(rx_why)"; }}
 fi
+# (what arrived is only in that computer's memory for up to half a minute: on its disk before it counts, and before older copies
+# go - a power cut there left an empty one as the newest. A computer that can't be asked is told apart from a disk that refuses)
+ONDISK=$(timeout -k 10 1500 "${{R[@]}}" "E=\\$(LC_ALL=C sync -f $QDST 2>&1) && echo bm-on-disk || case \\"\\$E\\" in *'nput/output error'*|*'o space left'*|*'uota exceeded'*) echo \\"\\$E\\" ;; *) sync; echo bm-on-disk ;; esac" 2>/dev/null)
+case "$ONDISK" in
+    *bm-on-disk*) ;;
+    *) cleanup_failed; fail "$NOW arrived, but {job['host']} couldn't say that it's on its disk (${{ONDISK:-no answer}}) - it isn't counted, and no older copy was removed; the next run sends again" ;;
+esac
 echo "$NOW" >> "$THERELIST"
 echo "$NOW" >> "$OKLIST"
 # the snapshots here, in the order they were made. One dated later than this run's comes from days the clock was ahead:

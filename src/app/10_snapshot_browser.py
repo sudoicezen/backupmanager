@@ -199,6 +199,7 @@
                     full = ["sudo", "-n", "sh", "-c", " && ".join(shlex.join(c[2:]) for c in cmds)]
                 else:
                     full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
+                full = restore_on_disk(full, places(v))
                 restore_note(full, places(v), replaces)
                 self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full, left)
 
@@ -289,6 +290,7 @@
                 self.set_status(f"❌ {e}")
                 return
             dest = t if v["where"] == "folder" else "the original location"
+            cmd = restore_on_disk(cmd, places)
             restore_note(cmd, places, v.get("overwrite") != "never")
             self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
 

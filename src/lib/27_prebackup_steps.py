@@ -319,7 +319,8 @@ def presteps_summary(steps: list[dict], strict: bool = False) -> str:
     return "✅ Before each backup: " + "; ".join(parts) + (" (skips the backup if one fails)" if strict else "")
 
 
-PRESTEP_WRITE_BASH = r"""# Dump folders: when root runs these steps (Backrest plans, root-scheduled syncs), everything in a folder that isn't
+PRESTEP_WRITE_BASH = "BM_FLUSH_SH=" + shlex.quote(FLUSH_FILE_SH) + r"""
+# Dump folders: when root runs these steps (Backrest plans, root-scheduled syncs), everything in a folder that isn't
 # root's is done as that folder's owner — a link put there can never aim root's writes or deletes at another file.
 bm_in() {   # bm_in DIR CMD…
     local D="$1" U R; shift
@@ -339,7 +340,9 @@ bm_in() {   # bm_in DIR CMD…
         echo "    others may write in $D: root won't write there — make it root's alone, or use another folder"; return 1
     else "$@"; fi
 }
-bm_put() { bm_in "$1" sh -c 'umask 077; cat > "$1"' sh "$2"; }   # bm_put DIR FILE < data
+# (written out, then renamed, and the name written out too, before an older dump goes: a power cut left the newest one empty)
+bm_put() { bm_in "$1" sh -c 'umask 077; cat > "$1" || exit 1; '"$BM_FLUSH_SH" sh "$2"; }   # bm_put DIR FILE < data
+bm_name() { bm_in "$1" sh -c 'mv -f -- "$1" "$2" || exit 1; set -- "${2%/*}/"; '"$BM_FLUSH_SH" sh "$2" "$3"; }   # bm_name DIR TEMP FILE
 bm_mkdir() {   # made as the owner of the nearest folder above it that exists
     [[ -d "$1" ]] && return 0
     local P="${1%/*}"
@@ -405,8 +408,8 @@ def pre_hook_script(steps: list[dict], cli: str, root: bool = False) -> str:
                 f"bm_in \"$OUT\" find \"$OUT\" -maxdepth 1 -name {q(prefix + '-*.part')} -type f -mmin +1440 -delete 2>/dev/null",
                 f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
                 f"echo \"$(date): dumping {st['type']} in container {_bash_dq(c)} → $F\"",
-                f"if {dump} | gzip | bm_put \"$OUT\" \"$F.part\" && [ -s \"$F.part\" ]; then",
-                "    bm_in \"$OUT\" mv -- \"$F.part\" \"$F\"; echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
+                f"if {dump} | gzip | bm_put \"$OUT\" \"$F.part\" && [ -s \"$F.part\" ] && bm_name \"$OUT\" \"$F.part\" \"$F\"; then",
+                "    echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
                 f"    bm_keep \"$OUT\" {q(prefix + '-')} .sql.gz {keep}",
                 "else",
                 f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: database dump of {_bash_dq(c)}\"; FAIL=1",
@@ -477,8 +480,8 @@ def pre_hook_script(steps: list[dict], cli: str, root: bool = False) -> str:
                 f"bm_in \"$OUT\" find \"$OUT\" -maxdepth 1 -name {q(name + '-*.part')} -type f -mmin +1440 -delete 2>/dev/null",
                 f"F=\"$OUT/{name}-$(date +%Y-%m-%d_%H%M%S).{ext}\"",
                 f"echo \"$(date): dumping {st['type']} {name} → $F\"",
-                f"if {make} && [ -s \"$F.part\" ]; then",
-                "    bm_in \"$OUT\" mv -- \"$F.part\" \"$F\"; echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
+                f"if {make} && [ -s \"$F.part\" ] && bm_name \"$OUT\" \"$F.part\" \"$F\"; then",
+                "    echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
                 f"    bm_keep \"$OUT\" {q(name + '-')} {q('.' + ext)} {keep}",
                 "else",
                 f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: {st['type']} dump of {name}\"; FAIL=1",
@@ -557,7 +560,7 @@ def vm_step_bash(st: dict, root: bool = False) -> list[str]:
               f"    echo \"    WARNING: {_bash_dq(vm)}'s definition not saved — it's on a backup snapshot (the last good copy is kept)\"",
               # (put in place only when it's whole: libvirt not answering emptied the good copy from the last run)
               f"else bm_mkdir {q(out)}; if {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(xml + '.part')} && [ -s {q(xml + '.part')} ] && "
-              f"bm_in {q(out)} mv -f -- {q(xml + '.part')} {q(xml)}; then :; else",
+              f"bm_name {q(out)} {q(xml + '.part')} {q(xml)}; then :; else",
               f"    bm_in {q(out)} rm -f -- {q(xml + '.part')}; echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition (a copy from an earlier run is kept)\"; fi; fi"]
     # (off, but still on the overlay of a backup that was cut off: its newest data is in that overlay, which the job leaves out)
     # (no answer isn't "off": a running machine's disks were copied live, and the job said all was well)

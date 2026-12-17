@@ -463,6 +463,15 @@ def write_note(f, n):
     with open(f + ".tmp", "w") as fh:
         json.dump({k: n[k] for k in ("key", "dir", "names", "root", "stamps", "ok")}, fh); fh.flush(); os.fsync(fh.fileno())
     os.replace(f + ".tmp", f + ".json")
+def on_disk(p, root):      # brought back is said when it's on the disk: a power cut a few seconds later left files of zeros, and no note of them
+    q = p
+    while len(q) > 1 and not os.path.lexists(q): q = os.path.dirname(q)
+    r = subprocess.Popen((SUDO if root else []) + ["env", "LC_ALL=C", "sync", "-f", q], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try: e = r.communicate(timeout=3600)[1].decode(errors="replace").strip()
+    except subprocess.TimeoutExpired: raise No(f"the files are back, but the disk of {p} didn't have them all after an hour")      # (what waits for a disk can't be ended)
+    if not r.returncode: return
+    if any(x in e.lower() for x in ("input/output", "no space", "quota")): raise No(f"the files are back, but the disk of {p} refused them: {e[-200:]}")
+    os.sync()      # (a sync that can't do one filesystem)
 def drop_note(f):
     for x in (".json", ".beat", ".tmp"):
         try: os.unlink(f + x)
@@ -1073,6 +1082,7 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
                     with noted(KARG[0], r["to"], miss + newer, root, True) if here and j.get("tool") != "rsync" else contextlib.nullcontext():
                         if newer: reverse(j, r["to"], r["frm"], False, r["how"], newer)
                         reverse(j, r["to"], r["frm"], False, "", None if new else miss + dirs)
+                        if here: on_disk(r["to"], root)
                 finally:
                     if here: py(OWN, r["to"], root=root, data=was_so.strip() + b"\n" + names)
                 continue
@@ -1096,6 +1106,7 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
                     if again: py("import os,sys\nfor p in sys.stdin.buffer.read().split(b'\\0'): os.unlink(p) if sys.argv[1]=='1' else os.chmod(p,os.lstat(p).st_mode&0o777|0o200)",
                                  "1" if kind == "kopia" else "0", root=root, data=b"\0".join(os.fsencode(p) for p in again))
                     E.bring(r["sid"], r["frm"], to, miss, KC == "whole" or (bool(again) and kind != "kopia"))
+                    on_disk(to, root)
             finally:
                 if new and r.get("mode"): call(["chmod", "%o" % r["mode"], to], root=root)
         except (No, OSError, ValueError) as e:     # (one folder's trouble never keeps the others away)

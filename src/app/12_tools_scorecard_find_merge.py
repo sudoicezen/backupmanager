@@ -517,8 +517,10 @@
                     rc, out = _run_quiet(sudo + ["mkdir", "-p", "--", os.path.dirname(dest)], timeout=60)
                     if rc != 0:
                         return rc, f"The folder {os.path.dirname(dest)} can't be made: {out.strip()[-200:]}. Nothing was copied — pick another folder."
-                return _run_quiet(sudo + (["cp", "-a", "--", m["src"], dest] if m["type"] != "dir" else
-                                          ["cp", "-a", "-T", "--", m["src"], dest]), timeout=3600)
+                rc, out = _run_quiet(sudo + (["cp", "-a", "--", m["src"], dest] if m["type"] != "dir" else
+                                             ["cp", "-a", "-T", "--", m["src"], dest]), timeout=3600)
+                unsafe = on_disk_problem(dest) if rc == 0 else ""
+                return (1, f"Copied to {dest}, but {unsafe}. A power cut now would damage it: check that disk, then restore again.") if unsafe else (rc, out)
 
             def copy(root: bool = False) -> None:
                 def done(res: tuple[int, str]) -> None:

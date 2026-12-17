@@ -318,13 +318,14 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
           '    $V shutdown "$VM"; for i in $(seq 1 60); do [[ "$($V domstate "$VM")" == "shut off" ]] && break; sleep 3; done',
           '    [[ "$($V domstate "$VM")" == "shut off" ]] || { echo "It did not shut down — stop it yourself, then run this again."; exit 1; }',
           "fi", "", "# 4. Put the disks back (the current ones are kept as .before-restore)"]
+    out_to_disk = f"sudo sh -c {q(FLUSH_FILE_SH)} sh"      # (on the disk before it takes the current one's place: a power cut left one of zeros)
     for d in disks:
         part = q(d + ".restore-part")
         L += [f'if ask {q("Replace " + d + " with the restored copy?")}; then',
               f"    sudo mkdir -p {q(os.path.dirname(d))}",
               # copied next to it first: a copy that fails (disk full…) never touches the current disk; the current
               # one is then kept under a name of its own for every restore (an older safety copy is never replaced)
-              f'    if ! sudo cp --sparse=always "$R"{q(d)} {part}; then',
+              f'    if ! {{ sudo cp --sparse=always "$R"{q(d)} {part} && {out_to_disk} {part}; }}; then',
               "        echo " + q("Couldn't copy " + d + " — the current disk was not changed (delete the half copy " + d
                                   + ".restore-part when you're done).") + "; exit 1",
               "    fi",
@@ -337,7 +338,7 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
             L += [f"if ! here {q(b)} && ask {q('Put back the base image ' + b + '?')}; then",
                   # (under another name until all of it is there: a half copy would count as "here" next time)
                   f'    sudo mkdir -p {q(os.path.dirname(b))} && sudo cp --sparse=always "$R"{q(b)} {q(b + ".restore-part")}'
-                  f' && sudo mv -- {q(b + ".restore-part")} {q(b)} || {{ echo ' +
+                  f' && {out_to_disk} {q(b + ".restore-part")} && sudo mv -- {q(b + ".restore-part")} {q(b)} || {{ echo ' +
                   q("Couldn't put back " + b + " — stopped, the VM was not started (delete the half copy " + b + ".restore-part).") +
                   "; exit 1; }", "fi"]
     L += ["", "# 5. Re-create the VM from its saved definition, and start it",

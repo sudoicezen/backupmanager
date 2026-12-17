@@ -351,9 +351,10 @@
             with self.suspend():
                 print(f"\n>>> {cmd}\n")
                 res = subprocess.run(["bash", "-o", "pipefail", "-c", cmd])
-                print("\n✅ Sent." if res.returncode == 0 else f"\n❌ Failed (exit {res.returncode}).")
+                unsafe = on_disk_problem(dest) if res.returncode == 0 and not is_rclone_remote(dest) else ""
+                print(f"\n❌ Sent, but {unsafe}" if unsafe else "\n✅ Sent." if res.returncode == 0 else f"\n❌ Failed (exit {res.returncode}).")
                 press_enter()
-            self.set_status(f"✅ Sent {snap_id} to {dest}" if res.returncode == 0 else "❌ Snapshot send failed.")
+            self.set_status(f"✅ Sent {snap_id} to {dest}" if res.returncode == 0 and not unsafe else "❌ Snapshot send failed.")
 
         self.push_screen(FormModal(f"📤 Send {snap_id}", [
             {"kind": "note", "value": f"Streams a full send of the snapshot, compressed with zstd.\n"

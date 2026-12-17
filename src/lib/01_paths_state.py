@@ -30,6 +30,34 @@ def _int_or(v, default: int = 0) -> int:
     except (TypeError, ValueError, OverflowError):      # (1e999 in a JSON file is "infinite")
         return default
 
+def path_look(path) -> str:
+    """What is there, as far as you can see: "dir", "file", "" (nothing there) or "?" (couldn't look: a folder on the way is closed to you,
+    a share doesn't answer). For paths people type: Path.exists / is_dir / is_file end the app on a folder only root may open."""
+    try:
+        return "dir" if stat.S_ISDIR(os.stat(os.path.expanduser(str(path))).st_mode) else "file"
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return ""
+    except OSError:
+        return "?"
+
+
+def cant_look_text(path) -> str:
+    return f"{path} can't be looked at: only another user (root?) may open it, or the folder it's in (or its drive or share doesn't answer)"
+
+
+def read_typed_file(path: str) -> tuple[str, str]:
+    """(the text of a file someone typed, why it can't be read: "" = it was)."""
+    look = path_look(path)
+    if look != "file":
+        return "", cant_look_text(path) if look == "?" else f"{path} isn't a file"
+    try:
+        return Path(os.path.expanduser(str(path))).read_text(errors="replace"), ""
+    except PermissionError:
+        return "", cant_look_text(path)
+    except OSError as e:
+        return "", f"{path} can't be read: {e.strerror or e}"
+
+
 def excl_list(value) -> list[str]:
     """A job's exclude patterns. Saved one per line now (a folder named "Invoices, 2024" stays ONE pattern); a list
     saved by an older version — comma-separated, no line break — is read exactly as before."""

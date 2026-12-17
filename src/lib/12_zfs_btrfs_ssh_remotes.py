@@ -890,7 +890,12 @@ def br_test_repo(job: dict) -> tuple[bool, str]:
     rpath = m.group(1)
     # root's own copy of the rclone config (never a file your user can change); none set: root's own config, as
     # the plan's script uses it
-    br_ensure_root_files(job, refresh=True)
+    why = root_restic_problem(br_split_flags(job.get("repo_flags")), job["uri"])
+    if not why:
+        ok, why = br_ensure_root_files(job, refresh=True)
+        why = "" if ok else why
+    if why:
+        return False, why
     conf = br_rclone_conf(job) if job.get("rclone_conf") else ""
     root = [] if os.geteuid() == 0 else ["sudo", "-n"]
     rc, out = _run_quiet(root + (["env", f"RCLONE_CONFIG={conf}"] if conf else []) +

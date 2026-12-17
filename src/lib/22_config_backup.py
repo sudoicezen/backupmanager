@@ -681,11 +681,15 @@ class Backrest(Restic):
         for f in d.get("repo_flags") or []:
             try: s.flags += shlex.split(str(f))
             except ValueError: s.flags.append(str(f))
+        # (the settings are a file of the user's, and root runs this: nothing in them may name a program. The app refuses the same)
+        if any(re.search(r"\.(program|command|args)\b|--password-command|--stdin-from-command", f, re.I) for f in s.flags) or \
+                re.match(r"(rclone:)?(:|[^/:]*,)|sftp:(//)?([^/@]*@)?-", d["uri"]):
+            raise No(f"{d['name']}: an option in its settings (repo_flags or its address) would make root run a program, so it isn't opened. Take it out there")
         # (never the config your user can change, only root's own copy of it: a line in it could run a program as root)
         rc = d.get("rclone_conf") or ""
         if rc and not call(["sh", "-c", 'p=$1; while :; do [ "$(stat -Lc %u "$p")" = 0 ] && [ -z "$(find -L "$p" -maxdepth 0 -perm /022)" ] || exit 1; [ "$p" = / ] && break; p=$(dirname "$p"); done; echo yes',
                                 "sh", rc], root=True, ok=range(256)): rc = sec + ".rclone.conf"
-        s.pre = (f"set -a; [ -f {q(sec + '.env')} ] && . {q(sec + '.env')}; set +a; unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR; "
+        s.pre = (f"set -a; [ -f {q(sec + '.env')} ] && . {q(sec + '.env')}; set +a; unset RCLONE_CONFIG RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY RESTIC_REPOSITORY_FILE RESTIC_CACHE_DIR; "
                  + (f"export RCLONE_CONFIG={q(rc)}; " if rc else "") + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; "
                  + f"if [ -f {q(sec + '.repo')} ]; then export RESTIC_REPOSITORY_FILE={q(sec + '.repo')}; else export RESTIC_REPOSITORY_FILE={q(uri_file(d['uri'], 'c-%s-%d' % (slugged(d['name']), n)))}; fi; ")
 class Borg:
@@ -2251,7 +2255,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         if not up:
             continue
         if m.get("scope", "user") == "system":
-            add("reference", Path(up), root=True)   # (saved to compare / copy by hand — never applied as root)
+            if roots_place(up, SYSTEMD_SYSTEM_DIR, ends=".service", read=True):     # (root reads no other file for the archive)
+                add("reference", Path(up), root=True)   # (saved to compare / copy by hand — never applied as root)
         else:
             add("units", Path(up), unit=Path(up).name)
 

@@ -141,7 +141,9 @@
                 return why
             if needs_pass and v.get("import") and not v.get("rawpass"):
                 pf = v.get("passfile") or ""
-                if not pf or not Path(os.path.expanduser(pf)).exists():
+                if pf and path_look(pf) == "?":
+                    return cant_look_text(pf) + "."
+                if not pf or not path_look(pf):
                     return "Importing an existing repository needs its password (or an existing password file)."
             return None
 
@@ -475,10 +477,13 @@
                 if target == source or source in target.parents or target in source.parents:
                     return (f"Restore into a separate folder — not a live source ({source}), inside it, "
                             "or above it.")
-            if target.exists() and not target.is_dir():   # (a file: never a crash — and never restored over)
+            look = path_look(target)
+            if look == "?":
+                return cant_look_text(target) + " — pick another folder."
+            if look == "file":   # (a file: never a crash — and never restored over)
                 return f"{target} is a file, not a folder — pick a new folder."
             try:
-                if target.exists() and any(target.iterdir()):
+                if look and any(target.iterdir()):
                     return "Target folder isn't empty — pick a new folder."
             except OSError as e:
                 return f"Can't look inside {target} ({e.strerror or e}) — pick another folder."

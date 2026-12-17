@@ -383,9 +383,12 @@ def borg_unlock_bash(flag: str, borg_cmd: str = "borg", indent: str = "", raw: b
 # --- restore drills: restore a few random files and compare them with the live copies ---
 def _br_drill_ctx(d: dict, plan: dict) -> dict:
     """One Backrest destination: its own repository, password, login file, rclone config, host and tags."""
-    env = dict(d.get("env", {}))
-    if d.get("rclone_conf"):
-        env["RCLONE_CONFIG"] = br_rclone_conf(d)
+    env = dict(d.get("env") or {})
+    # (root's rclone settings come from root's own copy, never from a path your settings name)
+    rc = env.pop("RCLONE_CONFIG", "")
+    rc = br_rclone_conf(d) if d.get("rclone_conf") else rc if rc and root_may_read(rc) else ""
+    if rc:
+        env["RCLONE_CONFIG"] = rc
     env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
     # the address is shown in logs and alerts without its login; restic reads the real one from root's copy
     return {"kind": "restic", "repo": _no_login(d["uri"]), "repo_file": br_repo_file(d), "br_job": d,
@@ -945,10 +948,10 @@ sys.exit(main())
 '''
 
 
-def _root_restic_cmd(ctx: dict) -> list[str]:
+def _root_restic_cmd(ctx: dict, *args: str) -> list[str]:
     """restic for root's own script: the command the app would run with sudo (root's loader of the login file, which
     never lets it change the repository, the password or the cache), without the sudo."""
-    cmd = restic_ctx_cmd({**ctx, "sudo": True})
+    cmd = restic_ctx_cmd({**ctx, "sudo": True}, *args)
     return cmd[2:] if cmd[:2] == ["sudo", "-n"] else cmd
 
 
@@ -985,6 +988,7 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
             return False, bad
         drill_py = ROOT_LIB_DIR / f"{base}.py"
         br_ensure_root_files(job)
+        close_root_logs()
         install_outbox()
         ok, err = _sudo_install_file(br_drill_script(job), drill_py, "0700")
         if not ok:

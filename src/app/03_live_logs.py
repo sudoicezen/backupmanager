@@ -362,7 +362,11 @@
                 if not ok:
                     self.notify(f".sync marker for {src}: {err}", severity="warning", timeout=15)
                 continue
-            if Path(src).is_dir():
+            look = path_look(src)
+            if look == "dir":
+                continue
+            if look == "?":
+                self.notify(cant_look_text(src) + ": not made.", severity="warning", timeout=15)
                 continue
             problem = unmounted_drive_problem(src, mounts)
             if problem:

@@ -741,7 +741,9 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
         lines.append(f"Compression: '{a['name']}'s ({a.get('compression', 'zstd')}) from now on — old archives keep "
                      "theirs and still restore.")
     lines += ["", f"'{b['name']}' itself is removed — its timer is turned off and a copy goes to Removed Jobs "
-              "(↩ Bring Back a Removed Job brings it back). No backup in any destination is touched."]
+              + ("(✂️ Split on '" + a["name"] + "' makes it a job of its own again)" if kind in ("restic", "backrest") else
+                 f"(to have it back: take its destination out of '{a['name']}' under 🗂️ Destinations, then ↩ Bring Back a Removed Job)")
+              + ". No backup in any destination is touched."]
     return "\n".join(lines)
 
 

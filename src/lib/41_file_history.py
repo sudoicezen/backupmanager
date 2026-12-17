@@ -190,6 +190,17 @@ def _fh_is_root_path(path: str) -> bool:
     return not path.startswith(str(HOME) + "/")
 
 
+FH_ROOT_FILES = (FSTAB_PATH, CRYPTTAB_PATH, SMB_CONF, SMB_SHARES_CONF, NFS_EXPORTS_FILE)
+
+
+def _fh_root_may_read(path: str) -> bool:
+    """May root read this for the history (a copy of it becomes yours)? Only files backupmanager writes as root, and their kept
+    originals: the index that names them is a file of yours."""
+    return not fh_secret_path(path) and (
+        roots_place(path, ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR, SYSTEMD_SYSTEM_DIR, read=True) or
+        not os.path.islink(path) and re.sub(r"\.old-\d{8}-\d{6}$", "", path) in map(str, FH_ROOT_FILES))
+
+
 def fh_read(path: str) -> bytes | None:
     """The file as it is now (None = it doesn't exist). Root-only files are read with `sudo -n cat`."""
     if path in FH_PSEUDO:
@@ -201,8 +212,8 @@ def fh_read(path: str) -> bytes | None:
     except FileNotFoundError:
         return None
     except PermissionError:
-        r = subprocess.run(["sudo", "-n", "cat", path], capture_output=True)
-        return r.stdout if r.returncode == 0 else None
+        r = subprocess.run(["sudo", "-n", "cat", "--", path], capture_output=True) if _fh_root_may_read(path) else None
+        return r.stdout if r and r.returncode == 0 else None
     except OSError:
         return None
 
@@ -648,7 +659,7 @@ def fh_delete_beside(path: str) -> tuple[bool, str]:
         if not b:
             return True, "No original is kept next to this file."
         if rec.get("root"):
-            ok = subprocess.run(["sudo", "-n", "rm", "-f", b], capture_output=True).returncode == 0
+            ok = os.path.normpath(b) == b and subprocess.run(["sudo", "-n", "rm", "-f", "--", b], capture_output=True).returncode == 0
         else:
             try:
                 Path(b).unlink(missing_ok=True)

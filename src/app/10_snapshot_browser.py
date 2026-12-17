@@ -31,7 +31,9 @@
         if ctx["sudo"] and not self._prime_sudo():
             return
         if ctx.get("br_job"):
-            br_ensure_root_files(ctx["br_job"])   # a plan installed by an older version: root's copies first
+            ok, why = br_ensure_root_files(ctx["br_job"])   # a plan installed by an older version: root's copies first
+            if not ok:
+                self.notify(why, severity="warning", timeout=15)
         self.push_screen(SnapshotBrowserModal(ctx))
 
     def _snapshot_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
@@ -184,6 +186,17 @@
                     cmds, left = commands(v)
                 except (OSError, ValueError) as e:
                     self.call_from_thread(self._result, "♻️ Restore", False, str(e))
+                    return
+                odd = restore_links(ctx, sid, [u for p in guard_paths for u in units(p)], br_recorded_places(next(
+                    (j for j in self._br_jobs() if any(d["name"] == ctx["br_job"]["name"] for d in br_dests(j))), ctx["br_job"]))) \
+                    if cmds and ctx["sudo"] and ctx.get("br_job") and v["where"] == "original" else []
+                if odd:
+                    self.call_from_thread(self._confirm, "⚠️ Links are in the way", "Root is going to write the backup's files there, and it "
+                                          "can write them THROUGH these links, to where they lead:\n\n  " + "\n  ".join(odd[:15]) +
+                                          (f"\n  … and {len(odd) - 15} more" if len(odd) > 15 else "") + "\n\nA folder you moved somewhere "
+                                          "else yourself looks like this: then go on. If you don't know these links, something may have put them "
+                                          "there: cancel, and restore into a separate folder instead.", "They're right, restore",
+                                          lambda: start(cmds, left), "error")
                     return
                 self.call_from_thread(start, cmds, left)
 

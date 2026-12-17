@@ -369,6 +369,8 @@
                     cok, cmsg = br_adopt_user_conf(job)
                     adopted = cok and _uses_own_rclone_conf(job)
                     conf_note = f" rclone: {cmsg}." if cok else f" ⚠️ kept Backrest's rclone config ({cmsg})."
+                # (root's password file is written first of all: a put-back needs the one that opens the old repository)
+                old_pw = br_convert_secret_bytes(old)[0] if old else None
                 ok, msg = install_br_job(job, view["password"])
                 if ok and adopted:
                     tok, tmsg = br_test_repo(job)
@@ -384,9 +386,10 @@
                     self.state["backrest_jobs"] = [job if j is old else j for j in self._br_jobs()]
                 elif old:
                     # (root's files may already be the new ones: put the old job's back, so what runs is what's shown)
-                    rok, rmsg = install_br_job(old, None)
-                    msg += (" The job's previous setup was put back." if rok else
-                            f" ⚠️ Putting its previous setup back failed too ({rmsg}) — open it and save it again.")
+                    bad = br_put_back(old, password=old_pw.decode() if old_pw else None)
+                    msg += f" {bad}" if bad else " The job's previous setup was put back." if old_pw else (
+                        " Its previous settings were put back, but root's password file couldn't be read before, so it may hold the new password now. "
+                        f"If its runs can't open the repository: the old one is in {BR_SECRET_DIR}/{old['name']}.pass.old-…, put there today.")
                 elif ok:
                     self._br_jobs().append(job)
                     if job["check"].get("enabled"):

@@ -704,7 +704,10 @@ class ResticJobModal(EscModal):   # → dict | None
 
         if import_existing and not raw_pass:
             pf = custom_pass_file or (self.existing or {}).get("password_file", "")
-            if not pf or not Path(os.path.expanduser(pf)).exists():
+            if pf and path_look(pf) == "?":
+                self.app.notify(cant_look_text(pf) + ".", severity="error", timeout=8)
+                return
+            if not pf or not path_look(pf):
                 self.app.notify("Importing an existing repository needs its password (or an existing password file).",
                                 severity="error", timeout=8)
                 return

@@ -322,14 +322,17 @@ def marker_problem_text(st: dict) -> str:
     return "no .sync marker"
 
 
-def sync_source_problem(source: str, mode: str) -> str | None:
+def sync_source_problem(source: str, mode: str, root: bool = False) -> str | None:
     """Path 1 of a one-way / copy sync on this computer: it must exist, and a mirror's must not be empty — an empty
     or mistyped Path 1 would make the mirror delete everything in Path 2. (Remote Path 1s are checked when the job
-    runs: no .sync marker there = it doesn't run.)"""
+    runs: no .sync marker there = it doesn't run. The same for a folder closed to you that root's own job may read.)"""
     if is_rclone_remote(source) or is_ssh_location(source):
         return None
     p = Path(os.path.expanduser(source))
-    if not p.is_dir():
+    look = path_look(source)
+    if look == "?":
+        return None if root else cant_look_text(source) + "."
+    if look != "dir":
         return (f"Path 1 ({source}) doesn't exist. Check the spelling — backupmanager won't create it, because an "
                 "empty Path 1 would make the sync delete everything in Path 2.")
     if mode == "oneway":
@@ -410,8 +413,8 @@ def reestablish_marker(location: str, mounts: list[dict] | None = None,
         problem = _remote_folder_problem(location)
         if problem:
             return False, problem
-    elif not Path(os.path.expanduser(location)).is_dir():
-        return False, "the folder doesn't exist"
+    elif (look := path_look(location)) != "dir":
+        return False, "you can't look into the folder (only another user may)" if look == "?" else "the folder doesn't exist"
     try:
         gen = int(pin.get("generation", "1")) + 1 if pin else 1
     except ValueError:

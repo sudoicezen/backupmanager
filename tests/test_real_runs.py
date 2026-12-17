@@ -5525,9 +5525,9 @@ def test_root_runs_only_commands_you_agreed_to(tmp_path, monkeypatch):
     assert BM.install_pre_hook("sync", job)[0], "already running it: not asked again"
     job["pre_steps"].append({"type": "command", "command": "systemctl stop"})      # (a part of one agreed to isn't agreed to)
     assert BM.root_commands_new("sync", job) == ["systemctl stop"] and not BM.install_pre_hook("sync", job)[0]
-    # a file from before this was asked
+    # a file from before this was asked, as it was written then
     p = next(iter(files))
-    files[p] = "\n".join(x for x in text.splitlines() if not x.startswith(BM.ROOT_CMD_MARK)) + "\n"
+    files[p] = "#!/usr/bin/env bash\nFAIL=0\necho \"$(date): running:\" 'systemctl stop app'\nbash -c 'systemctl stop app' || { echo \"    FAILED (exit $?)\"; FAIL=1; }\n"
     assert BM.root_commands_new("sync", job) == ["systemctl stop"]
     assert BM.root_commands_new("sync", {**job, "trigger": "manual"}) == []        # (yours, run as you)
 

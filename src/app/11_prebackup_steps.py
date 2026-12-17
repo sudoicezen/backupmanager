@@ -87,7 +87,10 @@
             {"kind": "input", "id": "keep", "label": "Keep the newest:", "value": "3"}]
 
         def validate(v: dict) -> str | None:
-            if v["type"] == "sqlite" and not Path(os.path.expanduser(v["path"].strip())).is_file():
+            look = path_look(v["path"].strip()) if v["type"] == "sqlite" else "file"
+            if look == "?" and not _root_hook(kind, job):      # (root's job may well read what you can't)
+                return cant_look_text(v["path"].strip()) + "."
+            if look in ("", "dir"):
                 return "That SQLite file doesn't exist."
             if v["type"] == "sqlite" and any(
                     s.get("type") == "sqlite" and os.path.abspath(s.get("path", "")) ==
@@ -228,7 +231,8 @@
         def yes() -> None:
             for k, j, cmds in found:
                 ROOT_CMDS_OK.update((job_stem(k, j), c) for c in cmds)
-            log_activity("Root", f"Agreed to {sum(len(c) for _k, _j, c in found)} command(s) root runs before a job", text[:500])
+            log_activity("Root", f"Agreed to {sum(len(c) for _k, _j, c in found)} command(s) root runs before a job",
+                         ", ".join(name(j) for _k, j, _c in found)[:500])      # (never the commands: one can hold a password)
             go()
         self._confirm("🔐 Root will run this",
                       "This job runs as root, so these commands of its steps can change anything on this computer:\n\n" + text +
@@ -859,7 +863,15 @@
     def _remove_mount(self, mount: dict) -> None:
         svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
         system = mount.get("scope") == "system"
-        path = mount.get("unit_path") or str((SYSTEMD_SYSTEM_DIR if system else SYSTEMD_USER_DIR) / svc)
+        path = system_mount_unit(mount) if system else mount.get("unit_path") or str(SYSTEMD_USER_DIR / svc)
+        if system and not path:
+            self.state["mounts"] = [m for m in self.state["mounts"] if m is not mount]
+            save_state(self.state)
+            self.refresh_all()
+            self._result(f"Mount {mount['name']}", True, f"Taken off the list. Its entry names {mount.get('unit_path') or svc} as its system "
+                         f"service, which isn't a service file in {SYSTEMD_SYSTEM_DIR}, so no file was touched.")
+            return
+        svc = os.path.basename(path) if system else svc
         where = (f"a system service ({path}) — not one this tool made; removing it needs sudo" if system
                  else f"a user service ({path})")
 
@@ -891,7 +903,7 @@
                 ok, out = self._sudo_systemctl("disable", "--now", svc)
                 notes.append("⏹ stopped and disabled" if ok else f"⚠️ disable: {out}")
                 unmount_path_lazy(mount["mount_point"])
-                r = subprocess.run(["sudo", "-n", "rm", "-f", path], capture_output=True, text=True)
+                r = subprocess.run(["sudo", "-n", "rm", "-f", "--", path], capture_output=True, text=True)
                 gone = r.returncode == 0 and not Path(path).exists()
                 notes.append(f"🗑 deleted {path}" if gone else f"❌ couldn't delete {path}: {(r.stderr or '').strip()}")
                 self._sudo_systemctl("daemon-reload")

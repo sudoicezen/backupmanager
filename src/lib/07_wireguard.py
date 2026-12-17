@@ -214,6 +214,54 @@ def wg_allowed_ips(routing: dict, tunnel_net: str) -> str:
     return ", ".join(dict.fromkeys(nets))
 
 
+def wg_gateway_peer(t: dict) -> dict:
+    """The peer "Everything" goes to: the one all traffic goes to now (also written as "all but my network"), else the first one.
+    {} = no peers."""
+    def share(p: dict) -> float:
+        v4 = ipaddress.collapse_addresses([x for x in _wg_nets(p.get("allowed_ips", "")) if x.version == 4])
+        return sum(x.num_addresses for x in v4) / 2 ** 32 + 0.6 * ("::/0" in p.get("allowed_ips", ""))
+    peers = t.get("peers") or []
+    big = max(peers, key=share, default={})      # (the first of equals)
+    if big and share(big) > 0.5:
+        return big
+    was = (t.get("routing") or {}).get("gateway")      # (which one it was, before "only the tunnel's own network")
+    return next((p for p in peers if was and p.get("public_key") == was), peers[0] if peers else {})
+
+
+def wg_endpoint_ips(peers: list[dict]) -> tuple[list[str], str]:
+    """The IPv4 addresses of the peers' own servers, which must stay out of the tunnel; and a name that can't be looked up (the
+    others' addresses are there all the same)."""
+    out: list[str] = []
+    lost = ""
+    for p in peers:
+        host = str(p.get("endpoint") or "").rsplit(":", 1)[0].strip("[]")
+        ips, _err = resolve_targets(host)
+        if host and not ips:
+            lost = lost or host
+        out += [x for x in ips if ":" not in x and x not in out]
+    return out, lost
+
+
+def wg_route_peers(t: dict, routing: dict) -> None:
+    """Write every peer's AllowedIPs for a routing mode: the gateway gets what the mode says, the others keep their own networks and
+    nothing more (a second "0.0.0.0/0" sent everything there, whatever the page said)."""
+    gw = wg_gateway_peer(t)
+    theirs = []
+    for p in t.get("peers") or []:
+        if p is not gw:
+            nets = [n for n in _wg_nets(p.get("allowed_ips", "")) if n.prefixlen >= 8]      # (nobody's own network is larger)
+            p["allowed_ips"] = ", ".join(str(n) for n in nets)
+            theirs += nets
+    if not gw:
+        return
+    if routing.get("mode") == "full" and routing.get("exclude"):
+        # (cut in pieces, "everything" would beat the others' networks)
+        routing = {**routing, "exclude": [*routing["exclude"], *(str(n) for n in theirs if n.version == 4)]}
+    mine = [n for n in _wg_nets(wg_allowed_ips(routing, wg_network(t["address"])))
+            if not any(n.version == o.version and n.subnet_of(o) for o in theirs)]      # (two peers with one network: the last gets it)
+    gw["allowed_ips"] = ", ".join(str(n) for n in mine)
+
+
 def wg_user_rules(t: dict) -> tuple[list[str], list[str]]:
     """PostUp / PostDown lines that send only some Linux users' traffic through the tunnel (policy routing by
     UID). Table = off stops wg-quick adding routes for everyone."""
@@ -327,6 +375,39 @@ def wg_render_conf(t: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def wg_conf_lines(text: str):
+    """A wg-quick config line by line, as wg-quick reads it, what's behind a # cut off first ("[Peer] # laptop" is a section: it wasn't
+    seen as one, and that device's key replaced the one before it) → (kind, key, value, comment); kind: "[interface]", "[peer]", "set"
+    or "note" (only a comment)."""
+    for raw in text.splitlines():
+        line, _, com = raw.partition("#")
+        line, com = line.strip(), com.strip("#; \t")
+        if not line or line.startswith(";"):
+            if raw.strip():
+                yield "note", "", "", com or line.strip("; ")
+        elif line.lower() in ("[interface]", "[peer]"):
+            yield line.lower(), "", "", com
+        elif "=" in line:
+            k, v = line.split("=", 1)
+            yield "set", k.strip(), v.strip(), com
+
+
+def wg_peers_problem(text: str, new: dict) -> str:
+    """Why a config can't be rewritten without losing a device ("" = it can)."""
+    keys: list[int] = []
+    for kind, k, _v, _com in wg_conf_lines(text):
+        if kind == "[peer]":
+            keys.append(0)
+        elif kind == "set" and keys and k.lower() == "publickey":
+            keys[-1] += 1
+    if any(n != 1 for n in keys):
+        return "one of its [Peer] sections has no PublicKey, or more than one"
+    there = len(re.findall(r"(?mi)^\s*\[peer\]", text))
+    if there != len(new["peers"]):
+        return f"it has {there} [Peer] sections, and {len(new['peers'])} of them could be read"
+    return ""
+
+
 def wg_takeover_plan(text: str) -> tuple[dict, str, dict, list[str], list[str]]:
     """Read a hand-made wg-quick config for taking it over: (tunnel fields, private key, {peer public key: preshared
     key}, what's kept, what can't be kept)."""
@@ -335,28 +416,24 @@ def wg_takeover_plan(text: str) -> tuple[dict, str, dict, list[str], list[str]]:
     cur = None
     addrs, dns = [], []
     note = ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith(("#", ";")):
-            note = line.lstrip("#; ").strip()[:40]     # a comment right above [Peer] is usually its name
+    for kind, k, v, com in wg_conf_lines(text):
+        if kind == "note":
+            note = com[:40]     # a comment right above [Peer] is usually its name
             continue
-        if not line:
-            continue
-        if line.lower() == "[interface]":
+        if kind == "[interface]":
             cur = t
             continue
-        if line.lower() == "[peer]":
-            cur = {"name": note} if note else {}
+        if kind == "[peer]":
+            name = com[:40] or note
+            cur = {"name": name} if name else {}
             t["peers"].append(cur)
             note = ""
             continue
         if cur is not None and cur is not t and not cur.get("name") and note:
             cur["name"] = note
         note = ""
-        line = line.split("#", 1)[0].strip()      # (as wg-quick reads it: "PublicKey = … # laptop" took its comment along, and lost the key after it)
-        if "=" not in line or cur is None:
+        if cur is None:
             continue
-        k, v = (x.strip() for x in line.split("=", 1))
         kl = k.lower()
         if cur is t:
             if kl == "privatekey":
@@ -378,7 +455,7 @@ def wg_takeover_plan(text: str) -> tuple[dict, str, dict, list[str], list[str]]:
                 if v.lower() == "true":
                     dropped.append("SaveConfig = true (it would overwrite the managed config when the tunnel stops)")
             else:
-                dropped.append(f"[Interface] {k} = {v[:40]}")
+                dropped.append("[Interface] " + wg_left_out(f"{k} = {v}"))
         else:
             if kl == "publickey":
                 cur["public_key"] = v
@@ -392,7 +469,7 @@ def wg_takeover_plan(text: str) -> tuple[dict, str, dict, list[str], list[str]]:
             elif kl == "presharedkey":
                 cur["_psk"] = v
             else:
-                dropped.append(f"[Peer] {k} = {v[:40]}")
+                dropped.append("[Peer] " + wg_left_out(f"{k} = {v}"))
     t["address"] = ", ".join(addrs)
     if dns:
         t["dns"] = ", ".join(dns)
@@ -441,20 +518,17 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
     iface: dict = {"peers": [], "left_out": []}
     cur = None
     priv = ""
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if line.lower() == "[interface]":
+    for kind, k, v, _com in wg_conf_lines(text):
+        if kind == "[interface]":
             cur = iface
             continue
-        if line.lower() == "[peer]":
+        if kind == "[peer]":
             cur = {}
             iface["peers"].append(cur)
             continue
-        if "=" not in line or cur is None:
+        if kind != "set" or cur is None:
             continue
-        k, v = (x.strip() for x in line.split("=", 1))
+        line = f"{k} = {v}"
         k = k.lower()
         if cur is iface:
             if k == "privatekey":
@@ -555,15 +629,13 @@ def wg_parse_any(text: str) -> dict:
     rewriting it."""
     iface: dict = {"peers": []}
     cur = iface
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line.lower() == "[peer]":
+    for kind, k, v, _com in wg_conf_lines(text):
+        if kind == "[peer]":
             cur = {}
             iface["peers"].append(cur)
             continue
-        if "=" not in line:
+        if kind != "set":
             continue
-        k, v = (x.strip() for x in line.split("=", 1))
         k = k.lower()
         if cur is iface:
             if k in ("address", "dns"):
@@ -664,16 +736,19 @@ def wg_setup_notes(t: dict) -> list[str]:
     return notes
 
 
-def wg_clear_user_rules(t: dict) -> None:
-    """The per-user rules and their table, gone (a kill switch leaves them in place on purpose when the tunnel stops)."""
+def wg_clear_user_rules(t: dict, then: dict | None = None) -> None:
+    """The per-user rules and their table, gone (a kill switch leaves them in place on purpose when the tunnel stops). then: the
+    tunnel as it'll be from here on: with a kill switch, its users are blocked by the same command, until the tunnel is up (it
+    may be down: those users went out over the normal connection, and the page still said "kill switch")."""
     users = (t.get("routing") or {}).get("users") or []
-    if not users:
+    block = [x for x in wg_user_rules(then)[0] if "%i" not in x] if then and (then.get("routing") or {}).get("killswitch") else []
+    if not users and not block:
         return
     base = 10000 + (t.get("table_offset") or 0) * 50
     table = WG_TABLE_BASE + 100 + (t.get("table_offset") or 0)
     cmds = [f"ip {f} rule del priority {base + i} 2>/dev/null" for i in range(len(users)) for f in ("-4", "-6")] + \
            [f"ip {f} route flush table {table} 2>/dev/null" for f in ("-4", "-6")]
-    _run_quiet(["sudo", "-n", "sh", "-c", "; ".join(cmds) + "; true"], timeout=20)
+    _run_quiet(["sudo", "-n", "sh", "-c", "; ".join(cmds + block) + "; true"], timeout=20)
 
 
 def wg_apply_or_restore(t: dict, before: dict) -> tuple[bool, str]:
@@ -683,7 +758,7 @@ def wg_apply_or_restore(t: dict, before: dict) -> tuple[bool, str]:
     if ok:
         return True, msg
     if (t.get("routing") or {}) != (before.get("routing") or {}):
-        wg_clear_user_rules(t)
+        wg_clear_user_rules(t, before)
     _ok, back = wg_restore_tunnel(before, was_up)
     t.clear()
     t.update(before)
@@ -708,6 +783,10 @@ def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:
 WG_REMOTE_INSTALL = r"""
 S=; [ "$(id -u)" = 0 ] || S=sudo
 IF="$1"; START="$2"; INSTALL="$3"; KEY="$4"
+# (AGAIN: a tunnel that runs there already: 1 = restart it now with the new key, 0 = leave that computer as it is. Never a new
+# config on disk with the old key running: it worked until the next restart, and then was cut off)
+AGAIN="${5:-$START}"; UP=
+[ ! -e "/sys/class/net/$IF" ] || UP=1
 # (a network this computer is on itself is never sent through the tunnel: its own neighbours - and the WireGuard server, when it's
 # one of them - would be out of reach, also after a restart)
 if command -v ip >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
@@ -746,6 +825,10 @@ PY
 fi
 # (the device's private key in your home folder: gone whatever happens below — installed or not)
 trap 'rm -f "$HOME/.bm-wg-$IF.conf"' EXIT
+if [ -n "$UP" ] && [ "$AGAIN" != 1 ]; then
+  echo "    Not now, as asked: the tunnel there goes on with its old key, and nothing was changed."
+  exit 8
+fi
 if ! command -v wg-quick >/dev/null 2>&1; then
   if [ "$INSTALL" = 1 ]; then
     echo ">>> Installing wireguard-tools…"
@@ -760,6 +843,7 @@ if ! command -v wg-quick >/dev/null 2>&1; then
   fi
 fi
 $S install -d -m 700 /etc/wireguard || exit 4
+BAK=
 if $S test -f "/etc/wireguard/$IF.conf"; then
   # (ours = a device's config this very server made: that computer's own backupmanager may have made a server there, or another one
   # a config — replaced, its devices were cut off)
@@ -768,7 +852,10 @@ if $S test -f "/etc/wireguard/$IF.conf"; then
     echo "!!! This computer has a WireGuard config of its own called $IF (/etc/wireguard/$IF.conf). Nothing was changed there: deploy again with another interface name."; exit 7
   fi
   # (a dated copy, never over an earlier one: the second deploy overwrote the only copy of the first)
-  $S cp -p "/etc/wireguard/$IF.conf" "/etc/wireguard/$IF.conf.bak-$(date +%Y%m%d-%H%M%S)" || exit 5
+  BAK="/etc/wireguard/$IF.conf.bak-$(date +%Y%m%d-%H%M%S)"
+  $S cp -p "/etc/wireguard/$IF.conf" "$BAK" || exit 5
+elif [ -n "$UP" ]; then
+  echo "!!! A network interface called $IF runs there, and it isn't from /etc/wireguard (NetworkManager's?). Nothing was changed there: deploy again with another interface name."; exit 7
 fi
 $S install -m 600 "$HOME/.bm-wg-$IF.conf" "/etc/wireguard/$IF.conf" || exit 5
 rm -f "$HOME/.bm-wg-$IF.conf"
@@ -776,14 +863,28 @@ rm -f "$HOME/.bm-wg-$IF.conf"
 # end — restarting the tunnel cuts an SSH that goes through it, while this script still runs to its last line)
 printf '%s\n' "$KEY" > "$HOME/.bm-wg-$IF.installed"
 echo "    Installed /etc/wireguard/$IF.conf"
-if [ "$START" = 1 ]; then
-  $S systemctl enable "wg-quick@$IF" >/dev/null 2>&1
-  $S systemctl restart "wg-quick@$IF" || exit 6
-  echo "    Started wg-quick@$IF (and enabled at boot)"
+again() {
+  # (one started by hand isn't the service's: the service couldn't start beside it. Quiet, and in one go: this SSH may go through it)
+  if [ -e "/sys/class/net/$IF" ] && ! systemctl is-active --quiet "wg-quick@$IF" 2>/dev/null; then
+    $S sh -c 'trap "" HUP; wg-quick down "$1" >/dev/null 2>&1; systemctl restart "wg-quick@$1"' sh "$IF"
+  else
+    $S systemctl restart "wg-quick@$IF"
+  fi
+}
+if [ "$START" = 1 ] || [ -n "$UP" ]; then
+  trap '' HUP
+  [ "$START" != 1 ] || $S systemctl enable "wg-quick@$IF" >/dev/null 2>&1
+  if ! again; then
+    # (it ran before: its old config back, so both sides go on with the old key)
+    if [ -n "$UP" ] && [ -n "$BAK" ] && $S cp -p "$BAK" "/etc/wireguard/$IF.conf" && again; then
+      rm -f "$HOME/.bm-wg-$IF.installed"
+      echo "!!! WireGuard didn't start with the new config. The old one is back, and the tunnel there runs with its old key."
+      exit 9
+    fi
+    exit 6
+  fi
+  echo "    Started wg-quick@$IF$([ "$START" != 1 ] || echo ' (and enabled at boot)')"
   $S wg show "$IF" 2>/dev/null | head -n 12
-elif [ -e "/sys/class/net/$IF" ]; then
-  echo "    Not started, as asked: the tunnel that's up there goes on with its OLD config until it's restarted."
-  exit 8
 fi
 echo BM_WG_OK
 """

@@ -124,7 +124,7 @@ def test_a_skipped_rule_is_a_failure_and_the_old_one_comes_back(monkeypatch):
     ran, (rc, _out) = _run_fw(monkeypatch, cmds, [("delete limit", (0, "Rule deleted\nRule deleted (v6)")),
                                                   ("delete", (0, "Could not delete non-existent rule")),
                                                   ("prepend deny", (1, "ERROR: problem running"))])
-    assert rc == 1 and ran[-1] == ["ufw", "prepend", "limit", "proto", "tcp", "from", "any", "to", "any", "port", "8080"]
+    assert rc == 1 and ran[-1] == ["ufw", "limit", "proto", "tcp", "from", "any", "to", "any", "port", "8080"]
     assert len(ran) == len(cmds) + 1
     # (ufw that's off says "Rules updated" instead)
     ran, (rc, _out) = _run_fw(monkeypatch, cmds, [("delete allow", (0, "Rules updated\nRules updated (v6)")),
@@ -468,7 +468,8 @@ def test_a_new_client_needs_the_tunnels_network(monkeypatch):
 
 @pytest.mark.parametrize("rc", [8, 0])
 def test_deploy_without_start_keeps_the_running_key(monkeypatch, tmp_path, rc):
-    """remote-app-7: the tunnel there went on with its old key, and the server forgot that key: cut off."""
+    """remote-app-7: the tunnel there went on with its old key, and the server forgot that key: cut off. (Since the owner's choice of
+    2026-12-16 "not now", exit 8, changes nothing on either side: the new key isn't kept beside the old one any more.)"""
     old = {"name": "nas", "public_key": "OLD", "allowed_ips": "10.8.0.5/32", "host_key": "K"}
     t = {"name": "wg0", "role": "server", "address": "10.8.0.1/24", "listen_port": 51820, "public_key": "S", "peers": [old]}
     app = _bare(monkeypatch, wg_tunnels=[t])
@@ -487,8 +488,8 @@ def test_deploy_without_start_keeps_the_running_key(monkeypatch, tmp_path, rc):
     app._wg_deploy()
     modal, cb = app.windows[-1]
     cb(_answers(modal, h0=True, start=False, endpoint="vpn.example.com:51820"))
-    assert [p["public_key"] for p in t["peers"]] == (["NEW", "OLD"] if rc == 8 else ["NEW"])
-    assert "1 of 1" in app.said[-1]
+    assert [p["public_key"] for p in t["peers"]] == (["OLD"] if rc == 8 else ["NEW"])
+    assert ("0 of 1" if rc == 8 else "1 of 1") in app.said[-1]
 
 
 def test_the_install_script_says_when_the_old_config_runs_on(tmp_path):
@@ -498,6 +499,8 @@ def test_the_install_script_says_when_the_old_config_runs_on(tmp_path):
         _bin(b, n, "exit 0\n")
     _bin(b, "sudo", 'exec "$@"\n')
     (tmp_path / "net" / "wg0").mkdir(parents=True)
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "wg0.conf").write_text("# made by backupmanager\n")
     sh = BM.WG_REMOTE_INSTALL.replace("/etc/wireguard", str(tmp_path / "etc")).replace("/sys/class/net", str(tmp_path / "net"))
 
     def go(iface, start):

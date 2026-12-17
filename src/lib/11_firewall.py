@@ -627,3 +627,279 @@ def clipboard_result_message(what: str, backend: str, verified: bool) -> tuple[s
             "with the mouse.", "warning")
 
 
+# ----- ufw: where a rule goes (docs/DECISIONS.md "The order of ufw's rules"). Core: sharing and WireGuard open ports too -----
+# The first rule that fits a connection decides, and ufw itself adds at the end. So:
+#  1. One rule per port, protocol and sender: a new one replaces it.
+#  2. What is about LESS (one sender, one port) stands above what is about more and includes it: "allow 192.168.1.5" above
+#     "deny everyone", "limit 22/tcp" above "allow 22".
+#  3. A ban (deny, reject) stays above every allow and limit (both let in) it touches, unless rule 2 says otherwise.
+#  4. A new ban goes above every allow and limit it touches: it blocks what you said it blocks, at once.
+UFW_ACTIONS = ("allow", "limit", "deny", "reject")
+UFW_LETS_IN = ("allow", "limit")
+UFW_ANY = {4: "0.0.0.0/0", 6: "::/0"}
+
+
+def _ufw_ports(proto: str, port: str) -> list[tuple[str, int, int]]:
+    """"80,443" or "8000:8100" or "any" → [(tcp or udp, first, last)]."""
+    spans = []
+    for p in port.split(","):
+        lo, _, hi = p.partition(":")
+        spans.append((0, 65535) if not lo.isdecimal() else (int(lo), int(hi or lo)))
+    return [(pr, *s) for pr in (("tcp", "udp") if proto == "any" else (proto,)) for s in spans]
+
+
+def ufw_read_rules(root: str = "/") -> dict | None:
+    """ufw's own rules in their order, also while it's off: {4: [rule, …], 6: [rule, …]} (6 only where ufw does IPv6). None:
+    they couldn't be read. A rule of an app profile with several lines is one rule ("n": its lines)."""
+    six = True
+    with contextlib.suppress(OSError):
+        m = re.findall(r"^\s*IPV6=[\"']?(\w+)", (Path(root) / "etc/default/ufw").read_text(errors="replace"), re.M)
+        six = not m or m[-1].lower() != "no"
+    out: dict = {}
+    for fam, name in ((4, "user.rules"), (6, "user6.rules")):
+        if fam == 6 and not six:
+            break
+        rc, text = _run_quiet(["sudo", "-n", "cat", str(Path(root) / "etc/ufw" / name)], timeout=15)
+        if rc != 0 or "### RULES ###" not in text:
+            return None
+        rules = ufw_parse_rules(text, fam)
+        if rules is None:
+            return None
+        out[fam] = rules
+    return out
+
+
+def ufw_parse_rules(text: str, fam: int) -> list[dict] | None:
+    """The "### tuple ###" lines of user.rules: action proto port to sport from [app sapp] in_eth0 comment=hex."""
+    rules: list[dict] = []
+    for ln in text.splitlines():
+        if not ln.startswith("### tuple ###"):
+            continue
+        w, _, note = ln[len("### tuple ###"):].partition(" comment=")
+        f = w.split()
+        if len(f) not in (6, 7, 8, 9):
+            return None
+        way = f.pop() if len(f) in (7, 9) else "in"
+        app, sapp = (f[6], f[7]) if len(f) == 8 else ("-", "-")
+        act, _, log = f[0].partition("_")
+        try:
+            src = ipaddress.ip_network(f[5], strict=False)
+            note = bytes.fromhex(note.strip()).decode("utf-8", "replace")
+        except ValueError:
+            return None
+        r = {"act": act, "log": log, "proto": f[1], "port": f[2], "src": src, "app": "" if app == "-" else app.replace("%20", " "),
+             "note": note, "n": 1, "ports": _ufw_ports(f[1], f[2]), "in": way.split("_")[0] == "in" and ":" not in act,
+             # (about one address, card or source port of this computer's: never the whole of a rule made here)
+             "part": f[3] != UFW_ANY[fam] or f[4] != "any" or "_" in way or sapp != "-", "id": (f[3], f[4], app, sapp, way)}
+        last = rules[-1] if rules else None
+        if last and r["app"] and (last["id"], last["src"], last["act"]) == (r["id"], src, act):
+            last["n"] += 1
+            last["ports"] += r["ports"]
+        else:
+            rules.append(r)
+    return rules
+
+
+def ufw_app_ports(name: str, root: str = "/") -> list[list[tuple[str, int, int]]]:
+    """The ports of an app profile ("Samba"), one list for each line ufw makes of it; []: not found."""
+    for f in sorted((Path(root) / "etc/ufw/applications.d").glob("*")):
+        here = False
+        with contextlib.suppress(OSError):
+            for ln in f.read_text(errors="replace").splitlines():
+                if ln.strip().startswith("["):
+                    here = ln.strip().strip("[]").lower() == name.lower()
+                elif here and re.match(r"\s*ports\s*=", ln):
+                    return [_ufw_ports(part.partition("/")[2].strip() or "any", part.partition("/")[0].strip())
+                            for part in ln.split("=", 1)[1].strip().split("|")]
+    return []
+
+
+def _ufw_touch(a: dict, b: dict) -> bool:
+    """Is there a connection both rules are about?"""
+    return a["src"].overlaps(b["src"]) and (not a["ports"] or not b["ports"] or any(
+        p == q and lo <= hi2 and lo2 <= hi for p, lo, hi in a["ports"] for q, lo2, hi2 in b["ports"]))
+
+
+def _ufw_holds(big: dict, small: dict) -> bool:
+    """Is every connection of `small` one of `big` too?"""
+    if big["part"] or not small["src"].subnet_of(big["src"]):
+        return False
+    if not small["ports"]:      # (a profile whose file isn't there)
+        return bool(big["app"]) and big["app"].lower() == small["app"].lower()
+    return all(any(p == q and lo <= lo2 and hi2 <= hi for p, lo, hi in big["ports"]) for q, lo2, hi2 in small["ports"])
+
+
+def _ufw_same(a: dict, b: dict) -> bool:
+    """ufw's own "the same rule": all but the action, the logging and the note."""
+    return a["in"] and not a["part"] and a["src"] == b["src"] and a["app"].lower() == b["app"].lower() and \
+        (bool(b["app"]) or (a["proto"], a["port"]) == (b["proto"], b["port"]))
+
+
+def ufw_rule_says(r: dict) -> str:
+    what = r["app"] or (r["port"] + ("" if r["proto"] == "any" else f"/{r['proto']}"))
+    return f"{r['act']} {what} from {'anywhere' if r['src'].prefixlen == 0 else r['src']}" + \
+        (" (IPv6)" if r["src"].version == 6 and not r["src"].prefixlen else "") + (f" ({r['note']})" if r["note"] else "")
+
+
+def _ufw_target(port: str, proto: str, apps: list[str] | None) -> tuple[str, str, str]:
+    """(app profile, protocol, port) as ufw takes them: a service name, like http, is a port to it."""
+    number = port.replace(":", "").isdecimal()
+    if not number and any(port.lower() == a.lower() for a in apps or []):
+        return port, "any", "any"
+    served = []
+    for p in () if number else ("tcp", "udp"):
+        with contextlib.suppress(OSError):
+            served.append((p, str(socket.getservbyname(port, p))))
+    if number:
+        return "", proto, port
+    if not served:
+        return port, "any", "any"
+    if proto not in [p for p, _n in served]:
+        proto = "any" if len(served) == 2 else served[0][0]
+    return "", proto, served[0][1]
+
+
+def _ufw_tail(app: str, proto: str, port: str, src: str) -> list[str]:
+    return (["proto", proto] if proto != "any" else []) + ["from", src or "any", "to", "any"] + \
+        (["app", app] if app else ["port", port] if port != "any" else [])
+
+
+def ufw_rule_cmds(action: str, port: str, proto: str, src: str, note: str = "", apps: list[str] | None = None) -> list[list[str]]:
+    """The commands that add one rule when ufw's rules couldn't be read (ufw_place is the one to use). An allow or limit then never
+    goes above a ban: it changes the same rule in place, or goes to the end. "ufw prepend" leaves a rule for the same port,
+    protocol and sender where and as it is, whatever its action ("Skipping inserting existing rule", exit 0): that one is
+    deleted first (deleting one that isn't there is fine)."""
+    app, pr, pt = _ufw_target(port, proto, apps)
+    tail = [app] if app and not src else _ufw_tail(app, pr, pt, src)
+    say = ["comment", note[:60]] if note else []
+    if action in UFW_LETS_IN:
+        return [["ufw", action, *tail, *say]]
+    return [["ufw", "--force", "delete", a, *tail] for a in UFW_ACTIONS] + [["ufw", "prepend", action, *tail, *say]]
+
+
+def _ufw_filler(fam: int, i: int) -> list[str]:
+    return ["deny", "proto", "tcp", "from", f"192.0.2.{i + 1}" if fam == 4 else f"2001:db8::{i + 1:x}", "to", "any", "port", "9"]
+
+
+def ufw_place(rules: dict | None, action: str, port: str, proto: str, src: str, note: str = "",
+              apps: list[str] | None = None) -> dict:
+    """Plan one rule, put where the order above wants it. rules: ufw_read_rules() (changed along, so several can be planned in a
+    row) → {"cmds": without sudo, "undo": {command: what takes it back}, "notes": what else decides, "problem": why not}."""
+    plan: dict = {"cmds": [], "undo": {}, "notes": [], "problem": ""}
+    if rules is None:
+        plan["cmds"] = ufw_rule_cmds(action, port, proto, src, note, apps)
+        plan["notes"] = ["ufw's rules couldn't be read first: the first one that fits decides, so one further up may win over this."]
+        return plan
+    app, pr, pt = _ufw_target(port, proto, apps)
+    say = ["comment", note[:60]] if note else []
+    nets = {n.version: n for n in ([ipaddress.ip_network(src, strict=False)] if src else
+                                   [ipaddress.ip_network(UFW_ANY[f]) for f in rules])}
+    ban, places = action not in UFW_LETS_IN, {}
+    lines = ufw_app_ports(app) if app else [_ufw_ports(pr, pt)]
+    for fam, net in nets.items():
+        new = {"act": action, "log": "", "proto": pr, "port": pt, "src": net, "app": app, "note": note[:60], "in": True, "part": False,
+               "ports": [x for ln in lines for x in ln], "n": max(1, len(lines)), "id": ()}
+        have = rules.get(fam, [])
+        at = next((i for i, r in enumerate(have) if _ufw_same(r, new)), None)
+        rest = [r for i, r in enumerate(have) if i != at]
+        near = [(i, r) for i, r in enumerate(rest) if r["in"] and _ufw_touch(r, new)]
+        pos = next((i for i, r in near if _ufw_holds(r, new) or
+                    (ban and (r["act"] in UFW_LETS_IN or net.subnet_of(r["src"])))), len(rest))
+        if not ban and pos < len(rest) and rest[pos]["act"] not in UFW_LETS_IN:
+            # (going above the wide ban would take it above a narrower one that stands below it)
+            lost = [r for i, r in near if i > pos and r["act"] not in UFW_LETS_IN and not _ufw_holds(r, new)]
+            if lost:
+                b = lost[0]
+                how = "" if b["part"] else " (sudo " + shlex.join(["ufw", "delete", b["act"], *([b["log"]] if b["log"] else []), *_ufw_tail(
+                    b["app"], "any" if b["app"] else b["proto"], b["port"], str(b["src"]) if b["src"].prefixlen else "")]) + ")"
+                plan["problem"] = (f"“{ufw_rule_says(new)}” has to go above “{ufw_rule_says(rest[pos])}” to work, and then “{ufw_rule_says(b)}”, "
+                                   f"which stands below that, would no longer block. Nothing was changed. Delete that last one{how}, add this "
+                                   "rule, then add the ban again: a ban goes above what it blocks.")
+                return plan
+        stay = at is None and pos == len(rest)
+        if at is not None and at <= pos and (ban or not any(at <= i < pos and r["act"] != action for i, r in near)):
+            pos, stay = at, True      # (it stands right already: changed in place)
+        places[fam] = (new, rest, have[at] if at is not None else None, at, pos, stay)
+        for i, r in near:
+            if i < pos and r["act"] != action and not (ban and r["act"] not in UFW_LETS_IN):
+                plan["notes"].append(f"“{ufw_rule_says(r)}” stands above it and goes first.")
+            elif i >= pos and ban and r["act"] in UFW_LETS_IN:
+                plan["notes"].append(f"It goes before “{ufw_rule_says(r)}”.")
+    one = all(p[5] for p in places.values())      # (nothing to move: one command for IPv4 and IPv6)
+
+    def was(old: dict | None, tail: list[str]) -> list[str]:
+        """What stood there before, as "ufw …" takes it (nothing stood there: the new rule goes away)."""
+        return ["--force", "delete", action, *tail] if not old else \
+            [old["act"], *([old["log"]] if old["log"] else []), *tail, *(["comment", old["note"]] if old["note"] else [])]
+    if one:
+        tail = _ufw_tail(app, pr, pt, src)
+        plan["cmds"].append(["ufw", action, *tail, *say])
+        before = {tuple(was(p[2], tail)) for p in places.values()}
+        if len(before) == 1:
+            plan["undo"][tuple(plan["cmds"][-1])] = ["ufw", *before.pop()]
+    for fam, (new, rest, old, at, pos, stay) in places.items():
+        tail = _ufw_tail(app, pr, pt, str(new["src"]))
+        # ("ufw insert N" counts every line of an app profile, though "ufw status numbered" shows one number for them, and refuses an
+        # N above the last number shown. IPv6's numbers go on after IPv4's)
+        base = len(rules.get(4, [])) if fam == 6 else 0
+
+        def line(i: int, rest=rest) -> int:
+            return sum(r["n"] for r in rest[:i]) + 1
+        if old and not stay:
+            gone = ["ufw", "--force", "delete", old["act"], *([old["log"]] if old["log"] else []), *tail]
+            plan["cmds"].append(gone)
+            plan["undo"][tuple(gone)] = ["ufw", *(["insert", str(base + line(at))] if line(at) <= len(rest) else []), *was(old, tail)]
+        add = ["ufw", action, *tail, *say]
+        if not one and (stay or pos == len(rest)):
+            plan["cmds"].append(add)
+        elif not one:
+            # (N too high for it: rules about nothing — documentation addresses — stand at the end for a moment)
+            fill = [_ufw_filler(fam, i) for i in range(line(pos) - len(rest))]
+            add[1:1] = ["insert", str(base + line(pos))]
+            away = [["ufw", "--force", "delete", *f] for f in fill]
+            plan["cmds"] += [["ufw", *f] for f in fill] + [add] + away
+            plan["undo"].update({("ufw", *f): d for f, d in zip(fill, away)})
+        if not one:
+            plan["undo"][tuple(add)] = ["ufw", *was(old if stay else None, tail)]
+        rest.insert(pos, new)
+        rules[fam] = rest
+    plan["notes"] = list(dict.fromkeys(plan["notes"]))
+    return plan
+
+
+def ufw_put_back(done: list[tuple[list[str], str]], undo: dict | None = None) -> list[list[str]]:
+    """The commands that take back what was done, last first, from [(command, its output)] and the plan's "undo". Without a plan:
+    they add again what "ufw delete <action> …" took away."""
+    back = []
+    for cmd, out in reversed(done):
+        if not re.search(r"^Rules? (added|inserted|updated|deleted)", out, re.M):      # (ufw that's off says "Rules updated")
+            continue
+        if undo is not None:
+            back += [undo[tuple(cmd)]] if tuple(cmd) in undo else []
+        elif cmd[:3] == ["ufw", "--force", "delete"] and len(cmd) > 4 and cmd[3] in UFW_ACTIONS:
+            back.append(["ufw"] + (["prepend"] if cmd[3] not in UFW_LETS_IN else []) + cmd[3:])
+    return back
+
+
+def ufw_place_all(rules: dict | None, specs: list[tuple]) -> dict:
+    """Plan several rules, (action, port, protocol, sender[, note, app profiles]) each, as one change (see ufw_place)."""
+    now = copy.deepcopy(rules)
+    whole: dict = {"cmds": [], "undo": {}, "notes": [], "problem": "", "specs": specs}
+    for s in specs:
+        one = ufw_place(now, *s)
+        if one["problem"]:
+            return {**whole, "cmds": [], "problem": one["problem"]}
+        whole["cmds"] += one["cmds"]
+        whole["undo"].update(one["undo"])
+        whole["notes"] += [n for n in one["notes"] if n not in whole["notes"]]
+    return whole
+
+
+def ufw_open_steps(ports: list[str], nets: list[str], rules: dict | None) -> list[list[str]]:
+    """The steps that open ports ("445/tcp") for a share or a tunnel ("" = from anywhere), each rule where it counts. What else
+    decides, or why nothing was changed, is a step that prints it."""
+    plan = ufw_place_all(rules, [("allow", p.partition("/")[0], p.partition("/")[2] or "any", n) for n in nets for p in ports])
+    said = [plan["problem"]] if plan["problem"] else plan["notes"]
+    return [["sudo", *c] for c in plan["cmds"]] + [["printf", "%s\n", "⚠️ ufw: " + x] for x in said]
+
+

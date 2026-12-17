@@ -15,6 +15,8 @@ def share_path_problem(path: str, samba: bool = False) -> str | None:
     (run as root), a double quote would end the NFS path early."""
     if re.search(r'[\x00-\x1f\x7f"]', path or ""):
         return "That folder's name has a line break, a control character or a double quote — rename it to share it."
+    if not (path or "").startswith("/"):
+        return "Type the folder's full path, starting with /."
     if samba and (path or "").rstrip().endswith("\\"):      # (there: "goes on on the next line" — the next setting was lost)
         return "That folder's name ends in a backslash, which Samba can't have — rename it to share it."
     return None
@@ -228,13 +230,6 @@ def firewall_steps(kind: str, service: str, ports: list[str], subnet: str = "") 
                     ["sudo", "firewall-cmd", "--reload"]]
         return [["sudo", "firewall-cmd", "--permanent", f"--add-service={service}"],
                 ["sudo", "firewall-cmd", "--reload"]]
-    if kind == "ufw":
-        out = []
-        for p in ports:
-            num, _, proto = p.partition("/")
-            out.append(["sudo", "ufw", "allow", "from", subnet, "to", "any", "port", num, "proto", proto or "tcp"]
-                       if subnet else ["sudo", "ufw", "allow", p])
-        return out
     return []
 
 
@@ -256,6 +251,9 @@ def client_networks(clients: str) -> list[str]:
 
 def share_firewall_steps(kind: str, service: str, ports: list[str], clients: str) -> list[list[str]]:
     """One rule per allowed network — never opened to everyone when the clients aren't networks (then: none)."""
+    if kind == "ufw":      # (in one go: each rule moves the numbers of the next)
+        nets = client_networks(clients)
+        return ufw_open_steps(ports, nets, ufw_read_rules()) if nets else []
     return [s for net in client_networks(clients) for s in firewall_steps(kind, service, ports, net)
             if s[-1] not in ("--reload",)] + ([["sudo", "firewall-cmd", "--reload"]] if kind == "firewalld" and
                                                client_networks(clients) else [])
@@ -312,13 +310,58 @@ def firewall_review_text(fw: str, open_fw: bool, steps: list[list[str]], what: s
         return ""
     if open_fw:
         rules = [shlex.join(c) for c in steps if c[:2] in (["sudo", "firewall-cmd"], ["sudo", "ufw"])]
+        said = "".join("\n" + c[-1] for c in steps if c[:1] == ["printf"])
+        if not rules and said:
+            return "\n\nFirewall: not changed." + said
         if not rules:
             return (f"\n\nFirewall: not changed — the allowed clients aren't networks or addresses (a name or '*'), "
                     f"and opening {ports} to everyone isn't done for you. Allow it from your network yourself.")
         return ("\n\n⚠️ FIREWALL WILL BE CHANGED (you opted in): " + "; ".join(rules)
-                + ". This rule stays after you stop sharing; remove it yourself if you no longer need it.")
+                + ". This rule stays after you stop sharing; remove it yourself if you no longer need it." + said)
     return (f"\n\nFirewall: not changed. If other computers can't connect, {fw} may be blocking {what} — "
             f"allow {ports} from your network yourself, or run this wizard again and opt in.")
+
+
+def selinux_share_steps(path: str) -> list[list[str]]:
+    """Samba may read the shared folder under SELinux. Never by relabelling a folder that holds your home or your keys: with Samba's
+    label on ~/.ssh, sshd may not read who is let in, and every key login to this computer is refused. SELinux has a switch for
+    sharing homes; for another folder with keys in it there's none."""
+    if not share_exposes_secrets(path):
+        return selinux_label_steps(path, "samba_share_t")
+    return [["sudo", "setsebool", "-P", "samba_enable_home_dirs", "on"]] if share_in_homes(path) else []
+
+
+def share_in_homes(path: str) -> bool:
+    p, home = os.path.realpath(os.path.expanduser(path)), os.path.realpath(str(HOME))
+    return p == home or p.startswith(home + "/") or re.fullmatch(r"/home(/.*)?", p) is not None
+
+
+def selinux_note(path: str) -> str:
+    """What the person is told about it, before."""
+    why = share_exposes_secrets(path)
+    if not why:
+        return ""
+    return (f"\n\n⚠️ SELinux: the files aren't labelled for Samba, because {why}: with that label, key logins to this computer would be refused. " +
+            ("Instead, Samba is allowed to share home folders (samba_enable_home_dirs)." if share_in_homes(path) else
+             "Samba will probably not be allowed to read it. Share a folder inside it instead.") + selinux_undo_text(path))
+
+
+def selinux_undo_text(path: str) -> str:
+    """For a folder an earlier version did label."""
+    pat = shlex.quote(re.sub(r"([.+*?^$()\[\]{}|\\])", r"\\\1", path) + "(/.*)?")
+    return (f"\nAn earlier version labelled such a folder, and key logins to this computer may be refused since. To undo it:\n"
+            f"  sudo semanage fcontext -d {pat}\n  sudo restorecon -RF {shlex.quote(path)}")
+
+
+def share_new_folder_step(path: str, user: str) -> list[str]:
+    """A shared folder that isn't there yet, made for the person who'll write in it (plain mkdir with sudo made it root's: the
+    share said read-write, and nobody could write). The folders above it stay root's."""
+    import pwd
+    try:
+        gid = pwd.getpwnam(user).pw_gid if user else os.getgid()
+    except KeyError:
+        user, gid = "", os.getgid()
+    return ["sudo", "install", "-d", "-o", user or str(os.getuid()), "-g", str(gid), "-m", "755", path]
 
 
 def selinux_label_steps(path: str, setype: str) -> list[list[str]]:

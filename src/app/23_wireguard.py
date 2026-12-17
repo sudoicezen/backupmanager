@@ -196,7 +196,7 @@
             return [["sudo", "firewall-cmd", "--permanent", f"--add-port={port}/udp"],
                     ["sudo", "firewall-cmd", "--reload"]]
         if fw == "ufw":
-            return [["sudo", "ufw", "allow", f"{port}/udp"]]
+            return ufw_open_steps([f"{port}/udp"], [""], ufw_read_rules() if self._prime_sudo() else None)
         return []
 
     def _wg_new(self) -> None:
@@ -407,15 +407,13 @@
             gw = next((p for p in t["peers"] if wg_sends_all(p.get("allowed_ips", ""))), None)
             if full and gw and client and v.get("keep_ssh") and ":" not in client and not wg_via_tunnel(client, t):
                 # 'Everything' except this SSH session (and the server itself, or the packets would loop)
-                host = gw.get("endpoint", "").rsplit(":", 1)[0].strip("[]")
-                ips, err = resolve_targets(host) if host else ([], "no endpoint")
-                t["routing"] = {"mode": "full", "nets": [], "users": [], "full_except_lan": False,
-                                "exclude": [f"{client}/32"] + [x for x in ips if ":" not in x]}
+                ips, lost = wg_endpoint_ips(t["peers"])
+                t["routing"] = {"mode": "full", "nets": [], "users": [], "full_except_lan": False, "exclude": [f"{client}/32", *ips]}
                 had6 = "::/0" in gw.get("allowed_ips", "")
-                new = [x.strip() for x in wg_allowed_ips(t["routing"], wg_network(t["address"])).split(",")]
-                gw["allowed_ips"] = ", ".join(x for x in new if had6 or x != "::/0")
-                if err or not ips:
-                    note += (f"\n⚠️ The server's address ({host or 'none'}) couldn't be looked up, so it isn't kept "
+                wg_route_peers(t, t["routing"])
+                gw["allowed_ips"] = ", ".join(x for x in gw["allowed_ips"].split(", ") if had6 or x != "::/0")
+                if lost or not gw.get("endpoint"):
+                    note += (f"\n⚠️ The server's address ({lost or 'none'}) couldn't be looked up, so it isn't kept "
                              "out of the tunnel — the tunnel may not come up. Set the endpoint to an IP address, or "
                              "use 🧭 Routing once it resolves.")
             self._wg_finish_new(t, priv, v["start"], v["boot"], [], note)
@@ -436,12 +434,15 @@
         lan = local_lan_networks()
         # (an imported tunnel opened as "Everything": a change of its DNS sent all traffic through it, and its own networks
         # were gone)
-        imported = r.get("mode") not in ("full", "split", "tunnel")
+        known = r.get("mode") in ("full", "split", "tunnel")
+        several = len(t["peers"]) > 1
+        # (one taken over as "Everything", with more servers than one: what goes to which was never written here)
+        imported = not known or (several and r["mode"] == "full" and "full_except_lan" not in r)
         now = ", ".join(x for x in (p.get("allowed_ips", "") for p in t["peers"]) if x)
         fields = [
             {"kind": "select", "id": "mode", "label": "What goes through the tunnel?", "value": "imported" if imported else r["mode"],
-             "options": ([(f"✋ Keep it as imported: {now[:60] or 'nothing'}{'…' if len(now) > 60 else ''}", "imported")]
-                         if imported else []) +
+             "options": ([(f"✋ Keep it as {'it is' if known else 'imported'}: {now[:60] or 'nothing'}{'…' if len(now) > 60 else ''}", "imported")]
+                         if not known or several else []) +
                         [("🌍 Everything (all internet traffic)", "full"),
                          ("🎯 Only the networks / hosts listed below", "split"),
                          ("🔒 Only the tunnel's own network", "tunnel")]},
@@ -460,6 +461,10 @@
                       "until you turn it off here)"},
             {"kind": "input", "id": "dns", "label": "DNS server through the tunnel (optional):", "value": t.get("dns", "")},
         ]
+        if several:
+            gw = wg_gateway_peer(t).get("name") or "the first one"
+            fields.insert(1, {"kind": "note", "value": f"[dim]This tunnel has {len(t['peers'])} servers. 'Everything' goes to {escape_markup(str(gw))}; the "
+                                                       "others keep their own networks, with every choice below.[/dim]"})
         client = wg_ssh_client()
         if client:
             fields += [
@@ -471,6 +476,8 @@
                           "reboot too, if the tunnel starts at boot)"}]
 
         def routing_of(v: dict) -> dict:
+            if v["mode"] == "imported" and known:      # (kept: as it is, also what's kept out)
+                return {**r, "users": parse_user_list(v["users"])[0]}
             ex = lan if (v["mode"] == "full" and v["lan"]) else []
             if client and v.get("keep_ssh") and ":" not in client and v["mode"] == "full" and \
                     not wg_via_tunnel(client, t):   # (a session through the tunnel itself stays in it)
@@ -479,6 +486,8 @@
             return {"mode": v["mode"], "users": users, "exclude": ex}
 
         def nets_of(v: dict) -> list[str]:
+            if v["mode"] == "imported" and known:
+                return list(r.get("nets") or [])
             return [str(n) for p in t["peers"] for n in _wg_nets(p.get("allowed_ips", ""))] if v["mode"] == "imported" else \
                 resolve_targets(v["nets"])[0]
 
@@ -522,26 +531,28 @@
                 return
             nets = nets_of(v)
             users, _ = parse_user_list(v["users"])
-            routing = {"mode": v["mode"], "nets": nets, "users": users, "killswitch": bool(v["kill"]) and bool(users),
-                       "full_except_lan": bool(v["lan"]), "exclude": routing_of(v)["exclude"]}
+            kill = bool(v["kill"]) and bool(users)
+            routing = {**r, "users": users, "killswitch": kill} if v["mode"] == "imported" and known else \
+                {"mode": v["mode"], "nets": nets, "users": users, "killswitch": kill,
+                 "full_except_lan": bool(v["lan"]), "exclude": routing_of(v)["exclude"],
+                 **({"gateway": wg_gateway_peer(t).get("public_key", "")} if several else {})}
             # a host route to the server itself must never go into the tunnel
-            if t["peers"] and routing["exclude"] and v["mode"] == "full":
+            if v["mode"] == "full" and t["peers"] and routing["exclude"]:
                 # with an exclusion list wg-quick can't use its fwmark trick, so the server itself must stay
-                # outside the tunnel or the encrypted packets would loop back into it
-                host = t["peers"][0].get("endpoint", "").rsplit(":", 1)[0].strip("[]")
-                ips, err = resolve_targets(host)
-                if host and not ips:
+                # outside the tunnel or the encrypted packets would loop back into it (every one of them)
+                ips, host = wg_endpoint_ips(t["peers"])
+                if host:
                     self._result("🧭 Routing", False, f"The server's address ({host}) can't be looked up right now. With 'Everything' "
                                  "and something kept direct, the server must stay out of the tunnel, or nothing gets through — so "
                                  "nothing was changed. Try again when the name can be found (or use its IP address).")
                     return
-                routing["exclude"] = routing["exclude"] + [x for x in ips if ":" not in x]
+                routing["exclude"] = routing["exclude"] + [x for x in ips if x not in routing["exclude"]]
             before = json.loads(json.dumps(t))
-            wg_clear_user_rules(t)
+            wg_clear_user_rules(t, {**t, "routing": routing})
             t["routing"] = routing
             t["dns"] = v["dns"].strip()
-            if t["peers"] and v["mode"] != "imported":
-                t["peers"][0]["allowed_ips"] = wg_allowed_ips(routing, wg_network(t["address"]))
+            if v["mode"] != "imported":
+                wg_route_peers(t, routing)
             ok, msg = wg_apply_or_restore(t, before)
             save_state(self.state)
             self.refresh_wg_page()
@@ -611,11 +622,12 @@
         if not t:
             return
         client = t.get("role") != "server" and t.get("peers")
-        srv = t["peers"][0] if client else {}
+        srv = wg_gateway_peer(t) if client else {}
+        which = f" of {srv.get('name') or 'the first one'}" if client and len(t["peers"]) > 1 else ""
         fields = [{"kind": "input", "id": "mtu", "label": "MTU (blank = automatic; e.g. 1420, or 1280 for mobile "
                                                           "networks that drop big packets):", "value": str(t.get("mtu") or "")}]
         if client:
-            fields += [{"kind": "input", "id": "endpoint", "label": "Server address (host:port):",
+            fields += [{"kind": "input", "id": "endpoint", "label": f"Server address{which} (host:port):",
                         "value": srv.get("endpoint", "")},
                        {"kind": "input", "id": "keepalive", "label": "Keep-alive, seconds (25 keeps it open through "
                                                                      "home routers; 0 = off):",
@@ -647,24 +659,24 @@
             was_up = wg_iface_up(t["name"])
             t["mtu"] = v["mtu"].strip()
             if client:
-                old_host = srv.get("endpoint", "").rsplit(":", 1)[0].strip("[]")
+                was = srv.get("endpoint", "")
                 srv["endpoint"] = v["endpoint"].strip()
                 srv["keepalive"] = "" if v["keepalive"].strip() == "0" else v["keepalive"].strip()
                 r = t.get("routing") or {}
-                if r.get("mode") == "full" and r.get("exclude") and srv["endpoint"] != before["peers"][0].get("endpoint"):
+                if r.get("mode") == "full" and r.get("exclude") and srv["endpoint"] != was:
                     # 'Everything' with exclusions: the server itself stays outside the tunnel (as 🧭 Routing does) —
                     # the old server's addresses out, the new one's in, or the tunnel would swallow its own packets
-                    old_ips, _e = resolve_targets(old_host)
-                    new_ips, _e = resolve_targets(srv["endpoint"].rsplit(":", 1)[0].strip("[]"))
-                    if not new_ips:
+                    old_ips, _e = wg_endpoint_ips([{"endpoint": was}])
+                    new_ips, lost = wg_endpoint_ips(t["peers"])
+                    if lost:
                         t.clear()
                         t.update(before)
-                        self._result("⚙ Connection settings", False, f"{srv.get('endpoint')} can't be looked up right "
+                        self._result("⚙ Connection settings", False, f"{lost} can't be looked up right "
                                      "now — with 'Everything' routing the server must be kept out of the tunnel, so "
                                      "nothing was changed. Try again when the name resolves (or use its IP).")
                         return
-                    r["exclude"] = [x for x in r["exclude"] if x not in old_ips] + [x for x in new_ips if ":" not in x]
-                    srv["allowed_ips"] = wg_allowed_ips(r, wg_network(t["address"]))
+                    r["exclude"] = [x for x in r["exclude"] if x not in old_ips and x not in new_ips] + new_ips
+                    wg_route_peers(t, r)
             ok, msg = apply_wg_tunnel(t)
             if not ok:
                 t.clear()
@@ -860,6 +872,9 @@
             {"kind": "input", "id": "iface", "label": "Interface name on the hosts:", "value": t["name"]},
             {"kind": "checkbox", "id": "install", "value": True, "label": "Install wireguard-tools there if missing"},
             {"kind": "checkbox", "id": "start", "value": True, "label": "Start it there and enable it at boot"},
+            {"kind": "select", "id": "again", "label": "Where this tunnel runs already:", "value": "now", "options": [
+                ("Restart it now with the new key (a few seconds without it)", "now"),
+                ("Not now: nothing changes, it goes on with its old key on both sides", "later")]},
             {"kind": "checkbox", "id": "full_ok", "value": False,
              "label": "With 🌍 Everything: I understand a host I reach over the internet can become unreachable"},
         ]
@@ -867,7 +882,7 @@
         def validate(v: dict) -> str | None:
             if not any(v.get(f"h{i}") for i in range(len(hosts))):
                 return "Tick at least one host."
-            if v.get("route") == "full" and v.get("start") and not v.get("full_ok"):
+            if v.get("route") == "full" and (v.get("start") or v.get("again") == "now") and not v.get("full_ok"):
                 # all of the host's traffic, its SSH replies too, would leave through the tunnel: a server you
                 # reach over the internet (a VPS) drops off the network, and stays off after a reboot
                 return ("🌍 Everything sends ALL of each host's traffic through this tunnel — its SSH replies too. "
@@ -886,6 +901,8 @@
                              "— nothing was changed.\n\n" + "\n".join(f"• {w}" for _h, w in refused))
                 return
             iface = v["iface"].strip()
+            again = v.get("again", "now") == "now"
+            before = json.loads(json.dumps(t))
             jobs = []
             for h in chosen:
                 key = self._remote_key(h)
@@ -899,8 +916,22 @@
                 name = h.get("alias") or h["host"]
                 peer, conf = self._wg_make_peer(t, name, v, "", key, addr=addr, before=olds[0] if olds else None)
                 jobs.append((h, peer, conf, olds))
-            ok, msg = apply_wg_tunnel(t)
+            # (without its new keys here, a host that gets one is cut off: then nothing is sent to any of them)
+            ok, msg = wg_apply_or_restore(t, before)
+            if not ok:
+                for _h, peer, _conf, _olds in jobs:
+                    with contextlib.suppress(OSError):
+                        os.unlink(peer["conf_file"])
+                save_state(self.state)
+                self.refresh_wg_page()
+                self._result("📦 Deploy", False, f"{msg}\n\nNo host was contacted, and their tunnels go on as they were.")
+                return
             results = []
+
+            def here() -> None:      # (the address given to another key while a host is asked)
+                done, why = apply_wg_tunnel(t)
+                if not done:
+                    print(f"    ⚠️ On this computer: {why}", flush=True)
             with self.suspend():
                 print("\033[2J\033[H", end="")
                 print(f"📦 Deploying WireGuard '{t['name']}' to {len(jobs)} host(s)  ({msg})\n")
@@ -917,43 +948,34 @@
                             installed_maybe = True
                             rc = subprocess.run(remote_ssh(h, "sh -c " + shlex.quote(WG_REMOTE_INSTALL) +
                                                            f" bm {shlex.quote(iface)} {int(v['start'])} {int(v['install'])} "
-                                                           + shlex.quote(peer["public_key"]),
+                                                           + f"{shlex.quote(peer['public_key'])} {int(again)}",
                                                            tty=True, raw=True), timeout=900).returncode
                     except (OSError, subprocess.TimeoutExpired) as e:
                         print(f"!!! {e}")
                         rc = -1
-                    # (3/4/5: stopped before the config was installed — nothing changed there. 6, a lost connection, a
+                    # (3/4/5: stopped before the config was installed — nothing changed there; 8: it runs, and you said not now; 9: it
+                    # didn't start with the new one, and the old one is back. 6, a lost connection, a
                     # timeout: the host may already use the new key — a restart over the tunnel cuts this very SSH)
-                    if rc in (3, 4, 5, 7):      # (7: it has a config of its own by that name — left alone)
+                    if rc in (3, 4, 5, 7, 8, 9):      # (7: it has a config of its own by that name — left alone)
                         installed_maybe = False
                     self._remote_close(h)
-                    if rc not in (0, 8) and installed_maybe:
+                    if rc != 0 and installed_maybe:
                         # (never guessed — only one of the two keys can have the address: the host is asked which it
                         # uses. First as it is (the old key has the address); no answer: perhaps it switched and this
                         # SSH goes through the tunnel — the address goes to the new key, and it's asked again)
                         got = self._wg_ask_installed(h, iface, peer["public_key"])
                         if got is None and old:
                             self._wg_peer_last(t, peer)
-                            apply_wg_tunnel(t)
+                            here()
                             got = self._wg_ask_installed(h, iface, peer["public_key"])
                             if got is not True:      # (still not known, or not installed: back to the key that worked)
                                 self._wg_peer_last(t, old)
-                                apply_wg_tunnel(t)
+                                here()
                         if got is False:
                             installed_maybe = False
                         elif got:
                             self._wg_peer_last(t, peer)
-                    if rc == 8:
-                        # (installed, but the tunnel there still runs with its old key: that one keeps the address, or the
-                        # host is cut off — and this SSH with it, when it goes through the tunnel)
-                        peer["deployed"] = who
-                        if old:
-                            self._wg_peer_last(t, old)
-                        print("    ✅ Installed, not started. " + (
-                              "The tunnel there goes on with its old key, until it or that computer is restarted: then it has "
-                              "the new key and can't connect. Before that, deploy again with 'Start it there' ticked." if old else
-                              f"It counts once the tunnel is restarted there: sudo systemctl restart wg-quick@{iface}"))
-                    elif rc == 0:
+                    if rc == 0:
                         peer["deployed"] = who
                         print("    ✅ Done")
                         for o in olds:   # (its replacement works: the old keys go — the address is the new one's)
@@ -978,9 +1000,10 @@
                         t["peers"].remove(peer)
                         with contextlib.suppress(OSError):
                             os.unlink(peer["conf_file"])
-                        print(f"    ❌ Failed (exit {rc}) — nothing changed for this host" +
+                        print("    ⏸ Left as it is, as you chose: it goes on with its old key, on both sides." if rc == 8 else
+                              f"    ❌ Failed (exit {rc}) — nothing changed for this host" +
                               (" (its working tunnel stays as it was)" if old else ""))
-                    results.append((who, rc in (0, 8)))
+                    results.append((who, rc == 0, rc == 8))
                     print()
                 ok, msg = apply_wg_tunnel(t)   # (only the peers that made it — and the old ones kept)
                 try:
@@ -989,9 +1012,12 @@
                     pass
             save_state(self.state)
             self.refresh_wg_page()
-            good = sum(1 for _, okk in results if okk)
+            good, left = sum(1 for r in results if r[1]), sum(1 for r in results if r[2])
             self.set_status(f"📦 WireGuard deployed to {good} of {len(results)} host(s)."
-                            + ("" if ok else f" ⚠️ Local tunnel: {msg}"))
+                            + (f" {left} left as they were (their tunnel runs)." if left else ""))
+            if not ok:
+                self._result("📦 Deploy", False, f"This computer's own tunnel couldn't take the result over: {msg}\n\nA host that got its new "
+                             "key may not get through until that's put right and the tunnel is saved again (⚙ Connection settings → Apply).")
 
         self.push_screen(FormModal(f"📦 Deploy '{t['name']}' to hosts", fields, "Deploy", "success", validate), go)
 
@@ -1048,6 +1074,9 @@
                 problems.append("it has no PrivateKey")
         if not new.get("address"):
             problems.append("it has no Address")
+        lost = wg_peers_problem(text, new)
+        if lost:
+            problems.append(f"{lost}, and a device would be lost")
         if problems:
             self._result("🛠 Take over", False, f"{t['name']} can't be taken over: " + "; ".join(problems) + ".")
             return

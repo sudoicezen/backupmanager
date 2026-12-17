@@ -400,3 +400,248 @@ def test_a_folder_with_keys_is_never_relabelled(monkeypatch, tmp_path):
     assert "semanage fcontext -d" in asked[0] and "semanage" not in asked[1]
     sh = {"name": "x", "path": "/srv/share", "users": ["alex"]}
     assert any("samba_share_t" in BM.shlex.join(c) for c in app._smb_apply_plan([sh], sh, False, True, "")[0])
+
+
+# ------------------------------------------------------------------------------------------------ WireGuard
+
+A, B, S = ("A" * 42 + "E=", "B" * 42 + "E=", "S" * 42 + "E=")
+
+
+@pytest.mark.parametrize("heads", [("[Peer] # phone", "[Peer] # laptop"), ("[Peer]", "[Peer] # laptop"), ("[Peer] # phone", "# laptop\n[peer]"),
+                                   ("[Peer]\n# phone", "[PEER]#laptop")])
+def test_a_comment_behind_a_section_loses_no_device(heads):
+    """r2-wireguard-remote-1: "[Peer] # laptop" wasn't seen as a section: its key replaced the first device's."""
+    text = (f"[Interface] # home\nPrivateKey = {S}\nAddress = 10.8.0.1/24\nListenPort = 51820\n{heads[0]}\nPublicKey = {A}\n"
+            f"AllowedIPs = 10.8.0.2/32\nPresharedKey = {S}\n\n{heads[1]}\nPublicKey = {B} # b\nAllowedIPs = 10.8.0.3/32\nOdd = 1\n"
+            f"PrivateKey = {S}\n")
+    t, priv, psks, _kept, dropped = BM.wg_takeover_plan(text)
+    assert [(p["public_key"], p["allowed_ips"]) for p in t["peers"]] == [(A, "10.8.0.2/32"), (B, "10.8.0.3/32")]
+    assert t["role"] == "server" and priv == S and psks == {A: S} and t["peers"][1]["name"] in ("laptop", "peer2")
+    assert BM.wg_takeover_problem(text, t) == "" and len(BM.wg_parse_any(text)["peers"]) == 2
+    assert "Odd = 1" in str(dropped) and S[:20] not in str(dropped), "never a key on the screen"
+    conf, key = BM.parse_wg_conf(text.replace(f"PresharedKey = {S}\n", ""))
+    assert key == S and len(conf["peers"]) == 2
+
+
+def test_a_take_over_that_would_lose_a_device_is_refused(monkeypatch):
+    app = _bare(monkeypatch, wg_tunnels=[{"name": "wg0", "external": True, "peers": []}])
+    asked = []
+    monkeypatch.setattr(app, "query_one", lambda *a: types.SimpleNamespace(cursor_row=0))
+    monkeypatch.setattr(app, "_confirm", lambda *a: asked.append(a))
+    base = f"[Interface]\nPrivateKey = {S}\nAddress = 10.8.0.1/24\n[Peer]\nPublicKey = {A}\nAllowedIPs = 10.8.0.2/32\n"
+    for more, ok in (("", True), (f"PublicKey = {B}\n", False), ("[Peer]\nAllowedIPs = 10.8.0.3/32\n", False), ("[Peer];x\n", False)):
+        monkeypatch.setattr(BM, "_quiet_out", lambda *a, text=base + more, **k: text)
+        n = len(asked), len(app.said)
+        app._wg_takeover()
+        assert (len(asked) > n[0], len(app.said) > n[1]) == (ok, not ok), more
+    assert "device would be lost" in app.said[-1]
+
+
+OFFICE, VPN = {"name": "office", "public_key": A, "endpoint": "192.0.2.1:51820", "allowed_ips": "10.20.0.0/16"}, \
+    {"name": "vpn", "public_key": B, "endpoint": "198.51.100.1:51820", "allowed_ips": "0.0.0.0/0, ::/0"}
+
+
+def _open_routing(monkeypatch, t):
+    app = _bare(monkeypatch, wg_tunnels=[t])
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.setattr(app, "_wg_selected", lambda *a, **k: t)
+    monkeypatch.setattr(app, "refresh_wg_page", lambda: None)
+    monkeypatch.setattr(BM, "local_lan_networks", lambda: ["192.168.1.0/24"])
+    monkeypatch.setattr(BM, "wg_clear_user_rules", lambda *a: None)
+    monkeypatch.setattr(BM, "wg_apply_or_restore", lambda t, before: (True, "ok"))
+    monkeypatch.setattr(BM, "apply_wg_tunnel", lambda t, priv="": (True, "ok"))
+    app._wg_routing()
+    return app, *app.windows[-1]
+
+
+def _goes_to(t, ip):
+    """The peer WireGuard sends an address to: the longest network, of two equal ones the later."""
+    best = None
+    for p in t["peers"]:
+        for n in BM._wg_nets(p.get("allowed_ips", "")):
+            if BM.ipaddress.ip_address(ip) in n and (best is None or n.prefixlen >= best[0]):
+                best = (n.prefixlen, p["name"])
+    return best[1] if best else None
+
+
+def test_routing_with_two_servers(monkeypatch):
+    """r2-wireguard-remote-2: the first peer got "everything", in pieces that beat the real gateway's 0.0.0.0/0."""
+    def tunnel(**routing):
+        return copy.deepcopy({"name": "wg5", "role": "client", "address": "10.9.0.2/24", "routing": {"mode": "full", **routing},
+                              "peers": [OFFICE, VPN]})
+    # (taken over, only a new DNS server: nothing else changes)
+    t = tunnel()
+    _app, modal, cb = _open_routing(monkeypatch, t)
+    cb(_answers(modal, dns="10.9.0.1"))
+    assert [p["allowed_ips"] for p in t["peers"]] == [OFFICE["allowed_ips"], VPN["allowed_ips"]] and t["routing"]["mode"] == "full"
+    assert t["dns"] == "10.9.0.1"
+    # everything, but the LAN direct: to the real gateway, each server's own address outside, the office as it was
+    _app, modal, cb = _open_routing(monkeypatch, t)
+    cb(_answers(modal, mode="full", lan=True))
+    assert [_goes_to(t, x) for x in ("9.9.9.9", "10.20.3.4", "10.9.0.1", "192.168.1.7", "192.0.2.1", "198.51.100.1", "2001:db8::1")] == \
+        ["vpn", "office", "vpn", None, None, None, "vpn"]
+    # (and again, now that no peer says 0.0.0.0/0: still the same gateway; its server moves)
+    app, modal, cb = _open_routing(monkeypatch, t)
+    assert _answers(modal)["mode"] == "full"
+    cb(_answers(modal, dns=""))
+    assert _goes_to(t, "9.9.9.9") == "vpn" and _goes_to(t, "10.20.3.4") == "office"
+    app._wg_settings()
+    modal, cb = app.windows[-1]
+    assert _answers(modal)["endpoint"] == VPN["endpoint"]
+    cb(_answers(modal, endpoint="203.0.113.9:51820"))
+    assert [_goes_to(t, x) for x in ("203.0.113.9", "198.51.100.1", "192.0.2.1", "10.20.3.4")] == [None, "vpn", None, "office"]
+    assert t["peers"][0]["endpoint"] == OFFICE["endpoint"]
+    # only the tunnel's own network; only these; and back to everything
+    _app, modal, cb = _open_routing(monkeypatch, t)
+    cb(_answers(modal, mode="tunnel"))
+    assert [_goes_to(t, x) for x in ("9.9.9.9", "2001:db8::1", "10.9.0.1", "10.20.3.4")] == [None, None, "vpn", "office"]
+    _app, modal, cb = _open_routing(monkeypatch, t)
+    cb(_answers(modal, mode="split", nets="10.30.0.0/16, 10.20.5.0/24"))
+    assert [_goes_to(t, x) for x in ("9.9.9.9", "10.30.1.1", "10.20.5.1")] == [None, "vpn", "office"]
+    _app, modal, cb = _open_routing(monkeypatch, t)
+    cb(_answers(modal, mode="full", lan=False))
+    assert _goes_to(t, "9.9.9.9") == "vpn" and t["peers"][1]["allowed_ips"] == "0.0.0.0/0, ::/0"
+    # (both say everything: one of them gets it)
+    t = tunnel()
+    t["peers"][0]["allowed_ips"] = "0.0.0.0/0"
+    _app, modal, cb = _open_routing(monkeypatch, t)
+    cb(_answers(modal, mode="tunnel"))
+    assert _goes_to(t, "9.9.9.9") is None
+
+
+def test_routing_with_one_server_is_as_before(monkeypatch):
+    t = {"name": "wg5", "role": "client", "address": "10.9.0.2/24", "routing": {"mode": "tunnel"},
+         "peers": [{**VPN, "allowed_ips": "10.9.0.0/24"}]}
+    _app, modal, cb = _open_routing(monkeypatch, t)
+    assert _answers(modal)["mode"] == "tunnel" and "imported" not in str(modal.fields)
+    cb(_answers(modal, mode="full", lan=True))
+    assert _goes_to(t, "9.9.9.9") == "vpn" and _goes_to(t, "192.168.1.7") is None and t["peers"][0]["allowed_ips"].endswith("::/0")
+    assert t["peers"][0]["allowed_ips"] == BM.wg_allowed_ips(t["routing"], "10.9.0.0/24") and "gateway" not in t["routing"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_kill_switch_holds_while_routing_changes(monkeypatch, tmp_path, fails):
+    """r2-wireguard-remote-6: with the tunnel down, a new DNS server took the block away: those users went out over the normal
+    connection, and the page still said "kill switch"."""
+    if not shutil.which("ip"):
+        pytest.skip("needs ip")
+    r = {"mode": "full", "nets": [], "users": ["root"], "killswitch": True, "full_except_lan": True, "exclude": ["192.168.1.0/24"]}
+    t = {"name": "wgkill0", "role": "client", "address": "10.9.0.2/24", "routing": r, "table_offset": 1, "peers": [dict(VPN)]}
+    sh = []
+    monkeypatch.setattr(BM, "_run_quiet", lambda c, **k: (sh.append(c[-1]) if c[:4] == ["sudo", "-n", "sh", "-c"] else None, (0, ""))[1])
+    monkeypatch.setattr(BM, "apply_wg_tunnel", lambda t, priv="": (False, "No space left") if fails else (True, "Saved"))
+    app = _bare(monkeypatch, wg_tunnels=[t])
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.setattr(app, "_wg_selected", lambda *a, **k: t)
+    monkeypatch.setattr(app, "refresh_wg_page", lambda: None)
+    monkeypatch.setattr(BM, "local_lan_networks", lambda: ["192.168.1.0/24"])
+    app._wg_routing()
+    modal, cb = app.windows[-1]
+    cb(_answers(modal, dns="10.9.0.1"))
+    assert t["routing"]["killswitch"] and sh
+    head = ("ip link set lo up; ip link add eth9 type dummy || exit 9; ip addr add 192.168.1.50/24 dev eth9; ip link set eth9 up; "
+            "ip route add default via 192.168.1.1\n" + "\n".join(x for x in BM.wg_user_rules(t)[0] if "%i" not in x) + "\n")
+    ask = "\nfor a in 9.9.9.9 192.168.1.7; do ip route get $a uid 0 >/dev/null 2>&1 && echo open || echo blocked; done\n"
+    out = _inside(head + ask + "\n".join(sh) + ask, tmp_path)
+    if out.returncode == 9:
+        pytest.skip("no private network here")
+    assert out.stdout.split() == ["blocked", "open"] * 2, out.stdout + out.stderr
+    # (turned off: gone)
+    if not fails:
+        sh.clear()
+        app._wg_routing()
+        modal, cb = app.windows[-1]
+        cb(_answers(modal, kill=False, users=""))
+        out = _inside(head + "\n".join(sh) + ask, tmp_path)
+        assert out.stdout.split() == ["open", "open"], out.stdout + out.stderr
+
+
+def _deploy(monkeypatch, tmp_path, rc, apply=lambda t, priv="": (True, "ok"), **answers):
+    old = {"name": "nas", "public_key": "OLD", "allowed_ips": "10.8.0.5/32", "host_key": "K"}
+    t = {"name": "wg0", "role": "server", "address": "10.8.0.1/24", "listen_port": 51820, "public_key": "S", "peers": [old]}
+    app = _bare(monkeypatch, wg_tunnels=[t])
+    app.sshc_hosts = [{"host": "nas", "user": "alex"}]
+    app.calls = []
+    for n, f in {"_wg_selected": lambda *a, **k: t, "refresh_wg_page": lambda: None, "_remote_key": lambda h: "K",
+                 "_remote_close": lambda h: None, "suspend": lambda: BM.contextlib.nullcontext()}.items():
+        monkeypatch.setattr(app, n, f)
+    monkeypatch.setattr("builtins.input", lambda *a: "")
+    monkeypatch.setattr(BM, "ssh_host_problem", lambda h: None)
+    monkeypatch.setattr(BM, "apply_wg_tunnel", apply)
+    monkeypatch.setattr(BM, "wg_genkey", lambda: ("P", "NEW"))
+    monkeypatch.setattr(BM, "WG_CLIENT_DIR", tmp_path / "clients")
+    monkeypatch.setattr(BM, "remote_ssh", lambda h, cmd, **k: (app.calls.append(cmd), ["sh", "-c", "exit 0" if "cat >" in cmd else f"exit {rc}"])[1])
+    app._wg_deploy()
+    modal, cb = app.windows[-1]
+    assert _answers(modal)["again"] == "now"
+    cb(_answers(modal, h0=True, endpoint="vpn.example.com:51820", **answers))
+    return app, t
+
+
+def test_deploy_has_no_third_state(monkeypatch, tmp_path):
+    """The owner's choice 2: restart it now with the new key, or not now = nothing changes, the old key on both sides."""
+    app, t = _deploy(monkeypatch, tmp_path, 0)
+    assert [p["public_key"] for p in t["peers"]] == ["NEW"] and app.calls[-1].endswith("bm wg0 1 1 NEW 1")
+    for rc in (8, 9):      # (not now; it didn't start with the new one, and the old one is back)
+        app, t = _deploy(monkeypatch, tmp_path, rc, again="later")
+        assert app.calls[-1].endswith("bm wg0 1 1 NEW 0")
+        assert [p["public_key"] for p in t["peers"]] == ["OLD"] and "0 of 1" in app.said[-1]
+        assert len(list((tmp_path / "clients").iterdir())) == 1, "and the new key's file is gone (the first deploy's stays)"
+
+
+def test_deploy_contacts_nobody_when_this_side_fails(monkeypatch, tmp_path):
+    """r2-wireguard-remote-7: /etc/wireguard couldn't be written; every host got its new key all the same, and was cut off."""
+    app, t = _deploy(monkeypatch, tmp_path, 0, apply=lambda t, priv="": (False, "No space left"))
+    assert not app.calls and [p["public_key"] for p in t["peers"]] == ["OLD"]
+    assert "No space left" in app.said[-1] and "No host was contacted" in app.said[-1]
+    assert not list((tmp_path / "clients").iterdir())
+    # (and at the end: it's said, not hidden in the last line)
+    n = []
+    app, t = _deploy(monkeypatch, tmp_path, 0, apply=lambda t, priv="": (n.append(1), (len(n) < 2, "No space left"))[1])
+    assert "couldn't take the result over" in app.said[-1]
+
+
+def _install(tmp_path, *args, up=True, conf="[Interface]\n# made by backupmanager\nKEY OLD\n", starts=True, unit=True):
+    """The remote script with a "wg0" that may run already → (exit code, config there, what was run, output)."""
+    home, b, etc, net = (tmp_path / x for x in ("h", "b", "etc", "net"))
+    for d in (home, b, etc, net):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+    log = tmp_path / "log"
+    log.write_text("")
+    if up:
+        (net / "wg0").mkdir()
+    if conf:
+        (etc / "wg0.conf").write_text(conf)
+    _bin(b, "sudo", 'exec "$@"\n')
+    _bin(b, "wg", "exit 0\n")
+    _bin(b, "wg-quick", f'echo "wg-quick $*" >> {log}; [ "$1" != down ] || rmdir {net}/wg0\n')
+    # (a service that only starts where nothing runs beside it, and with the new config only when "starts")
+    _bin(b, "systemctl", f"""echo "$*" >> {log}
+        case "$1" in is-active) {'exit 0' if unit else 'exit 3'};;
+        restart) {'' if unit else f'[ ! -e {net}/wg0 ] || exit 1'}
+          rm -rf {net}/wg0; grep -q "KEY OLD" {etc}/wg0.conf || {'true' if starts else 'exit 1'}; mkdir {net}/wg0;; esac\n""")
+    (home / ".bm-wg-wg0.conf").write_text("[Interface]\n# made by backupmanager\nKEY NEW\n")
+    sh = BM.WG_REMOTE_INSTALL.replace("/etc/wireguard", str(etc)).replace("/sys/class/net", str(net))
+    r = subprocess.run(["sh", "-c", sh, "bm", "wg0", *args], capture_output=True, text=True, timeout=30,
+                       env={**os.environ, "HOME": str(home), "PATH": f"{b}:{os.environ['PATH']}"})
+    assert not (home / ".bm-wg-wg0.conf").exists(), "the private key never stays in the home folder there"
+    there = (etc / "wg0.conf").read_text() if (etc / "wg0.conf").exists() else ""
+    return types.SimpleNamespace(rc=r.returncode, key=there.split("KEY ")[-1].strip() if there else "", log=log.read_text(),
+                                 up=(net / "wg0").exists(), said=r.stdout + r.stderr, noted=(home / ".bm-wg-wg0.installed").exists())
+
+
+def test_the_remote_script_has_no_third_state(tmp_path):
+    for start in ("0", "1"):
+        x = _install(tmp_path, start, "0", "K", "0")
+        assert (x.rc, x.key, x.log, x.noted) == (8, "OLD", "", False), x      # (not now: nothing touched)
+        x = _install(tmp_path, start, "0", "K", "1")
+        assert (x.rc, x.key, x.up) == (0, "NEW", True) and "restart wg-quick@wg0" in x.log and ("enable" in x.log) == (start == "1"), x
+        x = _install(tmp_path, start, "0", "K", "1", unit=False)      # (started by hand with wg-quick)
+        assert (x.rc, x.key, x.up) == (0, "NEW", True) and "wg-quick down wg0" in x.log, x
+        x = _install(tmp_path, start, "0", "K", "1", starts=False)      # (the new one doesn't start: the old one back)
+        assert (x.rc, x.key, x.up, x.noted) == (9, "OLD", True, False), x
+        x = _install(tmp_path, start, "0", "K", "1", conf="")      # (NetworkManager's own wg0: not ours to take down)
+        assert (x.rc, x.key, x.up, x.log) == (7, "", True, ""), x
+    x = _install(tmp_path, "0", "0", "K", "0", up=False)      # (not running: the new key counts from its first start)
+    assert (x.rc, x.key, x.up) == (0, "NEW", False)

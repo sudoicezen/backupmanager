@@ -276,7 +276,7 @@ async def test_routing_changes_nothing_when_a_name_cannot_be_found(bm, monkeypat
     applied, answers = [], {}
     monkeypatch.setattr(bm, "local_lan_networks", lambda: ["192.168.1.0/24"])
     monkeypatch.setattr(bm, "wg_ssh_client", lambda: "")
-    monkeypatch.setattr(bm, "wg_clear_user_rules", lambda t: applied.append("cleared"))
+    monkeypatch.setattr(bm, "wg_clear_user_rules", lambda t, then=None: applied.append("cleared"))
     monkeypatch.setattr(bm, "wg_apply_or_restore", lambda t, b: (applied.append(t["peers"][0]["allowed_ips"]), (True, "ok"))[1])
     monkeypatch.setattr(bm, "resolve_targets", lambda text: answers.get(text, ([], f"Couldn't resolve '{text}'." if text else "")))
     app = bm.BackupManagerApp()

@@ -4626,12 +4626,14 @@ def test_wireguard_second_deploy_keeps_its_own_network(tmp_path):
     home, etc, b = tmp_path / "h", tmp_path / "etc", tmp_path / "b"
     for d in (home, etc, b):
         d.mkdir()
-    (b / "wg-quick").write_text("#!/bin/sh\nexit 0\n")
-    (b / "wg-quick").chmod(0o755)
+    for n in ("wg-quick", "wg", "systemctl"):
+        (b / n).write_text("#!/bin/sh\nexit 0\n")
+        (b / n).chmod(0o755)
+    (etc / "home.conf").write_text("[Interface]\n# made by backupmanager\n")
     (home / ".bm-wg-home.conf").write_text("[Interface]\nAddress = 10.8.0.5/24\n# backupmanager\n[Peer]\nAllowedIPs = 10.8.0.0/24, 192.168.1.0/24\n")
     (tmp_path / "i.sh").write_text(BM.WG_REMOTE_INSTALL.replace("/etc/wireguard", str(etc)))
     sc = (f"ip link add home type dummy; ip addr add 10.8.0.5/24 dev home; ip link set home up; ip link add eth7 type dummy; "
-          f"ip addr add 192.168.1.9/24 dev eth7; ip link set eth7 up; HOME={home} PATH={b}:$PATH sh {tmp_path}/i.sh home 0 0 KEY")
+          f"ip addr add 192.168.1.9/24 dev eth7; ip link set eth7 up; HOME={home} PATH={b}:$PATH sh {tmp_path}/i.sh home 0 0 KEY 1")
     r = subprocess.run(["unshare", "-rn", "bash", "-c", sc], capture_output=True, text=True, timeout=60)
     if "Operation not permitted" in r.stderr or "not supported" in r.stderr:
         pytest.skip("no private network here")

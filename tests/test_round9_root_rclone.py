@@ -448,3 +448,77 @@ def test_switching_a_plan_to_your_config_looks_first(tmp_path, monkeypatch):
         assert not ok and NEW in why and job == before and mine.read_bytes() == b
     theirs.write_bytes(conf("type = sftp", "host = h"))
     assert BM.br_adopt_user_conf(job)[0] and job["rclone_conf"] == str(mine)
+
+
+# ---------- the second look ----------
+def test_a_remotes_own_speed_lines_are_no_question():
+    """"override." sets rclone's own options for one remote, like "global." does for all."""
+    for k in ("transfers", "checkers", "bwlimit", "timeout"):
+        for pre in ("global", "override"):
+            assert BM.root_conf_check(conf("type = sftp", f"{pre}.{k} = 4")) == (None, []), (pre, k)
+    assert "program" in BM.root_conf_problem(conf("type = sftp", "override.metadata_mapper = /x"))
+    assert BM.root_conf_check(conf("type = sftp", "override.log_file = /etc/x"))[1]
+
+
+def test_a_refused_plan_changes_nothing_root_has(tmp_path, monkeypatch):
+    """The plan's password, its settings and a merged plan's own check were already replaced or gone when its rclone config was refused."""
+    cf = tmp_path / "rclone.conf"
+    cf.write_bytes(conf("type = sftp", f"{NEW} = 1"))
+    did = []
+    monkeypatch.setattr(BM, "_sudo_install_bytes", lambda data, dest, mode, **k: (did.append(str(dest)), (True, ""))[1])
+    monkeypatch.setattr(BM, "_sudo_install_file", lambda text, dest, mode, **k: (did.append(str(dest)), (True, ""))[1])
+    monkeypatch.setattr(BM, "br_remove_side_units", lambda d: did.append("side units of " + d["name"]))
+    job = plan_of("one", uri="rclone:nas:r", rclone_conf=str(cf), env={"A": "new"}, timer_enabled=False, merged_plans=[plan_of("two")])
+    ok, why = BM._install_br_job(job, "pw")
+    assert not ok and NEW in why and did == []
+    cf.write_bytes(conf("type = sftp"))
+    assert BM._install_br_job(job, "pw")[0] and "side units of two" in did and any(x.endswith("one.env") for x in did)
+
+
+def test_a_remote_renamed_on_the_way_keeps_your_yes(tmp_path, monkeypatch):
+    theirs, mine = tmp_path / "backrest.conf", tmp_path / "rclone.conf"
+    monkeypatch.setattr(BM, "rclone_config_path", lambda: mine)
+    theirs.write_bytes(conf("type = sftp", f"{NEW} = 1"))
+    mine.write_bytes(conf("type = b2"))
+    BM.ROOT_RCLONE_OK.add(BM.rclone_setting_id("nas", NEW, "1"))
+    job = plan_of("p", uri="rclone:nas:repo", rclone_conf=str(theirs))
+    ok, why = BM.br_adopt_user_conf(job)
+    assert ok and job["uri"] == "rclone:nas-backrest:repo", why
+    assert BM.root_conf_problem(mine.read_bytes()) is None
+
+
+def test_switching_and_putting_back_ask_where_the_doctor_cant(tmp_path, monkeypatch):
+    """Your own config isn't used by any root job yet, and a deleted job is in no list: "Rewrite All Job Files" never asked about either."""
+    _state, sync = root_sync(tmp_path, monkeypatch, conf("type = sftp", f"{NEW} = 1", name="mine"))
+    theirs = tmp_path / "backrest.conf"
+    theirs.write_bytes(conf("type = sftp"))
+    plan = plan_of("p", uri="rclone:nas:repo", rclone_conf=str(theirs))
+
+    async def run():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(140, 50)) as pilot:
+            await close_popups(app, pilot)
+            app._prime_sudo = lambda: True
+            went = []
+            app._br_switch_confs_start = lambda jobs: went.append(len(BM.ROOT_RCLONE_OK))
+            app._br_switch_confs([plan])
+            (await asked(app, pilot)).dismiss(False)
+            await pilot.pause(0.3)
+            assert not went and plan["rclone_conf"] == str(theirs)
+            app._br_switch_confs([plan])
+            (await asked(app, pilot)).dismiss(True)
+            await until(pilot, lambda: went)
+            assert went == [1]
+            # ♻ a deleted root sync
+            BM.ROOT_RCLONE_OK.clear()
+            back = []
+            monkeypatch.setattr(BM, "trash_restore", lambda m, st, ok=False: (back.append(len(BM.ROOT_RCLONE_OK)), (True, []))[1])
+            app._trash_selected = lambda: {"kind": "sync", "entry": sync, "files": [], "units": [], "dir": str(tmp_path), "label": "x"}
+            steps = []
+            monkeypatch.setattr(app, "_confirm", lambda title, text, ok, go, *a, **k: steps.append((title, go, k)))
+            app._handle_trash_button("btn-trash-restore")
+            steps[0][1]()
+            assert "rclone" in steps[1][0] and not back
+            steps[1][1]()
+            assert back == [1]
+    asyncio.run(run())

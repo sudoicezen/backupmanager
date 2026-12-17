@@ -1039,11 +1039,16 @@ def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
 
 
 def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
-    for d in job.get("merged_plans") or []:
-        br_remove_side_units(d)
     base = br_unit_base(job)
     secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
+    # root's own copies of rclone configs your user can change, and of login addresses (re-copied on every install). First of all:
+    # they can be refused, and then nothing of what root runs now may have changed (its settings, a merged plan's own check)
+    ok, err = br_ensure_root_files(job, refresh=True)
+    if not ok:
+        return False, err
+    for d in job.get("merged_plans") or []:
+        br_remove_side_units(d)
     if password is not None:
         ok, err = _sudo_install_bytes(password.encode(), Path(str(secret) + ".pass"), 0o600)
         if not ok:
@@ -1053,10 +1058,6 @@ def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     ok, err = _sudo_install_bytes(env_text.encode(), Path(str(secret) + ".env"), 0o600)
     if not ok:
         return False, f"Couldn't store the environment: {err}"
-    # root's own copies of rclone configs your user can change, and of login addresses (re-copied on every install)
-    ok, err = br_ensure_root_files(job, refresh=True)
-    if not ok:
-        return False, err
     script_dest = ROOT_LIB_DIR / f"{base}.sh"
     timer = job.get("schedule", "")
     steps = [(br_script(job), script_dest, "0700"),

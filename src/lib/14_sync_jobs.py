@@ -2316,7 +2316,8 @@ use_multipart_uploads use_presigned_request use_segments_container use_shared_da
 user_project username v2_auth v2_download_min_size vendor version version_at version_deleted versions wait_archive web_token workers workspace_id workstation
 writes writing_mdtm xxh128sum_command xxh3sum_command zero_size_links zone
 """.split())
-# (a "global." line in a remote is one of rclone's own options: the ones about speed, the network and comparing)
+# (a "global." or "override." line in a remote is one of rclone's own options, for the whole run or for that remote: the ones about speed, the
+# network and comparing)
 RCLONE_SAFE_GLOBALS = frozenset("""
 allow_https_downgrade bind buffer_size bwlimit ca_cert check_first checkers checksum client_cert client_key client_pass contimeout default_time
 disable_http2 disable_http_keep_alives expect_continue_timeout fast_list header header_download header_upload http_proxy ignore_size ignore_times immutable
@@ -2438,7 +2439,8 @@ def root_setting_verdict(key: str, val: str, encrypted: bool = False) -> tuple[s
         return "no", (f"its `{said} = …` has rclone settings inside the address, and those can make rclone "
                       "run a program. Put them in the remote it names instead (rclone config: a line of their own there, "
                       "like `shared_with_me = true`), or run this job as you")
-    known = name in (RCLONE_SAFE_GLOBALS if "global." in key.lower() else RCLONE_SAFE_KEYS)
+    known = name in RCLONE_SAFE_GLOBALS if "global." in key.lower() else \
+        name in RCLONE_SAFE_KEYS or "override." in key.lower() and name in RCLONE_SAFE_GLOBALS
     if not known and RCLONE_PROGRAM_KEYS.search(name):
         return "no", (f"its setting `{said} = …` makes rclone run a program — root would run it at every run. "
                       "Use rclone's own SSH (key_file) for that remote, or run this job as you")
@@ -2535,8 +2537,8 @@ def rclone_agreed_save() -> tuple[bool, str]:
 def root_asks_text(asks: list[tuple[str, str, str]]) -> str:
     """Why root's copy waits for you: the settings (never their values: this goes into messages and logs), and where you're asked."""
     names = ", ".join(shown_exactly(f"`{k}`" + (f" (remote {r})" if r else ""), markup=False) for r, k, _v in asks)
-    return (f"root hasn't been allowed to use this rclone setting yet: {names}. Nothing changed: what root runs now goes on as before. To allow it: 🩺 Setup Doctor › "
-            "🔄 Rewrite All Job Files shows the exact setting and asks")
+    return (f"root hasn't been allowed to use this rclone setting yet: {names}. Nothing changed: what root runs now goes on as before. To allow it: save or "
+            "import the job again, or 🩺 Setup Doctor › 🔄 Rewrite All Job Files for all of them. That shows the exact setting and asks")
 
 
 def root_conf_problem(data: bytes, password: str = "") -> str | None:

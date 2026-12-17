@@ -858,7 +858,10 @@ def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, st
             name, i = f"{remote}-backrest{i}", i + 1
     if name not in have:
         body = sec.split("\n", 1)[1] if "\n" in sec else ""
-        if why := root_conf_problem(f"[{name}]\n{body}".encode("utf-8", "surrogateescape")):
+        copied = f"[{name}]\n{body}".encode("utf-8", "surrogateescape")
+        # (renamed here: what you allowed for it under its old name is the same setting)
+        ROOT_RCLONE_OK.update(rclone_setting_id(r, k, v) for r, k, v in root_conf_check(copied)[1] if rclone_setting_id(remote, k, v) in rclone_agreed())
+        if why := root_conf_problem(copied):
             return False, f"its remote can't go to root from your config: {why}"
         mine_path.parent.mkdir(parents=True, exist_ok=True)
         if mine_path.exists():

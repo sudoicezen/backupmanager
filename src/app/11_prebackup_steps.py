@@ -775,6 +775,12 @@
                       "Switch & test", lambda: self._br_switch_confs([job]), "primary")
 
     def _br_switch_confs(self, jobs: list[dict]) -> None:
+        # (root reads your config from then on: a setting in it root may not use yet is asked about now — in both, the remote is copied over)
+        mine = str(rclone_config_path())
+        self._root_rclone_first([("backrest", {**j, "rclone_conf": rc}) for j in jobs for rc in (j.get("rclone_conf", ""), mine)],
+                                lambda: self._br_switch_confs_start(jobs))
+
+    def _br_switch_confs_start(self, jobs: list[dict]) -> None:
         self.set_status(f"🔗 Switching {len(jobs)} plan(s) to this computer's rclone config…")
         self.notify("Switching… this takes a few seconds.", title="🔗 rclone config", timeout=4)
         self.run_worker(lambda: self._br_switch_confs_work(jobs), thread=True, group="br-conf", exclusive=True)

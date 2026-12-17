@@ -348,6 +348,28 @@ pass. A full line-by-line review only before big releases. Numbers given to the 
   20. **The whole backup against the live files, with no disk space:** `restic dump latest PATH | tar -d -f - -C /`. Tried:
       one changed byte was named. Every file is also reported for its time (tar drops the fractions): filter that. Reads and
       downloads everything; compare with a snapshot's files, or what changed since is reported too.
+  Added 2026-12-17 (agreed by the owner; low priority too, none tried or built). Of these, 21 to 23 belong together and come
+  first, then 24, then 25.
+  21. **Recipes instead of code** (add-ons): a small data file per program says where its data is, which database to dump first,
+      what to stop and what to leave out. Data only, never a command of its own, so it's far safer to share than a plugin,
+      which can do anything the user can. Becomes a `_firstrun_guide` preset. To settle: the format, who checks shared ones,
+      paths that differ per setup (read them from the container), an image name that only looks like the program's.
+  22. **"Found Nextcloud: back it up right?"** A container with a recipe is recognised by its image (as `detect_image` does for
+      Immich) and its backup offered. Asked once, "no" is kept. First ones to look at: Vaultwarden, Nextcloud, Paperless, Home
+      Assistant, Jellyfin, Nginx Proxy Manager, Seafile; each from the program's own backup docs, which change.
+  23. **A recipe proves itself before it's official:** a test starts the program, puts data in, backs up, wipes, restores and
+      finds the data again (`tools/immich-check.sh` does this for Immich's database). Run again for new versions.
+  24. **"What has no backup?"** The user's folders, container volumes and databases against all jobs. "Left out on purpose" is an
+      answer and is kept. Look first at what the scorecard, the Doctor and `vm_unprotected` already say: one list, not a fourth.
+  25. **Plug in the drive, get a backup:** a known USB disk starts its own job, is unmounted after it, and "safe to unplug" is said
+      only once everything is on the disk. Only the exact disk (its UUID and our breadcrumb), never just any stick; two disks
+      in turn; what happens when it's pulled out halfway.
+  26. **Space swapped with a friend:** each keeps an encrypted copy the other can't read. Hosting backups for others was retired as
+      a security risk (2026-12-11), so only after no. 3 (a key per job, add-only), and a new decision by the owner.
+  27. **The envelope:** one printed page in plain words for the family: where the backups are, how to get the photos back, who
+      to ask, where the password is kept. Never the password itself. Grows out of the recovery sheet.
+  28. **A test bench for add-ons:** one command checks a plugin for secrets on command lines, crashes, slow menus and the
+      contract, before anybody approves it. It can't prove a plugin harmless, and says so.
 - More built modules: what's left is either small or tangled — Virtual machines (Doctor uses `vm_rows`/
   `vm_unprotected`). The uptime monitor becomes an add-on (the trim, below the core list): its every-minute
   `--watch` timer runs from the local add-on file, never a download. `10_backrest.py`/`11_firewall.py` hold shared helpers (trash, activity log,

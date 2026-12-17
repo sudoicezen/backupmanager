@@ -239,10 +239,9 @@
             job.update(new)
             ok, msg = install_br_job(job, None)
             if not ok:
-                job.clear()
-                job.update(prev)
-                install_br_job(job, None)
-                self._result("🔁 Real paths", False, f"Couldn't update the plan (nothing changed): {msg}")
+                left = br_put_back(job, prev)
+                self._result("🔁 Real paths", False, f"Couldn't update the plan{'' if left else ' (nothing changed)'}: {msg}" +
+                             (f"\n\n{left}" if left else ""))
                 return
             save_state(self.state)
             self.refresh_all()

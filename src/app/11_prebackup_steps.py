@@ -773,16 +773,17 @@
             if ok:
                 iok, imsg = install_br_job(job, None)
                 ok, msg = (ok and iok), (msg if iok else imsg)
+                if not iok:      # (its settings named your config, while root went on with the other)
+                    msg = f"{imsg}. {br_put_back(job, prev) or 'It still uses the config it had.'}"
             if ok:   # prove it works before keeping it
                 tok, tmsg = br_test_repo(job)
                 if tok:
                     msg += f"\n    🧪 test: {tmsg}"
                 else:
-                    job.clear()
-                    job.update(prev)
-                    install_br_job(job, None)
-                    ok, msg = False, (f"the test failed, so it was switched back to Backrest's rclone config "
-                                      f"(backups keep working as before).\n    🧪 {tmsg}")
+                    left = br_put_back(job, prev)
+                    ok, msg = False, ((f"the test failed. {left}" if left else
+                                       "the test failed, so it was switched back to Backrest's rclone config "
+                                       "(backups keep working as before).") + f"\n    🧪 {tmsg}")
             if (job.get("check") or {}).get("enabled"):
                 install_check("backrest", job, self.state)
             notes.append(("✅ " if ok else "❌ ") + f"{job['name']}: {msg}")

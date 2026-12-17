@@ -638,11 +638,11 @@ async def test_schedule_week_when_the_clocks_change(bm, monkeypatch, start):
 @pytest.mark.parametrize("kind", ["borg", "tar", "restic"])
 def test_merge_names_the_timer(tmp_path, monkeypatch, kind):
     g = BM.BackupManagerApp._merge_apply.__globals__
-    monkeypatch.setitem(g, "run_systemctl_user", lambda *a: (True, ""))
+    monkeypatch.setitem(g, "run_systemctl_user", lambda *a: ("enable" not in a, "nope"))
     a, b = ({"engine": kind, **_rj(n, tmp_path)} for n in ("keepme", "other"))
     pool = [a, b]
     app = types.SimpleNamespace(state={"restic_jobs": pool if kind == "restic" else [], "backup_jobs": pool if kind != "restic" else []},
-                                _jobs_of=lambda k: pool, _regenerate_job=lambda k, j: (False, "written, but timer enable failed: nope"))
+                                _jobs_of=lambda k: pool)
     ok, msg = BM.BackupManagerApp._merge_apply(app, kind, a, b, "daily", "", "backup")
     unit = BM.backup_unit_base(kind, "keepme") if kind != "restic" else "restic-backup-keepme"
     assert ok and f"systemctl --user enable --now {unit}.timer" in msg

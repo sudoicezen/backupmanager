@@ -970,9 +970,8 @@
         bj["paths"].append(snap)
         ok, msg = install_br_job(bj, None)
         if not ok:
-            bj.clear()
-            bj.update(prev)
-            install_br_job(bj, None)
+            left = br_put_back(bj, prev)
+            msg += f"\n\n{left}" if left else ""
         else:
             cfg.setdefault("protected_by", []).append(f"Backrest plan {name}")
         save_state(self.state)

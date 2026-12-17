@@ -271,10 +271,10 @@
             return
         try:
             if act == "regen":
-                if kind in ("backrest", "snapshot") and not self._prime_sudo():
+                if (kind == "snapshot" or _root_hook(kind, job)) and not self._prime_sudo():
                     return
                 if kind in ("restic", "borg", "kopia", "tar"):
-                    ok, msg = self._regenerate_job(kind, job)
+                    ok, msg = write_whole_job(kind, job, self.state)
                 elif kind == "sync":
                     ok, msg = apply_sync_job(self.state, job)
                 elif kind == "backrest":
@@ -287,6 +287,9 @@
                     generate_mount_service(job)
                     run_systemctl_user("daemon-reload")
                     msg = "Mount service rewritten."
+                if ok and kind in ("sync", "backrest") and job.get("pre_steps"):
+                    okp, msgp = install_pre_hook(kind, job)
+                    ok, msg = okp, msg if okp else msgp
             elif act.startswith("chmod:"):
                 os.chmod(act[6:], 0o600)
                 msg = f"{act[6:]} is private again (600)."

@@ -1018,6 +1018,19 @@ def br_plan_problem(job: dict) -> str | None:
     return f"Backrest plan {job.get('name')!r} not written: {bad}." if bad else None
 
 
+def br_put_back(job: dict, prev: dict | None = None, steps: bool = False) -> str:
+    """A change to a plan that didn't go through: its settings as they were, and root's files written from them again (steps: its steps
+    too). "" when that worked — else what to tell: "nothing was changed" was said while the plan didn't run any more."""
+    if prev is not None:
+        job.clear()
+        job.update(prev)
+    ok, msg = install_br_job(job, None)
+    if ok and steps:
+        ok, msg = install_pre_hook("backrest", job)
+    return "" if ok else (f"⚠️ '{job.get('plan_id') or job.get('name')}' couldn't be put back as it was ({msg}), so it may not run now. "
+                          "Open it with ✏️ Edit and save it.")
+
+
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     bad = br_plan_problem(job)
     return (False, bad) if bad else __install_br_job(job, password)

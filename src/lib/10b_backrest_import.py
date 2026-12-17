@@ -419,7 +419,8 @@ def br_convert_blockers(job: dict, state: dict) -> list[str]:
 
 
 def br_convert_job(job: dict, state: dict, extra_excludes: list[str] | None = None) -> dict:
-    """The normal restic job this plan becomes (passwords and logins are filled in by the app: they're root's)."""
+    """The normal restic job this plan becomes (passwords and logins are filled in by the app: they're root's). extra_excludes: real
+    files and folders to leave out, not patterns."""
     names = {j["name"] for j in state.get("restic_jobs", [])}
     name, i = job["name"], 2
     while name in names:
@@ -436,17 +437,15 @@ def br_convert_job(job: dict, state: dict, extra_excludes: list[str] | None = No
         return {"repo": d["uri"], "import_existing": True, "tag": br_forget_tag(d) if d.get("tags") else name,
                 "host": d.get("host") or "", "disabled": bool(d.get("disabled")), **keep}
     main = repo(dests[0])
-    excl = list(dict.fromkeys(br_convert_excludes(br_convert_main(job)) + list(extra_excludes or [])))
-    out = {"name": name, "sources": br_convert_sources(job), "excludes": "\n".join(excl),
+    excl = list(dict.fromkeys(br_convert_excludes(br_convert_main(job)) + [path_as_exclude("restic", p) for p in extra_excludes or []]))
+    out = {"name": name, "sources": br_convert_sources(job), "excludes": "\n".join(excl) if len(excl) != 1 or "," not in excl[0] else excl_text(excl),
            "schedule": job.get("schedule") or "manual", "timer_enabled": bool(job.get("timer_enabled", True)),
            "converted_from": job.get("plan_id") or job["name"], "created": time.time(), **main,
            "extra_repos": [repo(d) for d in dests[1:]]}
     out["source"] = out["sources"][0]
-    for k in ("alert", "alert_extras", "alert_repeat", "pre_steps", "pre_strict"):
+    for k in ("alert", "alert_extras", "alert_repeat", "pre_steps", "pre_strict", "limits"):
         if k in job:
             out[k] = json.loads(json.dumps(job[k]))
-    if (job.get("limits") or {}).get("auto_unlock"):
-        out["limits"] = {"auto_unlock": True}
     return out
 
 
@@ -476,6 +475,9 @@ def br_convert_probe(repo: str, pass_file: str, env_file: str, host: str, tag: s
     except (OSError, ValueError):
         pass
     env.update(RESTIC_REPOSITORY=repo, RESTIC_PASSWORD_FILE=pass_file)
+    bad = restic_repo_not_yours(repo)
+    if bad:
+        return False, bad, []
     cmd = ["restic", "snapshots", "--no-lock", "--json"] + (["--host", host] if host else []) + \
           (["--tag", tag] if tag else [])
     try:
@@ -484,8 +486,8 @@ def br_convert_probe(repo: str, pass_file: str, env_file: str, host: str, tag: s
         return False, str(e), []
     if r.returncode != 0:
         return False, (r.stderr.strip().splitlines() or ["it didn't open"])[-1][:200], []
-    if "://" not in repo and ":" not in repo.split("/", 1)[0] and not os.access(os.path.join(repo, "locks"), os.W_OK):
-        return False, "you can read it but not write to it (it belongs to root?)", []
+    if restic_not_read(r.stderr):
+        return False, f"you can't read all of its backups: {restic_not_read(r.stderr)}", []
     try:
         snaps = sorted(json.loads(r.stdout or "[]") or [], key=lambda s: s.get("time", ""))
     except ValueError:

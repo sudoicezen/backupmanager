@@ -3785,6 +3785,14 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
     setup is a timer with the same trigger — the old one is replaced in place (a cron line is then kept here: it goes
     only once the timer is in place, see apply_sync_job)."""
     notes: list[str] = []
+    if keep_trigger is not None:      # (an edit or a pause: files you changed by hand that go now are kept as a copy)
+        gone = [Path(job["script_path"])] if job.get("script_path") and Path(job["script_path"]) != keep_script else []
+        if keep_trigger != job.get("trigger"):
+            gone += [SYSTEMD_USER_DIR / sync_unit_name(job), *sync_timer_paths(job)]
+        try:
+            notes += keep_hand_edits(gone, job_title("sync", job), "before the sync was set up another way")
+        except OSError as e:
+            notes.append(f"⚠️ a file you had edited by hand couldn't be copied first: {e.strerror or e}")      # (a pause must still work)
     if not (keep_timer and keep_trigger == job.get("trigger")):
         notes += remove_sync_timer(job)
         if root_teardown_failed(notes):

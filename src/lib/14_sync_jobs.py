@@ -751,7 +751,7 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
     touch "$TSTAMP" 2>/dev/null; give_back "$TSTAMP"
     for SIDE in "${SIDES[@]}"; do
         [[ "$SIDE" == /* && -d "$SIDE" ]] || continue
-        NAMES=$(timeout -k 5 60 find "$SIDE" -xdev \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
+        NAMES=$(timeout -k 5 60 find "${SIDE%/}/" -xdev \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
             -o -name '*.part' -o -name '*.partial' -o -name '*~' -o -name '~$*' -o -name '.~lock.*#' -o -name '.*.sw[po]' \
             -o -name '.#*' -o -name '*.crdownload' -o -name '.goutputstream-*' \) -print 2>/dev/null | head -n 200)
         N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)

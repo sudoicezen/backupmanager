@@ -24,7 +24,17 @@ ADV_CHOICES: dict[str, tuple[str, str, list[tuple[str, object]]]] = {
                   "The backup from before they disappeared is set aside, so cleaning up can't remove it.",
                   [("keep it 30 days — recommended", 30), ("keep it until I release it (Enter on the job)", 0),
                    ("only skip the cleaning up of that one run", -1)]),
+    "away_days": ("When one of its folders is away or suddenly empty",
+                  "A drive that isn't plugged in, a share that's off, files deleted by mistake. The newest backups don't hold that folder then, so "
+                  "cleaning up as usual removes, one by one, the old ones that do.",
+                  [("clean nothing up until it's back, or taken out of the job — recommended (uses more space meanwhile)", 0),
+                   ("clean up again after 7 days (the last good copy of that folder can be lost)", 7),
+                   ("clean up again after 30 days (the last good copy of that folder can be lost)", 30),
+                   ("clean up again after 90 days (the last good copy of that folder can be lost)", 90),
+                   ("keep cleaning up (the last good copy of that folder can be lost)", -1)]),
 }
+# (two jobs become one: the more careful choice of the two. The most careful first)
+ADV_CAREFUL = {"hold_days": [0, 30, -1], "away_days": [0, 90, 30, 7, -1]}
 ADV_SYNC = ("max_delete_pct", "change_mode", "remind_days", "keep_low", "slow_minutes")
 
 
@@ -40,7 +50,7 @@ def adv_value(job: dict, key: str, state: dict | None = None):
 def adv_keys(job: dict, kind: str) -> list[str]:
     """Which of them mean something for this job."""
     if kind != "sync":
-        return ["hold_days"] if kind == "restic" else []
+        return ["hold_days", "away_days"] if kind == "restic" else ["away_days"]
     mode = job.get("mode", "oneway")
     return [k for k in ADV_SYNC if (mode == "oneway" or k not in ("max_delete_pct", "change_mode"))
             and (mode != "copy" or k != "remind_days") and (job.get("tool") != "rsync" or k != "slow_minutes")]
@@ -89,7 +99,15 @@ def adv_summary(job: dict, kind: str, state: dict) -> str:
         own.append("hard links and ACLs kept")
     return "Your own choice: " + "; ".join(own) if own else \
         ("All as recommended: when it stops and asks, reminders, kept copies on a full disk…" if kind == "sync" else
-         "As recommended: what happens when many files are suddenly gone")
+         "As recommended: what happens when a folder is away or empty" + (", or many files are suddenly gone" if kind == "restic" else ""))
+
+
+def careful_merge(a: dict, b: dict, kind: str) -> list[str]:
+    """Job b is folded into a: a gets the more careful of their two choices, where they differ. Returns which ones changed or differ."""
+    differ = [k for k in adv_keys(a, kind) if adv_value(a, k) != adv_value(b, k)]
+    for k in differ:
+        a[k] = min((adv_value(a, k), adv_value(b, k)), key=ADV_CAREFUL[k].index)
+    return differ
 
 
 def syncs_waiting(state: dict) -> list[str]:

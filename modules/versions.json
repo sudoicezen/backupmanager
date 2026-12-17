@@ -37,9 +37,9 @@
       "notes": "a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner"
     },
     "backrestimport": {
-      "version": 12,
+      "version": 13,
       "core_min": "2026.12.10.254",
-      "notes": "a converted job's password is on the disk before the plan is switched off"
+      "notes": "a plan with a folder that's away, or not compared yet, is run before it's converted; backups it keeps on purpose are still let go when their days are over"
     },
     "disktools": {
       "version": 7,

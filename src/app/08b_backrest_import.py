@@ -448,7 +448,7 @@
 
         def work_() -> None:
             draft = br_convert_job(job, self.state)
-            res = access_scan([("r", s) for s in draft["sources"]])
+            res = access_scan([("b", s) for s in draft["sources"]])
             tmp = Path(tempfile.mkdtemp(prefix="bm-convert-"))
             os.chmod(tmp, 0o700)
             probes = []
@@ -581,6 +581,12 @@
     def _br_convert_steps(self, job: dict, draft: dict, run: dict) -> str:
         """The convert itself; "" when it went through, else why not (run: what there is to undo)."""
         name, notes, written = job.get("plan_id") or job["name"], run["notes"], run["written"]
+        away = br_not_compared(job)      # (the plan's note about it is root's, and its snapshots name the folders another way)
+        if away is None:
+            return "It couldn't be looked at whether a folder of the plan is away (sudo gave no answer). Try again."
+        if away:
+            return (f"{', '.join(away)} was away or empty, and no run of the plan has looked since whether files are missing. Is it back? Run "
+                    f"the plan once, then convert it. Not coming back? sudo sh -c 'rm {BR_CACHE_DIR}/.hold-since-{br_job_hash(job)}-*'")
         # 1. the plan off first — and not mid-run: restic tag needs the repository to itself
         # (written down first: cut off half-way, the plan was off, the new job not there, and nobody told)
         if run["was_on"]:      # (a plan you had switched off yourself isn't waiting for anything)
@@ -635,6 +641,17 @@
                 return (f"{_no_login(r['repo'])}: you can't read all of its backups, so the job couldn't clean up there: "
                         f"{restic_not_read(res.stderr)}")
             notes.append(f"✅ old snapshots tagged in {_no_login(r['repo'])}")
+            # (one the plan keeps because files were suddenly gone: the job lets it go when its days are over. Not told: it looks)
+            try:
+                res = subprocess.run(["restic", "--no-lock", "snapshots", "--json", "--tag", "bm-held"] + (["--host", r["host"]] if r.get("host") else []),
+                                     env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+                kept = res.returncode != 0 or '"id"' in res.stdout
+            except (OSError, subprocess.TimeoutExpired):
+                kept = True
+            if kept:
+                RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+                with open(RESTIC_LOGS_DIR / f".{draft['name']}.held", "a") as fh:
+                    fh.write(note_hash(r["repo"]) + "\n")
         # 4. the job: its steps, limits, script and timer
         run["made"] = True
         self.state.setdefault("restic_jobs", []).append(draft)

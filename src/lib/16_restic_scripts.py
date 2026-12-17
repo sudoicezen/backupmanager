@@ -31,12 +31,20 @@ bm_src_empty() {   # bm_src_empty FOLDER → true when it holds nothing but its 
 }
 bm_src_hash() { printf '%s' "$1" | md5sum | cut -c1-12; }
 bm_src_note() { echo "$LOG_DIR/.$SRC_JOB.had-files.$(bm_src_hash "$1")"; }   # it had files at an earlier run (its date: the last one)
+bm_src_had() {   # FOLDER has files now: noted. A note of an older version (2026.12.16.1: empty) says nothing about runs that skipped the
+    # folder since: each destination is asked once, after this run's backup, whether there were any (bm_before, "maybe")
+    local N R; N=$(bm_src_note "$1")
+    if [[ -e "$N" && ! -s "$N" ]]; then
+        for R in "${REPOS[@]}" "${DESTS[@]}"; do bm_since_maybe "$(bm_since_file "$R")" "$(stat -c %Y -- "$N")" "$1"; done
+    fi
+    echo "$BM_T0" > "$N"; touch -d "@$BM_T0" "$N"
+}
 bm_src_meant() { echo "$LOG_DIR/.$SRC_JOB.meant-empty.$(bm_src_hash "$1")"; }   # you said it's meant to be empty
 bm_since_file() { echo "$LOG_DIR/.$SRC_JOB.hold-since.$(bm_src_hash "$1")"; }   # (per destination: see bm_since_add)
 bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the folders to back up now; SRC_SKIPPED: the others
     local ENGINE="$1" k S WHY BACK="" SAY="" OLD="" OUT=""
     local -a GO=() IDS=() WHYS=() EMPTY=() BAD=() NOW=()
-    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
+    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_EMPTIED=(); SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
     for k in "${!SOURCE_DIRS[@]}"; do
         S="${SOURCE_DIRS[$k]}"; WHY=""
         if [[ ! -d "$S" ]]; then WHY="Source directory $S does not exist - is its drive or share away?"
@@ -47,7 +55,7 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
         fi
         if [[ -n "$WHY" ]]; then BAD+=("$S"); WHYS+=("$WHY"); continue; fi
         if bm_src_empty "$S"; then EMPTY+=("$k")
-        else : > "$(bm_src_note "$S")"; touch -d "@$BM_T0" "$(bm_src_note "$S")"; rm -f -- "$(bm_src_meant "$S")"; fi
+        else bm_src_had "$S"; rm -f -- "$(bm_src_meant "$S")"; fi
         GO+=("$k")
     done
     if (( ${#GO[@]} == 0 )); then
@@ -60,7 +68,9 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
     if (( ${#EMPTY[@]} == ${#GO[@]} )); then
         # (every one is empty — deleted by mistake, or by ransomware: the backup is still made, but old ones are NOT thinned:
         # keeping only the last few would push out every good copy — unless you said each is meant to be empty)
-        for k in "${EMPTY[@]}"; do [[ -e "$(bm_src_meant "${SOURCE_DIRS[$k]}")" ]] || SRC_EMPTY=1; done
+        for k in "${EMPTY[@]}"; do
+            [[ -e "$(bm_src_meant "${SOURCE_DIRS[$k]}")" ]] || { SRC_EMPTY=1; SRC_EMPTIED+=("${SOURCE_DIRS[$k]}"); }
+        done
     else
         for k in "${EMPTY[@]}"; do
             S="${SOURCE_DIRS[$k]}"
@@ -73,11 +83,10 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
         [[ "$OUT" == *" $k "* ]] || { NOW+=("${SOURCE_DIRS[$k]}"); IDS+=("${CRUMB_SRC_IDS[$k]:-}"); }
     done
     SOURCE_DIRS=("${NOW[@]}"); CRUMB_SRC_IDS=("${IDS[@]}"); SRC_SKIPPED=("${BAD[@]}")
+    bm_away_set
     # (Prune Now, and 📂 Skipped folders in the app, look at this)
     rm -f -- "$LOG_DIR/.$SRC_JOB.emptied"
-    if (( SRC_EMPTY )); then
-        for S in "${SOURCE_DIRS[@]}"; do [[ -e "$(bm_src_meant "$S")" ]] || printf '%s\n' "$S"; done > "$LOG_DIR/.$SRC_JOB.emptied"
-    fi
+    (( SRC_EMPTY )) && printf '%s\n' "${SRC_EMPTIED[@]}" > "$LOG_DIR/.$SRC_JOB.emptied"
     for WHY in "${WHYS[@]}"; do log_line "SKIPPED this folder: $WHY"; done
     [[ -f "$SRC_STATE" ]] && OLD=$(cat -- "$SRC_STATE")
     SRC_SAME=0; [[ "$OLD" == "$(printf '%s\n' "${BAD[@]}")" ]] && SRC_SAME=1     # (the same folders as last time: the two backups compare)
@@ -96,7 +105,7 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
             printf '%s\n' "${BAD[@]}" > "$SRC_STATE.new" && touch -r "$SRC_STATE" "$SRC_STATE.new" && mv -f "$SRC_STATE.new" "$SRC_STATE"
         fi
         BM_GOT=""
-        [[ -n "$SAY" ]] && notify_discord "📂 $ENGINE: ${#BAD[@]} folder(s) skipped" 15105570 "$(printf '%s\n' "${WHYS[@]}")"$'\n\n'"The other ${#NOW[@]} folder(s) of this job are backed up as usual. Until it's back, no old backup is removed, so its last good copies stay (that uses more space). Not coming back, or meant to be empty? Enter on the job › 📂 Skipped folders."
+        [[ -n "$SAY" ]] && notify_discord "📂 $ENGINE: ${#BAD[@]} folder(s) skipped" 15105570 "$(printf '%s\n' "${WHYS[@]}")"$'\n\n'"The other ${#NOW[@]} folder(s) of this job are backed up as usual. $(bm_away_rule) Not coming back, or meant to be empty? Enter on the job › 📂 Skipped folders."
         # (nobody got it: said again at the next run, not in a week)
         [[ -n "$SAY" && "$BM_GOT" == 0 ]] && touch -d '8 days ago' "$SRC_STATE" 2>/dev/null
     else
@@ -108,24 +117,59 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
     fi
     return 0
 }
+bm_away_set() {   # SRC_AWAY: the folders that are away or empty now; SRC_HERE: the job's others
+    local S A
+    SRC_AWAY=("${SRC_SKIPPED[@]}" "${SRC_EMPTIED[@]}"); SRC_HERE=()
+    for S in "${SOURCE_DIRS[@]}"; do
+        for A in "${SRC_AWAY[@]}"; do [[ "$S" == "$A" ]] && continue 2; done
+        SRC_HERE+=("$S")
+    done
+}
+bm_away_rule() {   # what happens to old backups meanwhile (⚙️ Advanced of the job)
+    if (( ${AWAY_DAYS:-0} < 0 )); then echo "Old backups are cleaned up all the same (this job's own choice), so after a while none holds its files any more."
+    elif (( ${AWAY_DAYS:-0} > 0 )); then echo "For $AWAY_DAYS days no old backup is removed, so its last good copies stay; then they're cleaned up again (this job's own choice), and after a while none holds its files any more."
+    else echo "Until it's back, no old backup is removed, so its last good copies stay (that uses more space)."; fi
+}
 bm_prune_refused() {   # JOB → true (and said) while a folder of the job is skipped, or all were empty: the last good copies are in the old ones
-    SRC_JOB="$1"
-    if [[ -s "$LOG_DIR/.$1.emptied" ]]; then
-        log_line "NOT thinned: at the last run $(paste -sd ',' "$LOG_DIR/.$1.emptied") held no files - the old backups hold the last good copies. Files back in place? Run a backup first. Meant to be empty? Enter on the job › 📂 Skipped folders, and say so there."
-        return 0
+    # (a job that cleans up again after so many days: looked at for each destination, in bm_since_refused)
+    SRC_JOB="$1"; SRC_SKIPPED=(); SRC_EMPTIED=()
+    [[ -s "$LOG_DIR/.$1.emptied" ]] && mapfile -t SRC_EMPTIED < "$LOG_DIR/.$1.emptied"
+    [[ -s "$LOG_DIR/.$1.skipped-folders" ]] && mapfile -t SRC_SKIPPED < "$LOG_DIR/.$1.skipped-folders"
+    bm_away_set
+    (( ${#SRC_AWAY[@]} && ${AWAY_DAYS:-0} == 0 )) || return 1
+    if (( ${#SRC_EMPTIED[@]} )); then
+        log_line "NOT thinned: at the last run $(bm_list "${SRC_EMPTIED[@]}") held no files - the old backups hold the last good copies. Files back in place? Run a backup first. Meant to be empty? Enter on the job › 📂 Skipped folders, and say so there."
+    else
+        log_line "NOT thinned: this job skips $(bm_list "${SRC_SKIPPED[@]}") for now - the old backups hold its last good copies. Enter on the job › 📂 Skipped folders to decide."
     fi
-    [[ -s "$LOG_DIR/.$1.skipped-folders" ]] || return 1
-    log_line "NOT thinned: this job skips $(paste -sd ',' "$LOG_DIR/.$1.skipped-folders") for now - the old backups hold its last good copies. Enter on the job › 📂 Skipped folders to decide."
     return 0
 }
+bm_list() { local IFS=,; echo "$*"; }
 bm_since_skips() {   # bm_since_skips DESTINATION [all-only]: a folder is skipped, or all are empty → since when, for that destination
-    local S; local -a W=()
-    [[ "${2:-}" == all-only ]] || W=("${SRC_SKIPPED[@]}")
-    [[ "$SRC_EMPTY" == 1 ]] && W+=("${SOURCE_DIRS[@]}")
-    for S in "${W[@]}"; do [[ -e "$(bm_src_meant "$S")" ]] || bm_since_add "$(bm_since_file "$1")" "$(stat -c %Y -- "$(bm_src_note "$S")" 2>/dev/null)" "$S"; done
+    local S; local -a W=("${SRC_AWAY[@]}")
+    [[ "${2:-}" == all-only ]] && W=("${SRC_EMPTIED[@]}")
+    for S in "${W[@]}"; do bm_since_add "$(bm_since_file "$1")" "$(stat -c %Y -- "$(bm_src_note "$S")" 2>/dev/null)" "$S"; done
 }
-bm_since_refused() {   # DESTINATION → true (and said): a skipped or emptied folder is back, and no run looked yet what's missing from it
-    [[ -n "$(bm_since_lines "$(bm_since_file "$1")" "${SOURCE_DIRS[@]}")" ]] || return 1
+bm_away_hold() {   # bm_away_hold DESTINATION [all-only] → true: a folder is away or empty, so nothing old is removed there (said by the caller)
+    local -a W=("${SRC_AWAY[@]}")
+    [[ "${2:-}" == all-only ]] && W=("${SRC_EMPTIED[@]}")
+    (( ${#W[@]} )) || return 1
+    bm_away_over "$(bm_since_file "$1")" "${W[@]}" || return 0
+    log_line "Old backups in $(bm_hide_login "$1") are cleaned up although $(bm_list "${W[@]}") is away or empty (this job's own choice, in ⚙️ Advanced)"
+    return 1
+}
+bm_since_back() { bm_since_lines "$(bm_since_file "$1")" "${SRC_HERE[@]}"; }   # DESTINATION → the folders that are back, not compared yet
+bm_since_done() {   # DESTINATION: those are compared: forgotten — but not a folder that's still away
+    local F L=""; F=$(bm_since_file "$1"); [[ -f "$F" ]] || return 0
+    (( ${#SRC_AWAY[@]} )) && L=$(bm_since_lines "$F" "${SRC_AWAY[@]}")
+    if [[ -n "$L" ]]; then printf '%s\n' "$L" > "$F"; else rm -f -- "$F"; fi
+}
+bm_since_refused() {   # DESTINATION → true (and said): a folder is still away, or one is back and no run looked yet what's missing from it
+    if (( ${#SRC_AWAY[@]} )) && ! bm_away_over "$(bm_since_file "$1")" "${SRC_AWAY[@]}"; then
+        log_line "NOT thinned: $(bm_list "${SRC_AWAY[@]}") is away or empty, and its $AWAY_DAYS days aren't over for $(bm_hide_login "$1")"
+        return 0
+    fi
+    [[ -n "$(bm_since_back "$1")" ]] || return 1
     log_line "NOT thinned: a folder of this job was away or empty, and no backup to $(bm_hide_login "$1") has compared it with the one from before yet. Run a backup first."
     return 0
 }
@@ -140,10 +184,10 @@ bm_kept_ids() {   # DESTINATION → the backups still kept that way (the note go
 }
 bm_back_engine() {   # DESTINATION tar|… → true: nothing is thinned now. After a skip or "all empty" ended: is anything missing
     # that the backup from before holds? Then that one is kept. (The engine gives back_times and back_same)
-    local SF KF L T S F ID NEW LIST KEPT UNTIL
+    local KF L T S F ID NEW LIST KEPT UNTIL
     local -a LN=() GOT=()
-    SF=$(bm_since_file "$1"); KF=$(bm_kept_file "$1")
-    mapfile -t LN < <(bm_since_lines "$SF" "${SOURCE_DIRS[@]}")
+    KF=$(bm_kept_file "$1")
+    mapfile -t LN < <(bm_since_back "$1")
     for L in "${LN[@]}"; do
         IFS=$'\t' read -r T S F <<<"$L"
         LIST=$(back_times "$F" </dev/null)
@@ -167,10 +211,7 @@ bm_back_engine() {   # DESTINATION tar|… → true: nothing is thinned now. Aft
         log_line "WARNING: a folder that was away or empty is back, but $([[ "$2" == tar ]] && echo "it may miss files" || echo "files are missing") from it - the backup from before (${GOT[*]}) is kept for 30 days"
         NOTES+=$'\n'"⚠️ $1: a folder that was away or empty is back. $([[ "$2" == tar ]] && echo "In case files are missing from it, the" || echo "Files that were in it before are missing now, so the") backup from before (${GOT[*]}) is kept for 30 days$([[ "$2" == tar ]] || echo ", and no old one is removed until then"). Get files back: ♻️ Get a File Back. All as it should be? Enter on the job › 🔓 Release."
     fi
-    if [[ -f "$SF" ]]; then      # (compared: forgotten — but for a folder that's still skipped)
-        (( ${#SRC_SKIPPED[@]} )) && L=$(bm_since_lines "$SF" "${SRC_SKIPPED[@]}") || L=""
-        if [[ -n "$L" ]]; then printf '%s\n' "$L" > "$SF"; else rm -f -- "$SF"; fi
-    fi
+    bm_since_done "$1"
     KEPT=$(bm_kept_ids "$1")
     [[ "$2" != tar && -n "$KEPT" ]] || return 1
     log_line "Old backups are kept, not thinned: $(paste -sd ' ' <<<"$KEPT") is from before files went missing (until 30 days after that, or until you release it: Enter on the job › 🔓 Release)"
@@ -218,11 +259,23 @@ def keep_old_password(p: Path, new: str) -> None:
                      "before still need it)")
 
 
+# What a job's script notes beside its logs, as .JOB.<this>: one list for a rename (they go along), a new job (it never inherits a removed
+# one's), a merge and a split (held_hand_over). By destination or by folder: the start of its md5.
+JOB_NOTES_BY_DEST = ("hold-since", "back-held", "compared")
+JOB_NOTE_RE = re.compile(r"(files|copied|pruned|skips|skipped-folders|emptied|held|holds|"
+                         r"(copied|pruned|kopia-ignores|opened|had-files|meant-empty|" + "|".join(JOB_NOTES_BY_DEST) + r")\.[0-9a-f]{12})")
+
+
+def job_notes(logs: Path, name: str) -> list[Path]:
+    """That job's own notes ("web" never gets "web.x"'s)."""
+    have = list(Path(logs).glob(f".{glob_escape(name)}.*")) if Path(logs).is_dir() else []
+    return [p for p in have if JOB_NOTE_RE.fullmatch(p.name[len(name) + 2:])]
+
+
 def forget_job_notes(logs: Path, name: str) -> None:
     """A NEW job never inherits what a removed one of that name remembered: "this repository opened before" refused it at every run."""
-    for pat in ("opened.*", "had-files.*", "meant-empty.*", "hold-since.*", "back-held.*", "held", "holds", "pruned.*", "skipped-folders", "emptied",
-                "files", "copied*"):
-        for f in Path(logs).glob(f".{glob_escape(name)}.{pat}") if Path(logs).is_dir() else []:
+    for f in job_notes(logs, name):
+        if not f.name[len(name) + 2:].startswith("kopia-ignores"):      # (they say which rules in a Kopia repository are ours)
             with contextlib.suppress(OSError):
                 f.unlink()
 
@@ -377,6 +430,52 @@ def restic_repos(job: dict) -> list[dict]:
 # Network and cloud mounts inside the folders being backed up are left out at run time: an rclone / sshfs / NFS /
 # SMB mount under ~/ would otherwise make every backup download (and store) that whole remote drive. Local disks
 # mounted there are kept. A folder that IS such a mount (you chose to back it up) is backed up as asked.
+# One rule for a folder that's away or empty, for restic, Borg, Kopia, tar, Backrest plans and Proxmox Backup jobs (the owner,
+# 2026-12-16): nothing old is removed until it's back or taken out, unless the job chose otherwise (AWAY_DAYS: ⚙️ Advanced).
+AWAY_BASH = r"""
+# A folder that was away (or all of them empty) is back: the newest backups don't hold its files, so cleaning up at once
+# could remove the last one that does. So: since when, per destination, and then compared with the backup from before.
+bm_since_add() {   # FILE LAST_SEEN FOLDER → notes it once: "last run it had files <tab> this run's start <tab> folder"
+    local L TAB=$'\t'; L=$(bm_since_lines "$1" "$3")
+    if [[ -n "$L" ]]; then
+        [[ "$L" == *"$TAB?"* ]] || return 0
+        bm_since_drop "$1" "$3"      # (only a "maybe": it's away for certain now)
+    fi
+    printf '%s\t%s\t%s\n' "${2:-0}" "$BM_T0" "$3" >> "$1"
+}
+bm_since_maybe() {   # FILE LAST_SEEN FOLDER → it's there now; was it away in between? (a note of an older version: see bm_before)
+    [[ -n "$(bm_since_lines "$1" "$3")" ]] || printf '%s\t?%s\t%s\n' "$2" "$BM_T0" "$3" >> "$1"
+}
+bm_since_lines() {   # FILE FOLDER… → its lines about those folders (one taken out of the job isn't compared)
+    local F="$1" L S TAB=$'\t'; shift
+    [[ -s "$F" ]] || return 0
+    while IFS= read -r L; do
+        for S; do [[ "${L#*"$TAB"*"$TAB"}" == "$S" ]] && { printf '%s\n' "$L"; break; }; done
+    done < "$F"
+    return 0      # (else a last line about another folder made the answer look like a failure)
+}
+bm_since_drop() {   # FILE FOLDER: without its line
+    local L OUT="" TAB=$'\t'
+    while IFS= read -r L; do [[ "${L#*"$TAB"*"$TAB"}" == "$2" ]] || OUT+="$L"$'\n'; done < "$1"
+    printf '%s' "$OUT" > "$1"
+}
+bm_away_over() {   # FILE FOLDER… → true: clean up although these are away or empty (AWAY_DAYS: 0 = never, -1 = always, else after that many days)
+    local F="$1" S W; shift
+    (( ${AWAY_DAYS:-0} < 0 )) && return 0
+    (( ${AWAY_DAYS:-0} > 0 && $# )) || return 1
+    for S; do
+        W=$(bm_since_lines "$F" "$S" | head -n 1 | cut -f2)
+        [[ "$W" =~ ^[0-9]+$ ]] && (( W <= BM_T0 - AWAY_DAYS * 86400 )) || return 1
+    done
+}
+bm_before() {   # LAST_SEEN SINCE, "time <tab> id" lines on stdin → the backup of the last run that saw the files: the first one
+    # since LAST_SEEN, else (that run failed here, or it's not known) the newest from before SINCE
+    # ("?SINCE": only when a run in between made one without the folder. "eLAST_SEEN": noted at that run's end, not at its start)
+    awk -F'\t' -v t="$1" -v s="$2" 'BEGIN { maybe = sub(/^[?]/, "", s); e = sub(/^e/, "", t); t += 0; s += 0 }
+        $1 < s { if (t > 0 && $1 >= t + e) { n++; if (a == "" || $1 < at) { a = $2; at = $1 } } else if (b == "" || $1 >= bt) { b = $2; bt = $1 } }
+        END { if (maybe && n < 2 - e) exit; if (e && b != "") a = b; print (a != "" ? a : b) }'
+}
+"""
 NET_MOUNTS_BASH = "\n" + CLOCK_BASH + r"""
 BM_T0=$(date +%s)   # (when this run began)
 bm_dests_inside() {   # bm_dests_inside FOLDER… → this job's own repositories inside them, one per line
@@ -434,7 +533,9 @@ for x in json.load(sys.stdin) or []:
     echo "$N $LEFT"
     return $BAD
 }
-bm_last2() {   # bm_last2 TAG → this computer's two newest snapshots of the tag (older first), whatever folders each had
+bm_last2() {   # bm_last2 TAG [COMPARED] → this computer's two newest snapshots of the tag (older first), whatever folders each had
+    # (COMPARED: the one the last comparison was made with. Then that one instead of the second newest: a run cut off before it compared,
+    # or whose comparison failed, left one in between that lacks the files too. Marking one to keep gives it a new id: "original" knows it)
     # (by the moment each was made — compared as times, not text: an autumn clock change would misorder text)
     restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -I -c 'import json, re, sys
 from datetime import datetime
@@ -444,27 +545,11 @@ def when(x):
     except ValueError:
         return 0
 s = sorted(json.load(sys.stdin) or [], key=when)
-print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
+c = sys.argv[1]
+was = [x for x in s[:-1] if c and (x["id"].startswith(c) or str(x.get("original") or "").startswith(c))]
+print("\n".join((x.get("short_id") or x["id"][:8]) for x in (was[-1:] + s[-1:] if was else s[-2:])))' "${2:-}" 2>/dev/null
 }
-# A folder that was away (or all of them empty) is back: the newest backups don't hold its files, so cleaning up at once
-# could remove the last one that does. So: since when, per destination, and then compared with the backup from before.
-bm_since_add() {   # FILE LAST_SEEN FOLDER → notes it once: "last run it had files <tab> this run's start <tab> folder"
-    cut -f3- -- "$1" 2>/dev/null | grep -qxF -- "$3" || printf '%s\t%s\t%s\n' "${2:-0}" "$BM_T0" "$3" >> "$1"
-}
-bm_since_lines() {   # FILE FOLDER… → its lines about those folders (one taken out of the job isn't compared)
-    local F="$1" L S TAB=$'\t'; shift
-    [[ -s "$F" ]] || return 0
-    while IFS= read -r L; do
-        for S; do [[ "${L#*"$TAB"*"$TAB"}" == "$S" ]] && { printf '%s\n' "$L"; break; }; done
-    done < "$F"
-    return 0      # (else a last line about another folder made the answer look like a failure)
-}
-bm_before() {   # LAST_SEEN SINCE, "time <tab> id" lines on stdin → the backup of the last run that saw the files: the first one
-    # since LAST_SEEN, else (that run failed here, or it's not known) the newest from before SINCE
-    awk -F'\t' -v t="$1" -v s="$2" '$1 < s { if (t > 0 && $1 >= t) { if (a == "" || $1 < at) { a = $2; at = $1 } } else if (b == "" || $1 >= bt) { b = $2; bt = $1 } }
-        END { print (a != "" ? a : b) }'
-}
-bm_snap_times() {   # TAG → this computer's snapshots of it, "time <tab> id" lines; false when it couldn't be asked
+""" + AWAY_BASH + r"""bm_snap_times() {   # TAG → this computer's snapshots of it, "time <tab> id" lines; false when it couldn't be asked
     local J; J=$(restic "${BM_RF[@]}" --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null) || return 1
     python3 -I -c 'import json, re, sys
 from datetime import datetime
@@ -824,6 +909,7 @@ MODES=({_bash_array(modes)})   # backup = read the folders; copy = restic copy f
 ENABLED=({" ".join("0" if r.get("disabled") else "1" for r in repos)})   # 0 = switched off in backupmanager (✏️ Edit)
 REPO_TAGS=({_bash_array(rtags)})
 HELD_DAYS={adv_value(job, "hold_days")}   # the backup from before many files vanished is kept this many days (0 = until you release it, -1 = only that run's clean-up is skipped)
+AWAY_DAYS={adv_value(job, "away_days")}   # a folder is away or empty: old snapshots stay until it's back (0), for this many days, or are cleaned up all the same (-1)
 DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
 PRUNE_TAGS=({_bash_array(ptags)})
 KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly hourly last, per repository
@@ -979,6 +1065,7 @@ ensure_repo() {{
     return 1
 }}
 
+{rclone_pass_bash()}
 if ! exec 200>"$LOCK_FILE"; then
     log_line "ERROR: couldn't open the lock file $LOCK_FILE - not backing up."
     notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
@@ -1134,7 +1221,6 @@ bm_sources Restic "{slug}"
 OK_REPOS=()
 FAILED_REPOS=()
 WARN_NOTES=""
-{rclone_pass_bash()}
 # another restic working on the same repository (a check, another job's prune): waited for, up to 10 minutes,
 # instead of failing at once (restic 0.16+)
 RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
@@ -1142,7 +1228,7 @@ RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
 for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
     [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null | tail -n 1)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
-HOLD_PRUNE=0   # (many files gone: no destination removes anything this run — see below)
+HOLD_PRUNE=0 HOLD_WHY="" COMPARED=0   # (many files gone: no destination removes anything this run — see below)
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it
     # (unplugged, can't open, switched off) leaves it cleared, so the next copy catches up on everything)
@@ -1186,6 +1272,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         SEEN_IDS+="$IDI "
     fi
     bm_dest_note "$RESTIC_REPOSITORY" "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"
+    # (a folder that's away or empty is noted before the backup is made without it: a run cut off after that counts too)
+    [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]] || bm_since_skips "${{REPOS[$i]}}"
     if [[ "${{MODES[$i]}}" == copy ]]; then
         if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
             FAILED_REPOS+=("${{REPOS[$i]}} (nothing to copy: the backup to ${{REPOS[0]}} failed)")
@@ -1283,16 +1371,27 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
     (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
-    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 && (${{#SRC_SKIPPED[@]}} == 0 || ${{SRC_SAME:-0}} == 1) )); then
+    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
         # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware) — looked at BEFORE
         # the retention below: it removed the earlier backup of the same day first, and with it, files made and
         # wiped since (the check then compared with yesterday's). When it fires, nothing is removed this time.
-        mapfile -t _S < <(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}")
+        CMP_F="$LOG_DIR/.{slug}.compared.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
+        mapfile -t _S < <(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}" "$(grep -xE '[0-9a-f]{{8,}}' "$CMP_F" 2>/dev/null)")
         # (one dated in the future is always "the newest": nothing to compare this run with)
         [[ -n "$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)" ]] && _S=()
         if (( ${{#_S[@]}} == 2 )); then
-            _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
-            if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
+            # (files of a folder that's skipped aren't "gone": taken off. The list names links and the like too, "Files:" doesn't count
+            # them: never less than what's listed outside those folders, at most all files. _RM empty: it couldn't be compared)
+            _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | BM_SK=$(printf '%s\\n' "${{SRC_SKIPPED[@]%/}}") LC_ALL=C awk '
+                BEGIN {{ n = split(ENVIRON["BM_SK"], s, "\\n") }}
+                /^-/ {{ x = $0; sub(/^-[ ]+/, "", x); if (x !~ /[/]$/) {{ t++; for (i = 1; i <= n; i++) if (s[i] != "" && index(x, s[i] "/") == 1) {{ k++; break }} }} }}
+                /Files: .*new, *[0-9]+ removed/ {{ x = $0; sub(/.*new, */, "", x); r = x + 0; got = 1 }}
+                END {{ if (got) print (k == 0 || r < t - k ? r : t - k) }}')
+            if [[ -z "$_RM" ]]; then
+                HOLD_PRUNE=1 HOLD_WHY="this backup couldn't be compared with the one before (${{_S[0]}})"
+                log_line "WARNING: couldn't compare this backup with the one before (${{_S[0]}}), to see whether many files are gone - nothing old is removed this run; the next one tries again"
+                WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: this backup couldn't be compared with the one before, to see whether many files are gone. No old one was removed; the next run tries again. Every time? Check the repository: Enter on the job."
+            elif (( _RM >= DELETE_ALERT )); then
                 # (the backup from before it is kept — tagged bm-held, which every retention here keeps — for HELD_DAYS days or until you
                 # release it: the next run would otherwise compare with today's (without the files), see nothing missing, and remove it)
                 HOLDS=$(( $(cat "$HOLDS_F" 2>/dev/null || echo 0) + 1 )); echo "$HOLDS" > "$HOLDS_F"
@@ -1326,7 +1425,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             else
                 rm -f -- "$HOLDS_F"
             fi
+            [[ -n "$_RM" ]] && {{ echo "${{_S[1]}}" > "$CMP_F"; COMPARED=1; }}      # (compared up to here)
         fi
+    elif (( COMPARED || DELETE_ALERT <= 0 )); then
+        # (this run's files were looked at in another destination, or never are: a note of months ago would call all that went since then "gone")
+        rm -f -- "$LOG_DIR/.{slug}.compared.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
     fi
     # (the hold fired on the first destination: this one's backup from before the deletion is kept too — a merged-in
     # destination's own snapshot, or its copy of the held one — or its next runs would thin it away)
@@ -1351,11 +1454,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     # A folder is skipped, or all are empty: since when is noted. Back: is a file missing that the snapshot from before holds?
     # Then that one is set aside — the newest ones are all without it, and this very clean-up would remove it.
-    BACK_HOLD=0; SINCE_F=$(bm_since_file "${{REPOS[$i]}}")
-    if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then rm -f -- "$SINCE_F"
-    elif (( ${{#SRC_SKIPPED[@]}} )) || [[ "$SRC_EMPTY" == 1 ]]; then bm_since_skips "${{REPOS[$i]}}"
-    elif [[ -f "$SINCE_F" ]]; then
-        BLINES=$(bm_since_lines "$SINCE_F" "${{SOURCE_DIRS[@]}}")
+    BACK_HOLD=0; AWAY_HOLD=0
+    if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then rm -f -- "$(bm_since_file "${{REPOS[$i]}}")"
+    elif bm_away_hold "${{REPOS[$i]}}"; then AWAY_HOLD=1; fi
+    if (( ! AWAY_HOLD )) && [[ -f "$(bm_since_file "${{REPOS[$i]}}")" ]]; then
+        BLINES=$(bm_since_back "${{REPOS[$i]}}"); BACK_N=0
         if [[ -n "$BLINES" ]]; then
             BTAG="${{REPO_TAGS[$i]:-{slug}}}"; [[ "${{MODES[$i]}}" == copy ]] && BTAG="${{REPO_TAGS[0]}}"
             bm_back_hold "$BTAG" "$HELD_DAYS" <<<"$BLINES"; BACK_HOLD=$?
@@ -1365,7 +1468,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             log_line "WARNING: a folder that was away or empty is back, and the snapshot from before couldn't be looked at or marked to keep - nothing old is removed this run; the next one tries again"
             WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: a folder that was away or empty is back, and the backup from before couldn't be looked at or marked to keep. No old one was removed; the next run tries again."
         else
-            rm -f -- "$SINCE_F"
+            bm_since_done "${{REPOS[$i]}}"
         fi
         if (( BACK_HOLD == 1 )); then
             BKEEP="it's kept until you release it"; (( HELD_DAYS > 0 )) && BKEEP="it's kept for $HELD_DAYS days"
@@ -1383,12 +1486,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "$RESTIC_REPOSITORY is append-only (nothing can be deleted there) — no prune; its own lifecycle rules clean up."
         PT=""
     elif (( HOLD_PRUNE )); then
-        log_line "Retention held this run: many files disappeared (the snapshot from before them stays, tagged bm-held)."
+        log_line "Retention held this run: ${{HOLD_WHY:-many files disappeared (the snapshot from before them stays, tagged bm-held)}}."
         PT=""
-    elif (( ${{#SRC_SKIPPED[@]}} )); then
+    elif (( AWAY_HOLD && ${{#SRC_SKIPPED[@]}} )); then
         log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old snapshots hold their last good copies."
         PT=""
-    elif [[ "$SRC_EMPTY" == 1 ]]; then
+    elif (( AWAY_HOLD )); then
         log_line "WARNING: the folders being backed up are EMPTY (only their .sync marker left) - old snapshots on $RESTIC_REPOSITORY were kept, not thinned"
         WARN_NOTES+=$'\\n'"⚠️ ${{REPOS[$i]}}: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old snapshots were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
         PT=""
@@ -1398,6 +1501,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."
     fi
+    [[ "$SRC_EMPTY" == 1 && -n "$PT" ]] && WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: the folders being backed up are EMPTY (only their .sync marker left). Old snapshots are cleaned up all the same (this job's own choice, in ⚙️ Advanced): get files back while there are any: ♻️ Get a File Back."
     if [[ -n "$PT" ]]; then
         # (of the very tags that are thinned: a copy holds the first destination's snapshots, under that one's tag)
         ODT=(); for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do ODT+=(--tag "$T"); done

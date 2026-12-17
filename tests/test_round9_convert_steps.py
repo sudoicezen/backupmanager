@@ -37,6 +37,7 @@ def places(tmp_path, monkeypatch):
         (tmp_path / n).mkdir()
     monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
     monkeypatch.setattr(BM, "_run_quiet", _real_quiet)
+    monkeypatch.setattr(BM, "br_not_compared", lambda j: [])      # (root's notes, through sudo)
     return tmp_path
 
 
@@ -331,6 +332,7 @@ async def test_a_failed_put_back_is_said_everywhere(bm, places, monkeypatch):
             answers += [(False, "refused"), end]
             with monkeypatch.context() as m:
                 m.setattr(bm, "install_pre_hook", lambda *a: (True, ""))
+                m.setattr(bm, "br_notes_hand_over", lambda a, b: "")      # (root's notes, through sudo)
                 ok, msg = app._merge_apply("backrest", plan, _plan(tmp, name="d2", plan_id="d2"), "daily", "keep", "backup")
             check("merge", msg)
             assert not ok and plan == was

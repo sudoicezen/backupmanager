@@ -4336,12 +4336,24 @@ def br_added_problem(job: dict, added: list[str], snaps: list[str] | None = None
         if p in seen:
             return f"{a} is listed twice."
         seen.add(p)
-        if not os.path.exists(p) and _run_quiet(["sudo", "-n", "test", "-e", p], timeout=10)[0] != 0:
-            # (as you first; a folder only root may open — Docker's own, say — through sudo)
+        there = folder_or_file(p)
+        if there == "":
             return f"{a} isn't there (moved, renamed, or a drive that isn't plugged in?)."
+        if there == "file":
+            return f"{a} is a file: add the folder it's in ({os.path.dirname(p)})."
         if root_realpath(p) == "/":
             return f"{a} is a link to the whole computer: pick the folders to back up."
     return None
+
+
+def folder_or_file(p: str) -> str:
+    """What's there: "folder", "file" or "". As you first; a place only root may open (Docker's own, say) through sudo."""
+    if os.path.isdir(p):
+        return "folder"
+    for t, what in (("-d", "folder"), ("-e", "file")):
+        if (t == "-e" and os.path.exists(p)) or _run_quiet(["sudo", "-n", "test", t, p], timeout=10)[0] == 0:
+            return what
+    return ""
 
 
 def br_set_added(job: dict, added: list[str]) -> None:
@@ -4447,15 +4459,18 @@ def br_script(job: dict) -> str:
             order = [(7 + n if n < 3 else 17 + n, m) for n, m in enumerate(br_map_order(d.get("maps") or []))]
             inner_cases.append(f"      {i})\n" + "\n".join([
                 # (REAL/. — a directory and nothing else: a planted pipe or device can't hang or poke the root job)
+                # (a mapping of one file: nothing can be shown there that way. Left out and said — it stopped the whole destination)
+                f"        if [ -f {q(places[m['host']])} ]; then echo \"    a single file, left out: {_bash_dq(m['host'])}\"; else\n"
                 f"        exec {fd}<{q(places[m['host']] + '/.')} || {{ echo \"REFUSED: {_bash_dq(m['host'])} isn't a folder there now - not backed up\"; exit 22; }}\n"
                 f"        [ \"$(readlink /proc/self/fd/{fd})\" = {q(places[m['host']])} ] || {{ echo \"REFUSED: "
                 f"{_bash_dq(m['host'])} now leads to $(readlink /proc/self/fd/{fd}), not where it did when the plan was saved "
-                f"({_bash_dq(places[m['host']])}) - a folder swapped for a link? Not backed up.\"; exit 22; }}"
+                f"({_bash_dq(places[m['host']])}) - a folder swapped for a link? Not backed up.\"; exit 22; }}; fi"
                 for fd, m in order] + [
                 # (-c: the opened folder itself is mounted — without it, mount turns it back into a path, looked up again)
+                f"        if [ -e /proc/self/fd/{fd} ]; then\n"
                 f"        mount -c --rbind /proc/self/fd/{fd} {q(m['snap'])} || exit 21\n"
                 f"        exec {fd}<&-\n"
-                f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true" for fd, m in order]) +
+                f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true; fi" for fd, m in order]) +
                 " ;;")
             snapdirs += [m["snap"] for m in d.get("maps") or [] if m["snap"] not in snapdirs]
     mounts = ("    case \"${3:-0}\" in\n" + "\n".join(inner_cases) + "\n    esac") if inner_cases else ""
@@ -4600,6 +4615,7 @@ bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
+AWAY_DAYS={adv_value(job, "away_days")}   # a folder is away or empty: old snapshots stay until it's back (0), for this many days, or are cleaned up all the same (-1)
 {SFTP_KEEPALIVE_BASH}{DEST_THERE_BASH}use_dest() {{   # the repository, password and settings of destination N
   case "$1" in
 {chr(10).join(cases)}
@@ -4727,6 +4743,20 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
 RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(uname -n)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
+bm_had() {{ echo "{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$1" | md5sum | cut -c1-12)"; }}   # FOLDER → its note: it had files (its date: the last run)
+bm_had_time() {{ local N T; N=$(bm_had "$1"); T=$(stat -c %Y -- "$N" 2>/dev/null) || return 0; [ -s "$N" ] || T="e$T"; echo "$T"; }}   # ("e": see bm_before)
+bm_files_in() {{ [ -n "$(find "${{1%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; }}
+since_file() {{ echo "{BR_CACHE_DIR}/.hold-since-{jobhash}-$(repo_show | md5sum | cut -c1-12)"; }}
+# (a note of an older version — 2026.12.16.1: an empty file, made at a run's end — says nothing about runs that skipped the folder
+# since: each destination is asked once, after its backup, whether there were any)
+if [ -z "$DRY" ] && [ -n "$(find {q(BR_CACHE_DIR)}/ -maxdepth 1 -name '.had-files-{jobhash}-*' -empty -print -quit 2>/dev/null)" ]; then
+    for BM_D in $(seq 0 $((NDEST - 1))); do
+      ( use_dest "$BM_D"
+        for S in "${{KNOWN[@]}}"; do
+            [ -e "$(bm_had "$S")" ] && [ ! -s "$(bm_had "$S")" ] && bm_files_in "$S" && bm_since_maybe "$(since_file)" "$(bm_had_time "$S")" "$S"
+        done )
+    done
+fi
 for BM_D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$BM_D"; GONE=(); LINKAWAY=(); LINKSAY=()
@@ -4746,7 +4776,8 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     if [ "$REAL" = 1 ]; then
         GOP=(); GOS=(); for P in "${{PATHS[@]}}"; do
             if [ -f "$P" ] && bm_one_of "$P" "${{LINKS[@]#*::}}"; then LINKAWAY+=("$P"); LINKSAY+=("$P (a link leads to this file: name a folder instead)")
-            elif [ -d "$P" ] || [ -f "$P" ]; then GOP+=("$P")
+            elif [ -f "$P" ]; then LINKAWAY+=("$P"); LINKSAY+=("$P (a single file: root backs up folders here, so it was left out. Back to the plan's own paths, where it was backed up: Enter on the plan › 🔁)")
+            elif [ -d "$P" ]; then GOP+=("$P")
             else GONE+=("$P"); fi
         done
         for P in "${{INSIDE[@]}}"; do
@@ -4763,12 +4794,19 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         [ "$R" = "${{P#*::}}" ] || [ ! -e "${{P#*::}}" ] || {{ LINKAWAY+=("${{P%%::*}}"); LINKSAY+=("${{P%%::*}} (a link that leads to ${{R:-nothing}} now; ${{P#*::}} was backed up, where it led when the plan was saved. Changed it? Open the plan (✏️ Edit) and save it)"); }}
     done
     bm_dest_note "$RESTIC_REPOSITORY"
+    # (a folder that's away or empty now, and had files: noted before the snapshot is made without it, so a run cut off after that counts too)
+    if [ -z "$DRY" ] && [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
+        for S in "${{KNOWN[@]}}"; do [ ! -e "$(bm_had "$S")" ] || bm_files_in "$S" || bm_since_add "$(since_file)" "$(bm_had_time "$S")" "$S"; done
+    fi
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}
     while IFS= read -r P; do
         P="${{P#*not its files: }}"; LINKAWAY+=("${{P%% leads to *}}"); LINKSAY+=("$P (a link: only the link was saved, not the files. $LINKTIP)")
     done < <(grep "^    only the link itself is saved, not its files: /" "$DLOG")
+    while IFS= read -r P; do
+        P="${{P#*left out: }}"; LINKAWAY+=("$P"); LINKSAY+=("$P (a single file: it can't be shown at the plan's path, so it was left out. Map the folder it's in instead, or take that mapping out: ✏️ Edit)")
+    done < <(grep "^    a single file, left out: /" "$DLOG")
     SNAP=$(grep -oE "^snapshot [0-9a-f]+ saved" "$DLOG" | tail -n 1 | awk '{{print $2}}')
     ADDED=$(grep -E "^Added to the repository" "$DLOG" | tail -n 1 | sed 's/^Added to the repository: //')
     DONE="${{SNAP:+snapshot $SNAP}}${{ADDED:+, added $ADDED}}"
@@ -4802,19 +4840,19 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         SRC_EMPTY=1
         for S in "${{EMPTYCHK[@]}}"; do
             [ -d "$S" ] && [ ! -L "${{S%/}}" ] || {{ SRC_EMPTY=0; break; }}
-            [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
+            [ -n "$(find "${{S%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
         done
     fi
     # (skipped, or not there at the place its container path stands for: the snapshot is made without it, and the old ones hold
     # its last good copy)
     if [ "$REAL" != 1 ]; then for S in "${{KNOWN[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
-    AWAY=("${{GONE[@]}}" "${{LINKAWAY[@]}}"); MEANT=()
+    AWAY=("${{GONE[@]}}"); MEANT=()
     # (empty now, with files at an earlier run, while others still have theirs: a drive that isn't mounted looks just like that)
     HADNOTE=""
     if [ "$SRC_EMPTY" != 1 ]; then for S in "${{KNOWN[@]}}"; do
         [ -d "$S" ] && [ ! -L "${{S%/}}" ] || continue      # (a link by now: said above)
-        HN="{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$S" | md5sum | cut -c1-12)"
-        if [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then {{ : > "$HN" && touch -d "@$BM_T0" "$HN"; }} 2>/dev/null
+        HN=$(bm_had "$S")
+        if bm_files_in "$S"; then {{ echo "$BM_T0" > "$HN" && touch -d "@$BM_T0" "$HN"; }} 2>/dev/null
         elif [ -e "$HN" ]; then GONE+=("$S (empty now, it had files before)"); AWAY+=("$S"); HADNOTE="$HADNOTE $HN"
         else MEANT+=("$S"); fi      # (its note was taken away: meant to be empty)
     done; fi
@@ -4822,15 +4860,17 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     # that one is marked to be kept for 30 days — the newest ones are all without it, and this very clean-up would remove it)
     BM_CLOCK=0; bm_clock_steady "{BR_CACHE_DIR}/.clock-{jobhash}" || BM_CLOCK=$?
     BACK_HOLD=0; BM_RF=("${{FLAGS[@]}}"); BM_HOSTF=(--host "$HOST")
-    SINCE_F="{BR_CACHE_DIR}/.hold-since-{jobhash}-$(repo_show | md5sum | cut -c1-12)"; HELD_F="${{SINCE_F/hold-since/held}}"
+    SINCE_F=$(since_file); HELD_F="${{SINCE_F/hold-since/held}}"; AWAY_HOLD=0
     [ "$SRC_EMPTY" = 1 ] && AWAY+=("${{EMPTYCHK[@]}}")
+    # (the plan's own choice, in ⚙️ Advanced, is about folders that are away or empty. One that leads elsewhere, or a single file: always held)
+    [ $(( ${{#AWAY[@]}} + ${{#LINKAWAY[@]}} )) -gt 0 ] && AWAY_HOLD=1
     if [ ${{#KEEP[@]}} -eq 0 ] || [ -z "$FIRST_TAG" ]; then rm -f -- "$SINCE_F"      # (nothing is ever thinned)
-    elif [ ${{#AWAY[@]}} -gt 0 ]; then
-        for S in "${{AWAY[@]}}"; do
-            bm_since_add "$SINCE_F" "$(stat -c %Y -- "{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$S" | md5sum | cut -c1-12)" 2>/dev/null)" "$S"
-        done
-    elif [ -f "$SINCE_F" ]; then
-        BACKF=(); for S in "${{KNOWN[@]}}" "${{PATHS[@]}}"; do [[ " ${{MEANT[*]}} " == *" $S "* ]] || BACKF+=("$S"); done
+    else
+        for S in "${{AWAY[@]}}" "${{LINKAWAY[@]}}"; do bm_since_add "$SINCE_F" "$(bm_had_time "$S")" "$S"; done
+        [ ${{#LINKAWAY[@]}} -eq 0 ] && bm_away_over "$SINCE_F" "${{AWAY[@]}}" && AWAY_HOLD=0
+    fi
+    if [ $AWAY_HOLD = 0 ] && [ -f "$SINCE_F" ]; then
+        BACKF=(); for S in "${{KNOWN[@]}}" "${{PATHS[@]}}"; do bm_one_of "$S" "${{MEANT[@]}}" "${{AWAY[@]}}" || BACKF+=("$S"); done
         BLINES=$(bm_since_lines "$SINCE_F" "${{BACKF[@]}}")
         if [ -n "$BLINES" ]; then
             BM_BACK_ALL=""; [ "$REAL" = 1 ] || BM_BACK_ALL=1
@@ -4838,8 +4878,9 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         fi
         if [ $BACK_HOLD = 2 ]; then
             echo "      ⚠️ a folder that was away or empty is back, and the snapshot from before couldn't be looked at or marked to keep: old snapshots were NOT thinned, the next run tries again" | tee -a "$RES"; RES_RC=3
-        else
-            rm -f -- "$SINCE_F"
+        else      # (compared: forgotten, but not a folder that's still away)
+            BLINES=""; [ ${{#AWAY[@]}} -gt 0 ] && BLINES=$(bm_since_lines "$SINCE_F" "${{AWAY[@]}}")
+            if [ -n "$BLINES" ]; then printf '%s\n' "$BLINES" > "$SINCE_F"; else rm -f -- "$SINCE_F"; fi
         fi
         if [ $BACK_HOLD = 1 ]; then
             : > "$HELD_F"
@@ -4854,12 +4895,17 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     if [ ${{#LINKSAY[@]}} -gt 0 ]; then
         {{ printf '      🔗 %s\\n' "${{LINKSAY[@]}}"; echo "      Old snapshots were NOT thinned: they may hold files that aren't backed up now"; }} | tee -a "$RES"; RES_RC=3
     fi
+    THIN="Old snapshots were NOT thinned: they hold its last good copy"
+    [ $AWAY_HOLD = 1 ] || THIN="Old snapshots are cleaned up all the same (this plan's own choice, in ⚙️ Advanced), so after a while none holds its files"
     if [ ${{#GONE[@]}} -gt 0 ]; then
-        echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. Old snapshots were NOT thinned: they hold its last good copy${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
-    elif [ ${{#LINKSAY[@]}} -gt 0 ]; then
-        echo "Retention: not this run (see above)."
+        echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. $THIN${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
+    elif [ "$SRC_EMPTY" = 1 ] && [ $AWAY_HOLD = 0 ]; then
+        echo "      ⚠️ its folders hold no files (deleted by mistake?). $THIN" >> "$RES"; RES_RC=3
     elif [ "$SRC_EMPTY" = 1 ]; then
         echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
+    fi
+    if [ $AWAY_HOLD = 1 ]; then
+        echo "Retention: not this run (see above)."
     elif [ "$BACK_HOLD" != 0 ]; then
         echo "Retention: not this run (see above)."
     elif [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
@@ -10400,6 +10446,23 @@ def clock_steady(note: Path | None = None) -> bool:
     return steady
 
 
+def write_flushed(path: Path, text: str) -> None:
+    """A small file, on the disk when this returns: what's noted about it elsewhere counts on it."""
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        flush_fd(fh.fileno())
+
+
+def flush_folder(folder: Path) -> None:
+    """The names in a folder, to its disk."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flush_fd(fd)
+    finally:
+        os.close(fd)
+
+
 # A sync that was cut off. A note says when a run began to write; it goes when the run's files are on the disk. One
 # that's still there after a restart: files changed on the copy since then are compared by what's IN them, once, and put
 # right from the good side (rclone and rsync compare size and date, and both are right on a file of zeros).
@@ -11639,7 +11702,7 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
     touch "$TSTAMP" 2>/dev/null; give_back "$TSTAMP"
     for SIDE in "${SIDES[@]}"; do
         [[ "$SIDE" == /* && -d "$SIDE" ]] || continue
-        NAMES=$(timeout -k 5 60 find "$SIDE" -xdev \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
+        NAMES=$(timeout -k 5 60 find "${SIDE%/}/" -xdev \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f \( -name '*.tmp' \
             -o -name '*.part' -o -name '*.partial' -o -name '*~' -o -name '~$*' -o -name '.~lock.*#' -o -name '.*.sw[po]' \
             -o -name '.#*' -o -name '*.crdownload' -o -name '.goutputstream-*' \) -print 2>/dev/null | head -n 200)
         N=$(printf '%s' "$NAMES" | grep -c . 2>/dev/null)
@@ -15915,7 +15978,17 @@ ADV_CHOICES: dict[str, tuple[str, str, list[tuple[str, object]]]] = {
                   "The backup from before they disappeared is set aside, so cleaning up can't remove it.",
                   [("keep it 30 days — recommended", 30), ("keep it until I release it (Enter on the job)", 0),
                    ("only skip the cleaning up of that one run", -1)]),
+    "away_days": ("When one of its folders is away or suddenly empty",
+                  "A drive that isn't plugged in, a share that's off, files deleted by mistake. The newest backups don't hold that folder then, so "
+                  "cleaning up as usual removes, one by one, the old ones that do.",
+                  [("clean nothing up until it's back, or taken out of the job — recommended (uses more space meanwhile)", 0),
+                   ("clean up again after 7 days (the last good copy of that folder can be lost)", 7),
+                   ("clean up again after 30 days (the last good copy of that folder can be lost)", 30),
+                   ("clean up again after 90 days (the last good copy of that folder can be lost)", 90),
+                   ("keep cleaning up (the last good copy of that folder can be lost)", -1)]),
 }
+# (two jobs become one: the more careful choice of the two. The most careful first)
+ADV_CAREFUL = {"hold_days": [0, 30, -1], "away_days": [0, 90, 30, 7, -1]}
 ADV_SYNC = ("max_delete_pct", "change_mode", "remind_days", "keep_low", "slow_minutes")
 
 
@@ -15931,7 +16004,7 @@ def adv_value(job: dict, key: str, state: dict | None = None):
 def adv_keys(job: dict, kind: str) -> list[str]:
     """Which of them mean something for this job."""
     if kind != "sync":
-        return ["hold_days"] if kind == "restic" else []
+        return ["hold_days", "away_days"] if kind == "restic" else ["away_days"]
     mode = job.get("mode", "oneway")
     return [k for k in ADV_SYNC if (mode == "oneway" or k not in ("max_delete_pct", "change_mode"))
             and (mode != "copy" or k != "remind_days") and (job.get("tool") != "rsync" or k != "slow_minutes")]
@@ -15980,7 +16053,15 @@ def adv_summary(job: dict, kind: str, state: dict) -> str:
         own.append("hard links and ACLs kept")
     return "Your own choice: " + "; ".join(own) if own else \
         ("All as recommended: when it stops and asks, reminders, kept copies on a full disk…" if kind == "sync" else
-         "As recommended: what happens when many files are suddenly gone")
+         "As recommended: what happens when a folder is away or empty" + (", or many files are suddenly gone" if kind == "restic" else ""))
+
+
+def careful_merge(a: dict, b: dict, kind: str) -> list[str]:
+    """Job b is folded into a: a gets the more careful of their two choices, where they differ. Returns which ones changed or differ."""
+    differ = [k for k in adv_keys(a, kind) if adv_value(a, k) != adv_value(b, k)]
+    for k in differ:
+        a[k] = min((adv_value(a, k), adv_value(b, k)), key=ADV_CAREFUL[k].index)
+    return differ
 
 
 def syncs_waiting(state: dict) -> list[str]:
@@ -16286,6 +16367,19 @@ def _is_under(path: str, root: str) -> bool:
     return root != "/" and (path == root or path.startswith(root + "/"))
 
 
+def drive_looks_away(folder: str) -> bool:
+    """Is this the empty folder a disk that isn't plugged in leaves behind? Only in the usual places for disks, or on a line of
+    /etc/fstab. What counts is the nearest mount point above it: an empty folder ON a mounted drive is just a new folder."""
+    path = os.path.abspath(os.path.expanduser(folder))
+    top = path
+    while not os.path.ismount(top):
+        top = os.path.dirname(top)
+    if any(_is_under(path, mp) and not _is_under(top, mp) for mp in fstab_mount_points()):
+        return True
+    return bool(re.match(r"^/(mnt|media|run/media)/", path + "/")) and \
+        top in ("/", "/mnt", "/media", "/run", "/run/media") and _empty_dir(path)
+
+
 def unmounted_drive_problem(location: str, mounts: list[dict] | None = None,
                             pin: dict | None = None) -> str | None:
     """Why this local folder looks like it's sitting where a drive or mount should be, or None."""
@@ -16353,8 +16447,8 @@ def write_marker(location: str, info: dict) -> tuple[bool, str]:
         return True, ""
     try:
         f = Path(_marker_file(location))
-        f.write_text(text)  # never creates the folder itself, nor another file beside it (your folder: a sync may be looking)
-        fsync_folder(f, f.parent)
+        write_flushed(f, text)  # never creates the folder itself, nor another file beside it (your folder: a sync may be looking)
+        fsync_folder(f.parent)
         return True, ""
     except OSError as e:
         return False, e.strerror or str(e)
@@ -16861,6 +16955,8 @@ location=$P"
                     return 0
                 fi
             fi
+            # (on its disk before it's recorded: after a power cut the record was there and the marker empty - "replaced", for ever)
+            if declare -F bm_flush_one >/dev/null && ! bm_flush_one "$D"; then return 0; fi
         fi
     fi
     local REC
@@ -16945,23 +17041,47 @@ def crumb_write(folder: str, cid: str, role: str, jobs: list[str]) -> bool:
             "created": old.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S"),
             "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "about": "backupmanager breadcrumb: identifies this folder for its backup jobs, so a missing or "
-                     "moved one is noticed and found again. Safe to keep; delete it and the next save rewrites it."}
+                     "moved one is noticed and found again. Keep it: without it the jobs stop until 🩺 Setup Doctor › 🧭 puts it back."}
     tmp = p / (CRUMB_NAME + ".tmp")
     try:
         try:
-            tmp.write_text(json.dumps(data, indent=2) + "\n")
-            fsync_folder(tmp)
+            write_flushed(tmp, json.dumps(data, indent=2) + "\n")
             os.replace(tmp, p / CRUMB_NAME)
-            fsync_folder(p)
+            flush_folder(p)      # (first this, then the note that it's there: after a power cut the note was there and it wasn't)
         except OSError:     # (a full disk: no half note left in your folder)
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
             raise
         CRUMB_STATE_DIR.mkdir(parents=True, exist_ok=True)
-        (CRUMB_STATE_DIR / f"{cid}.seen").touch()
+        seen, disk = CRUMB_STATE_DIR / f"{cid}.seen", crumb_disk(str(p))
+        if not seen.exists() or (disk and seen.read_text(errors="replace").strip() != disk):
+            seen.write_text(disk + "\n" if disk else "")
         return True
     except OSError:
         return False
+
+
+def crumb_disk(folder: str) -> str:
+    """Which file system a folder is on, as the scripts write it down beside "a breadcrumb is there" ("" = can't be told)."""
+    rc, out = _run_quiet(["bash", "-c", CRUMB_DISK_BASH + 'bm_disk_of "$1"', "disk", folder], timeout=15)
+    return out.strip() if rc == 0 else ""
+
+
+def crumb_cut_off(folder: str, cid: str) -> bool:
+    """The breadcrumb that was here is empty or gone, and this is still the same place for certain (a power cut took it): the
+    scripts' own check (bm_crumb_cut). For a folder that can't be told, False."""
+    rc, _o = _run_quiet(["bash", "-c", crumb_fn_bash("") + 'bm_crumb_cut "$1" "$2"', "cut", folder, cid], timeout=30)
+    return rc == 0
+
+
+def folder_holds(path: str) -> str:
+    """In a few words: which disk a folder is on, and what's in it."""
+    mp, src = local_mount_info(path)
+    try:
+        names = sorted(os.listdir(path))
+    except OSError as e:
+        return f"it can't be looked into ({e.strerror or e})"
+    return f"on {src or 'a disk'} (mounted at {mp}), " + ("empty" if not names else ", ".join(names[:5]) + (" …" if len(names) > 5 else ""))
 
 
 def crumb_places(kind: str, job: dict) -> list[tuple[str, str]]:
@@ -16993,7 +17113,13 @@ def ensure_job_crumbs(kind: str, job: dict) -> dict:
             (uuid.uuid5(uuid.NAMESPACE_URL, "bm-crumb:" + os.path.realpath(path)).hex if role == "destination"
              else uuid.uuid4().hex)
         try:
-            if os.path.isdir(path) and (role == "destination" or any(os.scandir(path))):
+            # (a destination that had one, and hasn't now: an unplugged drive leaves its bare folder behind, and a breadcrumb put there let
+            # the next backups go onto this computer's own disk. The Doctor's 🧭 takes it when it's meant so)
+            if role == "destination" and not on_disk and (CRUMB_STATE_DIR / f"{cid}.seen").exists():
+                fits = crumb_cut_off(path, cid)
+            else:
+                fits = role == "destination" or any(os.scandir(path))
+            if os.path.isdir(path) and fits:
                 crumb_write(path, cid, role, [name])
         except OSError:
             pass
@@ -17018,13 +17144,18 @@ def crumb_accept(state: dict, path: str) -> list[tuple[str, dict, list]]:
     return out
 
 
+def crumb_fn_bash(job: str) -> str:
+    return CRUMB_BASH.replace("@@STATE@@", _bash_dq(str(CRUMB_STATE_DIR))).replace("@@JOB@@", _bash_dq(job)).replace(
+        "@@MADE@@", _bash_dq(str(backup_logs_dir("tar"))))
+
+
 def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS") -> str:
     """Bash: crumb_guard / crumb_write and the ids of this job's sources (CRUMB_SRC_IDS) and destinations."""
     ids = ensure_job_crumbs(kind, job)
     srcs = [os.path.expanduser(s) for s in job_sources(job)]
     dsts = [os.path.expanduser(r["repo"]) if _is_local(r["repo"]) and kind != "kopia" else "" for r in restic_repos(job)]
     q = shlex.quote
-    return (DEST_THERE_BASH + CRUMB_BASH.replace("@@STATE@@", _bash_dq(str(CRUMB_STATE_DIR))).replace("@@JOB@@", _bash_dq(f"{kind}:{job.get('name')}")) +
+    return (DEST_THERE_BASH + crumb_fn_bash(f"{kind}:{job.get('name')}") +
             "CRUMB_SRC_IDS=(" + " ".join(q(ids.get(s, "")) for s in srcs) + ")\n"
             "CRUMB_DST_PATHS=(" + " ".join(q(d) for d in dsts) + ")\n"
             "CRUMB_DST_IDS=(" + " ".join(q(ids.get(d, "")) for d in dsts) + ")\n")
@@ -17068,8 +17199,20 @@ bm_dest_there() {   # bm_dest_there [COMMAND…] — is it still that place? Ask
 """
 
 
-CRUMB_BASH = r"""# --- breadcrumbs (generated by backupmanager): is this the right folder / drive? ---
+CRUMB_DISK_BASH = r"""
+bm_disk_of() {   # FOLDER → which file system it's on, the same after a restart ("" = can't be told: a network share, some USB adapters)
+    local U R F
+    read -r F < <(findmnt -n -o FSTYPE -T "$1" 2>/dev/null | tail -n 1)
+    read -r U < <(findmnt -n -o UUID -T "$1" 2>/dev/null | tail -n 1)
+    if [[ "$F" == zfs ]]; then U=$(stat -f -c %i -- "$1" 2>/dev/null); R=/
+    else read -r R < <(findmnt -n -o FSROOT -T "$1" 2>/dev/null | tail -n 1); fi      # (Btrfs: the subvolume too, they share one id)
+    [[ -n "$U" && -n "$R" ]] && printf '%s\n' "$F $U $R"
+    return 0
+}
+"""
+CRUMB_BASH = CRUMB_DISK_BASH + r"""# --- breadcrumbs (generated by backupmanager): is this the right folder / drive? ---
 CRUMB_NAME=".backupmanager-crumb.json"
+CRUMB_MADE="@@MADE@@"     # (where tar jobs list the archives they made)
 CRUMB_STATE="@@STATE@@"
 CRUMB_INFO=""
 crumb_write() {   # crumb_write ROLE PATH ID  (under another name first: on a full disk no empty note stays behind; *.tmp: syncs leave it out)
@@ -17077,23 +17220,48 @@ crumb_write() {   # crumb_write ROLE PATH ID  (under another name first: on a fu
     P=${P//\\/\\\\}; P=${P//\"/\\\"}; P=${P//$'\n'/\\n}; P=${P//$'\t'/\\t}
     J=${J//\\/\\\\}; J=${J//\"/\\\"}
     if ! { printf '{\n  "backupmanager_crumb": 1,\n  "id": "%s",\n  "role": "%s",\n  "path": "%s",\n  "host": "%s",\n  "jobs": ["%s"],\n  "created": "%s"\n}\n' \
-        "$3" "$1" "$P" "$(uname -n)" "$J" "$(date +%Y-%m-%dT%H:%M:%S)" > "$T" && [[ -s "$T" ]] && mv -f -- "$T" "$2/$CRUMB_NAME"; } 2>/dev/null; then
+        "$3" "$1" "$P" "$(uname -n)" "$J" "$(date +%Y-%m-%dT%H:%M:%S)" > "$T" && [[ -s "$T" ]] && bm_crumb_place "$T" "$2/$CRUMB_NAME"; } 2>/dev/null; then
         rm -f -- "$T" 2>/dev/null
         return 1
     fi
-    mkdir -p "$CRUMB_STATE" && : > "$CRUMB_STATE/$3.seen"
+    bm_crumb_seen "$2" "$3"
+}
+# (on the drive first, then the note that it's there: a power cut left the note without the breadcrumb, and the job never ran again)
+bm_crumb_place() { if declare -F bm_place >/dev/null; then bm_place "$1" "$2"; else mv -f -- "$1" "$2"; fi; }
+bm_crumb_seen() {   # PATH ID: "this breadcrumb is there", and on which file system
+    local D F="$CRUMB_STATE/$2.seen"; D=$(bm_disk_of "$1")
+    [[ -e "$F" ]] && [[ -z "$D" || "$(head -n 1 -- "$F" 2>/dev/null)" == "$D" ]] && return 0
+    mkdir -p "$CRUMB_STATE" && { [[ -n "$D" ]] && printf '%s\n' "$D"; :; } > "$F"
+}
+bm_crumb_blank() { [[ -r "$1" && -z "$(tr -d '\0' < "$1" 2>/dev/null | head -c 1)" ]]; }     # (nothing in it, or only zeros: a full disk or a power cut)
+bm_crumb_cut() {   # PATH ID → true: its breadcrumb is empty or gone, and this is the same place for certain: the file system it was written on, and
+    # either the empty breadcrumb itself or this job's kind of backups in it. Anything less may be another drive, or the bare folder of one that's away
+    local P="${1%/}" WAS L N
+    WAS=$(head -n 1 -- "$CRUMB_STATE/$2.seen" 2>/dev/null)
+    [[ -n "$WAS" && -d "$P" && "$(bm_disk_of "$P")" == "$WAS" ]] || return 1
+    if [[ -e "$P/$CRUMB_NAME" ]]; then [[ -f "$P/$CRUMB_NAME" ]] && bm_crumb_blank "$P/$CRUMB_NAME"; return; fi
+    [[ -s "$P/config" && -d "$P/data" ]] && return 0      # (restic, Borg)
+    for L in "$CRUMB_MADE"/.*.made."$(printf '%s' "$P" | md5sum | cut -c1-12)" "$CRUMB_MADE"/.*.made."$(printf '%s' "$P/" | md5sum | cut -c1-12)"; do
+        N=$(tail -n 1 -- "$L" 2>/dev/null); [[ -n "$N" && -s "$P/$N" ]] && return 0      # (tar: the newest one made there)
+    done
+    return 1
 }
 crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (CRUMB_INFO says why)
     local ROLE="$1" P="${2%/}" ID="$3"
     CRUMB_INFO=""
     [[ -n "$ID" && -n "$P" ]] || return 0
-    if [[ -s "$P/$CRUMB_NAME" ]]; then   # (an empty one says nothing: a full disk left it)
-        grep -q "\"id\": *\"$ID\"" "$P/$CRUMB_NAME" && return 0
+    if [[ -s "$P/$CRUMB_NAME" ]] && ! bm_crumb_blank "$P/$CRUMB_NAME"; then   # (an empty one says nothing: a full disk left it)
+        grep -q "\"id\": *\"$ID\"" "$P/$CRUMB_NAME" && { bm_crumb_seen "$P" "$ID"; return 0; }
         CRUMB_INFO="a different folder or drive is at $P (its breadcrumb belongs to something else) - wrong drive plugged in? (A new one on purpose: Setup Doctor › 🧭)"
         return 1
     fi
+    if [[ -e "$CRUMB_STATE/$ID.seen" ]] && bm_crumb_cut "$P" "$ID"; then
+        crumb_write "$ROLE" "$P" "$ID"
+        declare -F log_line >/dev/null && log_line "NOTE: the breadcrumb at $P was empty or gone (a power cut?) - it's the same disk and folder, so it was written again"
+        return 0
+    fi
     if [[ -e "$CRUMB_STATE/$ID.seen" ]]; then
-        CRUMB_INFO="the breadcrumb at $P is gone - drive not plugged in / not mounted, or the folder was replaced or moved (Setup Doctor › 🧭 can find it)"
+        CRUMB_INFO="the breadcrumb at $P is gone - drive not plugged in / not mounted, or the folder was replaced or moved (Setup Doctor › 🧭 finds it, or takes this one if it's right)"
         return 1
     fi
     if [[ "$ROLE" == source ]]; then
@@ -17393,12 +17561,20 @@ bm_src_empty() {   # bm_src_empty FOLDER → true when it holds nothing but its 
 }
 bm_src_hash() { printf '%s' "$1" | md5sum | cut -c1-12; }
 bm_src_note() { echo "$LOG_DIR/.$SRC_JOB.had-files.$(bm_src_hash "$1")"; }   # it had files at an earlier run (its date: the last one)
+bm_src_had() {   # FOLDER has files now: noted. A note of an older version (2026.12.16.1: empty) says nothing about runs that skipped the
+    # folder since: each destination is asked once, after this run's backup, whether there were any (bm_before, "maybe")
+    local N R; N=$(bm_src_note "$1")
+    if [[ -e "$N" && ! -s "$N" ]]; then
+        for R in "${REPOS[@]}" "${DESTS[@]}"; do bm_since_maybe "$(bm_since_file "$R")" "$(stat -c %Y -- "$N")" "$1"; done
+    fi
+    echo "$BM_T0" > "$N"; touch -d "@$BM_T0" "$N"
+}
 bm_src_meant() { echo "$LOG_DIR/.$SRC_JOB.meant-empty.$(bm_src_hash "$1")"; }   # you said it's meant to be empty
 bm_since_file() { echo "$LOG_DIR/.$SRC_JOB.hold-since.$(bm_src_hash "$1")"; }   # (per destination: see bm_since_add)
 bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the folders to back up now; SRC_SKIPPED: the others
     local ENGINE="$1" k S WHY BACK="" SAY="" OLD="" OUT=""
     local -a GO=() IDS=() WHYS=() EMPTY=() BAD=() NOW=()
-    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
+    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_EMPTIED=(); SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
     for k in "${!SOURCE_DIRS[@]}"; do
         S="${SOURCE_DIRS[$k]}"; WHY=""
         if [[ ! -d "$S" ]]; then WHY="Source directory $S does not exist - is its drive or share away?"
@@ -17409,7 +17585,7 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
         fi
         if [[ -n "$WHY" ]]; then BAD+=("$S"); WHYS+=("$WHY"); continue; fi
         if bm_src_empty "$S"; then EMPTY+=("$k")
-        else : > "$(bm_src_note "$S")"; touch -d "@$BM_T0" "$(bm_src_note "$S")"; rm -f -- "$(bm_src_meant "$S")"; fi
+        else bm_src_had "$S"; rm -f -- "$(bm_src_meant "$S")"; fi
         GO+=("$k")
     done
     if (( ${#GO[@]} == 0 )); then
@@ -17422,7 +17598,9 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
     if (( ${#EMPTY[@]} == ${#GO[@]} )); then
         # (every one is empty — deleted by mistake, or by ransomware: the backup is still made, but old ones are NOT thinned:
         # keeping only the last few would push out every good copy — unless you said each is meant to be empty)
-        for k in "${EMPTY[@]}"; do [[ -e "$(bm_src_meant "${SOURCE_DIRS[$k]}")" ]] || SRC_EMPTY=1; done
+        for k in "${EMPTY[@]}"; do
+            [[ -e "$(bm_src_meant "${SOURCE_DIRS[$k]}")" ]] || { SRC_EMPTY=1; SRC_EMPTIED+=("${SOURCE_DIRS[$k]}"); }
+        done
     else
         for k in "${EMPTY[@]}"; do
             S="${SOURCE_DIRS[$k]}"
@@ -17435,11 +17613,10 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
         [[ "$OUT" == *" $k "* ]] || { NOW+=("${SOURCE_DIRS[$k]}"); IDS+=("${CRUMB_SRC_IDS[$k]:-}"); }
     done
     SOURCE_DIRS=("${NOW[@]}"); CRUMB_SRC_IDS=("${IDS[@]}"); SRC_SKIPPED=("${BAD[@]}")
+    bm_away_set
     # (Prune Now, and 📂 Skipped folders in the app, look at this)
     rm -f -- "$LOG_DIR/.$SRC_JOB.emptied"
-    if (( SRC_EMPTY )); then
-        for S in "${SOURCE_DIRS[@]}"; do [[ -e "$(bm_src_meant "$S")" ]] || printf '%s\n' "$S"; done > "$LOG_DIR/.$SRC_JOB.emptied"
-    fi
+    (( SRC_EMPTY )) && printf '%s\n' "${SRC_EMPTIED[@]}" > "$LOG_DIR/.$SRC_JOB.emptied"
     for WHY in "${WHYS[@]}"; do log_line "SKIPPED this folder: $WHY"; done
     [[ -f "$SRC_STATE" ]] && OLD=$(cat -- "$SRC_STATE")
     SRC_SAME=0; [[ "$OLD" == "$(printf '%s\n' "${BAD[@]}")" ]] && SRC_SAME=1     # (the same folders as last time: the two backups compare)
@@ -17458,7 +17635,7 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
             printf '%s\n' "${BAD[@]}" > "$SRC_STATE.new" && touch -r "$SRC_STATE" "$SRC_STATE.new" && mv -f "$SRC_STATE.new" "$SRC_STATE"
         fi
         BM_GOT=""
-        [[ -n "$SAY" ]] && notify_discord "📂 $ENGINE: ${#BAD[@]} folder(s) skipped" 15105570 "$(printf '%s\n' "${WHYS[@]}")"$'\n\n'"The other ${#NOW[@]} folder(s) of this job are backed up as usual. Until it's back, no old backup is removed, so its last good copies stay (that uses more space). Not coming back, or meant to be empty? Enter on the job › 📂 Skipped folders."
+        [[ -n "$SAY" ]] && notify_discord "📂 $ENGINE: ${#BAD[@]} folder(s) skipped" 15105570 "$(printf '%s\n' "${WHYS[@]}")"$'\n\n'"The other ${#NOW[@]} folder(s) of this job are backed up as usual. $(bm_away_rule) Not coming back, or meant to be empty? Enter on the job › 📂 Skipped folders."
         # (nobody got it: said again at the next run, not in a week)
         [[ -n "$SAY" && "$BM_GOT" == 0 ]] && touch -d '8 days ago' "$SRC_STATE" 2>/dev/null
     else
@@ -17470,24 +17647,59 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
     fi
     return 0
 }
+bm_away_set() {   # SRC_AWAY: the folders that are away or empty now; SRC_HERE: the job's others
+    local S A
+    SRC_AWAY=("${SRC_SKIPPED[@]}" "${SRC_EMPTIED[@]}"); SRC_HERE=()
+    for S in "${SOURCE_DIRS[@]}"; do
+        for A in "${SRC_AWAY[@]}"; do [[ "$S" == "$A" ]] && continue 2; done
+        SRC_HERE+=("$S")
+    done
+}
+bm_away_rule() {   # what happens to old backups meanwhile (⚙️ Advanced of the job)
+    if (( ${AWAY_DAYS:-0} < 0 )); then echo "Old backups are cleaned up all the same (this job's own choice), so after a while none holds its files any more."
+    elif (( ${AWAY_DAYS:-0} > 0 )); then echo "For $AWAY_DAYS days no old backup is removed, so its last good copies stay; then they're cleaned up again (this job's own choice), and after a while none holds its files any more."
+    else echo "Until it's back, no old backup is removed, so its last good copies stay (that uses more space)."; fi
+}
 bm_prune_refused() {   # JOB → true (and said) while a folder of the job is skipped, or all were empty: the last good copies are in the old ones
-    SRC_JOB="$1"
-    if [[ -s "$LOG_DIR/.$1.emptied" ]]; then
-        log_line "NOT thinned: at the last run $(paste -sd ',' "$LOG_DIR/.$1.emptied") held no files - the old backups hold the last good copies. Files back in place? Run a backup first. Meant to be empty? Enter on the job › 📂 Skipped folders, and say so there."
-        return 0
+    # (a job that cleans up again after so many days: looked at for each destination, in bm_since_refused)
+    SRC_JOB="$1"; SRC_SKIPPED=(); SRC_EMPTIED=()
+    [[ -s "$LOG_DIR/.$1.emptied" ]] && mapfile -t SRC_EMPTIED < "$LOG_DIR/.$1.emptied"
+    [[ -s "$LOG_DIR/.$1.skipped-folders" ]] && mapfile -t SRC_SKIPPED < "$LOG_DIR/.$1.skipped-folders"
+    bm_away_set
+    (( ${#SRC_AWAY[@]} && ${AWAY_DAYS:-0} == 0 )) || return 1
+    if (( ${#SRC_EMPTIED[@]} )); then
+        log_line "NOT thinned: at the last run $(bm_list "${SRC_EMPTIED[@]}") held no files - the old backups hold the last good copies. Files back in place? Run a backup first. Meant to be empty? Enter on the job › 📂 Skipped folders, and say so there."
+    else
+        log_line "NOT thinned: this job skips $(bm_list "${SRC_SKIPPED[@]}") for now - the old backups hold its last good copies. Enter on the job › 📂 Skipped folders to decide."
     fi
-    [[ -s "$LOG_DIR/.$1.skipped-folders" ]] || return 1
-    log_line "NOT thinned: this job skips $(paste -sd ',' "$LOG_DIR/.$1.skipped-folders") for now - the old backups hold its last good copies. Enter on the job › 📂 Skipped folders to decide."
     return 0
 }
+bm_list() { local IFS=,; echo "$*"; }
 bm_since_skips() {   # bm_since_skips DESTINATION [all-only]: a folder is skipped, or all are empty → since when, for that destination
-    local S; local -a W=()
-    [[ "${2:-}" == all-only ]] || W=("${SRC_SKIPPED[@]}")
-    [[ "$SRC_EMPTY" == 1 ]] && W+=("${SOURCE_DIRS[@]}")
-    for S in "${W[@]}"; do [[ -e "$(bm_src_meant "$S")" ]] || bm_since_add "$(bm_since_file "$1")" "$(stat -c %Y -- "$(bm_src_note "$S")" 2>/dev/null)" "$S"; done
+    local S; local -a W=("${SRC_AWAY[@]}")
+    [[ "${2:-}" == all-only ]] && W=("${SRC_EMPTIED[@]}")
+    for S in "${W[@]}"; do bm_since_add "$(bm_since_file "$1")" "$(stat -c %Y -- "$(bm_src_note "$S")" 2>/dev/null)" "$S"; done
 }
-bm_since_refused() {   # DESTINATION → true (and said): a skipped or emptied folder is back, and no run looked yet what's missing from it
-    [[ -n "$(bm_since_lines "$(bm_since_file "$1")" "${SOURCE_DIRS[@]}")" ]] || return 1
+bm_away_hold() {   # bm_away_hold DESTINATION [all-only] → true: a folder is away or empty, so nothing old is removed there (said by the caller)
+    local -a W=("${SRC_AWAY[@]}")
+    [[ "${2:-}" == all-only ]] && W=("${SRC_EMPTIED[@]}")
+    (( ${#W[@]} )) || return 1
+    bm_away_over "$(bm_since_file "$1")" "${W[@]}" || return 0
+    log_line "Old backups in $(bm_hide_login "$1") are cleaned up although $(bm_list "${W[@]}") is away or empty (this job's own choice, in ⚙️ Advanced)"
+    return 1
+}
+bm_since_back() { bm_since_lines "$(bm_since_file "$1")" "${SRC_HERE[@]}"; }   # DESTINATION → the folders that are back, not compared yet
+bm_since_done() {   # DESTINATION: those are compared: forgotten — but not a folder that's still away
+    local F L=""; F=$(bm_since_file "$1"); [[ -f "$F" ]] || return 0
+    (( ${#SRC_AWAY[@]} )) && L=$(bm_since_lines "$F" "${SRC_AWAY[@]}")
+    if [[ -n "$L" ]]; then printf '%s\n' "$L" > "$F"; else rm -f -- "$F"; fi
+}
+bm_since_refused() {   # DESTINATION → true (and said): a folder is still away, or one is back and no run looked yet what's missing from it
+    if (( ${#SRC_AWAY[@]} )) && ! bm_away_over "$(bm_since_file "$1")" "${SRC_AWAY[@]}"; then
+        log_line "NOT thinned: $(bm_list "${SRC_AWAY[@]}") is away or empty, and its $AWAY_DAYS days aren't over for $(bm_hide_login "$1")"
+        return 0
+    fi
+    [[ -n "$(bm_since_back "$1")" ]] || return 1
     log_line "NOT thinned: a folder of this job was away or empty, and no backup to $(bm_hide_login "$1") has compared it with the one from before yet. Run a backup first."
     return 0
 }
@@ -17502,10 +17714,10 @@ bm_kept_ids() {   # DESTINATION → the backups still kept that way (the note go
 }
 bm_back_engine() {   # DESTINATION tar|… → true: nothing is thinned now. After a skip or "all empty" ended: is anything missing
     # that the backup from before holds? Then that one is kept. (The engine gives back_times and back_same)
-    local SF KF L T S F ID NEW LIST KEPT UNTIL
+    local KF L T S F ID NEW LIST KEPT UNTIL
     local -a LN=() GOT=()
-    SF=$(bm_since_file "$1"); KF=$(bm_kept_file "$1")
-    mapfile -t LN < <(bm_since_lines "$SF" "${SOURCE_DIRS[@]}")
+    KF=$(bm_kept_file "$1")
+    mapfile -t LN < <(bm_since_back "$1")
     for L in "${LN[@]}"; do
         IFS=$'\t' read -r T S F <<<"$L"
         LIST=$(back_times "$F" </dev/null)
@@ -17529,10 +17741,7 @@ bm_back_engine() {   # DESTINATION tar|… → true: nothing is thinned now. Aft
         log_line "WARNING: a folder that was away or empty is back, but $([[ "$2" == tar ]] && echo "it may miss files" || echo "files are missing") from it - the backup from before (${GOT[*]}) is kept for 30 days"
         NOTES+=$'\n'"⚠️ $1: a folder that was away or empty is back. $([[ "$2" == tar ]] && echo "In case files are missing from it, the" || echo "Files that were in it before are missing now, so the") backup from before (${GOT[*]}) is kept for 30 days$([[ "$2" == tar ]] || echo ", and no old one is removed until then"). Get files back: ♻️ Get a File Back. All as it should be? Enter on the job › 🔓 Release."
     fi
-    if [[ -f "$SF" ]]; then      # (compared: forgotten — but for a folder that's still skipped)
-        (( ${#SRC_SKIPPED[@]} )) && L=$(bm_since_lines "$SF" "${SRC_SKIPPED[@]}") || L=""
-        if [[ -n "$L" ]]; then printf '%s\n' "$L" > "$SF"; else rm -f -- "$SF"; fi
-    fi
+    bm_since_done "$1"
     KEPT=$(bm_kept_ids "$1")
     [[ "$2" != tar && -n "$KEPT" ]] || return 1
     log_line "Old backups are kept, not thinned: $(paste -sd ' ' <<<"$KEPT") is from before files went missing (until 30 days after that, or until you release it: Enter on the job › 🔓 Release)"
@@ -17580,11 +17789,23 @@ def keep_old_password(p: Path, new: str) -> None:
                      "before still need it)")
 
 
+# What a job's script notes beside its logs, as .JOB.<this>: one list for a rename (they go along), a new job (it never inherits a removed
+# one's), a merge and a split (held_hand_over). By destination or by folder: the start of its md5.
+JOB_NOTES_BY_DEST = ("hold-since", "back-held", "compared")
+JOB_NOTE_RE = re.compile(r"(files|copied|pruned|skips|skipped-folders|emptied|held|holds|"
+                         r"(copied|pruned|kopia-ignores|opened|had-files|meant-empty|" + "|".join(JOB_NOTES_BY_DEST) + r")\.[0-9a-f]{12})")
+
+
+def job_notes(logs: Path, name: str) -> list[Path]:
+    """That job's own notes ("web" never gets "web.x"'s)."""
+    have = list(Path(logs).glob(f".{glob_escape(name)}.*")) if Path(logs).is_dir() else []
+    return [p for p in have if JOB_NOTE_RE.fullmatch(p.name[len(name) + 2:])]
+
+
 def forget_job_notes(logs: Path, name: str) -> None:
     """A NEW job never inherits what a removed one of that name remembered: "this repository opened before" refused it at every run."""
-    for pat in ("opened.*", "had-files.*", "meant-empty.*", "hold-since.*", "back-held.*", "held", "holds", "pruned.*", "skipped-folders", "emptied",
-                "files", "copied*"):
-        for f in Path(logs).glob(f".{glob_escape(name)}.{pat}") if Path(logs).is_dir() else []:
+    for f in job_notes(logs, name):
+        if not f.name[len(name) + 2:].startswith("kopia-ignores"):      # (they say which rules in a Kopia repository are ours)
             with contextlib.suppress(OSError):
                 f.unlink()
 
@@ -17739,6 +17960,52 @@ def restic_repos(job: dict) -> list[dict]:
 # Network and cloud mounts inside the folders being backed up are left out at run time: an rclone / sshfs / NFS /
 # SMB mount under ~/ would otherwise make every backup download (and store) that whole remote drive. Local disks
 # mounted there are kept. A folder that IS such a mount (you chose to back it up) is backed up as asked.
+# One rule for a folder that's away or empty, for restic, Borg, Kopia, tar, Backrest plans and Proxmox Backup jobs (the owner,
+# 2026-12-16): nothing old is removed until it's back or taken out, unless the job chose otherwise (AWAY_DAYS: ⚙️ Advanced).
+AWAY_BASH = r"""
+# A folder that was away (or all of them empty) is back: the newest backups don't hold its files, so cleaning up at once
+# could remove the last one that does. So: since when, per destination, and then compared with the backup from before.
+bm_since_add() {   # FILE LAST_SEEN FOLDER → notes it once: "last run it had files <tab> this run's start <tab> folder"
+    local L TAB=$'\t'; L=$(bm_since_lines "$1" "$3")
+    if [[ -n "$L" ]]; then
+        [[ "$L" == *"$TAB?"* ]] || return 0
+        bm_since_drop "$1" "$3"      # (only a "maybe": it's away for certain now)
+    fi
+    printf '%s\t%s\t%s\n' "${2:-0}" "$BM_T0" "$3" >> "$1"
+}
+bm_since_maybe() {   # FILE LAST_SEEN FOLDER → it's there now; was it away in between? (a note of an older version: see bm_before)
+    [[ -n "$(bm_since_lines "$1" "$3")" ]] || printf '%s\t?%s\t%s\n' "$2" "$BM_T0" "$3" >> "$1"
+}
+bm_since_lines() {   # FILE FOLDER… → its lines about those folders (one taken out of the job isn't compared)
+    local F="$1" L S TAB=$'\t'; shift
+    [[ -s "$F" ]] || return 0
+    while IFS= read -r L; do
+        for S; do [[ "${L#*"$TAB"*"$TAB"}" == "$S" ]] && { printf '%s\n' "$L"; break; }; done
+    done < "$F"
+    return 0      # (else a last line about another folder made the answer look like a failure)
+}
+bm_since_drop() {   # FILE FOLDER: without its line
+    local L OUT="" TAB=$'\t'
+    while IFS= read -r L; do [[ "${L#*"$TAB"*"$TAB"}" == "$2" ]] || OUT+="$L"$'\n'; done < "$1"
+    printf '%s' "$OUT" > "$1"
+}
+bm_away_over() {   # FILE FOLDER… → true: clean up although these are away or empty (AWAY_DAYS: 0 = never, -1 = always, else after that many days)
+    local F="$1" S W; shift
+    (( ${AWAY_DAYS:-0} < 0 )) && return 0
+    (( ${AWAY_DAYS:-0} > 0 && $# )) || return 1
+    for S; do
+        W=$(bm_since_lines "$F" "$S" | head -n 1 | cut -f2)
+        [[ "$W" =~ ^[0-9]+$ ]] && (( W <= BM_T0 - AWAY_DAYS * 86400 )) || return 1
+    done
+}
+bm_before() {   # LAST_SEEN SINCE, "time <tab> id" lines on stdin → the backup of the last run that saw the files: the first one
+    # since LAST_SEEN, else (that run failed here, or it's not known) the newest from before SINCE
+    # ("?SINCE": only when a run in between made one without the folder. "eLAST_SEEN": noted at that run's end, not at its start)
+    awk -F'\t' -v t="$1" -v s="$2" 'BEGIN { maybe = sub(/^[?]/, "", s); e = sub(/^e/, "", t); t += 0; s += 0 }
+        $1 < s { if (t > 0 && $1 >= t + e) { n++; if (a == "" || $1 < at) { a = $2; at = $1 } } else if (b == "" || $1 >= bt) { b = $2; bt = $1 } }
+        END { if (maybe && n < 2 - e) exit; if (e && b != "") a = b; print (a != "" ? a : b) }'
+}
+"""
 NET_MOUNTS_BASH = "\n" + CLOCK_BASH + r"""
 BM_T0=$(date +%s)   # (when this run began)
 bm_dests_inside() {   # bm_dests_inside FOLDER… → this job's own repositories inside them, one per line
@@ -17796,7 +18063,9 @@ for x in json.load(sys.stdin) or []:
     echo "$N $LEFT"
     return $BAD
 }
-bm_last2() {   # bm_last2 TAG → this computer's two newest snapshots of the tag (older first), whatever folders each had
+bm_last2() {   # bm_last2 TAG [COMPARED] → this computer's two newest snapshots of the tag (older first), whatever folders each had
+    # (COMPARED: the one the last comparison was made with. Then that one instead of the second newest: a run cut off before it compared,
+    # or whose comparison failed, left one in between that lacks the files too. Marking one to keep gives it a new id: "original" knows it)
     # (by the moment each was made — compared as times, not text: an autumn clock change would misorder text)
     restic --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null | python3 -I -c 'import json, re, sys
 from datetime import datetime
@@ -17806,27 +18075,11 @@ def when(x):
     except ValueError:
         return 0
 s = sorted(json.load(sys.stdin) or [], key=when)
-print("\n".join((x.get("short_id") or x["id"][:8]) for x in s[-2:]))' 2>/dev/null
+c = sys.argv[1]
+was = [x for x in s[:-1] if c and (x["id"].startswith(c) or str(x.get("original") or "").startswith(c))]
+print("\n".join((x.get("short_id") or x["id"][:8]) for x in (was[-1:] + s[-1:] if was else s[-2:])))' "${2:-}" 2>/dev/null
 }
-# A folder that was away (or all of them empty) is back: the newest backups don't hold its files, so cleaning up at once
-# could remove the last one that does. So: since when, per destination, and then compared with the backup from before.
-bm_since_add() {   # FILE LAST_SEEN FOLDER → notes it once: "last run it had files <tab> this run's start <tab> folder"
-    cut -f3- -- "$1" 2>/dev/null | grep -qxF -- "$3" || printf '%s\t%s\t%s\n' "${2:-0}" "$BM_T0" "$3" >> "$1"
-}
-bm_since_lines() {   # FILE FOLDER… → its lines about those folders (one taken out of the job isn't compared)
-    local F="$1" L S TAB=$'\t'; shift
-    [[ -s "$F" ]] || return 0
-    while IFS= read -r L; do
-        for S; do [[ "${L#*"$TAB"*"$TAB"}" == "$S" ]] && { printf '%s\n' "$L"; break; }; done
-    done < "$F"
-    return 0      # (else a last line about another folder made the answer look like a failure)
-}
-bm_before() {   # LAST_SEEN SINCE, "time <tab> id" lines on stdin → the backup of the last run that saw the files: the first one
-    # since LAST_SEEN, else (that run failed here, or it's not known) the newest from before SINCE
-    awk -F'\t' -v t="$1" -v s="$2" '$1 < s { if (t > 0 && $1 >= t) { if (a == "" || $1 < at) { a = $2; at = $1 } } else if (b == "" || $1 >= bt) { b = $2; bt = $1 } }
-        END { print (a != "" ? a : b) }'
-}
-bm_snap_times() {   # TAG → this computer's snapshots of it, "time <tab> id" lines; false when it couldn't be asked
+""" + AWAY_BASH + r"""bm_snap_times() {   # TAG → this computer's snapshots of it, "time <tab> id" lines; false when it couldn't be asked
     local J; J=$(restic "${BM_RF[@]}" --no-lock snapshots --tag "$1" "${BM_HOSTF[@]}" --json 2>/dev/null) || return 1
     python3 -I -c 'import json, re, sys
 from datetime import datetime
@@ -18186,6 +18439,7 @@ MODES=({_bash_array(modes)})   # backup = read the folders; copy = restic copy f
 ENABLED=({" ".join("0" if r.get("disabled") else "1" for r in repos)})   # 0 = switched off in backupmanager (✏️ Edit)
 REPO_TAGS=({_bash_array(rtags)})
 HELD_DAYS={adv_value(job, "hold_days")}   # the backup from before many files vanished is kept this many days (0 = until you release it, -1 = only that run's clean-up is skipped)
+AWAY_DAYS={adv_value(job, "away_days")}   # a folder is away or empty: old snapshots stay until it's back (0), for this many days, or are cleaned up all the same (-1)
 DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
 PRUNE_TAGS=({_bash_array(ptags)})
 KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly hourly last, per repository
@@ -18341,6 +18595,7 @@ ensure_repo() {{
     return 1
 }}
 
+{rclone_pass_bash()}
 if ! exec 200>"$LOCK_FILE"; then
     log_line "ERROR: couldn't open the lock file $LOCK_FILE - not backing up."
     notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
@@ -18496,7 +18751,6 @@ bm_sources Restic "{slug}"
 OK_REPOS=()
 FAILED_REPOS=()
 WARN_NOTES=""
-{rclone_pass_bash()}
 # another restic working on the same repository (a check, another job's prune): waited for, up to 10 minutes,
 # instead of failing at once (restic 0.16+)
 RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
@@ -18504,7 +18758,7 @@ RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
 for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
     [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null | tail -n 1)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
-HOLD_PRUNE=0   # (many files gone: no destination removes anything this run — see below)
+HOLD_PRUNE=0 HOLD_WHY="" COMPARED=0   # (many files gone: no destination removes anything this run — see below)
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it
     # (unplugged, can't open, switched off) leaves it cleared, so the next copy catches up on everything)
@@ -18548,6 +18802,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         SEEN_IDS+="$IDI "
     fi
     bm_dest_note "$RESTIC_REPOSITORY" "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"
+    # (a folder that's away or empty is noted before the backup is made without it: a run cut off after that counts too)
+    [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]] || bm_since_skips "${{REPOS[$i]}}"
     if [[ "${{MODES[$i]}}" == copy ]]; then
         if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
             FAILED_REPOS+=("${{REPOS[$i]}} (nothing to copy: the backup to ${{REPOS[0]}} failed)")
@@ -18645,16 +18901,27 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
     (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
-    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 && (${{#SRC_SKIPPED[@]}} == 0 || ${{SRC_SAME:-0}} == 1) )); then
+    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
         # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware) — looked at BEFORE
         # the retention below: it removed the earlier backup of the same day first, and with it, files made and
         # wiped since (the check then compared with yesterday's). When it fires, nothing is removed this time.
-        mapfile -t _S < <(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}")
+        CMP_F="$LOG_DIR/.{slug}.compared.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
+        mapfile -t _S < <(bm_last2 "${{REPO_TAGS[$i]:-{slug}}}" "$(grep -xE '[0-9a-f]{{8,}}' "$CMP_F" 2>/dev/null)")
         # (one dated in the future is always "the newest": nothing to compare this run with)
         [[ -n "$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)" ]] && _S=()
         if (( ${{#_S[@]}} == 2 )); then
-            _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
-            if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
+            # (files of a folder that's skipped aren't "gone": taken off. The list names links and the like too, "Files:" doesn't count
+            # them: never less than what's listed outside those folders, at most all files. _RM empty: it couldn't be compared)
+            _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | BM_SK=$(printf '%s\\n' "${{SRC_SKIPPED[@]%/}}") LC_ALL=C awk '
+                BEGIN {{ n = split(ENVIRON["BM_SK"], s, "\\n") }}
+                /^-/ {{ x = $0; sub(/^-[ ]+/, "", x); if (x !~ /[/]$/) {{ t++; for (i = 1; i <= n; i++) if (s[i] != "" && index(x, s[i] "/") == 1) {{ k++; break }} }} }}
+                /Files: .*new, *[0-9]+ removed/ {{ x = $0; sub(/.*new, */, "", x); r = x + 0; got = 1 }}
+                END {{ if (got) print (k == 0 || r < t - k ? r : t - k) }}')
+            if [[ -z "$_RM" ]]; then
+                HOLD_PRUNE=1 HOLD_WHY="this backup couldn't be compared with the one before (${{_S[0]}})"
+                log_line "WARNING: couldn't compare this backup with the one before (${{_S[0]}}), to see whether many files are gone - nothing old is removed this run; the next one tries again"
+                WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: this backup couldn't be compared with the one before, to see whether many files are gone. No old one was removed; the next run tries again. Every time? Check the repository: Enter on the job."
+            elif (( _RM >= DELETE_ALERT )); then
                 # (the backup from before it is kept — tagged bm-held, which every retention here keeps — for HELD_DAYS days or until you
                 # release it: the next run would otherwise compare with today's (without the files), see nothing missing, and remove it)
                 HOLDS=$(( $(cat "$HOLDS_F" 2>/dev/null || echo 0) + 1 )); echo "$HOLDS" > "$HOLDS_F"
@@ -18688,7 +18955,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             else
                 rm -f -- "$HOLDS_F"
             fi
+            [[ -n "$_RM" ]] && {{ echo "${{_S[1]}}" > "$CMP_F"; COMPARED=1; }}      # (compared up to here)
         fi
+    elif (( COMPARED || DELETE_ALERT <= 0 )); then
+        # (this run's files were looked at in another destination, or never are: a note of months ago would call all that went since then "gone")
+        rm -f -- "$LOG_DIR/.{slug}.compared.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
     fi
     # (the hold fired on the first destination: this one's backup from before the deletion is kept too — a merged-in
     # destination's own snapshot, or its copy of the held one — or its next runs would thin it away)
@@ -18713,11 +18984,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     # A folder is skipped, or all are empty: since when is noted. Back: is a file missing that the snapshot from before holds?
     # Then that one is set aside — the newest ones are all without it, and this very clean-up would remove it.
-    BACK_HOLD=0; SINCE_F=$(bm_since_file "${{REPOS[$i]}}")
-    if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then rm -f -- "$SINCE_F"
-    elif (( ${{#SRC_SKIPPED[@]}} )) || [[ "$SRC_EMPTY" == 1 ]]; then bm_since_skips "${{REPOS[$i]}}"
-    elif [[ -f "$SINCE_F" ]]; then
-        BLINES=$(bm_since_lines "$SINCE_F" "${{SOURCE_DIRS[@]}}")
+    BACK_HOLD=0; AWAY_HOLD=0
+    if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then rm -f -- "$(bm_since_file "${{REPOS[$i]}}")"
+    elif bm_away_hold "${{REPOS[$i]}}"; then AWAY_HOLD=1; fi
+    if (( ! AWAY_HOLD )) && [[ -f "$(bm_since_file "${{REPOS[$i]}}")" ]]; then
+        BLINES=$(bm_since_back "${{REPOS[$i]}}"); BACK_N=0
         if [[ -n "$BLINES" ]]; then
             BTAG="${{REPO_TAGS[$i]:-{slug}}}"; [[ "${{MODES[$i]}}" == copy ]] && BTAG="${{REPO_TAGS[0]}}"
             bm_back_hold "$BTAG" "$HELD_DAYS" <<<"$BLINES"; BACK_HOLD=$?
@@ -18727,7 +18998,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             log_line "WARNING: a folder that was away or empty is back, and the snapshot from before couldn't be looked at or marked to keep - nothing old is removed this run; the next one tries again"
             WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: a folder that was away or empty is back, and the backup from before couldn't be looked at or marked to keep. No old one was removed; the next run tries again."
         else
-            rm -f -- "$SINCE_F"
+            bm_since_done "${{REPOS[$i]}}"
         fi
         if (( BACK_HOLD == 1 )); then
             BKEEP="it's kept until you release it"; (( HELD_DAYS > 0 )) && BKEEP="it's kept for $HELD_DAYS days"
@@ -18745,12 +19016,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "$RESTIC_REPOSITORY is append-only (nothing can be deleted there) — no prune; its own lifecycle rules clean up."
         PT=""
     elif (( HOLD_PRUNE )); then
-        log_line "Retention held this run: many files disappeared (the snapshot from before them stays, tagged bm-held)."
+        log_line "Retention held this run: ${{HOLD_WHY:-many files disappeared (the snapshot from before them stays, tagged bm-held)}}."
         PT=""
-    elif (( ${{#SRC_SKIPPED[@]}} )); then
+    elif (( AWAY_HOLD && ${{#SRC_SKIPPED[@]}} )); then
         log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old snapshots hold their last good copies."
         PT=""
-    elif [[ "$SRC_EMPTY" == 1 ]]; then
+    elif (( AWAY_HOLD )); then
         log_line "WARNING: the folders being backed up are EMPTY (only their .sync marker left) - old snapshots on $RESTIC_REPOSITORY were kept, not thinned"
         WARN_NOTES+=$'\\n'"⚠️ ${{REPOS[$i]}}: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old snapshots were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
         PT=""
@@ -18760,6 +19031,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}}, hourly=${{KH:-0}}, last=${{KL:-0}}; -1 = all)..."
     fi
+    [[ "$SRC_EMPTY" == 1 && -n "$PT" ]] && WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: the folders being backed up are EMPTY (only their .sync marker left). Old snapshots are cleaned up all the same (this job's own choice, in ⚙️ Advanced): get files back while there are any: ♻️ Get a File Back."
     if [[ -n "$PT" ]]; then
         # (of the very tags that are thinned: a copy holds the first destination's snapshots, under that one's tag)
         ODT=(); for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do ODT+=(--tag "$T"); done
@@ -20024,6 +20296,10 @@ for (( i = 0; i < N_REPOS; i++ )); do
     log_line "Starting {label} backup ($((i + 1))/$N_REPOS): $SOURCE_DIR -> $TARGET_NAME"
     BACKUP_NOTE=""
     bm_dest_note "$TARGET_NAME" "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"
+    # (since when a folder is away, or all are empty: once it's back, the backup from before is compared — see bm_back_engine. Noted before
+    # this backup is made without it: a run cut off after that counts too. Kopia keeps a history of its own for each folder: one that's
+    # skipped loses nothing)
+    bm_since_skips "$TARGET_NAME"{" all-only" if label == "Kopia" else ""}
     backup_current
     RC=$?
     if (( RC != 0 )); then
@@ -20047,11 +20323,11 @@ for (( i = 0; i < N_REPOS; i++ )); do
     (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
-    # (since when a folder is away, or all are empty: once it's back, the backup from before is compared — see bm_back_engine)
-    bm_since_skips "$TARGET_NAME"{" all-only" if label == "Kopia" else ""}
-    if (( ${{#SRC_SKIPPED[@]}} )) && [[ "{label}" != Kopia ]]; then    # (Kopia keeps a history of its own for each folder)
+    AWAY_HOLD=0; bm_away_hold "$TARGET_NAME"{" all-only" if label == "Kopia" else ""} && AWAY_HOLD=1
+    (( SRC_EMPTY && ! AWAY_HOLD )) && NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left). Old {kind_word} are cleaned up all the same (this job's own choice, in ⚙️ Advanced): get files back while there are any: ♻️ Get a File Back."
+    if (( AWAY_HOLD && ${{#SRC_SKIPPED[@]}} )) && [[ "{label}" != Kopia ]]; then
         log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old {kind_word} hold their last good copies."
-    elif [[ "$SRC_EMPTY" == 1 ]]; then
+    elif (( AWAY_HOLD )); then
         log_line "WARNING: the source has no files left (only its .sync marker) - old {kind_word} on $TARGET_NAME were kept, not thinned"
         NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old {kind_word} were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
     elif bm_back_engine "$TARGET_NAME" {label.lower()}; then :      # (said there)
@@ -20425,9 +20701,9 @@ backup_current() {{
     # (Kopia thins old snapshots by itself right after making one: with the folders EMPTY (deleted by mistake?) the
     # empty snapshot would push the good ones out — so this run keeps every one; the next normal run sets it back)
     local KL={1 if any(int(job.get(k, d) or 0) for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0))) else 999999}   # (every keep number 0: no rule, so all are kept)
-    [[ "$SRC_EMPTY" == 1 ]] && KL=999999
+    [[ "$SRC_EMPTY" == 1 ]] && ! bm_away_over "$(bm_since_file "$TARGET_NAME")" "${{SRC_EMPTIED[@]}}" && KL=999999
     # (the first run with files again, and 30 days from then when some are missing: looked at after it — see bm_back_engine)
-    [[ -s "$(bm_since_file "$TARGET_NAME")" || -n "$(bm_kept_ids "$TARGET_NAME")" ]] && KL=999999
+    [[ -n "$(bm_since_back "$TARGET_NAME")" || -n "$(bm_kept_ids "$TARGET_NAME")" ]] && KL=999999
     # (one dated later than now — the clock was, or is, wrong: every one is kept until that's past)
     for S in "${{SOURCE_DIRS[@]}}"; do
         M=$(kopia snapshot list --json "$S" 2>/dev/null | bm_clock_odd); [[ -n "$M" ]] || continue
@@ -20831,13 +21107,22 @@ backup_current() {{
     # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
     # (only the one THIS computer left: another computer with a job of this name may be writing its own right now —
     # it was deleted under it, and that backup failed. Its name is noted before it's written)
-    local HALF HL
+    # (the note is on the disk before the archive is begun: a power cut took it along, and the half one stayed for good)
+    local HALF HL LEFT="" HRC
     HL="$(made_list).partial"
-    HALF=$(head -n 1 -- "$HL" 2>/dev/null)
-    if [[ "$HALF" == "$PREFIX"-[0-9][0-9][0-9][0-9]-*.partial && "$HALF" != */* ]]; then
-        if is_remote; then rclone deletefile "$(dest_path "$HALF")" >/dev/null 2>&1; else rm -f -- "$(dest_path "$HALF")"; fi
+    while IFS= read -r HALF; do
+        [[ "$HALF" == "$PREFIX"-[0-9][0-9][0-9][0-9]-*.partial && "$HALF" != */* ]] || continue
+        if is_remote; then rclone deletefile "$(dest_path "$HALF")" >/dev/null 2>&1; HRC=$?; (( HRC == 3 || HRC == 4 )) && HRC=0      # (3, 4: it isn't there)
+        else rm -f -- "$(dest_path "$HALF")"; HRC=$?; fi
+        (( HRC == 0 )) || LEFT+="$HALF"$'\n'      # (couldn't be removed now: the next run tries again)
+    done < <(cat -- "$HL" 2>/dev/null)
+    printf '%s%s\n' "$LEFT" "$NAME.partial" > "$HL" 2>/dev/null
+    bm_flush_one "$HL" file && bm_flush_one "$LOG_DIR" file || log_line "NOTE: $HL isn't safely on the disk ($BM_FLUSH_WHY) - after a power cut now, a half archive would stay in $DEST"
+    if ! is_remote; then      # (from before that, or another computer's: which, nobody can tell)
+        while IFS= read -r HALF; do
+            log_line "NOTE: $HALF is the half of an archive that was cut off - if no other computer is writing it, delete it by hand"
+        done < <(find "$DEST/" -maxdepth 1 -type f -name "$(bm_literal "$PREFIX")-[0-9][0-9][0-9][0-9]-*.partial" ! -name "*.pwcheck.*" -mtime +1 2>/dev/null)
     fi
-    echo "$NAME.partial" > "$HL" 2>/dev/null
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
@@ -20927,9 +21212,8 @@ def kopia_make_local_folders(job: dict, only: list[str] | set[str] | None = None
         if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo):
             continue
         par = os.path.dirname(repo)
-        unplugged = re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par)
         try:
-            if unplugged or not os.path.isdir(par):
+            if not os.path.isdir(par) or drive_looks_away(par):
                 raise OSError
             os.mkdir(repo, 0o700)
         except OSError:
@@ -20952,7 +21236,8 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     log_dir = backup_logs_dir(engine)
     log_dir.mkdir(parents=True, exist_ok=True)
     unit_base = backup_unit_base(engine, slug)
-    body = src_empty_skip_bash(job, engine) + "\n" + \
+    body = src_empty_skip_bash(job, engine) + f"\nAWAY_DAYS={adv_value(job, 'away_days')}   # a folder is away or empty: old backups stay " \
+        "until it's back (0), for this many days, or are cleaned up all the same (-1)\n" + \
         {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
@@ -21635,14 +21920,19 @@ echo "@ID $(id -u) $(id -G)"
 for P in "$@"; do
     M="${P%%:*}"; D="${P#*:}"
     [ -n "$D" ] || continue
+    # (-H: the folder may be a link, as a sync's side: what it leads to is looked at)
     # every folder on the way there needs x (open); the folder itself must be there
     A="$D"; while [ "$A" != / ] && [ -n "$A" ]; do A=$(dirname -- "$A"); [ -x "$A" ] || echo "@PATH $A"; done
     if [ ! -e "$D" ]; then echo "@MISSING $D"; continue; fi
+    if [ "$M" = b ]; then      # (a backup's folder: one that is a link is skipped by the run)
+        [ -L "${D%/}" ] && { echo "@LINK $D"; continue; }
+        M=r
+    fi
     if [ "$M" = r ]; then
-        timeout __SECS__ find "$D" \( -type d \( ! -readable -o ! -executable \) -printf '@R %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
+        timeout __SECS__ find -H "$D" \( -type d \( ! -readable -o ! -executable \) -printf '@R %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
             -o \( ! -type d ! -type l ! -readable -printf '@R %y\t%U\t%G\t%m\t%u\t%g\t%p\n' \) 2>/dev/null | head -n __LIMIT__
     else
-        timeout __SECS__ find "$D" \( -type d \( ! -readable -o ! -executable -o ! -writable \) -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
+        timeout __SECS__ find -H "$D" \( -type d \( ! -readable -o ! -executable -o ! -writable \) -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
             -o \( ! -type d ! -type l ! -readable -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' \) 2>/dev/null | head -n __LIMIT__
         # (a file: read is enough — rsync / rclone write a new copy and rename it, which needs the FOLDER writable)
     fi
@@ -21655,7 +21945,7 @@ exit 0
 
 def job_access_targets(kind: str, job: dict) -> list[tuple[str, str]]:
     """(mode, folder) the job needs on THIS computer: r = read (a source), w = read + write (a sync's other side, both
-    sides of a two-way sync). Remotes (rclone, ssh) are checked by their own tools, not here."""
+    sides of a two-way sync), b = read, for a backup (a link isn't followed there). Remotes (rclone, ssh) are checked by their own tools, not here."""
     out: list[tuple[str, str]] = []
     if kind == "sync" and job.get("trigger") == "cron-root":
         return []                  # (runs as root: it reads everything — checking it as you would only mislead)
@@ -21666,7 +21956,7 @@ def job_access_targets(kind: str, job: dict) -> list[tuple[str, str]]:
             out.append(("w" if two else "r", src))
         out += [("w", d) for d in sync_dests(job) if str(d).startswith("/")]
     elif kind in ("restic", "borg", "kopia", "tar"):
-        out = [("r", s) for s in job_sources(job) if str(s).startswith("/")]
+        out = [("b", s) for s in job_sources(job) if str(s).startswith("/")]
     return list(dict.fromkeys(out))
 
 
@@ -21680,7 +21970,7 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
         # (as your timers: the user manager's groups — not this window's)
         cmd = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "-p", "RuntimeMaxSec=600", *cmd]
         how = "as your scheduled jobs run"
-    res = {"uid": os.getuid(), "gids": list(os.getgroups()), "items": [], "path": [], "missing": [], "timeout": [],
+    res = {"uid": os.getuid(), "gids": list(os.getgroups()), "items": [], "path": [], "missing": [], "link": [], "timeout": [],
            "how": how, "error": ""}
     try:
         # (errors=: a name that isn't UTF-8 — an old disk's caf\xe9.txt — ended the whole app)
@@ -21704,7 +21994,7 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
             if nums:
                 res["uid"], res["gids"] = nums[0], nums[1:]
         elif line.startswith(("@R ", "@W ")):
-            f = line[3:].split("\t")
+            f = line[3:].split("\t", 6)      # (a name may hold a tab)
             if len(f) == 7:
                 y, uid, gid, mode, user, group, path = f
                 res["items"].append({"need": "write" if line[1] == "W" else "read", "type": y, "uid": int(uid),
@@ -21713,6 +22003,8 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
             res["path"].append(line[6:])
         elif line.startswith("@MISSING "):
             res["missing"].append(line[9:])
+        elif line.startswith("@LINK "):
+            res["link"].append(line[6:])
         elif line.startswith("@TIMEOUT "):
             res["timeout"].append(line[9:])
     res["path"] = list(dict.fromkeys(res["path"]))
@@ -21780,7 +22072,7 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
     if res.get("error"):
         return (f"🔍 '{name}': the check couldn't be done ({res['error']}).\nNothing is known yet - try again, or "
                 "look at the run's own report after its next run (Logs › 📄 Skipped Files).", -1)
-    n = len(res["items"]) + len(res["path"]) + len(res["missing"])
+    n = len(res["items"]) + len(res["path"]) + len(res["missing"]) + len(res.get("link") or [])
     head = [f"🔍 What '{name}' can and can't {'sync' if kind == 'sync' else 'back up'}",
             f"Checked {res['how']} (user id {res['uid']}, groups {' '.join(map(str, res['gids'])) or '-'}).", ""]
     if not n and not res["timeout"]:
@@ -21790,6 +22082,9 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
     if res["missing"]:
         lines += ["== Not there (moved, renamed, or a drive that isn't plugged in) =="] + \
                  [f"  {p}" for p in res["missing"]] + [""]
+    if res.get("link"):
+        lines += ["== A link to a folder: the backup skips it. Edit the job to use the folder it leads to =="] + \
+                 [f"  {p}  →  {os.path.realpath(p)}" for p in res["link"]] + [""]
     if res["path"]:
         lines += ["== A folder on the way can't be opened (it needs x) - everything below it is out of reach =="] + \
                  [f"  {p}" for p in res["path"]] + [""]
@@ -24895,8 +25190,11 @@ def pbs_script(job: dict) -> str:
     # (written here, not inside the text below: Python before 3.12 takes no # there)
     skip_alert = alert_call_bash('"📂 PBS backup ' + _bash_dq(job['name']) + ': ${#AWAY[@]} folder(s) skipped on $(uname -n)" '
                                  '15105570 "$WITHOUT" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")
-    thin_if = ('if (( ${#AWAY[@]} || EMPTY == ${#SRCS[@]} )); then echo "NOT thinned: a folder is empty, so the old backups '
-               'may hold its last good copies"; else') if keep else ""
+    thin_if = ('if (( AWAY_HOLD || EMPTY == ${#SRCS[@]} )); then echo "NOT thinned: a folder is empty or not there, so the old backups '
+               'may hold its last good copies"\n'
+               'elif (( $(head -n 1 "$BACKHELD" 2>/dev/null || echo 0) > BM_T0 )); then echo "NOT thinned: a folder came back with fewer '
+               'files than it had, so old backups stay until $(date -d "@$(head -n 1 "$BACKHELD")" +%F). All as it should be? rm \'$BACKHELD\'"\n'
+               'else') if keep else ""
     return f"""#!/usr/bin/env bash
 # backupmanager: Proxmox Backup Server job '{job['name']}' — plain script, works without backupmanager.
 set -uo pipefail
@@ -24910,6 +25208,14 @@ echo "=== $(date) — backing up to $PBS_REPOSITORY"
 # 📂 a folder whose disk isn't mounted looks empty: backed up like that, the clean-up would push out the good backups one
 # by one. Such a folder is left out, and while one is, nothing old is removed
 SRCS=({" ".join(q(p) for p in job["sources"])}); ALL=({archives})
+BM_T0=$(date +%s); AWAY_DAYS={adv_value(job, "away_days")}   # old backups stay while a folder is away (0), for this many days, or are cleaned up all the same (-1)
+SINCE="$NOTES.hold-since"; BACKHELD="$NOTES.back-held"
+{AWAY_BASH}
+how_many() {{   # how many files a folder has; nothing said for very many (the whole system): counting those at every run takes too long
+    local N; [ "$1" = / ] && return 0
+    N=$(timeout 120 find "${{1%/}}/" -xdev -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -printf x 2>/dev/null | head -c 200001 | wc -c)
+    (( $? != 124 && N <= 200000 )) && echo "$N"; return 0
+}}
 had_files() {{ echo "$NOTES.had-files.$(printf '%s' "$1" | md5sum | cut -c1-12)"; }}
 not_mounted() {{   # FOLDER → the place in /etc/fstab it is on, or the usual places for drives, with nothing mounted there
     local T M
@@ -24922,12 +25228,22 @@ not_mounted() {{   # FOLDER → the place in /etc/fstab it is on, or the usual p
     case "$M" in /|/mnt|/media|/run|/run/media) return 0 ;; esac
     return 1
 }}
-GO=(); AWAY=(); EMPTY=0
+GO=(); AWAY=(); EMPTY=0; HERE=(); HAVE=(); FEWER=""
 for k in "${{!SRCS[@]}}"; do
     S="${{SRCS[$k]}}"
+    if [ ! -e "$S" ]; then
+        AWAY+=("$S"); echo "SKIPPED: $S isn't there - is its drive or share away? (Not coming back? Make the job again without it)"; continue
+    fi
     if [ -d "$S" ]; then
         if [ -n "$(find "${{S%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then
-            : > "$(had_files "$S")"
+            N=$(how_many "$S")
+            # (was it away or empty at the last runs, and does it hold fewer files than before that? The note has their number. None, as in
+            # one of an older version: it can't be told, and the old ones stay a while too)
+            WAS=$(cat "$(had_files "$S")" 2>/dev/null)
+            if [ -n "$(bm_since_lines "$SINCE" "$S")" ] || {{ [ -z "$WAS" ] && [[ " $(cat "$NOTES.skipped" 2>/dev/null) " == *" $S "* ]]; }}; then
+                if [ -z "$WAS" ] || [ -z "$N" ] || (( N < WAS )); then FEWER+="$S is back${{N:+ with $N files}}${{WAS:+ (it had $WAS)}}. "; fi
+            fi
+            HERE+=("$S"); HAVE+=("$N")
         elif not_mounted "$S"; then
             AWAY+=("$S"); echo "SKIPPED: $S is empty and no disk is mounted there (No disk belongs there? Put any file in it, or make the job again without it)"; continue
         elif [ -e "$(had_files "$S")" ]; then
@@ -24936,10 +25252,14 @@ for k in "${{!SRCS[@]}}"; do
     fi
     GO+=("${{ALL[$k]}}")
 done
-(( ${{#GO[@]}} )) || fail "nothing to back up: ${{AWAY[*]}} empty - is the disk mounted? No backup was made and no old one removed"
-WITHOUT=""
+(( ${{#GO[@]}} )) || fail "nothing to back up: ${{AWAY[*]}} empty or not there - is the disk mounted? No backup was made and no old one removed"
+WITHOUT=""; AWAY_HOLD=0
 if (( ${{#AWAY[@]}} )); then
-    WITHOUT="Left out, empty now - is the disk mounted? ${{AWAY[*]}}. No old backup is removed until it's back (the job's script and its output say more)."
+    for S in "${{AWAY[@]}}"; do bm_since_add "$SINCE" "" "$S"; done
+    if bm_away_over "$SINCE" "${{AWAY[@]}}"; then RULE="Old backups are cleaned up all the same (this job's own choice), so after a while none holds its files"
+    else AWAY_HOLD=1; RULE="No old backup is removed until it's back"; (( AWAY_DAYS > 0 )) && RULE="No old backup is removed for $AWAY_DAYS days"; fi
+    WITHOUT="Left out, empty or not there now - is the disk mounted? ${{AWAY[*]}}. $RULE (the job's script and its output say more)."
+    echo "$RULE."
     # (said when it starts or changes, then once a week)
     if [ "$(cat "$NOTES.skipped" 2>/dev/null)" != "${{AWAY[*]}}" ] || [ -n "$(find "$NOTES.skipped" -mtime +6 2>/dev/null)" ]; then
         {skip_alert}
@@ -24962,6 +25282,12 @@ OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
 proxmox-backup-client backup "${{GO[@]}}" --backup-id "$BACKUP_ID"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
 [ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
 date +%s > "$NOTES"   # (the daily check reads when it last worked)
+[ -n "$FEWER" ] && echo $((BM_T0 + 30 * 86400)) > "$BACKHELD"      # (first this: cut off in between, it would be forgotten)
+for k in "${{!HERE[@]}}"; do echo "${{HAVE[$k]}}" > "$(had_files "${{HERE[$k]}}")"; [ -f "$SINCE" ] && bm_since_drop "$SINCE" "${{HERE[$k]}}"; done
+if [ -n "$FEWER" ]; then
+    FEWER+="Files missing? They're in the backup from before it went away, so this job removes no old backup for 30 days (all as it should be? rm '$BACKHELD')."
+    WITHOUT+="${{WITHOUT:+ }}$FEWER"; echo "NOTE: $FEWER"
+fi
 SKIPPED=$(grep -i "skip mount point" "$OUT" | head -n 20); rm -f "$OUT"
 [ -n "$SKIPPED" ] && echo "NOTE: left out (network / cloud / system mounts, not this computer's files): $SKIPPED"
 {thin_if}
@@ -30543,7 +30869,7 @@ class ResticJobModal(EscModal):   # → dict | None
         src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
-        self.adv = {k: src[k] for k in ("hold_days",) if k in src}     # (⚙️ Advanced…)
+        self.adv = {k: src[k] for k in adv_keys(src, "restic") if k in src}     # (⚙️ Advanced…)
         self.known: dict[str, str] = dict(src.get("extra_known") or {})      # repository picked from 'already in use' → its password file
 
     def compose(self) -> ComposeResult:
@@ -46612,32 +46938,112 @@ def merge_candidates(state: dict) -> list[dict]:
     return out
 
 
-def held_hand_over(a: dict, b: dict, repos: list[str] | None = None) -> None:
-    """The note of which destinations hold a backup set aside (many files were suddenly gone) goes along from job a to job b:
-    all of it (a merge; a's own stays, for when it's brought back), or only these repositories' (a split: moved). Without it
-    the script never lets those snapshots go, and the menu doesn't offer to."""
-    fa, fb = (RESTIC_LOGS_DIR / f".{j['name']}.held" for j in (a, b))
+def note_hash(text: str) -> str:
+    """The scripts' own key for a destination or folder in a note's name: the start of its md5."""
+    return hashlib.md5(text.encode("utf-8", "surrogateescape"), usedforsecurity=False).hexdigest()[:12]
+
+
+def held_hand_over(kind: str, a: dict, b: dict, repos: list[str] | None = None) -> list[tuple[Path, bytes | None]]:
+    """What job a's script noted about its destinations goes along to job b: which backups are kept because files were suddenly gone,
+    and which folders were away and aren't compared yet. All of it (a merge: copied, a's own stays for when it's brought back), or only
+    these repositories' (a split: moved). Without it the next clean-up removes a backup that was promised to stay, or restic's is never
+    let go. Returns what the files were (hand_over_undo). OSError: nothing was handed over."""
+    logs = RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
+    undo: list[tuple[Path, bytes | None]] = []
 
     def lines(f: Path) -> list[str]:
         try:
-            return f.read_text(errors="replace").split()
-        except OSError:
+            return [x for x in f.read_text(errors="surrogateescape").splitlines() if x]
+        except FileNotFoundError:
             return []
 
     def write(f: Path, have: list[str]) -> None:
+        undo.append((f, f.read_bytes() if f.exists() else None))
+        if not have:
+            f.unlink(missing_ok=True)
+            return
         put_file(f, "".join(x + "\n" for x in have), None)
-    mine, rest = lines(fa), []
-    if repos is not None:      # (the script's own key: the start of the address's md5)
-        want = {hashlib.md5(r.encode(), usedforsecurity=False).hexdigest()[:12] for r in repos}
-        rest, mine = [x for x in mine if x not in want], [x for x in mine if x in want]
-    if not mine:
-        return
-    write(fb, list(dict.fromkeys(lines(fb) + mine)))
-    if repos is not None:
-        if rest:
-            write(fa, rest)
-        else:
-            fa.unlink(missing_ok=True)
+
+    def note(j: dict, what: str) -> Path:
+        return logs / f".{j['name']}.{what}"
+
+    # (b may write the same folder another way: its script looks for its own spelling)
+    spelled = {_norm_loc(s): s for s in job_sources(b)}
+
+    def as_b(line: str) -> str:
+        f = line.split("\t", 2)
+        return "\t".join([*f[:2], spelled.get(_norm_loc(f[2]), f[2])]) if len(f) == 3 else line
+    want = {note_hash(r) for r in (repos if repos is not None else [x["repo"] for x in restic_repos(a)])}
+    try:
+        mine = [x for x in lines(note(a, "held")) if repos is None or x in want]
+        if mine:
+            write(note(b, "held"), list(dict.fromkeys(lines(note(b, "held")) + mine)))
+            if repos is not None:
+                write(note(a, "held"), [x for x in lines(note(a, "held")) if x not in want])
+        for what in JOB_NOTES_BY_DEST:
+            for h in sorted(want):
+                src, dst = note(a, f"{what}.{h}"), note(b, f"{what}.{h}")
+                got = lines(src)
+                if not got:
+                    continue
+                got = [as_b(x) for x in got] if what == "hold-since" else got
+                write(dst, list(dict.fromkeys(lines(dst) + got)) if what != "compared" else got[:1])
+                if repos is not None:
+                    write(src, [])
+        # (that a folder had files: else b takes one that's empty now for one that always was)
+        for s in job_sources(a):
+            src, dst = note(a, f"had-files.{note_hash(s)}"), note(b, f"had-files.{note_hash(spelled.get(_norm_loc(s), s))}")
+            if src.exists() and not dst.exists():
+                undo.append((dst, None))
+                shutil.copy2(src, dst)
+    except OSError:
+        hand_over_undo(undo)
+        raise
+    return undo
+
+
+def hand_over_undo(undo: list[tuple[Path, bytes | None]]) -> None:
+    for f, was in reversed(undo):
+        with contextlib.suppress(OSError):
+            if was is None:
+                f.unlink(missing_ok=True)
+            else:
+                f.write_bytes(was)
+
+
+BR_HAND_OVER_SH = r"""cd "$1" 2>/dev/null || exit 0      # (no plan ran here yet: nothing noted)
+for f in ".held-$2-"* ".hold-since-$2-"* ".had-files-$2-"*; do
+    [ -f "$f" ] || continue
+    h=${f##*-}
+    case "$f" in
+        .held-*) : >> ".held-$3-$h" || exit 1 ;;
+        .hold-since-*) t=".hold-since-$3-$h"; : >> "$t" && n=$(grep -vxFf "$t" -- "$f"); [ -z "$n" ] || printf '%s\n' "$n" >> "$t" || exit 1 ;;
+        *) [ -e ".had-files-$3-$h" ] || cp -p -- "$f" ".had-files-$3-$h" || exit 1 ;;
+    esac
+done
+exit 0"""
+
+
+def br_job_hash(job: dict) -> str:
+    """A plan's key in the names of root's notes about it (br_script)."""
+    return hashlib.sha256(str(job["name"]).encode()).hexdigest()[:12]
+
+
+def br_notes_hand_over(a: dict, b: dict) -> str:
+    """Root's notes about plan a go along to plan b too (as held_hand_over: a merge, a split). Both keep them: a note about a
+    repository a plan doesn't have is never looked at. "" = done, else why not. Needs cached sudo."""
+    rc, out = _run_quiet(["sudo", "-n", "sh", "-c", BR_HAND_OVER_SH, "sh", BR_CACHE_DIR, br_job_hash(a), br_job_hash(b)], timeout=30)
+    return "" if rc == 0 else f"root's notes about backups that are kept couldn't be handed over ({out.strip()[-200:] or 'no answer'})"
+
+
+def br_not_compared(job: dict) -> list[str] | None:
+    """The folders of a plan that were away or empty, and that no run has compared with the backup from before yet. None: couldn't look.
+    Needs cached sudo."""
+    rc, out = _run_quiet(["sudo", "-n", "sh", "-c", 'cat -- "$1"/.hold-since-"$2"-* 2>/dev/null; exit 0', "sh", BR_CACHE_DIR, br_job_hash(job)], timeout=30)
+    if rc != 0:
+        return None
+    rows = [x.split("\t", 2) for x in out.splitlines()]
+    return list(dict.fromkeys(r[2] for r in rows if len(r) == 3 and not r[1].startswith("?")))
 
 
 # --- ✏️ rename a job: new name for its files and timers, same backups ---
@@ -46733,10 +47139,8 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
         notes.append(f"{moved} log file(s) kept with it")
     # its own records next to the logs (.<name>.kopia-ignores.<hash>, .files, .skips…): Kopia's says which ignore
     # rules THIS job added — without it the next run clears every ignore rule, yours too
-    for p in list(Path(log_dir).glob(f".{old}.*")) if Path(log_dir).is_dir() else []:
-        rest = p.name[len(old) + 2:]   # (only the records the scripts write — "web" never takes "web.x"'s)
-        if re.fullmatch(r"(files|copied|pruned|skips|skipped-folders|emptied|held|holds|(copied|pruned|kopia-ignores|opened|had-files|meant-empty|hold-since|back-held)\.[0-9a-f]{12})", rest):
-            p.rename(p.with_name(f".{new}.{rest}"))
+    for p in job_notes(Path(log_dir), old):
+        p.rename(p.with_name(f".{new}.{p.name[len(old) + 2:]}"))
     kd = CONFIG_DIR / "kopia"
     for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:
         if not any(p.name.startswith(j2["name"] + "--") for k2, j2 in all_jobs(state)
@@ -48249,13 +48653,19 @@ def br_unschedule(job: dict) -> None:
 
 
 def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
-    """Take destination idx (1-based, >1) out of a restic job as its own job again. Returns the new job."""
-    r = job["extra_repos"].pop(idx - 2)
+    """Take destination idx (1-based, >1) out of a restic job as its own job again. Returns the new job. (OSError, and nothing
+    changed: its notes about backups that are kept couldn't go along.)"""
+    r = job["extra_repos"].pop(idx - 2)      # (first: the name it had before the merge is free then)
     names = taken_job_names(state)
     name = r.get("merged_from") or f"{job['name']}-{idx}"
     base, n = name, 2
     while name in names:
         name, n = f"{base}-{n}", n + 1
+    try:
+        held_hand_over("restic", job, {**job, "name": name}, [r["repo"]])
+    except OSError:
+        job["extra_repos"].insert(idx - 2, r)
+        raise
     new = {k: v for k, v in json.loads(json.dumps(job)).items()
            if k not in ("extra_repos", "check", "drill", "restore_pref", "pre_steps")}
     new.update({"name": name, "repo": r["repo"], "password_file": r.get("password_file") or job.get("password_file", ""),
@@ -48287,8 +48697,6 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     if r.get("disabled"):      # (it was switched off: it doesn't start by itself because it became a job)
         new["timer_enabled"] = False
     state.setdefault("restic_jobs", []).append(new)
-    with contextlib.suppress(OSError):
-        held_hand_over(job, new, [r["repo"]])
     return new
 
 
@@ -48347,9 +48755,10 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
                                                               else f"  ('{a['name']}'s rules)"),
               "Pre-backup steps: both jobs' steps, each database dumped once per run.",
               "Notifications and limits: '" + a["name"] + "'s settings."]
-    if kind == "restic" and adv_value(a, "hold_days") != adv_value(b, "hold_days"):
-        keep = careful_hold(a, b)
-        lines.append("When many files are suddenly gone: " + next(l.split(" — ")[0] for l, v in ADV_CHOICES["hold_days"][2] if v == keep)
+    both = dict(a)
+    for k in careful_merge(both, b, kind):
+        q, _why, opts = ADV_CHOICES[k]
+        lines.append(f"{q.replace(' (restic)', '')}: " + next(l.split(" — ")[0] for l, v in opts if v == both[k])
                      + " (the more careful choice of the two, for every destination).")
     if (a.get("limits") or {}).get("auto_unlock") or (b.get("limits") or {}).get("auto_unlock"):
         lines.append("Always unlock: on — stale locks are removed on every destination before it's backed up"
@@ -48364,15 +48773,9 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
     return "\n".join(lines)
 
 
-def careful_hold(a: dict, b: dict) -> int:
-    """The more careful of two restic jobs' choices for a backup set aside: until released, 30 days, only that run."""
-    return min((adv_value(a, "hold_days"), adv_value(b, "hold_days")), key=[0, 30, -1].index)
-
-
 def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> None:
     """Fold job b into a (settings only — the caller rewrites a's files and removes b's)."""
-    if kind == "restic" and adv_value(a, "hold_days") != adv_value(b, "hold_days"):
-        a["hold_days"] = careful_hold(a, b)
+    careful_merge(a, b, kind)
     for r in restic_repos(b):
         e = {"repo": r["repo"], "import_existing": True, "tag": r.get("tag") or b["name"], "merged_from": b["name"],
              "password_file": r.get("password_file") or (str(RESTIC_SECRETS_DIR / f"{b['name']}.pass")
@@ -49111,7 +49514,7 @@ def doctor_checks(state: dict) -> list[dict]:
     for c in crumb_problems(state):
         add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
             "Plug in the right one, or 🧭 scan and say it's a new one on purpose" if c["why"] == CRUMB_OTHER else
-            "Find where it went (🧭 scan)", "crumbfind")
+            "Find where it went, or say that the right one is there (🧭 scan)", "crumbfind")
     for kind, job in all_jobs(state):
         if kind in ("restic", "borg", "kopia", "tar"):
             sp = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh" if kind == "restic" else backup_script_path(kind, job["name"])
@@ -57695,6 +58098,10 @@ class BackupManagerApp(App):
 
     def _skipped_folders_menu(self, kind: str, job: dict) -> None:
         """📂 A folder of the job that its runs skip for now: what to do about it, one by one."""
+        after = adv_value(job, "away_days")
+        rule = "no old backup is removed, so its last good copies stay" if after == 0 else \
+            f"no old backup is removed for {after} days, then they're cleaned up again (your choice for this job, ⚙️ Advanced)" if after > 0 else \
+            "old backups are cleaned up all the same (your choice for this job, ⚙️ Advanced), so after a while none holds its files"
         empty_all = emptied_folders(kind, job)       # (every folder was empty: backed up, but nothing old is thinned)
         gone = list(dict.fromkeys([*skipped_folders(kind, job), *empty_all]))
         if not gone:
@@ -57729,10 +58136,10 @@ class BackupManagerApp(App):
                              "as it has files again, they're backed up too. Old backups are cleaned up again.")
             empty = os.path.isdir(path) and not os.path.islink(path)
             self._menu_fns(f"📂 {path}\n" + ("It held no files at the last run, like all of this job's folders. Until it has files "
-                           "again, no old backup is removed, so the last good copies stay (Prune Now waits too)." if path in empty_all else
+                           f"again, {rule}{' (Prune Now waits too)' if after == 0 else ''}." if path in empty_all else
                            "It's there, but empty, or its .sync marker is missing." if empty else "It isn't "
                            "there: is its drive or share away?") + ("" if path in empty_all else " Its runs skip it, the job's other "
-                           "folders are backed up, and no old backup is removed, so its last good copies stay. It's picked up again "
+                           f"folders are backed up, and {rule}. It's picked up again "
                            "by itself as soon as it's back."), [
                                ("⏳ Leave it like this (nothing to do)", lambda: None),
                                *([("✅ It's meant to be empty", lambda: self._confirm(
@@ -62926,6 +63333,12 @@ class BackupManagerApp(App):
             keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))
             unlock_on = merge_auto_unlock(keep, other)
             # both plans' pre-backup steps (a database dump…) run before the merged plan
+            careful_merge(keep, other, "backrest")
+            left = br_notes_hand_over(other, keep)      # (before its timer can run: a backup kept for 30 days stays kept)
+            if left:
+                keep.clear()
+                keep.update(before)
+                return False, left
             have = {_step_key(x) for x in keep.get("pre_steps") or []}
             for st in other.get("pre_steps") or []:
                 if _step_key(st) not in have:
@@ -62951,6 +63364,10 @@ class BackupManagerApp(App):
         before = json.loads(json.dumps(keep))
         if kind == "restic" and mode == "copy" and env_login_clash(keep, other):
             mode = "backup"    # (both need a login of the same kind: a copy could never run — its own backup instead)
+        try:      # (before its files are written: its timer may run at once, and clean up a backup that was promised to stay)
+            notes = held_hand_over(kind, other, keep)
+        except OSError as e:
+            return False, f"the notes about backups that are kept couldn't be handed over ({e.strerror or e})"
         merge_jobs(keep, other, schedule, excl, mode, kind)
         keep["timer_enabled"] = bool(before.get("timer_enabled", True) or other.get("timer_enabled", True))
         ok, msg = write_whole_job(kind, keep, self.state)      # (with the steps and limits that came with the job folded in)
@@ -62960,6 +63377,7 @@ class BackupManagerApp(App):
                              ") — turn it on from the job's row (Toggle Timer) or with "
                              f"systemctl --user enable --now {job_stem(kind, keep)}.timer")
         if not ok:
+            hand_over_undo(notes)
             keep.clear()
             keep.update(before)
             if not keep.get("limits"):
@@ -62970,12 +63388,17 @@ class BackupManagerApp(App):
             return False, msg + ("" if okb or "but timer enable failed" in msgb else
                                  f"\n⚠️ '{keep['name']}' couldn't be put back as it was either ({msgb}): open it with ✏️ Edit and save it.")
         pool.remove(other)
+        # (a removed job's "there's a breadcrumb at its destination" is forgotten, unless another job uses it by the settings on the disk. This
+        # job has it now, and they don't say so yet: without the note its next run took the bare folder of an unplugged drive)
+        seen = {f: f.read_bytes() for f in (CRUMB_STATE_DIR / f"{c['id']}.seen" for c in keep.get("crumbs") or []) if f.exists()}
         if kind == "restic":
-            with contextlib.suppress(OSError):
-                held_hand_over(other, keep)
             remove_restic_job_files(other["name"], other)
         else:
             remove_backup_job_files(kind, other["name"], other)
+        for f, was in seen.items():
+            with contextlib.suppress(OSError):
+                if not f.exists():
+                    f.write_bytes(was)
         for base in (check_unit_base(kind, other), drill_unit_base(kind, other)):
             run_systemctl_user("disable", "--now", f"{base}.timer")
             for ext in ("timer", "service"):
@@ -64203,6 +64626,7 @@ class BackupManagerApp(App):
                          "Proxmox's client repository (pbs-client) — see pbs.proxmox.com › Documentation › Backup "
                          "Client Installation — then: sudo apt install proxmox-backup-client.")
             return
+        adv: dict = {}
         fields = [
             {"kind": "input", "id": "name", "label": "Name:", "value": "pbs-home"},
             {"kind": "input", "id": "repo", "label": "Repository (user@realm@server:datastore):",
@@ -64215,7 +64639,8 @@ class BackupManagerApp(App):
              "options": [("Every night 02:30", "*-*-* 02:30:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
                          ("Only when I start it", "manual")]},
             {"kind": "input", "id": "keep", "label": "Keep daily/weekly/monthly (empty = the server prunes):",
-             "value": "7/4/6"}]
+             "value": "7/4/6"},
+            self._adv_field("pbs", adv)]
 
         def validate(v: dict) -> str | None:
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["name"].strip()):
@@ -64244,7 +64669,7 @@ class BackupManagerApp(App):
                    "fingerprint": v["fp"].strip(), "namespace": v["ns"].strip(),
                    "sources": parse_source_lines(v["src"]),
                    "schedule": v["schedule"],
-                   "keep": dict(zip(("daily", "weekly", "monthly"), kd)) if kd else {}}
+                   "keep": dict(zip(("daily", "weekly", "monthly"), kd)) if kd else {}, **adv}
             own = pbs_own_id([*self.state.get("pbs_jobs", []), job], job)
             if own:
                 job["backup_id"] = own
@@ -64573,7 +64998,12 @@ class BackupManagerApp(App):
         def go() -> None:
             made = []
             for i in sorted(idxs, reverse=True):      # from the back, so the numbers stay right
-                new = split_restic_dest(job, i, self.state)
+                try:
+                    new = split_restic_dest(job, i, self.state)
+                except OSError as e:
+                    made.append(f"❌ {restic_repos(job)[i - 1]['repo']} stays in '{job['name']}': the notes about its backups that are kept "
+                                f"couldn't go along ({e.strerror or e})")
+                    continue
                 ok, msg = write_whole_job("restic", new, self.state)      # (its limits too: they were shown and didn't apply)
                 made.append(("✅ " if ok or "timer" in msg else "⚠️ ") + f"'{new['name']}' → {new['repo']}" +
                             ("" if ok else f" ({msg[:120]})"))
@@ -64581,7 +65011,7 @@ class BackupManagerApp(App):
             save_state(self.state)
             log_activity("Merge", f"Split {len(idxs)} destination(s) off '{job['name']}'", "\n".join(made))
             self.refresh_all()
-            self._result("✂️ Split", True, "\n".join(made) + f"\n\n'{job['name']}' keeps {restic_repos(job)[0]['repo']}"
+            self._result("✂️ Split", not any(m.startswith("❌") for m in made), "\n".join(made) + f"\n\n'{job['name']}' keeps {restic_repos(job)[0]['repo']}"
                          + ("" if ok or "timer" in msg else f"\n⚠️ {msg}") + "\n\nEach job has the same folders, "
                          "schedule and excludes; every repository keeps its history." + note)
         self._confirm("✂️ Split it?", f"{len(idxs)} destination(s) of '{job['name']}' become separate jobs again "
@@ -64608,6 +65038,9 @@ class BackupManagerApp(App):
                 if m.pop("disabled", None):   # (a plan of its own has its timer: switched off, every run would fail)
                     res.append(f"▶ {m['plan_id']} was switched off as a destination: it backs up again now")
                 self.state["backrest_jobs"].append(m)
+                left = br_notes_hand_over(leader, m)
+                if left:
+                    res.append(f"⚠️ {m['plan_id']}: {left}")
                 ok, msg = install_br_job(m, None)
                 # (its own repository check comes back too — the merge had taken its timer away)
                 if ok and (m.get("check") or {}).get("enabled"):
@@ -65127,6 +65560,9 @@ class BackupManagerApp(App):
                 other.append(c["path"])
                 items.append((f"🔁 {c['path']}: the drive or folder there now is a new one, on purpose…",
                               lambda c=c: self._crumb_other_drive(c["path"])))
+            elif c["why"] != CRUMB_OTHER and c["role"] == "destination" and os.path.isdir(c["path"]) and c["path"] not in other:
+                other.append(c["path"])
+                items.append((f"✅ {c['path']}: that's the right drive or folder, put its breadcrumb back…", lambda c=c: self._crumb_put_back(c["path"])))
             cands = [f for f in found.get(c["id"], []) if os.path.normpath(f["path"]) != os.path.normpath(c["path"])]
             if not cands:
                 lost.append(f"• {title}: {c['role']} {c['path']} — {c['why']}; not found on any mounted disk")
@@ -65172,6 +65608,40 @@ class BackupManagerApp(App):
                       "only if you changed it on purpose (a new drive, say). If the wrong drive is plugged in, plug in the right one "
                       "instead: nothing needs changing then.\n\nA folder that's backed up or synced also needs its new .sync marker "
                       "(Enter on the job › 🧷 .sync Markers).", "Use It", go, variant="warning")
+
+    def _crumb_put_back(self, path: str) -> None:
+        """A destination without its breadcrumb: the drive's bare folder, or the right place after a power cut or a new, empty drive. Only
+        you can tell: nothing puts it back by itself."""
+        holds = folder_holds(path)
+
+        def go() -> None:
+            notes = []
+            for kind, job in all_jobs(self.state):
+                mine = [c for c in job.get("crumbs") or [] if c.get("path") == path and c.get("id")] if kind in ("restic", "borg", "tar", "sync") else []
+                if not mine:
+                    continue
+                for c in mine:
+                    with contextlib.suppress(OSError):
+                        (CRUMB_STATE_DIR / f"{c['id']}.seen").unlink(missing_ok=True)
+                ensure_job_crumbs(kind, job)
+                ok = (crumb_read(path) or {}).get("id") in [c["id"] for c in mine]
+                notes.append(("✅ " if ok else "❌ ") + job_title(kind, job) + ("" if ok else ": couldn't write there (read-only, or full?)"))
+                if not ok:      # (it stays refused: the folder may be the wrong one after all)
+                    CRUMB_STATE_DIR.mkdir(parents=True, exist_ok=True)
+                    for c in mine:
+                        (CRUMB_STATE_DIR / f"{c['id']}.seen").touch()
+            save_state(self.state)
+            log_activity("Breadcrumbs", f"{path}: the right drive or folder, its breadcrumb put back", "\n".join(notes))
+            self.refresh_all()
+            self._result("🧭 Breadcrumb", bool(notes) and not any(n.startswith("❌") for n in notes), f"{path}:\n\n" + "\n".join(notes) +
+                         "\n\nBackups go there again from the next run. A new, empty drive: a restic or Borg job says at that run how to let it "
+                         "begin there.")
+            self._doctor_run()
+        self._confirm("Is that the right drive?",
+                      f"{path} had a breadcrumb that tells your jobs it's the right place, and now it has none. There now: {holds}.\n\n"
+                      "Say yes when the right drive is plugged in (a power cut can take the breadcrumb along), or when it's a new, empty "
+                      "one on purpose. If the drive isn't plugged in, this is only its empty folder on this computer's own disk: your "
+                      "backups would go there.", "It's the Right One", go, variant="warning")
 
     def _crumb_move(self, old: str, new: str) -> None:
         def go() -> None:
@@ -67559,6 +68029,9 @@ class BackupManagerApp(App):
         fields.append(self._presteps_field("backrest", draft, lambda m: {
             **job, "maps": [{"host": x["host"], "snap": x["container"]} for x in parse_mappings(m.collect()["maps"])[0]]}))
 
+        adv = {k: job[k] for k in adv_keys(job, "backrest") if k in job}
+        fields.append(self._adv_field("backrest", adv))
+
         def validate(v: dict) -> str | None:
             why = oncalendar_problem(v.get("sched-custom") or "")
             if why:
@@ -67576,6 +68049,9 @@ class BackupManagerApp(App):
             if bad:
                 return bad
             for m in maps:
+                if m["host"].rstrip("/") not in [x["host"].rstrip("/") for x in job.get("maps") or []] and \
+                        not os.path.isdir(m["host"]) and os.path.exists(m["host"]):
+                    return f"{m['host']} is a file: map the folder it's in."
                 g = path_guard(m["container"])
                 if g and m["container"] not in ("/mnt", "/srv", "/media", "/opt"):
                     return f"{m['container']}: {g}."
@@ -67611,6 +68087,7 @@ class BackupManagerApp(App):
             if pick_dests:
                 for i, d in enumerate(br_dests(new)):
                     d["disabled"] = not v.get(f"dest{i}")
+            new.update(adv)
             new["pre_steps"], new["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
             lim = new.setdefault("limits", {})
             unlock = bool(lim.get("auto_unlock")) != bool(v.get("auto_unlock"))
@@ -67702,8 +68179,7 @@ class BackupManagerApp(App):
         again (restic stores content, not paths); older snapshots stay and still restore to the right place."""
         name = job.get("plan_id") or job["name"]
         if job.get("real_paths"):
-            self._result("🔁 Real paths", True, f"'{name}' already backs up the real folders:\n  " +
-                         "\n  ".join(br_live_paths(job)))
+            self._br_real_paths_back(job)
             return
         maps = job.get("maps", [])
         # (every destination's: they all switch)
@@ -67718,8 +68194,13 @@ class BackupManagerApp(App):
             return
         if not self._prime_sudo():
             return
-        gone = [r for _p, rs in pairs for r in rs
-                if subprocess.run(["sudo", "-n", "test", "-e", r], capture_output=True).returncode]
+        there = {r: folder_or_file(r) for _p, rs in pairs for r in rs}
+        files = [r for r, what in there.items() if what == "file"]
+        if files:      # (root's layer is put over folders: the plan stopped at every run, its other folders too)
+            self._result("🔁 Real paths", False, "These are single files, and with real paths root only backs up folders:\n  " +
+                         "\n  ".join(files) + "\n\nThe plan stays as it is, and goes on backing them up.")
+            return
+        gone = [r for r, what in there.items() if not what]
         if gone:
             self._result("🔁 Real paths", False, "These folders don't exist on this computer, so the backup would "
                          "fail:\n  " + "\n  ".join(gone) + "\n\nFix the mapping (✏️ Edit…) or create them first.")
@@ -67765,6 +68246,35 @@ class BackupManagerApp(App):
                 ("▶ Run the first backup now (recommended — the slow one, while you're watching)", run),
                 ("⏰ Let the timer do it at its next run", lambda: None)])
         self._confirm(f"🔁 Switch '{name}' to the real paths?", body, "🔁 Switch", go, variant="warning")
+
+    def _br_real_paths_back(self, job: dict) -> None:
+        """It reads the real folders: say which, and offer the plan's own paths again."""
+        name = job.get("plan_id") or job["name"]
+        now = f"'{name}' already backs up the real folders:\n  " + "\n  ".join(br_live_paths(job))
+        if job.get("added_paths"):
+            self._result("🔁 Real paths", True, now + "\n\nBack to the plan's own paths? Take its ➕ added folders out first (✏️ Edit).")
+            return
+
+        def back() -> None:
+            if not self._prime_sudo():
+                return
+            prev = json.loads(json.dumps(job))
+            for d in br_dests(job):
+                d.pop("real_paths", None)
+            ok, msg = install_br_job(job, None)
+            if not ok:
+                left = br_put_back(job, prev)
+                self._result("🔁 Real paths", False, f"Couldn't update the plan{'' if left else ' (nothing changed)'}: {msg}" +
+                             (f"\n\n{left}" if left else ""))
+                return
+            save_state(self.state)
+            self.refresh_all()
+            self._result("🔁 Real paths", True, f"'{name}' uses its own paths again, as Backrest did. Its next run reads every file once; nothing "
+                         "is uploaded again, and every snapshot stays.")
+        self._menu_fns(now, [("Leave it like this (recommended)", lambda: None), ("↩ Back to the plan's own paths…", lambda: self._confirm(
+            f"Back to '{name}'s own paths?", "New snapshots hold its folders under the names Backrest used:\n  " +
+            "\n  ".join(dict.fromkeys(p for d in br_dests(job) for p in d.get("paths") or [])) +
+            "\n\nNothing is uploaded again, and snapshots made since the switch stay.", "↩ Go back", back, variant="warning"))])
 
     def _handle_backrest_button(self, bid: str, forced: dict | None = None) -> bool:
         if not bid.startswith("btn-br-"):
@@ -71611,6 +72121,16 @@ class BackupManagerApp(App):
                           *getattr(self, "_engine_health_cache", {}).get(f"{engine}:{j['name']}", ("…", "…")))
         self._engine_health_at = 0.0
 
+    def _adv_field(self, kind: str, adv: dict) -> dict:
+        """A form row: ⚙️ Advanced… and whether anything there isn't as recommended. The choices are kept in `adv` until Save."""
+        def press(modal) -> None:
+            def chosen(v: dict | None) -> None:
+                if v is not None:
+                    adv.update(adv_from(v))
+                    modal.set_status("advanced", adv_summary(adv, kind, {}))
+            self.push_screen(FormModal("⚙️ Advanced", adv_fields(adv, kind, {}), "Use These", "primary", adv_problem), chosen)
+        return {"kind": "button", "id": "advanced", "label": "⚙️ Advanced…", "status": adv_summary(adv, kind, {}), "on_press": press}
+
     def _backup_job_fields(self, engine: str, j: dict, editing: bool) -> list[dict]:
         eng = BACKUP_ENGINES[engine]
         cur_sched = j.get("schedule", "*-*-* 02:00:00")
@@ -71735,9 +72255,11 @@ class BackupManagerApp(App):
 
         draft = {"pre_steps": [dict(x) for x in base.get("pre_steps") or []], "pre_strict": bool(base.get("pre_strict"))}
 
+        adv = {k: base[k] for k in adv_keys(base, engine) if k in base}
+
         def handle(v: dict | None) -> None:
             if v:
-                v.update(pre_steps=draft["pre_steps"], pre_strict=draft["pre_strict"])
+                v.update(pre_steps=draft["pre_steps"], pre_strict=draft["pre_strict"], adv=adv)
                 self._save_backup_entry(engine, v, existing)
 
         title = f"🛡️ Edit {eng['label']} Job: {existing['name']}" if editing else (
@@ -71748,6 +72270,7 @@ class BackupManagerApp(App):
         fields.append(self._presteps_field(engine, draft, lambda m: {
             "name": sanitize_slug(m.collect().get("name") or base.get("name", "")) or "new-job",
             "sources": list(m.collect().get("source") or [])}))
+        fields.append(self._adv_field(engine, adv))
         self.push_screen(FormModal(title, fields, "Save Job", "success", validate), handle)
 
     def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
@@ -71789,6 +72312,7 @@ class BackupManagerApp(App):
             "password_file": pass_file,
             "import_existing": bool(v.get("import")),
             "timer_enabled": True,
+            **(v.get("adv") or {}),
         }
         if eng["dwm"]:
             job.update({k: int(v.get(k) or 0) for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly")})

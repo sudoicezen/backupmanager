@@ -393,6 +393,7 @@ def test_review2_tier1(tmp_path, monkeypatch):
     monkeypatch.setattr(BM, "install_br_job", lambda j, _o: (True, ""))
     monkeypatch.setattr(BM, "install_pre_hook", lambda k, j: hooks.append(list(j.get("pre_steps") or [])) or (True, "Saved"))
     monkeypatch.setattr(BM, "br_unschedule", lambda j: None)
+    monkeypatch.setattr(BM, "br_notes_hand_over", lambda a, b: "")
     monkeypatch.setattr(BM, "install_limits", lambda *a: None)
     ok, msg = app._merge_apply("backrest", keep, other, "", "", "")
     assert ok and msg == "" and [s["command"] for s in keep["pre_steps"]] == ["echo a", "pg_dump x"] and hooks
@@ -10673,6 +10674,7 @@ async def test_convert_switches_the_plan_off_first_and_undoes_on_failure(bm, tmp
     monkeypatch.setattr(bm, "install_br_job", lambda j, pw: (calls.append(("plan", j["timer_enabled"])) or (True, "")))
     monkeypatch.setattr(bm, "br_convert_secret_bytes", lambda d: (b"pw-123\n", b""))
     monkeypatch.setattr(bm, "_run_quiet", lambda *a, **k: (3, "inactive"))
+    monkeypatch.setattr(bm, "br_not_compared", lambda j: [])      # (root's notes, through sudo)
     order = []
     real_run = bm.subprocess.run
 

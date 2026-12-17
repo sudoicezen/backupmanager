@@ -65,6 +65,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **13** (not released yet) — a plan with a folder that's away, or not compared yet, is run before it's converted; backups it keeps on purpose are still let go when their days are over.
 - **12** (not released yet) — a converted job's password is on the disk before the plan is switched off.
 - **11** (not released yet) — a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said.
 - **10** (not released yet) — Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off.

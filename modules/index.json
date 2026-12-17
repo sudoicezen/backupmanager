@@ -4,10 +4,10 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 12,
-   "sha256": "f6f98a85527dc6e3f74999cfadcd31d35e3fe3808f8fd8ece93514b91e719c38",
+   "version": 13,
+   "sha256": "cf979a1795e4b8c083e8afec18d71b2b4ce8a9099eccb0e7020c0409254a896d",
    "core_min": "2026.12.16.1",
-   "notes": "a converted job's password is on the disk before the plan is switched off"
+   "notes": "a plan with a folder that's away, or not compared yet, is run before it's converted; backups it keeps on purpose are still let go when their days are over"
   },
   "container_common.py": {
    "id": "container_common",

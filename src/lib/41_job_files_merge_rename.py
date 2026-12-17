@@ -632,32 +632,112 @@ def merge_candidates(state: dict) -> list[dict]:
     return out
 
 
-def held_hand_over(a: dict, b: dict, repos: list[str] | None = None) -> None:
-    """The note of which destinations hold a backup set aside (many files were suddenly gone) goes along from job a to job b:
-    all of it (a merge; a's own stays, for when it's brought back), or only these repositories' (a split: moved). Without it
-    the script never lets those snapshots go, and the menu doesn't offer to."""
-    fa, fb = (RESTIC_LOGS_DIR / f".{j['name']}.held" for j in (a, b))
+def note_hash(text: str) -> str:
+    """The scripts' own key for a destination or folder in a note's name: the start of its md5."""
+    return hashlib.md5(text.encode("utf-8", "surrogateescape"), usedforsecurity=False).hexdigest()[:12]
+
+
+def held_hand_over(kind: str, a: dict, b: dict, repos: list[str] | None = None) -> list[tuple[Path, bytes | None]]:
+    """What job a's script noted about its destinations goes along to job b: which backups are kept because files were suddenly gone,
+    and which folders were away and aren't compared yet. All of it (a merge: copied, a's own stays for when it's brought back), or only
+    these repositories' (a split: moved). Without it the next clean-up removes a backup that was promised to stay, or restic's is never
+    let go. Returns what the files were (hand_over_undo). OSError: nothing was handed over."""
+    logs = RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
+    undo: list[tuple[Path, bytes | None]] = []
 
     def lines(f: Path) -> list[str]:
         try:
-            return f.read_text(errors="replace").split()
-        except OSError:
+            return [x for x in f.read_text(errors="surrogateescape").splitlines() if x]
+        except FileNotFoundError:
             return []
 
     def write(f: Path, have: list[str]) -> None:
+        undo.append((f, f.read_bytes() if f.exists() else None))
+        if not have:
+            f.unlink(missing_ok=True)
+            return
         put_file(f, "".join(x + "\n" for x in have), None)
-    mine, rest = lines(fa), []
-    if repos is not None:      # (the script's own key: the start of the address's md5)
-        want = {hashlib.md5(r.encode(), usedforsecurity=False).hexdigest()[:12] for r in repos}
-        rest, mine = [x for x in mine if x not in want], [x for x in mine if x in want]
-    if not mine:
-        return
-    write(fb, list(dict.fromkeys(lines(fb) + mine)))
-    if repos is not None:
-        if rest:
-            write(fa, rest)
-        else:
-            fa.unlink(missing_ok=True)
+
+    def note(j: dict, what: str) -> Path:
+        return logs / f".{j['name']}.{what}"
+
+    # (b may write the same folder another way: its script looks for its own spelling)
+    spelled = {_norm_loc(s): s for s in job_sources(b)}
+
+    def as_b(line: str) -> str:
+        f = line.split("\t", 2)
+        return "\t".join([*f[:2], spelled.get(_norm_loc(f[2]), f[2])]) if len(f) == 3 else line
+    want = {note_hash(r) for r in (repos if repos is not None else [x["repo"] for x in restic_repos(a)])}
+    try:
+        mine = [x for x in lines(note(a, "held")) if repos is None or x in want]
+        if mine:
+            write(note(b, "held"), list(dict.fromkeys(lines(note(b, "held")) + mine)))
+            if repos is not None:
+                write(note(a, "held"), [x for x in lines(note(a, "held")) if x not in want])
+        for what in JOB_NOTES_BY_DEST:
+            for h in sorted(want):
+                src, dst = note(a, f"{what}.{h}"), note(b, f"{what}.{h}")
+                got = lines(src)
+                if not got:
+                    continue
+                got = [as_b(x) for x in got] if what == "hold-since" else got
+                write(dst, list(dict.fromkeys(lines(dst) + got)) if what != "compared" else got[:1])
+                if repos is not None:
+                    write(src, [])
+        # (that a folder had files: else b takes one that's empty now for one that always was)
+        for s in job_sources(a):
+            src, dst = note(a, f"had-files.{note_hash(s)}"), note(b, f"had-files.{note_hash(spelled.get(_norm_loc(s), s))}")
+            if src.exists() and not dst.exists():
+                undo.append((dst, None))
+                shutil.copy2(src, dst)
+    except OSError:
+        hand_over_undo(undo)
+        raise
+    return undo
+
+
+def hand_over_undo(undo: list[tuple[Path, bytes | None]]) -> None:
+    for f, was in reversed(undo):
+        with contextlib.suppress(OSError):
+            if was is None:
+                f.unlink(missing_ok=True)
+            else:
+                f.write_bytes(was)
+
+
+BR_HAND_OVER_SH = r"""cd "$1" 2>/dev/null || exit 0      # (no plan ran here yet: nothing noted)
+for f in ".held-$2-"* ".hold-since-$2-"* ".had-files-$2-"*; do
+    [ -f "$f" ] || continue
+    h=${f##*-}
+    case "$f" in
+        .held-*) : >> ".held-$3-$h" || exit 1 ;;
+        .hold-since-*) t=".hold-since-$3-$h"; : >> "$t" && n=$(grep -vxFf "$t" -- "$f"); [ -z "$n" ] || printf '%s\n' "$n" >> "$t" || exit 1 ;;
+        *) [ -e ".had-files-$3-$h" ] || cp -p -- "$f" ".had-files-$3-$h" || exit 1 ;;
+    esac
+done
+exit 0"""
+
+
+def br_job_hash(job: dict) -> str:
+    """A plan's key in the names of root's notes about it (br_script)."""
+    return hashlib.sha256(str(job["name"]).encode()).hexdigest()[:12]
+
+
+def br_notes_hand_over(a: dict, b: dict) -> str:
+    """Root's notes about plan a go along to plan b too (as held_hand_over: a merge, a split). Both keep them: a note about a
+    repository a plan doesn't have is never looked at. "" = done, else why not. Needs cached sudo."""
+    rc, out = _run_quiet(["sudo", "-n", "sh", "-c", BR_HAND_OVER_SH, "sh", BR_CACHE_DIR, br_job_hash(a), br_job_hash(b)], timeout=30)
+    return "" if rc == 0 else f"root's notes about backups that are kept couldn't be handed over ({out.strip()[-200:] or 'no answer'})"
+
+
+def br_not_compared(job: dict) -> list[str] | None:
+    """The folders of a plan that were away or empty, and that no run has compared with the backup from before yet. None: couldn't look.
+    Needs cached sudo."""
+    rc, out = _run_quiet(["sudo", "-n", "sh", "-c", 'cat -- "$1"/.hold-since-"$2"-* 2>/dev/null; exit 0', "sh", BR_CACHE_DIR, br_job_hash(job)], timeout=30)
+    if rc != 0:
+        return None
+    rows = [x.split("\t", 2) for x in out.splitlines()]
+    return list(dict.fromkeys(r[2] for r in rows if len(r) == 3 and not r[1].startswith("?")))
 
 
 # --- ✏️ rename a job: new name for its files and timers, same backups ---
@@ -753,10 +833,8 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
         notes.append(f"{moved} log file(s) kept with it")
     # its own records next to the logs (.<name>.kopia-ignores.<hash>, .files, .skips…): Kopia's says which ignore
     # rules THIS job added — without it the next run clears every ignore rule, yours too
-    for p in list(Path(log_dir).glob(f".{old}.*")) if Path(log_dir).is_dir() else []:
-        rest = p.name[len(old) + 2:]   # (only the records the scripts write — "web" never takes "web.x"'s)
-        if re.fullmatch(r"(files|copied|pruned|skips|skipped-folders|emptied|held|holds|(copied|pruned|kopia-ignores|opened|had-files|meant-empty|hold-since|back-held)\.[0-9a-f]{12})", rest):
-            p.rename(p.with_name(f".{new}.{rest}"))
+    for p in job_notes(Path(log_dir), old):
+        p.rename(p.with_name(f".{new}.{p.name[len(old) + 2:]}"))
     kd = CONFIG_DIR / "kopia"
     for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:
         if not any(p.name.startswith(j2["name"] + "--") for k2, j2 in all_jobs(state)

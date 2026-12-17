@@ -448,7 +448,7 @@ def br_convert_job(job: dict, state: dict, extra_excludes: list[str] | None = No
            "converted_from": job.get("plan_id") or job["name"], "created": time.time(), **main,
            "extra_repos": [repo(d) for d in dests[1:]]}
     out["source"] = out["sources"][0]
-    for k in ("alert", "alert_extras", "alert_repeat", "pre_steps", "pre_strict", "limits"):
+    for k in ("alert", "alert_extras", "alert_repeat", "pre_steps", "pre_strict", "limits", "away_days"):
         if k in job:
             out[k] = json.loads(json.dumps(job[k]))
     return out

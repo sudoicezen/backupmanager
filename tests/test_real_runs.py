@@ -2660,22 +2660,23 @@ def test_syncthing_folder_problems_read_for_real(tmp_path):
 def test_pbs_job_includes_disks_mounted_inside_its_folders(tmp_path):
     """proxmox-backup-client never crosses into another filesystem by itself: a disk mounted inside a chosen folder is
     passed with --include-dev (as restic jobs back it up); a network mount isn't, and what stays out is logged."""
-    fake = tmp_path / "bin"
-    fake.mkdir()
-    (fake / "findmnt").write_text("#!/bin/sh\nprintf '/srv/data/photos ext4\\n/srv/data/nas nfs4\\n/other xfs\\n'\n")
-    (fake / "proxmox-backup-client").write_text('#!/bin/sh\necho "$@" > "$ARGS"\necho "skip mount point: /srv/data/nas"\n')
+    fake, data = tmp_path / "bin", tmp_path / "data"      # (a folder that isn't there is left out: it was /srv/data)
+    fake.mkdir(), data.mkdir()
+    (data / "f").write_text("x")
+    (fake / "findmnt").write_text(f"#!/bin/sh\nprintf '{data}/photos ext4\\n{data}/nas nfs4\\n/other xfs\\n'\n")
+    (fake / "proxmox-backup-client").write_text(f'#!/bin/sh\necho "$@" > "$ARGS"\necho "skip mount point: {data}/nas"\n')
     for f in fake.iterdir():
         f.chmod(0o755)
-    s = BM.pbs_script({"name": "x", "sources": ["/srv/data/"], "repository": "u@pbs@h:ds", "password_file": "/p"})
+    s = BM.pbs_script({"name": "x", "sources": [f"{data}/"], "repository": "u@pbs@h:ds", "password_file": "/p"})
     env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "ARGS": str(tmp_path / "args")}
     r = subprocess.run(["bash", "-c", s], env=env, capture_output=True, text=True, timeout=60)
     args = (tmp_path / "args").read_text()
-    assert "--include-dev /srv/data/photos" in args and "nas" not in args and "/other" not in args, args
-    assert "left out" in r.stdout and "/srv/data/nas" in r.stdout, r.stdout
+    assert f"--include-dev {data}/photos" in args and "nas" not in args and "/other" not in args, args
+    assert "left out" in r.stdout and f"{data}/nas" in r.stdout, r.stdout
     whole = BM.pbs_script({"name": "x", "sources": ["/"], "repository": "u@pbs@h:ds", "password_file": "/p"})
     subprocess.run(["bash", "-c", whole], env=env, capture_output=True, text=True, timeout=60)
     args = (tmp_path / "args").read_text()                 # (a whole-system backup: every disk mounted anywhere)
-    assert "--include-dev /srv/data/photos" in args and "--include-dev /other" in args, args
+    assert f"--include-dev {data}/photos" in args and "--include-dev /other" in args, args
     (fake / "proxmox-backup-client").write_text('#!/bin/sh\necho "connection refused"\nexit 1\n')
     r = subprocess.run(["bash", "-c", s], env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 1 and "FAILED" in r.stdout

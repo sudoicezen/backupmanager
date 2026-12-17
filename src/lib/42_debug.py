@@ -654,13 +654,19 @@ def br_unschedule(job: dict) -> None:
 
 
 def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
-    """Take destination idx (1-based, >1) out of a restic job as its own job again. Returns the new job."""
-    r = job["extra_repos"].pop(idx - 2)
+    """Take destination idx (1-based, >1) out of a restic job as its own job again. Returns the new job. (OSError, and nothing
+    changed: its notes about backups that are kept couldn't go along.)"""
+    r = job["extra_repos"].pop(idx - 2)      # (first: the name it had before the merge is free then)
     names = taken_job_names(state)
     name = r.get("merged_from") or f"{job['name']}-{idx}"
     base, n = name, 2
     while name in names:
         name, n = f"{base}-{n}", n + 1
+    try:
+        held_hand_over("restic", job, {**job, "name": name}, [r["repo"]])
+    except OSError:
+        job["extra_repos"].insert(idx - 2, r)
+        raise
     new = {k: v for k, v in json.loads(json.dumps(job)).items()
            if k not in ("extra_repos", "check", "drill", "restore_pref", "pre_steps")}
     new.update({"name": name, "repo": r["repo"], "password_file": r.get("password_file") or job.get("password_file", ""),
@@ -692,8 +698,6 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     if r.get("disabled"):      # (it was switched off: it doesn't start by itself because it became a job)
         new["timer_enabled"] = False
     state.setdefault("restic_jobs", []).append(new)
-    with contextlib.suppress(OSError):
-        held_hand_over(job, new, [r["repo"]])
     return new
 
 
@@ -752,9 +756,10 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
                                                               else f"  ('{a['name']}'s rules)"),
               "Pre-backup steps: both jobs' steps, each database dumped once per run.",
               "Notifications and limits: '" + a["name"] + "'s settings."]
-    if kind == "restic" and adv_value(a, "hold_days") != adv_value(b, "hold_days"):
-        keep = careful_hold(a, b)
-        lines.append("When many files are suddenly gone: " + next(l.split(" — ")[0] for l, v in ADV_CHOICES["hold_days"][2] if v == keep)
+    both = dict(a)
+    for k in careful_merge(both, b, kind):
+        q, _why, opts = ADV_CHOICES[k]
+        lines.append(f"{q.replace(' (restic)', '')}: " + next(l.split(" — ")[0] for l, v in opts if v == both[k])
                      + " (the more careful choice of the two, for every destination).")
     if (a.get("limits") or {}).get("auto_unlock") or (b.get("limits") or {}).get("auto_unlock"):
         lines.append("Always unlock: on — stale locks are removed on every destination before it's backed up"
@@ -769,15 +774,9 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
     return "\n".join(lines)
 
 
-def careful_hold(a: dict, b: dict) -> int:
-    """The more careful of two restic jobs' choices for a backup set aside: until released, 30 days, only that run."""
-    return min((adv_value(a, "hold_days"), adv_value(b, "hold_days")), key=[0, 30, -1].index)
-
-
 def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> None:
     """Fold job b into a (settings only — the caller rewrites a's files and removes b's)."""
-    if kind == "restic" and adv_value(a, "hold_days") != adv_value(b, "hold_days"):
-        a["hold_days"] = careful_hold(a, b)
+    careful_merge(a, b, kind)
     for r in restic_repos(b):
         e = {"repo": r["repo"], "import_existing": True, "tag": r.get("tag") or b["name"], "merged_from": b["name"],
              "password_file": r.get("password_file") or (str(RESTIC_SECRETS_DIR / f"{b['name']}.pass")
@@ -1516,7 +1515,7 @@ def doctor_checks(state: dict) -> list[dict]:
     for c in crumb_problems(state):
         add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
             "Plug in the right one, or 🧭 scan and say it's a new one on purpose" if c["why"] == CRUMB_OTHER else
-            "Find where it went (🧭 scan)", "crumbfind")
+            "Find where it went, or say that the right one is there (🧭 scan)", "crumbfind")
     for kind, job in all_jobs(state):
         if kind in ("restic", "borg", "kopia", "tar"):
             sp = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh" if kind == "restic" else backup_script_path(kind, job["name"])

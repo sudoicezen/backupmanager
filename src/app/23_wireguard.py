@@ -407,7 +407,7 @@
                 had6 = "::/0" in gw.get("allowed_ips", "")
                 wg_route_peers(t, t["routing"])
                 gw["allowed_ips"] = ", ".join(x for x in gw["allowed_ips"].split(", ") if had6 or x != "::/0")
-                if lost or not ips:
+                if lost or not gw.get("endpoint"):
                     note += (f"\n⚠️ The server's address ({lost or 'none'}) couldn't be looked up, so it isn't kept "
                              "out of the tunnel — the tunnel may not come up. Set the endpoint to an IP address, or "
                              "use 🧭 Routing once it resolves.")
@@ -1066,7 +1066,7 @@
                 problems.append("it has no PrivateKey")
         if not new.get("address"):
             problems.append("it has no Address")
-        lost = wg_takeover_problem(text, new)
+        lost = wg_peers_problem(text, new)
         if lost:
             problems.append(f"{lost}, and a device would be lost")
         if problems:

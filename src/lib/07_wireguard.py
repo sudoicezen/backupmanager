@@ -229,15 +229,17 @@ def wg_gateway_peer(t: dict) -> dict:
 
 
 def wg_endpoint_ips(peers: list[dict]) -> tuple[list[str], str]:
-    """The IPv4 addresses of the peers' own servers, which must stay out of the tunnel; and the name that can't be looked up."""
+    """The IPv4 addresses of the peers' own servers, which must stay out of the tunnel; and a name that can't be looked up (the
+    others' addresses are there all the same)."""
     out: list[str] = []
+    lost = ""
     for p in peers:
         host = str(p.get("endpoint") or "").rsplit(":", 1)[0].strip("[]")
         ips, _err = resolve_targets(host)
         if host and not ips:
-            return [], host
+            lost = lost or host
         out += [x for x in ips if ":" not in x and x not in out]
-    return out, ""
+    return out, lost
 
 
 def wg_route_peers(t: dict, routing: dict) -> None:
@@ -390,7 +392,7 @@ def wg_conf_lines(text: str):
             yield "set", k.strip(), v.strip(), com
 
 
-def wg_takeover_problem(text: str, new: dict) -> str:
+def wg_peers_problem(text: str, new: dict) -> str:
     """Why a config can't be rewritten without losing a device ("" = it can)."""
     keys: list[int] = []
     for kind, k, _v, _com in wg_conf_lines(text):

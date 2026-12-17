@@ -285,7 +285,8 @@ echo $! > "$SI/child"
 wait
 """
 DRIVER = """
-import asyncio, contextlib, json, os, shutil, subprocess, sys
+import asyncio, contextlib, json, os, shutil, signal, subprocess, sys
+signal.signal(signal.SIGINT, lambda *a: None)      # (as when the app has handed the terminal to a program)
 sys.path.insert(0, sys.argv[1])
 from conftest import load_bm, write_state
 from pathlib import Path
@@ -332,6 +333,9 @@ async def main():
         app.trigger_manual_sync(job, after=got.append)
         out["started"] = await until(lambda: (SI / "child").exists() or got) and not got
         out["ended"] = []
+        os.killpg(0, signal.SIGINT)      # (Ctrl+C in the terminal, at a password question or in a program it was lent to)
+        await asyncio.sleep(1)
+        out["after ctrl-c"] = [list(got), len(app._manual_sync_units())]
         if out["started"]:
             for t in SI.glob("ticket-*"):      # (a long run: sudo has forgotten the password, so Stop asks again)
                 t.unlink()
@@ -372,6 +376,7 @@ def test_sync_now_and_stop_of_a_root_sync_where_sudo_asks_for_a_password(tmp_pat
     assert out["args"][1:] == ["--allow-deletes", "5", "gd:a $HOME b", "0"]
     assert out["args"][0] == str(BM.ROOT_SYNC_STATE_DIR), "the same HOME as its timer's run"
     assert any("press Save" in t for t in out["no script"])
+    assert out["after ctrl-c"] == [[], 1], "Ctrl+C meant for something else made the app lose the run, which went on"
     assert out["started"] and out["ended"] == [130] and out["child gone"] and out["listed"] == []
     assert (si / "stopped").exists()
     assert not [ln for ln in (si / "log").read_text().splitlines() if ln.startswith("0 ")], "sudo without a terminal"
@@ -388,3 +393,103 @@ def test_manual_run_gets_what_the_timers_service_gives(world):
         assert props == [ln for ln in service if ln.startswith(("Environment=", "ProtectHome="))] and props
         assert unit.endswith(".service") and f"--unit={unit}" in cmd
     assert "-p" in cmd and not any("ProtectHome" in x for x in BM.root_sync_now_cmd({**job_of(world, "root cron"), "dest": "/mnt/y"}, ["/x"])[1])
+
+
+# ---------- met while checking the fixes above ----------
+def test_undo_of_a_removed_two_way_sync_starts_afresh(world):
+    """What it knew from before it was removed (a version before .15 left that behind) made its first run delete on the other
+    side whatever was deleted meanwhile. Run for real: the file comes back instead."""
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    job = job_of(world, "manual", "tw", mode="bisync", tool="rclone")
+    st = {"syncs": [job]}
+    for d in ("a", "b"):
+        assert BM.ensure_sync_marker(str(world.tmp / d))[0]
+    for n in range(6):
+        (world.tmp / "a" / f"f{n}").write_text(f"{n}")
+    assert BM.apply_sync_job(st, job)[0]
+    run = lambda j: subprocess.run(["bash", j["script_path"]], capture_output=True, text=True, timeout=200, start_new_session=True)  # noqa: E731
+    first = run(job)
+    if first.returncode:
+        pytest.skip(f"two-way syncs don't run here: {first.stderr[-200:]}")
+    assert (world.tmp / "b" / "f0").exists() and any(f.exists() for f in BM.sync_baselines(st, job))
+    before, a = json.loads(json.dumps(job)), app_like(world)
+    Path(job["script_path"]).unlink()
+    (world.tmp / "a" / "f0").unlink()
+    undo(a, world, [before], "removed", "tw")
+    assert a.said[-1][0], a.said
+    run(a.state["syncs"][0])
+    assert (world.tmp / "b" / "f0").exists(), "deleted on the other side"
+
+
+def test_undo_never_leaves_settings_half_changed(world, monkeypatch):
+    """An error of any kind while the old version is set up: the page and what runs stay as they are."""
+    job = job_of(world, "your timer")
+    assert BM.apply_sync_job({"syncs": [job]}, job)[0]
+    was, a, real = json.loads(json.dumps(job)), app_like(world, job), BM.render_sync_script
+
+    def render(st, j):
+        if j["trigger"] == "realtime":
+            raise KeyError("a key old copies don't have")
+        return real(st, j)
+    monkeypatch.setattr(BM, "render_sync_script", render)
+    undo(a, world, [job_of(world, "realtime")])
+    assert not a.said[-1][0] and a.state["syncs"] == [was] and running(world) == {("you", "timer")}
+
+
+def test_a_restored_cron_sync_without_crontab_takes_roots_timer_away(world, monkeypatch):
+    job = job_of(world, "root timer")
+    assert BM.apply_sync_job({"syncs": [job]}, job)[0]
+    before, a, which = {"syncs": [json.loads(json.dumps(job))]}, app_like(world), shutil.which
+    monkeypatch.setattr(BM.shutil, "which", lambda x, *k, **kw: None if x == "crontab" else which(x, *k, **kw))
+    monkeypatch.setattr(BM, "load_state", lambda: {**json.loads(json.dumps(BM.DEFAULT_STATE)), "syncs": [job_of(world, "your cron")]})
+    a._cfgbak_restored({"written": [BM._portable_path(BM.STATE_FILE)], "same": 0, "baks": 0, "failed": [], "refused": [], "reference": [],
+                        "enabled": [], "skipped_enable": [], "enable_failed": []}, {"app"}, "", before)
+    assert ("root", "timer") not in running(world)
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_switch_to_encrypted_says_what_really_runs(world, monkeypatch, ok):
+    """Refused, the job was listed as encrypted while its script went on copying plain files."""
+    job = job_of(world, "your timer", "c1", tool="rclone")
+    assert BM.apply_sync_job({"syncs": [job]}, job)[0]
+    job["dest"] = "cloud:x"
+    job.pop("dests", None)
+    was, a, menu = json.loads(json.dumps(job)), app_like(world, job), []
+    monkeypatch.setattr(BM, "plain_cloud_remote", lambda d: "cloud:" if d.startswith("cloud:") else "")
+    monkeypatch.setattr(BM, "remote_trusted", lambda st, r: False)
+    monkeypatch.setattr(BM, "crypt_for", lambda r: "cloud-crypt")
+    monkeypatch.setattr(BM, "ensure_sync_marker", lambda *x, **k: (True, ""))
+    real = BM.apply_sync_job
+    monkeypatch.setattr(BM, "apply_sync_job", lambda st, j, old=None: (False, "no") if not ok and "crypt" in j["dest"] else real(st, j, old))
+    a._menu_fns = lambda title, items: menu.extend(items)
+    BM.BackupManagerApp._crypt_offer_sync(a, job)
+    menu[0][1]()
+    assert a.said[-1][0] is ok and ("cloud-crypt:" in a.state["syncs"][0]["dest"]) is ok
+    assert ok or (a.state["syncs"][0]["dest"] == was["dest"] and "still copies plain files" in a.said[-1][1])
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_a_removed_remote_stays_listed_where_the_script_still_names_it(world, monkeypatch, ok):
+    job = job_of(world, "root timer", "d1", tool="rsync")
+    assert BM.apply_sync_job({"syncs": [job]}, job)[0]
+    BM.set_sync_dests(job, [str(world.tmp / "b"), "gone:x"])
+    a = app_like(world, job)
+    a.log_streaming, told = False, []
+    a.set_status = told.append
+    real = BM.subprocess.run
+    monkeypatch.setattr(BM.subprocess, "run", lambda c, *x, **k: subprocess.CompletedProcess(c, 0, "", "") if c[0] == "rclone" else real(c, *x, **k))
+    monkeypatch.setattr(BM, "fh_keep", lambda *x: None)
+    apply = BM.apply_sync_job
+    monkeypatch.setattr(BM, "apply_sync_job", lambda st, j, old=None: apply(st, j, old) if ok else (False, "no"))
+    BM.BackupManagerApp._delete_remote_and_cascade(a, "gone:", True)
+    assert ("gone:" in a.state["syncs"][0]["dest"]) is not ok and ("Still set to copy" in told[-1]) is not ok and a.primed == 1
+
+
+def test_the_doctors_rewrite_asks_for_sudo_for_a_root_sync(world):
+    job = job_of(world, "root timer")
+    a = app_like(world, job)
+    a._doctor_refresh_safe = lambda *x: None
+    world.sudo = False
+    BM.BackupManagerApp._doctor_fix(a, "sync", job, "regen")
+    assert a.primed == 1 and not running(world)

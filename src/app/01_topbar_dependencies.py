@@ -273,6 +273,7 @@
         removed_mounts = 0
         removed_syncs = 0
         removed_restic = 0
+        unchanged: list[str] = []   # syncs with other destinations too, whose script couldn't be changed
         root_kept: list[str] = []   # syncs root still runs (its schedule couldn't be taken down): kept, said
 
         if cascade:
@@ -317,8 +318,13 @@
                 elif len(remaining_dests) < len(dest_parts):   # (only some destinations used it: the rest stay)
                     old = dict(s)
                     set_sync_dests(s, remaining_dests)
-                    apply_sync_job(self.state, s, old)
-                    removed_syncs += 1
+                    if s.get("trigger") == "cron-root":
+                        self._prime_sudo()
+                    if apply_sync_job(self.state, s, old)[0]:
+                        removed_syncs += 1
+                    else:      # (its script still names it: listed that way, and said)
+                        put_back_sync_job(self.state, s, old)
+                        unchanged.append(s.get("label") or s["id"])
 
             # (a job's destinations one by one: only those on this remote go — a job whose FIRST destination is on it
             # but that has others is kept as it is and named, to be edited: its other destinations stay protected)
@@ -356,6 +362,8 @@
 
         kept = (f" ⚠️ Still run by root (its schedule couldn't be taken down — remove again): {', '.join(root_kept)}."
                 if root_kept else "")
+        if unchanged:
+            kept += f" ⚠️ Still set to copy to {prefix} too, which fails now: {', '.join(unchanged)} — open and take it out."
         if to_edit:
             kept += (f" ⚠️ Kept, to edit: {', '.join(to_edit)} — their first destination was on {prefix}; "
                      "their other destinations stay as they are.")

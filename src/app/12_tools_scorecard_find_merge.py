@@ -925,11 +925,17 @@
                 self._result("🔐 Encrypted", False, "That job isn't there any more, so nothing was done.")
                 return
             job = now
+            if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                self._result("🔐 Encrypted", False, "Root runs this sync, so this needs sudo, and it wasn't given. Nothing was changed.")
+                return
             old = json.loads(json.dumps(job))
             set_sync_dests(job, [crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
                                  for d in sync_dests(job)])
             ok, msg = apply_sync_job(self.state, job, old)
-            for d in sync_dests(job):
+            if not ok:      # (listed as encrypted while its script went on copying plain files)
+                bad = put_back_sync_job(self.state, job, old)
+                msg = f"Not switched: it still copies plain files to {remote}. {msg}" + (f"\n{bad}" if bad else "")
+            for d in sync_dests(job) if ok else []:
                 if d.startswith(crypt + ":"):
                     ensure_sync_marker(d, self.state.get("mounts", []), create_folder=True)
             save_state(self.state)

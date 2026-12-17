@@ -1151,10 +1151,13 @@
         try:
             # (its own process group: ⏹ Stop reaches everything it started — each destination runs in the
             # background inside the script — the way systemd stops a timer's run. Root's is a unit instead, and sudo
-            # stays in this terminal's session: in a new one it doesn't find your password and refuses)
+            # stays in this terminal's session: in a new one it doesn't find your password and refuses. A group of its
+            # own there too: Ctrl+C at a password question ended the waiting sudo, and the run went on unseen)
+            apart = {"start_new_session": True} if not root else \
+                {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
             proc = await asyncio.create_subprocess_exec(      # (no keyboard: never a prompt on the app's screen)
                 *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                start_new_session=not root)
+                **apart)
             # (shown under ⚡ Running now and in 📈 progress like a backup — the owner, 2026-12-14)
             ms = self.__dict__.setdefault("_manual_syncs", {})
             sid = str(job["id"])

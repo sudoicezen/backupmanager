@@ -515,9 +515,9 @@
                         not any(x.get("id") == j.get("id") and not x.get("paused") for x in before.get("syncs") or []):
                     j["paused"] = True
                     off.append(sync_name(j))
-                if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab"):
-                    continue
                 was = here.get(j.get("id")) or {}
+                if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab") and was.get("trigger") != "cron-root":
+                    continue
                 if was.get("trigger") != "cron-root":
                     ok, msg = apply_sync_job(self.state, j, dict(j))
                 else:

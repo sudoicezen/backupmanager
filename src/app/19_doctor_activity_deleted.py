@@ -271,7 +271,7 @@
             return
         try:
             if act == "regen":
-                if kind in ("backrest", "snapshot") and not self._prime_sudo():
+                if (kind in ("backrest", "snapshot") or kind == "sync" and job.get("trigger") == "cron-root") and not self._prime_sudo():
                     return
                 if kind in ("restic", "borg", "kopia", "tar"):
                     ok, msg = self._regenerate_job(kind, job)
@@ -439,8 +439,12 @@
         if "cron-root" in (job.get("trigger"), (live or {}).get("trigger")) and not self._prime_sudo():
             return False, ["It's run by root (before or after that change), so this needs sudo, and it wasn't given. Nothing was changed."]
         if live is None:      # (it was removed: nothing of it is installed)
+            job.pop("script_path", None)      # (as ♻ Deleted does: a two-way sync starts afresh, or files deleted meanwhile were deleted on the other side)
             syncs.append(job)
-            ok2, m2 = apply_sync_job(self.state, job)
+            try:
+                ok2, m2 = apply_sync_job(self.state, job)
+            except Exception as e:  # noqa: BLE001
+                ok2, m2 = False, f"its files couldn't be written: {e}"
         else:
             was = json.loads(json.dumps(live))
             live.clear()
@@ -448,10 +452,13 @@
             job = live
             try:
                 ok2, m2 = apply_sync_job(self.state, job, was)
-            except OSError as e:      # (a full disk)
-                ok2, m2 = False, f"its files couldn't be written: {e.strerror or e}"
+            except Exception as e:  # noqa: BLE001 — (a full disk, a setting from an old copy: never left half changed)
+                ok2, m2 = False, f"its files couldn't be written: {e}"
             if not ok2:
-                bad = put_back_sync_job(self.state, job, was)
+                try:
+                    bad = put_back_sync_job(self.state, job, was)
+                except Exception as e:  # noqa: BLE001
+                    bad = f"⚠️ Its script and schedule couldn't be written again: {e}\nOpen it and press Save."
                 save_state(self.state)
                 return False, [f"It stays the way it is now, because the version from before couldn't be set up: {m2}"] + ([bad] if bad else [])
         okh, mh = install_pre_hook("sync", job) if ok2 else (True, "")

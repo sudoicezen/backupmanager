@@ -182,6 +182,7 @@
                 'echo "CHECKSUM MISMATCH"; exit 3; fi; '
                 'chmod 755 "$d/.backupmanager.py.tmp"; '
                 '[ -f "$d/backupmanager.py" ] && cp -p "$d/backupmanager.py" "$d/backupmanager.py.bak" || true; '
+                'sync "$d/.backupmanager.py.tmp" 2>/dev/null || sync; '
                 'mv -f "$d/.backupmanager.py.tmp" "$d/backupmanager.py"; echo COPIED')
         try:
             cp = subprocess.run(remote_ssh(h, copy), input=data, stdout=subprocess.PIPE, timeout=300)

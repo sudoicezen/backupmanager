@@ -60,6 +60,8 @@ def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, inp
         res = subprocess.run(run, capture_output=True, text=True, errors="replace", timeout=limit, input=input,
                              env={**os.environ, "LC_ALL": "C", **(env or {})})
         out = res.stdout + ("\n" + res.stderr if res.returncode else "")
+        if "systemctl" in cmd[:3] and {"enable", "disable"} & set(cmd[1:4]):      # (the links it made, on the disk too)
+            flush_units(SYSTEMD_USER_DIR if "--user" in cmd else SYSTEMD_SYSTEM_DIR)
         if warned is not None:
             warned += res.stderr.splitlines()
         if run is not cmd and res.returncode in (124, 137):

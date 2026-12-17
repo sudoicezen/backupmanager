@@ -4391,7 +4391,7 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
     import re as _re
     files, _argv, cron = _root_world(monkeypatch, tmp_path)
     monkeypatch.setattr(BM, "keep_password_copy", lambda *a, **k: ("", ""))      # (root's script for it is checked below)
-    assert "$HOME" not in BM.ROOT_KEEP_PASSWORD_SH + BM.ROOT_WRITE_PASSWORD_SH and "~" not in BM.ROOT_KEEP_PASSWORD_SH + BM.ROOT_WRITE_PASSWORD_SH
+    assert "$HOME" not in BM.ROOT_KEEP_PASSWORD_SH + BM.ROOT_INSTALL_SH and "~" not in BM.ROOT_KEEP_PASSWORD_SH + BM.ROOT_INSTALL_SH
     home = str(BM.HOME)
     import pwd
     real_home = pwd.getpwuid(BM.os.getuid()).pw_dir   # (scripts may take it from the password database)

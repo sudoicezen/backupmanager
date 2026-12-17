@@ -770,7 +770,9 @@ if $S test -f "/etc/wireguard/$IF.conf"; then
   # (a dated copy, never over an earlier one: the second deploy overwrote the only copy of the first)
   $S cp -p "/etc/wireguard/$IF.conf" "/etc/wireguard/$IF.conf.bak-$(date +%Y%m%d-%H%M%S)" || exit 5
 fi
-$S install -m 600 "$HOME/.bm-wg-$IF.conf" "/etc/wireguard/$IF.conf" || exit 5
+# (whole and on the disk before it takes the old one's place: empty after a power cut, this computer couldn't be reached any more)
+N="/etc/wireguard/$IF.conf.bm-new"
+$S install -m 600 "$HOME/.bm-wg-$IF.conf" "$N" && { $S sync "$N" 2>/dev/null || sync; } && $S mv -f "$N" "/etc/wireguard/$IF.conf" || { $S rm -f "$N"; exit 5; }
 rm -f "$HOME/.bm-wg-$IF.conf"
 # (which key is in place now — its PUBLIC half, left there: asked for when this connection is lost, also at the very
 # end — restarting the tunnel cuts an SSH that goes through it, while this script still runs to its last line)
@@ -778,6 +780,7 @@ printf '%s\n' "$KEY" > "$HOME/.bm-wg-$IF.installed"
 echo "    Installed /etc/wireguard/$IF.conf"
 if [ "$START" = 1 ]; then
   $S systemctl enable "wg-quick@$IF" >/dev/null 2>&1
+  $S sync /etc/wireguard /etc/systemd/system /etc/systemd/system/multi-user.target.wants 2>/dev/null || sync
   $S systemctl restart "wg-quick@$IF" || exit 6
   echo "    Started wg-quick@$IF (and enabled at boot)"
   $S wg show "$IF" 2>/dev/null | head -n 12

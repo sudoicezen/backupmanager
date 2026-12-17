@@ -82,7 +82,7 @@ def write_pin(location: str, info: dict) -> str:
     keys = ("id", "created", "generation", "host", "mount", "filesystem", "replaces")
     body = "".join(f"{k}={info[k]}\n" for k in keys if info.get(k))
     body += f"location={_marker_loc(location) or '/'}\npinned={datetime.now().astimezone().isoformat(timespec='seconds')}\n"
-    marker_pin_path(location).write_text(body)
+    put_file(marker_pin_path(location), body, None)
     return _root_pin_put(location, body)
 
 
@@ -238,7 +238,9 @@ def write_marker(location: str, info: dict) -> tuple[bool, str]:
             return False, ((res.stderr or res.stdout).strip().splitlines() or ["rclone rcat failed"])[-1]
         return True, ""
     try:
-        Path(_marker_file(location)).write_text(text)  # never creates the folder itself
+        f = Path(_marker_file(location))
+        f.write_text(text)  # never creates the folder itself, nor another file beside it (your folder: a sync may be looking)
+        fsync_folder(f, f.parent)
         return True, ""
     except OSError as e:
         return False, e.strerror or str(e)
@@ -790,7 +792,9 @@ def crumb_write(folder: str, cid: str, role: str, jobs: list[str]) -> bool:
     try:
         try:
             tmp.write_text(json.dumps(data, indent=2) + "\n")
+            fsync_folder(tmp)
             os.replace(tmp, p / CRUMB_NAME)
+            fsync_folder(p)
         except OSError:     # (a full disk: no half note left in your folder)
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)

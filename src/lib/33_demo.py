@@ -577,7 +577,7 @@ def run_health_alerts() -> int:
     host = socket.gethostname()
     if cfg.get("stale_alerts"):
         lines = [f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule {r['schedule']}" + (
-            f" — still running, started {fmt_age((time.time() - r['running']) / 86400)}" if r.get("running") else "")
+            f" — still running, started {fmt_age((time.time() - r['running']) / 86400)}" if r.get("running") else "") + (f" — {r['broken']}: 🩺 Setup Doctor writes it again" if r.get("broken") else "")
             for r in rows if r["stale"] and (cfg.get("off_overdue", True) or (r.get("job") or {}).get("alert") != "off")]
         try:
             lines += sync_overdue(state)

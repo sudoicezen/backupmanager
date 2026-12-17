@@ -206,9 +206,10 @@ def artifacts_text(state: dict, kind: str, job: dict) -> str:
     db = _gen_db().get("hashes", {})
     lines = [f"{job_title(kind, job)} is made of these plain files — they keep working without backupmanager:", ""]
     for x in a["files"]:
-        if not x["exists"] and "pre-backup" in x["what"]:
+        if not x["exists"] and ("pre-backup" in x["what"] or x["unit"].endswith(".timer") and not job_on_schedule(kind, job)):
             continue
         mark = ("🔒 root only, not checked  " if x["exists"] is None else "❌ missing  " if not x["exists"] else
+                "❌ empty    " if file_is_blank(x["path"]) else
                 ("✋ edited   " if _hand_edited(x["path"], db) else ""))
         lines.append(f"  {mark}{x['path']}" + ("   (root)" if x["root"] else ""))
         lines.append(f"      {x['what']}" + ("  — keep it private (chmod 600)" if x["secret"] else ""))
@@ -244,24 +245,197 @@ def _gen_db() -> dict:
 
 def _gen_save(db: dict) -> None:
     try:
-        tmp = GENERATED_DB.with_suffix(".tmp")
-        tmp.write_text(json.dumps(db, indent=1))
-        os.replace(tmp, GENERATED_DB)
+        put_file(GENERATED_DB, json.dumps(db, indent=1), None)
     except OSError:
         pass
 
 
 def _file_sha(path: str) -> str:
+    """ "" = not there, or nothing in it: emptied by a power cut, or a unit masked by hand (that's nobody's version of it to keep)."""
     try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        data = Path(path).read_bytes()
     except OSError:
         return ""
+    return hashlib.sha256(data).hexdigest() if data.strip(b"\0\r\n\t ") else ""
 
 
 def _hand_edited(path: str, db_hashes: dict) -> bool:
     h = db_hashes.get(path)
     cur = _file_sha(path)
     return bool(h and cur and cur != h)
+
+
+# --- ⚡ FILES A POWER CUT LEFT EMPTY ---
+# Until 2026-12-17 a job's files were put in place without being flushed: a power cut in the 15 seconds after a save left them there with
+# nothing in them (put_file / root_install don't). systemd calls an empty unit "masked", like one a person masked (that's a link to
+# /dev/null): the job never runs again, and nobody is told. Looked for at every start, by the Doctor and by the daily overdue check.
+def file_is_blank(path) -> bool:
+    """There, with nothing in it (or only zeros). One that can't be looked at isn't called empty."""
+    try:
+        st = os.stat(path)
+        if st.st_mode & 0o170000 != 0o100000:
+            return False
+        if st.st_size == 0:
+            return True
+        with open(path, "rb") as fh:
+            return not fh.read(4096).strip(b"\0\r\n\t ")
+    except OSError:
+        return False
+
+
+def job_on_schedule(kind: str, job: dict) -> bool:
+    """Is it meant to run on its own now?"""
+    if kind == "sync":
+        return not job.get("paused") and job.get("trigger") in ("cron-user", "cron-root", "realtime")
+    return (job.get("schedule") or "manual").lower() != "manual" and job.get("timer_enabled") is not False and \
+        not job.get("timer_disabled") and not job.get("disabled") and job.get("enabled", True) is not False
+
+
+OWN_FILES = {"backupmanager-health": "Overdue alerts & summary", "backupmanager-os-alerts": "OS error alerts", "backupmanager-heartbeat": "Check-ins",
+             "backupmanager-watch": "Uptime monitor", "backupmanager-status": "Status web page", "backupmanager-disk-health": "Disk health check",
+             "backupmanager-deleted-cleanup": "Clean-up of deleted jobs", "backupmanager-file-history-cleanup": "Clean-up of changed files"}
+
+
+def job_file_stems(state: dict) -> dict[str, tuple[str, dict]]:
+    """The names (without .service, .timer, .sh…) of every file this app keeps for your jobs and for itself → (kind, job)."""
+    out: dict[str, tuple[str, dict]] = {}
+    for kind, j in [*all_jobs(state), *(("replication", r) for r in state.get("replications", [])), *(("pbs", r) for r in state.get("pbs_jobs", []))]:
+        with contextlib.suppress(KeyError, TypeError, AttributeError):
+            names = {"sync": lambda: [f"rclone-sync-{j['id']}", sync_timer_base(j), job_stem("sync", j)],
+                     "mount": lambda: [Path(j.get("unit_name") or f"rclone-mount-{safe_unit_slug(j['name'])}.service").stem],
+                     "snapshot": lambda: [snapshot_unit_base(j)], "cfgbak": lambda: [cfgbak_unit_base(j)],
+                     "replication": lambda: [rep_unit_base(j)], "pbs": lambda: [pbs_unit_base(j)]}.get(
+                         kind, lambda: [job_stem(kind, j)])()
+            if kind in ("restic", "borg", "kopia", "tar", "backrest"):
+                names += [check_unit_base(kind, j), drill_unit_base(kind, j)]
+            out.update(dict.fromkeys(names, (kind, j)))
+    for r in state.get("rehearsals") or []:
+        if r.get("name"):
+            out["backupmanager-rehearsal-" + (re.sub(r"[^a-z0-9-]+", "-", r["name"].lower()).strip("-")[:24] or "rehearsal")] = ("rehearsal", r)
+    out.update({k: ("own", {"name": v}) for k, v in OWN_FILES.items()})
+    out[f"{OUTBOX_UNIT}-{os.getuid()}"] = ("own", {"name": "Alerts from root's jobs (📮 outbox)"})
+    return out
+
+
+def emptied_files(state: dict) -> list[dict]:
+    """Every file of a job (or of the app's own timers) that's empty, and units of a running schedule that are gone: {path, root, kind, job,
+    title, main (without it the job doesn't run), secret, gone}. Looks at names and sizes only, never asks for sudo: what only root may look into
+    (a plan's password) is the Doctor's to find."""
+    if DEMO:
+        return []
+    stems, out, seen = job_file_stems(state), [], set()
+
+    def add(path, root, kind, job, main, secret=False, gone=False) -> None:
+        if str(path) not in seen:
+            seen.add(str(path))
+            out.append({"path": str(path), "root": root, "kind": kind, "job": job, "main": main, "secret": secret, "gone": gone,
+                        "title": job.get("name", "") if kind == "own" else job_title(kind, job)})
+    for d, root in ((SYSTEMD_USER_DIR, False), (SYSTEMD_SYSTEM_DIR, True), (SCRIPTS_DIR, False), (sync_scripts_dir(state), False),
+                    (HOOKS_DIR, False), (ROOT_LIB_DIR, True), (_LEGACY_ROOT_LIB_DIR, True)):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path)", n)
+            if not m:
+                continue
+            kind, job = stems.get(m[1]) or (("own", {"name": "Monthly disk scrub"}) if m[1].startswith(f"{DISK_HEALTH_UNIT}-scrub-") else ("", {}))
+            if kind and file_is_blank(d / n):
+                add(d / n, root, kind, job, not m[2].startswith((".pre", ".limits")) and not m[1].startswith(("backupmanager-check-", "backupmanager-drill-")))
+    known = _gen_db()["hashes"]      # (only what was written here once: settings brought to another computer have no files yet)
+    for stem, (kind, job) in stems.items():
+        if kind in ("own", "replication", "pbs", "rehearsal", "mount") or not job_on_schedule(kind, job) or \
+                stem.startswith(("backupmanager-check-", "backupmanager-drill-")) or (kind == "sync") != stem.startswith(("rclone-sync-", "backupmanager-sync-")):
+            continue
+        root = kind in ("backrest", "snapshot") or job.get("trigger") == "cron-root"
+        if kind == "sync" and (job.get("trigger") == "realtime") != stem.startswith("rclone-sync-") or sync_scheduler(job) == "cron":
+            continue
+        for ext in ("service",) if job.get("trigger") == "realtime" else ("service", "timer"):
+            p = (SYSTEMD_SYSTEM_DIR if root else SYSTEMD_USER_DIR) / f"{stem}.{ext}"
+            if str(p) in known and not os.path.lexists(p):
+                add(p, root, kind, job, True, gone=True)
+    for r in stored_passwords(state):
+        if not r["root"] and r["path"] and file_is_blank(r["path"]):
+            add(r["path"], False, r["kind"], r["job"], True, secret=True)
+    return out
+
+
+def emptied_text(r: dict) -> str:
+    """What's wrong with one of them, in words."""
+    n = os.path.basename(r["path"])
+    if r["secret"]:
+        return f"its password file {r['path']} is empty (a power cut right after it was saved can do that): the job can't open its repository"
+    return f"{n} is {'gone' if r['gone'] else 'empty'} (a power cut right after it was saved can do that)" + (": it doesn't run" if r["main"] else "")
+
+
+def rewrite_side_files(kind: str, job: dict, state: dict) -> list[str]:
+    """A job's check, drill and limits that were left empty, written again (its own script and timer are written by what saves it)."""
+    notes = []
+    for x in emptied_files(state):
+        if x["job"] is not job or x["main"] or x["secret"]:
+            continue
+        n = os.path.basename(x["path"])
+        ok, msg = install_check(kind, job, state)[:2] if n.startswith("backupmanager-check-") else install_drill_timer(kind, job) if \
+            n.startswith("backupmanager-drill-") else write_job_side_files(kind, job)
+        if not ok:
+            notes.append(f"⚠️ {n}: {msg}")
+    return notes
+
+
+def rewrite_emptied(state: dict, root_ok: bool) -> list[str]:
+    """After every job's files were written again: what's still empty (the app's own timers, scheduled config backups, mounts), too."""
+    notes, done, left = [], set(), []
+    for r in emptied_files(state):
+        kind, job, base = r["kind"], r["job"], Path(r["path"]).stem
+        key = (kind, base if kind == "own" else id(job))
+        if r["secret"]:
+            notes.append(f"🔑 {r['title']}: {emptied_text(r)} — put the password back (it's on your recovery sheet / in your password manager).")
+            continue
+        if r["root"] and not root_ok:
+            left.append(f"{r['title']} (needs sudo)")
+            continue
+        if key in done:
+            continue
+        done.add(key)
+        fn = {"cfgbak": lambda: write_cfgbak_job_units(job), "mount": lambda: _mount_again(job),
+              "rehearsal": lambda: install_dr_timer(job, True) if "vmlab" in NS_LOADED else (False, "turn on the rehearsal add-on first (🧩 Plugins)")}.get(kind)
+        if kind == "own":
+            fn = {HEALTH_UNIT: lambda: install_health_timer(state), OS_ALERTS_UNIT: lambda: apply_os_alerts(state),
+                  HEARTBEAT_UNIT: lambda: checkin_install(checkin_cfg()), TRASH_TIMER: lambda: trash_install_timer(trash_keep_setting(state)),
+                  FH_CLEAN_TIMER: lambda: fh_install_timer(state), DISK_HEALTH_UNIT: lambda: install_disk_health(state),
+                  STATUS_UNIT: lambda: install_status_web(state) if "uptime" in NS_LOADED else (False, "turn on the uptime monitor add-on first (🧩 Plugins)"),
+                  f"{OUTBOX_UNIT}-{os.getuid()}": lambda: install_outbox(force=True)}.get(
+                      base, (lambda: _scrub_again(base)) if base.startswith(f"{DISK_HEALTH_UNIT}-scrub-") else None)
+        if fn:
+            ok, msg = _try_files(r["title"], fn)
+            if not ok:
+                notes.append(f"⚠️ {r['title']}: {msg}")
+    left += [r["title"] for r in emptied_files(state) if not r["secret"] and not (r["root"] and not root_ok)]
+    if left:
+        notes.append("⚠️ Still empty or gone: " + ", ".join(dict.fromkeys(left)) + ".")
+    return notes
+
+
+def _mount_again(m: dict) -> tuple[bool, str]:
+    unit = f"rclone-mount-{safe_unit_slug(m.get('name', ''))}.service"
+    if m.get("scope", "user") != "user" or not (m.get("remote") and m.get("mount_point")) or (m.get("unit_name") or unit) != unit:
+        return False, "this mount's unit wasn't made here: write it again yourself"
+    p = generate_mount_service(m)
+    run_systemctl_user("daemon-reload")
+    if run_systemctl_user("is-enabled", p.name)[0]:
+        ok, out = run_systemctl_user("restart", p.name)
+        return ok, out
+    return True, ""
+
+
+def _scrub_again(base: str) -> tuple[bool, str]:
+    """A monthly scrub's service and timer: what it scrubs is in their name."""
+    kind, esc = base.removeprefix(f"{DISK_HEALTH_UNIT}-scrub-").split("-", 1)
+    target = esc if kind == "zfs" else _run_quiet(["systemd-escape", "-u", "-p", esc], timeout=5)[1].strip()
+    if not target:
+        return False, "couldn't read what it scrubs: switch it on again on the disk health page"
+    return install_scrub(kind, target, target, esc)
 
 
 def _guarded_paths(state: dict, kind: str, job: dict) -> list[str]:
@@ -331,17 +505,14 @@ def _guard(kind_of, fn):
                 if root:
                     _sudo_install_bytes(data, Path(copy), 0o644)
                 else:
-                    Path(copy).write_bytes(data)
+                    put_file(copy, data, None)
                 pinned = db.get("pinned", {}).get(p)
                 if pinned:     # "always keep my version": put it straight back
                     mode = os.stat(p).st_mode & 0o777
                     if root:
                         _sudo_install_bytes(data, Path(p), mode)
                     else:
-                        tmp = Path(p + ".tmp")
-                        tmp.write_bytes(data)
-                        tmp.chmod(mode)
-                        os.replace(tmp, p)
+                        put_file(p, data, mode)
                 HAND_EDIT_EVENTS.append({"path": p, "copy": copy, "job": job_title(kind, job), "pinned": bool(pinned),
                                          "root": root})
                 log_activity("Hand edit", f"{'Kept' if pinned else 'Saved a copy of'} your edited "
@@ -429,9 +600,7 @@ def held_hand_over(a: dict, b: dict, repos: list[str] | None = None) -> None:
             return []
 
     def write(f: Path, have: list[str]) -> None:
-        tmp = f.with_name(f.name + ".new")
-        tmp.write_text("".join(x + "\n" for x in have))
-        os.replace(tmp, f)
+        put_file(f, "".join(x + "\n" for x in have), None)
     mine, rest = lines(fa), []
     if repos is not None:      # (the script's own key: the start of the address's md5)
         want = {hashlib.md5(r.encode(), usedforsecurity=False).hexdigest()[:12] for r in repos}

@@ -27,12 +27,12 @@ def discord_levels_bash(color_var: str) -> str:
 
 def write_warn_repeat(how: str) -> None:
     WARN_REPEAT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    swap_in_private(WARN_REPEAT_FILE, (how if how in ("daily", "always", "once") else "daily") + "\n", 0o644)
+    put_file(WARN_REPEAT_FILE, (how if how in ("daily", "always", "once") else "daily") + "\n", 0o644)
 
 
 def write_discord_levels(levels: list[str]) -> None:
     DISCORD_LEVELS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    swap_in_private(DISCORD_LEVELS_FILE, " ".join(levels) + "\n", 0o644)     # (empty would mean: none sent)
+    put_file(DISCORD_LEVELS_FILE, " ".join(levels) + "\n", 0o644)     # (empty would mean: none sent)
 
 
 BM_TAG_FN = r"""bm_tag() {   # adds which system sent the alert (Discord sender name + header line)
@@ -98,27 +98,8 @@ def bm_tag_bash(source: str, detail: str) -> str:
     return (f'BM_SOURCE="{_bash_dq(source)}"\nBM_DETAIL="{_bash_dq(detail)} on $(uname -n)"\n' + BM_TAG_FN + "\n")
 
 
-def swap_in_private(path: Path, text: str, mode: int = 0o600) -> None:
-    """Write a small settings file whole or not at all, never readable by others on the way: emptied first and then
-    written, a full disk or a power cut left it empty — every password and webhook address gone. (A link stays a link.)"""
-    real = Path(os.path.realpath(path))
-    real.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix=f".{real.name}-")
-    try:
-        with os.fdopen(fd, "w") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
-        os.replace(tmp, real)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-
-
 def save_notify_secrets(d: dict) -> None:
-    swap_in_private(NOTIFY_SECRETS, json.dumps(d))
+    put_file(NOTIFY_SECRETS, json.dumps(d))
 
 
 # --- 📈 Prometheus: a node_exporter textfile with each job's state ---
@@ -232,7 +213,7 @@ def checkin_install(c: dict) -> tuple[bool, str]:
         return True, "Check-ins are off."
     try:
         # (it holds the ping key; root's jobs check in through the 📮 outbox now)
-        swap_in_private(CHECKIN_BIN, checkin_script(c), 0o700)
+        put_file(CHECKIN_BIN, checkin_script(c), 0o700)
     except OSError as e:
         return False, f"Couldn't write {CHECKIN_BIN}: {e.strerror or e}"
     if not c["heartbeat"]:
@@ -243,10 +224,10 @@ def checkin_install(c: dict) -> tuple[bool, str]:
         return True, "Check-ins on (jobs only — no computer heartbeat)."
     try:
         SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-        svc.write_text(f"[Unit]\nDescription=backupmanager: tell the monitor this computer is on\n\n"
-                       f"[Service]\nType=oneshot\nExecStart=/bin/bash {CHECKIN_BIN} ok Computer alive\n")
-        tmr.write_text(f"[Unit]\nDescription=backupmanager: computer heartbeat\n\n[Timer]\nOnBootSec=2min\n"
-                       f"OnUnitActiveSec={max(1, c['minutes'])}min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")
+        put_file(svc, f"[Unit]\nDescription=backupmanager: tell the monitor this computer is on\n\n"
+                      f"[Service]\nType=oneshot\nExecStart=/bin/bash {CHECKIN_BIN} ok Computer alive\n", None)
+        put_file(tmr, f"[Unit]\nDescription=backupmanager: computer heartbeat\n\n[Timer]\nOnBootSec=2min\n"
+                      f"OnUnitActiveSec={max(1, c['minutes'])}min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n", None)
     except OSError as e:
         return False, f"Couldn't write the heartbeat timer: {e.strerror}"
     run_systemctl_user("daemon-reload")
@@ -501,7 +482,7 @@ def skipped_folder_done(kind: str, job: dict, path: str, meant_empty: bool = Fal
             was = [x for x in g.read_text(errors="surrogateescape").splitlines() if x]
             left = [x for x in was if name(x) != path]
             if left and left != was:
-                g.write_text("\n".join(left) + "\n", errors="surrogateescape")
+                put_file(g, "\n".join(left) + "\n", None)      # (empty after a power cut, the old backups of the others were thinned)
             elif not left:
                 g.unlink(missing_ok=True)
 
@@ -708,6 +689,14 @@ def sync_overdue(state: dict) -> list[str]:
             what = "replication" if kind == "replication" else "snapshot schedule"
             out.append(f"{j['name']} ({what}): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
                                                     "no good run known"))
+    # files a power cut left empty: that job doesn't run, however short ago its last run was (root's were never heard of again)
+    for r in emptied_files(state):
+        if r["secret"] or (r["main"] and r["kind"] in ("restic", "borg", "kopia", "tar", "backrest")) or (mute and r["job"].get("alert") == "off") or \
+                r["job"].get("paused"):      # (a backup's own: backup_health says it; one without its password fails, and says so)
+            continue
+        line = f"{r['title']}: {emptied_text(r)} — 🩺 Setup Doctor writes it again"
+        if not any(x.startswith(f"{r['title']}: ") for x in out):
+            out.append(line)
     return out
 
 
@@ -722,6 +711,7 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         jobs = [(k, j) for k, j in jobs if k in kinds]
     now = time.time()
     sizes = state.get("repo_sizes") or {}
+    emptied = emptied_files(state)
     for kind, j in jobs:
         r = last_backup_results(kind, j)
         sched = j.get("schedule", "manual") or "manual"
@@ -739,11 +729,14 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
                                        str(backup_script_path(kind, j["name"]))) if stale else None
         # (a week at most: past that it may be stuck, and this is the only thing that would say so)
         stale = stale and (running is None or now - running > 7 * 86400)
+        # (its script, service or timer left empty by a power cut: it doesn't run, also when its last backup is from yesterday)
+        broken = next((emptied_text(x) for x in emptied if x["job"] is j and x["main"] and not x["secret"]), "")
+        stale = stale or bool(broken and not off)
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
-                     "new": new, "running": running,
+                     "new": new, "running": running, "broken": broken,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
                      "needs_repair": r.get("needs_repair", False), "off": off, "warned": r.get("warned", False),
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),

@@ -218,12 +218,9 @@ def module_keep_copy(mid: str) -> None:
         return
     try:
         MODULES_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(dest.name + ".part")
-        tmp.write_bytes(f.read_bytes())
-        if _sha256_bytes(tmp.read_bytes()) != MODULE_INDEX[mid]["sha256"]:
-            tmp.unlink()        # (the copy the timers run: only this version's own — an add-on update is taken
-            return              # into ~/.config/backupmanager/modules by ⬆ Check for Updates itself)
-        os.replace(tmp, dest)
+        data = f.read_bytes()
+        if _sha256_bytes(data) == MODULE_INDEX[mid]["sha256"]:   # (the copy the timers run: only this version's own — an add-on update is taken
+            put_file(dest, data, 0o644, link=False)              # into ~/.config/backupmanager/modules by ⬆ Check for Updates itself)
     except OSError:
         pass
 
@@ -278,10 +275,7 @@ def download_module(mid: str) -> tuple[bool, str]:
     if data is None:
         return False, err
     MODULES_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = MODULES_DIR / (info["file"] + ".part")
-    tmp.write_bytes(data)
-    tmp.chmod(0o644)
-    os.replace(tmp, MODULES_DIR / info["file"])
+    put_file(MODULES_DIR / info["file"], data, 0o644, link=False)
     return True, f"{info['file']} ({human_size(len(data))}, sha256 {_sha256_bytes(data)[:16]}…)"
 
 
@@ -330,10 +324,7 @@ def install_addon_update(state: dict, u: dict, signers: list[str]) -> tuple[bool
         if verdict != "signed":
             return False, why
     MODULES_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = MODULES_DIR / (u["file"] + ".part")
-    tmp.write_bytes(data)
-    tmp.chmod(0o644)
-    os.replace(tmp, MODULES_DIR / u["file"])
+    put_file(MODULES_DIR / u["file"], data, 0o644, link=False)
     state.setdefault("addon_updates", {})[u["id"]] = {"version": u["version"], "sha256": u["sha256"]}
     ADDON_ACCEPTED[u["id"]] = {"version": int(u["version"]), "sha256": u["sha256"]}   # (only this one: never resets the rest)
     return True, f"{u['title']} {u['have']} → {u['version']}"
@@ -360,10 +351,7 @@ def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
                 notes.append(f"⚠️ plugin {file}: {err} (the new version fetches it again when it starts)")
                 continue
             try:
-                tmp = f.with_name(f".{file}.part")
-                tmp.write_bytes(data)
-                tmp.chmod(0o644)
-                os.replace(tmp, f)
+                put_file(f, data, 0o644, link=False)
                 notes.append(f"✅ plugin {file} updated")
             except OSError as e:
                 notes.append(f"⚠️ plugin {file}: couldn't write {f} ({e.strerror}) — the new version fetches it "
@@ -612,19 +600,7 @@ def autostart_status() -> dict:
 
 def write_rc(f: Path, text: str) -> None:
     """Your shell's start file, swapped in whole (on a full disk it was cut off half-way), as it was: its link, its mode."""
-    real = Path(os.path.realpath(f))
-    fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix=f".{real.name}-bm-")
-    try:
-        with os.fdopen(fd, "w", errors="surrogateescape") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, real.stat().st_mode & 0o7777 if real.exists() else 0o644)
-        os.replace(tmp, real)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    put_file(f, text, None)
 
 
 def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
@@ -803,16 +779,7 @@ def write_central_launcher() -> str:
                 return "other"       # (a different file: yours)
             if text == central_launcher_text():
                 return ""
-        fd, tmp = tempfile.mkstemp(dir=CENTRAL_DIR, prefix=".backupmanager.launcher.")   # (its own: two at once never mix)
-        try:
-            with os.fdopen(fd, "w") as fh:
-                fh.write(central_launcher_text())
-            os.chmod(tmp, 0o755)
-            os.replace(tmp, CENTRAL_CMD)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+        put_file(CENTRAL_CMD, central_launcher_text(), 0o755, link=False)
         return ""
     except OSError as e:
         return e.strerror or str(e)
@@ -831,12 +798,9 @@ def install_central() -> tuple[bool, str]:
                 notes.append(f"{CENTRAL_SCRIPT} already has a newer version ({there}) — kept.")
             else:
                 data = me.read_bytes()
-                tmp = CENTRAL_DIR / ".backupmanager.py.tmp"
-                tmp.write_bytes(data)
-                tmp.chmod(0o755)
                 if CENTRAL_SCRIPT.exists():
                     shutil.copy2(CENTRAL_SCRIPT, CENTRAL_DIR / "backupmanager.py.bak")
-                os.replace(tmp, CENTRAL_SCRIPT)
+                put_file(CENTRAL_SCRIPT, data, 0o755, link=False)
                 notes.append(f"Copied version {APP_VERSION} to {CENTRAL_SCRIPT}" +
                              (f" (replacing {there}; that one is kept as backupmanager.py.bak)." if there else "."))
         had = CENTRAL_CMD.exists() or CENTRAL_CMD.is_symlink()
@@ -914,10 +878,8 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
             return False, (f"{target} isn't writable by you, so the new version was saved to {fallback} — "
                            f"copy it over the old one (e.g. with sudo)."), ""
         shutil.copy2(target, backup)
-        tmp = target.with_name(f".{target.name}.update-tmp")
-        tmp.write_bytes(data)
-        tmp.chmod(target.stat().st_mode & 0o777 or 0o755)
-        os.replace(tmp, target)
+        fsync_folder(backup)
+        put_file(target, data, target.stat().st_mode & 0o777 or 0o755, link=False)
     except OSError as e:
         return False, f"Couldn't replace {target}: {e.strerror or e}", ""
     notes = update_installed_modules(text, target.parent)

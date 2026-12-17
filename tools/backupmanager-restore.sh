@@ -62,6 +62,8 @@ ask()  {   # ask "question" [default y|n]
 run()  { if [ "$DRY" = 1 ]; then say "   would run: $*"; else "$@"; fi; }
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
 asroot() { if [ "$DRY" = 1 ]; then say "   would run as root: $*"; else $SUDO "$@"; fi; }
+# what was put back and turned on, on the disk before it's said (a power cut seconds later left empty files: systemd never runs those)
+to_disk() { [ "$DRY" = 1 ] || sync -f "$HOME" /etc /usr/local /var 2>/dev/null || sync; }
 [ "$YES$DRY" != 00 ] || { : </dev/tty; } 2>/dev/null || die "There's no terminal here to ask you anything on. Start it in one (over ssh: ssh -t), or use --yes to go on without questions."
 
 # ---------- 0. the package manager ----------
@@ -1250,7 +1252,7 @@ elif KC == "pause":     # the app shows these syncs as paused, with Resume on th
     d = json.load(open(f))
     for x in d.get("syncs", []):
         if f"sync:{x.get('id')}" in KARG and x.get("trigger") not in (None, "", "manual"): x["paused"] = True
-    with os.fdopen(os.open(f + ".kit", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh: json.dump(d, fh, indent=2)
+    with os.fdopen(os.open(f + ".kit", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh: json.dump(d, fh, indent=2); fh.flush(); os.fsync(fh.fileno())
     os.replace(f + ".kit", os.path.realpath(f))
 PY
 D() { KIT_DRY=$DRY KIT_STAMP=$(date +%Y-%m-%d_%H%M%S) python3 "$WORK/d.py" "$X" "$@" </dev/null; }
@@ -1323,7 +1325,8 @@ ask "Put back $(awk -F'\t' 'NF && $5 != "reference"' <<<"$FILES" | wc -l) file(s
 OLDHOME=$(H oldhome)
 NF=0; KEPT=0; BADF=()
 # put one file back ($1: "" or 1 = as root). Yours is copied aside FIRST; when that can't be done (a full disk), it's left alone. The new
-# one is written beside it and swapped in whole: never half a file in the place of a good one
+# one is written beside it and swapped in whole, on the disk first: never half a file, or after a power cut an empty one, in the place of
+# a good one
 put_back() {   # put_back ROOT SRC DEST MODE
     local as=run S="" t="$3.restoring-$STAMP"; [ "$1" = 1 ] && { as=asroot; S="$SUDO"; }
     if $S test -f "$3" && ! same "$S" "$2" "$3"; then
@@ -1333,7 +1336,7 @@ put_back() {   # put_back ROOT SRC DEST MODE
     [ "$DRY" = 1 ] && { say "   would put back: $3"; return 0; }
     # (a link stays a link: the file it points to is replaced)
     if $S test -L "$3" && $S test -e "$3"; then set -- "$1" "$2" "$($S readlink -f -- "$3")" "$4"; t="$3.restoring-$STAMP"; fi
-    $as install -D -m "$4" "$2" "$t" && same "$S" "$2" "$t" && $as mv -f "$t" "$3" && return 0
+    $as install -D -m "$4" "$2" "$t" && same "$S" "$2" "$t" && { $S sync "$t" 2>/dev/null || sync; } && $as mv -f "$t" "$3" && return 0
     $S rm -f "$t" 2>/dev/null
     return 1
 }
@@ -1396,6 +1399,7 @@ if [ ${#BADF[@]} -gt 0 ]; then
 fi
 ok "$NF file(s) $([ "$DRY" = 1 ] && echo "would be ")put back$([ $KEPT -gt 0 ] && echo " — $KEPT different file(s) kept as *.before-restore-$STAMP")."
 [ -d "$HOME/.ssh" ] && run chmod 700 "$HOME/.ssh"
+to_disk
 
 # ---------- 4. fstab and crontab ----------
 # (a restored crontab only runs with the cron service running — Debian starts it on its own; Arch, Fedora and
@@ -1569,6 +1573,7 @@ while IFS=$'\t' read -r unit sys state; do
     is_job "$unit" || turn_on "$unit" "$sys"
 done <<<"$UNITS"
 [ -n "${OTHERBOX:-}" ] && warn "Not turned on: the delivery of alerts from root's jobs (your user number is $(id -u) here, it was another one on the old computer). See the end."
+to_disk
 ok "$ON mount(s) / timer(s) / service(s) turned on, as they were."
 if command -v loginctl >/dev/null 2>&1 && [ ! -e "/var/lib/systemd/linger/$(id -un)" ]; then
     warn "Timers run while you're logged in. To run them even when you aren't: loginctl enable-linger"
@@ -1708,6 +1713,7 @@ for key in "${KEYS[@]}"; do
     fi
 done
 [ ${#PSYNC[@]} -gt 0 ] && [ "$DRY" = 0 ] && [ -z "${SKIP_FILES:-}" ] && { D pause "${PSYNC[@]}" || warn "Couldn't note the paused syncs in the settings."; }
+to_disk
 ORPHAN=$(while IFS=$'\t' read -r unit sys state; do
     [ "$state" = enabled ] && is_job "$unit" || continue
     for key in "${KEYS[@]}"; do case " ${UNITS_OF[$key]} " in *" ${unit%.*} "*) continue 2 ;; esac; done; echo "$unit"; done <<<"$MYUNITS")

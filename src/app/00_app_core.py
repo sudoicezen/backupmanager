@@ -1089,8 +1089,35 @@ class BackupManagerApp(App):
                       + ("\n\nBackrest plans and root syncs need your sudo password." if state_has_root_jobs(
                           self.state) else ""), "🔄 Rewrite Them Now", self._settings_format_rewrite, "primary")
 
-    def _settings_format_rewrite(self) -> None:
-        root = state_has_root_jobs(self.state)
+    @work(thread=True, exclusive=True, group="emptied-look")
+    def _emptied_look(self) -> None:
+        """At the start: files of your jobs that a power cut left empty. Those jobs don't run, and nothing else would say so."""
+        if DEMO or int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT:      # (asked to write them all again already)
+            return
+        try:
+            rows = emptied_files(self.state)
+        except Exception:  # noqa: BLE001 — an odd setting must not end the app
+            debug_swallowed("emptied files")
+            return
+        if rows:
+            self.call_from_thread(self._emptied_say, rows)
+
+    def _emptied_say(self, rows: list[dict]) -> None:
+        again = [r for r in rows if not r["secret"]]
+        text = "\n".join(f"  • {r['title']}: {emptied_text(r)}" for r in (again + [r for r in rows if r["secret"]])[:12]) + (
+            f"\n  … and {len(rows) - 12} more (🩺 Setup Doctor lists them all)" if len(rows) > 12 else "")
+        pw = "\n\nA password can't be made again here: put it back in its file (it's on your recovery sheet / in your password manager)." \
+            if len(again) < len(rows) else ""
+        if not again:
+            self._result("⚡ An empty password file", False, text + pw)
+            return
+        self._confirm("⚡ Some of your jobs don't run", "These files are there but empty, or gone. That's what a power cut (or a crash) right after "
+                      f"saving leaves:\n\n{text}\n\nThey can be written again from your settings now. Your backups and settings are whole, "
+                      "nothing in them is changed." + (" Your sudo password is asked for: root runs some of them." if rewrite_needs_root(
+                          self.state) else "") + pw, "🔄 Write Them Again", lambda: self._settings_format_rewrite("⚡ Your jobs' files"), "primary")
+
+    def _settings_format_rewrite(self, title: str = "🔄 Job files from an older version") -> None:
+        root = rewrite_needs_root(self.state)
         root_ok = self._prime_sudo() if root else True
         self.set_status("🔄 Writing every job's files with this version…")
 
@@ -1104,7 +1131,7 @@ class BackupManagerApp(App):
                 self.state["settings_format"] = SETTINGS_FORMAT
                 log_activity("Settings", f"Job files rewritten; settings at format {SETTINGS_FORMAT}", " ".join(notes))
             save_state(self.state)
-            self._result("🔄 Job files from an older version", clean, " ".join(notes) + (
+            self._result(title, clean, " ".join(notes) + (
                 "" if clean else "\n\nNot everything went through — 🩺 Setup Doctor › 🔄 Rewrite All Job Files tries "
                 "again (sudo is needed for root jobs)."))
         self._root_commands_first(root and root_ok, lambda: self.run_worker(work, thread=True, group="format-rewrite"))
@@ -1769,6 +1796,7 @@ class BackupManagerApp(App):
                 if _note:
                     self.set_timer(3.0, lambda: self._result("🤖 AI assistant retired", True, _note))
         self.set_timer(2.5, self._settings_format_check)
+        self.set_timer(4.0, self._emptied_look)
         if not DEMO:
             self.set_timer(1.5, self._say_damaged_settings)
         if not DEMO:

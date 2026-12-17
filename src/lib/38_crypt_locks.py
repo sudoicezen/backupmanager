@@ -97,12 +97,7 @@ def rclone_conf_put(name: str, values: dict[str, tuple[str, bool]], rtype: str =
     body = [ln for ln in body if ln.strip()] + [f"{k} = {v}" for k, v in out.items()]
     lines = lines[:start + 1] + body + ([""] if end < len(lines) else []) + lines[end:]
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path = Path(os.path.realpath(path))      # (a linked one, dotfiles: the file it leads to, the link stays)
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".rclone-conf-")
-        with os.fdopen(fd, "w") as fh:
-            fh.write("\n".join(lines).rstrip("\n") + "\n")
-        os.replace(tmp, path)   # (mkstemp: mode 600, as rclone keeps it)
+        put_file(path, "\n".join(lines).rstrip("\n") + "\n")      # (a linked one, dotfiles: the file it leads to, the link stays)
     except OSError as e:
         return False, f"Couldn't write {path}: {e.strerror or e}"
     return True, ""

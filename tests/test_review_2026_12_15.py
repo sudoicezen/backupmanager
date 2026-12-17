@@ -983,14 +983,14 @@ def test_pass3_one_bad_file_never_stops_the_rewrite(monkeypatch, tmp_path):
     st = {"restic_jobs": [{"name": "one", "source": "/x", "repo": "/r", "schedule": "manual", "password_file": "/p"},
                           {"name": "two", "source": "/x", "repo": "/r2", "schedule": "manual", "password_file": "/p"}],
           "pbs_jobs": [{"name": "px", "sources": ["/x"], "repository": "u@pam@h:s", "schedule": "manual", "password_file": "/p"}]}
-    real, wrote = BM.swap_in_script, []
+    real, wrote = BM.put_file, []
 
-    def swap(path, text, mode=0o700):
+    def swap(path, text, mode=0o600, link=True):
         if "backup-one" in path.name:
             raise PermissionError(13, "Permission denied")
         wrote.append(path.name)
-        return real(path, text, mode)
-    monkeypatch.setattr(BM, "swap_in_script", swap)
+        return real(path, text, mode, link)
+    monkeypatch.setattr(BM, "put_file", swap)
     monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
     notes = BM.rewrite_all_job_files(st, False)
     assert any(x.startswith("⚠️") and "one" in x and "Permission denied" in x for x in notes), notes

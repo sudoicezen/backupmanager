@@ -147,7 +147,7 @@ def ssh_revoke_command(blob: str) -> str:
         "  b=\"$f.before-revoke-$(date +%Y%m%d-%H%M%S)\"\n"
         "  cp -p -- \"$f\" \"$b\" || { [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"Couldn't keep a copy of $f first - nothing was changed there.\"; exit 5; }\n"
         "  t=$(mktemp \"$f.XXXXXX\") || { [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"Couldn't write next to $f - nothing was changed there.\"; exit 5; }\n"
-        "  awk -v k=\"$k\" '" + _AK_HIT + " !hit()' \"$f\" > \"$t\" && chmod 600 \"$t\" && mv -f -- \"$t\" \"$f\" || "
+        "  awk -v k=\"$k\" '" + _AK_HIT + " !hit()' \"$f\" > \"$t\" && chmod 600 \"$t\" && { sync \"$t\" 2>/dev/null || sync; } && mv -f -- \"$t\" \"$f\" || "
         "{ rm -f \"$t\"; [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"Couldn't write $f - nothing was changed there.\"; exit 5; }\n"
         "  ! has \"$f\" || { [ -n \"$done\" ] && echo \"PARTLY$done\"; echo \"The key is still in $f.\"; exit 6; }\n"
         "  done=\"$done $b\"\n"

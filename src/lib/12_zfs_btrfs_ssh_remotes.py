@@ -818,10 +818,7 @@ def rclone_conf_rename(path: str, old: str, new: str, copy: bool = False, sudo: 
         return ok, err or ("copied" if copy else "renamed")
     p = Path(path)
     shutil.copy2(p, str(p) + ".bak-backupmanager")
-    tmp = p.with_name(p.name + ".tmp-backupmanager")
-    tmp.write_text(out)
-    os.chmod(tmp, p.stat().st_mode & 0o777)
-    os.replace(tmp, p)
+    put_file(p, out, None)
     return True, "copied" if copy else "renamed"
 
 
@@ -867,8 +864,7 @@ def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, st
         if mine_path.exists():
             shutil.copy2(mine_path, str(mine_path) + ".bak-backupmanager")
         text = mine.rstrip("\n") + ("\n\n" if mine.strip() else "") + f"[{name}]\n{body}"
-        mine_path.write_text(text if text.endswith("\n") else text + "\n")
-        mine_path.chmod(0o600)
+        put_file(mine_path, text if text.endswith("\n") else text + "\n")
         mine = mine_path.read_text()
     if name != remote:
         upd = _rename_in(job, _remote_ref_re(remote, rclone_conf_sections(theirs)), name)

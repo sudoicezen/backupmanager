@@ -1601,10 +1601,8 @@ def restore_note(cmd: list[str], places: list[str], replaces: bool) -> None:
         mounts = []
     try:
         RESTORE_NOTES_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
-        tmp = f.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"places": places, "replaces": replaces, "when": time.time(), "again": f.exists(),
+        put_file(f, json.dumps({"places": places, "replaces": replaces, "when": time.time(), "again": f.exists(),
                                    "mounts": mounts}))
-        os.replace(tmp, f)
     except OSError:
         debug_swallowed("restore note")
 

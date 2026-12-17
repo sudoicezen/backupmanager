@@ -208,7 +208,9 @@ Hosts with password logins can't be checked — set up a key on the SSH page fir
 Checks that everything backupmanager set up still fits together — the plain files it wrote are the real
 setup, so this is what keeps it trustworthy:
 
-* every job's script and systemd unit files exist (❌ → 🔄 rewrite them from the job's settings)
+* every job's script and systemd unit files exist and aren't empty — a power cut right after saving could leave them
+  empty before 2026-12-17, and such a job never ran again (❌ → 🔄 rewrite them from the job's settings; looked for
+  at every start of the app too)
 * timers are on, nothing has failed, mounts are running (🔧 turn on / start / show the log)
 * the rclone remotes a job uses still exist
 * password files exist, aren't empty and are private (🔧 chmod 600)

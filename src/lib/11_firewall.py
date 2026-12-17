@@ -380,6 +380,63 @@ def _take_in_place(old, new):
     return new
 
 
+# --- A FILE PUT IN PLACE: the one way, for everything a job, an alert, a login or a restore needs ---
+# Seen with real power cuts (2026-12-17): the settings were whole, but every script, unit and password file written in the 15 seconds before
+# was there with nothing in it. systemd calls an empty unit "masked": the job never ran again and nobody was told. So: written beside
+# its place, flushed, moved over the old one, the folder flushed. Yours with put_file, root's with root_install (the same steps).
+# Logs, caches and notes a job makes again by itself don't need it: every flush waits for the disk.
+def fsync_folder(*paths) -> None:
+    """These folders (that's where a new or renamed file's name is) or files, on the disk. One that can't be flushed is left."""
+    for p in paths:
+        with contextlib.suppress(OSError):
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+def put_file(path, data: str | bytes, mode: int | None = 0o600, link: bool = True) -> None:
+    """A file put in place whole, or not at all, with its rights from the start: a full disk, a kill or a power cut leaves the old one;
+    a script that's running goes on in its old one (bash reads it as it goes). What's there already is only flushed. Raises OSError.
+    mode None: as it is now (a new one 644). link: one that's a link stays a link, and what it leads to is replaced."""
+    raw = data if isinstance(data, bytes) else data.encode("utf-8", "surrogateescape")
+    path = os.path.realpath(path) if link else os.path.abspath(path)
+    if path == os.devnull:      # (a unit somebody masked by hand: it stays masked)
+        return
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if mode is None:
+        mode = st.st_mode & 0o7777 if st else 0o644
+    if st and st.st_size == len(raw) and st.st_mode == 0o100000 | mode and st.st_uid == os.geteuid():
+        with contextlib.suppress(OSError):
+            if Path(path).read_bytes() == raw:
+                fsync_folder(path, folder)
+                return
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path)[:80] + ".tmp-", dir=folder)      # (0600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            os.fchmod(fh.fileno(), mode)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    fsync_folder(folder)
+
+
+def flush_units(folder) -> None:
+    """After systemd switched units on or off: the links it made in this folder, on the disk too."""
+    fsync_folder(*Path(folder).glob("*.wants"), folder)
+
+
 def save_state(state: dict) -> None:
     """Save the settings. If the file changed since this program last read it (another window is open, a timer saved),
     both sides' changes are kept — the last save used to win, and a job added in the other window was gone."""
@@ -437,12 +494,7 @@ def _save_state_locked(state: dict) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, STATE_FILE)
-        with contextlib.suppress(OSError):        # (the rename itself, on the disk too)
-            dfd = os.open(CONFIG_DIR, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+        fsync_folder(CONFIG_DIR)      # (the rename itself)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -497,6 +549,8 @@ def run_systemctl_user(*args: str) -> tuple[bool, str]:
         if _DEBUG_HOOK and args and args[0] not in ("is-active", "is-enabled", "show", "status", "list-timers",
                                                     "list-units", "list-unit-files", "cat"):
             _DEBUG_HOOK(["systemctl", "--user", *args], res.returncode, (res.stdout + res.stderr) if res.returncode else "")
+        if args and args[0] in ("enable", "disable", "daemon-reload"):
+            flush_units(SYSTEMD_USER_DIR)
         return res.returncode == 0, (res.stdout + res.stderr).strip()
     except Exception as e:
         return False, str(e)

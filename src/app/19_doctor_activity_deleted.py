@@ -49,10 +49,7 @@
                     if not ok:
                         raise OSError(err)
                 else:
-                    tmp = Path(p + ".tmp")
-                    tmp.write_bytes(data)
-                    tmp.chmod(mode)
-                    os.replace(tmp, p)
+                    put_file(p, data, mode)
             except OSError as e:
                 self._result("✋ Your version", False, f"Couldn't put it back: {e}")
                 return
@@ -291,6 +288,8 @@
                 if ok and kind in ("sync", "backrest") and job.get("pre_steps"):
                     okp, msgp = install_pre_hook(kind, job)
                     ok, msg = okp, msg if okp else msgp
+                bad = rewrite_side_files(kind, job, self.state)
+                ok, msg = ok and not bad, "\n".join([msg, *bad])
             elif act.startswith("chmod:"):
                 os.chmod(act[6:], 0o600)
                 msg = f"{act[6:]} is private again (600)."

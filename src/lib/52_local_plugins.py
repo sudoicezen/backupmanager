@@ -212,10 +212,7 @@ def install_official_plugin(pid: str) -> tuple[bool, str]:
     OFFICIAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(OFFICIAL_PLUGINS_DIR, 0o700)
     dest = official_path(pid)
-    tmp = dest.with_suffix(".part")
-    tmp.write_bytes(data)
-    tmp.chmod(0o600)
-    os.replace(tmp, dest)
+    put_file(dest, data, link=False)
     return True, str(dest)
 
 

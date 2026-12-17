@@ -188,7 +188,7 @@ def _write_user_backup_units(
     service_path = SYSTEMD_USER_DIR / f"{unit_base}.service"
     timer_path = SYSTEMD_USER_DIR / f"{unit_base}.timer"
     fh_keep_many([service_path, timer_path], f"before saving {unit_base}")
-    service_path.write_text(f"""[Unit]
+    put_file(service_path, f"""[Unit]
 Description={description}
 After=network-online.target
 Wants=network-online.target
@@ -198,9 +198,9 @@ Type=oneshot
 ExecStart={script_path}
 StandardOutput=journal
 StandardError=journal
-""")
+""", None)
     if schedule and schedule.lower() != "manual" and timer_wanted:
-        timer_path.write_text(f"""[Unit]
+        put_file(timer_path, f"""[Unit]
 Description=Schedule for {description}
 
 [Timer]
@@ -210,7 +210,7 @@ RandomizedDelaySec=2m
 
 [Install]
 WantedBy=timers.target
-""")
+""", None)
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", timer_path.name)
         if not ok:
@@ -1535,7 +1535,7 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
         job.get("alert_repeat", "hourly")
     ) + crumb_bash(engine, job) + body
     script_path = backup_script_path(engine, slug)
-    swap_in_script(script_path, script)   # (0700: holds no secrets itself, but reads the password file)
+    put_file(script_path, script, 0o700)   # (0700: holds no secrets itself, but reads the password file)
     check_script_again(job["engine"], job, state)
     return _write_user_backup_units(
         unit_base, f"{label} Backup ({slug})", script_path,

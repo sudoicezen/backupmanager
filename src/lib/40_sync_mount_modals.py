@@ -950,8 +950,9 @@ class CopyModal(EscModal):   # → dict | None
                 self.app.notify("From and To are the same place.", severity="error")
                 return
             save = self.query_one("#cp-save", Checkbox).value
-            if not is_rclone_remote(src) and not Path(src).exists():
-                self.app.notify(f"{src} doesn't exist.", severity="error")
+            look = "dir" if is_rclone_remote(src) else path_look(src)
+            if look in ("", "?"):
+                self.app.notify(f"{src} doesn't exist." if not look else cant_look_text(src) + ".", severity="error")
                 return
             flags = []
             if self.query_one("#cp-update", Checkbox).value:

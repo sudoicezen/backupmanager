@@ -410,8 +410,8 @@ def reestablish_marker(location: str, mounts: list[dict] | None = None,
         problem = _remote_folder_problem(location)
         if problem:
             return False, problem
-    elif not Path(os.path.expanduser(location)).is_dir():
-        return False, "the folder doesn't exist"
+    elif (look := path_look(location)) != "dir":
+        return False, "you can't look into the folder (only another user may)" if look == "?" else "the folder doesn't exist"
     try:
         gen = int(pin.get("generation", "1")) + 1 if pin else 1
     except ValueError:

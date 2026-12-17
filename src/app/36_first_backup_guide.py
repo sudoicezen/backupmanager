@@ -109,7 +109,10 @@
             if v.get("what_kind", "files") != "files":
                 return None
             more = os.path.expanduser(v["more"].strip())
-            if more and (not more.startswith("/") or not Path(more).is_dir()):
+            look = path_look(more) if more.startswith("/") else ""
+            if more and look == "?":
+                return cant_look_text(more) + "."
+            if more and look != "dir":
                 return "That other folder doesn't exist (type its full path, or 📂 Browse)."
             if not v["home_all"] and not more and not any(v.get(f"d_{n}") for n in named):
                 return "Choose at least one thing to back up."

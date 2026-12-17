@@ -452,10 +452,10 @@
             }
             if fs == "btrfs":
                 # (.snapshots already there is usually snapper's (openSUSE, many Arch setups): never mixed with it)
-                dflt = Path(v["target"]) / ".snapshots"
-                if dflt.exists():
-                    dflt = Path(v["target"]) / ".backupmanager-snapshots"
-                job["dest_dir"] = os.path.expanduser(v.get("dest") or str(dflt))
+                # (asked of root: a subvolume like /root is closed to you. Only a clear "not there" means it may be used)
+                job["dest_dir"] = os.path.expanduser(v.get("dest") or "") or os.path.join(v["target"], (
+                    ".snapshots" if _run_quiet(["sudo", "-n", "test", "!", "-e", os.path.join(v["target"], ".snapshots")], timeout=15)[0] == 0
+                    else ".backupmanager-snapshots"))
             ok, msg = generate_snapshot_job(job)
             if ok:
                 self.state.setdefault("snapshot_jobs", []).append(job)

@@ -141,7 +141,9 @@
                 return why
             if needs_pass and v.get("import") and not v.get("rawpass"):
                 pf = v.get("passfile") or ""
-                if not pf or not Path(os.path.expanduser(pf)).exists():
+                if pf and path_look(pf) == "?":
+                    return cant_look_text(pf) + "."
+                if not pf or not path_look(pf):
                     return "Importing an existing repository needs its password (or an existing password file)."
             return None
 

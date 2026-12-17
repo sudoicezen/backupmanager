@@ -176,7 +176,7 @@
         tmps = []
         steps: list[list[str]] = []
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        if new_share and not Path(new_share["path"]).exists():
+        if new_share and path_look(new_share["path"]) in ("", "?"):
             steps.append(["sudo", "mkdir", "-p", new_share["path"]])
         if new_conf != (cur_conf or ""):
             tmp = write_temp(new_conf)
@@ -497,7 +497,7 @@
                         fw: str) -> tuple[list[list[str]], list[str]]:
         tmp = write_temp(nfs_exports_text(exports), ".exports")
         steps: list[list[str]] = []
-        if new_ex and not Path(new_ex["path"]).exists():
+        if new_ex and path_look(new_ex["path"]) in ("", "?"):
             steps.append(["sudo", "mkdir", "-p", new_ex["path"]])
         svc = nfs_server_service()
         f = str(NFS_EXPORTS_FILE)

@@ -117,7 +117,7 @@
             # a job you already run with an empty Path 1 (an inbox that gets emptied) isn't stopped from being edited
             why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"))
             if why and editing is not None and editing.get("source") == res["source"] and \
-                    not Path(os.path.expanduser(res["source"])).exists():
+                    path_look(res["source"]) in ("", "?"):
                 # an unplugged drive mustn't stop you from changing the job's schedule or label: the job itself
                 # won't run while Path 1 (and its .sync marker) is missing
                 self.notify(f"Path 1 ({res['source']}) isn't there right now (drive unplugged?). Saved anyway — the "

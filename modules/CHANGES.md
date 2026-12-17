@@ -5,6 +5,7 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **12** (not released yet) — Docker or Podman not answering is said and never taken for nothing there; networks in use are told from unused ones.
 - **11** (not released yet) — a new stack never replaces an existing .env; a compose override file and the project name in .env count; Up asks about an override it did not know.
 - **10** (not released yet) — all of a stack's compose files are used, also ones outside its folder; stacks sharing a folder
   are safe from each other's delete and move; unnamed volumes are data; a volume is restored only from its own data, and
@@ -39,6 +40,7 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Firewall (`firewall`)
 
+- **4** (not released yet) — ufw rules are placed by what is in front of them, counted again right before the change; a rule that can't be placed is named.
 - **3** (not released yet) — ufw: changing an open port to deny, reject or limit really changes it.
 - **2** (not released yet) — the automatic undo of a change made over SSH puts the old rules back for real (ufw that was on,
   iptables that had none), also after a restart, and says "back" only when that worked.
@@ -54,6 +56,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Sharing (`sharing`)
 
+- **6** (not released yet) — a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner.
 - **5** (not released yet) — share and export files that are not plain text are read and kept as they are.
 - **3** (2026-12-15) — anonymous access never acts as root: a root-owned folder's guests (Samba)
   and clients (NFS) act as nobody (before, every client was root there).
@@ -61,6 +64,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **11** (not released yet) — a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said.
 - **10** (not released yet) — Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off.
 - **9** (not released yet) — a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows.
 - **7** (not released yet) — a conversion to a normal job that's cut off half-way is said by the Setup Doctor (the plan's
@@ -79,6 +83,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Rehearsal (`vmlab`)
 
+- **6** (not released yet) — one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake.
 - **5** (not released yet) — the rehearsal: fixes from the review of 2026-12-16.
 - **3** (2026-12-15) — ending or removing a rehearsal names what couldn't be removed (restored
   files, a disk) and keeps it listed; the monthly run's report says so.
@@ -99,6 +104,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **10** (not released yet) — import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder.
 - **9** (not released yet) — a tunnel of any name is told from your local network.
 - **8** (not released yet) — importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key.
 - **7** (not released yet) — 📥 Import works (it showed the private key on the screen as the error); "only these users" routing

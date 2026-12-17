@@ -371,7 +371,7 @@ def test_a_job_with_passwords_in_its_steps(home, tmp_path, monkeypatch):
     r = subprocess.run(["bash", "-n", str(tmp_path / "x.sh")], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     for word in ("pg_dump db", "save", "/srv/dump.sh db", "//n/x", "--db x"):
-        assert any(ln.startswith("bash -c ") and word in ln for ln in out.splitlines()), word      # (what runs, not what's said of it)
+        assert any(ln.startswith("BM_STEP=") and word in ln for ln in out.splitlines()), word      # (what runs, not what's said of it)
     # back on this computer every step has its password again, a plan's too
     new = json.loads(next(d for n, d in got.items() if n.endswith("/state.json")))
     assert BM.cfgbak_keep_secrets(new, json.loads(json.dumps(st))) == st
@@ -435,3 +435,15 @@ def test_back_to_cron_keeps_an_edited_timer(home, monkeypatch):
     BM.teardown_sync_job(job, keep_trigger="cron-user", keep_script=Path(job["script_path"]))
     copy, = tmr.parent.glob(f"{tmr.name}.hand-edited-*")
     assert not tmr.exists() and "# MINE" in copy.read_text() and copy.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_command_that_reads_the_password_stays():
+    """"--password-command=cat /p" was cut to "--password-command= /p"; one that holds the password itself still goes."""
+    for ok in ("--password-command=cat /p", "RESTIC_PASSWORD_COMMAND='cat /srv/pw'", "BORG_PASSCOMMAND=\"pass show borg\"",
+               "rclone lsd x: --password-command 'cat /p' --fast-list"):
+        assert BM._no_password_login(ok) == ok
+    for bad in (f"--password-command=echo {SECRET}", f"RESTIC_PASSWORD_COMMAND='echo {SECRET}' restic snapshots",
+                f"BORG_PASSCOMMAND=\"echo '{SECRET}'\" borg list"):
+        out = BM._no_password_login(bad)
+        assert not holds_secret(out.encode()) and out == BM._no_password_login(out), out
+    assert "restic snapshots" in BM._no_password_login(f"RESTIC_PASSWORD_COMMAND='echo {SECRET}' restic snapshots")

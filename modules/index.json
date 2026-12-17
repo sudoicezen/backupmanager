@@ -4,17 +4,17 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 10,
-   "sha256": "24b05b0c47751928c796b79bb722721e6cd96e63cb8b790790a42ca0b4bbaff1",
+   "version": 11,
+   "sha256": "a40be23e1fc901f0cf27a7d0f624e51a06d88e32453894d420c4d89aa63e48c3",
    "core_min": "2026.12.16.1",
-   "notes": "Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off"
+   "notes": "a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said"
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 11,
-   "sha256": "bb19a54f7f902f395061b4e8dd13483187dfdf51de8889a1e864cc5ec0d9f65d",
+   "version": 12,
+   "sha256": "4d029e2e6492f8b824140287d3e4cc562d84a04c3ed5f466f95bc03f3d07034a",
    "core_min": "2026.12.16.1",
-   "notes": "a new stack never replaces an existing .env; a compose override file and the project name in .env count; Up asks about an override it did not know"
+   "notes": "Docker or Podman not answering is said and never taken for nothing there; networks in use are told from unused ones"
   },
   "disktools.py": {
    "id": "disktools",
@@ -32,10 +32,10 @@
   },
   "firewall.py": {
    "id": "firewall",
-   "version": 3,
-   "sha256": "b5a672bee05e244c392597acc6979b04b22dbac0b95a74e469f934ff5ac9de03",
+   "version": 4,
+   "sha256": "78b7628b6fbddfd384c545b576b5027ac08ae194bbdadd6960b38f99e368e979",
    "core_min": "2026.12.16.1",
-   "notes": "ufw: changing an open port to deny, reject or limit really changes it"
+   "notes": "ufw rules are placed by what is in front of them, counted again right before the change; a rule that can't be placed is named"
   },
   "podman.py": {
    "id": "podman",
@@ -53,10 +53,10 @@
   },
   "sharing.py": {
    "id": "sharing",
-   "version": 5,
-   "sha256": "ed6c8500c11981949c85ca2c4c6985643b422bf53170033f5a1fa7552a1e7c8b",
+   "version": 6,
+   "sha256": "b35a7c132a5ebe523e7b9a234c5ec4ce3f3daf3399a4c1ec3d56360d0ec039ee",
    "core_min": "2026.12.16.1",
-   "notes": "share and export files that are not plain text are read and kept as they are"
+   "notes": "a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner"
   },
   "uptime.py": {
    "id": "uptime",
@@ -67,17 +67,17 @@
   },
   "vmlab.py": {
    "id": "vmlab",
-   "version": 5,
-   "sha256": "e43ac539ccd06e173f589cc7260ad4a3b0185eff84812a63c0c3598488f2f801",
+   "version": 6,
+   "sha256": "549b310fca78264a57e3a9d548c71812259c03ae079f9daea79c3bf49f3a8093",
    "core_min": "2026.12.16.1",
-   "notes": "the rehearsal: fixes from the review of 2026-12-16"
+   "notes": "one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake"
   },
   "wireguard.py": {
    "id": "wireguard",
-   "version": 9,
-   "sha256": "9fb97c6cd7c885bf11876988861cb3309148b6605c8f70f3eff068923affcc16",
+   "version": 10,
+   "sha256": "4aa59bc30be759ea0b741306cad92bade347ebce3a4dc6787d13e10eb815c498",
    "core_min": "2026.12.16.1",
-   "notes": "a tunnel of any name is told from your local network"
+   "notes": "import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder"
   }
  }
 }

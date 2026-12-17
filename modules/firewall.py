@@ -224,46 +224,6 @@ def ssh_port() -> str:
     return (ssh_ports() or ["22"])[0]
 
 
-def ufw_rule_cmds(action: str, port: str, proto: str, src: str, note: str = "", apps: list[str] | None = None) -> list[list[str]]:
-    """The ufw commands that add one rule (without sudo). A block or limit goes to the top: the first rule that fits
-    wins. "ufw prepend" leaves a rule for the same port, protocol and sender where and as it is, whatever its action
-    ("Skipping inserting existing rule", exit 0): that one is deleted first (deleting one that isn't there is fine)."""
-    number = port.replace(":", "").isdecimal()
-    tail: list[str] = []
-    is_app = not number and any(port.lower() == a.lower() for a in apps or [])
-    served = []
-    if not number and not is_app:
-        for p in ("tcp", "udp"):
-            with contextlib.suppress(OSError):
-                socket.getservbyname(port, p)
-                served.append(p)
-    if number or served:      # (a service name, like http, is a port to ufw: "app http" is a profile it doesn't have)
-        if proto != "any" and (number or proto in served):
-            tail += ["proto", proto]
-        tail += ["from", src or "any", "to", "any", "port", port]
-    elif src:
-        tail += ["from", src, "to", "any", "app", port]
-    else:
-        tail.append(port)
-    say = ["comment", note[:60]] if note else []
-    if action == "allow":      # (changes the same rule in place)
-        return [["ufw", action, *tail, *say]]
-    return [["ufw", "--force", "delete", a, *tail] for a in UFW_ACTIONS] + [["ufw", "prepend", action, *tail, *say]]
-
-
-UFW_ACTIONS = ("allow", "limit", "deny", "reject")
-
-
-def ufw_put_back(done: list[tuple[list[str], str]]) -> list[list[str]]:
-    """The commands that add again what "ufw delete <action> …" took away, from [(command, its output)]."""
-    back = []
-    for cmd, out in done:
-        if cmd[:3] == ["ufw", "--force", "delete"] and len(cmd) > 4 and cmd[3] in UFW_ACTIONS and \
-                re.search(r"^Rules? (deleted|updated)", out, re.M):      # (ufw that's off says "Rules updated")
-            back.append(["ufw"] + (["prepend"] if cmd[3] != "allow" else []) + cmd[3:])
-    return back
-
-
 def ufw_settings(verbose: str, root: str = "/") -> dict:
     """{"in", "out", "log"} as ufw has them now ("" = couldn't tell). ufw that's off says nothing about them: then from
     its own files."""
@@ -340,6 +300,7 @@ def firewall_report(root_ok: bool) -> dict:
             r["ufw_now"] = ufw_settings(out)
             rc, out = _sudo_out("ufw", "app", "list")
             r["ufw_apps"] = [l.strip() for l in out.splitlines()[1:] if l.strip()] if rc == 0 else []
+            r["ufw_order"] = ufw_read_rules()
         elif run_systemctl_system_active("ufw"):
             r["ufw"] = "active?"         # the service runs; reading its rules needs sudo
     rc, out = _run_quiet(["iptables", "-V"], timeout=10)
@@ -656,34 +617,44 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             self.set_status(f"🛟 Firewall changed over SSH: it's undone by itself in {FW_REVERT_MINUTES} minutes "
                             "unless you choose Keep.")
 
-    def _fw_run(self, title: str, cmds: list[list[str]], no_backup: bool = False) -> None:
+    def _fw_run(self, title: str, cmds: list[list[str]], no_backup: bool = False, plan: dict | None = None) -> None:
         """Make the change in the background (a backup of the rules first, then each command — up to a minute
-        each): the screen stays usable meanwhile."""
+        each): the screen stays usable meanwhile. plan: ufw_place's, for what takes a failed change back and what to say."""
         if getattr(self, "_fw_busy", False):
             self.set_status("⏳ The firewall is still busy with the last step — a moment…")
             return
         self._fw_busy = True
         self.set_status(f"⏳ Firewall: {title}…")
-        self._fw_run_worker(title, cmds, no_backup)
+        self._fw_run_worker(title, cmds, no_backup, plan)
 
-    def _fw_no_backup(self, title: str, cmds: list[list[str]], why: str) -> None:
+    def _fw_no_backup(self, title: str, cmds: list[list[str]], why: str, plan: dict | None = None) -> None:
         self._fw_busy = False
         self.set_status("")
         self._confirm("⚠️ The current rules couldn't be saved",
                       f"Before changing the firewall, its rules are saved so 🕘 Restore Rules… can put them back. "
                       f"That didn't work:\n{why}\n\nNothing was changed. Change it anyway, with no way back?",
-                      "Change it anyway", lambda: self._fw_run(title, cmds, no_backup=True), "warning")
+                      "Change it anyway", lambda: self._fw_run(title, cmds, no_backup=True, plan=plan), "warning")
 
     @work(thread=True, group="fw-run")
-    def _fw_run_worker(self, title: str, cmds: list[list[str]], no_backup: bool = False) -> None:
+    def _fw_run_worker(self, title: str, cmds: list[list[str]], no_backup: bool = False, plan: dict | None = None) -> None:
         backup, outs, rc = "", [], 0
         try:
             if not no_backup:
                 backup = fw_backup(title)
                 if backup.startswith("("):   # no copy to go back to: asked first, nothing changed yet
-                    self.call_from_thread(self._fw_no_backup, title, cmds, backup)
+                    self.call_from_thread(self._fw_no_backup, title, cmds, backup, plan)
                     return
             armed = False
+            # (planned anew on the rules as they are now: one added while the form was open, by fail2ban say, moves every number, and a
+            # limit went above its ban)
+            now = ufw_read_rules() if plan else None
+            if plan and now:
+                fresh = ufw_place_all(now, plan["specs"])
+                if fresh["problem"]:
+                    self._fw_armed = False
+                    self.call_from_thread(self._fw_after, title, 1, fresh["problem"], backup)
+                    return
+                cmds, plan = fresh["cmds"] + cmds[len(plan["cmds"]):], fresh
             ufw = any(c and c[0] == "ufw" for c in cmds)
             if os.environ.get("SSH_CONNECTION") and backup and os.path.isdir(backup) and \
                     (ufw or any(c and c[0] in ("iptables", "ip6tables", "iptables-restore", "ip6tables-restore")
@@ -702,9 +673,16 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
                 if rc != 0:
                     break
-            for c in ufw_put_back(done) if rc != 0 and not armed else []:
+            if rc == 0 and plan:
+                # (looked at again: is each rule really where it counts?)
+                now = ufw_read_rules()
+                if now and any(len(ufw_place(now, *s)["cmds"]) != 1 for s in plan["specs"]):
+                    plan["notes"].append("⚠️ ufw put it in another place than asked: check the order in the list of rules, the first "
+                                         "one that fits decides.")
+                outs += plan["notes"]
+            for c in ufw_put_back(done, (plan or {}).get("undo")) if rc != 0 and not armed else []:
                 _rc, out = _sudo_out(*c, timeout=60)
-                outs.append(f"(the rule from before, put back)\n$ {shlex.join(c)}\n{out.strip()}")
+                outs.append(f"(as it was before)\n$ {shlex.join(c)}\n{out.strip()}")
             if armed and rc != 0:   # (the change failed: nothing new to keep — the undo puts back what was there)
                 _run_quiet(["sudo", "-n", "/bin/bash", str(fw_revert_path()), "failed"], timeout=60)
                 _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
@@ -819,16 +797,20 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         def go(v: dict | None) -> None:
             if not v:
                 return
-            cmds = []
+            specs = []
             use = ports or [x.strip() for x in (v.get("ssh_port_in") or "").split(",") if x.strip()]
             if v["ssh"]:
                 for p in use:
-                    cmds.append(["ufw", "limit" if v["limit"] else "allow", f"{p}/tcp", "comment", "SSH"])
+                    specs.append(("limit" if v["limit"] else "allow", p, "tcp", "", "SSH"))
             for i, (pt, why) in enumerate(extra_ports):
                 if v.get(f"x{i}"):
-                    cmds.append(["ufw", "allow", pt, "comment", why[:60]])
-            cmds.append(["ufw", "--force", "enable"])
-            self._fw_run("ufw on", cmds)
+                    num, _, proto = pt.partition("/")
+                    specs.append(("allow", num, proto or "any", "", why, r.get("ufw_apps")))
+            plan = ufw_place_all(r.get("ufw_order"), specs)
+            if plan["problem"]:
+                self._result("ufw on", False, plan["problem"])
+                return
+            self._fw_run("ufw on", plan["cmds"] + [["ufw", "--force", "enable"]], plan=plan)
         self.push_screen(FormModal("✅ Turn ufw on", fields, "Turn On", "warning", validate), go)
 
     def _ufw_off(self, r: dict | None = None) -> None:
@@ -857,6 +839,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             {"kind": "input", "id": "src", "label": "Only from (blank = anywhere; an address or network like "
                                                     "192.168.1.0/24):", "value": ""},
             {"kind": "input", "id": "comment", "label": "Note (shown in the list):", "value": ""},
+            {"kind": "note", "value": "[dim]The first rule that fits a connection decides. The rule is put where it counts: a ban above "
+                                      "what it blocks, one computer's rule above the rule for everyone.[/dim]"},
         ]
         if r["ufw"] != "active":
             fields.insert(0, {"kind": "note", "value": "ufw is off — the rule is stored and works once ufw is on."})
@@ -889,8 +873,11 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             if not v:
                 return
             pt, src = v["port"].strip(), v["src"].strip()
-            self._fw_run(f"ufw {v['action']} {pt}",
-                         ufw_rule_cmds(v["action"], pt, v["proto"], src, v["comment"].strip(), r.get("ufw_apps")))
+            plan = ufw_place_all(r.get("ufw_order"), [(v["action"], pt, v["proto"], src, v["comment"].strip(), r.get("ufw_apps"))])
+            if plan["problem"]:
+                self._result("➕ ufw rule", False, plan["problem"])
+                return
+            self._fw_run(f"ufw {v['action']} {pt}", plan["cmds"], plan=plan)
         self.push_screen(FormModal("➕ ufw rule", fields, "Add Rule", "primary", validate), go)
 
     def _ufw_defaults(self, r: dict | None = None) -> None:

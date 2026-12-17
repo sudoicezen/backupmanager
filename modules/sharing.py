@@ -23,6 +23,8 @@ def share_path_problem(path: str, samba: bool = False) -> str | None:
     (run as root), a double quote would end the NFS path early."""
     if re.search(r'[\x00-\x1f\x7f"]', path or ""):
         return "That folder's name has a line break, a control character or a double quote — rename it to share it."
+    if not (path or "").startswith("/"):
+        return "Type the folder's full path, starting with /."
     if samba and (path or "").rstrip().endswith("\\"):      # (there: "goes on on the next line" — the next setting was lost)
         return "That folder's name ends in a backslash, which Samba can't have — rename it to share it."
     return None
@@ -236,13 +238,6 @@ def firewall_steps(kind: str, service: str, ports: list[str], subnet: str = "") 
                     ["sudo", "firewall-cmd", "--reload"]]
         return [["sudo", "firewall-cmd", "--permanent", f"--add-service={service}"],
                 ["sudo", "firewall-cmd", "--reload"]]
-    if kind == "ufw":
-        out = []
-        for p in ports:
-            num, _, proto = p.partition("/")
-            out.append(["sudo", "ufw", "allow", "from", subnet, "to", "any", "port", num, "proto", proto or "tcp"]
-                       if subnet else ["sudo", "ufw", "allow", p])
-        return out
     return []
 
 
@@ -264,6 +259,9 @@ def client_networks(clients: str) -> list[str]:
 
 def share_firewall_steps(kind: str, service: str, ports: list[str], clients: str) -> list[list[str]]:
     """One rule per allowed network — never opened to everyone when the clients aren't networks (then: none)."""
+    if kind == "ufw":      # (in one go: each rule moves the numbers of the next)
+        nets = client_networks(clients)
+        return ufw_open_steps(ports, nets, ufw_read_rules()) if nets else []
     return [s for net in client_networks(clients) for s in firewall_steps(kind, service, ports, net)
             if s[-1] not in ("--reload",)] + ([["sudo", "firewall-cmd", "--reload"]] if kind == "firewalld" and
                                                client_networks(clients) else [])
@@ -320,13 +318,58 @@ def firewall_review_text(fw: str, open_fw: bool, steps: list[list[str]], what: s
         return ""
     if open_fw:
         rules = [shlex.join(c) for c in steps if c[:2] in (["sudo", "firewall-cmd"], ["sudo", "ufw"])]
+        said = "".join("\n" + c[-1] for c in steps if c[:1] == ["printf"])
+        if not rules and said:
+            return "\n\nFirewall: not changed." + said
         if not rules:
             return (f"\n\nFirewall: not changed — the allowed clients aren't networks or addresses (a name or '*'), "
                     f"and opening {ports} to everyone isn't done for you. Allow it from your network yourself.")
         return ("\n\n⚠️ FIREWALL WILL BE CHANGED (you opted in): " + "; ".join(rules)
-                + ". This rule stays after you stop sharing; remove it yourself if you no longer need it.")
+                + ". This rule stays after you stop sharing; remove it yourself if you no longer need it." + said)
     return (f"\n\nFirewall: not changed. If other computers can't connect, {fw} may be blocking {what} — "
             f"allow {ports} from your network yourself, or run this wizard again and opt in.")
+
+
+def selinux_share_steps(path: str) -> list[list[str]]:
+    """Samba may read the shared folder under SELinux. Never by relabelling a folder that holds your home or your keys: with Samba's
+    label on ~/.ssh, sshd may not read who is let in, and every key login to this computer is refused. SELinux has a switch for
+    sharing homes; for another folder with keys in it there's none."""
+    if not share_exposes_secrets(path):
+        return selinux_label_steps(path, "samba_share_t")
+    return [["sudo", "setsebool", "-P", "samba_enable_home_dirs", "on"]] if share_in_homes(path) else []
+
+
+def share_in_homes(path: str) -> bool:
+    p, home = os.path.realpath(os.path.expanduser(path)), os.path.realpath(str(HOME))
+    return p == home or p.startswith(home + "/") or re.fullmatch(r"/home(/.*)?", p) is not None
+
+
+def selinux_note(path: str) -> str:
+    """What the person is told about it, before."""
+    why = share_exposes_secrets(path)
+    if not why:
+        return ""
+    return (f"\n\n⚠️ SELinux: the files aren't labelled for Samba, because {why}: with that label, key logins to this computer would be refused. " +
+            ("Instead, Samba is allowed to share home folders (samba_enable_home_dirs)." if share_in_homes(path) else
+             "Samba will probably not be allowed to read it. Share a folder inside it instead.") + selinux_undo_text(path))
+
+
+def selinux_undo_text(path: str) -> str:
+    """For a folder an earlier version did label."""
+    pat = shlex.quote(re.sub(r"([.+*?^$()\[\]{}|\\])", r"\\\1", path) + "(/.*)?")
+    return (f"\nAn earlier version labelled such a folder, and key logins to this computer may be refused since. To undo it:\n"
+            f"  sudo semanage fcontext -d {pat}\n  sudo restorecon -RF {shlex.quote(path)}")
+
+
+def share_new_folder_step(path: str, user: str) -> list[str]:
+    """A shared folder that isn't there yet, made for the person who'll write in it (plain mkdir with sudo made it root's: the
+    share said read-write, and nobody could write). The folders above it stay root's."""
+    import pwd
+    try:
+        gid = pwd.getpwnam(user).pw_gid if user else os.getgid()
+    except KeyError:
+        user, gid = "", os.getgid()
+    return ["sudo", "install", "-d", "-o", user or str(os.getuid()), "-g", str(gid), "-m", "755", path]
 
 
 def selinux_label_steps(path: str, setype: str) -> list[list[str]]:
@@ -508,6 +551,12 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
 
         self.push_screen(FormModal("📤 Share a folder (SMB)", fields, "Next ›", "primary", validate), step2)
 
+    @staticmethod
+    def _smb_writer(share: dict) -> str:
+        """Who a new shared folder is made for ("" = you): you when you may use it or it's anonymous, else the first one named."""
+        me, users = os.environ.get("USER", ""), [u for u in share.get("users") or [] if u != "root"]
+        return "" if share.get("guest") or me in users or not users else users[0]
+
     def _smb_apply_plan(self, shares: list[dict], new_share: dict | None, open_fw: bool, label_se: bool,
                         fw: str, chmod: bool = False) -> tuple[list[list[str]], list[str], str]:
         """(steps, temp files to delete afterwards, error). Validates with testparm first."""
@@ -525,7 +574,10 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         tmps = []
         steps: list[list[str]] = []
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        if new_share and not Path(new_share["path"]).exists():
+        look = path_look(new_share["path"]) if new_share else "dir"
+        if look == "":
+            steps.append(share_new_folder_step(new_share["path"], self._smb_writer(new_share)))
+        elif look == "?":      # (it may be there, closed to you: install -d would give it another owner)
             steps.append(["sudo", "mkdir", "-p", new_share["path"]])
         if new_conf != (cur_conf or ""):
             tmp = write_temp(new_conf)
@@ -539,7 +591,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         if shutil.which("restorecon"):
             steps.append(["sudo", "restorecon", str(SMB_CONF), str(SMB_SHARES_CONF)])
         if new_share and label_se:
-            steps += selinux_label_steps(new_share["path"], "samba_share_t")
+            steps += selinux_share_steps(new_share["path"])
         if new_share and chmod and (new_share.get("guest") or new_share.get("anon_ro")) and \
                 not share_exposes_secrets(new_share["path"]):    # (never over your keys and saved passwords)
             steps.append(["sudo", "chmod", "-R", "o+rX", new_share["path"]])
@@ -559,6 +611,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
     def _smb_review(self, share: dict, existing: dict | None, open_fw: bool, label_se: bool, fw: str,
                     chmod: bool = False) -> None:
         shares = [s for s in self.state.get("smb_shares", []) if s is not existing] + [share]
+        if open_fw and fw == "ufw":
+            self._prime_sudo()      # (its rules are read first, to put the new one where it counts)
         steps, tmps, err = self._smb_apply_plan(shares, share, open_fw, label_se, fw, chmod)
         if err:
             self._show_text("SMB share not created", err)
@@ -569,6 +623,15 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         if share.get("guest") and not share.get("readonly"):
             text += ("\n\n⚠️ Anyone on your network can change and delete files in this folder. Files they create "
                      f"belong to {share.get('force_user') or 'the folder owner'}.")
+        if not Path(share["path"]).exists():
+            who = self._smb_writer(share) or os.environ.get("USER", "you")
+            more = [u for u in share.get("users") or [] if u not in (who, "root")]
+            text += f"\n\nThe folder is new and belongs to {who}."
+            if more and not share.get("readonly") and not share.get("guest"):
+                text += (f" {', '.join(more)} can read in it, not write: to let them, give it a group they're all in (sudo chgrp GROUP "
+                         f"{shlex.quote(share['path'])}, then sudo chmod g+ws).")
+        if label_se:
+            text += selinux_note(share["path"])
         text += firewall_review_text(fw, open_fw, steps, "Samba", "TCP 445 and 139")
         anonymous = share.get("guest") or share.get("anon_ro")
         fields = []
@@ -637,6 +700,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
     def _smb_remove(self, share: dict) -> None:
         shares = [s for s in self.state.get("smb_shares", []) if s is not share]
         steps, tmps, err = self._smb_apply_plan(shares, None, False, False, "")
+        labelled = selinux_undo_text(share["path"]) if selinux_enforcing() and share_exposes_secrets(share["path"]) else ""
         if err:
             self._show_text("Not changed", err)
             return
@@ -653,7 +717,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             self.refresh_smbshares_page()
 
         self._confirm("Stop sharing?", f"Removes the share [bold]{share['name']}[/bold] ({share['path']}). The folder "
-                      "and its files stay. Firewall rules and Samba passwords are left as they are.", "Stop Sharing", go, "warning")
+                      "and its files stay. Firewall rules and Samba passwords are left as they are." + labelled.replace("[", "\\["), "Stop Sharing", go, "warning")
 
     def _connect_info(self, kind: str) -> None:
         rc, out = _run_quiet(["hostname", "-I"], timeout=5)
@@ -846,7 +910,10 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                         fw: str) -> tuple[list[list[str]], list[str]]:
         tmp = write_temp(nfs_exports_text(exports), ".exports")
         steps: list[list[str]] = []
-        if new_ex and not Path(new_ex["path"]).exists():
+        look = path_look(new_ex["path"]) if new_ex else "dir"
+        if look == "":
+            steps.append(share_new_folder_step(new_ex["path"], ""))
+        elif look == "?":      # (it may be there, closed to you: install -d would give it another owner)
             steps.append(["sudo", "mkdir", "-p", new_ex["path"]])
         svc = nfs_server_service()
         f = str(NFS_EXPORTS_FILE)
@@ -866,6 +933,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
 
     def _nfs_review(self, ex: dict, existing: dict | None, open_fw: bool, fw: str) -> None:
         exports = [e for e in self.state.get("nfs_exports", []) if e is not existing] + [ex]
+        if open_fw and fw == "ufw":
+            self._prime_sudo()
         steps, tmps = self._nfs_apply_plan(exports, ex, open_fw, fw)
         text = (f"Export line (in {NFS_EXPORTS_FILE}):\n\n{nfs_export_line(ex)}\n\n"
                 "These commands run in the terminal:\n\n" + "\n".join(shlex.join(c) for c in steps))

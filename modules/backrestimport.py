@@ -18,7 +18,7 @@ def find_backrest_containers() -> tuple[list[dict], str]:
     rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"], timeout=30)
     if rc != 0:
         return [], out.strip()
-    found = []
+    found, silent = [], ""
     for line in out.splitlines():
         f = line.split("\t")
         if len(f) >= 3 and ("backrest" in f[2].lower() or "backrest" in f[1].lower()):
@@ -26,6 +26,7 @@ def find_backrest_containers() -> tuple[list[dict], str]:
             try:
                 info = json.loads(js)[0]
             except (ValueError, IndexError):
+                silent = f"Couldn't ask {cli[-1]} about the container {f[1]}: {js.strip()[-200:] or 'no answer'}"
                 continue
             mounts = [{"host": m.get("Source", ""), "container": m.get("Destination", ""), "rw": bool(m.get("RW", True))}
                       for m in info.get("Mounts", []) if m.get("Source") and m.get("Destination")]
@@ -33,7 +34,7 @@ def find_backrest_containers() -> tuple[list[dict], str]:
             found.append({"id": f[0], "name": f[1], "image": f[2], "status": f[3] if len(f) > 3 else "",
                           "running": len(f) > 3 and f[3].startswith("Up"),
                           "mounts": mounts, "env": env, "cli": cli})
-    return found, ""
+    return found, "" if found else silent
 
 
 def backrest_retention(plan: dict) -> dict:
@@ -327,12 +328,12 @@ def br_probe(view: dict, password: str) -> dict:
         if rcf:
             env["RCLONE_CONFIG"] = rcf
         try:
-            rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
+            rc, out = restic_env_run(env, ["snapshots", "--json",
                                            # (this installation's own: another computer's Backrest can share the
                                            # repository — its newest snapshot must never become this job's identity)
                                            "--tag", f"plan:{view['plan_id']}" + (
                                                f",created-by:{view['instance']}" if view.get("instance") else "")],
-                                 sudo=True)
+                                 sudo=True, flags=br_split_flags(view.get("repo_flags")))
             snaps = None
             if rc == 0:
                 try:
@@ -342,8 +343,9 @@ def br_probe(view: dict, password: str) -> dict:
             if snaps == [] and view.get("instance"):
                 # (an older Backrest didn't tag created-by: its snapshots — and only ones with no installation tag at
                 # all; asked while the temporary rclone settings are still there)
-                rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
-                                               "--tag", f"plan:{view['plan_id']}"], sudo=True)
+                rc, out = restic_env_run(env, ["snapshots", "--json",
+                                               "--tag", f"plan:{view['plan_id']}"], sudo=True,
+                                         flags=br_split_flags(view.get("repo_flags")))
                 if rc == 0:
                     try:
                         snaps = [x for x in (json.loads(out[out.index("["):]) if "[" in out else [])
@@ -572,7 +574,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             self.set_status("🔍 Looking for the matching Backrest container…")
 
             def work_() -> None:
-                found, _err = find_backrest_containers()
+                found, err_ = find_backrest_containers()
                 real = os.path.realpath(f)
                 # (the container whose mount holds config.json most closely — a running one first: an old stopped
                 # Backrest, or one mounting / or a whole home, would bring the wrong mappings)
@@ -584,13 +586,13 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                             score = (bool(c.get("running")), len(h))
                             if best is None or score > best:
                                 match, best = c, score
-                self.call_from_thread(self._br_file_mappings, f, match)
+                self.call_from_thread(self._br_file_mappings, f, match, err_ if shutil.which("docker") or shutil.which("podman") else "")
 
             self.run_worker(work_, thread=True, group="backrest")
 
         self.push_screen(FormModal("📥 Import from Backrest", fields, "Next ›", "primary", validate), go)
 
-    def _br_file_mappings(self, cfg_path: str, container: dict | None) -> None:
+    def _br_file_mappings(self, cfg_path: str, container: dict | None, unasked: str = "") -> None:
         if container:
             self.set_status(f"Using the folder mappings of container {container['name']}.")
             self._br_load(cfg_path, container["mounts"], container["env"], f"container {container['name']}", container)
@@ -611,7 +613,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     needed.append(x)
         lines = "\n".join(f"/folder/on/this/computer:{x}" for x in needed)
         fields = [
-            {"kind": "note", "value": "No running Backrest container matches that config, so tell me which folder on "
+            *([{"kind": "note", "value": f"⚠️ Couldn't ask Docker / Podman about Backrest's container ({escape_markup(unasked.strip()[-200:])}). Does it "
+                                         "run in one? Then close this and try again: its folders are filled in for you."}] if unasked else []),
+            {"kind": "note", "value": ("No running Backrest container matches that config, so tell me" if not unasked else "Or tell me") + " which folder on "
                                       "this computer each Backrest path came from — the same lines as the volumes in "
                                       "your docker-compose / docker run (host:container). Replace the left side of "
                                       "each line; one container path can be split into several lines (e.g. "
@@ -876,6 +880,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     cok, cmsg = br_adopt_user_conf(job)
                     adopted = cok and _uses_own_rclone_conf(job)
                     conf_note = f" rclone: {cmsg}." if cok else f" ⚠️ kept Backrest's rclone config ({cmsg})."
+                # (root's password file is written first of all: a put-back needs the one that opens the old repository)
+                old_pw = br_convert_secret_bytes(old)[0] if old else None
                 ok, msg = install_br_job(job, view["password"])
                 if ok and adopted:
                     tok, tmsg = br_test_repo(job)
@@ -891,9 +897,10 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     self.state["backrest_jobs"] = [job if j is old else j for j in self._br_jobs()]
                 elif old:
                     # (root's files may already be the new ones: put the old job's back, so what runs is what's shown)
-                    rok, rmsg = install_br_job(old, None)
-                    msg += (" The job's previous setup was put back." if rok else
-                            f" ⚠️ Putting its previous setup back failed too ({rmsg}) — open it and save it again.")
+                    bad = br_put_back(old, password=old_pw.decode() if old_pw else None)
+                    msg += f" {bad}" if bad else " The job's previous setup was put back." if old_pw else (
+                        " Its previous settings were put back, but root's password file couldn't be read before, so it may hold the new password now. "
+                        f"If its runs can't open the repository: the old one is in {BR_SECRET_DIR}/{old['name']}.pass.old-…, put there today.")
                 elif ok:
                     self._br_jobs().append(job)
                     if job["check"].get("enabled"):

@@ -1948,6 +1948,7 @@ def _no_password_address(u: str) -> str:
     u = _TOKEN_SHAPE_RE.sub("", u)
     u = _RCLONE_CONN_RE.sub(lambda m: re.sub(r",([\w-]+)=(\"[^\"]*\"|[^,]*)(?=[,:])",
                                              lambda o: f",{o[1]}=" if Redactor.secret_name(o[1]) else o[0], m[0]), u)
+    u = _ECHOED_RE.sub(r"\1", u)
     for rx, _word in Redactor.ARG_SECRETS:
         # (a word of its own leaves "" behind: without it the next word would be taken for the password, also by the next cleaning)
         u = rx.sub(lambda m: m[0] if _not_a_secret(m[2]) else m[1] + ('""' if m[1][-1:].isspace() else ""), u)
@@ -1960,6 +1961,8 @@ _TOKEN_SHAPE_RE = re.compile(r"(?<![\w/.-])(?:glpat-|gh[pos]_|github_pat_|xox[ab
 _JSON_SET_RE = re.compile(r"""((\\?["'])([A-Za-z_][\w-]{0,60})\2\s*:\s*)(\\?["'])([^"'\\\n]*)\4""")
 # (":sftp,host=nas,pass=…:folder" — a remote written out in its address)
 _RCLONE_CONN_RE = re.compile(r":[a-z][a-z0-9 ]{0,20}(?:,[\w-]{1,60}=(?:\"[^\"\n]{0,500}\"|[^,:\s\"']{0,500})){1,30}:")
+# (--password-command="echo hunter2": a command that reads the password elsewhere stays, one that holds it doesn't)
+_ECHOED_RE = re.compile(r"""(?i)(pass(?:word)?[_-]?(?:command|cmd)[\s=]+[\\"']*(?:/\S*/)?(?:echo|printf)\s+[\\"']*)(?![\s$-])[^"'\\\n|;]+?(?=\s-|["'\\\n|;]|$)""")
 _HEADER_SECRET_RE = re.compile(r"(?i)(\b(?:(?:proxy-)?authorization|private-token|x-[\w-]{0,40}(?:token|key))[ \t]*:[ \t]*)([^\"'\n]+)")
 _QUOTED_SET_RE = re.compile(r"([\"'])([A-Za-z_][\w-]{0,60})=([^\"'\n]*)\1")
 _SET_RE = re.compile(r"(?<![\w$.{-])(-{0,2}[A-Za-z_][\w-]{0,60}=)("
@@ -1972,7 +1975,7 @@ def _quoted_set_without_secret(m: re.Match) -> str:
     words, before = m[3].split(), m.string[max(0, m.start() - 200):m.start()]
     if not _names_secret(m[2]) or _not_a_secret(m[3]) or m[3][:1].isspace() or \
             words[1:] and os.path.basename(words[1]) in Redactor.COMMANDS or \
-            re.search(r"(?:\s-\w*c|\b(?:eval|ssh\s[^|;\"']*))\s+$", before):
+            re.search(r"(?:\s-\w*c|\b(?:eval|ssh\s[^|;\"']*))\s+$|\bBM_STEP=$", before):      # (BM_STEP: how a script carries your step)
         return m[0]
     return f"{m[1]}{m[2]}={m[1]}"
 
@@ -1981,7 +1984,7 @@ def _names_secret(name: str) -> bool:
     """Redactor.secret_name for a setting in a command or file that has to go on working: a plain "key" isn't a secret
     (sort --key=2, the scripts' own SKIP_KEY=), an access key is, and a command that reads the password isn't."""
     name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name.lstrip("-")).lower()      # (secretAccessKey)
-    if not Redactor.secret_name(name):
+    if not Redactor.secret_name(name) or re.search(r"(?:pass|[_-])(?:command|cmd)$", name):
         return False
     rest = "_".join(p for p in re.split(r"[_-]+", name) if p not in ("key", "keys", "sig", "auth", "salt", "passcommand"))
     return Redactor.secret_name(rest) or re.search(

@@ -2,9 +2,9 @@
   "_about": "Each add-on's version (bump it when its file changes — tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
   "modules": {
     "container_common": {
-      "version": 11,
+      "version": 12,
       "core_min": "2026.12.10.254",
-      "notes": "a new stack never replaces an existing .env; a compose override file and the project name in .env count; Up asks about an override it did not know"
+      "notes": "Docker or Podman not answering is said and never taken for nothing there; networks in use are told from unused ones"
     },
     "docker": {
       "version": 1,
@@ -17,29 +17,29 @@
       "notes": ""
     },
     "vmlab": {
-      "version": 5,
+      "version": 6,
       "core_min": "2026.12.10.254",
-      "notes": "the rehearsal: fixes from the review of 2026-12-16"
+      "notes": "one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake"
     },
     "wireguard": {
-      "version": 9,
-      "core_min": "2026.12.10.254",
-      "notes": "a tunnel of any name is told from your local network"
-    },
-    "firewall": {
-      "version": 3,
-      "core_min": "2026.12.10.254",
-      "notes": "ufw: changing an open port to deny, reject or limit really changes it"
-    },
-    "sharing": {
-      "version": 5,
-      "core_min": "2026.12.10.254",
-      "notes": "share and export files that are not plain text are read and kept as they are"
-    },
-    "backrestimport": {
       "version": 10,
       "core_min": "2026.12.10.254",
-      "notes": "Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off"
+      "notes": "import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder"
+    },
+    "firewall": {
+      "version": 4,
+      "core_min": "2026.12.10.254",
+      "notes": "ufw rules are placed by what is in front of them, counted again right before the change; a rule that can't be placed is named"
+    },
+    "sharing": {
+      "version": 6,
+      "core_min": "2026.12.10.254",
+      "notes": "a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner"
+    },
+    "backrestimport": {
+      "version": 11,
+      "core_min": "2026.12.10.254",
+      "notes": "a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said"
     },
     "disktools": {
       "version": 7,

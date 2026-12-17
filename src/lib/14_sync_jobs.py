@@ -332,6 +332,8 @@ bm_run_end() {   # after every run, whatever it ended with: false when a side we
         if [[ "$SYNC_MODE" == bisync && "$BM_RAN" == 1 ]] && { (( EXIT_CODE == 0 || SIDE_RC == 3 )) || [[ "$SIDE_GONE" != /* || \
                 -n "$(find "$SIDE_GONE" -mindepth 1 ! -type d -print -quit 2>/dev/null)" ]]; }; then
             rm -f -- "$BISYNC_MARKER"
+            # (what you approved is in effect by now, in part or whole: the day's lists would ask about the same files again)
+            [[ "$ALLOWED" == 1 ]] && rm -f -- "$BISYNC_MARKER.files.1" "$BISYNC_MARKER.files.2"
             SAY+=" Once it's back, both sides are compared afresh: nothing is deleted then, files you deleted since the last good run come back, and you're asked when a file differs on the two sides."
         fi
         rm -f -- "$HOLD" "${STATUS_FILE%.last}.emptied"     # (no question for you: what it counted was an empty folder)

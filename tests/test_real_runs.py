@@ -4193,6 +4193,7 @@ def test_skipped_folders_menu(tmp_path, monkeypatch):
             job = {"name": "menuj", "source": str(a), "sources": [str(a), str(b)], "repo": str(tmp_path / "r"), "schedule": "daily",
                    "password_file": str(tmp_path / "pw")}
             app.state["restic_jobs"] = [job]
+            app.state["settings_format"] = BM.SETTINGS_FORMAT      # (or the start's own question is said yes to below, on a slow day)
             f = BM._skipped_file("restic", job)
             f.parent.mkdir(parents=True, exist_ok=True)
             menus, said = [], []

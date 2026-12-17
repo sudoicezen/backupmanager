@@ -3004,14 +3004,15 @@ def test_health_switches_report_and_status_page(tmp_path):
     import threading
     import urllib.error
     import urllib.request
-    st = {"restic_jobs": [{"name": "photos", "source": "/srv", "sources": ["/srv"], "repo": "/b", "password_file": "/x",
+    # (a name no other test runs a real backup under: its good log would make this one up to date)
+    st = {"restic_jobs": [{"name": "neverran", "source": "/srv", "sources": ["/srv"], "repo": "/b", "password_file": "/x",
                            "schedule": "daily"}, {"name": "quiet", "source": "/srv", "sources": ["/srv"], "repo": "/c",
                            "password_file": "/x", "schedule": "daily", "health_off": True}],
           "backup_jobs": [], "backrest_jobs": [],
           "monitors": [{"id": "a1", "type": "http", "name": "site", "target": "https://example.invalid/", "enabled": True},
                        {"id": "a2", "type": "container", "name": "db", "target": "db", "enabled": False}]}
     rows = {r["name"]: r for r in BM.backup_health(st)}
-    assert rows["photos"]["stale"] and not rows["quiet"]["stale"] and BM.health_flag(rows["quiet"]) == "⏸"
+    assert rows["neverran"]["stale"] and not rows["quiet"]["stale"] and BM.health_flag(rows["quiet"]) == "⏸"
     text, bad = BM.everything_report(st)
     assert "🚦 Monitors" in text and "paused" in text and "not checked" in text and bad >= 1
     d = BM.status_data(st)
@@ -7096,7 +7097,7 @@ def test_research_fixes_161(tmp_path, monkeypatch):
     assert 'grep -qi "too many deletes" "$RUN_LOG"' not in sync and "bm_lastrun | grep -qi \"too many deletes\"" in sync
     rl = tmp_path / "run.log"
     rl.write_text("ERROR: too many deletes\n")
-    fns = "\n".join(ln for ln in sync.splitlines() if ln.startswith(("bm_bisync()", "bm_lastrun()")))
+    fns = "\n".join(sync[sync.index(f"\n{n}() {{"):].split(end, 1)[0] + end for n, end in (("bm_bisync", "\n}\n"), ("bm_lastrun", "; }\n")))
     r = subprocess.run(["bash", "-c", fns + '\nrclone() { echo "all good"; }; bm_bisync a b; bm_lastrun | grep -c "too many"'],
                        capture_output=True, text=True, env={"RUN_LOG": str(rl), "PATH": "/usr/bin:/bin"})
     assert r.stdout.strip().splitlines()[-1] == "0"
@@ -10292,7 +10293,7 @@ def test_two_way_sync_holds_when_many_files_changed_like_ransomware(tmp_path):
     logf = tmp_path / "log"
     pre = (f'OPTS=(--rc --rc-addr=127.0.0.1:1); ALLOWED=0; SOURCE="{a}"; DEST="remote:b"; BISYNC_MARKER="{tmp_path}/m"\n'
            f'FILTER_SIG=sig1; give_back() {{ :; }}; log_msg() {{ echo "$*" >> "{logf}"; }}\n' +
-           fns.replace("local MC_PCT", "MC_PCT", 1))
+           t[t.index("\nbm_into() {"):].split("\n}\n", 1)[0] + "\n}\n" + fns.replace("local MC_PCT", "MC_PCT", 1))
 
     def run(body: str) -> str:
         return subprocess.run(["bash", "-c", pre + body], capture_output=True, text=True, timeout=60).stdout

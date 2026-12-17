@@ -728,7 +728,7 @@
                     "once; what's overwritten on the other side goes into a dated .backupmanager-kept folder, " + kept + ".")
         elif h["kind"] == "cutoff":
             what = (f"After a run that was cut off (a power cut?), {h['files']} file(s) differ between {job['source']} and {h['dest']} although their "
-                    "size and date are the same, and nobody can tell from here which one is right (their names are in the sync's log). Best: open "
+                    "date is the same, and nobody can tell from here which one is right (their names are in the sync's log). Best: open "
                     "them on both sides, and copy the good one over the other. Approving leaves them as they are, and the sync goes on.")
         elif h["kind"] == "join":
             what = (f"A two-way baseline of {job['source']} and {h['dest']} (its first sync, or one rebuilt after its "

@@ -26,8 +26,8 @@ bm_flush_one() {   # bm_flush_one PATH [file]: the filesystem it's on, or that o
     BM_FLUSH_WHY=""
     E=$(mktemp) || { BM_FLUSH_WHY="no room for a temporary file"; return 2; }
     bm_bounded "$MAX" "$E" env LC_ALL=C sync $([[ "${2:-}" == file ]] || echo -f) -- "$1"; RC=$?
-    if (( RC != 0 && RC != 124 )) && [[ -e "$1" ]] && grep -qiE "invalid option|extra operand|unrecognized|unexpected argument|usage:|error opening|cannot open|can't open|permission denied" "$E"; then
-        bm_bounded "$MAX" "$E" env LC_ALL=C sync; RC=$?      # (a sync that can't do one filesystem - coreutils before 8.24 -, or a folder it may not open: all of them)
+    if (( RC != 0 && RC != 124 )) && [[ -e "$1" ]] && grep -qiE "invalid option|extra operand|unrecognized|unexpected argument|usage:|error opening|cannot open|can't open|permission denied|invalid argument|not supported|not implemented|inappropriate" "$E"; then
+        bm_bounded "$MAX" "$E" env LC_ALL=C sync; RC=$?      # (a sync that can't do one filesystem - coreutils before 8.24 -, a folder it may not open, or a share that can't do folders: all of them)
     fi
     if (( RC == 124 )); then BM_FLUSH_WHY="the disk of $1 didn't have it all after $(( MAX / 60 )) minutes"; RC=2
     elif (( RC != 0 )); then BM_FLUSH_WHY="the disk of $1 refused it: $(head -n 1 "$E" | cut -c1-200)"; RC=1; fi
@@ -113,6 +113,12 @@ bm_note_begin() {   # before the first thing a run writes: the note, on the disk
     fi
     log_msg "Note: couldn't write down that this run began ($WNOTE) - after a power cut during it, the next run wouldn't know what to check"
 }
+bm_note_failed() {   # bm_note_failed [SIDE]: files that run wrote may be lost, on both sides or that one (1 or 2) - compared by the next run
+    { printf '%s failed %s\n' "$(head -n 1 "$WNOTE" 2>/dev/null | grep -oaE '^[0-9]+' || date +%s)" "${1:-}" > "$WNOTE"; give_back "$WNOTE"; } 2>/dev/null
+}
+bm_note_end() {   # all of it is on the disk: the note goes, for good (one that came back after a power cut would undo saved lists that are right)
+    rm -f -- "$WNOTE"; bm_bounded 60 /dev/null env LC_ALL=C sync -- "${WNOTE%/*}"; return 0
+}
 bm_ssh_path() { local P="$1"; [[ "$P" == "~" ]] && P=.; P="${P#"~/"}"; printf '%s' "${P:-.}" | sed "s/'/'\\\\''/g"; }   # (in single quotes for the far shell)
 bm_flush_ssh() {   # bm_flush_ssh HOST FOLDER: the same on the server (rsync over SSH). One that can't be asked: only said
     local O RC MAX="${BM_FLUSH_SECS:-1500}"
@@ -160,16 +166,24 @@ bm_run_end() {   # after every run, whatever it ended with: on the disk, both si
         # (first this: a drive that's gone by the time both sides are looked at didn't get it)
         if [[ "$MYNOTE" == 1 ]] && ! bm_wrote_some; then F=0; else bm_flush_sides || F=$?; fi
     fi
-    bm_sides_end || return 1        # (the note stays: what was written may be lost)
+    if ! bm_sides_end; then        # (the note stays: what was written may be lost - on a drive that was pulled out, though the computer never went off)
+        (( BM_WROTE )) && [[ "$SIDE_GONE" == /* && ( $SIDE_N == 2 || "$SYNC_MODE" == bisync ) ]] && bm_note_failed "$SIDE_N"
+        return 1
+    fi
     (( BM_WROTE )) || return 0
     if (( F == 0 && ! CUT_FAILED )); then
-        rm -f -- "$WNOTE"; BM_WROTE=0 MYNOTE=0
+        # (two ways: rclone's lists too, and before the note goes. Emptied by a power cut, every edit since was a question for you)
+        if (( BM_RAN && EXIT_CODE == 0 )) && SAY=$(bm_lists); then
+            bm_bounded 60 /dev/null env LC_ALL=C sync -- "$SAY".path[12].lst "$SAY".path[12].lst-old "${SAY%/*}"
+        fi
+        if [[ "$MYNOTE" == 1 ]] && ! bm_wrote_some; then rm -f -- "$WNOTE"; else bm_note_end; fi
+        BM_WROTE=0 MYNOTE=0
         return 0
     fi
     SAY="ERROR: files that a run which was cut off wrote in $DEST couldn't all be looked at or put right (see above). The next run tries again."
     (( F )) && SAY="ERROR: what was copied isn't safely on the disk: $BM_FLUSH_WHY. A power cut now would damage it. The next run tries again."
     # (refused: those files may be lost although the computer never went off - compared by the next run, like after a power cut)
-    (( F == 1 )) && { printf '%s failed\n' "$(head -n 1 "$WNOTE" 2>/dev/null | grep -oE '^[0-9]+' || date +%s)" > "$WNOTE"; give_back "$WNOTE"; } 2>/dev/null
+    (( F == 1 )) && bm_note_failed
     log_msg "$SAY"
     (( EXIT_CODE == 0 )) || return 0      # (it failed already: what it said counts)
     EXIT_CODE=109 QUIET_ALERT=0
@@ -182,29 +196,78 @@ bm_which_lost() {   # bm_which_lost X Y [BYTES]: two files that differ → x or 
     LC_ALL=C cmp -l ${3:+-n "$3"} -- "$1" "$2" 2>/dev/null | head -n 1000000 |
         awk '$2 == 0 && $3 != 0 { a = 1; next } $3 == 0 && $2 != 0 { b = 1; next } { c = 1; exit } END { print (c || a == b) ? "mixed" : a ? "x" : "y" }'
 }
-bm_last_stop() {   # how this computer went off last time: clean, crash or unknown (few systems' list of starts is missing or leaves this out)
-    local L; L=$(LC_ALL=C last -x shutdown reboot 2>/dev/null | grep -oE '^(shutdown|reboot)')
-    if [[ "$L" != reboot$'\n'* || "$L" != *shutdown* ]]; then echo unknown
-    elif [[ "$(sed -n 2p <<<"$L")" == reboot ]]; then echo crash
-    else echo clean; fi
+bm_last_stop() {   # bm_last_stop SINCE: how this computer went off since then: "crash TIME-IT-CAME-BACK", clean or unknown (some systems' list
+    # of starts is missing, or leaves this out). Not the last time alone: a power cut, then a proper shutdown before the sync ran again
+    local L K T N="" NT="" NEWEST="" CRASH="" DOWN=0 D
+    L=$(LC_ALL=C last -x --time-format iso shutdown reboot 2>/dev/null) || L=$(LC_ALL=C last -x shutdown reboot 2>/dev/null)
+    while read -r K T; do
+        [[ "$K" == shutdown ]] && DOWN=1
+        if [[ "$N" == reboot && "$K" == reboot ]]; then      # (two starts and no shutdown between them)
+            D=""; [[ "$NT" == ????-??-??T* ]] && D=$(date -d "$NT" +%s 2>/dev/null)
+            if [[ -z "$CRASH" ]] && { [[ "$NEWEST" == 1 ]] || { [[ -n "$D" ]] && (( D >= $1 )); }; }; then CRASH="crash ${D:-$CBOOT}"; fi
+        fi
+        [[ "$K" == reboot ]] && NEWEST=$(( ${NEWEST:-0} + 1 ))
+        N="$K" NT="$T"
+    done < <(grep -E '^(shutdown|reboot) ' <<<"$L" | head -n 200 |
+        awk '{ t = ""; for (i = 2; i <= NF; i++) if ($i ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) { t = $i; break } print $1, t }')
+    if (( ! DOWN )) || [[ -z "$NEWEST" ]]; then echo unknown; else echo "${CRASH:-clean}"; fi
 }
 bm_zeros_lost() {   # bm_zeros_lost FILE SIZE CHANGED SIZE-OF-THE-OTHER: two ways, an empty file or one of zeros that differs from the good
     # side's in size or date: damaged (it would go over the good one), or somebody's own? Zeros with a size are nobody's. Emptied on
     # purpose happens (a log): only one from right before this computer went off, unless it's known that it was shut down as it should be
     (( CSURE || CFAR || $4 == 0 )) && return 1
     (( $3 <= CBOOT + 60 || $3 > $(date +%s) + 60 )) || return 1      # (from before the restart - or dated ahead, by a wrong clock)
-    if (( $2 == 0 )); then [[ "$CSTOP" == crash || ( "$CSTOP" == unknown && "$CLIGHT" == 0 ) ]] && (( $3 >= CSINCE - 3600 )); return; fi
+    if (( $2 == 0 )); then
+        [[ "$CSTOP" == crash* || ( "$CSTOP" == unknown && "$CLIGHT" == 0 ) ]] && (( $3 >= CSINCE - 3600 )) && { [[ "$CSTOP" != "crash "* ]] || (( $3 <= ${CSTOP#crash } + 60 || $3 > $(date +%s) + 60 )); }
+        return
+    fi
     bm_zeros "$1" "$2"
 }
-bm_cut_files() {   # bm_cut_files SIDE MINUTES: files there that changed in that time, by name (NUL after each). Change time: no tool can set it back
-    local A=() M
+bm_fat() { case "$(stat -f -c %T -- "$1" 2>/dev/null)" in msdos|vfat|exfat|fat) return 0 ;; esac; return 1; }
+bm_cut_files() {   # bm_cut_files SIDE SINCE: files there that changed since then, by name (NUL after each). Change time: no tool can set it back.
+    # (a time of its own, not "so long ago": right also where the clock is behind now)
+    local A=() M T F
     while IFS= read -r M; do [[ -n "$M" ]] && A+=(-o -path "$(bm_glob_literal "$M")"); done < <(bm_net_mounts "$1")
-    find "${1%/}/" \( -name .backupmanager-kept -o -name .rsync-partial "${A[@]}" \) -prune -o -type f ! -name .sync ! -name .backupmanager-crumb.json -cmin -"$2" -printf '%P\0' 2>/dev/null
+    A=("${1%/}/" \( -name .backupmanager-kept -o -name .rsync-partial "${A[@]}" \) -prune -o -type f ! -name .sync ! -name .backupmanager-crumb.json)
+    if bm_fat "$1"; then
+        # (FAT and exFAT keep no change time: after a restart it's the file's own date. They keep when a file was made, and a copy is always
+        # a new file. A system that can't tell: every file)
+        ( cd -- "$1" && find "${A[@]}" -printf '%P\0' 2>/dev/null | sed -z 's|^|./|' | xargs -0 -r stat --printf '%W %Z %n\0' -- 2>/dev/null ) |
+            while read -r -d '' T M F; do
+                [[ "$T" =~ ^[1-9][0-9]*$ ]] && (( T < $2 && M < $2 )) || printf '%s\0' "${F#./}"
+            done
+    else find "${A[@]}" -newerct "@$2" -printf '%P\0' 2>/dev/null; fi
+}
+bm_cut_stat() {   # bm_cut_stat FAT FILE: size, date, and when it was last written here (FAT: see above; not known = now)
+    local S T C W
+    read -r S T C W < <(stat -c '%s %Y %Z %W' -- "$2" 2>/dev/null) && [[ -n "$C" ]] || return 1
+    if (( $1 )); then [[ "$W" =~ ^[1-9][0-9]*$ ]] || W=$CNOW; (( W > C )) && C=$W; fi
+    echo "$S $T $C"
+}
+bm_cut_first() {   # bm_cut_first SIDE: of the files in $CT/w, only those that are empty or begin with a zero (their first bytes, read in one go)
+    local F B
+    ( cd -- "$1" && sed -z 's|^|./|' < "$CT/w" | xargs -0 -r stat --printf '%s %n\0' -- 2>/dev/null ) > "$CT/x"
+    ( cd -- "$1" && sed -z '/^0 /d; s|^[0-9]* ||' < "$CT/x" | xargs -0 -r head -q -c 1 -- 2>/dev/null ) | od -An -v -w1 -tu1 > "$CT/y"
+    (( $(sed -z '/^0 /d' < "$CT/x" | tr -dc '\0' | wc -c) == $(wc -l < "$CT/y") )) || return 0      # (one couldn't be read: each by itself)
+    sed -z -n 's|^0 \./||p' < "$CT/x" > "$CT/w"
+    while IFS= read -r -d '' F <&3 && read -r B <&4; do (( B == 0 )) && printf '%s\0' "${F#./}"; done 3< <(sed -z '/^0 /d; s|^[0-9]* ||' < "$CT/x") 4< "$CT/y" >> "$CT/w"
 }
 bm_cut_compare() {   # bm_cut_compare X Y: X's files (names in $CT/w) against Y's, both folders here. → $CT/fix (X's is
     # damaged, Y's is good), $CT/orig (Y's is the damaged one), $CT/unsure (nobody can tell). Uses CSINCE CBOOT CLIGHT CSURE
-    local X="$1" Y="$2" F SX TX CX SY TY CY V NEAR B
-    if (( ! CLIGHT && ! CDROP )) && (( $(tr -dc '\0' < "$CT/w" | wc -c) > 300 )); then
+    local X="$1" Y="$2" F SX TX CX SY TY CY V NEAR B XF=0 YF=0 MANY=0
+    bm_fat "${X:-/}" && XF=1; bm_fat "${Y:-/}" && YF=1
+    (( $(tr -dc '\0' < "$CT/w" | wc -c) > 300 )) && MANY=1
+    if (( CDROP )) && ! ( cd -- "${X:-/}" && python3 -I -c 'import os, sys
+for n in sys.stdin.buffer.read().split(b"\0"):
+    try: f = os.open(n, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError: continue
+    try: os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError: pass
+    os.close(f)' < "$CT/w" ) 2>/dev/null; then      # (read from the disk, not from memory. Without Python: a program for each file)
+        while IFS= read -r -d '' F; do dd if="$X/$F" of=/dev/null iflag=nocache count=0 status=none 2>/dev/null; done < "$CT/w"
+    fi
+    if (( CLIGHT && MANY )); then bm_cut_first "${X:-/}"
+    elif (( MANY )); then
         # (very many: by checksum in one go - a program started for each of a million files takes hours - and only those that differ one by one)
         ( cd -- "${X:-/}" && xargs -0 -r md5sum -zb -- < "$CT/w" 2>/dev/null | LC_ALL=C sort -z ) > "$CT/x"
         ( cd -- "${Y:-/}" && xargs -0 -r md5sum -zb -- < "$CT/w" 2>/dev/null | LC_ALL=C sort -z ) > "$CT/y"
@@ -212,12 +275,11 @@ bm_cut_compare() {   # bm_cut_compare X Y: X's files (names in $CT/w) against Y'
     fi
     while IFS= read -r -d '' F; do
         [[ -f "$Y/$F" && ! -L "$Y/$F" ]] || continue
-        { read -r SX TX CX && read -r SY TY CY; } < <(stat -c '%s %Y %Z' -- "$X/$F" "$Y/$F" 2>/dev/null) || continue
+        read -r SX TX CX < <(bm_cut_stat $XF "$X/$F") && read -r SY TY CY < <(bm_cut_stat $YF "$Y/$F") || continue
         if (( CLIGHT )); then      # (no run was cut off: only what looks like zeros is worth a look - its first and last block are read)
             B=$(( SX < 4096 ? SX : 4096 ))
             bm_zeros "$X/$F" "$B" || cmp -s -n "$B" -- <(tail -c "$B" -- "$X/$F" 2>/dev/null) /dev/zero || continue
         fi
-        (( CDROP )) && dd if="$X/$F" of=/dev/null iflag=nocache count=0 status=none 2>/dev/null      # (read from the disk, not from memory)
         NEAR=0; (( TX - TY <= 2 && TY - TX <= 2 )) && NEAR=1
         V=""
         if (( SX == SY )); then
@@ -227,6 +289,8 @@ bm_cut_compare() {   # bm_cut_compare X Y: X's files (names in $CT/w) against Y'
             { (( SX == 0 )) || cmp -s -n "$SX" -- "$X/$F" "$Y/$F" || [[ $(bm_which_lost "$X/$F" "$Y/$F" "$SX") == x ]]; } && V=x
         fi
         [[ -z "$V" ]] && bm_zeros_lost "$X/$F" "$SX" "$CX" "$SY" && ! bm_zeros "$Y/$F" "$SY" && V=x      # (another size or date)
+        # (the same date, shorter, and not the beginning of the other: rclone would rename both, and none kept its name)
+        [[ -z "$V" ]] && (( NEAR && ! CSURE && ! CLIGHT && SX < SY )) && V=mixed
         case "$V" in
             x) printf '%s\0' "$F" >> "$CT/fix" ;;
             y) (( CSURE )) && printf '%s\0' "$F" >> "$CT/orig" ;;
@@ -257,7 +321,7 @@ bm_cut_far() {   # bm_cut_far X Y: X a folder here, Y a place rclone reaches →
         if (( SX == SY )) && { (( CSURE )) || [[ "${TX:0:19}" == "${TY:0:19}" ]]; }; then
             (( CLIGHT )) && ! bm_zeros "${X%/}/$F" "$SX" && continue
             printf '%s\n' "$F" >> "$CT/same"
-        elif (( ! CSURE && SX == 0 && SY > 0 )) && [[ "${TX:0:19}" == "${TY:0:19}" ]]; then printf '%s\0' "$F" >> "$CT/fix"
+        elif (( ! CSURE && SX < SY && (SX == 0 || ! CLIGHT) )) && [[ "${TX:0:19}" == "${TY:0:19}" ]]; then printf '%s\0' "$F" >> "$CT/fix"
         elif CX=$(stat -c %Z -- "${X%/}/$F" 2>/dev/null) && bm_zeros_lost "${X%/}/$F" "$SX" "$CX" "$SY"; then printf '%s\0' "$F" >> "$CT/fix"; fi
     done < "$CT/j"
     [[ -s "$CT/same" ]] || return 0
@@ -290,7 +354,8 @@ bm_cut_there() {   # bm_cut_there HOST FOLDER MINUTES SECONDS: changed files on 
 cd -- "$1" 2>/dev/null || exit 1
 u=$(cut -d. -f1 /proc/uptime 2>/dev/null)
 [ -n "$u" ] && [ "$u" -gt "$3" ] && { printf 'bm-up\0'; exit; }
-find . \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f ! -name .sync ! -name .backupmanager-crumb.json -cmin -"$2" -print0 2>/dev/null
+set -- -cmin -"$2"; case "$(stat -f -c %T . 2>/dev/null)" in msdos|vfat|exfat|fat) set -- ;; esac      # (those keep no change time: every file)
+find . \( -name .backupmanager-kept -o -name .rsync-partial \) -prune -o -type f ! -name .sync ! -name .backupmanager-crumb.json "$@" -print0 2>/dev/null
 printf 'bm-end\0'
 BMCUT
     case "$(tail -c 12 "$CT/w" | tr '\0' '\n' | tail -n 1)" in bm-up) return 1 ;; bm-end) ;; *) return 2 ;; esac
@@ -315,15 +380,52 @@ bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good 
     @@VR@@rclone copy "$A" "$B" "${CO[@]}" --retries=3 --files-from-raw "$CT/done" --ignore-times "${K[@]}" --log-file="$CT/e" && return 0
     log_msg "rclone: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"; return 1
 }
-bm_cut_names() { tr '\0' '\n' < "$1" | head -n 10; }
+bm_cut_ours() {   # bm_cut_ours X Y FILE: of the names in FILE, those this sync carries at all; a line for each
+    if [[ "$SYNC_TOOL" == rsync ]]; then bm_cut_rsync "$2" "$1" "$3" -n -I --out-format='%n' && { LC_ALL=C grep -v '/$' "$CT/o" > "$CT/n2"; true; }
+    else bm_cut_carried "$1" "$3" > "$CT/n2"; fi || tr '\0' '\n' < "$3" > "$CT/n2"       # (couldn't tell: all of them)
+    mv -f -- "$CT/n2" "$3"
+}
+bm_cut_odd() {   # names in $CT/fix that can't be given to rclone (a line break, or bytes that aren't UTF-8)
+    local F
+    while IFS= read -r -d '' F; do
+        [[ "$F" != *$'\n'* ]] && iconv -f UTF-8 -t UTF-8 <<<"$F" >/dev/null 2>&1 || printf '%q\n' "$F"
+    done < "$CT/fix"
+}
+bm_lists() {   # where rclone keeps its saved lists of this pair (without .path1.lst); nothing when that isn't certain
+    local D="${XDG_CACHE_HOME:-$HOME/.cache}/rclone/bisync" N='*' M='*' L F=() A B
+    [[ "$SOURCE" == /* ]] && N=$(bm_list_name "$SOURCE"); [[ "$DEST" == /* ]] && M=$(bm_list_name "$DEST")
+    for A in "" local__; do for B in "" local__; do      # (a folder here is named either way: by the options it was opened with)
+        [[ ( "$N" == '*' && -n "$A" ) || ( "$M" == '*' && -n "$B" ) ]] && continue
+        while IFS= read -r -d '' L; do F+=("$L"); done < <(find "$D" -maxdepth 1 -type f -name "$A$N..$B$M.path1.lst" -print0 2>/dev/null)
+    done; done
+    (( ${#F[@]} == 1 )) && printf '%s' "${F[0]%.path1.lst}"
+}
+bm_list_name() { local P="${1#/}"; printf '%s' "${P%/}" | sed -E 's#[[:space:]\\/:?*]#_#g; s/[][]/\\&/g'; }      # (as rclone names them, as a pattern)
+bm_lists_back() {   # two ways: rclone saves its lists before what it copied is on the disk. After a cut they can name files a side never got, or a
+    # newer one than it has: taken for YOUR deletion, or your edit, and the good side's was deleted or replaced. Its lists from before that run
+    # (it keeps them, as .lst-old) tell it right; without them both sides are compared afresh (nothing is deleted)
+    local L I OK=1
+    [[ "$SYNC_MODE" == bisync && -f "$BISYNC_MARKER" ]] || return 0
+    if L=$(bm_lists); then
+        (( $(stat -c %Y -- "$L.path1.lst" 2>/dev/null || echo 0) >= CSINCE || $(stat -c %Y -- "$L.path2.lst" 2>/dev/null || echo 0) >= CSINCE )) || return 0      # (cut off before it saved them)
+        for I in 1 2; do [[ "$(head -c 17 -- "$L.path$I.lst-old" 2>/dev/null | tr -d '\0')" == "# bisync listing " ]] || OK=0; done
+        if (( OK )) && cp -- "$L.path1.lst-old" "$L.path1.lst.bm" && cp -- "$L.path2.lst-old" "$L.path2.lst.bm" &&
+                mv -f -- "$L.path1.lst.bm" "$L.path1.lst" && mv -f -- "$L.path2.lst.bm" "$L.path2.lst"; then
+            log_msg "The two-way sync goes by its lists from before the run that was cut off"; return 0
+        fi
+    fi
+    rm -f -- "$BISYNC_MARKER"
+    log_msg "The two-way sync's lists from before the run that was cut off aren't there: both sides are compared afresh (nothing is deleted)"
+}
+bm_cut_names() { head -n 10 < "$1"; }
 bm_after_cut() {   # before a run does anything: what a run that was cut off may have damaged is put right.
     # 0: go on; 1: couldn't, and nothing may be synced; 7: you decide (CUT_N files, named in the log)
-    local CSINCE="" CB="" CNOW CBOOT CLIGHT=0 CSURE=1 CDROP=0 CBAD=0 CFAR=0 CSTOP="" CKEEP="" CT X Y RC=0 I N MINS NAMES SAID="" SAIDN=0 BS=0 TAG
+    local CSINCE="" CB="" CNOW CBOOT CLIGHT=0 CSURE=1 CDROP=0 CBAD=0 CFAR=0 CSTOP="" CSIDE="" FROM CKEEP="" CT X Y RC=0 I N MINS NAMES SAID="" SAIDN=0 BS=0 TAG
     local BRINGS="${STATUS_FILE%.last}.bringing.${PAIR_HASH:0:12}"
     local -a XS=("$DEST") YS=("$SOURCE")
     CNOW=$(date +%s); CBOOT="${BM_BOOT_TIME:-$(awk '/^btime / { print $2 }' /proc/stat 2>/dev/null)}"; [[ "$CBOOT" =~ ^[0-9]+$ ]] || CBOOT=$CNOW
     if [[ -e "$WNOTE" ]]; then
-        read -r CSINCE CB _ < "$WNOTE" 2>/dev/null
+        read -r CSINCE CB CSIDE < <(tr -d '\0' < "$WNOTE" 2>/dev/null)
         [[ "$CSINCE" =~ ^[0-9]{1,12}$ ]] || { CSINCE=$(stat -c %Y -- "$WNOTE" 2>/dev/null || echo 0); CB=""; }      # (the cut damaged the note itself: its date)
         [[ "$CB" == failed ]] && CDROP=1 CBOOT=$CNOW
         # (it waits for your answer already: compared again once an hour, not at every change)
@@ -332,32 +434,34 @@ bm_after_cut() {   # before a run does anything: what a run that was cut off may
         if [[ -n "$CB" && "$CB" == "$(bm_boot_id)" ]]; then
             # (that run was ended, the computer wasn't: nothing is lost, it only has to get to the disk)
             bm_flush_sides || { log_msg "ERROR: what an earlier run copied isn't on the disk yet: $BM_FLUSH_WHY"; return 1; }
-            [[ "$SYNC_TOOL" == rsync && "$DEST" != /* ]] || { rm -f -- "$WNOTE"; return 0; }
+            [[ "$SYNC_TOOL" == rsync && "$DEST" != /* ]] || { bm_note_end; return 0; }
         fi
     elif [[ "$SYNC_MODE" == bisync && -f "$BISYNC_MARKER" && ! -e "$BRINGS" ]] && CSINCE=$(stat -c %Y -- "$BISYNC_MARKER" 2>/dev/null) && (( CSINCE < CBOOT )); then
-        [[ "$(bm_last_stop)" == clean ]] && return 0
+        [[ "$(bm_last_stop "$CSINCE")" == clean ]] && return 0
         CLIGHT=1      # (restarted since the last good run: a file of yours a power cut emptied must not go over the good one on the other side)
     else return 0; fi
     # (written down by a clock that was ahead: from the last good run on; never one: every file)
-    (( CSINCE > CNOW + 60 )) && { CSINCE=$(head -n 1 "${STATUS_FILE%.last}.ok" 2>/dev/null); [[ "$CSINCE" =~ ^[0-9]{1,12}$ ]] && (( CSINCE <= CNOW )) || CSINCE=0; }
-    MINS=$(( (CNOW - CSINCE) / 60 + 1441 ))      # (a day more: a clock that was wrong, another computer's clock)
+    # (or it's behind now - a small computer without a battery, before it reached the network: the last good run is "in the future" too, and still right)
+    (( CSINCE > CNOW + 60 )) && { I=$(head -n 1 "${STATUS_FILE%.last}.ok" 2>/dev/null); if [[ ! "$I" =~ ^[0-9]{1,12}$ ]]; then CSINCE=0; elif (( I < CSINCE )); then CSINCE=$I; fi; }
+    FROM=$(( CSINCE - (CLIGHT ? 3660 : 86460) )); (( FROM > 0 )) || FROM=0       # (a day more: a clock that was wrong. Each restart: an hour is room enough)
+    MINS=$(( (CNOW > CSINCE ? CNOW - CSINCE : 0) / 60 + 1441 ))       # (the same, for another computer with its own clock)
     if [[ "$SYNC_MODE" == bisync ]]; then
         CSURE=0 XS=("$DEST" "$SOURCE") YS=("$SOURCE" "$DEST")
         # (files were being brought back to one side: the other one is the good one)
         [[ -e "$BRINGS" ]] && { read -r BS < "$BRINGS"; CSURE=1; }
         if [[ "$BS" == 1 ]]; then XS=("$SOURCE") YS=("$DEST"); elif [[ "$BS" == 2 ]]; then XS=("$DEST") YS=("$SOURCE"); fi
     fi
-    CSTOP=$(bm_last_stop); (( CDROP )) && CSTOP=crash
+    CSTOP=$(bm_last_stop "$CSINCE"); (( CDROP )) && CSTOP=crash
     CT=$(mktemp -d) || { log_msg "ERROR: no room for temporary files"; return 1; }
-    (( CLIGHT )) && MINS=$((MINS - 1380))     # (each restart: an hour is room enough)
     (( CLIGHT )) || log_msg "A run that began $(date -d "@$CSINCE" '+%Y-%m-%d %H:%M') was cut off, or its disk refused it: files written since are compared by what's in them, once"
     TAG=$(date +%Y-%m-%d_%H%M%S)
     for I in "${!XS[@]}"; do
         X="${XS[$I]}" Y="${YS[$I]}"
+        [[ "$CSIDE" == [12] && "$X" != "$([[ "$CSIDE" == 1 ]] && echo "$SOURCE" || echo "$DEST")" ]] && continue      # (only that side's drive went away)
         : > "$CT/fix"; : > "$CT/orig"; : > "$CT/unsure"; : > "$CT/w"; : > "$CT/done"
-        if [[ "$X" == /* ]]; then bm_cut_files "$X" "$MINS" > "$CT/w"
+        if [[ "$X" == /* ]]; then bm_cut_files "$X" "$FROM" > "$CT/w"
         elif [[ "$SYNC_TOOL" == rsync && "$X" != *::* ]]; then
-            bm_cut_there "${X%%:*}" "${X#*:}" "$MINS" $(( CNOW - CSINCE + 60 )); case $? in
+            bm_cut_there "${X%%:*}" "${X#*:}" "$MINS" $(( CNOW > CSINCE ? CNOW - CSINCE + 60 : 60 )); case $? in
                 1) continue ;;
                 2) log_msg "Note: couldn't look on ${X%%:*} for files the cut-off run left there - if that computer went off too, check the newest files in ${X#*:}"; continue ;; esac
         else continue; fi      # (a cloud, or a server only rclone reaches: how its files lie on its disks can't be asked)
@@ -372,28 +476,35 @@ bm_after_cut() {   # before a run does anything: what a run that was cut off may
         else bm_cut_far "$X" "$Y" || RC=1; fi
         (( RC )) && { log_msg "ERROR: couldn't compare $X with $Y after the cut-off run"; break; }
         (( CBAD )) && log_msg "Note: $CBAD file(s) in $X or $Y couldn't be read, so they weren't compared"
+        for N in orig unsure; do [[ ! -s "$CT/$N" ]] || bm_cut_ours "$X" "$Y" "$CT/$N"; done      # (what this sync leaves out is no question of its)
         if [[ -s "$CT/orig" ]]; then
-            NAMES=$(bm_cut_names "$CT/orig"); N=$(tr -dc '\0' < "$CT/orig" | wc -c)
+            NAMES=$(bm_cut_names "$CT/orig"); N=$(grep -c '' "$CT/orig")
             log_msg "WARNING: $N file(s) in $Y hold zeros where the copy in $X has data - the originals were damaged (a power cut?). The copies are left alone: $(paste -sd ',' <<<"$NAMES" | cut -c1-400)"
             send_sync_warning "Sync $JOB_ID: $N original(s) damaged by a power cut" "These files in $Y hold zeros; the copy in $X has the data and was left alone. Copy them back from there." "$NAMES"
         fi
         if [[ -s "$CT/unsure" ]]; then
-            CUT_N=$(tr -dc '\0' < "$CT/unsure" | wc -c); NAMES=$(bm_cut_names "$CT/unsure")
-            log_msg "WARNING: $CUT_N file(s) differ between $X and $Y although size and date are the same, and nobody can tell from here which one is right: $(paste -sd ',' <<<"$NAMES" | cut -c1-400)"
-            if [[ "$SYNC_MODE" != bisync ]]; then send_sync_warning "Sync $JOB_ID: $CUT_N file(s) to look at after a power cut" "They differ between $X and $Y although size and date are the same. Nothing was changed: open them on both sides." "$NAMES"
+            CUT_N=$(grep -c '' "$CT/unsure"); NAMES=$(bm_cut_names "$CT/unsure")
+            log_msg "WARNING: $CUT_N file(s) differ between $X and $Y although their date is the same, and nobody can tell from here which one is right: $(paste -sd ',' <<<"$NAMES" | cut -c1-400)"
+            if [[ "$SYNC_MODE" != bisync ]]; then send_sync_warning "Sync $JOB_ID: $CUT_N file(s) to look at after a power cut" "They differ between $X and $Y although their date is the same. Nothing was changed: open them on both sides." "$NAMES"
             elif (( ! ALLOWED )); then : > "$HOLD.checked"; give_back "$HOLD.checked"; RC=7; break; fi
         fi
         [[ -s "$CT/fix" ]] || continue
         bm_cut_put "$Y" "$X" || { log_msg "ERROR: files the cut-off run damaged in $X couldn't be put right from $Y"; RC=1; break; }
+        if [[ "$SYNC_TOOL" != rsync ]] && NAMES=$(bm_cut_odd) && [[ -n "$NAMES" ]]; then
+            log_msg "WARNING: damaged by a power cut, and not put right, because rclone can't be given names like these: $(head -n 10 <<<"$NAMES" | paste -sd ',' | cut -c1-400)"
+            send_sync_warning "Sync $JOB_ID: $(grep -c '' <<<"$NAMES") damaged file(s) to copy by hand" "A power cut damaged these in $X, and their names (a line break, or letters that aren't UTF-8) can't be given to rclone. Copy them from $Y yourself." "$(head -n 10 <<<"$NAMES")"
+        fi
         N=$(grep -c '' "$CT/done"); (( N > 0 )) || continue
         NAMES=$(head -n 10 "$CT/done"); SAID+="${SAID:+$'\n'}$NAMES"; SAIDN=$((SAIDN + N))
         log_msg "WARNING: $N file(s) in $X were damaged by a power cut or a disk error (they had the right size and date, or were empty, but not the right content) and were copied again from $Y: $(paste -sd ',' <<<"$NAMES" | cut -c1-400)"
         bm_flush_sides || { log_msg "ERROR: $BM_FLUSH_WHY"; RC=1; break; }
     done
-    rm -f -- "$CT/w" "$CT/fix" "$CT/orig" "$CT/unsure" "$CT/done" "$CT/all" "$CT/n" "$CT/x" "$CT/y" "$CT/j" "$CT/same" "$CT/d" "$CT/o" "$CT/e" "$CT/names"
+    rm -f -- "$CT/w" "$CT/fix" "$CT/orig" "$CT/unsure" "$CT/done" "$CT/all" "$CT/n" "$CT/x" "$CT/y" "$CT/j" "$CT/same" "$CT/d" "$CT/o" "$CT/e" "$CT/names" "$CT/n2"
     rmdir -- "$CT" 2>/dev/null
     (( SAIDN )) && send_sync_warning "Sync $JOB_ID: $SAIDN file(s) damaged by a power cut, put right" "A run was cut off and left files that looked fine but weren't. They were copied again from the good side." "$(head -n 10 <<<"$SAID")"
-    if (( RC == 0 )); then rm -f -- "$WNOTE"; return 0; fi
+    (( CLIGHT || RC )) || bm_lists_back
+    # (a one-way run goes on at once and writes again; two ways too - but its note must be its own: what it saves from here on is right)
+    if (( RC == 0 )); then bm_note_end; return 0; fi
     # (one way: the source is the good side whatever comes; the run goes on, but it isn't ok, and the note stays)
     (( RC == 1 )) && [[ "$SYNC_MODE" != bisync ]] && { CUT_FAILED=1; return 0; }
     return $RC

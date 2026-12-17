@@ -123,6 +123,7 @@ def test_two_way_zeros_never_travel(tmp_path, monkeypatch, side, checksums):
     s = Sync(tmp_path, monkeypatch, "bisync", files=30, **({"download_hash": True} if checksums else {}))
     (s.a / "lost.txt").write_text("x" * 9000)
     assert s.run() == 0, s.out
+    assert s.run() == 0, s.out            # (rclone has the lists from before its last run from the second one on)
     good = tree(s.a)
     x, y = (s.a, s.b) if side == "a" else (s.b, s.a)
     _lose(x / "d1/f0001")
@@ -373,6 +374,9 @@ def test_flush_with_an_old_sync_and_on_other_filesystems(tmp_path):
     put("sync", 'echo "sync: error syncing \'x\': No space left on device" >&2; exit 1')
     rc, _, out = flush()
     assert rc == 1 and "No space left" in out
+    # a share that knows no such thing for a folder: not "refused" (every tar archive to it failed)
+    put("sync", f'echo "$*" >> {log}; [[ "$1" ]] && {{ echo "sync: error syncing \'x\': Invalid argument" >&2; exit 1; }}; exit 0')
+    assert flush()[0] == 0
 
 
 @pytest.mark.parametrize("what", ["file", "name"])
@@ -581,7 +585,7 @@ def _borg(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("lost", ["config", "chunks", "files", "cut/config", "cut/chunks"])
-@pytest.mark.parametrize("what", [b"", b"\0"])
+@pytest.mark.parametrize("what", [b"", b"\0", None])
 def test_a_damaged_borg_cache_is_set_aside(tmp_path, monkeypatch, lost, what):
     run, cache, env = _borg(tmp_path, monkeypatch)
     sec = {p: p.read_bytes() for p in (tmp_path / "h/.config/borg/security").rglob("*") if p.is_file()}
@@ -592,7 +596,7 @@ def test_a_damaged_borg_cache_is_set_aside(tmp_path, monkeypatch, lost, what):
         f = cache / "txn.active" / lost[4:]
     else:
         f = cache / lost
-    f.write_bytes(what * f.stat().st_size)
+    f.write_bytes(f.read_bytes()[:f.stat().st_size // 2] if what is None else what * f.stat().st_size)      # (None: only its first half)
     time.sleep(1.1)
     r = run()
     assert r.returncode == 0, r.stdout + r.stderr
@@ -632,3 +636,213 @@ async def test_the_question_after_a_cut_is_shown(tmp_path, monkeypatch):
         pilot.app._sync_hold_apply(s.job)
     assert said and "as they are" in said[0][0] and "4 file(s) differ" in said[0][1]
     h.unlink()
+
+
+# ---------- looked at again: what still got through ----------
+def _last(s: Sync, tmp_path, lines: list[str]) -> None:
+    _went_off(s, tmp_path, "unknown")
+    (tmp_path / "bin/last").write_text("#!/bin/bash\ncat <<'E'\n" + "\n".join(lines) + "\n\nwtmp begins\nE\n")
+
+
+@pytest.mark.parametrize("old_lists", [True, False])
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_two_way_files_a_side_never_got_arent_deletions(tmp_path, monkeypatch, side, old_lists):
+    """rclone saves its lists first, the files reach the (slow) disk later: a new one that's gone, and an old version that's there again after
+    the cut were taken for your deletion and your edit - and the good ones were deleted and replaced."""
+    _two_way()
+    s = Sync(tmp_path, monkeypatch, "bisync", files=30)
+    assert s.run() == 0, s.out
+    x, y = (s.a, s.b) if side == "a" else (s.b, s.a)
+    old = (x / "d1/f0001").stat()
+    (y / "d1/f0001").write_text("the new version")
+    (y / "new").write_text("new")
+    (y / "d3/f0003").unlink()
+    _note(s)
+    n = _note(s, "").read_text()
+    _note(s, "").unlink()
+    assert s.run() == 0 and (x / "new").exists(), s.out
+    (x / "new").unlink()                                    # (what the disk of X has after the cut)
+    (x / "d1/f0001").write_text("good 1")
+    os.utime(x / "d1/f0001", ns=(old.st_atime_ns, old.st_mtime_ns))
+    _note(s, "").write_text(n)
+    (y / "d2/f0002").write_text("yours, since")
+    if not old_lists:
+        for f in (Path.home() / ".cache/rclone/bisync").glob("*-old"):
+            f.unlink()
+    rc = s.run()
+    assert (y / "d1/f0001").read_text() == "the new version" and (y / "new").read_text() == "new", s.log()
+    if old_lists:
+        assert rc == 0 and tree(s.a) == tree(s.b) and (x / "new").exists() and (x / "d2/f0002").read_text() == "yours, since", s.log()
+        assert "changed on both sides" not in s.log() and not (x / "d3/f0003").exists()
+    else:
+        assert rc == 7 and BM.sync_hold(s.job)["kind"] == "join"
+
+
+@pytest.mark.parametrize("mode,tool", [("oneway", "rclone"), ("copy", "rsync"), ("bisync", "rclone")])
+def test_a_drive_pulled_out_while_it_ran(tmp_path, monkeypatch, mode, tool):
+    """The computer never went off, so the note was thrown away at the next run: the files the drive never got stayed zeros for good."""
+    _two_way() if mode == "bisync" else _needs(tool)
+    s = Sync(tmp_path, monkeypatch, mode, tool, files=30)
+    assert s.run() == 0, s.out
+    (s.a / "new").write_text("new")
+    real = shutil.which(tool)
+    _stand_in(tmp_path, s.script, tool, f'{shlex.quote(str(real))} "$@"; R=$?; case " $* " in *" -n "*|*--dry-run*|*" lsf "*|*" cat "*|*--version*|*--list-only*) ;; '
+              f'*"{s.b}"*) [[ -e "{s.b}/new" && ! -e "{s.b}.disk" ]] && mv "{s.b}" "{s.b}.disk" && mkdir "{s.b}" ;; esac; exit $R')
+    assert s.run() not in (0, 7), s.out
+    s.b.rmdir() if not any(s.b.iterdir()) else shutil.rmtree(s.b)
+    (tmp_path / "b.disk").rename(s.b)
+    (tmp_path / "bin" / tool).unlink()
+    _lose(s.b / "new")
+    r = s.run()
+    assert r == 0, s.out + s.log()
+    assert (s.a / "new").read_text() == "new" == (s.b / "new").read_text(), s.log()
+    assert not _note(s, "").exists()
+
+
+def test_two_way_a_cut_and_then_a_proper_shutdown(tmp_path, monkeypatch):
+    """The sync runs again only the next day: the last time the computer went off, it was shut down as it should be."""
+    _two_way()
+    s = Sync(tmp_path, monkeypatch, "bisync", files=30)
+    assert s.run() == 0, s.out
+    good = tree(s.a)
+    iso = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - ago))        # noqa: E731
+    _last(s, tmp_path, [f"reboot   system boot  6.1 {iso(5)}   still running", f"shutdown system down 6.1 {iso(10)} - {iso(5)}  (00:00)",
+                        f"reboot   system boot  6.1 {iso(-30)} - {iso(10)} (00:10)", f"reboot   system boot  6.1 {iso(9000)} - {iso(-30)} (01:10)",
+                        f"shutdown system down 6.1 {iso(9100)} - {iso(9000)}  (00:00)"])
+    (s.a / "d1/f0001").write_bytes(b"")
+    _note(s, ago=60)
+    assert s.run(BM_BOOT_TIME=str(int(time.time()) + 5)) == 0, s.out + s.log()
+    assert tree(s.a) == good == tree(s.b), s.log()
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_two_way_half_a_file_is_no_second_version(tmp_path, monkeypatch, side):
+    """The same date, shorter, and something else in it: rclone renamed BOTH (.conflict1, .conflict2)."""
+    _two_way()
+    s = Sync(tmp_path, monkeypatch, "bisync", files=30)
+    (s.a / "doc").write_text("x" * 9000)
+    old = time.time() - 9000
+    os.utime(s.a / "doc", (old, old))
+    assert s.run() == 0, s.out
+    good = tree(s.a)
+    x = getattr(s, side)
+    (x / "doc").write_text("x" * 4000 + "?" * 96)
+    os.utime(x / "doc", (old, old))
+    _note(s, ago=0)
+    s.run()
+    assert not [n for n in {**tree(s.a), **tree(s.b)} if "conflict" in n], s.log()
+    y = s.b if side == "a" else s.a
+    assert tree(y) == good and (BM.sync_hold(s.job) or {}).get("kind") == "cutoff", s.log()
+
+
+def _fat(s: Sync, tmp_path, side: Path, born: bool = True) -> None:
+    """SIDE on a FAT / exFAT drive after a restart: the kernel gives a file's own date as its change time."""
+    stat = shutil.which("stat")
+    _stand_in(tmp_path, s.script, "stat", f'L="${{@: -1}}"; F=0; [[ "$L" == {side}* || "$PWD" == {side}* ]] && F=1\n'
+              f'if (( F )); then [[ "$1 $2 $3" == "-f -c %T" ]] && {{ echo exfat; exit; }}\nA=(); for X in "$@"; do [[ "$X" == *%* && "$X" != /* && "$X" != ./* ]] && {{ X="${{X//%Z/%Y}}"; '
+              + ("" if born else 'X="${X//%W/0}"; ') + '}; A+=("$X"); done; exec ' + f'{stat} "${{A[@]}}"; fi')
+    _stand_in(tmp_path, s.script, "find", f'A=(); for X in "$@"; do [[ "$1" == {side}* ]] && X="${{X/#-newerct/-newermt}}" X="${{X/#-cmin/-mmin}}"; A+=("$X"); done; exec {shutil.which("find")} "${{A[@]}}"')
+
+
+@pytest.mark.parametrize("born", [True, False])
+@pytest.mark.parametrize("mode,tool", [*ONE_WAY, ("bisync", "rclone")])
+def test_a_copy_on_a_usb_stick(tmp_path, monkeypatch, mode, tool, born):
+    """FAT and exFAT keep no change time: after the restart an old document looked untouched, and its zeros were never found."""
+    _two_way() if mode == "bisync" else _needs(tool)
+    s = Sync(tmp_path, monkeypatch, mode, tool, files=30)
+    old = time.time() - 90 * 86400
+    for p in s.a.rglob("f*"):
+        os.utime(p, (old, old))
+    assert s.run() == 0, s.out
+    good = tree(s.a)
+    _lose(s.b / "d1/f0001")
+    (s.b / "d2/f0002").write_text("g##d 2")                 # (what lay there before)
+    os.utime(s.b / "d2/f0002", (old, old))
+    _fat(s, tmp_path, s.b, born)
+    _note(s)
+    if mode == "bisync":
+        (s.a / "d2/f0002").touch()                          # (looked at from the other side first or last: the stick's isn't the old, good one)
+        os.utime(s.a / "d2/f0002", (old, old))
+    r = s.run()
+    assert tree(s.a) == good, s.log()
+    if mode == "bisync":
+        assert r == 7 and (s.b / "d2/f0002").read_text() == "g##d 2"
+    else:
+        assert r == 0 and tree(s.b) == good, s.log()
+
+
+def test_a_clock_thats_behind_doesnt_cost_a_full_comparison(tmp_path, monkeypatch):
+    """A small computer without a battery for its clock: the note and the last good run are "in the future"."""
+    _needs("rsync")
+    s = Sync(tmp_path, monkeypatch, "oneway", "rsync", files=30)
+    assert s.run() == 0, s.out
+    ok = Path(BM.sync_run_dirs(s.job)["status"]) / f"{s.job['id']}.ok"
+    ok.write_text(str(int(time.time()) + 5 * 86400))
+    n = _note(s)
+    n.write_text(f"{int(time.time()) + 6 * 86400} another\n")
+    _lose(s.b / "d1/f0001")                                 # (changed long before that run)
+    assert s.run() == 0, s.out
+    assert (s.b / "d1/f0001").read_bytes()[0] == 0 and not n.exists()
+
+
+@pytest.mark.parametrize("mode,tool", [("oneway", "rclone"), ("oneway", "rsync"), ("bisync", "rclone")])
+def test_what_a_sync_leaves_out_is_no_question_of_its(tmp_path, monkeypatch, mode, tool):
+    _two_way() if mode == "bisync" else _needs(tool)
+    s = Sync(tmp_path, monkeypatch, mode, tool, files=30, skip=["*.db"])
+    assert s.run() == 0, s.out
+    for n, a, b in (("x.db", b"\0" * 5, b"there"), ("y.db", b"mine!", b"other")):
+        (s.a / n).write_bytes(a)
+        (s.b / n).write_bytes(b)
+        shutil.copystat(s.a / n, s.b / n)
+    _note(s)
+    assert s.run() == 0, s.out + s.log()
+    assert "originals were damaged" not in s.log() and "nobody can tell" not in s.log()
+
+
+def test_names_rclone_cant_be_given_are_said(tmp_path, monkeypatch):
+    _needs("rclone")
+    s = Sync(tmp_path, monkeypatch, "oneway", files=5)
+    (s.a / "new\nline").write_text("good")
+    bad = os.fsencode(s.a) + b"/b\xe9b\xe9"
+    Path(os.fsdecode(bad)).write_text("good")
+    assert s.run() == 0, s.out
+    for p in (s.b / "new\nline", Path(os.fsdecode(os.fsencode(s.b) + b"/b\xe9b\xe9"))):
+        if p.exists():
+            _lose(p)
+    _note(s)
+    assert s.run() == 0, s.out
+    assert "can't be given names like these" in s.log() and "new\\nline" in s.log(), s.log()
+
+
+def test_the_light_look_at_very_many_files(tmp_path, monkeypatch):
+    """After each restart that wasn't a clean one: never three programs for every file that changed."""
+    _two_way()
+    s = Sync(tmp_path, monkeypatch, "bisync", files=600)
+    for n in ("-a b", "ü 'q' $x"):
+        (s.a / n).write_text("good " + n)
+    assert s.run() == 0, s.out
+    good = tree(s.a)
+    _lose(s.a / "-a b")
+    (s.a / "ü 'q' $x").write_bytes(b"\0" * 900)
+    (s.a / "d1/f0001").write_bytes(b"")
+    _went_off(s, tmp_path, "crash")
+    calls = tmp_path / "calls"
+    _stand_in(tmp_path, s.script, "cmp", f"echo x >> {calls}")
+    m = next(Path(BM.sync_run_dirs(s.job)["bisync"]).glob("*.init"))
+    os.utime(m, (time.time() - 100, time.time() - 100))
+    assert s.run(BM_BOOT_TIME=str(int(time.time()))) == 0, s.out + s.log()
+    assert tree(s.a) == good == tree(s.b), s.log()
+    assert len(calls.read_text().split()) < 40
+
+
+def test_two_way_lists_are_on_the_disk_before_the_note_goes(tmp_path, monkeypatch):
+    """rclone doesn't wait for the disk with its lists either: emptied, every edit since was held as "files differ"."""
+    _two_way()
+    (tmp_path / "x [1] y").mkdir()
+    s = Sync(tmp_path / "x [1] y", monkeypatch, "bisync", files=5)
+    assert s.run() == 0, s.out
+    (s.a / "new").write_text("new")
+    log = _sync_tool(tmp_path, s.script, f'[[ "$*" == *.path2.lst* ]] && ls "{_note(s, "").parent}" >> "{tmp_path}/sync.log"')
+    assert s.run() == 0, s.out
+    did = log.read_text()
+    assert did.count(".path1.lst ") == 1 and did.count(".path2.lst-old") == 1 and _note(s, "").name in did.split(".path2.lst-old")[1], did

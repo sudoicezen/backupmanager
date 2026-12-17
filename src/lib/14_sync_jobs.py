@@ -1305,7 +1305,7 @@ sync_worker() {
         local CRC=0; bm_after_cut || CRC=$?
         if (( CRC )); then
             if (( CRC == 7 )); then
-                hold "cutoff $CUT_N" "$CUT_N file(s) differ between $SOURCE and $DEST after a run that was cut off (a power cut?), although their size and date are the same - nothing was synced, so a damaged one can't replace the good one. Their names are above: open them on both sides and copy the good one over the other, or approve it in backupmanager to leave them as they are."
+                hold "cutoff $CUT_N" "$CUT_N file(s) differ between $SOURCE and $DEST after a run that was cut off (a power cut?), although their date is the same - nothing was synced, so a damaged one can't replace the good one. Their names are above: open them on both sides and copy the good one over the other, or approve it in backupmanager to leave them as they are."
             else
                 EXIT_CODE=109
                 echo "ERROR: files a run that was cut off may have damaged couldn't be put right yet - nothing was synced, so they can't go over the good ones; the next run tries again" | tee -a "$RUN_LOG" >&2

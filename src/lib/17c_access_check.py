@@ -14,14 +14,19 @@ echo "@ID $(id -u) $(id -G)"
 for P in "$@"; do
     M="${P%%:*}"; D="${P#*:}"
     [ -n "$D" ] || continue
+    # (-H: the folder may be a link, as a sync's side: what it leads to is looked at)
     # every folder on the way there needs x (open); the folder itself must be there
     A="$D"; while [ "$A" != / ] && [ -n "$A" ]; do A=$(dirname -- "$A"); [ -x "$A" ] || echo "@PATH $A"; done
     if [ ! -e "$D" ]; then echo "@MISSING $D"; continue; fi
+    if [ "$M" = b ]; then      # (a backup's folder: one that is a link is skipped by the run)
+        [ -L "${D%/}" ] && { echo "@LINK $D"; continue; }
+        M=r
+    fi
     if [ "$M" = r ]; then
-        timeout __SECS__ find "$D" \( -type d \( ! -readable -o ! -executable \) -printf '@R %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
+        timeout __SECS__ find -H "$D" \( -type d \( ! -readable -o ! -executable \) -printf '@R %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
             -o \( ! -type d ! -type l ! -readable -printf '@R %y\t%U\t%G\t%m\t%u\t%g\t%p\n' \) 2>/dev/null | head -n __LIMIT__
     else
-        timeout __SECS__ find "$D" \( -type d \( ! -readable -o ! -executable -o ! -writable \) -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
+        timeout __SECS__ find -H "$D" \( -type d \( ! -readable -o ! -executable -o ! -writable \) -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' -prune \) \
             -o \( ! -type d ! -type l ! -readable -printf '@W %y\t%U\t%G\t%m\t%u\t%g\t%p\n' \) 2>/dev/null | head -n __LIMIT__
         # (a file: read is enough — rsync / rclone write a new copy and rename it, which needs the FOLDER writable)
     fi
@@ -34,7 +39,7 @@ exit 0
 
 def job_access_targets(kind: str, job: dict) -> list[tuple[str, str]]:
     """(mode, folder) the job needs on THIS computer: r = read (a source), w = read + write (a sync's other side, both
-    sides of a two-way sync). Remotes (rclone, ssh) are checked by their own tools, not here."""
+    sides of a two-way sync), b = read, for a backup (a link isn't followed there). Remotes (rclone, ssh) are checked by their own tools, not here."""
     out: list[tuple[str, str]] = []
     if kind == "sync" and job.get("trigger") == "cron-root":
         return []                  # (runs as root: it reads everything — checking it as you would only mislead)
@@ -45,7 +50,7 @@ def job_access_targets(kind: str, job: dict) -> list[tuple[str, str]]:
             out.append(("w" if two else "r", src))
         out += [("w", d) for d in sync_dests(job) if str(d).startswith("/")]
     elif kind in ("restic", "borg", "kopia", "tar"):
-        out = [("r", s) for s in job_sources(job) if str(s).startswith("/")]
+        out = [("b", s) for s in job_sources(job) if str(s).startswith("/")]
     return list(dict.fromkeys(out))
 
 
@@ -59,7 +64,7 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
         # (as your timers: the user manager's groups — not this window's)
         cmd = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "-p", "RuntimeMaxSec=600", *cmd]
         how = "as your scheduled jobs run"
-    res = {"uid": os.getuid(), "gids": list(os.getgroups()), "items": [], "path": [], "missing": [], "timeout": [],
+    res = {"uid": os.getuid(), "gids": list(os.getgroups()), "items": [], "path": [], "missing": [], "link": [], "timeout": [],
            "how": how, "error": ""}
     try:
         # (errors=: a name that isn't UTF-8 — an old disk's caf\xe9.txt — ended the whole app)
@@ -83,7 +88,7 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
             if nums:
                 res["uid"], res["gids"] = nums[0], nums[1:]
         elif line.startswith(("@R ", "@W ")):
-            f = line[3:].split("\t")
+            f = line[3:].split("\t", 6)      # (a name may hold a tab)
             if len(f) == 7:
                 y, uid, gid, mode, user, group, path = f
                 res["items"].append({"need": "write" if line[1] == "W" else "read", "type": y, "uid": int(uid),
@@ -92,6 +97,8 @@ def access_scan(targets: list[tuple[str, str]]) -> dict:
             res["path"].append(line[6:])
         elif line.startswith("@MISSING "):
             res["missing"].append(line[9:])
+        elif line.startswith("@LINK "):
+            res["link"].append(line[6:])
         elif line.startswith("@TIMEOUT "):
             res["timeout"].append(line[9:])
     res["path"] = list(dict.fromkeys(res["path"]))
@@ -159,7 +166,7 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
     if res.get("error"):
         return (f"🔍 '{name}': the check couldn't be done ({res['error']}).\nNothing is known yet - try again, or "
                 "look at the run's own report after its next run (Logs › 📄 Skipped Files).", -1)
-    n = len(res["items"]) + len(res["path"]) + len(res["missing"])
+    n = len(res["items"]) + len(res["path"]) + len(res["missing"]) + len(res.get("link") or [])
     head = [f"🔍 What '{name}' can and can't {'sync' if kind == 'sync' else 'back up'}",
             f"Checked {res['how']} (user id {res['uid']}, groups {' '.join(map(str, res['gids'])) or '-'}).", ""]
     if not n and not res["timeout"]:
@@ -169,6 +176,9 @@ def access_report_text(kind: str, job: dict, res: dict) -> tuple[str, int]:
     if res["missing"]:
         lines += ["== Not there (moved, renamed, or a drive that isn't plugged in) =="] + \
                  [f"  {p}" for p in res["missing"]] + [""]
+    if res.get("link"):
+        lines += ["== A link to a folder: the backup skips it. Edit the job to use the folder it leads to =="] + \
+                 [f"  {p}  →  {os.path.realpath(p)}" for p in res["link"]] + [""]
     if res["path"]:
         lines += ["== A folder on the way can't be opened (it needs x) - everything below it is out of reach =="] + \
                  [f"  {p}" for p in res["path"]] + [""]

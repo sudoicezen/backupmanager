@@ -24,6 +24,8 @@ _bm_view_start() {
     chmod 600 "$BM_VIEW_LIST"
     for S in "$@"; do
         S=$(realpath -m -- "$S"); S="${S%/}"
+        # (one file, mounted from inside another of the folders: it's in that one's snapshot)
+        if [[ -f "$S" ]]; then for N in "$@"; do N=$(realpath -m -- "$N"); [[ "$S" == "${N%/}"/* ]] && continue 2; done; fi
         [[ -d "$S" ]] || { BM_VIEW_WHY="$S isn't there"; return 1; }
         FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null | tail -n 1); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null | tail -n 1)
         MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null | tail -n 1)
@@ -47,7 +49,9 @@ _bm_view_start() {
             [[ "$T" == zfs && "$M" == */.zfs/snapshot/* ]] && continue
             case "$T" in
                 zfs) grep -qxF "$M" < <(cut -f2 "$BM_VIEW_LIST") || { BM_VIEW_WHY="the ZFS dataset at $M isn't part of $DS's pool tree - can't be frozen with it"; return 1; } ;;
-                fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|virtiofs|smbfs|fuse.gvfsd-fuse|fuse.kio-fuse|fuse.blobfuse2|fuse.mountpoint-s3|fuse.juicefs|afs|lustre) ;;
+                fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|virtiofs|smbfs|fuse.gvfsd-fuse|fuse.kio-fuse|fuse.blobfuse2|fuse.mountpoint-s3|fuse.juicefs|afs|lustre)
+                    # (left out anyway — but one of the folders asked for is read as asked: not from under the snapshot)
+                    for N in "$@"; do N=$(realpath -m -- "$N"); [[ "$N" == "$M" || "$N" == "$M"/* ]] && { BM_VIEW_WHY="$N is on a network share inside $S - the snapshot would hide it"; return 1; }; done ;;
                 proc|sysfs|devtmpfs|devpts|cgroup|cgroup2|debugfs|tracefs|bpf|nsfs|binfmt_misc|securityfs|pstore|efivarfs|configfs|fusectl|mqueue|hugetlbfs|autofs) ;;
                 *) BM_VIEW_WHY="$M ($T) is mounted inside $S and isn't a ZFS dataset of it - the snapshot would hide it"; return 1 ;;
             esac

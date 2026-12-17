@@ -2656,7 +2656,7 @@ def test_backrest_merge_with_different_container_paths_and_switches():
     # (2026.12.10.220: root opens the folder it was saved with, checks what it really opened, mounts THAT)
     assert "exec 7</srv/data/." in t and "mount -c --rbind /proc/self/fd/7 /data" in t and \
         "mount -c --rbind /proc/self/fd/7 /backup/data" in t
-    assert "mount -o bind,ro" not in t and t.count('NETX+=(--exclude "$(bm_literal "$M")")') >= 3
+    assert "mount -o bind,ro" not in t and "bm_left_out inner" in t and "bm_net_mounts" in t
     assert "bm_inner_skip()" in t and "fuse|fuse.*|fuseblk)" in t       # (review: what isn't your files stays out)
     assert "PATHS=(/data)" in t and "PATHS=(/backup/data)" in t and "ON=0" in t and "switched off" in t
     st2 = {"restic_jobs": [], "backup_jobs": [], "syncs": [], "backrest_jobs": [_br_plan("x", "/r/1"),

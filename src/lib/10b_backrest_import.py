@@ -368,17 +368,14 @@ def br_convert_main(job: dict) -> dict:
 
 def br_convert_sources(job: dict) -> list[str]:
     """The real folders the converted job backs up (every destination backs up the same ones — else it's refused)."""
-    return list(dict.fromkeys(br_live_paths(br_convert_main(job))))
+    return list(br_reads(br_convert_main(job))[0])
 
 
 def br_convert_excludes(d: dict) -> list[str]:
     """A destination's excludes, as they read on the real folders (a container path → the real one)."""
-    out = []
+    out, (given, _inside, links) = [], br_reads(d)
     for e in d.get("excludes") or []:
-        if e.startswith("/"):
-            out.append(br_real_path(e, d.get("maps") or []) or e)
-        else:
-            out.append(br_real_path(br_rel_abs(e), d.get("maps") or []) or e)
+        out += br_only_inside(br_follow(br_real_path(e if e.startswith("/") else br_rel_abs(e), d.get("maps") or []) or e, links), list(given))
     return list(dict.fromkeys(out))
 
 
@@ -414,6 +411,11 @@ def br_convert_blockers(job: dict, state: dict) -> list[str]:
     if len(paths) > 1:
         out.append("Its destinations back up different folders (merged plans). A normal job backs up one set of "
                    "folders to every destination: ✂️ split the plan first, then convert each.")
+    shares = [x for x in br_reads(br_convert_main(job))[1]
+              if os.path.ismount(x) and _run_quiet(["findmnt", "-n", "-o", "FSTYPE", "-M", x], timeout=10)[1].strip() in NETWORK_FS]
+    if shares:
+        out.append(f"A network share is mounted inside one of its folders ({', '.join(shares)[:120]}): the plan backs it up, a "
+                   "normal job leaves out network shares inside a folder. Keep it as a plan.")
     if not br_convert_sources(job):
         out.append("It has no folders on this computer to back up.")
     return out

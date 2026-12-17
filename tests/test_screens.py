@@ -10672,6 +10672,7 @@ async def test_convert_switches_the_plan_off_first_and_undoes_on_failure(bm, tmp
     monkeypatch.setattr(bm, "install_br_job", lambda j, pw: (calls.append(("plan", j["timer_enabled"])) or (True, "")))
     monkeypatch.setattr(bm, "br_convert_secret_bytes", lambda d: (b"pw-123\n", b""))
     monkeypatch.setattr(bm, "_run_quiet", lambda *a, **k: (3, "inactive"))
+    monkeypatch.setattr(bm, "br_not_compared", lambda j: [])      # (root's notes, through sudo)
     order = []
     real_run = bm.subprocess.run
 

@@ -812,6 +812,10 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         [ "$R" = "${{P#*::}}" ] || [ ! -e "${{P#*::}}" ] || {{ LINKAWAY+=("${{P%%::*}}"); LINKSAY+=("${{P%%::*}} (a link that leads to ${{R:-nothing}} now; ${{P#*::}} was backed up, where it led when the plan was saved. Changed it? Open the plan (✏️ Edit) and save it)"); }}
     done
     bm_dest_note "$RESTIC_REPOSITORY"
+    # (a folder that's away or empty now, and had files: noted before the snapshot is made without it, so a run cut off after that counts too)
+    if [ -z "$DRY" ] && [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
+        for S in "${{KNOWN[@]}}"; do [ ! -e "$(bm_had "$S")" ] || bm_files_in "$S" || bm_since_add "$(since_file)" "$(bm_had_time "$S")" "$S"; done
+    fi
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}

@@ -276,9 +276,9 @@ OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
 proxmox-backup-client backup "${{GO[@]}}" --backup-id "$BACKUP_ID"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
 [ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
 date +%s > "$NOTES"   # (the daily check reads when it last worked)
+[ -n "$FEWER" ] && echo $((BM_T0 + 30 * 86400)) > "$BACKHELD"      # (first this: cut off in between, it would be forgotten)
 for k in "${{!HERE[@]}}"; do echo "${{HAVE[$k]}}" > "$(had_files "${{HERE[$k]}}")"; [ -f "$SINCE" ] && bm_since_drop "$SINCE" "${{HERE[$k]}}"; done
 if [ -n "$FEWER" ]; then
-    echo $((BM_T0 + 30 * 86400)) > "$BACKHELD"
     FEWER+="Files missing? They're in the backup from before it went away, so this job removes no old backup for 30 days (all as it should be? rm '$BACKHELD')."
     WITHOUT+="${{WITHOUT:+ }}$FEWER"; echo "NOTE: $FEWER"
 fi

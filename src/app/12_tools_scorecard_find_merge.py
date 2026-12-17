@@ -1287,10 +1287,17 @@
             return False, msg + ("" if okb or "but timer enable failed" in msgb else
                                  f"\n⚠️ '{keep['name']}' couldn't be put back as it was either ({msgb}): open it with ✏️ Edit and save it.")
         pool.remove(other)
+        # (a removed job's "there's a breadcrumb at its destination" is forgotten, unless another job uses it by the settings on the disk. This
+        # job has it now, and they don't say so yet: without the note its next run took the bare folder of an unplugged drive)
+        seen = {f: f.read_bytes() for f in (CRUMB_STATE_DIR / f"{c['id']}.seen" for c in keep.get("crumbs") or []) if f.exists()}
         if kind == "restic":
             remove_restic_job_files(other["name"], other)
         else:
             remove_backup_job_files(kind, other["name"], other)
+        for f, was in seen.items():
+            with contextlib.suppress(OSError):
+                if not f.exists():
+                    f.write_bytes(was)
         for base in (check_unit_base(kind, other), drill_unit_base(kind, other)):
             run_systemctl_user("disable", "--now", f"{base}.timer")
             for ext in ("timer", "service"):

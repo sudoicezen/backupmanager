@@ -559,10 +559,13 @@ def br_notes_hand_over(a: dict, b: dict) -> str:
     return "" if rc == 0 else f"root's notes about backups that are kept couldn't be handed over ({out.strip()[-200:] or 'no answer'})"
 
 
-def br_not_compared(job: dict) -> list[str]:
-    """The folders of a plan that were away or empty, and that no run has compared with the backup from before yet. Needs cached sudo."""
+def br_not_compared(job: dict) -> list[str] | None:
+    """The folders of a plan that were away or empty, and that no run has compared with the backup from before yet. None: couldn't look.
+    Needs cached sudo."""
     rc, out = _run_quiet(["sudo", "-n", "sh", "-c", 'cat -- "$1"/.hold-since-"$2"-* 2>/dev/null; exit 0', "sh", BR_CACHE_DIR, br_job_hash(job)], timeout=30)
-    rows = [x.split("\t", 2) for x in out.splitlines()] if rc == 0 else []
+    if rc != 0:
+        return None
+    rows = [x.split("\t", 2) for x in out.splitlines()]
     return list(dict.fromkeys(r[2] for r in rows if len(r) == 3 and not r[1].startswith("?")))
 
 

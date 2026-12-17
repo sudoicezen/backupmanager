@@ -37,6 +37,7 @@ def places(tmp_path, monkeypatch):
         (tmp_path / n).mkdir()
     monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
     monkeypatch.setattr(BM, "_run_quiet", _real_quiet)
+    monkeypatch.setattr(BM, "br_not_compared", lambda j: [])      # (root's notes, through sudo)
     return tmp_path
 
 

@@ -605,6 +605,10 @@ for (( i = 0; i < N_REPOS; i++ )); do
     log_line "Starting {label} backup ($((i + 1))/$N_REPOS): $SOURCE_DIR -> $TARGET_NAME"
     BACKUP_NOTE=""
     bm_dest_note "$TARGET_NAME" "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"
+    # (since when a folder is away, or all are empty: once it's back, the backup from before is compared — see bm_back_engine. Noted before
+    # this backup is made without it: a run cut off after that counts too. Kopia keeps a history of its own for each folder: one that's
+    # skipped loses nothing)
+    bm_since_skips "$TARGET_NAME"{" all-only" if label == "Kopia" else ""}
     backup_current
     RC=$?
     if (( RC != 0 )); then
@@ -628,9 +632,6 @@ for (( i = 0; i < N_REPOS; i++ )); do
     (( ${{#SRC_SKIPPED[@]}} )) && NF=""     # (fewer on purpose: said already)
 {size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
-    # (since when a folder is away, or all are empty: once it's back, the backup from before is compared — see bm_back_engine)
-    # (Kopia keeps a history of its own for each folder: one that's skipped loses nothing)
-    bm_since_skips "$TARGET_NAME"{" all-only" if label == "Kopia" else ""}
     AWAY_HOLD=0; bm_away_hold "$TARGET_NAME"{" all-only" if label == "Kopia" else ""} && AWAY_HOLD=1
     (( SRC_EMPTY && ! AWAY_HOLD )) && NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left). Old {kind_word} are cleaned up all the same (this job's own choice, in ⚙️ Advanced): get files back while there are any: ♻️ Get a File Back."
     if (( AWAY_HOLD && ${{#SRC_SKIPPED[@]}} )) && [[ "{label}" != Kopia ]]; then

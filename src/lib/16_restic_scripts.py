@@ -1227,7 +1227,7 @@ RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
 for _p in "${{SOURCE_DIRS[@]}}" "${{REPOS[@]}}"; do
     [[ "$_p" == /* && "$(findmnt -n -o FSTYPE -T "$_p" 2>/dev/null | tail -n 1)" == cifs ]] && {{ export GODEBUG=asyncpreemptoff=1; break; }}
 done
-HOLD_PRUNE=0 HOLD_WHY=""   # (many files gone: no destination removes anything this run — see below)
+HOLD_PRUNE=0 HOLD_WHY="" COMPARED=0   # (many files gone: no destination removes anything this run — see below)
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # (a copy destination: did the LAST copy to it go through? — read, then cleared at once: a run that skips it
     # (unplugged, can't open, switched off) leaves it cleared, so the next copy catches up on everything)
@@ -1271,6 +1271,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         SEEN_IDS+="$IDI "
     fi
     bm_dest_note "$RESTIC_REPOSITORY" "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"
+    # (a folder that's away or empty is noted before the backup is made without it: a run cut off after that counts too)
+    [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]] || bm_since_skips "${{REPOS[$i]}}"
     if [[ "${{MODES[$i]}}" == copy ]]; then
         if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
             FAILED_REPOS+=("${{REPOS[$i]}} (nothing to copy: the backup to ${{REPOS[0]}} failed)")
@@ -1377,12 +1379,13 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         # (one dated in the future is always "the newest": nothing to compare this run with)
         [[ -n "$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_HOSTF[@]}}" --json 2>/dev/null | bm_clock_odd)" ]] && _S=()
         if (( ${{#_S[@]}} == 2 )); then
-            # (files of a folder that's skipped aren't "gone": taken off. _RM empty: it couldn't be compared)
+            # (files of a folder that's skipped aren't "gone": taken off. The list names links and the like too, "Files:" doesn't count
+            # them: never less than what's listed outside those folders, at most all files. _RM empty: it couldn't be compared)
             _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | BM_SK=$(printf '%s\\n' "${{SRC_SKIPPED[@]%/}}") LC_ALL=C awk '
                 BEGIN {{ n = split(ENVIRON["BM_SK"], s, "\\n") }}
-                /^-/ {{ x = $0; sub(/^-[ ]+/, "", x); if (x !~ /[/]$/) for (i = 1; i <= n; i++) if (s[i] != "" && index(x, s[i] "/") == 1) {{ k++; break }} }}
+                /^-/ {{ x = $0; sub(/^-[ ]+/, "", x); if (x !~ /[/]$/) {{ t++; for (i = 1; i <= n; i++) if (s[i] != "" && index(x, s[i] "/") == 1) {{ k++; break }} }} }}
                 /Files: .*new, *[0-9]+ removed/ {{ x = $0; sub(/.*new, */, "", x); r = x + 0; got = 1 }}
-                END {{ if (got) print (r > k ? r - k : 0) }}')
+                END {{ if (got) print (k == 0 || r < t - k ? r : t - k) }}')
             if [[ -z "$_RM" ]]; then
                 HOLD_PRUNE=1 HOLD_WHY="this backup couldn't be compared with the one before (${{_S[0]}})"
                 log_line "WARNING: couldn't compare this backup with the one before (${{_S[0]}}), to see whether many files are gone - nothing old is removed this run; the next one tries again"
@@ -1421,8 +1424,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             else
                 rm -f -- "$HOLDS_F"
             fi
-            [[ -n "$_RM" ]] && echo "${{_S[1]}}" > "$CMP_F"      # (compared up to here)
+            [[ -n "$_RM" ]] && {{ echo "${{_S[1]}}" > "$CMP_F"; COMPARED=1; }}      # (compared up to here)
         fi
+    elif (( COMPARED || DELETE_ALERT <= 0 )); then
+        # (this run's files were looked at in another destination, or never are: a note of months ago would call all that went since then "gone")
+        rm -f -- "$LOG_DIR/.{slug}.compared.$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)"
     fi
     # (the hold fired on the first destination: this one's backup from before the deletion is kept too — a merged-in
     # destination's own snapshot, or its copy of the held one — or its next runs would thin it away)
@@ -1449,7 +1455,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # Then that one is set aside — the newest ones are all without it, and this very clean-up would remove it.
     BACK_HOLD=0; AWAY_HOLD=0
     if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then rm -f -- "$(bm_since_file "${{REPOS[$i]}}")"
-    else bm_since_skips "${{REPOS[$i]}}"; bm_away_hold "${{REPOS[$i]}}" && AWAY_HOLD=1; fi
+    elif bm_away_hold "${{REPOS[$i]}}"; then AWAY_HOLD=1; fi
     if (( ! AWAY_HOLD )) && [[ -f "$(bm_since_file "${{REPOS[$i]}}")" ]]; then
         BLINES=$(bm_since_back "${{REPOS[$i]}}"); BACK_N=0
         if [[ -n "$BLINES" ]]; then

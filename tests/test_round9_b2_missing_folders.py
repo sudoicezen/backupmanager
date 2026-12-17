@@ -754,3 +754,119 @@ def test_every_engine_and_plan_writes_the_choice(box):
             texts.append(BM.backup_script_path(e, "w").read_text())
         for t in texts:
             assert f"AWAY_DAYS={want} " in t
+
+
+# ── the second look at these fixes (2026-12-17) ───────────────────────────────────────────────────────────────────────
+
+def kill_after(tmp, tool, word):
+    """A PATH where this tool does its work at the step `word`, and the script that asked for it is killed right then."""
+    real, d = shutil.which(tool), tmp / "killbin"
+    d.mkdir(exist_ok=True)
+    (d / tool).write_text(f'#!/bin/bash\n{real} "$@"; R=$?\nfor a in "$@"; do [[ "$a" == {word} ]] || continue\n'
+                          '    P=$PPID; while tr "\\0" " " < /proc/$P/cmdline | grep -qE "restic-backup-|-backup-|plan[.]sh"; do '
+                          'N=$(ps -o ppid= -p $P); kill -9 $P; P=$((N)); done\ndone\nexit $R\n')
+    (d / tool).chmod(0o755)
+    return f"{d}:{os.environ['PATH']}"
+
+
+@pytest.mark.parametrize("engine", ["restic", "borg"])
+def test_a_run_killed_while_a_folder_was_away_still_counts_as_one(engine, box, monkeypatch):
+    """The skip was noted only after the backup: killed in between, the next run compared nothing and removed the last good copy."""
+    tmp, src, _pw = box
+    usb = tmp / "usb"
+    put(src, 2), put(usb, 12)
+    job, script = make(engine, f"killed-{engine}", box, sources=[str(src), str(usb)])
+    run(script)
+    usb.rename(tmp / "unplugged")
+    path = os.environ["PATH"]
+    monkeypatch.setenv("PATH", kill_after(tmp, engine, "backup" if engine == "restic" else "create"))
+    time.sleep(1.1)
+    assert subprocess.run(["bash", str(script)], capture_output=True, timeout=120).returncode != 0
+    monkeypatch.setenv("PATH", path)
+    (tmp / "unplugged").rename(usb)
+    for i in range(2, 12):
+        (usb / f"usb-{i}.txt").unlink()
+    out = run(script)
+    assert "from before" in out and holds(engine, job, "usb-7.txt"), out[-1500:]
+
+
+@pytest.mark.parametrize("how", PLANS)
+def test_a_plans_run_killed_while_a_folder_was_away_still_counts_as_one(tmp_path, how):
+    plan, _a, b = a_plan(tmp_path, how)
+    r = Run(tmp_path, plan, root=how != "real")
+    r()
+    empty(b)
+    path, r.env["PATH"] = r.env["PATH"], kill_after(tmp_path, "restic", "backup")
+    r()
+    r.env["PATH"] = path
+    put(b, 1)
+    out = r()[1]
+    assert "kept for 30 days" in out and "b-2.txt" in r.restic("find", "b-2.txt"), out[-1500:]
+
+
+def test_links_in_a_folder_thats_away_dont_hide_files_that_are_gone(box):
+    """restic's list of what's gone names links too, its count of files doesn't: they were taken off the files of the other folders."""
+    needs("restic")
+    tmp, src, _pw = box
+    usb = tmp / "usb"
+    put(src, 60), put(usb, 1)
+    for i in range(30):
+        (usb / f"link-{i}").symlink_to("usb-0.txt")
+    job, script = make("restic", "linkdiff", box, sources=[str(src), str(usb)], delete_alert=40)
+    run(script)
+    usb.rename(tmp / "unplugged")
+    for i in range(50):
+        (src / f"data-{i}.txt").unlink()
+    out = run(script)
+    assert "WARNING: 50 files" in out and held(job), out[-1500:]
+
+
+def test_a_second_destination_isnt_compared_with_a_backup_of_long_ago(box):
+    """The first one away now and then: the second is looked at instead. Its last comparison was months back, the ones since were made
+    with the first destination: files deleted over that time, a few a day, aren't "gone since the previous backup"."""
+    needs("restic")
+    tmp, src, pw = box
+    put(src, 60)
+    job, script = make("restic", "twodest", box, delete_alert=40, keep_last=20, extra_repos=[{"repo": str(tmp / "repo2"), "password_file": str(pw), "keep_last": 20}])
+    run(script)
+
+    def first(there):
+        (tmp / "repo").rename(tmp / "repo.away") if not there else (tmp / "repo.away").rename(tmp / "repo")
+    first(False)
+    run(script, rc=1)
+    run(script, rc=1)                       # (compared there)
+    first(True)
+    for n in range(0, 50, 25):
+        for i in range(n, n + 25):
+            (src / f"data-{i}.txt").unlink()
+        run(script)
+    first(False)
+    out = run(script, rc=1)
+    assert "files that were in the previous backup are gone" not in out, out[-1500:]
+
+
+def test_a_converted_plan_keeps_its_choice():
+    for v in (30, -1):
+        assert BM.br_convert_job(plan_of(away_days=v), {"restic_jobs": []})["away_days"] == v
+
+
+def test_a_plans_notes_that_cant_be_read_arent_taken_for_none(monkeypatch):
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (1, "sudo: a password is required"))
+    assert BM.br_not_compared(plan_of()) is None
+    run_ = {"notes": [], "written": [], "was_on": False}
+    assert "couldn't be looked at" in APP._br_convert_steps(types.SimpleNamespace(state={}), plan_of(), {"name": "x"}, run_)
+
+
+def test_a_merge_with_the_drive_unplugged_doesnt_forget_its_breadcrumb(box, disks, monkeypatch):
+    """The folded-in job's files are removed while the settings on the disk don't name its destination under the other job yet: "there must be a
+    breadcrumb" was forgotten, and the merged job wrote into the bare folder on this computer's own disk."""
+    job, _script, usb, _c = tar_job(box, disks, "fold")
+    keep, kscript = make("tar", "into", box, repo=str(box[0] / "repo2"))
+    usb.rename(box[0] / "unplugged")
+    disks(usb, "SYSTEM")
+    state = box[0] / "state.json"
+    state.write_text(json.dumps({**ST, "backup_jobs": [keep, job]}))
+    monkeypatch.setattr(BM, "STATE_FILE", state)
+    ok, msg = APP._merge_apply(merger("tar", keep, job), "tar", keep, job, "manual", "keep", "backup")
+    assert ok, msg
+    assert "wrong or missing drive" in run(kscript, rc=1) and archives(usb) == []

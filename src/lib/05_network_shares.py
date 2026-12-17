@@ -158,25 +158,46 @@ def fstab_verify(text: str, baseline: str | None = None) -> tuple[bool, str]:
     return True, report
 
 
+def _surely_gone(path: str) -> bool:
+    """No such file or folder (a pattern: none that matches). One you may not look at isn't gone."""
+    import glob
+    if glob.glob(path):
+        return False
+    try:
+        os.stat(os.path.dirname(re.split(r"[*?\[]", path)[0]) if glob.has_magic(path) else path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return glob.has_magic(path)
+
+
 def fstab_source_problem(e: dict) -> str | None:
-    """A local disk entry that would hang the next boot: its device isn't there and it has no nofail."""
+    """A local entry that would hang the next boot: what it mounts (a disk, a folder, an image, a pool) isn't there and
+    it has no nofail."""
     opts = fstab_options(e["options"]).split(",")
-    if e["type"] in NETWORK_FS or e["type"] in ("swap", "tmpfs", "proc", "sysfs", "devpts", "none") \
-            or "nofail" in opts or "noauto" in opts or "bind" in opts:
+    if e["type"] in NETWORK_FS or e["type"] in ("swap", "tmpfs", "proc", "sysfs", "devpts") \
+            or "nofail" in opts or "noauto" in opts or "_netdev" in opts:
         return None
     spec = e["spec"]
-    if re.match(r"^(UUID|LABEL|PARTUUID|PARTLABEL)=", spec):
+    if e["type"] == "zfs":
+        rc, out = _run_quiet(["zfs", "list", "-H", "-o", "name", spec], timeout=10) if shutil.which("zfs") else (1, "does not exist")
+        found = rc == 0 or not re.search("does not exist|no such pool", out)     # (only a clear no counts)
+    elif re.match(r"^(UUID|LABEL|PARTUUID|PARTLABEL)=", spec):
         found = shutil.which("findfs") and _run_quiet(["findfs", spec], timeout=10)[0] == 0
         if not found and Path("/dev/disk").is_dir():
             key, _, val = spec.partition("=")
             found = Path(f"/dev/disk/by-{key.lower()}/{val}").exists()
     elif spec.startswith("/dev/"):
         found = Path(spec).exists()
+    elif spec.startswith("/") and not spec.startswith("//"):
+        # (a bind mount's folder, a loop file — or a pool's folders, /mnt/a=RW:/mnt/disk*: one that's there is enough to start)
+        found = any(not _surely_gone(p) for p in [spec] + [re.sub(r"=[^=/]*$", "", x) for x in spec.split(":")])
     else:
         return None
     if found:
         return None
-    return (f"{spec} isn't connected right now. Without 'nofail' in the options the computer would stop at "
+    return (f"{spec} isn't {'there' if spec.startswith('/') and not spec.startswith('/dev/') else 'connected'} right now. Without 'nofail' in the options the computer would stop at "
             "boot (emergency mode) whenever it's missing — add nofail (or noauto), or connect the disk first.")
 
 

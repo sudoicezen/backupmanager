@@ -99,7 +99,8 @@ RESTORE_KIT_SH = r'''#!/usr/bin/env bash
 #    6. looks at the folders of every job, next to its newest copy (a backup, or the other side of a sync):
 #         nothing missing      → the job is turned on again, as it was
 #         files are missing    → you're asked: bring them back (a sync runs the other way round, once) and then turn
-#                                it on, or leave the job paused. Nothing that's there is replaced or deleted
+#                                it on, or leave the job paused. Nothing that's there is replaced or deleted (but the
+#                                files an earlier run of this script had begun to bring back and never finished)
 #         can't tell           → its drive isn't connected, or there's no copy: the job stays paused
 #
 #  Nothing in here is specific to one computer: it reads everything from the archive. It's written next to
@@ -113,7 +114,7 @@ for a in "$@"; do
         --data) DATA=1 ;;
         --dry-run|-n) DRY=1 ;;
         --from=*) FROM="${a#--from=}" ;;
-        -h|--help) sed -n '2,/^# ====.*$/p;' "$0" | head -n 45; exit 0 ;;
+        -h|--help) sed -n '2,/^# ====.*$/p;' "$0" | head -n 46; exit 0 ;;
         *) ARCHIVE="$a" ;;
     esac
 done
@@ -369,8 +370,10 @@ elif cmd == "remap":   # FILE: the old home folder in it becomes this one
     new = remap(data, os.fsencode(man["home"]), os.fsencode(HOME))
     if new != data:
         with open(p, "wb") as fh: fh.write(new)
-elif cmd == "fstab":   # OLD CURRENT WORK → what to do with each line that isn't in CURRENT \x20 its mount point as written \x20 the line
+elif cmd in ("fstab", "ready", "keeps"):   # OLD CURRENT WORK → what to do with each line that isn't in CURRENT \x20 its mount point as written \x20 the line
     # add: now. later: it would cover what's in use until the next start. home, system: never added on its own. away: its drive isn't here
+    # ready HOW LINE MOUNT-POINT… → yes: nothing it needs is on one of these (they couldn't be mounted); later: and it's there
+    # keeps LINE → yes: it can't stop a start of this computer, also when it can't be mounted
     def plain(x): return re.sub(rb"\\(040|011|012|134)", lambda m: bytes([int(m.group(1), 8)]), x)
     def rows(p):
         try: L = open(p, "rb").read().split(b"\n")
@@ -386,7 +389,34 @@ elif cmd == "fstab":   # OLD CURRENT WORK → what to do with each line that isn
         except OSError: return False
         return plain(v.strip(b'"')) in [re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]), n) for n in names]
     def covers(mp, paths): return any(under(b, a) for a in (mp, os.path.realpath(mp)) for p in paths for b in (p, os.path.realpath(p)))
+    def parts(spec):      # the folders or image a bind mount, loop file or mergerfs pool (/mnt/a=RW:/mnt/disk*) is made of
+        spec = plain(spec)
+        return [os.path.normpath(os.fsdecode(re.sub(rb"=[^=/]*$", b"", x))) for x in spec.split(b":") if x] if spec.startswith(b"/") and not spec.startswith((b"//", b"/dev/")) else []
+    def leans(spec, mps):      # is some of that on one of these mount points? (/mnt/disk* is on /mnt/disk2)
+        import fnmatch
+        for x in parts(spec):
+            a = x.split("/")
+            for m in mps:
+                b = m.split("/")
+                if len(a) >= len(b) and all(p == q or fnmatch.fnmatchcase(p, q) for p, q in zip(b, a)): return True
+        return False
+    def net(f):      # (systemd's own list: these belong to remote-fs.target, which never stops a start)
+        return re.sub(rb"^fuse\.", b"", f[2]) in (b"afs", b"ceph", b"cifs", b"smb3", b"smbfs", b"sshfs", b"ncpfs", b"ncp", b"nfs", b"nfs4", b"gfs", b"gfs2", b"glusterfs",
+                                                 b"pvfs2", b"ocfs2", b"lustre", b"davfs") or (len(f) > 3 and b"_netdev" in f[3].split(b","))
+    if cmd != "fstab":
+        f = os.fsencode(sys.argv[4 if cmd == "ready" else 3]).split()
+        if cmd == "keeps": ok = net(f) or (len(f) > 3 and bool({b"nofail", b"noauto", b"x-systemd.automount"} & set(f[3].split(b","))))
+        else:
+            ok = not leans(f[0], sys.argv[5:])
+            if ok and sys.argv[3] == "later" and not net(f):
+                import glob, shutil, subprocess
+                if f[2] == b"zfs": ok = bool(shutil.which("zfs")) and subprocess.call(["zfs", "list", "-H", plain(f[0])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+                elif parts(f[0]): ok = all(os.path.exists(x) or glob.glob(x) for x in parts(f[0]))
+                else: ok = here(f[0]) and (f[0].startswith(b"/dev/") or b"=" in f[0] or f[2] in (b"tmpfs", b"ramfs", b"devtmpfs"))
+        if ok: print("yes")
+        sys.exit(0)
     have = {mp for _, _, mp in rows(sys.argv[4])}
+    todo = []
     for ln, f, mp in rows(sys.argv[3]):
         if not mp.startswith("/") or mp in ("/", "/boot", "/boot/efi", "/efi") or f[2] == b"swap" or mp in have: continue
         if not here(f[0]): how = "away"
@@ -394,7 +424,18 @@ elif cmd == "fstab":   # OLD CURRENT WORK → what to do with each line that isn
         elif covers(mp, ["/usr/bin", "/usr/local/lib/backupmanager", "/etc/systemd/system", "/etc/backupmanager", "/var/lib/backupmanager"]): how = "system"
         elif not os.path.ismount(mp) and (covers(mp, [sys.argv[5]]) or mp in ("/tmp", "/var/tmp", "/var/log", "/var/cache", "/run", "/run/lock", "/dev", "/dev/shm")): how = "later"
         else: how = "add"
-        sys.stdout.buffer.write(how.encode() + b" " + f[1] + b" " + ln + b"\n")
+        todo.append([how, f, mp, ln])
+    # (made of what's on a drive that isn't here: as little here as that drive — a bind mount of a folder, a pool of disks)
+    more = True
+    while more:
+        gone = [mp for how, _, mp, _ in todo if how == "away" and not os.path.ismount(mp)]
+        more = [x for x in todo if x[0] in ("add", "later") and leans(x[1][0], gone)]
+        for x in more: x[0] = "away"
+    # (what a line is made of, and the folder it's in, are mounted before it)
+    while todo:
+        x = next((x for x in todo if not any(y is not x and (leans(x[1][0], [y[2]]) or (under(x[2], y[2]) and x[2] != y[2])) for y in todo)), todo[0])
+        todo.remove(x)
+        sys.stdout.buffer.write(x[0].encode() + b" " + x[1][1] + b" " + x[3] + b"\n")
 elif cmd == "tools":
     st = state(); names = {os.path.basename(f["path"]) for f in man["files"]}
     need = set()
@@ -425,7 +466,7 @@ KX, KC, KARG = sys.argv[1], sys.argv[2], sys.argv[3:]
 sys.argv = [sys.argv[0], KX, "none"]
 import hashlib, io, os
 exec(compile(open(os.path.join(os.path.dirname(os.path.abspath(KX)), "h.py")).read(), "h.py", "exec"))
-import calendar, fnmatch, subprocess, tempfile, time
+import calendar, contextlib, fnmatch, subprocess, tempfile, threading, time
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True)     # (a file name may hold any bytes)
 W = os.path.dirname(os.path.abspath(KX))
 OLD = man.get("home") or HOME
@@ -442,6 +483,103 @@ def saved(p):   # a settings file: where it belongs, else (a dry run) the copy i
     return p
 def local(p): return p.startswith("/")
 class No(Exception): pass
+# ----- a restore that's cut off (or a full disk) leaves files that are there and not whole: each restore notes what it brings before it starts, and
+# the note only goes when the tool ended well. Which are half: changed while it ran. What you changed since is yours
+NOTES = CFG + "/restoring"
+HALF = """import json,os,stat,sys
+def see(p):      # o: begun by it. t: begun by it, or yours - it was touched since. n: yours, written since
+    if p.startswith(n['skip']): return
+    q=p
+    while ok and len(q)>1:
+        if q in ok: return
+        q=os.path.dirname(q)
+    try: s=os.lstat(p)
+    except OSError: return
+    m,c=s.st_mtime,s.st_ctime
+    if not stat.S_ISREG(s.st_mode) or c<lo-120: return
+    if c>hi+10:
+        if m<lo-2: return
+        k='n' if m>hi+60 else 't'
+    elif n['torn']: k='t'
+    # (a tool that gives a file its date only when it's all there: done - but not the last minutes, a power cut may have lost them)
+    elif n['stamps'] and m<lo-2 and c<hi-120: return
+    else: k='o'
+    sys.stdout.buffer.write(k.encode()+os.fsencode(p)+b'\\0')
+for n in json.loads(sys.stdin.buffer.read()):
+    ok,lo,hi=set(n['ok']),n['lo'],n['hi']
+    for x in [''] if n['names'] is None else n['names']:
+        p=os.path.join(n['dir'],x) if x else n['dir']
+        if os.path.isdir(p) and not os.path.islink(p):
+            for d,_,fs in os.walk(p):
+                for f in fs: see(os.path.join(d,f))
+        else: see(p)"""
+def notes():
+    out = []
+    for f in sorted(os.listdir(NOTES)) if os.path.isdir(NOTES) else []:
+        if not f.endswith(".json"): continue
+        try: n = json.load(open(f"{NOTES}/{f}"))
+        except (OSError, ValueError): continue
+        n.update(file=f"{NOTES}/{f[:-5]}", torn=False, skip=os.path.realpath(NOTES) + "/")
+        try: n["lo"], n["hi"] = [float(x) for x in open(n["file"] + ".beat").read().split()]
+        except (OSError, ValueError): n.update(lo=0, hi=time.time(), torn=True)
+        out.append(n)
+    return out
+def halves(N=None):      # path → o, t or n
+    got = {}
+    N = notes() if N is None else N
+    for root in (False, True):
+        L = [n for n in N if bool(n["root"]) == root]
+        for x in py(HALF, root=root, data=json.dumps(L).encode()).split(b"\0") if L else []:
+            k, p = x[:1].decode(), os.fsdecode(x[1:])
+            if x and "otn".index(k) <= "otn".index(got.get(p, "n")): got[p] = k
+    return got
+def write_note(f, n):
+    with open(f + ".tmp", "w") as fh:
+        json.dump({k: n[k] for k in ("key", "dir", "names", "root", "stamps", "ok")}, fh); fh.flush(); os.fsync(fh.fileno())
+    os.replace(f + ".tmp", f + ".json")
+def drop_note(f):
+    for x in (".json", ".beat", ".tmp"):
+        try: os.unlink(f + x)
+        except OSError: pass
+class noted:      # with noted(…): the tool runs, and brings these names (None: everything)
+    def __init__(s, key, to, names, root, stamps):
+        s.n = {"key": key, "dir": os.path.realpath(to), "names": names, "root": root, "stamps": stamps, "ok": []}
+        s.done = [os.path.join(s.n["dir"], x) for x in names] if names is not None else [s.n["dir"]]
+        s.f, s.stop, s.lo, s.hi = f"{NOTES}/{time.time_ns()}-{os.getpid()}", threading.Event(), time.time(), time.time()
+    def beat(s):      # (written over in place: that needs no room on a full disk. lo, hi: a clock that's put right meanwhile)
+        s.lo, s.hi = min(s.lo, time.time()), max(s.hi, time.time())
+        os.pwrite(s.fd, b"%018.6f %018.6f\n" % (s.lo, s.hi), 0); os.fdatasync(s.fd)
+    def __enter__(s):
+        try:
+            os.makedirs(NOTES, 0o700, exist_ok=True)
+            s.fd = os.open(s.f + ".beat", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            s.beat(); write_note(s.f, s.n)
+            d = os.open(NOTES, os.O_RDONLY); os.fsync(d); os.close(d)
+        except OSError as e:
+            drop_note(s.f); raise No(f"can't write down what's being brought back in {NOTES} ({e.strerror or e}): nothing was brought")
+        def go():
+            while not s.stop.wait(5):
+                try: s.beat()
+                except OSError: pass
+        s.t = threading.Thread(target=go, daemon=True); s.t.start()
+    def __exit__(s, typ, *_):
+        s.stop.set(); s.t.join()
+        try: s.beat()
+        except OSError: pass
+        os.close(s.fd)
+        if typ is None:
+            drop_note(s.f)
+            for n in notes():      # (an earlier note is done when nothing it left half is still like that - where that can be seen: not on a drive that's away)
+                if not (under(n["dir"], s.n["dir"]) or under(s.n["dir"], n["dir"])) or away(n["dir"]): continue
+                n["ok"] = sorted({*n["ok"], *s.done})
+                if not any(k != "n" for k in halves([n]).values()) and not os.path.exists("/proc/" + n["file"].split("-")[-1]): drop_note(n["file"])
+                else: write_note(n["file"], n)
+        elif issubclass(typ, (No, OSError)) and not halves([dict(s.n, lo=s.lo, hi=s.hi, torn=False, skip=NOTES + "/")]): drop_note(s.f)      # (nothing was begun)
+def covered(p, base, names):      # is this path one of these names in base, or in one of them?
+    if not under(p, base): return False
+    r = p[len(base.rstrip("/")) + 1:]
+    while r and r not in names: r = os.path.dirname(r)
+    return bool(r)
 def call(argv, pre="", root=False, data=None, ok=(0,), cwd=None):
     # (the names as arguments of their own, never inside one long command text: that may hold 128 KB)
     full = (SUDO if root else []) + ["bash", "-c", pre + (f"cd {shlex.quote(cwd)} && " if cwd else "") + 'exec "$@"', "kit", *argv]
@@ -476,7 +614,7 @@ def shown(t): return time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t els
 
 # ----- backups: snapshots (newest first), the files in one, and bringing chosen ones back -----
 class Restic:
-    note, root, flags = "", False, []
+    note, root, flags, stamps = "", False, [], False
     def __init__(s, j, n):
         r = ([{"repo": j["repo"], "password_file": j.get("password_file"), "env_file": j.get("env_file", "")}] + list(j.get("extra_repos") or []))[n - 1]
         tag = j.get("tag") or j["name"]
@@ -509,6 +647,7 @@ class Restic:
             for b in batches(lambda m: ["--include", lit("/" + m)] if m else [], miss or [""]) if miss else [[]]:
                 call(["restic", *s.flags, "restore", f"{sid}:{frm}", "--target", to, *b], s.pre, s.root)
         else:     # (an older restic only restores whole paths: beside the folder first, then each thing into its place)
+            py("import os,re,shutil,sys\nfor n in os.listdir(sys.argv[1]):\n    m=re.fullmatch(r'\\.bm-restoring-(\\d+)',n)\n    if m and not os.path.exists('/proc/'+m[1]): shutil.rmtree(os.path.join(sys.argv[1],n))", to, root=s.root)    # (one that was cut off)
             t = f"{to}/.bm-restoring-{os.getpid()}"
             call(["mkdir", "-m", "700", t], root=s.root)
             try:
@@ -545,7 +684,7 @@ class Backrest(Restic):
                  + (f"export RCLONE_CONFIG={q(rc)}; " if rc else "") + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; "
                  + f"if [ -f {q(sec + '.repo')} ]; then export RESTIC_REPOSITORY_FILE={q(sec + '.repo')}; else export RESTIC_REPOSITORY_FILE={q(uri_file(d['uri'], 'c-%s-%d' % (slugged(d['name']), n)))}; fi; ")
 class Borg:
-    note, root = "", False
+    note, root, stamps = "", False, True
     def __init__(s, j, n):
         r = ([{"repo": j["repo"], "tag": j.get("tag", "")}] + list(j.get("extra_repos") or []))[n - 1]
         s.repo, s.name = real(r["repo"]), r.get("tag") or j["name"]
@@ -572,7 +711,7 @@ class Borg:
         for b in batches(lambda m: ["pp:" + (frm.strip("/") + ("/" + m if m else "")).lstrip("/")], miss or [""]):
             call(["borg", "extract", *strip, f"{s.repo}::{sid}", *b], s.pre, ok=(0, 1), cwd=base)
 class Kopia:
-    note, root = "", False
+    note, root, stamps = "", False, True
     def __init__(s, j, n):
         r = ([{"repo": j["repo"]}] + list(j.get("extra_repos") or []))[n - 1]
         pf = saved(real(r.get("password_file") or j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass"))
@@ -593,9 +732,15 @@ class Kopia:
         out = call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n")    # ("ID/folder/file")
         return [(frm.rstrip("/") + x[len(sid):].rstrip("/"), x.endswith("/"), 0) for x in out if x.startswith(sid + "/")]
     def bring(s, sid, frm, to, miss, over):
-        call([*s.k, "snapshot", "restore", *([] if over else ["--skip-existing"]), sid, to], s.pre)
+        if over: call([*s.k, "snapshot", "restore", sid, to], s.pre); return
+        # (--skip-existing only skips a file that's the same: one you changed was replaced. With these it goes round all that's there, counts each
+        # one as an error and ends "fine" whatever happened - so its own words decide)
+        out = call(["bash", "-c", 'exec "$@" 2>&1', "kopia", *s.k, "snapshot", "restore", "--no-overwrite-files", "--no-overwrite-symlinks", "--ignore-errors", sid, to], s.pre)
+        bad = [x for x in re.split(r"[\r\n]+", out.decode(errors="replace")) if re.search("error|fail|denied", x, re.I) and not re.match("Restored |Processed ", x)
+               and not re.search("already exist|not overwrite existing", x, re.I)]
+        if bad: raise No(bad[-1].strip()[:300])
 class Tar:
-    note, root = "", False
+    note, root, stamps = "", False, False      # (stamps: a file only gets its date when it's whole. tar and restic also date one that an error cut short)
     def __init__(s, j, n):
         r = ([{"repo": j["repo"]}] + list(j.get("extra_repos") or []))[n - 1]
         s.dir, s.name, s.src = real(r["repo"]).rstrip("/"), r.get("tag") or j.get("tag") or j["name"], [was(x) for x in sources(j)]
@@ -697,7 +842,7 @@ def in_copy(R, frm, to):     # its newest snapshots there that hold files of thi
             up = os.path.dirname(base)
             return sid, when, [(os.path.basename(base), False)], next((m for p, d, m in R.last[1] if p == up and d), 0), when != L[0][1], True
         inside = [(p[len(base) + 1:], d) for p, d, _ in R.last[1] if p.startswith(base + "/")]
-        inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT]
+        inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT and not under(os.path.join(to, p), NOTES)]     # (notes of a restore that was going on)
         if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1], False
     return None
 def check_backup(kind, j, only):
@@ -732,18 +877,22 @@ def check_backup(kind, j, only):
             at, old = (os.path.dirname(to), os.path.dirname(frm)) if one else (to, frm)
             gone = lost(at, [p for p, _ in inside], R[n].root)
             files = [p for p, d in inside if not d]; miss = [p for p in files if p in gone]
+            cut, mine = half(at, files), sorted(half(at, files, "n"))
             # (a folder that's gone as a whole is asked for once, not file by file)
             top = [p for p, _ in inside if p in gone and os.path.dirname(p) not in gone]
-            res.append({"to": to, "dir": at, "frm": old, "one": inside[0][0] if one else "", "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) else "part", "sid": sid, "when": shown(when),
+            res.append({"to": to, "dir": at, "frm": old, "one": inside[0][0] if one else "", "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) and not cut else "part", "cut": len(cut), "mine": len(mine), "mine_eg": mine[:3], "sid": sid, "when": shown(when),
                         "older": older, "n": len(miss), "miss": top, "eg": miss[:3], "mode": mode, "odd": len(odd), "note": R[n].note, "off": off(kind, j, n)})
             if miss and (R[n].note or off(kind, j, n)): res[-1]["state"] = "unsure"
             if not miss and off(kind, j, n): res[-1]["state"] = "unsure"
     for n, why in bad:
         if not any(r["state"] == "error" for r in res): res.append({"to": dests(kind, j)[n - 1], "state": "unseen", "why": why})
     return res
-def lost(base, names, root):     # which of these aren't there (as root when only root may look)
+def lost(base, names, root):     # which of these aren't there (as root when only root may look), or only half: begun by a restore that never finished
     code = "import os,sys; b=os.fsencode(sys.argv[1]); sys.stdout.buffer.write(b'\\0'.join(x for x in sys.stdin.buffer.read().split(b'\\0') if x and not os.path.lexists(os.path.join(b,x))))"
-    return {os.fsdecode(x) for x in py(code, base, root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x}
+    return {os.fsdecode(x) for x in py(code, base, root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x} | half(base, names)
+def half(base, names, kinds="ot"):
+    H, b = {p for p, k in halves().items() if k in kinds}, os.path.realpath(base)
+    return {x for x in names if os.path.join(b, x) in H} if H else set()
 
 COMMANDS = re.compile(r"^(ssh|(?!(md5sum|sha1sum|server)_command$).*_command)$", re.I)
 def for_root(files=False):    # why root may not use your rclone config: something in it runs a program, or names a file of yours. (Asked of rclone itself, run
@@ -834,7 +983,18 @@ def check_sync(j, only):
     elif j.get("mode", "oneway") == "oneway":
         for r in res:
             if r["state"] == "unseen": r["state"] = "blind"
+    # (a file that a backup's restore left half is newer than the good one on the other side: this sync would put it over that)
+    own = {os.path.join(os.path.realpath(src), x) for r in res for x in r.get("again", [])}      # (its own: it brings them again)
+    H = [p for p, k in halves().items() if k != "n" and p not in own]
+    for p in [src] + ([real(d) for d in sync_dests(j)] if j.get("mode") == "bisync" else []) if H else []:
+        b = os.path.realpath(p)
+        L = sorted(x[len(b.rstrip("/")) + 1:] for x in H if under(x, b)) if local(p) else []
+        if L: res.append({"to": p, "state": "half", "n": len(L), "eg": L[:3]})
     return res
+def begun(j, src):      # what this sync's own "bring them back" left half (an rclone before 1.63 writes right under the file's name)
+    if not local(src): return []
+    N = [n for n in notes() if n["key"] == f"sync:{j['id']}"]; b = os.path.realpath(src)
+    return sorted(p[len(b.rstrip("/")) + 1:] for p, k in halves(N).items() if k != "n" and under(p, b)) if N else []
 def check_pair(j, src, n):
     raw = sync_dests(j)[n - 1]; dst = real(raw); root = j.get("trigger") == "cron-root"
     if local(dst) and away(dst): raise No(f"{away(dst)} isn't connected (the drive or share it's on)")
@@ -844,16 +1004,19 @@ def check_pair(j, src, n):
     look = src
     if local(src) and j.get("tool") == "rsync" and not there(src, root): look = tempfile.mkdtemp(dir=W)    # (rsync needs a folder, also to only look)
     miss, _, _ = reverse(j, look, dst, True, "")
+    again = begun(j, src)
+    if again:
+        have = set(reverse(j, tempfile.mkdtemp(dir=W), dst, True, "")[0]); again = [x for x in again if x in have]; miss += again
     newer, how = [], "time"
     if not empty and j.get("mode") != "bisync":
         how = "time" if keeps_times(j, src) and keeps_times(j, dst) else "size"
         a, b, _ = reverse(j, look, dst, True, how)
         newer = [x for x in b or a if x not in set(miss)]
-    r = {"to": src, "frm": dst, "at": n, "n": len(miss), "eg": (miss + newer)[:3], "newer": len(newer), "how": how, "two": j.get("mode") == "bisync", "copy": j.get("mode") == "copy"}
+    r = {"to": src, "frm": dst, "at": n, "n": len(miss), "eg": (miss + newer)[:3], "newer": len(newer), "how": how, "two": j.get("mode") == "bisync", "copy": j.get("mode") == "copy", "cut": len(again), "again": again}
     if empty: r["state"] = "empty" if miss else "nocopy"; r["why"] = f"{dst} has no files either"
     # (two-way: what's only on the other side comes over in its own first run, which never deletes)
     elif not (miss or newer): r["state"] = "ok"
-    elif r["two"]: r["state"] = "part" if knows(j, raw) else "ok"
+    elif r["two"]: r["state"] = "part" if again or knows(j, raw) else "ok"
     else: r["state"] = "unsure" if newer and how == "size" else "part"
     return r
 
@@ -922,13 +1085,13 @@ elif KC == "some":     # --from=local|cloud: its places of that kind (nothing: a
 elif KC == "place":
     kind, j = J[KARG[0]]
     for n in ([int(KARG[1])] if len(KARG) > 1 else range(1, len(dests(kind, j)) + 1)): print(f"{n}) {dests(kind, j)[n - 1]}" + (" (switched off: may be old)" if off(kind, j, n) else ""))
-elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure | blind | nocopy | away | error; then what to say
+elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure | blind | nocopy | half | away | error; then what to say
     kind, j = J[KARG[0]]; only = [int(n) for n in KARG[1:]]
     try: res = (check_sync if kind == "sync" else lambda j, o: check_backup(kind, j, o))(j, only)
     except (No, OSError, KeyError, IndexError, ValueError) as e: res = [{"to": "", "state": "error", "why": str(e) or type(e).__name__}]
     with open(f"{W}/chk.json", "w") as fh: json.dump(res, fh)
     S = [r["state"] for r in res]
-    print(next((x for x in ("error", "away", "unsure", "empty", "part", "nocopy", "blind") if x in S), "ok"))
+    print(next((x for x in ("error", "away", "half", "unsure", "empty", "part", "nocopy", "blind") if x in S), "ok"))
     said = set()
     for r in res:
         s, t = r["state"], r["to"]
@@ -940,17 +1103,20 @@ elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure 
             said.add(x)
         elif s == "empty": print(f"EMPTY or gone: {t} - {r['n']} file(s) are in {of}")
         elif s in ("part", "unsure"):
-            print(f"{t}: " + (" and ".join(x for x in (f"{r['n']} file(s) in {of} aren't here" if r["n"] else "", f"{r.get('newer')} file(s) are " + ("newer" if r.get("how") == "time" else "different") + f" in {of}" if r.get("newer") else "") if x) or f"everything in {of} is here") + eg)
+            print(f"{t}: " + (" and ".join(x for x in (f"{r['n'] - r.get('cut', 0)} file(s) in {of} aren't here" if r["n"] > r.get("cut", 0) else "",
+                f"{r.get('cut')} file(s) were only brought back in part, by a restore that didn't finish (they're in {of})" if r.get("cut") else "", f"{r.get('newer')} file(s) are " + ("newer" if r.get("how") == "time" else "different") + f" in {of}" if r.get("newer") else "") if x) or f"everything in {of} is here") + eg)
             if r.get("two"): print("  (this two-way sync would delete them on the other side too)")
             if r.get("off"): print("  (that place is switched off in the settings: its copy may be old)")
             if r.get("newer") and r.get("how") == "size": print("  (that place keeps no file times, so there's no telling which are newer: look yourself)")
             if r.get("copy"): print("  (this job never deletes: files you removed here yourself count too)")
+        elif s == "half": print(f"{t}: {r['n']} file(s) were only brought back in part, by a restore that didn't finish{eg}. Bring them back with the backup job they came from first: this sync would put them over the good copies")
         elif s == "away": print(f"{r['why']} isn't connected (the drive or share it's on)")
         elif s == "nocopy": print(f"can't tell for {t}: {r['why']}")
         elif s == "unseen": print(f"not looked at: {t} - {r['why']}. If it holds newer files, run this again when it's there")
         elif s == "blind": print(f"not looked at: {t} - {r['why']}. This sync deletes there what isn't here, so it stays off until that was compared")
         else: print(f"couldn't look: {r['why']}")
         if r.get("note"): print(f"  ({r['note']})")
+        if r.get("mine"): print(f"  ({r['mine']} file(s) here were changed after a restore that didn't finish, and are left as they are - have a look at them: {', '.join(r['mine_eg'])}{', …' if r['mine'] > 3 else ''})")
         if r.get("older"): print(f"  (newer backups hold nothing of {t}: this is the newest that does)")
         if r.get("odd"): print(f"  ({r['odd']} file(s) there have names that can't be compared: look yourself)")
 elif KC in ("bring", "whole"):     # KEY: what the last check found missing comes back — or (whole) everything as it was in that backup
@@ -970,13 +1136,17 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
                 here = local(r["to"]); new = here and folder(r["to"], root)
                 # (looked at first: only what's missing or newer is asked for, and what was there keeps its owner and permissions —
                 # a copy on a USB stick or a share knows neither)
+                cut = begun(j, r["to"]) if r.get("again") else []; cut = [x for x in r["again"] if x in cut] if cut else []      # (kept aside: then it's missing)
+                if cut: py("import os,shutil,sys\na,k=map(os.fsencode,sys.argv[1:])\nfor p in sys.stdin.buffer.read().split(b'\\0'):\n    q=os.path.join(a,k,p); os.makedirs(os.path.dirname(q),exist_ok=True); shutil.move(os.path.join(a,p),q)",
+                           r["to"], KEPT, root=root, data=b"\0".join(os.fsencode(x) for x in cut))
                 newer = reverse(j, r["to"], r["frm"], True, r["how"])[0 if j.get("tool") != "rsync" else 1] if r.get("newer") else []
                 miss, _, dirs = reverse(j, r["to"], r["frm"], True, "")
-                names = b"\0".join(os.fsencode(x) for x in [*miss, *dirs, *newer, *(f"{KEPT}/{x}" for x in newer)])
+                names = b"\0".join(os.fsencode(x) for x in [*miss, *dirs, *newer, *(f"{KEPT}/{x}" for x in newer + cut)])
                 was_so = py(STAT, r["to"], root=root, data=names) if here else b""
                 try:
-                    if newer: reverse(j, r["to"], r["frm"], False, r["how"], newer)
-                    reverse(j, r["to"], r["frm"], False, "", None if new else miss + dirs)
+                    with noted(KARG[0], r["to"], miss + newer, root, True) if here and j.get("tool") != "rsync" else contextlib.nullcontext():
+                        if newer: reverse(j, r["to"], r["frm"], False, r["how"], newer)
+                        reverse(j, r["to"], r["frm"], False, "", None if new else miss + dirs)
                 finally:
                     if here: py(OWN, r["to"], root=root, data=was_so.strip() + b"\n" + names)
                 continue
@@ -986,7 +1156,20 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
             if KC == "bring":       # (another place may have brought some of them back already)
                 gone = lost(to, r["miss"], root); miss = [x for x in r["miss"] if x in gone]
                 if not miss: continue
-            try: ENGINE[kind](j, r["at"]).bring(r["sid"], r["frm"], to, miss, KC == "whole")
+            E, b, H = ENGINE[kind](j, r["at"]), os.path.realpath(to), halves()
+            H = {p: k for p, k in H.items() if k != "n" and (under(p, b) if miss is None else covered(p, b, set(miss)))}
+            kept = [p for p, k in H.items() if k == "t"] if KC == "bring" else []      # (it may be yours: kept beside, like a settings file)
+            if kept:
+                x = ".before-restore-" + os.environ.get("KIT_STAMP", "x")
+                py("import os,sys\nfor p in sys.stdin.buffer.read().split(b'\\0'): os.rename(p,p+os.fsencode(sys.argv[1]))", x, root=root, data=b"\0".join(os.fsencode(p) for p in kept))
+                print(f"{len(kept)} file(s) were touched since they were brought back in part: kept beside as *{x}", file=sys.stderr)
+            again = [p for p, k in H.items() if k == "o"] if KC == "bring" else []
+            try:
+                with noted(KARG[0], to, miss, root, E.stamps):
+                    # (Kopia goes round what's there, whole or not; restic can't write into a read-only file it left)
+                    if again: py("import os,sys\nfor p in sys.stdin.buffer.read().split(b'\\0'): os.unlink(p) if sys.argv[1]=='1' else os.chmod(p,os.lstat(p).st_mode&0o777|0o200)",
+                                 "1" if kind == "kopia" else "0", root=root, data=b"\0".join(os.fsencode(p) for p in again))
+                    E.bring(r["sid"], r["frm"], to, miss, KC == "whole" or (bool(again) and kind != "kopia"))
             finally:
                 if new and r.get("mode"): call(["chmod", "%o" % r["mode"], to], root=root)
         except (No, OSError, ValueError) as e:     # (one folder's trouble never keeps the others away)
@@ -994,6 +1177,9 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
             if x not in bad: bad.append(x)
     if bad:
         print("\n".join(bad)); sys.exit(1)
+elif KC == "fine":     # "it's fine as it is": what its restores left is as it should be
+    for n in notes():
+        if n["key"] == KARG[0]: drop_note(n["file"])
 elif KC == "marker":
     kind, j = J[KARG[0]]
     try:
@@ -1204,12 +1390,49 @@ cron_line() {   # cron_line user|root ID → the line that runs this sync there 
     $S crontab -l 2>/dev/null | grep -E "# backupmanager-sync:${2}[[:space:]]*$" | head -n 1
 }
 step "4. /etc/fstab and crontab (only lines that are missing)"
+NOTDONE=()      # (what was skipped or went wrong: said again at the end)
+fstab_out() {   # fstab_out LINE: the line just added goes out again
+    local f t; f=$(readlink -f /etc/fstab) || return 1
+    t="$f.restoring-$STAMP"
+    # shellcheck disable=SC2024
+    L="$1" LC_ALL=C awk '{ a[NR]=$0; if ($0 == ENVIRON["L"]) n=NR } END { for (i=1; i<=NR; i++) if (i != n) print a[i]; exit !n }' < <($SUDO cat "$f") > "$WORK/fstab-new" &&
+        [ -s "$WORK/fstab-new" ] && $SUDO cp -p "$f" "$t" && $SUDO tee "$t" < "$WORK/fstab-new" >/dev/null && same "$SUDO" "$WORK/fstab-new" "$t" && $SUDO mv -f "$t" "$f" && return 0
+    $SUDO rm -f "$t" 2>/dev/null
+    return 1
+}
+fstab_mount() {   # fstab_mount add|later: these lines, now. (later: only looked at) What doesn't work never stays in /etc/fstab, where it could stop the next start
+    local how mp line m
+    while read -r how mp line; do
+        [ "$how" = "$1" ] || continue
+        m=${mp//\\040/ }; m=${m//\\011/$'\t'}; m=${m//\\012/$'\n'}; m=${m//\\134/\\}
+        if [ "$DRY" = 1 ]; then asroot mkdir -p "$m"; continue; fi
+        if [ "$(H ready "$how" "$line" "${BADMP[@]}")" = yes ]; then
+            asroot mkdir -p "$m"
+            [ "$how" = later ] && continue
+            mountpoint -q "$m" && continue
+            asroot mount "$m" </dev/null && continue
+        fi
+        BADMP+=("$m")
+        if [ "$(H keeps "$line")" = yes ]; then
+            warn "Couldn't mount $m (sudo mount \"$m\" says why). Its line stays in /etc/fstab: it can't stop this computer from starting."
+            awk '("," $4 ",") ~ /,noauto,/ { exit 1 }' <<<"$line" && NOTDONE+=("$m couldn't be mounted")
+        elif fstab_out "$line"; then
+            warn "Couldn't mount $m, so its line was taken out of /etc/fstab again (it could stop the next start of this computer):"; say "    $line"
+            NOTDONE+=("$m couldn't be mounted: its line isn't in /etc/fstab (run this again when what it needs is here)")
+        else
+            warn "Couldn't mount $m, and its line couldn't be taken out of /etc/fstab. TAKE IT OUT YOURSELF before you restart this computer, or it may not start:"; say "    $line"
+            NOTDONE+=("TAKE THIS LINE OUT of /etc/fstab before a restart: $line")
+        fi
+    done <<<"$TAB"
+}
 FSTAB=$(find "$X/files/root/etc" -maxdepth 1 -name fstab 2>/dev/null | head -n 1)
 if [ -n "$FSTAB" ]; then
-    TAB=$(H fstab "$FSTAB" /etc/fstab "$WORK") || { warn "Couldn't compare the old /etc/fstab with this one: no line was added."; TAB="?"; }
+    TAB=$(H fstab "$FSTAB" /etc/fstab "$WORK") || { warn "Couldn't compare the old /etc/fstab with this one: no line was added."; TAB="?"; NOTDONE+=("the old /etc/fstab couldn't be compared with this one"); }
     lines() { sed -n "s/^$1 [^ ]* /    /p" <<<"$TAB"; }
     if [ -n "$(lines away)" ]; then     # (its line could stop the next start of this computer)
         warn "These were in the old /etc/fstab, but their drives aren't connected here - not added (connect them and run this again):"; lines away
+        n=$(lines away | awk '("," $4 ",") !~ /,noauto,/ { n++ } END { print n+0 }')      # (noauto: a CD drive, a disk mounted by hand)
+        [ "$n" = 0 ] || NOTDONE+=("$n line(s) of the old /etc/fstab: their drives aren't connected")
     fi
     if [ -n "$(lines home)" ]; then     # (it would hide the settings just put back - and a home folder that isn't yours could keep you from logging in)
         warn "These were in the old /etc/fstab, but would be mounted over your home folder or the settings just put back - not added. To have them there again: add them yourself (man fstab), restart, and run this script again."; lines home
@@ -1222,21 +1445,19 @@ if [ -n "$FSTAB" ]; then
         [ -n "$(lines later)" ] && { say "Of these, only mounted from the next start on (that place is in use now):"; lines later; }
         if ask "Add them to /etc/fstab (the current file is kept as /etc/fstab.before-restore-$STAMP) and mount them now?" y; then
             if [ -e /etc/fstab ] && ! asroot cp -p /etc/fstab "/etc/fstab.before-restore-$STAMP"; then
-                warn "Couldn't keep a copy of /etc/fstab: nothing was added to it."
+                warn "Couldn't keep a copy of /etc/fstab: nothing was added to it."; NOTDONE+=("the lines for /etc/fstab weren't added")
             elif ! printf '\n# added by backupmanager-restore.sh %s\n%s\n' "$STAMP" "$(sed -nE 's/^(add|later) [^ ]* //p' <<<"$TAB")" | asroot tee -a /etc/fstab >/dev/null; then
-                warn "Couldn't add them to /etc/fstab: it's put back as it was."
+                warn "Couldn't add them to /etc/fstab: it's put back as it was."; NOTDONE+=("the lines for /etc/fstab weren't added")
                 asroot cp -p "/etc/fstab.before-restore-$STAMP" /etc/fstab
             else
                 [ "$DRY" = 1 ] || ok "Added."
                 asroot systemctl daemon-reload
                 # (now: the jobs' folders and copies on them are looked at in step 6)
-                while read -r how mp _; do
-                    case "$how" in add|later) ;; *) continue ;; esac
-                    mp=${mp//\\040/ }; mp=${mp//\\011/$'\t'}; mp=${mp//\\012/$'\n'}; mp=${mp//\\134/\\}
-                    asroot mkdir -p "$mp"
-                    [ "$how" = later ] || [ "$DRY" = 1 ] || mountpoint -q "$mp" || asroot mount "$mp" </dev/null || warn "Couldn't mount $mp (sudo mount \"$mp\" says why)."
-                done <<<"$TAB"
+                BADMP=(); fstab_mount add; fstab_mount later
+                [ ${#BADMP[@]} -eq 0 ] || asroot systemctl daemon-reload
             fi
+        else
+            NOTDONE+=("the mounts of the old /etc/fstab weren't added")
         fi
     elif [ -z "$TAB" ]; then
         ok "Nothing missing in /etc/fstab."
@@ -1268,7 +1489,7 @@ for who in user root; do
     [ "$who" = root ] && ADD="" || ADD=$(grep -vF '# backupmanager-sync:' <<<"$ADD")
     [ -n "$ADD" ] || continue
     say "Missing from the $who crontab:"; say "$ADD" | sed 's/^/    /'
-    if ask "Add them?" y; then cron_set "$who" "" "$ADD"; fi
+    if ask "Add them?" y; then cron_set "$who" "" "$ADD" || NOTDONE+=("lines for the $who crontab"); else NOTDONE+=("lines for the $who crontab"); fi
 done
 
 # ---------- 5. turn things on ----------
@@ -1291,9 +1512,9 @@ turn_on() {   # turn_on UNIT ROOT
             $SUDO grep -qsF -- "$b" "$u" && miss="$b"
         done
     done
-    [ -n "$miss" ] && { warn "Not turned on: $unit ($miss couldn't be put back)"; return 1; }
-    if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (sudo systemctl status $unit)"; return 1; }
-    else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (systemctl --user status $unit)"; return 1; }; fi
+    [ -n "$miss" ] && { warn "Not turned on: $unit ($miss couldn't be put back)"; NOTDONE+=("$unit isn't turned on"); return 1; }
+    if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (sudo systemctl status $unit)"; NOTDONE+=("$unit couldn't be started"); return 1; }
+    else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (systemctl --user status $unit)"; NOTDONE+=("$unit couldn't be started"); return 1; }; fi
 }
 # (root's jobs leave their alerts in this folder, for you: without it they reached nobody)
 if grep -q "^backupmanager-outbox-$(id -u)\." <<<"$UNITS"; then
@@ -1337,14 +1558,18 @@ look() {   # look KEY [N…] → ST, SAID: next to every place it's in (or only 
     ST=${L%%$'\n'*}; SAID=${L#*$'\n'}; ONLY="$only"
 }
 bring() {   # bring KEY [whole] → true when nothing is missing any more
-    local E how="${2:-bring}"
+    local E how="${2:-bring}" bad=""
     if [ "$DRY" = 1 ]; then say "   would bring the missing files back"; return 1; fi
     say "   Bringing them back… (this can take long)"
-    E=$(D "$how" "$1") || warn "$E"
+    E=$(D "$how" "$1") || { bad=1; warn "$E"; }
     # shellcheck disable=SC2086
     look "$1" $ONLY; say "$SAID" | sed 's/^/   /'
     [ "${KINDOF[$1]}" = sync ] && BACKSYNC=1
-    [ "$ST" = ok ]
+    [ -n "$bad" ] || { [ "$ST" = ok ]; return; }
+    # (it ended with an error: never "whole", whatever it looks like)
+    [ "$ST" = ok ] && { ST=unsure; SAID="bringing its files back ended with an error: ${E%%$'\n'*}"; say "   But $SAID"; }
+    WHY[$1]=$(grep -v '^whole: ' <<<"$SAID" | head -n 1)
+    return 1
 }
 agree() { local AG; read -r -p "   Type I agree to continue: " AG </dev/tty || AG=""; [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "   Skipped."; return 1; }; }
 decide() {   # decide KEY [last] → PLAN[KEY]: on | pause
@@ -1387,7 +1612,7 @@ decide() {   # decide KEY [last] → PLAN[KEY]: on | pause
             3) if [ "$ST" != nocopy ] && [ "$(D deletes "$key")" = yes ]; then
                    warn "This sync then DELETES on the other side what isn't here."; agree || continue
                fi
-               PLAN[$key]=on; return ;;
+               D fine "$key"; PLAN[$key]=on; return ;;
             4) if [ "$some" = 1 ] && [ "${KINDOF[$key]}" != sync ]; then
                    warn "This writes the backed-up files over whatever is there now (newer files are replaced)."
                    agree && bring "$key" whole && { PLAN[$key]=on; return; }
@@ -1481,7 +1706,12 @@ fi
 if [ ${#BADF[@]} -gt 0 ]; then
     warn "NOT complete: ${#BADF[@]} file(s) couldn't be put back (listed above). Make room, then run this again - it goes on where it stopped."
 elif [ "$DRY" = 1 ]; then say "That's what would be done; nothing was changed."
-elif [ ${#PAUSED[@]} -gt 0 ]; then warn "Set up again, but ${#PAUSED[@]} job(s) are paused (listed above)."
+elif [ -n "${SKIP_FILES:-}" ]; then warn "You chose not to put the files back: no settings, scripts or service files came back, and nothing was turned on."
+elif [ ${#PAUSED[@]} -gt 0 ] || [ ${#NOTDONE[@]} -gt 0 ] || [ -n "${SKIP_UNITS:-}" ]; then
+    warn "Set up again, but not all of it:"
+    [ -n "${SKIP_UNITS:-}" ] && say "    • nothing was turned on (you chose that): no timer, mount or service runs yet"
+    [ ${#PAUSED[@]} -gt 0 ] && say "    • ${#PAUSED[@]} job(s) are paused (listed above)"
+    for n in "${NOTDONE[@]}"; do say "    • $n"; done
 else say "Your backups, syncs and mounts are set up again."; fi
 say "Check them with:"
 say "    systemctl --user list-timers         systemctl --user --failed"
@@ -1859,6 +2089,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
     skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
+                 "restoring",   # (what a restore on THIS computer is bringing back)
                  "modules", "official-plugins"}   # (add-on files: checked by their own fingerprints, never restored)
     # bin/: the program copies the timers run — only CFGBAK_BIN_KEPT go along (backupmanager.py's copy never)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do

@@ -506,15 +506,26 @@
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
             off = []
+            here = {x.get("id"): x for x in before.get("syncs") or [] if isinstance(x, dict)}
+            # (root runs it here, you did in that backup: root's timer has to go, or both run it)
+            sudo = not any((here.get(j.get("id")) or {}).get("trigger") == "cron-root" for j in jobs) or self._prime_sudo()
             for j in jobs:
                 # ("Turn back on…" unticked: what didn't run here before doesn't start either — paused, ready to be resumed)
                 if not reenable and j.get("trigger") in ("realtime", "cron-user") and not j.get("paused") and \
                         not any(x.get("id") == j.get("id") and not x.get("paused") for x in before.get("syncs") or []):
                     j["paused"] = True
                     off.append(sync_name(j))
-                if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab"):
+                was = here.get(j.get("id")) or {}
+                if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab") and was.get("trigger") != "cron-root":
                     continue
-                ok, msg = apply_sync_job(self.state, j, dict(j))
+                if was.get("trigger") != "cron-root":
+                    ok, msg = apply_sync_job(self.state, j, dict(j))
+                else:
+                    ok, msg = apply_sync_job(self.state, j, copy.deepcopy(was)) if sudo else (False, "sudo wasn't given")
+                    if not ok and (not sudo or j["id"] not in SYNC_TORN_DOWN):     # (root's is still in place: shown as that)
+                        j.clear()
+                        j.update(copy.deepcopy(was))
+                        msg = f"stays as it was here (root runs it), because root's schedule couldn't be taken away: {msg}"
                 if not ok:
                     rep["enable_failed"].append(f"sync job {j['id']}: {msg}")
                 elif j.get("trigger") in ("realtime", "cron-user") and not j.get("paused"):

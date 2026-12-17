@@ -3552,6 +3552,25 @@ def sync_protect_home(job: dict) -> str:
     return "yes"
 
 
+def sync_root_props(job: dict) -> list[str]:
+    """What root's service of a sync is given: HOME=/root as cron gave it, and the wall before the home folders."""
+    wall = sync_protect_home(job) if sync_scheduler(job) == "timer" else ""
+    return [f"Environment=HOME={ROOT_SYNC_STATE_DIR if wall == 'yes' else '/root'}"] + ([f"ProtectHome={wall}"] if wall else [])
+
+
+def root_sync_now_cmd(job: dict, argv: list[str]) -> tuple[str, list[str]]:
+    """▶ Sync now of a sync root runs: (its unit, the command). As a unit of its own, like its timer's run, so ⏹ Stop can
+    reach all of it by name. The command has to be started from this terminal's own session: sudo remembers your
+    password per terminal, so in a new session it refuses (it's only not seen where sudo never asks). systemd-run waits
+    and passes the script's output and its exit code on (3, 4, 7, 12… have a meaning)."""
+    unit = f"bm-sync-now-{re.sub(r'[^A-Za-z0-9_.-]', '-', str(job['id']))[:100]}-{secrets.token_hex(3)}.service"
+    return unit, ["sudo", "-n", "systemd-run", "--quiet", "--collect", "--wait", "--pipe", f"--unit={unit}",
+                  f"--description=backupmanager: sync {job['id']}, started by hand",
+                  *[x for p in sync_root_props(job) for x in ("-p", p)],
+                  # (systemd expands $… in a unit's arguments: $$ hands the script a plain $)
+                  argv[0], *[a.replace("$", "$$") for a in argv[1:]]]
+
+
 def sync_timer_units(job: dict, script: Path | str, oncal: str) -> tuple[str, str]:
     """The service (runs the script once, like cron did) and its timer. Persistent=true: a run missed while the
     computer was off happens soon after it starts again (cron skipped it). A run still going when the next is due
@@ -3569,11 +3588,9 @@ Type=oneshot
 ExecStart="{systemd_quote(script)}" --cron
 StandardOutput=null
 StandardError=null
-{(('Environment=HOME=/root' + chr(10)) if sync_protect_home(job) != "yes" else
-   (f'Environment=HOME={ROOT_SYNC_STATE_DIR}' + chr(10))) +
-  ((f'ProtectHome={sync_protect_home(job)}' + chr(10) +
-    '# (an extra wall: the home folders are hidden from this sync, or read-only where it reads yours — added by '
-    'backupmanager 2026.12.10.240)' + chr(10)) if sync_protect_home(job) else '') if root else ''}"""
+{(chr(10).join(sync_root_props({**job, 'scheduler': 'timer'})) + chr(10) +
+  ('# (an extra wall: the home folders are hidden from this sync, or read-only where it reads yours — added by '
+   'backupmanager 2026.12.10.240)' + chr(10) if sync_protect_home(job) else '')) if root else ''}"""
     timer = f"""[Unit]
 Description=backupmanager schedule for sync {job['id']}
 
@@ -3670,6 +3687,12 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
         run_systemctl_user("daemon-reload")
         run_systemctl_user("reset-failed", unit)
         notes.append(f"removed {unit}")
+    if job.get("trigger") == "cron-root":     # (a timer of yours left by an undo or a restore from before: both would run it)
+        notes += remove_sync_timer({**job, "trigger": "cron-user"})
+    elif keep_trigger != "cron-root" and (left := sync_timer_paths({**job, "trigger": "cron-root"})[1]).exists():
+        # (the other way round, root's: only said — what's known here is that this job isn't root's)
+        notes.append(f"⚠️ root still has a timer for this sync from an earlier setting ({left.name}), so root runs it too. Take it "
+                     f"away: sudo systemctl disable --now {left.name} && sudo rm {left} {left.with_suffix('.service')}")
     if keep_trigger != "cron-user" and shutil.which("crontab") and cron_entry_present(job["id"]):
         ok, msg = crontab_set_entry(job["id"], None)
         notes.append("removed user cron entry" if ok else f"couldn't edit your crontab: {msg}")
@@ -3817,13 +3840,15 @@ def _bash_unq(s: str) -> str:
 
 def sync_put_back(state: dict, job: dict, prev: dict) -> str:
     """A change to a sync that didn't go through: its settings as they were, and its files and trigger set up from them again. "" when
-    that worked — else what to tell."""
-    torn = job.get("id", "") in SYNC_TORN_DOWN      # (refused before that: it runs on as it did, whatever comes now)
-    tried = json.loads(json.dumps(job))      # (what may be installed now: its trigger is taken away)
+    that worked — else what to tell. What the change had already put in place is told to apply_sync_job as the setup to take down: it
+    only looks at the trigger it's given, so left out, the new one (root's too) went on running next to the old one, on no page."""
+    torn = job.get("id", "") in SYNC_TORN_DOWN      # (refused before that: the old one is still there and runs on, whatever comes now)
+    installed = json.loads(json.dumps(job if torn else prev))
+    prev = json.loads(json.dumps(prev))
     job.clear()
     job.update(prev)
     try:
-        ok, msg = apply_sync_job(state, job, tried)
+        ok, msg = apply_sync_job(state, job, installed)
     except Exception as e:  # noqa: BLE001 — (whoever puts a sync back has to hear it)
         ok, msg = False, str(e)
     return "" if ok or not torn else (f"⚠️ '{sync_name(job)}' couldn't be put back as it was ({msg}), so it may not run now. Open it with ✏️ Edit "

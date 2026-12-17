@@ -803,6 +803,8 @@
         if u.get("manual"):      # (a sync ▶ started here: its whole process group, as systemd stops a timer's run)
             m = getattr(self, "_manual_syncs", {}).get(u["sync_id"])
             if m and m["proc"].returncode is None:
+                if m.get("root") and not self._prime_sudo():     # (asked for like a timer's run: a long sync outlives sudo's 15 minutes)
+                    return
                 self._stopped_units = getattr(self, "_stopped_units", set()) | {f"manual:{u['sync_id']}"}
                 self.set_status(f"⏹ Stopping {u['label']}…")
                 self._stop_manual_sync(m)
@@ -822,10 +824,10 @@
     @work(group="stop-sync")
     async def _stop_manual_sync(self, m: dict) -> None:
         """SIGINT to the run's process group (rclone finishes the file it's on and stops, the script writes its
-        status), SIGTERM after 20 s if anything is still there. A root run: through sudo (its processes are root's).
+        status), SIGTERM after 20 s if anything is still there. A root run is a unit: systemctl signals all of it.
         Also when the script itself has ended: a step it ran in the background ignores SIGINT (bash does that to "&"
         jobs) and would go on to the real sync — whatever is left in its group gets SIGTERM at once."""
-        pgid = m["proc"].pid          # (its own session: the group id is the script's — or sudo's — pid)
+        pgid = m["proc"].pid          # (its own session: the group id is the script's pid)
 
         async def send(sig) -> bool:
             if m.get("root"):
@@ -833,8 +835,12 @@
                     self.set_status("❌ A sync run as root can only be stopped with your sudo password — open the "
                                     "Syncs page's ⚡ Active Running Sync Jobs, or stop it in a terminal.")
                     return False
-                await asyncio.to_thread(_run_quiet, ["sudo", "-n", "kill", f"-{sig.name[3:]}", "--", f"-{pgid}"],
-                                        timeout=15)
+                for _ in range(10):      # (pressed right after ▶: the unit may not be there yet)
+                    rc, _out = await asyncio.to_thread(
+                        _run_quiet, ["sudo", "-n", "systemctl", "kill", f"--signal={sig.name}", m["unit"]], timeout=15)
+                    if rc == 0 or m["proc"].returncode is not None:
+                        break
+                    await asyncio.sleep(0.5)
             else:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(pgid, sig)

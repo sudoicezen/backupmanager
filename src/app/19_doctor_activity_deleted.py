@@ -430,6 +430,45 @@
         if self._ns_offer("firewall"):
             self.call_after_refresh(lambda: self._fw_restore(pick=path))
 
+    def _undo_sync_change(self, link: dict) -> tuple[bool, list[str]]:
+        """↩ Undo for a sync that was edited or removed: (done, what to say). The version that's installed now goes to
+        apply_sync_job with it, so root's timer (or yours) of the version taken back doesn't go on running."""
+        ident, syncs = link.get("id", ""), self.state.setdefault("syncs", [])
+        find = lambda lst: next((j for j in lst if isinstance(j, dict) and _act_ident(_act_clean(j)) == ident), None)  # noqa: E731
+        trial = {"syncs": list(syncs)}
+        ok, msg = activity_undo_entry(trial, link)
+        job, live = find(trial["syncs"]), find(syncs)
+        if not ok or job is None:
+            return False, ["It wasn't there before that change. Remove it on its own page." if ok else msg]
+        if "cron-root" in (job.get("trigger"), (live or {}).get("trigger")) and not self._prime_sudo():
+            return False, ["It's run by root (before or after that change), so this needs sudo, and it wasn't given. Nothing was changed."]
+        if live is None:      # (it was removed: nothing of it is installed)
+            job.pop("script_path", None)      # (as ♻ Deleted does: a two-way sync starts afresh, or files deleted meanwhile were deleted on the other side)
+            syncs.append(job)
+            try:
+                ok2, m2 = apply_sync_job(self.state, job)
+            except Exception as e:  # noqa: BLE001
+                ok2, m2 = False, f"its files couldn't be written: {e}"
+        else:
+            was = json.loads(json.dumps(live))
+            live.clear()
+            live.update(job)
+            job = live
+            try:
+                ok2, m2 = apply_sync_job(self.state, job, was)
+            except Exception as e:  # noqa: BLE001 — (a full disk, a setting from an old copy: never left half changed)
+                ok2, m2 = False, f"its files couldn't be written: {e}"
+            if not ok2:
+                try:
+                    bad = sync_put_back(self.state, job, was)
+                except Exception as e:  # noqa: BLE001
+                    bad = f"⚠️ Its script and schedule couldn't be written again: {e}\nOpen it and press Save."
+                save_state(self.state)
+                return False, [f"It stays the way it is now, because the version from before couldn't be set up: {m2}"] + ([bad] if bad else [])
+        okh, mh = install_pre_hook("sync", job) if ok2 else (True, "")
+        return True, [msg, f"Its script and trigger were rewritten: {m2}" if ok2 else f"⚠️ {m2}"] + (
+            [] if okh else [f"⚠️ Its steps weren't written: {mh}"])
+
     def _act_undo(self, a: dict, link: dict) -> None:
         key, ident = link.get("key", ""), link.get("id", "")
         name = f"'{ident}'" if ident else f"the '{key.replace('_', ' ')}' setting"
@@ -443,7 +482,14 @@
 
         def go() -> None:
             gone = now() if added else None
-            if gone is None:
+            sync = gone is None and key == "syncs" and bool(ident)
+            if sync:
+                try:
+                    ok, notes = self._undo_sync_change(link)
+                except Exception as e:  # noqa: BLE001
+                    ok, notes = False, [f"Rewriting its files failed: {e}\nOpen the sync and press Save."]
+                msg = "\n".join(notes)
+            elif gone is None:
                 ok, msg = activity_undo_entry(self.state, link)
                 notes = [msg]
             else:      # (what it runs goes first: a declined sudo or a failure leaves everything as it was)
@@ -462,7 +508,7 @@
                 self._result("↩ Undo", False, msg)
                 return
             save_state(self.state)
-            job = now() if ident and isinstance(self.state.get(key), list) else None
+            job = now() if ident and not sync and isinstance(self.state.get(key), list) else None
             try:
                 if job is not None and key == "restic_jobs":
                     ok2, m2 = self._regenerate_job("restic", job)
@@ -470,9 +516,6 @@
                 elif job is not None and key == "backup_jobs":
                     ok2, m2 = self._regenerate_job(job.get("engine", "borg"), job)
                     notes.append("Its script and timer were rewritten." if ok2 else f"⚠️ {m2}")
-                elif job is not None and key == "syncs":
-                    ok2, m2 = apply_sync_job(self.state, job)
-                    notes.append("Its script and trigger were rewritten." if ok2 else f"⚠️ {m2}")
                 elif job is not None:
                     notes.append("Only the settings were put back — open it on its page and press Save (or "
                                  "Restart) so its service files match.")

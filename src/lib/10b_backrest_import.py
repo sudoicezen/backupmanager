@@ -439,7 +439,7 @@ def br_convert_job(job: dict, state: dict, extra_excludes: list[str] | None = No
     main = repo(dests[0])
     excl = list(dict.fromkeys(br_convert_excludes(br_convert_main(job)) + [path_as_exclude("restic", p) for p in extra_excludes or []]))
     out = {"name": name, "sources": br_convert_sources(job), "excludes": "\n".join(excl) if len(excl) != 1 or "," not in excl[0] else excl_text(excl),
-           "schedule": job.get("schedule") or "manual", "timer_enabled": bool(job.get("timer_enabled", True)),
+           "schedule": job.get("schedule") or "manual", "timer_enabled": bool(job.get("timer_enabled", True) or job.get("converting")),      # (converting: off because the last try was cut off)
            "converted_from": job.get("plan_id") or job["name"], "created": time.time(), **main,
            "extra_repos": [repo(d) for d in dests[1:]]}
     out["source"] = out["sources"][0]

@@ -516,7 +516,7 @@
     def _br_convert_work(self, job: dict, draft: dict) -> None:
         """In this order, so nothing runs twice and every step can be undone: the plan off (and not running), your
         copies of its passwords, the old snapshots tagged, the job written. Any step failing puts it all back."""
-        run: dict = {"was_on": bool(job.get("timer_enabled", True)), "written": [], "made": False, "notes": []}
+        run: dict = {"was_on": bool(job.get("timer_enabled", True) or job.get("converting")), "written": [], "made": False, "notes": []}
         try:
             why = self._br_convert_steps(job, draft, run)
         except Exception as e:  # noqa: BLE001 — (a full disk, say: the plan was left switched off, and nothing said so)
@@ -531,7 +531,10 @@
         name = job.get("plan_id") or job["name"]
         self.state["restic_jobs"] = [j for j in self.state.get("restic_jobs", []) if j is not draft]
         if run["made"]:
-            remove_restic_job_files(draft["name"])
+            try:
+                remove_restic_job_files(draft["name"])
+            except Exception:  # noqa: BLE001 — (the plan must get its timer back whatever this says)
+                debug_swallowed("_br_convert_undo")
         for f in run["written"]:
             with contextlib.suppress(OSError):
                 f.unlink()
@@ -541,7 +544,7 @@
             left = br_put_back(job)
             job["timer_enabled"] = not left
         if not left:
-            job.pop("converting", None)
+            br_runs_again(job, self.state)
         job.pop("converted_to", None)
         with contextlib.suppress(OSError):
             save_state(self.state)
@@ -557,7 +560,7 @@
             bad = br_put_back(job)
             job["timer_enabled"] = not bad
             if not bad:
-                job.pop("converting", None)
+                br_runs_again(job, self.state)
             save_state(self.state)
             self.refresh_all()
             self._result("🔄 Not converted", not bad, bad or f"The plan '{name}' is on again and runs as before.")
@@ -570,13 +573,14 @@
         name, notes, written = job.get("plan_id") or job["name"], run["notes"], run["written"]
         # 1. the plan off first — and not mid-run: restic tag needs the repository to itself
         # (written down first: cut off half-way, the plan was off, the new job not there, and nobody told)
-        job["converting"] = draft["name"]
-        save_state(self.state)
-        if run["was_on"]:
+        if run["was_on"]:      # (a plan you had switched off yourself isn't waiting for anything)
+            job["converting"] = draft["name"]
+            save_state(self.state)
+            before = job.get("timer_enabled", True)
             job["timer_enabled"] = False
             okp, msgp = install_br_job(job, None)
             if not okp:
-                job["timer_enabled"] = True
+                job["timer_enabled"] = before
                 return f"The plan's timer couldn't be switched off ({msgp})."
         rc, out = _run_quiet(["systemctl", "is-active", f"{br_unit_base(job)}.service"], timeout=15)
         if out.strip() in ("active", "activating"):
@@ -587,13 +591,16 @@
             if pw is None:
                 return f"{_no_login(d['uri'])}: its password couldn't be read (or it's empty)."
             RESTIC_SECRETS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-            pf = RESTIC_SECRETS_DIR / f"{draft['name']}--{i}.pass"
-            with contextlib.suppress(UnicodeDecodeError):
-                keep_old_password(pf, pw.decode())
-            for f, data in ((pf, pw), (RESTIC_SECRETS_DIR / f"{draft['name']}--{i}.env", env)):
+            # (never over a file that holds something else: a job split off an earlier convert of this plan may use it)
+            stem, n = f"{draft['name']}--{i}", 2
+            while any(f.exists() and f.read_bytes() != data for f, data in ((RESTIC_SECRETS_DIR / f"{stem}.pass", pw), (RESTIC_SECRETS_DIR / f"{stem}.env", env))):
+                stem, n = f"{draft['name']}--{i}-{n}", n + 1
+            pf = RESTIC_SECRETS_DIR / f"{stem}.pass"
+            for f, data in ((pf, pw), (RESTIC_SECRETS_DIR / f"{stem}.env", env)):
                 if f.suffix == ".env" and not data.strip():
                     continue
-                written.append(f)
+                if not f.exists():
+                    written.append(f)
                 fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(data)

@@ -124,6 +124,8 @@
                 more.append(install_pre_hook("backrest", new))
                 if (new.get("check") or {}).get("enabled"):      # (or a destination switched on now was never checked)
                     more.append(install_check("backrest", new, self.state)[:2])
+                if new["timer_enabled"]:
+                    br_runs_again(new, self.state)
                 job.clear()
                 job.update(new)
                 save_state(self.state)
@@ -332,6 +334,8 @@
                                  timeout=30)
             if rc == 0:   # (saved only when systemd did it — the setting never says the opposite of what runs)
                 job["timer_enabled"] = not on
+                if not on:
+                    br_runs_again(job, self.state)
                 save_state(self.state)
             self.refresh_backrest_page()
             self.set_status((f"⏸ Timer off for {job['plan_id']}." if on else f"▶ Timer on for {job['plan_id']}.")

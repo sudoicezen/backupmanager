@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -291,7 +292,8 @@ async def test_a_failed_put_back_is_said_everywhere(bm, places, monkeypatch):
         for back in (True, False):
             answers: list = []
 
-            def install(*a, **k):
+            def install(*a, **k):      # (it had begun to write when it failed)
+                bm.BR_WROTE.add("docs"), bm.SYNC_TORN_DOWN.add("s")
                 return answers.pop(0)
             monkeypatch.setattr(bm, "install_br_job", install)
             monkeypatch.setattr(bm, "apply_sync_job", install)
@@ -338,6 +340,113 @@ async def test_a_failed_put_back_is_said_everywhere(bm, places, monkeypatch):
             app._sync_pause_toggle(sync)
             check("pause", said[-1])
             assert sync == {"id": "s", "source": "/a", "dest": "/b", "trigger": "realtime"}
+
+
+async def test_refused_before_anything_changed_isnt_an_alarm(bm, places, monkeypatch):
+    """The plan's folder leads elsewhere, the sync's schedule isn't one: both run on as they did. "It may not run now" was wrong."""
+    plan = _plan(places)
+    monkeypatch.setattr(bm, "br_place_changes", lambda j: ["/a: was /b, now /c"])
+    assert not bm.install_br_job(plan, None)[0] and bm.br_put_back(plan, dict(plan)) == ""
+    assert "couldn't be put back" in bm.br_put_back(plan)      # (no earlier settings given: it's off now, and that's said)
+    sync = {"id": "s9", "source": str(places), "dest": "/b", "trigger": "cron-user", "schedule": "nonsense"}
+    st = json.loads(json.dumps(bm.DEFAULT_STATE))
+    assert not bm.apply_sync_job(st, sync)[0] and bm.sync_put_back(st, sync, dict(sync)) == ""
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(bm, "br_place_changes", full)      # (an error is an answer too: the window about it never came)
+    assert "No space left" in bm.br_put_back(plan)
+    bm.SYNC_TORN_DOWN.add("s9")
+    monkeypatch.setattr(bm, "apply_sync_job", full)
+    assert "No space left" in bm.sync_put_back(st, sync, dict(sync))
+
+
+def test_a_timer_that_stays_on_is_said(bm, places, monkeypatch):
+    """Switching the plan's timer off fails: the convert went on, and the plan and the new job both ran."""
+    run0 = bm.subprocess.run
+    monkeypatch.setattr(bm.subprocess, "run", lambda c, *a, **k: bm.subprocess.CompletedProcess(c, int("disable" in c), "", "no") if c[0] == "sudo"
+                        else run0(c, *a, **k))
+    for n in ("_sudo_install_file", "_sudo_install_bytes", "br_ensure_root_files", "install_outbox"):
+        monkeypatch.setattr(bm, n, lambda *a, **k: (True, ""))
+    assert bm.install_br_job(_plan(places, timer_enabled=True), None)[0]
+    ok, msg = bm.install_br_job(_plan(places, timer_enabled=False), None)
+    assert not ok and "couldn't be switched off" in msg
+
+
+# ----- a convert cut off half-way -----
+@pytest.mark.parametrize("fails", [False, True])
+async def test_converting_again_after_a_cut_off(bm, places, monkeypatch, fails):
+    """The last try left the plan off: the new job got a timer that's off too, or "the plan runs as before" was said of one that didn't."""
+    plan = _plan(places, timer_enabled=False, converting="docs")
+    states = []
+    monkeypatch.setattr(bm, "install_br_job", lambda j, pw: (states.append(j["timer_enabled"]), (True, ""))[1])
+    monkeypatch.setattr(bm, "br_convert_secret_bytes", lambda d: (b"pw-123\n", b""))
+    run0 = bm.subprocess.run
+    monkeypatch.setattr(bm.subprocess, "run", lambda c, *a, **k: bm.subprocess.CompletedProcess(c, int(fails), "", "") if c[:2] == ["restic", "tag"]
+                        else run0(c, *a, **k))
+    # (the password of another job, split off an earlier convert: never written over, never removed)
+    (places / "RESTIC_SECRETS_DIR" / "docs--0.pass").write_text("another one\n")
+    app = bm.BackupManagerApp()
+    async with app.run_test() as pilot:
+        app._result = app._show_text = lambda *a: None
+        app._job_markers = lambda *a: None
+        app.state["backrest_jobs"], app.state["restic_jobs"] = [plan], []
+        await asyncio.to_thread(app._br_convert_work, plan, bm.br_convert_job(plan, app.state))
+        await pilot.pause()
+        jobs = list(app.state["restic_jobs"])
+    assert (places / "RESTIC_SECRETS_DIR" / "docs--0.pass").read_text() == "another one\n"
+    assert "converting" not in plan
+    if fails:
+        assert states == [False, True] and plan["timer_enabled"] is True and not jobs
+        assert [f.name for f in (places / "RESTIC_SECRETS_DIR").iterdir()] == ["docs--0.pass"]
+    else:
+        assert plan["timer_enabled"] is False and jobs[0]["timer_enabled"] is True
+        assert Path(jobs[0]["password_file"]).read_text() == "pw-123\n"
+
+
+async def test_a_plan_you_switched_off_isnt_cut_off(bm, places, monkeypatch):
+    """Off before the convert: cut off half-way, nothing is missing, and "nothing backs these folders up" was said for ever."""
+    plan = _plan(places, timer_enabled=False)
+    seen = []
+    monkeypatch.setattr(bm, "install_br_job", lambda j, pw: (True, ""))
+    monkeypatch.setattr(bm, "br_convert_secret_bytes", lambda d: (seen.append(dict(plan)), (None, b""))[1])
+    app = bm.BackupManagerApp()
+    async with app.run_test() as pilot:
+        app._result = lambda *a: None
+        app.state["backrest_jobs"] = [plan]
+        await asyncio.to_thread(app._br_convert_work, plan, bm.br_convert_job(plan, app.state))
+        await pilot.pause()
+    assert seen and "converting" not in seen[0] and plan["timer_enabled"] is False
+
+
+async def test_switching_the_plan_on_ends_the_cut_off_convert(bm, places, monkeypatch):
+    """Cut off between the new job's timer and the settings: that timer ran on beside the plan. And the note stayed: switched off on
+    purpose a year later, the plan was "cut off half-way" again."""
+    tmp = places
+    plan = _plan(tmp, timer_enabled=False, converting="docs")
+    st = json.loads(json.dumps(bm.DEFAULT_STATE))
+    assert bm.write_whole_job("restic", {**bm.br_convert_job(plan, st), "password_file": str(tmp / "p"), "limits": LIMITS}, st)[0]
+    assert any(f.endswith(".timer") for f in _files(tmp))
+    off = []
+    monkeypatch.setattr(bm, "run_systemctl_user", lambda *a, **k: (off.append(a), (True, ""))[1])
+    monkeypatch.setattr(bm, "run_systemctl_system_active", lambda u: False)
+    monkeypatch.setattr(bm, "_run_quiet", lambda c, *a, **k: (0, ""))
+    app = bm.BackupManagerApp()
+    async with app.run_test() as pilot:
+        await pilot.pause(0.2)
+        app._prime_sudo = lambda: True
+        app.refresh_backrest_page = lambda *a: None
+        app.state["backrest_jobs"], app.state["restic_jobs"] = [plan], []
+        assert app._handle_backrest_button("btn-br-timer", plan)
+        assert plan["timer_enabled"] is True and "converting" not in plan
+        assert _files(tmp) == [] and ("disable", "--now", "restic-backup-docs.timer") in off
+    # (the job is in the list: it's yours, and stays)
+    job = {"name": "docs", "repo": "/r", "password_file": "/p", "source": "/x", "sources": ["/x"], "schedule": "daily"}
+    st["restic_jobs"] = [job]
+    assert bm.write_whole_job("restic", job, st)[0]
+    again = {**plan, "converting": "docs"}
+    bm.br_runs_again(again, st)
+    assert "converting" not in again and any(f.endswith(".timer") for f in _files(tmp))
 
 
 # ----- root's steps, tested from the edit form -----
@@ -439,6 +548,17 @@ def test_the_exclude_advisor_names_folders_as_the_job_has_them(tmp_path, kind):
     want = {f"alex/{x}" if kind == "tar" else str(src / x) for x in (".cache", "repo")}
     assert want <= got or (f"{src}/repo" in got and kind != "tar" and any(".cache" in x and str(real) not in x for x in got)), got
     assert not [x for x in got if str(real) in x]
+
+
+def test_the_exclude_advisor_follows_a_link_to_another_disk(tmp_path):
+    other = Path("/dev/shm")
+    if not os.access(other, os.W_OK) or other.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("no second file system here")
+    with tempfile.TemporaryDirectory(dir=other) as d:
+        (Path(d) / "node_modules").mkdir()
+        (Path(d) / "node_modules" / "big").write_bytes(os.urandom(3_000_000))
+        (tmp_path / "docs").symlink_to(d)
+        assert BM.exclude_advice("restic", {"name": "j", "repo": "/r", "sources": [str(tmp_path / "docs")]}, {}, 20)["items"]
 
 
 def test_one_exclude_with_a_comma_stays_one(places):

@@ -315,6 +315,7 @@
                 if ok and verb == "enable" and unit.endswith(".timer") and isinstance(job, dict):
                     job["timer_enabled"] = True       # remembered: saving the job keeps it on
                     job.pop("timer_disabled", None)
+                    br_runs_again(job, self.state)
                     save_state(self.state)
         except Exception as e:  # noqa: BLE001
             ok, msg = False, str(e)

@@ -1193,6 +1193,8 @@
             okl, msgl = install_limits("backrest", keep) if unlock_on else (True, "")
             br_unschedule(other)
             self.state["backrest_jobs"].remove(other)
+            if keep["timer_enabled"]:
+                br_runs_again(keep, self.state)
             return True, "" if okl else f"⚠️ its limits weren't written: {msgl}"
         pool = self._jobs_of(kind)
         before = json.loads(json.dumps(keep))

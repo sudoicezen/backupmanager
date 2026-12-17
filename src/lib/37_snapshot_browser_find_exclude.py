@@ -638,7 +638,7 @@ def exclude_advice(kind: str, job: dict, state: dict, budget: float = 60.0, canc
         if not os.path.isdir(src):
             continue
         try:
-            dev = os.lstat(src).st_dev
+            dev = os.stat(src).st_dev      # (a link to another disk: where it leads)
         except OSError:
             continue
         for root, dirs, files in os.walk(src, onerror=lambda e: None):

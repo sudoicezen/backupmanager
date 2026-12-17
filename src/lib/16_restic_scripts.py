@@ -365,7 +365,7 @@ def restic_repo_not_yours(repo: str) -> str:
     bad = (out.splitlines() or [""])[0]
     if not bad.startswith("/"):
         return ""
-    return (f"you can {'read it but not write to it' if os.access(bad, os.R_OK) else 'not read all of it'} ({bad} belongs to root?). Make it all "
+    return (f"you {'can read it but not write to it' if os.access(bad, os.R_OK) else "can't read all of it"} ({bad} belongs to root?). Make it all "
             f"yours, right before you try again: sudo chown -R \"$USER\": {shlex.quote(top)}")
 
 

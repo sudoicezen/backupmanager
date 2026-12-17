@@ -375,10 +375,20 @@
             elif a == "test":
                 if kind == "backrest" and not self._prime_sudo():
                     return
+                if draft_cb and kind == "backrest":      # (root runs them: the same questions as when they're saved)
+                    bad = root_steps_problem(steps)
+                    if bad:
+                        self._result("🗄️ Testing pre-backup steps", False, f"Not tested: {bad}.")
+                        return
+                    new = root_commands_new(kind, job)
+                    if new:
+                        self._root_commands_ask([(kind, job, new)], lambda: go("test"),
+                                                lambda: self._presteps_dialog(kind, job, draft_cb))
+                        return
                 if draft_cb:   # not saved yet: test a temporary copy
                     cli = ("docker" if shutil.which("docker") else "podman") if kind == "backrest" else \
                         (container_cli_plain() or "docker")
-                    text = pre_hook_script(steps, cli)
+                    text = pre_hook_script(steps, cli, kind == "backrest")
                     fd, tmp = tempfile.mkstemp(prefix="bm-presteps-", suffix=".sh")
                     with os.fdopen(fd, "w") as fh:
                         fh.write(text)
@@ -796,16 +806,17 @@
             if ok:
                 iok, imsg = install_br_job(job, None)
                 ok, msg = (ok and iok), (msg if iok else imsg)
+                if not iok:      # (its settings named your config, while root went on with the other)
+                    msg = f"{imsg}. {br_put_back(job, prev) or 'It still uses the config it had.'}"
             if ok:   # prove it works before keeping it
                 tok, tmsg = br_test_repo(job)
                 if tok:
                     msg += f"\n    🧪 test: {tmsg}"
                 else:
-                    job.clear()
-                    job.update(prev)
-                    install_br_job(job, None)
-                    ok, msg = False, (f"the test failed, so it was switched back to Backrest's rclone config "
-                                      f"(backups keep working as before).\n    🧪 {tmsg}")
+                    left = br_put_back(job, prev)
+                    ok, msg = False, ((f"the test failed. {left}" if left else
+                                       "the test failed, so it was switched back to Backrest's rclone config "
+                                       "(backups keep working as before).") + f"\n    🧪 {tmsg}")
             if (job.get("check") or {}).get("enabled"):
                 install_check("backrest", job, self.state)
             notes.append(("✅ " if ok else "❌ ") + f"{job['name']}: {msg}")

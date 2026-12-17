@@ -801,11 +801,13 @@
                         f"{d['user']}@{d['host']}", f"mkdir -p {shlex.quote(parent)}"], timeout=30)
         excl = "*.tmp,*.part,*~"
         for x in (fb.get("preset") or {}).get("excludes") or []:     # (a plugin's: e.g. a live database folder)
+            if os.path.isabs(str(x)) and os.path.lexists(str(x)):      # (a real folder, not a pattern)
+                x = path_as_exclude(engine, str(x), next((s for s in fb["sources"] if str(x).startswith(s.rstrip("/") + "/")), ""))
             excl += "," + str(x).replace(",", "?")
         if fb.get("home_all"):
             excl += ",.cache,.local/share/Trash,node_modules,.var/app/*/cache,Downloads/*.iso"
         # (a folder that's a link, like Documents on a second disk: the folder it points to, for every tool)
-        fb["sources"], excl, _notes = resolve_link_sources(list(fb["sources"]), excl)
+        fb["sources"], excl, _notes = resolve_link_sources(list(fb["sources"]), excl, engine)
         _label, kd, kw, km = FB_KEEP[fb["when"]["keep"]]   # (plain archives: the last kd of them)
         own = fb["pw"].get("pw", "") if fb["pw"]["how"] == "own" else ""
         if engine == "restic":
@@ -830,7 +832,7 @@
             job["pre_steps"] = list(fb["preset"]["pre_steps"])
             if fb["preset"].get("pre_strict"):      # (a failed step stops the backup: e.g. no dump, no backup)
                 job["pre_strict"] = True
-            ok_h, msg_h = install_pre_hook("restic" if engine == "restic" else engine, job)
+            ok_h, msg_h = write_job_side_files(engine, job)
             save_state(self.state)
             if not ok_h:
                 self.notify(f"⚠️ The steps before each backup weren't written: {msg_h}", severity="warning", timeout=12)

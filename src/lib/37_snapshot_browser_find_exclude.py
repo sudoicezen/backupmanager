@@ -49,7 +49,7 @@ def _tool_trouble(e: Exception) -> str:
 
 def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
     """Restore points of a repository, newest first, as dicts with id/short_id/time/hostname/paths/tags/size.
-    Couldn't list them (a missing program and a time limit included): (None, why)."""
+    Couldn't list them (a missing program and a time limit included): (None, why). A list with snapshots missing: (the rest, that)."""
     try:
         return _snap_list_read(ctx)
     except (OSError, subprocess.SubprocessError, ValueError) as e:
@@ -59,7 +59,8 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
 def _snap_list_read(ctx: dict) -> tuple[list[dict] | None, str]:
     kind = ctx.get("kind", "restic")
     if kind == "restic":
-        rc, out = _run_quiet(restic_ctx_cmd(ctx, "snapshots", "--json", *ctx.get("filter", [])), timeout=600)
+        said: list[str] = []
+        rc, out = _run_quiet(restic_ctx_cmd(ctx, "snapshots", "--json", *ctx.get("filter", [])), timeout=600, warned=said)
         try:
             snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
         except ValueError:
@@ -68,7 +69,10 @@ def _snap_list_read(ctx: dict) -> tuple[list[dict] | None, str]:
             return None, out
         for sn in snaps:
             sn["size"] = (sn.get("summary") or {}).get("total_bytes_processed")
-        return sorted(snaps, key=lambda x: x.get("time", ""), reverse=True), ""
+        # (an unreadable one is left out of the list by restic, which then ends well: yours may not be the newest)
+        left = restic_not_read("\n".join(said))
+        return (sorted(snaps, key=lambda x: x.get("time", ""), reverse=True),
+                f"This list isn't complete: restic couldn't read every snapshot ({left})" if left else "")
     if kind == "borg":
         # this job's archives only (<prefix>-<date> — so job "home" never lists "home-docs"): a repository can be
         # shared by several jobs. A repository you imported keeps showing everything (its older archives were named
@@ -605,15 +609,16 @@ def exclude_pattern(kind: str, path: str, source: str, name_wide: str = "", tar_
     if kind == "kopia":
         # (the full path: the script turns it into a rule for the ONE folder that holds it — a "/build" rule went to
         # every folder of the job, and left out ~/Documents/build too)
-        return path if os.path.relpath(path, source) != "." else "/"
+        return path_as_exclude(kind, path, source) if os.path.relpath(path, source) != "." else "/"
     if kind == "tar":
-        return os.path.relpath(path, tar_base)
-    return path
+        return path_as_exclude(kind, os.path.relpath(path, tar_base))
+    return path_as_exclude(kind, path)
 
 
 def exclude_advice(kind: str, job: dict, state: dict, budget: float = 60.0, cancel=None) -> dict:
     """Scan a job's folders for things worth excluding. {'items': [...], 'overlaps': [...], 'partial': bool}."""
-    sources = [os.path.realpath(os.path.expanduser(s)) for s in
+    # (as the job has them: with /home a link to /var/home, the real paths matched nothing in the backup)
+    sources = [os.path.normpath(os.path.expanduser(s)) for s in
                (job.get("paths") or [] if kind == "backrest" else job_sources(job))]
     tar_base = os.path.dirname(sources[0]) if len(sources) == 1 else "/"
     current = excl_list(job.get("excludes") or [])
@@ -628,15 +633,17 @@ def exclude_advice(kind: str, job: dict, state: dict, budget: float = 60.0, canc
         for r in restic_repos(j2):
             rp = os.path.realpath(os.path.expanduser(r["repo"])) if r["repo"].startswith(("/", "~")) else ""
             for src in sources:
-                if rp and (rp == src or rp.startswith(src.rstrip("/") + "/")) and rp != src:
-                    items[rp] = {"path": rp, "size": 0, "done": True, "safe": True, "source": src,
+                real = os.path.realpath(src)
+                if rp and rp != real and rp.startswith(real.rstrip("/") + "/"):
+                    here = os.path.join(src, os.path.relpath(rp, real))
+                    items[here] = {"path": here, "size": 0, "done": True, "safe": True, "source": src,
                                  "why": f"holds the backups of {k2} job '{j2['name']}' — a backup of backups "
                                         "only wastes space", "name": ""}
     for src in sources:
         if not os.path.isdir(src):
             continue
         try:
-            dev = os.lstat(src).st_dev
+            dev = os.stat(src).st_dev      # (a link to another disk: where it leads)
         except OSError:
             continue
         for root, dirs, files in os.walk(src, onerror=lambda e: None):

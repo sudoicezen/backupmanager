@@ -127,6 +127,8 @@
                 more.append(install_pre_hook("backrest", new))
                 if (new.get("check") or {}).get("enabled"):      # (or a destination switched on now was never checked)
                     more.append(install_check("backrest", new, self.state)[:2])
+                if new["timer_enabled"]:
+                    br_runs_again(new, self.state)
                 job.clear()
                 job.update(new)
                 save_state(self.state)
@@ -245,10 +247,9 @@
             job.update(new)
             ok, msg = install_br_job(job, None)
             if not ok:
-                job.clear()
-                job.update(prev)
-                install_br_job(job, None)
-                self._result("🔁 Real paths", False, f"Couldn't update the plan (nothing changed): {msg}")
+                left = br_put_back(job, prev)
+                self._result("🔁 Real paths", False, f"Couldn't update the plan{'' if left else ' (nothing changed)'}: {msg}" +
+                             (f"\n\n{left}" if left else ""))
                 return
             save_state(self.state)
             self.refresh_all()
@@ -339,6 +340,8 @@
                                  timeout=30)
             if rc == 0:   # (saved only when systemd did it — the setting never says the opposite of what runs)
                 job["timer_enabled"] = not on
+                if not on:
+                    br_runs_again(job, self.state)
                 save_state(self.state)
             self.refresh_backrest_page()
             self.set_status((f"⏸ Timer off for {job['plan_id']}." if on else f"▶ Timer on for {job['plan_id']}.")

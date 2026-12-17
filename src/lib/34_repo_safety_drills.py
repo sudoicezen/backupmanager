@@ -134,6 +134,33 @@ def install_limits(kind: str, job: dict) -> tuple[bool, str]:
     return True, "Saved."
 
 
+def write_job_side_files(kind: str, job: dict) -> tuple[bool, str]:
+    """What a job's script reads beside itself: its steps before a run and its limits (a job of yours; a plan's are root's)."""
+    try:
+        ok, msg = install_pre_hook(kind, job)
+        if not ok:
+            return False, f"its steps before a backup weren't written: {msg}"
+        if job.get("limits"):
+            ok, msg = install_limits(kind, job)
+            if not ok:
+                return False, f"its limits weren't written: {msg}"
+    except OSError as e:
+        return False, f"its steps or limits couldn't be written ({e.strerror or e})"
+    return True, ""
+
+
+def write_whole_job(kind: str, job: dict, state: dict) -> tuple[bool, str]:
+    """Everything of a job: its steps and limits, then its script and timer. In this order: a script doesn't say that its steps' file is
+    missing, so a run that started in between went without the database dump. Every way to make a job out of another uses this."""
+    ok, msg = write_job_side_files(kind, job)
+    if not ok:
+        return False, msg
+    try:
+        return (generate_restic_backup_files if kind == "restic" else generate_engine_backup_files)(job, state)
+    except OSError as e:
+        return False, f"its script couldn't be written ({e.strerror or e})"
+
+
 # --- stale-lock removal before prune / check (≡ Actions → Unlock Repository → Always) ---
 def unlock_flag_path(kind: str, job: dict) -> Path:
     return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".unlock")
@@ -534,6 +561,8 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
         return 0, 0, 1
+    if err:
+        log(f"⚠️ {err}")
     snap = snaps[0]
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
     files: list[dict] = []

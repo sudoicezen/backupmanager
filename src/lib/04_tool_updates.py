@@ -49,7 +49,9 @@ def _has_timeout() -> bool:
     return _TIMEOUT_TOOL
 
 
-def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
+def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None,
+               warned: list | None = None) -> tuple[int, str]:
+    """(exit code, what it printed — with its errors when it failed). warned: gets the error lines also when it ended well."""
     run, limit = cmd, timeout
     if cmd[:2] == ["sudo", "-n"] and len(cmd) > 2 and not cmd[2].startswith("-") and "=" not in cmd[2] and _has_timeout():
         # (root's command can't be stopped from here: the time limit did nothing, and the app waited for it. Root's own "timeout" can)
@@ -58,6 +60,8 @@ def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, inp
         res = subprocess.run(run, capture_output=True, text=True, errors="replace", timeout=limit, input=input,
                              env={**os.environ, "LC_ALL": "C", **(env or {})})
         out = res.stdout + ("\n" + res.stderr if res.returncode else "")
+        if warned is not None:
+            warned += res.stderr.splitlines()
         if run is not cmd and res.returncode in (124, 137):
             out += f"\nstopped after {int(timeout)} seconds: it took too long"
         if _DEBUG_HOOK:

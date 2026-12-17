@@ -419,9 +419,8 @@
             job.pop("paused")
         ok, msg = apply_sync_job(self.state, job, old)
         if not ok:
-            job.clear()
-            job.update(old)
-            apply_sync_job(self.state, job)
+            left = sync_put_back(self.state, job, old)
+            msg += f"\n\n{left}" if left else ""
         save_state(self.state)
         if ok:
             log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "

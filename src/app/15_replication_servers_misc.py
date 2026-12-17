@@ -736,7 +736,7 @@
             made = []
             for i in sorted(idxs, reverse=True):      # from the back, so the numbers stay right
                 new = split_restic_dest(job, i, self.state)
-                ok, msg = generate_restic_backup_files(new, self.state)
+                ok, msg = write_whole_job("restic", new, self.state)      # (its limits too: they were shown and didn't apply)
                 made.append(("✅ " if ok or "timer" in msg else "⚠️ ") + f"'{new['name']}' → {new['repo']}" +
                             ("" if ok else f" ({msg[:120]})"))
             ok, msg = generate_restic_backup_files(job, self.state)

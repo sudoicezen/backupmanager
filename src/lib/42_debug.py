@@ -1311,6 +1311,9 @@ def doctor_checks(state: dict) -> list[dict]:
                 unchecked.append((kind, job))
                 continue
             if "pre-backup" in x["what"] and not x["exists"]:
+                if job.get("pre_steps"):     # (a run says nothing: it just goes without them)
+                    add("❌", kind, job, f"its {len(job['pre_steps'])} step(s) before each run (a database dump, pausing an app…) don't run: "
+                        f"{x['path']} is missing", "Write the job's files again", "regen")
                 continue
             if not x["exists"] and x["secret"] and str(x["path"]).endswith((".pass", "password")):
                 add("❌", kind, job, f"its password file {x['path']} is missing: the job can't open its repository",
@@ -1405,6 +1408,11 @@ def doctor_checks(state: dict) -> list[dict]:
                 "while the last one is still going", "Move it to a systemd timer (catches up after a power cut; "
                 "same schedule" + ("; as you, it then runs only while you're logged in unless lingering is on)"
                                    if job.get("trigger") == "cron-user" else ")"), "totimer")
+    for kind, job in all_jobs(state):      # (kept in the settings, but not where the job reads them: a job split off or converted by an older version)
+        lim = job.get("limits") or {}
+        if kind in ("restic", "borg", "kopia", "tar") and any(lim.get(k) for k in ("up_kib", "down_kib", "window", "battery", "metered", "auto_unlock")) \
+                and not limits_path(kind, job).exists():
+            add("⚠️", kind, job, f"its limits don't apply: {limits_path(kind, job)} is missing", "Write the job's files again", "regen")
     for c in merge_candidates(state):
         add("🔀", c["kind"], c["a"], f"backs up the same folders as '{c['b']['name']}' (to a different place)"
             + (f" — the same database is dumped {c['double_dumps'] + 1}× per round" if c["double_dumps"] else ""),
@@ -1425,7 +1433,7 @@ def doctor_checks(state: dict) -> list[dict]:
                     f"the NEW password is only in {f}", "If that job's backups say \"wrong password\", put this password in its password "
                     "file (⚙️ Edit). If they work, delete this file", "")
     for j in state.get("backrest_jobs", []):
-        if j.get("converting") and not j.get("converted_to"):
+        if j.get("converting") and j.get("timer_enabled") is False:
             add("❌", "backrest", j, "its conversion to a normal job was cut off half-way: the plan is switched off, so nothing backs "
                 "these folders up", "Backrest page › Enter on it › ⏯ switch its timer back on, then convert it again", "")
     try:

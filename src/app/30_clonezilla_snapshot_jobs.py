@@ -747,7 +747,7 @@
     def _save_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
         v["excludes"] = excl_text(str(v.get("excludes", "")).splitlines())     # (one per line, as typed)
-        srcs, v["excludes"], link_notes = resolve_link_sources(list(v.get("source") or []), v.get("excludes", ""))
+        srcs, v["excludes"], link_notes = resolve_link_sources(list(v.get("source") or []), v.get("excludes", ""), engine)
         v["source"] = srcs
         for n in link_notes:
             self.notify("🔗 " + n, timeout=12)

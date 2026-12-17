@@ -1128,7 +1128,8 @@
             def do() -> None:
                 ok, msg = self._merge_apply(kind, keep, other, schedule, excl, mode)
                 if not ok:
-                    self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged job: {msg}")
+                    self._result("🔀 Merge", False, ("Not merged" if "couldn't be put back" in msg else "Nothing changed") +
+                                 f" — couldn't write the merged job: {msg}")
                     return
                 save_state(self.state)
                 self.refresh_all()
@@ -1187,23 +1188,21 @@
                 ok, msg = install_pre_hook("backrest", keep)
                 msg = "" if ok else msg
             if not ok:
-                keep.clear()
-                keep.update(before)
-                install_br_job(keep, None)
-                install_pre_hook("backrest", keep)
-                return False, msg
-            if unlock_on:
-                install_limits("backrest", keep)
+                left = br_put_back(keep, before, steps=True)
+                return False, msg + (f"\n{left}" if left else "")
+            okl, msgl = install_limits("backrest", keep) if unlock_on else (True, "")
             br_unschedule(other)
             self.state["backrest_jobs"].remove(other)
-            return True, ""
+            if keep["timer_enabled"]:
+                br_runs_again(keep, self.state)
+            return True, "" if okl else f"⚠️ its limits weren't written: {msgl}"
         pool = self._jobs_of(kind)
         before = json.loads(json.dumps(keep))
         if kind == "restic" and mode == "copy" and env_login_clash(keep, other):
             mode = "backup"    # (both need a login of the same kind: a copy could never run — its own backup instead)
         merge_jobs(keep, other, schedule, excl, mode, kind)
         keep["timer_enabled"] = bool(before.get("timer_enabled", True) or other.get("timer_enabled", True))
-        ok, msg = self._regenerate_job(kind, keep)
+        ok, msg = write_whole_job(kind, keep, self.state)      # (with the steps and limits that came with the job folded in)
         timer_only = not ok and "but timer enable failed" in msg   # the script is written; only systemd said no
         if timer_only:
             ok, msg = True, ("⚠️ its timer couldn't be switched on (" + msg.split("failed:", 1)[-1].strip()[:120] +
@@ -1212,12 +1211,13 @@
         if not ok:
             keep.clear()
             keep.update(before)
-            self._regenerate_job(kind, keep)
-            return False, msg
-        if keep.get("pre_steps"):
-            install_pre_hook(kind, keep)
-        if (keep.get("limits") or {}).get("auto_unlock") and not (before.get("limits") or {}).get("auto_unlock"):
-            install_limits(kind, keep)   # 'always unlock' came with the job folded in: flag file + restic() wrapper
+            if not keep.get("limits"):
+                for f in (limits_path(kind, keep), unlock_flag_path(kind, keep)):
+                    with contextlib.suppress(OSError):
+                        f.unlink()
+            okb, msgb = write_whole_job(kind, keep, self.state)
+            return False, msg + ("" if okb or "but timer enable failed" in msgb else
+                                 f"\n⚠️ '{keep['name']}' couldn't be put back as it was either ({msgb}): open it with ✏️ Edit and save it.")
         pool.remove(other)
         if kind == "restic":
             with contextlib.suppress(OSError):
@@ -1298,19 +1298,16 @@
                             if ok:
                                 taken, gone = take_down_sync_job(self.state, o)
                                 if not taken:   # (root still runs it: the merge is undone — two jobs on the same
-                                    keep.clear()   # place would sync it twice)
-                                    keep.update(old)
-                                    apply_sync_job(self.state, keep)
+                                    left = sync_put_back(self.state, keep, old)   # place would sync it twice)
                                     ok, msg = False, ("root's schedule for it couldn't be taken down, so nothing was "
-                                                      "merged: " + "; ".join(gone))
+                                                      "merged: " + "; ".join([*gone, *([left] if left else [])]))
                                 else:
                                     okh, mh = install_pre_hook("sync", keep)
                                     if not okh:
                                         msg = f"its steps weren't written: {mh}"
                             else:
-                                keep.clear()
-                                keep.update(old)
-                                apply_sync_job(self.state, keep)
+                                left = sync_put_back(self.state, keep, old)
+                                msg += f" {left}" if left else ""
                             res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
                                        + ("" if ok and "steps weren't" not in msg else f": {msg}"))
                             continue
@@ -1321,7 +1318,8 @@
                         ok, msg = self._merge_apply(g["kind"], keep, o, sched, excl, mode)
                         res.append(("✅" if ok else "❌") + f" {g['kind']} '{o['name']}' → '{keep['name']}'"
                                    + ((f"\n     {msg}" if msg else "") if ok else
-                                      f": nothing changed — couldn't write the merged job's files: {msg}"))
+                                      (": not merged" if "couldn't be put back" in msg else ": nothing changed") +
+                                      f" — couldn't write the merged job's files: {msg}"))
                     save_state(self.state)
                 log_activity("Merge", f"Merged {sum(r.startswith('✅') for r in res)} job(s) into their twins",
                              "\n".join(res))
@@ -1369,18 +1367,15 @@
                 merge_syncs(keep, other, when)
                 ok, msg = apply_sync_job(self.state, keep, old)
                 if not ok:
-                    keep.clear()
-                    keep.update(old)
-                    apply_sync_job(self.state, keep)
-                    self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged sync: {msg}")
+                    left = sync_put_back(self.state, keep, old)
+                    self._result("🔀 Merge", False, f"{'Not merged' if left else 'Nothing changed'} — couldn't write the merged sync: {msg}" +
+                                 (f"\n\n{left}" if left else ""))
                     return
                 taken, gone = take_down_sync_job(self.state, other)
                 if not taken:   # (root still runs the old one: undone — both would sync the place)
-                    keep.clear()
-                    keep.update(old)
-                    apply_sync_job(self.state, keep)
-                    self._result("🔀 Merge", False, f"Nothing changed — root's schedule for '{sync_name(other)}' "
-                                 "couldn't be taken down:\n" + "\n".join(gone))
+                    left = sync_put_back(self.state, keep, old)
+                    self._result("🔀 Merge", False, f"{'Not merged' if left else 'Nothing changed'} — root's schedule for '{sync_name(other)}' "
+                                 "couldn't be taken down:\n" + "\n".join(gone) + (f"\n\n{left}" if left else ""))
                     return
                 okh, mh = install_pre_hook("sync", keep)
                 save_state(self.state)

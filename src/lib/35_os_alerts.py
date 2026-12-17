@@ -591,7 +591,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     link_notes = []
     for j in state.get("restic_jobs", []) + state.get("backup_jobs", []):
         srcs = j.get("sources") or ([j["source"]] if j.get("source") else [])
-        new, excl, ln = resolve_link_sources(srcs, j.get("excludes", ""))
+        new, excl, ln = resolve_link_sources(srcs, j.get("excludes", ""), j.get("engine") or "restic")
         if ln:
             j["sources"], j["source"], j["excludes"] = new, new[0], excl
             link_notes += [f"🔗 {j.get('name')}: {x}" for x in ln]

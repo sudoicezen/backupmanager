@@ -1082,6 +1082,7 @@ def br_place_changes(job: dict) -> list[str]:
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     """Root files: secrets (0600), script, service, timer — and the drill script, which has the plan's destinations
     written into it. Needs cached sudo."""
+    BR_WROTE.discard(job["name"])
     changed = br_place_changes(job)
     if changed and not job.pop("_places_ok", False):
         # (root would back up whatever is there now: never recorded without you looking first)
@@ -1226,6 +1227,38 @@ def br_plan_problem(job: dict) -> str | None:
     return f"Backrest plan {job.get('name')!r} not written: {bad}." if bad else None
 
 
+def br_put_back(job: dict, prev: dict | None = None, steps: bool = False) -> str:
+    """A change to a plan that didn't go through: its settings as they were, and root's files written from them again (steps: its steps
+    too). "" when that worked — else what to tell: "nothing was changed" was said while the plan didn't run any more."""
+    if prev is not None:
+        job.clear()
+        job.update(prev)
+    wrote = prev is None or job["name"] in BR_WROTE      # (refused before anything was written: the plan runs on as it did, whatever comes now)
+    try:
+        ok, msg = install_br_job(job, None)
+        if ok and steps:
+            ok, msg = install_pre_hook("backrest", job)
+    except Exception as e:  # noqa: BLE001 — (a full disk, say: whoever puts a plan back has to hear it)
+        ok, msg = False, str(e)
+    return "" if ok or not wrote else (f"⚠️ '{job.get('plan_id') or job.get('name')}' couldn't be put back as it was ({msg}), so it may not run now. "
+                          "Open it with ✏️ Edit and save it.")
+
+
+def br_runs_again(job: dict, state: dict) -> None:
+    """The plan's timer is on again: a convert of it that was cut off is over. What it had written of the new job goes, its timer may be on
+    while the job isn't in the list (both backed up), and so does the note (switched off on purpose later, the Doctor said "cut off" again)."""
+    name = job.pop("converting", None)
+    if not name or name in {str(j.get("name")) for j in state.get("restic_jobs", []) + [x.get("job") or {} for x in state.get("set_aside") or []]}:
+        return
+    try:
+        remove_restic_job_files(name)      # (its password copies stay: what else may use them can't be told from here)
+    except Exception:  # noqa: BLE001
+        debug_swallowed("br_runs_again")
+
+
+BR_WROTE: set[str] = set()      # plans whose last install wrote something of root's (it may have failed after that)
+
+
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     bad = br_plan_problem(job)
     return (False, bad) if bad else __install_br_job(job, password)
@@ -1240,12 +1273,14 @@ def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     ok, err = br_ensure_root_files(job, refresh=True)
     if not ok:
         return False, err
+    BR_WROTE.add(job["name"])      # (from here on something of root's has changed: a failure is put back)
     for d in job.get("merged_plans") or []:
         br_remove_side_units(d)
     if password is not None:
         ok, err = _sudo_install_bytes(password.encode(), Path(str(secret) + ".pass"), 0o600)
         if not ok:
             return False, f"Couldn't store the password: {err}"
+        BR_WROTE.add(job["name"])
     env_text = "".join(f"{k}={shlex.quote(v)}\n" for k, v in job.get("env", {}).items()
                        if not BR_ENV_SKIP_RE.match(str(k)))
     ok, err = _sudo_install_bytes(env_text.encode(), Path(str(secret) + ".env"), 0o600)
@@ -1292,7 +1327,9 @@ WantedBy=timers.target
             return False, f"Installed, but the timer didn't start: {(res.stderr or res.stdout).strip()}"
         return True, f"Installed {base} (schedule {timer})."
     if timer:   # timer switched off on purpose: make sure it really is
-        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        res = subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True, text=True)
+        if res.returncode != 0:      # (a convert went on, and the plan and the new job both ran)
+            return False, f"Installed, but its timer couldn't be switched off: {(res.stderr or res.stdout or '').strip()}"
     return True, f"Installed {base}" + (" (manual runs only)." if not timer else " (timer off).")
 
 

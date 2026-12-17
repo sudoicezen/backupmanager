@@ -3815,6 +3815,21 @@ def _bash_unq(s: str) -> str:
     return s.replace('\\"', '"').replace("\\$", "$").replace("\\`", "`").replace("\\\\", "\\")
 
 
+def sync_put_back(state: dict, job: dict, prev: dict) -> str:
+    """A change to a sync that didn't go through: its settings as they were, and its files and trigger set up from them again. "" when
+    that worked — else what to tell."""
+    torn = job.get("id", "") in SYNC_TORN_DOWN      # (refused before that: it runs on as it did, whatever comes now)
+    tried = json.loads(json.dumps(job))      # (what may be installed now: its trigger is taken away)
+    job.clear()
+    job.update(prev)
+    try:
+        ok, msg = apply_sync_job(state, job, tried)
+    except Exception as e:  # noqa: BLE001 — (whoever puts a sync back has to hear it)
+        ok, msg = False, str(e)
+    return "" if ok or not torn else (f"⚠️ '{sync_name(job)}' couldn't be put back as it was ({msg}), so it may not run now. Open it with ✏️ Edit "
+                          "and save it.")
+
+
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
     if job.get("trigger") == "cron-root":

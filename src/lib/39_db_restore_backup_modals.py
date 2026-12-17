@@ -491,7 +491,8 @@ class SnapshotBrowserModal(ModalScreen[None]):
         if not self.snaps:
             self.status("This repository has no snapshots yet.")
             return
-        self.status(f"{len(self.snaps)} snapshot(s). Open one to see its files.")
+        self.status(f"⚠️ {len(self.snaps)} snapshot(s). {escape_markup(err)}" if err else
+                    f"{len(self.snaps)} snapshot(s). Open one to see its files.")
         self.open_snapshot(self.snaps[0])
 
     def open_snapshot(self, sn: dict) -> None:

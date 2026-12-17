@@ -534,7 +534,9 @@ def _repair_with(app, im):
         srcs = list(pre["sources"]) + srcs
         j["sources"], j["source"] = srcs, srcs[0]
         old = BM.excl_list(j.get("excludes", ""))
-        j["excludes"] = BM.excl_text(old + [x for x in pre["excludes"] if x not in old])
+        skip = [BM.path_as_exclude("restic" if restic else j.get("engine", "restic"), x, next(
+            (s for s in srcs if x.startswith(s.rstrip("/") + "/")), "")) for x in pre["excludes"]]
+        j["excludes"] = BM.excl_text(old + [x for x in skip if x not in old])
         j["pre_steps"] = [st for st in j.get("pre_steps") or [] if not mine(st)] + list(pre["pre_steps"])
         j["pre_strict"] = True
         ok, msg = (BM.generate_restic_backup_files(j, app.state) if restic else

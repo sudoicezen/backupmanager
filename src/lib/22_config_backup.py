@@ -1778,7 +1778,8 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
     """A file in your settings folder that holds a password, key, webhook or token — filed under 🔒 passwords in
     config backups (so leaving passwords out really leaves them out), wherever it sits (the trash of deleted jobs too),
     and any copy of one."""
-    ext = (".pass", ".env", ".key", ".cred", ".psk", ".url")
+    ext = (".pass", ".env", ".key", ".cred", ".psk", ".url",
+           ".kopia-password")   # (Kopia writes the repository's password next to its connection file)
     base = secret_base_name(fn)
     return any(p in CFGBAK_SECRET_DIRS for p in rel_parts) or fn in CFGBAK_SECRET_FILES or \
         base in CFGBAK_SECRET_FILES or fn.endswith(ext) or base.endswith(ext) or base == ".env"
@@ -1790,18 +1791,71 @@ _URL_QS_SECRET_RE = re.compile(r"(?i)([?&][a-z0-9_.-]*(?:token|key|pass|pwd|secr
 # (user:password@ — a host:port followed by a path is never one: rest:http://nas:8000/alex@laptop keeps its address)
 # (a user never holds "[" — that's an IPv6 address: rest:http://[::1]:8000/alex@laptop is left whole. A ":digits/"
 # right after the user is a port, as URLs read it — a password starting with digits and "/" must be %-encoded anyway)
-_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@\[\]]{0,256}):(?!\d{1,5}(?:/|$|\s))(\S*)@(?=[^\s@/]+)")
+# ("user:PASSWORD@host" in the scripts' own comments is an example: their kept versions aren't held back for it)
+_URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?!user:(?:PASSWORD|pw)@host\b)([^/\s:@\[\]]{0,256}):(?!\d{1,5}(?:/|$|\s))(\S*)@(?=[^\s@/]+)")
 
 
 def _no_password_login(u: str) -> str:
     """Text without the password of any address in it: user:password@ goes — up to the LAST @ of the address (a
     password with @ or / in it leaves nothing behind); a bare user@ (ssh://alex@nas/…) stays — no secret, and
-    without it the job can't connect. One function for every value a backup "without passwords" carries."""
+    without it the job can't connect. Passwords in a command go too (PGPASSWORD=…, -u user:…, a webhook's address): the
+    command then fails out loud instead of giving one away. One function for every value a backup "without passwords" carries."""
     if not isinstance(u, str):
         return u
     u = _URL_PW_RE.sub(r"\1", u)
     # (and a secret in an address's query: ?token=…, &key=…, password=, secret=, sig=)
-    return _URL_QS_SECRET_RE.sub(r"\1", u)
+    u = _URL_QS_SECRET_RE.sub(r"\1", u)
+    u = _SECRET_URL_RE.sub(r"\1", u)
+    u = _RCLONE_CONN_RE.sub(lambda m: re.sub(r",([\w-]+)=(\"[^\"]*\"|[^,]*)(?=[,:])",
+                                             lambda o: f",{o[1]}=" if Redactor.secret_name(o[1]) else o[0], m[0]), u)
+    for rx, _word in Redactor.ARG_SECRETS:
+        u = rx.sub(lambda m: m[0] if _not_a_secret(m[2]) else m[1], u)
+    u = _HEADER_SECRET_RE.sub(lambda m: m[0] if _not_a_secret(m[2]) else m[1], u)
+    u = _QUOTED_SET_RE.sub(lambda m: m[0] if not _names_secret(m[2]) or _not_a_secret(m[3]) else f"{m[1]}{m[2]}={m[1]}", u)
+    return _SET_RE.sub(_set_without_secret, u)
+
+
+# an address whose path is the secret: whoever has it can post there (a ntfy topic works as a password)
+_SECRET_URL_RE = re.compile(r"(?i)(https?://(?:[\w.-]+/api/webhooks|hooks\.slack\.com|hooks\.zapier\.com|hc-ping\.com|ntfy\.sh)/)"
+                            r"[^\s\"'<>$]+")
+# (":sftp,host=nas,pass=…:folder" — a remote written out in its address)
+_RCLONE_CONN_RE = re.compile(r":[a-z][a-z0-9 ]{0,20}(?:,[\w-]{1,60}=(?:\"[^\"\n]{0,500}\"|[^,:\s\"']{0,500})){1,30}:")
+_HEADER_SECRET_RE = re.compile(r"(?i)(\b(?:(?:proxy-)?authorization|private-token|x-[\w-]{0,40}(?:token|key))[ \t]*:[ \t]*)([^\"'\n]+)")
+_QUOTED_SET_RE = re.compile(r"([\"'])([A-Za-z_][\w-]{0,60})=([^\"'\n]*)\1")
+_SET_RE = re.compile(r"(?<![\w$.{-])(-{0,2}[A-Za-z_][\w-]{0,60}=)(\\\"[^\"\n]*\"|\"[^\"\n]*\"|'[^'\n]*'|[^\s'\",;&|()]+)")
+
+
+def _names_secret(name: str) -> bool:
+    """Redactor.secret_name for a setting in a command or file that has to go on working: a plain "key" isn't a secret
+    (sort --key=2, the scripts' own SKIP_KEY=), an access key is, and a command that reads the password isn't."""
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name.lstrip("-")).lower()      # (secretAccessKey)
+    if not Redactor.secret_name(name):
+        return False
+    rest = "_".join(p for p in re.split(r"[_-]+", name) if p not in ("key", "keys", "sig", "auth", "salt", "passcommand"))
+    return Redactor.secret_name(rest) or re.search(
+        r"(?:^|[_-])(?:access|api|account|app|application|private|preshared|master|encryption|storage|service|auth)[_-]?keys?(?:[_-]data)?$|"
+        r"^key[_-]data$", name) is not None
+
+
+def _not_a_secret(v: str) -> bool:
+    """A value that's no password itself: empty, read from somewhere else ($X, a file's path), yes / no, a small number."""
+    v, literal = v.strip(), v.strip().startswith("'")      # ('pa$sword': bash leaves it as it is)
+    v = v.strip("\\\"'")
+    var = r"(?:^|:)\$[A-Za-z_{(\d]" if literal else r"\$[A-Za-z_{(\d]"
+    return not v or re.search(var, v) is not None or v.startswith(("`", "/", "~", "<(")) or \
+        re.fullmatch(r"(?i)true|false|yes|no|on|off|none|null|\d{1,3}|%\w|\W", v) is not None
+
+
+def _set_without_secret(m: re.Match, depth: int = 0) -> str:
+    """NAME=value → NAME= when the name says it's a secret; else its value is looked into (Environment=X_PASS=…)."""
+    if not _names_secret(m[1][:-1]):
+        return m[1] + (_SET_RE.sub(lambda n: _set_without_secret(n, depth + 1), m[2]) if depth < 4 else m[2])
+    return m[0] if _not_a_secret(m[2]) else m[1]
+
+
+def _secret_setting(k) -> bool:
+    """A setting whose name says its value is a secret (never a path or a job's name used as one)."""
+    return isinstance(k, str) and re.fullmatch(r"\w+", k) is not None and SHOWN_SECRET_KEY_RE.search(k) is not None
 
 
 def _strip_all_logins(v):
@@ -1812,7 +1866,8 @@ def _strip_all_logins(v):
     if isinstance(v, list):
         return [_strip_all_logins(x) for x in v]
     if isinstance(v, dict):
-        return {k: _strip_all_logins(x) for k, x in v.items()}
+        return {k: "" if isinstance(x, str) and _secret_setting(k) else _strip_all_logins(x)
+                for k, x in v.items()}
     return v
 
 
@@ -1822,7 +1877,8 @@ def _put_back_logins(new, old):
     if isinstance(new, str) and isinstance(old, str):
         return old if new != old and _no_password_login(old) == new else new
     if isinstance(new, dict) and isinstance(old, dict):
-        return {k: (_put_back_logins(x, old[k]) if k in old else x) for k, x in new.items()}
+        return {k: old[k] if x == "" and isinstance(old.get(k), str) and _secret_setting(k) else
+                _put_back_logins(x, old[k]) if k in old else x for k, x in new.items()}
     if isinstance(new, list) and isinstance(old, list):
         # items matched by what names them (a job, monitor or mount added since the backup doesn't shift the rest);
         # by place only when nothing names them and the lists are as long
@@ -1890,21 +1946,92 @@ def state_without_secrets(data: bytes) -> bytes:
     return json.dumps(st, indent=2).encode()
 
 
-_MOUNT_PW_RE = re.compile(rb"(?i)\b(pass(?:word)?2?|passwd)=(?!/)[^,\s\"']+")
+_MOUNT_PW_RE = re.compile(rb"(?i)\b(pass(?:word)?2?|passwd)=[^,\s\"']+|(?<=,|\s|=)(user(?:name)?=[^,%\s\"']+)%[^,\s\"']+")
+_MOUNT_PW_OTHER_RE = re.compile(rb"(?i)\b(pass(?:word)?2?|passwd)=(?!/)[^,\s\"']+")      # (there it may name a file)
 
 
 def text_without_secrets(data: bytes) -> bytes:
-    """Any other text file of a backup without passwords: logins out of addresses, and mount options' password= / pass=
-    (the settings were cleaned; the scripts made from them, and /etc/fstab, carried the same logins)."""
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return data
-    out = "".join(_no_password_login(ln) for ln in text.splitlines(keepends=True)).encode()
+    """Any other text file of a backup without passwords: logins out of addresses and commands, and mount options' password= /
+    pass= (the settings were cleaned; the scripts made from them, and /etc/fstab, carried the same logins)."""
+    # (a byte that isn't UTF-8, an old file name: the rest of the file is looked at all the same)
+    text = data.decode("utf-8", "surrogateescape")
+    out = "".join(_no_password_login(ln) for ln in text.splitlines(keepends=True)).encode("utf-8", "surrogateescape")
     if b"cifs" in out or b"smb" in out or b"davfs" in out:
-        out = b"".join(_MOUNT_PW_RE.sub(rb"\1=", ln) if re.search(rb"\b(cifs|smb3|davfs)\b|^Options=", ln) else ln
+        share = rb"\b(cifs|smb3|davfs)\b" + (rb"|^Options=" if re.search(rb"(?m)^Type=(cifs|smb3|davfs)\b", out) else b"")
+        out = b"".join(_MOUNT_PW_RE.sub(lambda m: m[1] + b"=" if m[1] else m[2], ln) if re.search(share, ln) else
+                       _MOUNT_PW_OTHER_RE.sub(rb"\1=", ln) if ln.startswith(b"Options=") else ln
                        for ln in out.splitlines(keepends=True))
     return out
+
+
+# What backupmanager itself keeps in its settings folder and that holds no password by itself (its text is still cleaned):
+# in a backup without passwords nothing else of that folder goes along. A new file or folder belongs here, or with the
+# secrets above (tests/test_round9_b2_config_secrets.py goes over every folder).
+CFGBAK_OPEN_DIRS = {"bin", "cfgbak-status", "file-history", "firewall-backups", "hooks", "kopia", "os-alerts", "pbs-ok", "plugins",
+                    "podman-moves", "sync-markers"}
+CFGBAK_OPEN_FILES = {"state.json", "generated.json", "activity.scrubbed-1", "anomaly-seen.json", "debug.on", "discord-levels",
+                     "measured.json", "outbox-seen.json", "pkg-lists-refreshed", "reports-sent.json", "space-said.json",
+                     "uptime-addon-missing", "warn-repeat", "watch-state.json", ".damaged-said", ".repaired"}
+CFGBAK_OWN_TICK = {"rclone", "sshkeys"}      # (chosen by themselves: they are keys and logins)
+_PLAIN_SECRET_RE = re.compile(r"(?m)-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY|^[ \t]*(?:export[ \t]+)?([A-Za-z_][\w-]{0,60})[ \t]*[=:][ \t]*(\S.*)$")
+
+
+def _json_has_secret(v) -> bool:
+    if isinstance(v, dict):
+        return any((isinstance(x, str) and isinstance(k, str) and re.fullmatch(r"[A-Za-z][\w-]*", k) is not None and
+                    _names_secret(k) and not _not_a_secret(x)) or _json_has_secret(x) for k, x in v.items())
+    return any(map(_json_has_secret, v)) if isinstance(v, list) else False
+
+
+def cfgbak_gate(path: str, data: bytes, cat: str, kept: bool = False) -> tuple[bytes | None, str]:
+    """The one way into a config backup made without passwords: (what goes in, "") or (None, why it stays out). For every file
+    and crontab line, by what it IS — path: where it belongs, for a kept version the file it's a version of ("" when nothing
+    says which). What can't be looked into stays out."""
+    if cat in CFGBAK_OWN_TICK:
+        return data, ""
+    login, unknown = "holds a password or login", "it can't be told whether it holds a password"
+    if not path or b"\0" in data:
+        return None, unknown
+    m = re.search(r"/\.config/backupmanager/(.+)$", path) or re.match(re.escape(str(CONFIG_DIR)) + r"/(.+)$", path)
+    rel = tuple(m[1].split("/")) if m else ()         # (also of another user name: a version a restore brought)
+    base = secret_base_name(os.path.basename(path))
+    if rel and cfgbak_is_secret(rel[:-1], rel[-1]):
+        return None, login
+    if rel and (rel[0] not in CFGBAK_OPEN_DIRS if len(rel) > 1 else base not in CFGBAK_OPEN_FILES):
+        return None, unknown
+    if path == str(ALERT_BIN) and data.decode("utf-8", "replace") == alert_helper_text():      # (the program's own, word for word)
+        return data, ""
+    whole = kept or path.startswith("crontab:") or base.endswith(".py")      # (goes in as it is or not at all: a version's name is its
+    #   checksum, a crontab line is added beside the one that's there, a changed plugin might not load)
+    js = None
+    if base.endswith((".json", ".config")):
+        try:
+            js = json.loads(data)
+        except (ValueError, RecursionError):
+            if data.strip() and base != STATE_FILE.name:      # (damaged)
+                return None, unknown
+    if len(rel) == 1 and base == STATE_FILE.name or isinstance(js, dict) and {"restic_jobs", "backrest_jobs"} & set(js):
+        try:
+            out = state_without_secrets(data)
+        except ValueError as ex:
+            return None, str(ex)
+        if whole:
+            same = {k: v for k, v in json.loads(out).items() if k != "_secrets_left_out"} == json.loads(data)
+            return (data, "") if same else (None, login)
+        return out, ""
+    if js is not None:
+        out = _strip_all_logins(js)
+        if _json_has_secret(js) or whole and out != js:
+            return None, login
+        return data if out == js else json.dumps(out, indent=2).encode(), ""
+    out = text_without_secrets(data)
+    if whole and out != data:
+        return None, login
+    if not base.endswith((".sh", ".py")):       # (settings written "name = value" — in a script that's code — and whole keys)
+        for x in _PLAIN_SECRET_RE.finditer(out.decode("utf-8", "replace")):
+            if x[1] is None or _names_secret(x[1]) and not _not_a_secret(x[2]):
+                return None, login
+    return out, ""
 
 
 SHOWN_SECRET_KEY_RE = re.compile(r"(?i)(password|passphrase|secret|token|webhook|api_?key|ntfy_url)(?!_file)")
@@ -2090,28 +2217,31 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
 
     skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
                  "restoring",   # (what a restore on THIS computer is bringing back)
+                 "tasks", "tmp",   # (what's running here now, its environment too, and work files)
                  "modules", "official-plugins"}   # (add-on files: checked by their own fingerprints, never restored)
     # bin/: the program copies the timers run — only CFGBAK_BIN_KEPT go along (backupmanager.py's copy never)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())
-        rclone_versions = {str(_fh_stored_path(v)) for v in fh_load()["versions"]
-                           if v.get("stored") and v.get("path") in (rc_path, str(rclone_config_path()))}
+        rclone_versions = {p for p, of in fh_kept_versions().items() if of in (rc_path, str(rclone_config_path()))}
     except Exception:  # noqa: BLE001
+        debug_swallowed("collect_config_files: kept versions")
         rclone_versions = set()
     if CONFIG_DIR.is_dir():
         for dirpath, dirnames, filenames in os.walk(CONFIG_DIR):
             rel_parts = Path(dirpath).relative_to(CONFIG_DIR).parts
             dirnames[:] = [d for d in dirnames if d not in skip_dirs]
             for fn in filenames:
-                if fn.endswith((".tmp", ".lock", ".log")) or fn.startswith("state.corrupt-") or ".bak-" in fn \
+                if fn.endswith((".tmp", ".lock")) or secret_base_name(fn).endswith(".log") or fn.startswith("state.corrupt-") or ".bak-" in fn \
                         or ".before-restore-" in fn:   # (the restore kit's copies of what it replaced)
                     continue
                 if rel_parts[:1] == ("bin",) and (len(rel_parts) > 1 or fn not in CFGBAK_BIN_KEPT):
                     continue
                 top = rel_parts[0] if rel_parts else ""
                 cat = {"restic-secrets": "secrets", "kopia": "kopia", "file-history": "history"}.get(top, "app")
-                if cat == "app" and cfgbak_is_secret(rel_parts, fn):
+                if cat == "history" and fn.startswith("restore-"):      # (a file on its way to where it belongs)
+                    continue
+                if cat in ("app", "kopia") and cfgbak_is_secret(rel_parts, fn):
                     cat = "secrets"
                 if str(Path(dirpath) / fn) in rclone_versions:
                     cat = "rclone"
@@ -2120,9 +2250,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     add("rclone", rclone_conf or rclone_config_path())
     fhd = fh_dir()       # 🗂 the copies folder may live outside the settings folder
     if fhd.is_dir() and not str(fhd).startswith(str(CONFIG_DIR) + "/"):
-        for p in fhd.rglob("*"):
-            if not p.name.startswith("restore-") and not p.name.endswith(".tmp"):
-                add("rclone" if str(p) in rclone_versions else "history", p)
+        for p in fh_own_files(fhd):      # (never what else is in that folder: your photos, these very backups)
+            add("rclone" if str(p) in rclone_versions else "history", p)
 
     unit_patterns = ("rclone-mount-*.service", "rclone-sync.service", "rclone-copy*.service",
                      "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer", "rclone-sync-*.service",
@@ -2253,6 +2382,19 @@ def _gpg_run(args: list[str], passphrase: str) -> tuple[bool, str]:
     return True, ""
 
 
+def cfgbak_withheld_text(held: list[dict]) -> str:
+    """What a backup without passwords left out, and where to have it all the same."""
+    names: dict[str, int] = {}
+    for x in held:
+        what = (f"a kept version of {fh_label(x['of'])}" if x.get("of") else x["path"] if x["path"].startswith("a line of ") else
+                fh_label(x["path"])) + f" — {x['error']}"
+        names[what] = names.get(what, 0) + 1
+    rows = [f"   🔒 {w}" + (f" ({n}×)" if n > 1 else "") for w, n in names.items()]
+    return "\n".join([f"   {len(held)} left out, because you chose no passwords:", *rows[:20],
+                      *([f"   … and {len(rows) - 20} more"] if len(rows) > 20 else []),
+                      "   (An encrypted backup with 🔒 Passwords, keys & webhooks holds them.)"])
+
+
 def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, passphrase: str = "",
                          progress=None, tag: str = "", left: list[str] | None = None) -> tuple[bool, str, Path | None, str]:
     """Write the .tar.gz (or .tar.gz.gpg) into workdir. Returns (ok, summary or error, path, archive name).
@@ -2266,8 +2408,10 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
     manifest = {
         "format": CFGBAK_FORMAT, "app_version": APP_VERSION, "created": time.strftime("%Y-%m-%d %H:%M:%S %z"),
         "hostname": socket.gethostname(), "user": os.environ.get("USER", ""), "home": str(HOME),
-        "files": [], "skipped": [], "rebuilt": [], "job": tag,
+        "files": [], "skipped": [], "rebuilt": [], "withheld": [], "job": tag,
     }
+    no_secrets = "secrets" not in cats
+    versions = fh_kept_versions() if no_secrets else {}
     tar_path = Path(workdir) / "backup.tar.gz"
     with tarfile.open(tar_path, "w:gz") as tar:
         for i, e in enumerate(chosen):
@@ -2283,20 +2427,16 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
                 else:
                     manifest["skipped"].append({"path": e["path"], "error": str(ex)})
                 continue
-            if "secrets" not in cats and Path(e["path"]).parent == STATE_FILE.parent and \
-                    secret_base_name(Path(e["path"]).name) == STATE_FILE.name:   # (state.json and any copy of it)
-                try:
-                    data = state_without_secrets(data)   # (passwords left out: the settings' logins too)
-                except ValueError as ex:
-                    if Path(e["path"]) == STATE_FILE:
-                        manifest["skipped"].append({"path": e["path"], "error": str(ex)})
-                    continue                             # (a set-aside copy that can't be read: not carried along)
-            elif "secrets" not in cats and e["path"].endswith(".py") and text_without_secrets(data) != data:
-                # (a plugin of yours with something like a login in it: changed, it might not load; as it is, it'd give it away)
-                manifest["skipped"].append({"path": e["path"], "error": "holds what looks like a login - left out, as you chose no passwords"})
-                continue
-            elif "secrets" not in cats:
-                data = text_without_secrets(data)        # (a login in a job's script, a share's password in fstab)
+            if no_secrets:
+                kept = e["cat"] == "history" and Path(e["path"]).name != "index.json"
+                of = versions.get(e["path"], "") if kept else e["path"]
+                data, why = cfgbak_gate(of, data, e["cat"], kept)
+                if data is None:
+                    if e["path"] == str(STATE_FILE):      # (the settings themselves: a backup without them is a ⚠️)
+                        manifest["skipped"].append({"path": e["path"], "error": why})
+                    else:
+                        manifest["withheld"].append({"path": e["path"], "error": why, "of": of if kept else ""})
+                    continue
             portable = _portable_path(Path(e["path"]))
             member = _member_name(portable)
             ti = tarfile.TarInfo(member)
@@ -2309,17 +2449,23 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
                 "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "root": e["root"],
                 "unit": e.get("unit"), "enabled": e.get("enabled"),
             })
+        extras = [(RESTORE_KIT_NAME, RESTORE_KIT_SH.encode(), 0o755)]
+        for who, root in (("user", False), ("root", True)):
+            ct = related_crontab(root)
+            if no_secrets:
+                lines = [(ln, cfgbak_gate(f"crontab:{who}", ln.encode("utf-8", "surrogateescape"), "extra")[1]) for ln in
+                         ct.splitlines(keepends=True)]
+                ct = "".join(ln for ln, why in lines if not why)
+                for why in [w for _ln, w in lines if w]:
+                    manifest["withheld"].append({"path": f"a line of {FH_PSEUDO['crontab:' + who]}", "error": why, "of": ""})
+            if ct:
+                extras.append((f"extra/crontab-{who}", ct.encode("utf-8", "surrogateescape"), 0o600))
         mbytes = json.dumps(manifest, indent=2).encode()
         ti = tarfile.TarInfo("manifest.json")
         ti.size = len(mbytes)
         ti.mode = 0o600
         ti.mtime = int(time.time())
         tar.addfile(ti, io.BytesIO(mbytes))
-        extras = [(RESTORE_KIT_NAME, RESTORE_KIT_SH.encode(), 0o755)]
-        for who, root in (("user", False), ("root", True)):
-            ct = related_crontab(root)
-            if ct:
-                extras.append((f"extra/crontab-{who}", ct.encode(), 0o600))
         for nm, data, mode in extras:
             ti = tarfile.TarInfo(nm)
             ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
@@ -2356,6 +2502,8 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
     if n_skip:   # (named: which ones, and why — a scheduled run says it as a ⚠️, never a quiet "ok")
         summary += ":\n" + "\n".join(f"   ⚠️ {x['path']} — {str(x['error'])[:120]}" for x in manifest["skipped"][:20]) + \
             (f"\n   … and {n_skip - 20} more" if n_skip > 20 else "")
+    if manifest["withheld"]:      # (named, not a ⚠️ every night: it's what leaving passwords out means)
+        summary += "\n" + cfgbak_withheld_text(manifest["withheld"])
     if n_reb:   # (said, not a ⚠️: nothing is lost — 🔄 Rewrite All Job Files makes them from the settings)
         summary += (f"\n   {n_reb} root job script(s) not copied (root-only, no password at hand) — a restore makes "
                     "them again from your settings: " + ", ".join(Path(x["path"]).name for x in manifest["rebuilt"]))
@@ -3227,6 +3375,10 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
         data = blobs.get(f["member"], b"")
         if f["cat"] in CFGBAK_REMAP_CATS or (f["cat"] == "secrets" and f["path"].endswith(".json")):
             data = (remap_home_json if f["path"].endswith(".json") else remap_home)(data, old_home, str(HOME))
+        elif f["cat"] == "history" and dest.name == "index.json":
+            # (which file each kept version is of: left at the old home, "put back" wrote there, and the rclone.conf versions were
+            # thrown away as another user's. The versions themselves stay as they were kept)
+            data = remap_home_json(data, old_home, str(HOME))
         if dest == STATE_FILE:
             data = _drop_plugin_approvals(data)
         item = {**f, "dest": str(dest), "data": data}
@@ -3245,7 +3397,10 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
                 cur = _read_file_bytes(str(dest), f.get("root", False)) if there else None
             except Exception:
                 cur = None
-            item["status"] = "new" if not there else ("same" if cur == data else "changed")
+            # (a kept version is named after its contents: one that's whole here is never replaced by a copy without its login)
+            whole = cur is not None and FH_STORED_RE.fullmatch(dest.name) is not None and \
+                dest.name.split("-")[2] == hashlib.sha256(cur).hexdigest()[:10]
+            item["status"] = "new" if not there else ("same" if cur == data or whole else "changed")
         plan.append(item)
     return plan
 

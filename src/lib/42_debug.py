@@ -112,6 +112,21 @@ class Redactor:
                        # (unquoted: runs through , and ; unless they start the next name=value)
                        r"(\"(?:[^\"\\\n]|\\.){2,500}\"?|'[^'\n]{2,500}'?|(?:[^\s'\",;&]|[,;&](?![A-Za-z][\w-]{0,60}=)){2,})")
 
+    # a password given as a command's argument: (what comes before it)(it), and the word put in its place. One list for this
+    # report and for config backups made without passwords (_no_password_login)
+    _ARG = r"(\"[^\"\n]*\"|'[^'\n]*'|\S+)"
+    ARG_SECRETS = [(re.compile(rx), hidden) for rx, hidden in (
+        (r"(\b(?:curl|wget)\b[^\n|;]{0,300}?\s(?:-u|--user|--http-user)(?:[\s=]+|(?=[^\s-])))"
+         r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s\"':]+:(?:\"[^\"\n]*\"|'[^'\n]*'|\S+))", "<login>"),
+        (r"(\bsshpass\s+-p\s*)" + _ARG, "<hidden>"),
+        (r"(?m)((?:^|(?<=[\s|;&\"']))(?:\S*/)?(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)"
+         r"(?:\s+(?!-p)[^\s|;&]+){0,20}\s-p)('[^'\n]*'|\"[^\"\n]*\"|[^\s\"']+)", "<hidden>"),
+        (r"(\bdocker\s+login\b[^\n|;]{0,200}?\s(?:-p|--password)[\s=]+)" + _ARG, "<hidden>"),
+        (r"(?im)^((?:(?!\b(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)\b)[^\n]){0,400}?"
+         r"\s--?(?:pass|password|passwd|passphrase|token|api[-_]?key)\s+)(?!-)" + _ARG, "<hidden>"),
+        (r"(\brclone\s+obscure\s+)(?!-)" + _ARG, "<hidden>"),
+        (r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)" + _ARG, "<hidden>"))]
+
     @classmethod
     def secret_name(cls, name: str) -> bool:
         """Does a setting's name say its value is secret? Split at _ and -; a part counts when it is (or ends in) a
@@ -213,19 +228,10 @@ class Redactor:
                    r"http\+unix|unix|tcp|udp|docker|oci|docker-daemon|containers-storage|mqtts?|amqps?|ircs?|ldapi|"
                    r"nats|kafka|grpcs?|ipfs|qemu(?:\+\w+)?|git(?:\+ssh)?|svn(?:\+ssh)?|xen|lxc|vnc|spice)://)[a-z][a-z0-9+.-]{1,15})://[^\s\"'<>]+", r"\1://<hidden>", t)
         # passwords given as command arguments
-        t = re.sub(r"(\b(?:curl|wget)\b[^\n|;]{0,300}?\s(?:-u|--user|--http-user)(?:[\s=]+|(?=[^\s-])))"
-                   r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"':]+:(?:\"[^\"\n]*\"|'[^'\n]*'|\S+))", r"\1<login>", t)
-        t = re.sub(r"(\bsshpass\s+-p\s*)(\S+)", r"\1<hidden>", t)
-        t = re.sub(r"((?:^|(?<=[\s|;&\"']))(?:\S*/)?(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)"
-                   r"(?:\s+(?!-p)[^\s|;&]+){0,20}\s-p)(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s\"']+)", r"\1<hidden>", t, flags=re.M)
-        t = re.sub(r"(\bdocker\s+login\b[^\n|;]{0,200}?\s(?:-p|--password)[\s=]+)(\S+)", r"\1<hidden>", t)
-        t = re.sub(r"(?im)^((?:(?!\b(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)\b)[^\n]){0,400}?"
-                   r"\s--?(?:pass|password|passwd|passphrase|token|api[-_]?key)\s+)(?!-)(\S+)", r"\1<hidden>", t)
-        t = re.sub(r"(\brclone\s+obscure\s+)(?!-)(\S+)", r"\1<hidden>", t)
+        for rx, hidden in self.ARG_SECRETS:
+            t = rx.sub(rf"\1{hidden}", t)
         t = re.sub(r"(?im)(\b(?:machine|login)\s+\S+[^\n]{0,200}?\bpassword\s+)(\S+)", r"\1<hidden>", t)
         t = re.sub(r"(?im)^([ \t]*password[ \t]+)(?![:=<])(\S+)[ \t]*$", r"\1<hidden>", t)
-        t = re.sub(r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)"
-                   r"(\S+)", r"\1<hidden>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^/\s]{1,200}|(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1<login>@", t)   # (spaces too)
         # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)

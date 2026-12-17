@@ -165,6 +165,22 @@ def fh_load(d: Path | None = None) -> dict:
     return idx
 
 
+def fh_kept_versions() -> dict[str, str]:
+    """Every kept version in the copies folder (and in the default one, when it's another): {where its copy is: which file it's
+    a version of}."""
+    return {str(_fh_stored_path(v, d)): str(v.get("path") or "") for d in {fh_dir(), FH_DIR_DEFAULT}
+            for v in (fh_load(d)["versions"] if (d / "index.json").exists() else []) if v.get("stored")}
+
+
+def fh_own_files(d: Path) -> list[Path]:
+    """What file history itself wrote in a copies folder — it may be a folder of yours with other things in it."""
+    out = [d / "index.json"]
+    for v in (d / "v", d / "originals" / "v"):
+        with contextlib.suppress(OSError):
+            out += sorted(p for p in v.iterdir() if FH_STORED_RE.fullmatch(p.name))
+    return out
+
+
 def fh_save(idx: dict, d: Path | None = None) -> None:
     d = d or fh_dir()
     try:
@@ -561,8 +577,14 @@ def fh_impact(state: dict, path: str, cur: bytes | None, new: bytes | None, when
     if when:
         idx = fh_load()
         for v in idx["versions"]:
-            if v["path"] != path and abs(v["when"] - when) <= FH_TOGETHER_SECS:
+            if v["path"] != path and v.get("stored") and abs(v["when"] - when) <= FH_TOGETHER_SECS:
                 together.append(v)
+        # (one version of each file, the nearest in time: with every one of them put back in turn, the newest won)
+        near: dict[str, dict] = {}
+        for v in together:
+            if v["path"] not in near or abs(v["when"] - when) < abs(near[v["path"]]["when"] - when):
+                near[v["path"]] = v
+        together = list(near.values())
     if together:
         warnings.append("These files were changed in the same step and may need to go back too, or they won't match: "
                         + ", ".join(sorted({fh_label(v['path']) for v in together})) + ".")

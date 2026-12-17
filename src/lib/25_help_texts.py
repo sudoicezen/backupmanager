@@ -644,6 +644,9 @@ Each mount needs its own service name and its own empty mount point.
   really changed, *🛟 Lost .sync Markers…* (every job) or *🧷 .sync Markers of the Job…* (Enter on a
   job) shows what was recorded and what's there now and lets you re-establish it. Saving a job whose
   side has no marker asks right away. Syncs that would loop through a mount of the same remote are refused.
+- **A sync that runs as root** uses root's own copy of your rclone settings, and only settings known to be safe for it.
+  One it doesn't know (an option of a newer rclone, say) is shown exactly as it is, and you decide: *Allow This One Too*.
+  Until you do, root's syncs go on with the copy they have. Settings that make rclone start a program are never root's.
 - **Skip these** (in the job's editor): names, paths or patterns the job leaves alone — never copied, and
   never deleted on the other side either. For a new job it suggests what to leave out, each with its reason
   (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want

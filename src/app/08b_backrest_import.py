@@ -257,7 +257,9 @@
                 results = [(c, br_probe(c, c["password"])) for c in chosen]
                 self.call_from_thread(self._br_confirm, results, opts, container)
 
-            self.run_worker(probe, thread=True, group="backrest")
+            def start() -> None:
+                self.run_worker(probe, thread=True, group="backrest")
+            self._root_rclone_first([("backrest", c) for c in chosen], start, start)      # (declined: those plans are listed with why)
 
         self.push_screen(FormModal("📋 Backrest plans to migrate", fields, "Check Repositories ›", "primary", validate),
                          go)

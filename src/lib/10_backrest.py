@@ -396,7 +396,7 @@ def br_script(job: dict) -> str:
                   '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        ' + ('${BM_VIEW_NS:+nsenter -t "$BM_VIEW_NS" -m --} ' if job.get("snap_view") else '') +
-                  'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
+                  'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$BM_D"\n'
                   '    fi')
     where = ", ".join(br_live_paths(job) if real else (job.get("paths") or []))
     view_start = view_end = ""
@@ -522,11 +522,11 @@ case "$1" in
   --prune)   # every destination (BM_DEST=N: only that one); switched-off ones are left alone
     if [ -n "${{BM_DEST:-}}" ]; then DS="$BM_DEST"; else DS=$(seq 0 $((NDEST - 1))); fi
     PRC=0
-    for D in $DS; do
+    for BM_D in $DS; do
       (
-        use_dest "$D"
-        [ "$ON" = 1 ] || {{ echo "--- destination $((D + 1)): switched off - not pruned"; exit 0; }}
-        [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $(repo_show)"
+        use_dest "$BM_D"
+        [ "$ON" = 1 ] || {{ echo "--- destination $((BM_D + 1)): switched off - not pruned"; exit 0; }}
+        [ "$NDEST" -gt 1 ] && echo "--- destination $((BM_D + 1))/$NDEST: $(repo_show)"
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "        ")}
         restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"
       ) || PRC=$?
@@ -553,17 +553,17 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
 RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(uname -n)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
-for D in $(seq 0 $((NDEST - 1))); do
+for BM_D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
-    use_dest "$D"; GONE=()
+    use_dest "$BM_D"; GONE=()
     WHERE="$PLAN → $(repo_show)"
-    [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $WHERE"
+    [ "$NDEST" -gt 1 ] && echo "--- destination $((BM_D + 1))/$NDEST: $WHERE"
     if [ "$ON" != 1 ]; then
         echo "    switched off in backupmanager (✏️ Edit) — skipped"
         echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 4
     fi
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
-    DLOG="$RES.d$D"
+    DLOG="$RES.d$BM_D"
     # (continue from the plan's newest snapshot: with a folder added, restic's own pick — same folders — finds none
     # and would read everything again; this way only the new folder is read)
     export BM_PARENT; BM_PARENT=$(bm_last_snap)
@@ -673,7 +673,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     # (once a week per destination, whenever the plan runs — not only on Sundays: a plan that never runs on a
     # Sunday would never free space, and its repository would grow until the disk is full)
     # (the job's own marker — two jobs of one plan id (two Backrest configs) never share it: each prunes its own)
-    PRUNED="{BR_CACHE_DIR}/.pruned-{hashlib.sha256((str(job['name']) + '|' + str(job.get('plan_id') or '')).encode()).hexdigest()[:12]}-$D"
+    PRUNED="{BR_CACHE_DIR}/.pruned-{hashlib.sha256((str(job['name']) + '|' + str(job.get('plan_id') or '')).encode()).hexdigest()[:12]}-$BM_D"
     if [ "$PRUNE_WEEKLY" = 1 ] && [ -z "$(find "$PRUNED" -mmin -10080 2>/dev/null)" ]; then
         echo "--- weekly prune ---"
         if restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"; then
@@ -688,7 +688,7 @@ for D in $(seq 0 $((NDEST - 1))); do
   # (any other ending is a failure too: a destination stopped part-way — the stuck-job watchdog, a refused folder —
   # must never pass for a success)
   case $DRC in 0) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; 1) FAILED=$((FAILED + 1)) ;;
-      *) FAILED=$((FAILED + 1)); echo "❌ destination $((D + 1)): stopped before it finished (exit $DRC)" >> "$RES" ;; esac
+      *) FAILED=$((FAILED + 1)); echo "❌ destination $((BM_D + 1)): stopped before it finished (exit $DRC)" >> "$RES" ;; esac
 done{view_end}
 [ -n "${{BM_PRESTEP_WARN:-}}" ] && {{ echo "⚠️ $BM_PRESTEP_WARN" >> "$RES"; WARNED=1; }}   # (the end isn't ✅)
 ALL=$(cat "$RES")
@@ -828,9 +828,12 @@ def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     for d in br_dests(job):   # (a config that would make root run a program: never installed — an old copy neither)
         rc = d.get("rclone_conf", "")
         data = read_bytes_maybe_root(rc) if rc and br_rclone_conf(d) != rc else None
-        why = root_conf_problem(data) if data else None
+        why = root_conf_problem(data, str((d.get("env") or {}).get("RCLONE_CONFIG_PASS", ""))) if data else None
         if why:
             return False, f"{rc} can't go to root as it is: {why}"
+    ok, err = rclone_agreed_save()
+    if not ok:
+        return False, f"couldn't note which rclone settings you allowed: {err}"
     for data, dest in br_root_copies(job):
         have = subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0
         if data is None:   # (its source is gone or can't be read: the copy root has stays; none at all → said)
@@ -910,14 +913,17 @@ BR_FLAG_DENY_RE = re.compile(r"(\.(program|command|args)\b|--password-command|--
 BR_FILE_FLAG_RE = re.compile(r"^--?(files-from[a-z-]*|exclude-file|iexclude-file|password-file|repository-file|"
                              r"tls-client-cert|cacert)(=|$)|^-(p)(=|$)", re.I)
 BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|PS4|PROMPT_COMMAND|"
-                            r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|GIT_[A-Z_]*|RCLONE_CONFIG|RCLONE_METADATA_MAPPER|"
+                            r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|SSH_SK_HELPER|SSH_SK_PROVIDER|GIT_[A-Z_]*|RCLONE_CONFIG|RCLONE_METADATA_MAPPER|"
+                            r"RCLONE_PLUGIN_PATH|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|"
                             r"RCLONE_[A-Z0-9_]*SSH[A-Z0-9_]*|RCLONE_[A-Z0-9_]*ARGS|"
                             r"[A-Z0-9_]*_(COMMAND|PROGRAM|CMD))$")
+# (settings files ssh's libraries read, which can name code to load: only ones root alone can change)
+BR_ENV_LIB_RE = re.compile(r"^(OPENSSL_CONF|OPENSSL_CONF_INCLUDE|OPENSSL_MODULES|OPENSSL_ENGINES|KRB5_CONFIG)$")
 # The plan script's own variables (its restic options, where it appends its report…): a plan's saved settings never
 # set them — left out of root's copy of those settings, with a note. Never a refusal: a plan imported by an old
 # release with such a name must keep being written (review of 2026-12-15).
-BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|INSIDE|KEEP|KNOWN|"
-                            r"LOG|MAXUNUSED|NDEST|NETX|OFF|ON|PATHS|PLAN|PRC|PRUNE_WEEKLY|RC|REAL|RES|RESD|RES_RC|RUN_LOG|"
+BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|BUSY|D|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|INSIDE|KEEP|KNOWN|"
+                            r"L0|LOG|LOG_DIR|MAXUNUSED|NDEST|NETX|OFF|ON|PATHS|PLAN|PRC|PRUNE_WEEKLY|RC|REAL|RES|RESD|RES_RC|RL|RUN_LOG|"
                             r"SAVED|SNAP|TAGS|UNREAD|VIEWRUN|WARNED|WHERE)$")
 
 
@@ -934,12 +940,21 @@ def br_flags_problem(plans: list[dict]) -> str | None:
                 path = fl.split("=", 1)[1] if "=" in fl else (fls[i + 1] if i + 1 < len(fls) else "")
                 if not path.startswith("/") or home_re.match(path):
                     return f"the option {fl[:60]!r} would make root read a file in a home folder"
+        why, asks = root_env_check(d.get("env") or {})
+        if why or asks:
+            return why or root_asks_text(asks)
         for k, v in (d.get("env") or {}).items():
+            if str(k).startswith("RCLONE_CONFIG_"):      # (looked at just above)
+                continue
             if BR_ENV_DENY_RE.match(str(k)):
                 return f"the environment setting {k!r} would change what root runs or reads"
-            # (a file of settings can name a program to run — AWS's credential_process: only one root alone can change)
+            if BR_ENV_LIB_RE.match(str(k)) and v and not all(
+                    x.startswith("/") and (root_may_read(x) or os.path.isdir(x) and root_safe_dir(x)) for x in str(v).split(":")):
+                return f"the environment setting {k!r} points to {v}, which isn't root's alone and can name code for root to load"
+            # (a file of settings can name a program to run — AWS's credential_process: only one root alone can change. A path without
+            # its first / is found all the same: root's jobs start in /)
             if re.fullmatch(r"(AWS|RCLONE|B2|AZURE|GOOGLE|OS)_[A-Z0-9_]*(FILE|CREDENTIALS)", str(k)) and \
-                    str(v).startswith(("/", "~")) and not root_may_read(os.path.expanduser(str(v))):
+                    ("/" in str(v) or str(v).startswith("~")) and not str(v).lstrip().startswith("{") and not root_may_read(os.path.expanduser(str(v))):
                 return f"the environment setting {k!r} points to {v}, a file that isn't root's alone"
     return None
 

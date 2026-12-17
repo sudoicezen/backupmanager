@@ -36,7 +36,8 @@ class Disks:
             "smartctl": f'for D; do :; done; S=$(awk -F"|" -v d="$D" \'$1==d{{print $5}}\' {self.plan}); echo "$D" >> {tmp}/asked\n'
                         'case "$S" in asleep) case "$*" in *standby*) exit 7 ;; *) exit 0 ;; esac ;; unreadable) exit 2 ;; part) exit 4 ;; ok) exit 0 ;; esac\n'
                         'echo "  5 Realloc x x x x x x x $S"\n',
-            "zpool": f'case "$1" in list) cat {tmp}/pools ;; *) cat {tmp}/zstatus ;; esac\n',
+            # (the real one says "no pools available" on its error output, and ends well)
+            "zpool": f'case "$1" in list) cat {tmp}/pools ;; *) if grep -q "no pools" {tmp}/zstatus; then cat {tmp}/zstatus >&2; else cat {tmp}/zstatus; fi ;; esac\n',
             "findmnt": f"cat {tmp}/mounts 2>/dev/null\n",
             "btrfs": f'[ "$1" = device ] || exit 0\nF="{tmp}/fs-$(basename "$3")"; [ -e "$F" ] || exit 1; cat "$F"\n',
         }
@@ -165,6 +166,24 @@ def test_a_shared_note_from_before_ends_when_both_were_checked(disks):
 
 
 @needs_bash
+def test_a_shared_note_isnt_ended_by_the_healthy_one_alone(bm, disks, monkeypatch):
+    """Seen both once, and from then on only the healthy one is plugged in: the other one wasn't checked. Gone for good: it can be forgotten."""
+    (disks.st / "disk-said-DOCK1").write_text("#/dev/sdb|Old one|DOCK1|2026-12-01\n⚠️ @DISK@: 12 reallocated sectors\n")
+    (disks.st / "disk-health.sig").write_text("abc\n")
+    (disks.st / "disk-checked-DOCK1~w2").touch()
+    ok1 = {"/dev/sdb": ("DOCK1", "w1", "", "ok")}
+    both = {**ok1, "/dev/sdc": ("DOCK1", "w2", "", "asleep")}
+    assert disks.run(both) == "" and disks.run(ok1) == "" and disks.run(ok1) == "", "no ok: the other one wasn't checked"
+    assert (disks.st / "disk-said-DOCK1").exists()
+    monkeypatch.setattr(bm, "DISK_STATE_DIR", disks.st)
+    monkeypatch.setenv("PATH", f"{disks.bin}:{os.environ['PATH']}")
+    disks.look(both)
+    assert bm.disks_away() == []
+    disks.look(ok1)
+    assert [a["name"] for a in bm.disks_away()] == ["Old one"]
+
+
+@needs_bash
 def test_a_look_never_says_healthy_about_what_wasnt_checked(disks):
     """What "Daily Check & Alerts" shows right after it's switched on; and a look remembers nothing: the first alert still comes."""
     assert "All disks look healthy." in disks.run(_one("ok"), "--dry-run")
@@ -177,6 +196,41 @@ def test_a_look_never_says_healthy_about_what_wasnt_checked(disks):
     assert "still open" in disks.run({}, "--dry-run").lower(), "a look at a good moment clears nothing it would say"
     disks.run(_one(12), "--test")
     assert disks.run(_one(12)) == ""
+
+
+@needs_bash
+def test_a_look_on_a_computer_without_pools_or_without_disks_to_ask(disks):
+    """ZFS installed and no pool: nothing is unchecked. No disk with SMART at all (a virtual machine): not "all healthy"."""
+    disks.pools = []
+    assert disks.run(_one("ok"), "--dry-run") == "All disks look healthy.\n"
+    out = disks.run({}, "--dry-run")
+    assert "healthy" not in out and "no disk here" in out
+    assert disks.run({}) == "" and disks.run({}) == ""
+
+
+@needs_bash
+def test_a_failing_disk_that_answers_only_in_part_was_checked(disks):
+    """Many USB adapters end with "a part couldn't be read" (4) every time: the verdict and the values came. Its older, lower counts don't stay open."""
+    smart = disks.bin / "smartctl"
+    smart.write_text(f'#!/bin/bash\necho "SMART overall-health self-assessment test result: FAILED!"\necho "ID# ATTRIBUTE_NAME"\n'
+                     f'echo "  5 Realloc x x x x x x x $(cat {disks.tmp}/n)"\nexit 12\n')
+    (disks.tmp / "n").write_text("3")
+    assert "3 realloc" in disks.run(_one("x")) and disks.run(_one("x")) == ""
+    (disks.tmp / "n").write_text("4")
+    out = disks.run(_one("x"))
+    assert "4 realloc" in out and "3 realloc" not in out and "Still open" not in out
+
+
+@needs_bash
+def test_the_last_disk_with_smart_can_be_forgotten_too(bm, disks, monkeypatch):
+    """A small computer that runs from an SD card, and its only USB disk died: the warning stayed open for ever."""
+    disks.run(_one(12))
+    monkeypatch.setattr(bm, "DISK_STATE_DIR", disks.st)
+    monkeypatch.setenv("PATH", f"{disks.bin}:{os.environ['PATH']}")
+    disks.look({"/dev/mmcblk0": ("CARD", "", "", "ok")})
+    assert [a["key"] for a in bm.disks_away()] == ["SER1"]
+    disks.look({})
+    assert bm.disks_away() == [], "no block device at all: that's no answer"
 
 
 @needs_bash
@@ -265,6 +319,14 @@ REFUSED = [
     "Save(<data/ab>) returned error, retrying after 1s: b2_upload_file: 403: no",
     "Fatal: unable to open config file: Stat: Access Denied.",
     "ERROR error connecting to repository: unexpected status code 403",
+    # (from a real run of Kopia against a server that answers 401: the number is all it says)
+    "error connecting to repository: unable to read format blob: unable to complete GetBlob(kopia.repository,0,-1) despite 10 retries: "
+    "error determining sharded path: error getting sharding parameters for storage: ReadStream .shards: 401",
+    'can\'t connect to storage: error retrieving storage config from bucket "room": Access Denied.',
+    '2026/12/10 10:00:00 ERROR : a b.txt: Failed to copy: Error in call to API function "files/upload": expired_access_token/',
+    "2026/12/10 10:00:00 ERROR : : error reading source directory: invalid_access_token/..",
+    "2026/12/10 10:00:00 ERROR : a: Failed to copy: Unknown 401 (401 expired_auth_token)",
+    "2026/12/10 10:00:00 ERROR : a: Failed to copy: InvalidAuthenticationToken: IDX14100: JWT is not well formed",
 ]
 NOT_REFUSED = [
     "2026/12/10 10:00:00 ERROR : room-403/plan.txt: Failed to copy: failed to open source object: open /srv/room-403/plan.txt: permission denied",
@@ -276,6 +338,7 @@ NOT_REFUSED = [
     "Fatal: unable to save snapshot: write /mnt/room-403/r: no space left on device",
     'ERROR Error when processing "room-403/x": unable to open file: open /srv/room-403/x: permission denied',
     "tar: room 403/x: Cannot open: Permission denied",
+    "/srv/status 403: dir_open: [Errno 13] Permission denied: 'status 403'",
     "Repository /srv/403 does not exist.",
     'rsync: [sender] send_files failed to open "/srv/room-403/x": Permission denied (13)',
     "unable to open repository at sftp:me@h:/room-403/r: dial tcp 10.0.0.1:22: connection refused",
@@ -291,6 +354,24 @@ def test_a_refused_login_is_read_from_the_tools_words_not_from_a_name(tmp_path, 
     assert r.stdout.startswith("login rejected") is refused and not r.stderr, r
     hint = BM.failure_hint(line) or ""
     assert ("login was refused" in hint or "login ran out" in hint) is refused, hint
+
+
+@needs_bash
+def test_the_reason_isnt_taken_from_a_notice_about_a_name(tmp_path):
+    """Only rclone's closing "NOTICE: Failed to …" counts: not a note about a file called "Failures …"."""
+    log = tmp_path / "run.log"
+    log.write_text("2026/12/10 10:00:00 ERROR : a.txt: Failed to copy: something odd\n"
+                   "2026/12/10 10:00:00 NOTICE: Family photos.txt: Can't follow symlink without -L/--copy-links\n")
+    why = lambda: subprocess.run(["bash", "-c", BM.WHY_BASH + '\nbm_why "$1"', "x", str(log)], capture_output=True, text=True).stdout      # noqa: E731
+    assert "something odd" in why()
+    log.write_text("2026/12/10 10:00:00 NOTICE: Failure: access denied.txt: Can't follow symlink without -L/--copy-links\n")
+    assert "login" not in why()
+    log.write_text("2026/12/10 10:00:00 NOTICE: Failed to sync: webdav root: 401 Unauthorized\n")
+    assert why().startswith("login rejected")
+
+
+def test_the_hint_finds_the_reason_in_the_middle_of_a_long_text():
+    assert "login was refused" in (BM.failure_hint("started\nReadStream .shards: 401\nended with exit code 1\n") or "")
 
 
 @needs_bash

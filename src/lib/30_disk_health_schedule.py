@@ -227,6 +227,7 @@ open_elsewhere() {{   # what's still open on what wasn't checked today, each wit
 }}
 command -v smartctl >/dev/null || NOTCHK+=("every disk's SMART values: smartctl isn't installed")
 mapfile -t DISKS < <(command -v smartctl >/dev/null && disk_keys)
+(( ${{#DISKS[@]}} )) || ! command -v smartctl >/dev/null || NOTCHK+=("SMART: no disk here has any (a virtual machine's disks, SD cards), or the list of disks couldn't be read")
 declare -A ALIKE=() ALIKE_OK=()      # (the key an older check used for this disk → how many disks it stood for, how many were read today)
 for ROW in "${{DISKS[@]}}"; do
     read -r d ID SERIAL <<< "$ROW"
@@ -269,9 +270,10 @@ for ROW in "${{DISKS[@]}}"; do
         continue
     fi
     rm -f "$U"
-    # (bit 2 = a part of it couldn't be read: that's a check only when both the verdict and the values came)
+    # (bit 2 = a part of it couldn't be read: that's a check only when both the verdict — passed, or failed as the exit status says too —
+    # and the values came)
     if (( ! (HRC & 4) )) || grep -q 'SMART Health Status: *OK' <<< "$A" ||
-            {{ grep -q 'self-assessment test result: PASSED' <<< "$A" && grep -qE '^(ID# ATTRIBUTE_NAME|Critical Warning:)' <<< "$A"; }}; then
+            {{ {{ grep -q 'self-assessment test result: PASSED' <<< "$A" || {{ (( HRC & 24 )) && grep -q 'self-assessment test result: FAILED' <<< "$A"; }}; }} && grep -qE '^(ID# ATTRIBUTE_NAME|Critical Warning:)' <<< "$A"; }}; then
         touch "$K" 2>/dev/null; PASSED[$ID]=1; [ -n "$OLD" ] && ALIKE_OK[$OLD]=$(( ${{ALIKE_OK[$OLD]:-0}} + 1 ))
     else NOTCHK+=("$d: only a part of its SMART values can be read"); fi
     # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
@@ -293,12 +295,16 @@ for ROW in "${{DISKS[@]}}"; do
     [[ "$pu" =~ ^[0-9]+$ ]] && [ "$pu" -ge 90 ] && DL+=("⚠️ @DISK@: the SSD has used $pu% of its rated writes — plan to replace it")
     for L in "${{DL[@]}}"; do found "$ID" "$d" "$L" "$OLD"; done
 done
-# (a note under the shared serial number, from before the disks were told apart: it ends once each of them was checked)
-for OLD in "${{!ALIKE[@]}}"; do [ "${{ALIKE[$OLD]}}" = "${{ALIKE_OK[$OLD]:-0}}" ] && PASSED[$OLD]=1; done
+# (a note under the shared serial number, from before the disks were told apart: it ends once each of them was checked. Only one of the two is
+# here today: which of them had it can't be told, so it stays)
+for OLD in "${{!ALIKE[@]}}"; do [ -e "$STATE/disk-twins-$OLD" ] && (( ${{ALIKE[$OLD]}} < 2 )) && continue; [ "${{ALIKE[$OLD]}}" = "${{ALIKE_OK[$OLD]:-0}}" ] && PASSED[$OLD]=1; done
 if command -v zpool >/dev/null; then
     Z=$(zpool status -x 2>/dev/null)
     if grep -q "no pools available" <<< "$Z"; then :
-    elif [ -z "$Z" ]; then NOTCHK+=("ZFS pools: zpool gave no answer")
+    elif [ -z "$Z" ]; then      # (no pool at all is said on the error output; without its module and a list of known pools there's none either)
+        ZE=$(zpool status -x 2>&1 >/dev/null)
+        grep -q "no pools available" <<< "$ZE" || {{ grep -qi "modules.*loaded" <<< "$ZE" && [ ! -e /etc/zfs/zpool.cache ]; }} ||
+            NOTCHK+=("ZFS pools: zpool gave no answer")
     else
         mapfile -t BADP < <(grep -q "all pools are healthy" <<< "$Z" || {{ sed -n 's/^ *pool: //p' <<< "$Z" | grep . || echo; }})
         # (each pool that's here and isn't named was checked and is fine; an exported one, or one whose disk is away, isn't on this list)
@@ -371,12 +377,18 @@ fi
 def disks_connected() -> set[str] | None:
     """The keys (and serial numbers) of every disk, Btrfs filesystem and ZFS pool that's here now, as the daily check names them.
     None: it can't be told."""
-    script = f"STATE={shlex.quote(str(DISK_STATE_DIR))}; BM_LOOK=1\n{DISK_KEYS_BASH}\ndisk_keys"
-    rc, out = _run_quiet(["bash", "-c", script], timeout=30)
-    rows = [l.split() for l in out.splitlines() if l.startswith("/dev/") and len(l.split()) == 3] if rc == 0 else []
-    if not rows:
+    # (no disk with SMART left is an answer: an SD card or a virtual machine's disk is all that's here now. No block device at all isn't)
+    rc, out = _run_quiet(["lsblk", "-dnpo", "NAME"], timeout=15)
+    if rc != 0 or "/dev/" not in out:
         return None
-    here = {x for r in rows for x in (r[1], r[2], r[0].rsplit("/", 1)[-1])} - {"-"}
+    script = f"STATE={shlex.quote(str(DISK_STATE_DIR))}; BM_LOOK=1\n{DISK_KEYS_BASH}\ndisk_keys; echo done"
+    rc, out = _run_quiet(["bash", "-c", script], timeout=30)
+    if rc != 0 or not out.rstrip().endswith("done"):
+        return None
+    rows = [l.split() for l in out.splitlines() if l.startswith("/dev/") and len(l.split()) == 3]
+    here = {x for r in rows for x in (r[1], r[0].rsplit("/", 1)[-1])}
+    # (a note under the serial number two disks share: it may be about the one that isn't here, unless both are)
+    here |= {r[2] for r in rows if sum(x[2] == r[2] for x in rows) > 1} - {"-"}
     rc, out = _run_quiet(["lsblk", "-rno", "UUID"], timeout=15)
     if rc != 0:
         return None

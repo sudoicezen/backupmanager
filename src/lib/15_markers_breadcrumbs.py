@@ -873,15 +873,21 @@ def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS") -> str:
 DEST_THERE_BASH = r"""
 bm_dest_note() {   # bm_dest_note ADDRESS [CRUMB_PATH CRUMB_ID] — before the backup: which disk the destination is on, and is its breadcrumb there?
     BM_AT="${1#local:}" BM_AT_DEV="" BM_AT_CRUMB="" BM_AT_ID="${3:-}"
-    [[ "$BM_AT" == /* ]] && BM_AT_DEV=$(stat -Lc %d -- "$BM_AT" 2>/dev/null)
+    [[ "$BM_AT" == /* ]] && BM_AT_DEV=$(stat -Lc %d -- "$BM_AT/." 2>/dev/null)     # ("/.": a share mounted on first access is mounted by asking)
     [[ -n "${2:-}" && -n "${3:-}" && -s "$2/$CRUMB_NAME" ]] && BM_AT_CRUMB="$2"
     return 0
+}
+bm_dest_auto() {   # on an automount point (x-systemd.automount): unmounted when nobody used it for a while, mounted again at the next access,
+    # often with another number. Nothing can have been written beside it: opening the folder mounts it, or fails
+    local T F
+    read -r T F < <(findmnt -rn -o TARGET,FSTYPE -T "$BM_AT/." 2>/dev/null | tail -n 1)
+    [[ -n "$T" && "$F" != autofs ]] && findmnt -rn -t autofs -o TARGET 2>/dev/null | grep -qxF -- "$T"
 }
 bm_dest_there() {   # bm_dest_there [COMMAND…] — is it still that place? Asked before a backup counts, before old ones are removed and
     # before a breadcrumb is written. COMMAND reads the repository itself (a server's disk can drop out too). False: BM_GONE says why
     local W SAY="What was written may be in that folder on this computer's own disk (you don't see it while the drive is there)."
     BM_GONE=""
-    if [[ -n "${BM_AT_DEV:-}" && "$(stat -Lc %d -- "$BM_AT" 2>/dev/null)" != "$BM_AT_DEV" ]]; then
+    if [[ -n "${BM_AT_DEV:-}" && "$(stat -Lc %d -- "$BM_AT/." 2>/dev/null)" != "$BM_AT_DEV" ]] && ! bm_dest_auto; then
         BM_GONE="the drive of $BM_AT went away while the backup ran. $SAY"
         return 1
     fi

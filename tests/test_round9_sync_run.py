@@ -212,6 +212,24 @@ def test_two_way_keeps_its_state_when_nothing_was_written(tmp_path, monkeypatch)
     assert tree(s.a) == tree(s.b) and len(tree(s.a)) == 59
 
 
+def test_two_way_doesnt_ask_twice_about_what_was_approved(tmp_path, monkeypatch):
+    """Approved deletions, and a side went away in that run: once it was back, "70 of 100 files deleted" was asked again — with
+    both sides the same already."""
+    _two_way()
+    s = Sync(tmp_path, monkeypatch, "bisync", files=100)
+    assert s.run() == 0, s.log()[-2000:]
+    time.sleep(1.1)
+    for i in range(70):
+        (s.a / f"d{i % 10}" / f"f{i:04}").unlink()
+    assert s.run() == 7 and s.held()
+    _stand_in(tmp_path, s.script, "rclone", f'if [[ "$1" == bisync && "$*" == *" --force"* ]]; then "$REAL" "$@"; RC=$?; pull {shlex.quote(str(s.a))}; exit $RC; fi')
+    assert s.run("--allow-deletes", "70", str(s.b)) == 108, s.log()[-2000:]
+    s.back(s.a)
+    for _ in range(2):
+        assert s.run() == 0, s.log()[-2500:]
+    assert tree(s.a) == tree(s.b) and len(tree(s.a)) == 30
+
+
 def test_bringing_back_never_empties_the_side_it_repairs(tmp_path, monkeypatch):
     """The good side dropped out: the second try emptied the other one, and the log said "The files are back"."""
     _two_way()
@@ -312,6 +330,24 @@ def test_a_backup_into_a_bare_mount_folder_never_counts(tmp_path, monkeypatch, e
     (tmp_path / "bin" / "stat").unlink(missing_ok=True)
     r = run()
     assert r.returncode == 0 and "Backed up to 1 of 1" in r.stdout, r.stdout[-2000:]
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_a_share_mounted_again_by_its_automount_point_isnt_gone(tmp_path, auto):
+    """x-systemd.automount: unmounted while nobody used it, mounted again at the next access with another number — the same place.
+    Without an automount point, another number means another disk."""
+    d = tmp_path / "my nas"
+    d.mkdir()
+    point = str(d).replace(" ", "\\x20")
+    body = f"""
+stat() {{ echo "$N"; }}
+findmnt() {{ case "$*" in *"-t autofs"*) {"printf '%s\\n' " + shlex.quote(point) if auto else ":"} ;; *) printf '%s autofs\\n%s cifs\\n' {shlex.quote(point)} {shlex.quote(point)} ;; esac; }}
+N=64; bm_dest_note {shlex.quote(str(d))}
+bm_dest_there || {{ echo "gone at once"; exit; }}
+N=71; bm_dest_there && echo there || echo "$BM_GONE"
+"""
+    out = subprocess.run(["bash", "-c", BM.DEST_THERE_BASH + body], capture_output=True, text=True).stdout
+    assert (out.strip() == "there") is auto and "gone at once" not in out and (auto or "went away" in out), out
 
 
 @pytest.mark.parametrize("shape", ["native", "imported", "old"])

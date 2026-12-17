@@ -441,10 +441,27 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
     return out, bad
 
 
+def snap_made(name: str, path: str) -> str:
+    """When a Btrfs snapshot was made: the date in its name (the app's own), snapper's note beside it, or the folder's own time (which
+    is that of the folder it was made of: it can be much older)."""
+    m = re.search(r"(\d{4}-\d\d-\d\d)[_T-](\d\d)[-:]?(\d\d)", name)
+    if m:
+        return f"{m[1]} {m[2]}:{m[3]}"
+    try:      # (snapper writes it in UTC)
+        m = re.search(r"<date>([\d-]+ [\d:]+)</date>", Path(os.path.dirname(path), "info.xml").read_text(errors="replace"))
+        if m:
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(datetime.strptime(m[1] + " +0000", "%Y-%m-%d %H:%M:%S %z").timestamp()))
+    except (OSError, ValueError):
+        pass
+    st = os.stat(path)
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(max(st.st_mtime, st.st_ctime)))
+
+
 def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: int = 2000,
-                        deadline: float = 0, unread: list[str] | None = None) -> list[dict]:
-    """ZFS (.zfs/snapshot) and Btrfs read-only snapshots this user can read. unread: filled with the snapshot folders
-    that couldn't be opened (snapper's is root's only) — the others are searched all the same."""
+                        deadline: float = 0, unread: list[str] | None = None, jobs: list[dict] | None = None) -> list[dict]:
+    """ZFS (.zfs/snapshot) and Btrfs read-only snapshots this user can read, the newest first. unread: filled with the snapshot folders
+    that couldn't be opened (snapper's is root's only), or that weren't got to — the others are searched all the same. jobs: the app's
+    snapshot schedules (they may keep theirs in a folder of their own)."""
     skipped = unread if unread is not None else []
 
     def note(where: str, e: OSError) -> None:
@@ -465,27 +482,32 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
             if mp.startswith("/") and os.path.isdir(f"{mp}/.zfs/snapshot/{snapname}"):
                 when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(created))) if created.isdecimal() else ""
                 roots.append((f"{mp}/.zfs/snapshot/{snapname}", f"ZFS {name}", when, mp))
+    places: list[tuple[str, str]] = [(j["dest_dir"], j.get("target") or "/") for j in jobs or []
+                                     if j.get("fs") == "btrfs" and j.get("dest_dir")]
     for line in Path("/proc/mounts").read_text().splitlines() if os.path.exists("/proc/mounts") else []:
         f = line.split()
         if len(f) > 2 and f[2] == "btrfs":
-            for d in ("/.snapshots", "/snapshots", "/@snapshots"):
-                mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[1])      # (a space is written \040 there)
-                base = mp.rstrip("/") + d
-                if os.path.isdir(base):
-                    try:
-                        names = sorted(os.listdir(base), reverse=True)[:30]
-                    except OSError as x:
-                        note(base, x)
-                        continue
-                    for e in names:
-                        p = os.path.join(base, e, "snapshot") if os.path.isdir(os.path.join(base, e, "snapshot")) \
-                            else os.path.join(base, e)
-                        try:
-                            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(p).st_mtime))
-                        except OSError as x:
-                            note(p, x)
-                            continue
-                        roots.append((p, f"Btrfs {e}", when, mp))
+            mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[1])      # (a space is written \040 there)
+            places += [(mp.rstrip("/") + d, mp) for d in ("/.snapshots", "/.backupmanager-snapshots", "/snapshots", "/@snapshots")]
+    for base, mp in dict(places[::-1]).items():      # (a folder named twice: whose snapshots they are, a schedule knows best)
+        if not os.path.isdir(base):
+            continue
+        try:
+            names = os.listdir(base)
+        except OSError as x:
+            note(base, x)
+            continue
+        for e in names:
+            p = os.path.join(base, e, "snapshot") if os.path.isdir(os.path.join(base, e, "snapshot")) else os.path.join(base, e)
+            if not os.path.isdir(p):
+                continue
+            try:
+                roots.append((p, f"Btrfs {e}", snap_made(e, p), mp))
+            except OSError as x:
+                note(p, x)
+    # (the newest first, by their date — by name, number 999 came before 1000, and one schedule's hid another's)
+    roots.sort(key=lambda r: r[2], reverse=True)
+    todo = len({r[0] for r in roots})
     seen = set()
     for root, label, when, orig in roots:
         if root in seen:
@@ -493,6 +515,9 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
         seen.add(root)
         for dirpath, dirs, files in os.walk(root, onerror=lambda e, root=root: note(root, e) if e.filename == root else None):
             if (cancel is not None and cancel.is_set()) or (deadline and time.time() > deadline):
+                if not (cancel is not None and cancel.is_set()):
+                    skipped.append(f"time ran out: {todo - len(seen) + 1} of {todo} snapshots not searched, or not to the end (from "
+                                   f"{when or label} back)")
                 return out
             for nm in dirs + files:
                 p = os.path.join(dirpath, nm)
@@ -507,6 +532,8 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
                                 "size": st.st_size, "mtime": time.strftime("%Y-%m-%d %H:%M",
                                                                            time.localtime(st.st_mtime))})
                     if len(out) >= limit:
+                        skipped.append(f"stopped at {limit} results, in the snapshot of {when or label}: older ones weren't all searched. "
+                                       "Type more of the name")
                         return out
     return out
 

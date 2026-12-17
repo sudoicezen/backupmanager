@@ -168,13 +168,23 @@ def _binary_path(tool: str) -> str:
     return ""
 
 
+def is_snap(path: str) -> bool:
+    return path.startswith("/snap/") or os.path.realpath(path) == "/usr/bin/snap"      # (/snap/bin/x → /usr/bin/snap)
+
+
 def package_owner(path: str, pm: str | None) -> str:
     """Package that installed this file, or '' for a manually installed binary."""
     if not path or not pm:
         return ""
     cands = list(dict.fromkeys([path, os.path.realpath(path)]))
+    if is_snap(path):      # (its link ends at /usr/bin/snap: that's the package snapd's, not this tool's)
+        return ""
     base = os.path.basename(path)
-    cands += [f"{d}/{base}" for d in ("/usr/bin", "/bin", "/usr/sbin", "/sbin") if f"{d}/{base}" not in cands]
+    for c in (f"{d}/{base}" for d in ("/usr/bin", "/bin", "/usr/sbin", "/sbin")):
+        # (the same file under another name, /bin and /usr/bin — never a package's copy beside the one that runs)
+        with contextlib.suppress(OSError):
+            if c not in cands and os.path.samefile(c, path):
+                cands.append(c)
     for c in cands:
         if pm == "apt":
             rc, out = _run_quiet(["dpkg", "-S", c], timeout=15)
@@ -307,7 +317,7 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
     target = max([t for t in (cand, up) if t] or [inst or ()])
     notes: list[tuple[str, str]] = []
     w = shutil.which(tool) or ""
-    if w.startswith("/snap/") or os.path.realpath(w) == "/usr/bin/snap":   # (/snap/bin/x → /usr/bin/snap)
+    if is_snap(w):
         # (a snap is closed off: it can't read hidden folders in your home (rclone's config), root's folders, or mount)
         notes.append(("warn", f"This {tool} is a snap: it can't read hidden folders in your home folder (where its "
                               "settings are) or root's folders, and rclone mount doesn't work in it — scheduled jobs "
@@ -425,14 +435,14 @@ def tool_update_report(state: dict, remotes: list[dict] | None = None,
         running = tool_running_version(t)
         installed = info.get("installed") or running
         foreign = bool(info.get("foreign"))
-        kind = "aur" if foreign else ("pkg" if pkg else "manual")
+        kind = "snap" if is_snap(path) else "aur" if foreign else ("pkg" if pkg else "manual")
         row = {
             "id": t, "label": TOOL_LABELS.get(t, t), "path": path, "pkg": pkg, "kind": kind,
             "installed": installed, "running": running,
             "repo": info.get("candidate", "") if pkg else "",
             "upstream": upstream_latest(t, cache),
             "source": {"pkg": f"{pm} package {pkg}", "aur": f"AUR package {pkg}",
-                       "manual": f"manual binary {path}"}[kind],
+                       "snap": f"snap {path}", "manual": f"manual binary {path}"}[kind],
         }
         inst_t, repo_t, up_t = _vt(installed), _vt(row["repo"]), _vt(row["upstream"])
         update = None
@@ -465,6 +475,9 @@ def tool_update_report(state: dict, remotes: list[dict] | None = None,
         elif update in ("pkg", "aur"):
             row["status"] = f"⬆️ update available: {row['repo']}"
             row["severity"] = 1
+        elif kind == "snap":
+            row["status"] = "ℹ️ a snap: its note says what doesn't work in one"
+            row["severity"] = 0
         elif update == "self":
             row["status"] = f"⬆️ {row['upstream']} available (self-update)"
             row["severity"] = 1

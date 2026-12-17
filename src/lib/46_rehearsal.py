@@ -1050,25 +1050,25 @@ def dr_walk(ctx: dict, snap: dict) -> tuple[list[tuple[str, str, int]], str]:
                 out.append((n["path"], "dir" if n.get("type") == "dir" else "file", int(n.get("size") or 0)))
         return out, "" if rc == 0 else txt[-400:]
     if kind == "borg":
-        r = subprocess.run(["borg", "list", "--json-lines", f"::{snap['id']}"], capture_output=True, text=True,
-                           errors="replace", env=_ctx_env(ctx), timeout=7200)
-        for line in r.stdout.splitlines():
+        rc, txt = _run_quiet(["borg", "list", "--json-lines", f"::{snap['id']}"], env=_ctx_env(ctx), timeout=7200)
+        for line in txt.splitlines():
             try:
                 it = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(it, dict):
+                continue
             out.append(("/" + it.get("path", "").lstrip("/"), "dir" if it.get("type") == "d" else "file",
                         int(it.get("size") or 0)))
-        return out, "" if r.returncode == 0 else (r.stderr or "")[-400:]
+        return out, "" if rc == 0 else txt[-400:] or "borg gave no answer"
     src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
-    r = subprocess.run(["kopia", "ls", "-l", "-r", snap["root"]], capture_output=True, text=True, env=_ctx_env(ctx),
-                       errors="replace", timeout=7200)
-    for line in r.stdout.splitlines():
+    rc, txt = _run_quiet(["kopia", "ls", "-l", "-r", snap["root"]], env=_ctx_env(ctx), timeout=7200)
+    for line in txt.splitlines():
         m = re.match(r"^(\S+)\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+\S+\s+\S+\s+(.+)$", line)
         if m:
             name = m.group(4).rstrip("/")
             out.append((src.rstrip("/") + "/" + name, "dir" if m.group(1).startswith("d") else "file", int(m.group(2))))
-    return out, "" if r.returncode == 0 else (r.stderr or "")[-400:]
+    return out, "" if rc == 0 else txt[-400:] or "kopia gave no answer"
 
 
 def dr_read(ctx: dict, snap: dict, path: str) -> str | None:

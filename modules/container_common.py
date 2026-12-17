@@ -586,14 +586,18 @@ def stack_services(containers: list[dict]) -> dict[str, int]:
     return out
 
 
+def _podman_answer(*args: str) -> tuple[int, str]:
+    """(exit code, output) of a quick podman question; one that hangs is an answer too (not an app that ends)."""
+    return bm._run_quiet(["podman", *args], timeout=30)
+
+
 def podman_stack_services(project: str, running_only: bool = True) -> dict[str, int]:
     """The same count for a stack podman-compose started (by its labels — it names containers proj_svc_1, not Docker's
     proj-svc-1, so names can't be compared)."""
-    r = subprocess.run(["podman", "ps", *([] if running_only else ["-a"]), "--filter",
-                        f"label=io.podman.compose.project={project}", "--format",
-                        '{{index .Labels "com.docker.compose.service"}}'], capture_output=True, text=True, timeout=30)
+    rc, txt = _podman_answer("ps", *([] if running_only else ["-a"]), "--filter", f"label=io.podman.compose.project={project}",
+                             "--format", '{{index .Labels "com.docker.compose.service"}}')
     out: dict[str, int] = {}
-    for sv in r.stdout.split() if r.returncode == 0 else []:
+    for sv in txt.split() if rc == 0 else []:
         out[sv] = out.get(sv, 0) + 1
     return out
 
@@ -2666,7 +2670,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
             if not pod:
                 blockers.append("Podman isn't installed here.")
             else:
-                if subprocess.run(["podman", "ps", "-q"], capture_output=True, timeout=30).returncode != 0:
+                if _podman_answer("ps", "-q")[0] != 0:
                     blockers.append("Podman doesn't answer as you (try `podman ps` in a terminal; after an update "
                                     "`podman system migrate` often fixes it).")
                 # (podman-compose itself — never `podman compose`: it may hand over to Docker's own compose tool,
@@ -2691,9 +2695,10 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 unpriv = 1024
             info = podman_move_check(s, infos, os.getuid(), str(bm.HOME), unpriv)
             if pod:
-                r = subprocess.run(["podman", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True,
-                                   timeout=30)
-                clash = sorted(set(r.stdout.split()) & set(names))   # (services with their own container_name)
+                rc, txt = _podman_answer("ps", "-a", "--format", "{{.Names}}")
+                if rc != 0:
+                    blockers.append("Podman couldn't list its containers, so whether these names are free isn't known.")
+                clash = sorted(set(txt.split() if rc == 0 else []) & set(names))   # (services with their own container_name)
                 if clash:
                     blockers.append(f"Podman already has container(s) called {', '.join(clash)}.")
                 if podman_stack_services(s["name"], running_only=False):   # (podman-compose names them proj_svc_1)
@@ -3892,7 +3897,8 @@ echo ">>> ✅ Restored {name} — start its containers again."
         script = f"""set -uo pipefail
 umask 077
 mkdir -p {shlex.quote(work_dir)} || exit 1
-out={shlex.quote(os.path.join(work_dir, name))}
+final={shlex.quote(os.path.join(work_dir, name))}
+out="$final.partial"      # (its real name only once it's whole)
 echo ">>> Packing {len(paths)} item(s) into $out"
 {S}tar {'--zstd' if zst else '-z'} -C / -cpf "$out" {rels}
 rc=$?
@@ -3904,14 +3910,16 @@ if [ $rc -gt 1 ]; then echo "❌ tar failed (exit $rc)"; rm -f "$out"; exit $rc;
             script += f"""echo ">>> Encrypting (AES-256)"
 printf '%s' "$BM_PW" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric \\
     --cipher-algo AES256 -o "$out.gpg" "$out" || {{ echo "❌ gpg failed"; rm -f "$out" "$out.gpg"; exit 1; }}
-rm -f "$out"; out="$out.gpg"
+rm -f "$out"; out="$out.gpg"; final="$final.gpg"
 """
         if not local:
             script += f"""echo ">>> Uploading to "{shlex.quote(dest)}
-rclone copyto --progress "$out" {shlex.quote(dest.rstrip('/') + '/')}"$(basename "$out")" || {{ rc=$?; rm -f "$out"; exit $rc; }}
+rclone copyto --progress "$out" {shlex.quote(dest.rstrip('/') + '/')}"$(basename "$final")" || {{ rc=$?; rm -f "$out"; exit $rc; }}
 rm -f "$out"
 """
-        script += f'echo ">>> ✅ Saved: "{shlex.quote(dest.rstrip("/") + "/")}"$(basename "$out")"\n'
+        else:
+            script += 'mv -- "$out" "$final" || { echo "❌ It couldn\'t be given its name: $out"; exit 1; }\n'
+        script += f'echo ">>> ✅ Saved: "{shlex.quote(dest.rstrip("/") + "/")}"$(basename "$final")"\n'
         env = dict(os.environ)
         if pw:
             env["BM_PW"] = pw

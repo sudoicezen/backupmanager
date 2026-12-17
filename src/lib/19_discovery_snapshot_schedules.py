@@ -330,26 +330,40 @@ def scan_clonezilla_location(loc: str) -> tuple[list[dict], str]:
     images: list[dict] = []
     if not is_rclone_remote(loc):
         base = Path(os.path.expanduser(loc))
-        if not base.is_dir():
-            return [], "folder does not exist"
-        for marker in sorted(base.glob("*/clonezilla-img")):
+        try:
+            if not base.is_dir():
+                return [], "folder does not exist"
+            markers = sorted(base.glob("*/clonezilla-img"))
+        except OSError as e:
+            return [], f"couldn't be read: {e.strerror or e}"
+        for marker in markers:
             img = marker.parent
             detail = ""
             for f in ("disk", "parts"):
-                if (img / f).exists():
+                try:
                     detail = f"{f}: {(img / f).read_text(errors='replace').strip()}"
+                    break
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    detail = f"{f}: couldn't be read ({e.strerror or e})"
                     break
             images.append({"name": img.name, "location": loc, "detail": detail})
         return images, ""
     if not shutil.which("rclone"):
         return [], "rclone is not installed"
-    res = subprocess.run(
-        ["rclone", "lsf", "-R", "--files-only", "--max-depth", "2",
-         "--include", "clonezilla-img", "--include", "disk", "--include", "parts", loc],
-        capture_output=True, text=True, timeout=300,
-    )
+    try:
+        res = subprocess.run(
+            ["rclone", "lsf", "-R", "--files-only", "--max-depth", "2",
+             "--include", "clonezilla-img", "--include", "disk", "--include", "parts", loc],
+            capture_output=True, text=True, errors="replace", timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        return [], "listing it took longer than 5 minutes: not looked through"
+    except OSError as e:
+        return [], f"rclone couldn't be started: {e.strerror or e}"
     if res.returncode != 0:
-        return [], (res.stderr or "listing failed").strip().splitlines()[-1]
+        return [], (res.stderr.strip() or "listing failed").splitlines()[-1]
     by_dir: dict[str, set[str]] = {}
     for line in res.stdout.splitlines():
         d, _, name = line.strip().rpartition("/")
@@ -367,6 +381,33 @@ def scan_clonezilla_location(loc: str) -> tuple[list[dict], str]:
 
 
 # --- ZFS / BTRFS SNAPSHOT HELPERS ---
+def remote_file_there(loc: str) -> tuple[bool | None, str]:
+    """Is there something called that on the rclone remote? None: couldn't look (and why)."""
+    where, _, name = loc.partition(":")
+    folder, _, name = name.rstrip("/").rpartition("/")
+    rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", "--", f"{where}:{folder or ('/' if loc.startswith(where + ':/') else '')}"],
+                         timeout=90)
+    if rc == 3:      # (rclone: that folder isn't there yet)
+        return False, ""
+    if rc != 0:
+        return None, out.strip()[-600:] or "rclone gave no answer"
+    return name in {x.rstrip("/") for x in out.splitlines()}, ""
+
+
+def snap_send_script(sender: str, dest: str) -> str:
+    """Bash: a snapshot's stream to a file or rclone remote. Under NAME.partial until it's whole: a send that's cut off never leaves
+    something that looks like a finished copy. Exit code 9: failed, and the partial file couldn't be deleted."""
+    d, part = shlex.quote(dest), shlex.quote(dest + ".partial")
+    if is_rclone_remote(dest):
+        sink, name_it, drop = f"rclone rcat --timeout=30m {part}", f"rclone moveto --timeout=30m {part} {d}", \
+            (f"rclone deletefile {part} 2>/dev/null || {{ L=$(rclone lsf {part} 2>/dev/null); R=$?; "      # (3, 4: it isn't there)
+             '(( R == 3 || R == 4 )) || { (( R == 0 )) && [[ -z "$L" ]]; }; }')
+    else:      # (a whole dataset: for your eyes only)
+        sink, name_it, drop = f"(umask 077; cat > {part})", f"mv -n -- {part} {d} && [[ ! -e {part} ]]", f"rm -f -- {part}"
+    return (f"set -o pipefail\ntrap : INT      # (Ctrl+C ends the sending; what's left is still tidied up)\n"
+            f"{sender} | zstd -T0 -c | {sink} && {name_it} && exit 0\n{drop} || exit 9\nexit 1")
+
+
 def _priv(cmd: list[str], ok_msg: str) -> tuple[bool, str]:
     res = _run_maybe_sudo(cmd)
     if res.returncode == 0:

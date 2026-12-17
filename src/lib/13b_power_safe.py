@@ -56,10 +56,28 @@ bm_place() {   # bm_place TEMP FINAL: a finished file gets its name: written out
 FLUSH_FILE_SH = ("E=$(LC_ALL=C sync -- \"$1\" 2>&1) || case \"$E\" in *\"nput/output error\"*|*\"o space left\"*|*\"uota exceeded\"*) "
                  "echo \"    $E\" >&2; exit 1 ;; *) sync ;; esac")
 
-# A restore counts as done when its files are on the disk: RESTORE_FLUSH_SH N PLACE… COMMAND…
+# A restore counts as done when its files are on the disk: RESTORE_FLUSH_SH N PLACE… N FOLDER-ABOVE… COMMAND…
+# (restic gives the folders above what it brings back the owner and permissions of the backup: one you closed since was open again, and as root
+# /home/you got the old computer's user number. They're put back, also when the restore is stopped in the middle)
 RESTORE_FLUSH_SH = FLUSH_BASH + r"""
 N=$1; shift; P=("${@:1:N}"); shift "$N"
-"$@"; R=$?
+N=$1; shift; UP=("${@:1:N}"); shift "$N"
+WAS=(); for d in "${UP[@]}"; do [[ -d "$d" && ! -L "$d" ]] && WAS+=("$(stat -c '%i %u:%g %a' -- "$d") $d"); done
+up_back() {
+    local w i o m d I O M
+    for w in "${WAS[@]}"; do
+        read -r i o m d <<<"$w"; d="${w#"$i $o $m "}"
+        [[ -d "$d" && ! -L "$d" ]] && read -r I O M < <(stat -c '%i %u:%g %a' -- "$d") && [[ "$I" == "$i" ]] || continue
+        [[ "$O" == "$o" ]] || chown -- "$o" "$d" 2>/dev/null
+        [[ "$O $M" == "$o $m" ]] || chmod -- "$m" "$d"
+    done
+}
+trap up_back EXIT
+"$@" <&0 & C=$!
+trap 'kill "$C" 2>/dev/null' INT TERM HUP
+while :; do wait "$C"; R=$?; kill -0 "$C" 2>/dev/null || break; done
+trap - INT TERM HUP
+up_back
 (( R == 0 )) || exit "$R"
 for p in "${P[@]}"; do
     while [[ ! -e "$p" && "$p" == /?* ]]; do p=$(dirname -- "$p"); done
@@ -80,7 +98,9 @@ def restore_on_disk(cmd: list[str], places: list[str]) -> list[str]:
             where.setdefault(os.stat(q).st_dev, p)
         except OSError:
             where.setdefault(p, p)
-    return [*sudo, "bash", "-c", RESTORE_FLUSH_SH, "restore", str(len(where)), *where.values(), *cmd[len(sudo):]]
+    at = [os.path.abspath(p) for p in places]
+    above = sorted({d for p in at for d in map(str, Path(p).parents) if not any(d == x or d.startswith(x.rstrip("/") + "/") for x in at)}, key=len)
+    return [*sudo, "bash", "-c", RESTORE_FLUSH_SH, "restore", str(len(where)), *where.values(), str(len(above)), *above, *cmd[len(sudo):]]
 
 
 def on_disk_problem(path: str) -> str:

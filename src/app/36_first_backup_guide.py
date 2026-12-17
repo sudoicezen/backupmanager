@@ -138,17 +138,19 @@
     def _fb_kind_find(self, kind: str) -> None:
         self.call_from_thread(self.set_status, "🔍 Looking for " + {"app": "compose apps", "db": "databases",
                                                                    "vm": "virtual machines"}[kind] + "…")
+        err = ""
         try:
             if kind == "app":
                 found = dr_host_stacks()
+                if found is None:
+                    found, err = [], "⚠️ Docker / Podman couldn't list its compose apps, so this isn't sure. Try again in a moment."
             elif kind == "db":
-                found = [d for d in detect_databases([]).get("dbs", [])]
+                res = detect_databases([])
+                found, err = res.get("dbs", []), "\n".join(res.get("notes", []))
             else:
                 found = vm_rows(self.state)
         except Exception as e:  # noqa: BLE001
             found, err = [], str(e)
-        else:
-            err = ""
         self.call_from_thread(self._fb_kind_pick, kind, found, err)
 
     def _fb_kind_pick(self, kind: str, found: list, err: str = "") -> None:

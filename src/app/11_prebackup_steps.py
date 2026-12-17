@@ -72,7 +72,8 @@
 
     def _presteps_add_dbmore(self, kind: str, job: dict, saved) -> None:
         cli = container_cli_plain() or "docker"
-        names = [x for x in _run_quiet([cli, "ps", "--format", "{{.Names}}"], timeout=15)[1].split() if x]
+        rc, out = _run_quiet([cli, "ps", "--format", "{{.Names}}"], timeout=15)
+        names = [x for x in out.split() if x] if rc == 0 else []
         srcs = job_sources(job) if kind != "backrest" else []
         fields = [
             {"kind": "select", "id": "type", "label": "Kind:", "value": "sqlite",
@@ -80,7 +81,8 @@
                          ("MongoDB container (mongodump)", "mongodb"), ("Redis container (its dump.rdb)", "redis")]},
             {"kind": "input", "id": "path", "label": "SQLite: the database file:", "value": ""},
             {"kind": "select", "id": "container", "label": "MongoDB / Redis: container:",
-             "value": names[0] if names else "", "options": [(n, n) for n in names] or [("(none running)", "")]},
+             "value": names[0] if names else "", "options": [(n, n) for n in names] or
+             [("(none running)" if rc == 0 else f"({cli} didn't answer — try again)", "")]},
             {"kind": "input", "id": "folder", "browse": "folder",
              "label": "Put the dumps in (any folder — if this job doesn't back it up, you're offered to add it):",
              "value": os.path.join(srcs[0], "db-dumps") if srcs else str(Path.home() / "db-dumps")},
@@ -510,12 +512,16 @@
         plain = container_cli_plain()
         cli = _container_cli()
         found = list_db_containers(cli) if cli else []
+        silent, found = found is None, found or []
         folders = self._job_folders(kind, job)
         default_folder = (folders[0] + "/db-dumps") if folders else str(HOME / "db-dumps")
         fields: list[dict] = []
         if not cli:
             fields.append({"kind": "note", "value": "[yellow]Docker / Podman isn't available — enter the container "
                                                     "name by hand.[/yellow]"})
+        elif silent:
+            fields.append({"kind": "note", "value": f"[yellow]{cli[-1]} didn't answer, so the running databases aren't listed — "
+                                                    "enter the container name by hand, or try again.[/yellow]"})
         elif not _root_hook(kind, job) and not plain:
             fields.append({"kind": "note", "value": "[yellow]⚠️ Your user can't run docker without sudo, and this job "
                                                     "runs as you, so the dump would fail. Add yourself to the docker "
@@ -595,7 +601,8 @@
         rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.State}}"], timeout=20)
         conts = [l.split("\t") for l in out.splitlines() if l.count("\t") >= 2] if rc == 0 else []
         if not conts:
-            self._result("⏸ Pause containers", False, "No containers found.")
+            self._result("⏸ Pause containers", False, "No containers found." if rc == 0 else
+                         f"Couldn't ask which containers there are: {out.strip()[-200:]}")
             return
         folders = [os.path.realpath(os.path.expanduser(f)) for f in self._job_folders(kind, job)]
         rc2, mo = _run_quiet(cli + ["inspect", "-f", "{{.Name}}|{{range .Mounts}}{{.Source}};{{end}}"] +

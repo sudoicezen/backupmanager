@@ -24,6 +24,7 @@ class Engine:
         self.base = [name]            # becomes ["sudo", "-n", name] when the socket needs root
         self.compose: list[str] | None = None
         self.problem = ""
+        self.failed = ""              # why the last list couldn't be read (a list is None then, never an empty one)
         self.rootless = name == "podman"   # (root inside a container is you outside: set for docker in detect)
 
     def run(self, *args: str, timeout: int = 60) -> tuple[int, str]:
@@ -35,8 +36,9 @@ class Engine:
         except subprocess.TimeoutExpired:
             return 124, f"{self.name} {' '.join(args[:2])} didn't answer within {timeout}s"
 
-    def detect(self, app) -> bool:
-        """Can we talk to it, and how (directly, or with sudo)? Also finds the compose command."""
+    def detect(self, app, ask: bool = True) -> bool:
+        """Can we talk to it, and how (directly, or with sudo)? Also finds the compose command. ask: the sudo password may be
+        asked for (it takes the screen: never on the page's own timed refresh)."""
         if not shutil.which(self.name):
             self.problem = f"{self.name} isn't installed on this computer."
             return False
@@ -53,6 +55,10 @@ class Engine:
             return False
         if rc != 0 and re.search(r"permission denied|connect to the docker daemon|Cannot connect", out, re.I):
             if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+                if not ask:
+                    self.problem = (f"{self.name} needs your sudo password here (your user isn't in the '{self.name}' group) — "
+                                    "press 🔄 Refresh to give it.")
+                    return False
                 ok = app.call_from_thread(app._prime_sudo)
                 if not ok:
                     self.problem = (f"{self.name} needs root here (your user isn't in the '{self.name}' group) and "
@@ -79,8 +85,18 @@ class Engine:
             self.compose = None
         return True
 
-    # -- lists, normalised between docker's one-JSON-per-line and podman's JSON arrays
-    def _json_rows(self, out: str) -> list[dict]:
+    # -- lists, normalised between docker's one-JSON-per-line and podman's JSON arrays. Each is None when it couldn't be
+    # asked (no sudo any more, the service stopped or is restarting): "no answer" read as "there are none" showed running
+    # stacks as down
+    def _ask_rows(self, *args: str, timeout: int = 60) -> list[dict] | None:
+        rc, out = self.run(*args, "--format", "json" if self.name == "podman" else "{{json .}}", timeout=timeout)
+        rows = self._json_rows(out) if rc == 0 else None
+        if rows is None:
+            last = [x for x in out.strip().splitlines() if x.strip()][-1:] if rc else ["an answer that can't be read"]
+            self.failed = f"{self.name} {' '.join(x for x in args if not x.startswith('-'))}: {(last or ['no answer'])[0].strip()[:200]}"
+        return rows
+
+    def _json_rows(self, out: str) -> list[dict] | None:
         out = out.strip()
         if not out:
             return []
@@ -88,19 +104,20 @@ class Engine:
             try:
                 return json.loads(out)
             except ValueError:
-                return []
+                return None
         rows = []
         for line in out.splitlines():
             try:
                 rows.append(json.loads(line))
             except ValueError:
                 pass
-        return rows
+        return rows or None
 
-    def containers(self) -> list[dict]:
-        rc, out = self.run("ps", "-a", "--no-trunc", "--format", "json" if self.name == "podman" else "{{json .}}")
-        rows = []
-        for c in self._json_rows(out) if rc == 0 else []:
+    def containers(self) -> list[dict] | None:
+        got, rows = self._ask_rows("ps", "-a", "--no-trunc"), []
+        if got is None:
+            return None
+        for c in got:
             names = c.get("Names")
             name = names[0] if isinstance(names, list) and names else (names or c.get("Name") or "")
             labels = c.get("Labels") or {}
@@ -124,19 +141,18 @@ class Engine:
         return rows
 
     def stats(self) -> dict[str, tuple[str, str]]:
-        rc, out = self.run("stats", "--no-stream", "--format", "json" if self.name == "podman" else "{{json .}}",
-                           timeout=40)
         res = {}
-        for s in self._json_rows(out) if rc == 0 else []:
+        for s in self._ask_rows("stats", "--no-stream", timeout=40) or []:      # (no answer: the two columns stay empty)
             name = s.get("Name") or s.get("name") or ""
             res[name] = (s.get("CPUPerc") or s.get("cpu_percent") or s.get("CPU") or "",
                          (s.get("MemUsage") or s.get("mem_usage") or s.get("MemPerc") or "").split(" / ")[0])
         return res
 
-    def images(self) -> list[dict]:
-        rc, out = self.run("images", "--format", "json" if self.name == "podman" else "{{json .}}")
-        rows = []
-        for i in self._json_rows(out) if rc == 0 else []:
+    def images(self) -> list[dict] | None:
+        got, rows = self._ask_rows("images"), []
+        if got is None:
+            return None
+        for i in got:
             if "Repository" in i:
                 ref = f"{i.get('Repository')}:{i.get('Tag')}"
                 size = i.get("Size") or ""
@@ -151,22 +167,29 @@ class Engine:
                          "size": size, "created": created, "dangling": ref.startswith("<none>")})
         return rows
 
-    def volumes(self) -> list[dict]:
-        rc, out = self.run("volume", "ls", "--format", "json" if self.name == "podman" else "{{json .}}")
-        vols = [{"name": v.get("Name") or v.get("name") or "", "driver": v.get("Driver") or v.get("driver") or ""}
-                for v in (self._json_rows(out) if rc == 0 else [])]
-        rc, out = self.run("volume", "ls", "-q", "--filter", "dangling=true")
-        unused = set(out.split()) if rc == 0 else set()
+    def _unused(self, *args: str) -> set[str] | None:
+        rc, out = self.run(*args)
+        if rc != 0:
+            self.failed = f"{self.name} {args[0]} ls: {(out.strip().splitlines() or ['no answer'])[-1][:200]}"
+            return None
+        return set(out.split())
+
+    def volumes(self) -> list[dict] | None:
+        got = self._ask_rows("volume", "ls")
+        unused = self._unused("volume", "ls", "-q", "--filter", "dangling=true") if got is not None else None
+        if got is None or unused is None:
+            return None
+        vols = [{"name": v.get("Name") or v.get("name") or "", "driver": v.get("Driver") or v.get("driver") or ""} for v in got]
         for v in vols:
             v["unused"] = v["name"] in unused
         return vols
 
-    def networks(self) -> list[dict]:
-        rc, out = self.run("network", "ls", "--format", "json" if self.name == "podman" else "{{json .}}")
-        nets = [{"name": n.get("Name") or n.get("name") or "", "driver": n.get("Driver") or n.get("driver") or ""}
-                for n in (self._json_rows(out) if rc == 0 else [])]
-        rc, out = self.run("network", "ls", "--filter", "dangling=true", "--format", "{{.Name}}")
-        unused = set(out.split()) if rc == 0 else set()
+    def networks(self) -> list[dict] | None:
+        got = self._ask_rows("network", "ls")
+        unused = self._unused("network", "ls", "--filter", "dangling=true", "--format", "{{.Name}}") if got is not None else None
+        if got is None or unused is None:
+            return None
+        nets = [{"name": n.get("Name") or n.get("name") or "", "driver": n.get("Driver") or n.get("driver") or ""} for n in got]
         for n in nets:
             n["unused"] = n["name"] in unused and n["name"] not in ("bridge", "host", "none", "podman")
             n["subnet"] = ""
@@ -184,15 +207,26 @@ class Engine:
                 n["internal"] = bool(d.get("Internal") or d.get("internal"))
         return nets
 
-    def inspect(self, *names: str) -> list[dict]:
+    def inspect(self, *names: str) -> list[dict] | None:
+        """What it knows of these containers or images; one that's gone is left out. None: nothing came back, so it couldn't be
+        asked (or none of them is there) — never "they have no folders"."""
         # (stdout only: one container gone between ps and inspect makes docker exit 1, print the others as JSON on
-        # stdout and the error on stderr)
+        # stdout and the error on stderr. With the service away it prints an empty list, and exits 1)
+        err = ""
         try:
             r = subprocess.run(self.base + ["inspect", *names], capture_output=True, text=True, timeout=60)
-            txt = (r.stdout or "").strip()
-            return json.JSONDecoder().raw_decode(txt, txt.index("["))[0] if "[" in txt else []
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            return []
+            txt, err = (r.stdout or "").strip(), (r.stderr or "").strip()
+            got = json.JSONDecoder().raw_decode(txt, txt.index("["))[0] if "[" in txt else []
+            if got or (r.returncode == 0 and "[" in txt):
+                return got
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            err = str(e)
+        self.failed = f"{self.name} inspect: {(err.splitlines() or ['no answer'])[-1][:200]}"
+        return None
+
+    def inspect_one(self, name: str) -> dict | None:
+        """One container's or image's details, or None when it couldn't be asked."""
+        return (self.inspect(name) or [None])[0]
 
 
 def container_data_paths(info: dict) -> list[str]:
@@ -1459,6 +1493,7 @@ class Page:
         self.networks: list[dict] = []
         self.updates: set[str] = set()          # container names whose image has a newer pull
         self._busy = False
+        self._unread: list[str] = []            # lists that couldn't be read at the last look
         self._last = -60.0             # (time.monotonic: a clock change never stops the refreshing)
 
     # -- building
@@ -1521,32 +1556,40 @@ class Page:
         if self._busy or (not force and time.monotonic() - self._last < 5):
             return
         self._busy = True
-        self.app.run_worker(self._load, thread=True, group=f"{self.p}-load")
+        self.app.run_worker(lambda: self._load(force), thread=True, group=f"{self.p}-load")
 
-    def _load(self) -> None:
+    def _load(self, ask: bool = False) -> None:
+        """ask: someone opened the page or pressed 🔄 Refresh (sudo's password may be asked for)."""
         try:
             if not self.ready:
-                self.ready = self.eng.detect(self.app)
-            if not self.ready:
+                self.ready = self.eng.detect(self.app, ask)
+            cs = self.eng.containers() if self.ready else None
+            if self.ready and cs is None and ask:
+                # (it answered before: sudo's password time ran out, or its service restarted — looked at anew, once)
+                self.ready = self.eng.detect(self.app, ask)
+                cs = self.eng.containers() if self.ready else None
+            if cs is None:
+                if self.ready:
+                    self.ready, self.eng.problem = False, f"{self.eng.name} doesn't answer ({self.eng.failed})."
                 self.app.call_from_thread(self._show_problem)
                 return
-            cs = self.eng.containers()
             stats = self.eng.stats() if any(c["state"] == "running" for c in cs) else {}
             for c in cs:
                 c["cpu"], c["mem"] = stats.get(c["name"], ("", ""))
-            ims, vols = self.eng.images(), self.eng.volumes()
-            self.networks = self.eng.networks()
-            try:     # (stacks run from inside a manager's container: their labels carry that container's paths)
-                self._infos = self.eng.inspect(*[c["name"] for c in cs]) if cs else []
-            except Exception:
-                self._infos = []
-            self.app.call_from_thread(self._render, cs, ims, vols)
+            ims, vols, nets = self.eng.images(), self.eng.volumes(), self.eng.networks()
+            # (a list that couldn't be read: what was shown before stays, and it's said)
+            self._unread = [w for w, x in (("images", ims), ("volumes", vols), ("networks", nets)) if x is None]
+            self.networks = self.networks if nets is None else nets
+            # (stacks run from inside a manager's container: their labels carry that container's paths)
+            self._infos = (self.eng.inspect(*[c["name"] for c in cs]) if cs else []) or []
+            self.app.call_from_thread(self._render, cs, self.images if ims is None else ims, self.volumes if vols is None else vols)
         finally:
             self._busy = False
             self._last = time.monotonic()
 
     def _show_problem(self) -> None:
-        self.app.query_one(f"#{self.p}-status", bm.Label).update(f"❌ {self.eng.problem}")
+        self.app.query_one(f"#{self.p}-status", bm.Label).update(
+            f"❌ {bm.escape_markup(self.eng.problem)}" + (" What's listed below is from before." if self.containers or self.stacks else ""))
 
     def _render(self, cs, ims, vols) -> None:
         self.containers, self.images, self.volumes = cs, ims, vols
@@ -1612,6 +1655,7 @@ class Page:
         self.app.query_one(f"#{self.p}-status", bm.Label).update(
             f"{self.eng.name}{via}: {running} running of {len(cs)} containers, {len(self.stacks)} compose stack(s), "
             f"{len(ims)} images, {len(vols)} volumes" + (f" — [bold]{bad} need attention[/bold]" if bad else "")
+            + (f" — ⚠️ the {' and '.join(self._unread)} couldn't be read now" if self._unread else "")
             + ("" if self.eng.compose else (" — compose isn't installed (Debian / Ubuntu: sudo apt install "
                                             "docker-compose-v2, or docker-compose)" if self.eng.name == "docker"
                                             else " — compose isn't installed (podman-compose)")))
@@ -2034,10 +2078,18 @@ class Page:
         n = c["name"]
 
         def work() -> None:
-            info = (self.eng.inspect(n) or [{}])[0]
+            info = self.eng.inspect_one(n)
+            if info is None:
+                self._cant_ask(f"🧑 {n}: whose files", n)
+                return
             cu = str((info.get("Config") or {}).get("User") or "")
             self.app.call_from_thread(self._run_as_show, c, info, self._run_as_plan(c.get("image", ""), cu))
         self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    def _cant_ask(self, title: str, name: str) -> None:
+        """(from a worker thread) No answer about a container: said as that, never "it has nothing"."""
+        self.app.call_from_thread(self.app._result, title, False, f"Couldn't ask {self.eng.name} about {name}, so nothing was done. "
+                                  f"Try again in a moment.\n\n{self.eng.failed}")
 
     def _run_as_show(self, c: dict, info: dict, plan: dict) -> None:
         n, uid, gid = c["name"], os.getuid(), os.getgid()
@@ -2105,8 +2157,12 @@ class Page:
 
     def to_compose(self, c: dict) -> None:
         def work() -> None:
-            info = (self.eng.inspect(c["name"]) or [{}])[0]
-            img = (self.eng.inspect(info.get("Image") or c["image"]) or [{}])[0] if info else {}
+            info = self.eng.inspect_one(c["name"])
+            img = self.eng.inspect_one(info.get("Image") or c["image"]) if info else None
+            if info is None or img is None:
+                # (without the image, its own settings would all be written down as if you had chosen them)
+                self._cant_ask("🧩 To compose", c["name"] if info is None else f"the image of {c['name']}")
+                return
             self.app.call_from_thread(self._to_compose_form, c, info, img)
         self.app.run_worker(work, thread=True, group=f"{self.p}-op")
 
@@ -2161,7 +2217,10 @@ class Page:
 
     def backup_container(self, c: dict) -> None:
         def work() -> None:
-            info = (self.eng.inspect(c["name"]) or [{}])[0]
+            info = self.eng.inspect_one(c["name"])
+            if info is None:
+                self._cant_ask("💾 " + c["name"], c["name"])
+                return
             paths = container_data_paths(info)
             self.app.call_from_thread(lambda: self._backup_scan(c["name"], [(
                 f"Its folders & volumes ({len(paths)}): " + ", ".join(paths)[:150], "data", paths)])
@@ -2469,11 +2528,12 @@ class Page:
         def work() -> None:
             mp, _u = self._vol_mount(name)
             rc, out = self.eng.run("ps", "-q", "--filter", f"volume={name}", "--filter", "status=running")
-            running = len(out.split()) if rc == 0 else 0
+            running = len(out.split()) if rc == 0 else None
             if not mp:
                 self.app.call_from_thread(self.app._result, "💾 " + name, False, "Couldn't find where its data lives.")
                 return
-            lbl = f"Volume {name}: {mp}" + (f" — ⚠️ {running} running container(s) use it" if running else "")
+            lbl = f"Volume {name}: {mp}" + (f" — ⚠️ {running} running container(s) use it" if running else
+                                                 " — ⚠️ couldn't ask whether running containers use it" if running is None else "")
             self.app.call_from_thread(self._backup_scan, f"volume-{name}", [(lbl, "vol", [mp])])
         self.app.run_worker(work, thread=True, group=f"{self.p}-op")
 
@@ -2684,7 +2744,11 @@ echo ">>> ✅ Restored {name} — start its containers again."
             if not any(c.get("state") == "running" for c in s.get("containers") or []):
                 blockers.append("This stack isn't running under Docker. Start it there first — the move checks that "
                                 "what runs now comes up under Podman, and can't tell that for a stack that's stopped.")
-            infos = self.eng.inspect(*names) if names else []
+            infos = (self.eng.inspect(*names) if names else []) or []
+            # (one that didn't come back: its folders and volumes aren't known — Podman would start it on empty ones)
+            silent = sorted(set(names) - {str(i.get("Name") or "").lstrip("/") for i in infos})
+            if silent:
+                blockers.append(f"Couldn't ask {self.eng.name} about {', '.join(silent)} — what they keep, and where, isn't known. Try again.")
             try:
                 unpriv = int(open("/proc/sys/net/ipv4/ip_unprivileged_port_start").read().strip())
             except (OSError, ValueError):
@@ -2693,6 +2757,8 @@ echo ">>> ✅ Restored {name} — start its containers again."
             if pod:
                 r = subprocess.run(["podman", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True,
                                    timeout=30)
+                if r.returncode != 0:
+                    blockers.append("Podman couldn't list its containers, so it can't be said whether these names are free.")
                 clash = sorted(set(r.stdout.split()) & set(names))   # (services with their own container_name)
                 if clash:
                     blockers.append(f"Podman already has container(s) called {', '.join(clash)}.")
@@ -3970,7 +4036,7 @@ rm -f "$out"
     def delete_stack(self, s: dict) -> None:
         def work() -> None:
             rc, out = self.eng.run("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={s['name']}")
-            vols = out.split() if rc == 0 else []
+            vols = out.split() if rc == 0 else None
             size = ""
             if s.get("dir") and os.path.isdir(s["dir"]):
                 try:
@@ -4013,7 +4079,7 @@ rm -f "$out"
             return f"{rp} has no compose file — it doesn't look like this stack's folder"
         return ""
 
-    def _delete_form(self, s: dict, vols: list[str], size: str) -> None:
+    def _delete_form(self, s: dict, vols: list[str] | None, size: str) -> None:
         files = [f for f in self._stack_files(s) if s.get("dir") and _inside(f, s["dir"])]   # (only its own folder's)
         env = os.path.join(s["dir"], ".env") if s.get("dir") else ""
         if env and os.path.exists(env) and not self._share_folder(s):     # (another stack's too: it stays)
@@ -4037,6 +4103,9 @@ rm -f "$out"
             fields.append({"kind": "checkbox", "id": "vols", "value": False,
                            "label": f"Also delete its {len(vols)} named volume(s) — their data is gone for good: "
                                     + ", ".join(vols)[:120]})
+        elif vols is None:
+            fields.append({"kind": "note", "value": f"⚠️ Couldn't ask {self.eng.name} which named volumes it has — they stay (💾 Volumes "
+                                                    "shows them)."})
         fields += [
             {"kind": "note", "value": "💾 A copy of the compose file(s) and .env is kept — ↩ Bring Back a Removed Stack brings "
                                       "the stack back (▶ Up starts it again). [bold]Data isn't copied[/bold]: back it "
@@ -4175,21 +4244,22 @@ rm -f "$out"
         unused_v = [v for v in self.volumes if v["unused"]]
 
         def work() -> None:
-            nets = [n for n in self.eng.networks() if n["unused"]]
+            got = self.eng.networks()
+            nets = None if got is None else [n for n in got if n["unused"]]
             self.app.call_from_thread(self._cleanup_form, stopped, dangling, unused_v, nets)
         self.app.run_worker(work, thread=True, group=f"{self.p}-op")
 
     def _cleanup_form(self, stopped, dangling, unused_v, nets) -> None:
         def lst(xs, key):
             return ("\n".join(f"   • {x[key]}" for x in xs[:12]) + (f"\n   … and {len(xs) - 12} more" if len(xs) > 12 else "")
-                    if xs else "   (none)")
+                    if xs else "   (none)" if xs is not None else "   (couldn't be asked now)")
         fields = [
             {"kind": "note", "value": "Nothing is deleted until you press Clean Up — tick what should go:"},
             {"kind": "checkbox", "id": "c", "value": bool(stopped), "label": f"Stopped containers ({len(stopped)}) — a compose stack's ones come back with ▶ Up"},
             {"kind": "note", "value": lst(stopped, "name")},
             {"kind": "checkbox", "id": "i", "value": bool(dangling), "label": f"Untagged (dangling) images ({len(dangling)})"},
             {"kind": "note", "value": lst(dangling, "id")},
-            {"kind": "checkbox", "id": "n", "value": bool(nets), "label": f"Unused networks ({len(nets)})"},
+            {"kind": "checkbox", "id": "n", "value": bool(nets), "label": f"Unused networks ({len(nets) if nets is not None else '?'})"},
             {"kind": "note", "value": lst(nets, "name")},
             {"kind": "checkbox", "id": "v", "value": False,
              "label": f"⚠️ Unused volumes — their DATA is deleted ({len(unused_v)}) — off by default"},
@@ -4246,17 +4316,21 @@ rm -f "$out"
                 rc, out = self.eng.run("pull", r, timeout=1800)
                 if rc != 0:
                     notes.append(f"⚠️ {r}: {out.strip().splitlines()[-1][-160:] if out.strip() else 'pull failed'}")
-            newer = set()
+            newer, unsure = set(), []
             for c in self.containers:
                 if c["state"] != "running" or c["image"] not in refs:
                     continue
                 rc1, have = self.eng.run("inspect", "-f", "{{.Image}}", c["name"])
                 rc2, want = self.eng.run("image", "inspect", "-f", "{{.Id}}", c["image"])
+                if rc1 or rc2:
+                    unsure.append(c["name"])
                 if rc1 == 0 and rc2 == 0 and have.strip() and want.strip() and have.strip() != want.strip():
                     newer.add(c["name"])
             self.updates = newer
+            if unsure:
+                notes.append(f"⚠️ Couldn't ask {self.eng.name} which version runs: {', '.join(unsure)}")
             msg = (f"{len(newer)} container(s) can be updated: {', '.join(sorted(newer))}." if newer else
-                   "Everything is up to date.") + ("\n\n" + "\n".join(notes) if notes else "")
+                   "Everything that could be checked is up to date." if notes else "Everything is up to date.") + ("\n\n" + "\n".join(notes) if notes else "")
             self.app.call_from_thread(self.app._result, "Newer images", not notes, msg)
             self.app.call_from_thread(self.refresh, True)
         self.app.run_worker(work, thread=True, group=f"{self.p}-op")

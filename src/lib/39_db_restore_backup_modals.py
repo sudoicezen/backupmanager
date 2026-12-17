@@ -139,16 +139,29 @@ def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: s
     return f"gunzip -c {q(dump)} | {c} exec -i {q(container)} sh -c {q(inner)}"
 
 
-def compose_siblings(cli: list[str], container: str) -> list[str]:
-    """The other running containers of the same compose project (the app that uses the database)."""
+# "Is the database there to be used?", asked inside its container: over TCP. A first start on an empty folder runs a server of its
+# own for a moment, only on the socket: asked there it said yes, and the dump met a wrong password, or was cut off
+DB_READY_SH = {
+    "postgres": "pg_isready -q -h 127.0.0.1",
+    "mysql": ("A=$(command -v mariadb-admin || command -v mysqladmin); export MYSQL_PWD=\"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}\"; "
+              "\"$A\" -h 127.0.0.1 --protocol=tcp -uroot --silent ping || "
+              # (a newer MariaDB client refuses a certificate it can't check, before it's told anything)
+              "\"$A\" --skip-ssl -h 127.0.0.1 --protocol=tcp -uroot --silent ping"),
+}
+
+
+def compose_siblings(cli: list[str], container: str) -> list[str] | None:
+    """The other running containers of the same compose project (the app that uses the database). None: couldn't be asked."""
     rc, proj = _run_quiet(cli + ["inspect", "-f", '{{index .Config.Labels "com.docker.compose.project"}}', container],
                           timeout=20)
     proj = proj.strip()
-    if rc != 0 or not proj or proj == "<no value>":
+    if rc != 0:
+        return None
+    if not proj or proj == "<no value>":
         return []
     rc, out = _run_quiet(cli + ["ps", "--filter", f"label=com.docker.compose.project={proj}", "--format",
                                 "{{.Names}}"], timeout=20)
-    return [n for n in out.split() if n and n != container] if rc == 0 else []
+    return [n for n in out.split() if n and n != container] if rc == 0 else None
 
 
 def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, original: bool,

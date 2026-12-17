@@ -185,12 +185,10 @@
                 repo_key(was.get("repo", "")) == repo_key(repo):
             pass_file = was["password_file"]
         elif needs_pass:
-            pass_file = str(ensure_restic_password_file(
-                free_secret_slug(self.state, f"{engine}-{name}", engine, name),
-                custom_pass_file=v.get("passfile", ""),
-                raw_password=v.get("rawpass", ""),
-                generate_if_missing=not v.get("import"),
-            ))
+            pass_file = self._job_password_file(engine, name, repo, free_secret_slug(self.state, f"{engine}-{name}", engine, name),
+                                                v.get("passfile", ""), v.get("rawpass", ""), not v.get("import"))
+            if not pass_file:
+                return
         job = {
             "created": int(time.time()),     # ("just created", not "overdue"; an edit keeps the first one)
             "engine": engine,

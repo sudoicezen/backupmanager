@@ -16,6 +16,7 @@ lib/14_sync_jobs.py	# --- SYNC JOBS: one script per job, run manually, in real t
 lib/14b_job_advanced.py	# --- ADVANCED CHOICES: the safe one is the default, the others behind ⚙️ Advanced… on the job's own form ---
 lib/15_markers_breadcrumbs.py	# --- .sync MARKER IDENTITY ---
 lib/16_restic_scripts.py	# --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
+lib/16b_repo_password.py	# --- A REPOSITORY'S PASSWORD: CHANGED IN ONE PLACE, FOR EVERY WINDOW ---
 lib/17_snapshots_engines.py	# --- SNAPSHOTS, EXTRA BACKUP ENGINES (BORG / KOPIA / TAR), CLONEZILLA & DISCOVERY ---
 lib/17b_snapshot_view.py	# ── Backing up from a snapshot (ZFS): every file from the same moment ───────────────────────────────────────────
 lib/17c_access_check.py	# ── What a job will (and won't) be able to back up or sync: the precheck ─────────────────────────────────────────────

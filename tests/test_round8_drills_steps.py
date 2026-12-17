@@ -329,6 +329,11 @@ exec {shlex.quote(real)} "$@"
             "dir": tmp_path}
 
 
+def _change(repo, action: str, new: str, others=()) -> dict:
+    jobs = [{"name": n, "repo": repo["pl"]["repo"], "password_file": f} for n, f in [("job", str(repo["pf"])), *others]]
+    return BM.repo_password_change({"restic_jobs": jobs}, "restic", repo["pl"], action, new, "job")
+
+
 def _left(repo) -> list[Path]:
     return sorted((repo["dir"] / "secrets").glob("new-password-*"))
 
@@ -362,7 +367,7 @@ async def test_quitting_while_the_password_changes_keeps_it(bm, repo, monkeypatc
 def test_a_changed_password_is_stored_for_every_job(repo, action):
     other = repo["dir"] / "other.pass"
     other.write_text("old-password")
-    res = BM.restic_key_change(repo["pl"], action, "a new password", [("a", str(repo["pf"]), False), ("b", str(other), False)], "job")
+    res = _change(repo, action, "a new password", [("b", str(other))])
     assert res["ok"] and not res["failed"] and not _left(repo)
     assert repo["pf"].read_text() == other.read_text() == "a new password" and repo["opens"]()
 
@@ -373,7 +378,7 @@ def test_a_password_change_that_stops_half_way(repo, monkeypatch):
             monkeypatch.delenv(k, raising=False)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
-        return BM.restic_key_change(repo["pl"], "passwd", new, [], "job")
+        return _change(repo, "passwd", new)
     res = change("never used", REFUSE="1")                   # refused: the old one stays, nothing is left behind
     assert not res["ok"] and not res["kept"] and not _left(repo) and repo["pf"].read_text() == "old-password"
     res = change("second one", CUT="after")                  # restic said it failed, and had changed it
@@ -387,8 +392,8 @@ def test_a_password_change_that_stops_half_way(repo, monkeypatch):
 
 def test_a_stored_copy_that_cant_be_written_keeps_the_new_one(repo):
     bad = str(repo["pf"]) + "/no-such-folder/x.pass"          # (a file is in the way)
-    res = BM.restic_key_change(repo["pl"], "passwd", "a new password", [("bad", bad, False)], "job")
-    assert res["ok"] and [f[0] for f in res["failed"]] == ["bad"] and repo["opens"]()
+    res = _change(repo, "passwd", "a new password", [("bad", bad)])
+    assert res["ok"] and [f[0] for f in res["failed"]] == ["Restic job 'bad'"] and repo["opens"]()
     assert Path(res["kept"]).read_text().strip() == "a new password"
 
 
@@ -396,7 +401,7 @@ def test_nothing_changes_when_the_new_password_cant_be_put_down(repo, monkeypatc
     blocked = repo["dir"] / "a-file"
     blocked.write_text("")
     monkeypatch.setattr(BM, "RESTIC_SECRETS_DIR", blocked / "x")
-    res = BM.restic_key_change(repo["pl"], "passwd", "a new password", [], "job")
+    res = _change(repo, "passwd", "a new password")
     assert not res["ok"] and not (repo["dir"] / "started").exists() and repo["opens"]()
 
 

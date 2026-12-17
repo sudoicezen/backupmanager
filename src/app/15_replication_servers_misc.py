@@ -867,8 +867,8 @@
                 lambda: self._repo_act(e, "repair", ["repair", "snapshots", "--forget"], ["check"], write=True),
                 variant="error"))] if new_enough else []),
             ("🔑 Password & keys…", lambda: self._restic_key_dialog(
-                e["repo"], [{"label": e["repo"], "repo": e["repo"], "pass_file": ctx["pass_file"], "sudo": ctx["sudo"],
-                             "env": ctx.get("env", {})}]))]
+                _no_login(e["repo"]), [{"label": _no_login(e["repo"]), "repo": e["repo"], "pass_file": ctx["pass_file"], "sudo": ctx["sudo"],
+                                        "env": ctx.get("env", {}), "flags": ctx.get("flags"), "br_job": ctx.get("br_job")}]))]
         return safe
 
     def _repo_act(self, e: dict, what: str, args: list[str], then: list[str] | None = None, write: bool = False) -> None:

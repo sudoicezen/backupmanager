@@ -183,7 +183,7 @@ def test_password_files_are_private_from_the_start(tmp_path):
     seen = []
 
     def spy(path, flags, mode=0o777, *a, **k):
-        if str(path) == str(p):
+        if str(path).startswith(str(p)):      # (written beside it, then put in its place)
             seen.append(mode)
         return real_open(path, flags, mode, *a, **k)
     BM.os.open = spy

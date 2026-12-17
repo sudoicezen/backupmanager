@@ -1082,24 +1082,6 @@
         self._home_health_refresh()
 
     # ----- restic repository password / key -----
-    def _restic_key_sharers(self, repo: str) -> list[tuple[str, str, bool]]:
-        """Every stored password file for this repository: (description, path, root-owned)."""
-        out = []
-        for j in self.state.get("restic_jobs", []):
-            for r in restic_repos(j):
-                if r["repo"] == repo and r.get("password_file"):
-                    out.append((f"restic job '{j['name']}'", r["password_file"], False))
-        for j in self.state.get("backrest_jobs", []):
-            for d in br_dests(j):
-                if d["uri"] == repo:
-                    out.append((f"migrated plan '{d['plan_id']}'", str(BR_SECRET_DIR / d["name"]) + ".pass", True))
-        seen, uniq = set(), []
-        for d in out:
-            if d[1] not in seen:
-                seen.add(d[1])
-                uniq.append(d)
-        return uniq
-
     def _restic_key_dialog(self, what: str, places: list[dict]) -> None:
         if not places:
             self.set_status("This job has no stored repository password.")
@@ -1134,6 +1116,7 @@
                     return "Use at least 8 characters."
                 if v["pw1"] != v["pw2"]:
                     return "The two passwords don't match."
+                return typed_password_problem(v["pw1"])
             return None
 
         def go(v: dict | None) -> None:
@@ -1144,32 +1127,55 @@
             new_pw = ""
             if action != "list":
                 new_pw = secrets.token_urlsafe(24) if v["how"] == "generate" else v["pw1"]
-            if self.__dict__.get("_key_change"):      # (two at once on one repository: each takes the other's key away)
-                self._result("🔑 Repository password / key", False, "A password change is still running. Wait until it's done.")
-                return
-            self.set_status("🔑 Working on the repository keys…")
-            sharers = self._restic_key_sharers(pl["repo"])
-            self._key_change, self._quit_anyway = action != "list", False
-
-            def work_() -> None:
-                try:
-                    if pl.get("br_job"):
-                        br_ensure_root_files(pl["br_job"])   # root's own rclone copy (a plan from an older version)
-                    # (stored by this thread itself, not by the window below: closing the app meanwhile lost the new password)
-                    res = restic_key_change(pl, action, new_pw, sharers, what)
-                finally:
-                    self._key_change = False
-                self.call_from_thread(self._restic_key_done, what, pl, action, new_pw, res)
-
-            self.run_worker(work_, thread=True, group="restic-key")
+            self._repo_password_start("restic", lambda: pl, action, new_pw, what)
 
         self.push_screen(FormModal(f"🔑 Repository password / key — {what}", fields, "Continue", "warning", validate),
                          go)
 
-    def _restic_key_done(self, what: str, pl: dict, action: str, new_pw: str, res: dict) -> None:
-        ok, log, keys = res["ok"], res["log"], res["keys"]
+    def _repo_password_start(self, kind: str, place, action: str, new_pw: str, what: str, note: str = "") -> None:
+        """Both password windows end here. place(): the repository, its password file and how it's opened (asked off the screen's thread)."""
+        if self.__dict__.get("_key_change"):      # (two at once on one repository: each takes the other's key away)
+            self._result("🔑 Repository password / key", False, "A password change is still running. Wait until it's done.")
+            return
+        self.set_status("🔑 Working on the repository's password…")
+        self._key_change, self._quit_anyway = action != "list", False
+
+        def work_() -> None:
+            try:
+                pl = place()
+                if pl.get("br_job"):
+                    br_ensure_root_files(pl["br_job"])   # root's own rclone copy (a plan from an older version)
+                # (stored by this thread itself, not by the window below: closing the app meanwhile lost the new password)
+                res = repo_password_change(self.state, kind, pl, action, new_pw, what)
+            except Exception as e:  # noqa: BLE001 — (the new password is in the window, and on the disk when the repository may have it)
+                res = {"ok": False, "log": [f"Stopped: {e}", "", f"If the repository was changed already, the new password is also in {RESTIC_SECRETS_DIR}"
+                                            "/new-password-…"], "keys": [], "kept": str(RESTIC_SECRETS_DIR), "failed": []}
+            finally:
+                self._key_change = False
+            self.call_from_thread(self._repo_password_done, action, new_pw, res, note)
+
+        self.run_worker(work_, thread=True, group="restic-key")
+
+    def _repo_password_done(self, action: str, new_pw: str, res: dict, note: str) -> None:
+        if any(f[2] for f in res["failed"]) and res["ok"] and self._prime_sudo():
+            # (root's files may need your sudo password again by now. Off the screen's thread: it may open the repository once more)
+            self._key_change = True
+
+            def again() -> None:
+                try:
+                    store_repo_password(self.state, res, new_pw)
+                except Exception as e:  # noqa: BLE001
+                    res["log"].append(f"⚠️ Stopped: {e}")
+                finally:
+                    self._key_change = False
+                self.call_from_thread(self._repo_password_show, action, new_pw, res, note)
+            self.run_worker(again, thread=True, group="restic-key")
+            return
+        self._repo_password_show(action, new_pw, res, note)
+
+    def _repo_password_show(self, action: str, new_pw: str, res: dict, note: str) -> None:
+        ok, lines, keys = res["ok"], res["log"][:], res["keys"]
         if action == "list" or not ok:
-            lines = log[:]
             if keys:
                 lines += ["", "Keys in this repository:"] + [
                     f"  {'→' if k.get('current') else ' '} {k.get('id', '')[:8]}  {k.get('userName', '')}@"
@@ -1181,22 +1187,17 @@
                             else "❌ Nothing was changed", "\n".join(lines))
             self.set_status("" if ok else "❌ The password / key change failed.")
             return
-        # the repository uses the new password, and every stored copy has it; root's may need your sudo password again
-        updated, failed = [x[0] for x in res["updated"]], []
-        for desc, path, root, err in res["failed"]:
-            good = False
-            if root and self._prime_sudo():
-                good, err = write_secret_file(path, new_pw, root)
-            (updated if good else failed).append(desc if good else f"{desc} ({path}): {err}")
-        if res["kept"] and not failed:
-            with contextlib.suppress(OSError):
-                os.unlink(res["kept"])
-        lines = log + ["", "Updated the stored password of: " + (", ".join(updated) or "—")]
-        if failed:
-            lines.append("⚠️ Couldn't update: " + "; ".join(failed) + " — put the new password there yourself. It's also kept in " + res["kept"] +
-                         ": delete that file afterwards.")
+        lines += ["", "Updated the stored password of: " + (", ".join(dict.fromkeys(x[0] for x in res["updated"])) or "—")]
+        if res["failed"]:
+            lines.append("⚠️ Couldn't update: " + "; ".join(f"{d} ({p}): {err}" for d, p, _r, err in res["failed"]) +
+                         f". The new password is also kept in {res['kept']}: put it there yourself, then delete that file.")
+        if action == "add":
+            lines.append("The old password still works too (📋 list the keys to see both).")
+        if res["copies"]:
+            lines += ["", "The old password is kept (backups copied or exported earlier may still need it) in:"] + [f"    {c}" for c in res["copies"].values()]
         lines += ["", "New password (save it now — it isn't shown again):", "", f"    {new_pw}", "",
-                  "If another computer or Backrest still uses this repository, give it the new password."]
-        self.set_status("✅ Repository password changed." if action == "passwd" else "✅ Repository key replaced.")
-        self._show_text("🔑 Done", "\n".join(lines))
+                  note or "If another computer or Backrest still uses this repository, give it the new password.",
+                  "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one."]
+        self.set_status("⚠️ Password changed, but not stored everywhere: see the window." if res["failed"] else "✅ Repository password changed.")
+        self._show_text("⚠️ Changed, but not stored everywhere" if res["failed"] else "🔑 Done", "\n".join(lines))
 

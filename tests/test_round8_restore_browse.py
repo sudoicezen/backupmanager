@@ -451,15 +451,21 @@ async def test_find_in_the_browser_takes_brackets_as_typed(bm, monkeypatch, tmp_
 
 
 # --- 10: a password file an encrypted tar job uses too ---
-def test_a_password_file_of_a_tar_job_is_left_alone(tmp_path):
+def test_a_password_file_of_a_tar_job_is_left_alone(tmp_path, monkeypatch):
     pa, pb = tmp_path / "a.pass", tmp_path / "b.pass"
     pa.write_text("old\n")
     pb.write_text("old\n")
     app = BM.BackupManagerApp()
     app.state = {"restic_jobs": [{"name": "a", "repo": "/r/x", "password_file": str(pa)}, {"name": "b", "repo": "/r/x", "password_file": str(pb)}],
                  "backup_jobs": [{"name": "t", "engine": "tar", "repo": "/r/x", "password_file": str(pb)}], "backrest_jobs": [], "syncs": []}
-    notes = app._also_new_password("restic", "/r/x", "NEW", {str(pa)})
-    assert pb.read_text() == "old\n" and notes[0].startswith("⚠️") and "not changed" in notes[0]
+    monkeypatch.setattr(BM, "RESTIC_SECRETS_DIR", tmp_path / "own")
+    monkeypatch.setattr(BM, "save_state", lambda st: None)
+    monkeypatch.setattr(BM, "generate_restic_backup_files", lambda job, st: (True, ""))
+    res = {"kind": "restic", "pl": {"repo": "/r/x", "pass_file": str(pa)}, "name": "a", "done": set(), "left": set(), "copies": {},
+           "updated": [], "failed": [], "log": [], "scripts": [], "old_key": "", "kept": ""}
+    BM.store_repo_password(app.state, res, "NEW")
+    assert pb.read_text() == "old\n" and app.state["backup_jobs"][0]["password_file"] == str(pb)
+    assert pa.read_text() == "NEW" == Path(app.state["restic_jobs"][1]["password_file"]).read_text()
 
 
 # --- 11: how long a sync keeps what it deletes ---

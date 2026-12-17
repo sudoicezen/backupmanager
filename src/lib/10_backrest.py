@@ -617,8 +617,7 @@ bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
-{SFTP_KEEPALIVE_BASH}
-use_dest() {{   # the repository, password and settings of destination N
+{SFTP_KEEPALIVE_BASH}{DEST_THERE_BASH}use_dest() {{   # the repository, password and settings of destination N
   case "$1" in
 {chr(10).join(cases)}
   esac
@@ -758,6 +757,7 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         R=$(realpath -e -- "${{P%%::*}}" 2>/dev/null)
         [ "$R" = "${{P#*::}}" ] || [ ! -e "${{P#*::}}" ] || {{ LINKAWAY+=("${{P%%::*}}"); LINKSAY+=("${{P%%::*}} (a link that leads to ${{R:-nothing}} now; ${{P#*::}} was backed up, where it led when the plan was saved. Changed it? Open the plan (✏️ Edit) and save it)"); }}
     done
+    bm_dest_note "$RESTIC_REPOSITORY"
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}
@@ -767,6 +767,12 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     SNAP=$(grep -oE "^snapshot [0-9a-f]+ saved" "$DLOG" | tail -n 1 | awk '{{print $2}}')
     ADDED=$(grep -E "^Added to the repository" "$DLOG" | tail -n 1 | sed 's/^Added to the repository: //')
     DONE="${{SNAP:+snapshot $SNAP}}${{ADDED:+, added $ADDED}}"
+    if [ -z "$DRY" ] && {{ [ $RC -eq 0 ] || [ $RC -eq 3 ]; }} && ! bm_dest_there restic "${{FLAGS[@]}}" --no-lock cat config; then
+        # (restic makes its folders again where a drive was, writes the rest there and says it went fine)
+        echo "!!! this backup doesn't count: $BM_GONE"
+        echo "❌ $WHERE: FAILED - $BM_GONE" >> "$RES"
+        exit 1
+    fi
     if [ $RC -eq 3 ]; then
         echo "Some files couldn't be read - the snapshot was still saved."
         UNREAD=$(bm_unreadable "$DLOG")

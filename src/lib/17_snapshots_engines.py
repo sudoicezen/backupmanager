@@ -602,6 +602,7 @@ for (( i = 0; i < N_REPOS; i++ )); do
     fi
     log_line "Starting {label} backup ($((i + 1))/$N_REPOS): $SOURCE_DIR -> $TARGET_NAME"
     BACKUP_NOTE=""
+    bm_dest_note "$TARGET_NAME" "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"
     backup_current
     RC=$?
     if (( RC != 0 )); then
@@ -609,6 +610,12 @@ for (( i = 0; i < N_REPOS; i++ )); do
         log_line "ERROR: {label} backup to $TARGET_NAME failed (exit code $RC): $WHY"
         notify_discord "⚠️ {label} Backup Failed" 15158332 "$TARGET_NAME: $WHY"$'\n\n'"$(tail -n 8 "$RUN_LOG")"
         FAILED_REPOS+=("$TARGET_NAME - $WHY")
+        continue
+    fi
+    if ! bm_dest_there; then
+        log_line "ERROR: the backup to $TARGET_NAME doesn't count: $BM_GONE"
+        notify_discord "⚠️ {label} Backup Failed" 15158332 "$TARGET_NAME: $BM_GONE"
+        FAILED_REPOS+=("$TARGET_NAME - $BM_GONE")
         continue
     fi
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
@@ -642,7 +649,7 @@ for (( i = 0; i < N_REPOS; i++ )); do
         NOTES+=$'\n'"⚠️ $TARGET_NAME: old {kind_word} weren't removed (retention failed) - it keeps growing until that's fixed"
     fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -s "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
-        && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+        && bm_dest_there && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     OK_REPOS+=("$TARGET_NAME")
 done
 # (a password changed on purpose: once every destination took it, the flag goes — a later change without it is

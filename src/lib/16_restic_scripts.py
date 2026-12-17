@@ -557,7 +557,9 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         grep -iE 'error|fatal|fail|denied|refused|unable|cannot|can.t|couldn.t|invalid|expired|forbidden|unauthori[sz]ed|no space|quota|timed out|timeout|no such|not found|does not exist|lock|not (been )?initiali[sz]ed|[^0-9](401|403)([^0-9]|$)|unreachable|reset by peer')
     E=$(grep -vE '^(sys\.argv|Platform|SSH_ORIGINAL_COMMAND|Borg|PID|Linux): ' <<<"$E")     # (what Borg prints about itself)
     _bm_pick() { grep -iE -- "$1" <<<"$E" | tail -n 1 | sed -E 's/^[^A-Za-z]*(ERROR|NOTICE|INFO|Fatal)? *:? *//' | cut -c1-160; }
-    if L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
+    if L=$(grep -E '^ERROR: Path [12] \(.*(went away while it ran|looked at after the run)' <<<"$E" | tail -n 1 | cut -c8-400); [[ -n "$L" ]]; then
+        echo "$L"     # (a sync's own words: what the tool said about it are only the consequences)
+    elif L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
         echo "wrong password ($L)"
     elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
         echo "no space left there ($L)"
@@ -1144,6 +1146,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         fi
         SEEN_IDS+="$IDI "
     fi
+    bm_dest_note "$RESTIC_REPOSITORY" "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"
     if [[ "${{MODES[$i]}}" == copy ]]; then
         if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
             FAILED_REPOS+=("${{REPOS[$i]}} (nothing to copy: the backup to ${{REPOS[0]}} failed)")
@@ -1214,6 +1217,15 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "ERROR: Restic backup to $RESTIC_REPOSITORY failed (exit code $BACKUP_RC): $WHY"
         notify_discord "⚠️ Restic Backup Failed" 15158332 "${{REPOS[$i]}}: $WHY"$'\n\n'"$(tail -n 8 "$RUN_LOG" | bm_hide_pw)"
         FAILED_REPOS+=("${{REPOS[$i]}} - $WHY")
+        continue
+    fi
+    # (restic makes its folders again where a drive was, writes the rest there and says it went fine)
+    if ! bm_dest_there restic --no-lock cat config; then
+        rm -f -- "$CPOK"
+        BM_GONE=$(bm_hide_pw <<< "$BM_GONE")
+        log_line "ERROR: the backup to ${{REPOS[$i]}} doesn't count: $BM_GONE"
+        notify_discord "⚠️ Restic Backup Failed" 15158332 "${{REPOS[$i]}}: $BM_GONE"
+        FAILED_REPOS+=("${{REPOS[$i]}} - $BM_GONE")
         continue
     fi
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
@@ -1406,7 +1418,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: old snapshots weren't removed (retention failed: $(bm_why "$RUN_LOG" "$PSEG")) - it keeps growing until that's fixed"
     fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -s "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
-        && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+        && bm_dest_there && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     OK_REPOS+=("${{REPOS[$i]}}")   # as saved (a login file's address can hold a password)
 done
 unset RESTIC_REPOSITORY

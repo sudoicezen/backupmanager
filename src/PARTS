@@ -12,6 +12,7 @@ lib/10_backrest.py	# --- BACKREST → RESTIC MIGRATION ---
 lib/11_firewall.py	# --- SHARED HELPERS: settings file, systemctl, clipboard, (the firewall page and Samba/NFS sharing are modules) ---
 lib/12_zfs_btrfs_ssh_remotes.py	# --- ZFS SCANNING & MANAGEMENT HELPERS ---
 lib/13_mounts_telemetry_generators.py	# --- STALE & DUPLICATE MOUNT SCANNER, CLEANER & ROOT-CAUSE DIAGNOSTICS ---
+lib/13b_power_safe.py	# --- ⚡ SAFE FROM A POWER CUT: "done" is only said once it's on the disk, and what a cut-off run left is looked at ---
 lib/14_sync_jobs.py	# --- SYNC JOBS: one script per job, run manually, in real time (systemd) or from cron ---
 lib/14b_job_advanced.py	# --- ADVANCED CHOICES: the safe one is the default, the others behind ⚙️ Advanced… on the job's own form ---
 lib/15_markers_breadcrumbs.py	# --- .sync MARKER IDENTITY ---

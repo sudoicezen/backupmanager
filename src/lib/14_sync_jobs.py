@@ -311,7 +311,7 @@ bm_both_there() {   # bm_both_there [once] — false: SIDE_GONE is the side, SID
     done
     [[ -z "$SIDE_GONE" ]]
 }
-bm_run_end() {   # after every run, whatever it ended with: false when a side went away meanwhile — the run is an error then
+bm_sides_end() {   # (bm_run_end's) after every run, whatever it ended with: false when a side went away meanwhile — the run is an error then
     # (EXIT_CODE), never ok and never "waiting for you", and a two-way pair starts from a fresh baseline (deletes nothing)
     local SAY
     if (( EXIT_CODE == 108 )) && [[ -n "$SIDE_GONE" ]]; then :      # (found before a try: it may be back by now)
@@ -362,7 +362,7 @@ bm_cap_said() {   # bm_cap_said COUNT: a mirror was stopped by the number of del
 bm_rclone_tries() {   # bm_rclone_tries copy|sync FROM TO DELETIONS [flags]: the run, three tries in all ("" = deletions not limited).
     # (the tries are ours, never rclone's own --retries: it lists a drive that just dropped out again, finds an empty
     # folder, and deletes everything on the other side)
-    local MODE="$1" A="$2" B="$3" LIM="$4" T=1 N X=(); shift 4; BM_WROTE=1
+    local MODE="$1" A="$2" B="$3" LIM="$4" T=1 N X=(); shift 4; bm_note_begin
     while :; do
         [[ -n "$LIM" ]] && X=(--max-delete "$LIM")
         N=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))
@@ -461,7 +461,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
 bm_bisync() { local BR; BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; BR=$?; (( BR == 7 )) && BR=107; return $BR; }
 bm_twoway() {   # bm_twoway [flags]: a two-way run of this pair (BM_RAN=1: one really ran), only while both sides are there
     if ! bm_both_there; then BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); return 108; fi
-    BM_RAN=1 BM_WROTE=1
+    BM_RAN=1; bm_note_begin
     bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "$@" --log-file="$RUN_LOG"
 }
 bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
@@ -894,6 +894,8 @@ EOF
 
 is_remote() { [[ "$1" =~ ^[^/:]+: ]]; }
 
+@@POWER_FN@@
+
 @@MARKER_FUNCS@@
 # The recorded .sync marker must be on BOTH sides before anything runs.
 marker_word() { case "$1" in 1) echo "no .sync marker" ;; 2) echo ".sync marker LOST" ;; 3) echo ".sync marker REPLACED" ;; 4) echo "couldn't check the .sync marker" ;; *) echo "ok" ;; esac; }
@@ -1186,7 +1188,8 @@ sync_worker() {
             --stats-one-line
             --log-level=INFO
         )
-        local RUN_LOG EXIT_CODE=0 BM_RAN=0 BM_WROTE=0 SIDE_GONE="" SIDE_N=0 SIDE_RC=0 SIDE_WHY=""
+        local RUN_LOG EXIT_CODE=0 BM_RAN=0 BM_WROTE=0 MYNOTE=0 CUT_FAILED=0 CUT_N=0 SIDE_GONE="" SIDE_N=0 SIDE_RC=0 SIDE_WHY=""
+        local WNOTE="${STATUS_FILE%.last}.writing.${PAIR_HASH:0:12}"     # (there while what a run wrote isn't surely on the disk)
         local DEL_CAP=""     # (how many deletions this run may do: from its own count, see bm_del_cap)
         RUN_LOG=$(mktemp)
         # a hold ("more deletions than allowed", "everything deleted on one side", "too many deletes") is about the
@@ -1295,16 +1298,29 @@ sync_worker() {
             if [[ "${WAS_HELD%% *}" == "${1%% *}" ]]; then ask_again seen && QUIET_ALERT=1; else : > "$ASKED"; give_back "$ASKED"; fi
             EXIT_CODE=7
         }
+        # (rsync's exclude list, ONE for every look and run; kept copies + the shared-folder lock: never mirrored away)
+        local RSX=(@@RSYNC_BUILTIN_EXCL@@
+                   "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+        # (first of all — before old kept copies go, anything is counted or compared: what a power cut damaged, from the good side)
+        local CRC=0; bm_after_cut || CRC=$?
+        if (( CRC )); then
+            if (( CRC == 7 )); then
+                hold "cutoff $CUT_N" "$CUT_N file(s) differ between $SOURCE and $DEST after a run that was cut off (a power cut?), although their size and date are the same - nothing was synced, so a damaged one can't replace the good one. Their names are above: open them on both sides and copy the good one over the other, or approve it in backupmanager to leave them as they are."
+            else
+                EXIT_CODE=109
+                echo "ERROR: files a run that was cut off may have damaged couldn't be put right yet - nothing was synced, so they can't go over the good ones; the next run tries again" | tee -a "$RUN_LOG" >&2
+            fi
+            append_log_file "$RUN_LOG"
+            [[ "$QUIET_ALERT" == 1 ]] || send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
+            rm -f "$RUN_LOG"
+            tool_exit $EXIT_CODE
+        fi
         if [[ "$SYNC_TOOL" == "rsync" ]]; then
             # rsync: -a keeps permissions, times, links; "one-way" mirrors (--delete), "copy" never deletes.
             # The trailing slashes copy the folder's contents rather than the folder itself.
             # (--partial-dir: a transfer that's cut off never replaces the good copy with half a file)
             # (rsync before 3.2.4 splits a remote path with spaces in it unless told not to)
             local RSV; RSV=$(rsync --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-            # (one exclude list — also for the "source emptied" check below; kept copies + the shared-folder lock:
-            # never mirrored away)
-            local RSX=(@@RSYNC_BUILTIN_EXCL@@
-                       "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
             local ROPTS=(-a --timeout=600@@BWLIMIT_RSYNC@@ --partial-dir=.rsync-partial --human-readable --itemize-changes --stats@@RSYNC_EXTRA@@
                          "${RSX[@]}")
             # (kept copies: past their days they go now — before any hold, failed run or not, keeping on or off — and on a
@@ -1402,7 +1418,7 @@ sync_worker() {
                 elif (( ${KEEP_DAYS:-0} > 0 )); then
                     log_msg "Note: files it deletes or replaces in $DEST aren't kept - it has no place for them"
                 fi
-                BM_WROTE=1
+                bm_note_begin
                 @@VR@@rsync "${ROPTS[@]}" "${KEEPR[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
                 if (( ${#KEEPR[@]} )) && [[ $EXIT_CODE -eq 11 || $EXIT_CODE -eq 23 ]] && grep -qE "make_backup|make_bak_dir|\.backupmanager-kept/[0-9]{4}-" "$RUN_LOG" && bm_both_there; then
@@ -3432,6 +3448,7 @@ def render_sync_script(state: dict, job: dict) -> str:
     }
     # root's runs keep their .sync marker records in root's own folder (never in yours)
     out = SYNC_SCRIPT_TEMPLATE.replace("@@WATCHDOG_FN@@", WATCHDOG_BASH).replace(
+        "@@POWER_FN@@", FLUSH_BASH + CUT_BASH).replace(
         "@@MARKER_FUNCS@@", marker_check_bash(ROOT_MARKER_PIN_DIR if root else None)).replace(
         "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]))
@@ -3905,7 +3922,8 @@ def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
         drop_root_sync_copies(state)
     # what its runs wrote down goes too: a later job gets the same name (and id), and showed this one's last run and
     # its question, for ever; one for the same two folders took the files deleted meanwhile for deletions to carry
-    # over. (a side being brought back, ".bringing", stays: the next run on these folders has to finish that)
+    # over. (a side being brought back, ".bringing", and a run that was cut off, ".writing", stay: the next run on these folders
+    # has to finish that)
     if not rm_sync_files(job, sync_status_files(job, "last", "last.next", "ok", "emptied", "held.*", "asked.*", "mostly.*",
                                                 "@.tempnames", "@.symlinks") + sync_baselines(state, job)):
         notes.append("⚠️ what its runs wrote down (last run, questions) couldn't all be removed")
@@ -4322,6 +4340,8 @@ def sync_hold(job: dict) -> dict | None:
             return {"kind": "toomany", "dest": dest}
         if what[:1] == ["join"]:    # (a first two-way sync with files that differ on both sides)
             return {"kind": "join", "dest": dest}
+        if what[:1] == ["cutoff"]:  # (two-way, after a power cut: files that differ though size and date are the same)
+            return {"kind": "cutoff", "dest": dest, "files": next((int(x) for x in what[1:2] if x.isdecimal()), 0)}
         if what[:1] == ["allchanged"]:   # (every file changed on one side: rclone's own stop)
             return {"kind": "allchanged", "dest": dest}
         if what[:1] == ["mirrorchanged"]:   # (most files of a mirror changed at once, and the job is set to stop for that)

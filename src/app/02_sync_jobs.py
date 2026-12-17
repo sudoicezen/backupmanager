@@ -940,6 +940,8 @@
         """A unit that fails right after starting: show the user why (from the journal)."""
         time.sleep(4)
         _, state = run_systemctl_user("is-active", unit)
+        if state == "activating" and run_systemctl_user("show", "-p", "SubState", "--value", unit)[1].strip().startswith("auto-restart"):
+            state = "failing, and tried again every few seconds"      # (that's "activating" for systemd too)
         if state in ("active", "activating"):
             return
         try:

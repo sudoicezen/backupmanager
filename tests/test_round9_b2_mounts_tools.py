@@ -550,3 +550,86 @@ def test_a_tarball_has_its_name_only_when_its_whole(page, tmp_path):      # noqa
         left = os.listdir(tmp_path / "out")
         assert (tmp_path / "seen").read_text().strip().endswith(".partial") and r.returncode == int(rc), r.stderr
         assert left == [] if rc == "2" else len(left) == 1 and ".partial" not in left[0] and left[0] in r.stdout
+
+
+# ---------------------------------------------------------------- the second look at this batch
+def test_a_program_of_another_name_isnt_the_remote(units):
+    f = units[0] / "x.service"
+    for program in ("/opt/rclone-beta", "/usr/bin/env -i /opt/rclone-v1.70", "-/usr/bin/rclone"):
+        f.write_text(f"[Service]\nExecStart={program} mount --read-only gdrive: /mnt/x\n")
+        m = BM.parse_mount_unit_file(f)
+        assert (m["remote"], m["mount_point"], m["extra_args"]) == ("gdrive:", "/mnt/x", ["--read-only"]), program
+
+
+def test_the_command_of_a_wake_step_follows_a_moved_folder(quiet_writers):
+    st = {"restic_jobs": [{"name": "r", "source": NEXT, "repo": "/r", "pre_steps": [
+        {"type": "wake", "mac": "x", "sleep_after": f"/usr/bin/cp {OLD}/a '{NEXT}/b'; {OLD}/off.sh {OLD}/c"}]}]}
+    assert BM.path_users(st, OLD) == ["Restic job r"]
+    BM.move_path_everywhere(st, OLD, NEW, True)
+    assert st["restic_jobs"][0]["pre_steps"][0]["sleep_after"] == f"/usr/bin/cp {NEW}/a '{NEXT}/b'; {NEW}/off.sh {NEW}/c"
+
+
+def test_a_password_in_your_own_unit_isnt_shown(units):
+    f = units[0] / "b.service"
+    f.write_text(HAND.replace("Environment=TZ=UTC", 'Environment="RCLONE_CONFIG_PASS=hunter2 and more"\nEnvironment=TZ=UTC'))
+    left = " ".join(BM.mount_unit_left_out(BM.parse_mount_unit_file(f)))
+    assert "hunter2" not in left and "more" not in left and "RCLONE_CONFIG_PASS=…" in left and "TZ=UTC" in left
+    for x in ("--header=Authorization: Bearer x", "--drive-service-account-credentials={}", "--azureblob-sas-url=https://x?sig=y"):
+        assert BM.rclone_flag_secret(x), x
+    assert not BM.rclone_flag_secret("--drive-service-account-file=/p")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_a_folder_that_cant_be_read_isnt_an_empty_one(btrfs, tmp_path):
+    _mp, snap = btrfs
+    images = tmp_path / "images"
+    (images / "img").mkdir(parents=True)
+    (images / "img" / "clonezilla-img").write_text("")
+    own = tmp_path / "place" / "own"
+    for n in ("01", "02"):
+        (own / f"auto-y-2026-04-{n}_120000").mkdir(parents=True)
+        (own / f"auto-y-2026-04-{n}_120000" / "taxes.pdf").write_text("x")
+    jobs = [{"fs": "btrfs", "target": "/t", "dest_dir": str(own)}, {"fs": "btrfs", "target": "/t", "dest_dir": str(tmp_path / "not yet")}]
+    try:
+        images.chmod(0)
+        rows, err = BM.scan_clonezilla_location(str(images))
+        assert rows == [] and "couldn't be read" in err
+        for where, mode in ((own, 0o444), (own, 0), (own.parent, 0)):      # (listed but not entered, closed, out of reach)
+            where.chmod(mode)
+            unread = []
+            assert BM.search_fs_snapshots("taxes", unread=unread, jobs=jobs) == []
+            where.chmod(0o700)
+            assert len(unread) == 1 and str(own) in unread[0], (where, oct(mode), unread)
+    finally:
+        for x in (images, own.parent, own):
+            x.chmod(0o700)
+    unread = []
+    assert len(BM.search_fs_snapshots("taxes", unread=unread, jobs=jobs)) == 2 and unread == []
+
+
+@pytest.mark.parametrize("sub,said", [("auto-restart", 1), ("auto-restart-queued", 1), ("start", 0)])
+def test_a_mount_that_keeps_failing_isnt_called_started(monkeypatch, sub, said):
+    """A flag carried over (--allow-other without user_allow_other in fuse.conf) can stop the new one from starting."""
+    monkeypatch.setattr(BM.time, "sleep", lambda s: None)
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: (True, sub) if a[0] == "show" else (False, "activating"))
+    monkeypatch.setattr(BM.subprocess, "run", lambda c, *a, **k: subprocess.CompletedProcess(c, 0, "only allowed if user_allow_other", ""))
+    a, shown = FakeApp({}), []
+    a.call_from_thread = lambda fn, *x: fn(*x)
+    a.push_screen = shown.append
+    real = BM.BackupManagerApp._verify_unit_started
+    getattr(real, "__wrapped__", real)(a, "rclone-mount-b.service")
+    assert len(shown) == said
+
+
+def test_docker_that_hangs_after_a_move_back_is_an_answer(page, monkeypatch):      # noqa: F811
+    def hang(c, *a, **k):
+        raise subprocess.TimeoutExpired(c, 1)
+    monkeypatch.setattr(BM.subprocess, "run", hang)
+    monkeypatch.setattr(BM.time, "sleep", lambda s: None)
+    said = []
+    for k, v in (("_run_terminal_steps", lambda *a, **k: True), ("call_from_thread", lambda fn, *a: fn(*a)),
+                 ("_result", lambda *a: said.append(a)), ("run_worker", lambda fn, **k: fn())):
+        monkeypatch.setattr(page.app, k, v, raising=False)
+    monkeypatch.setattr(page, "refresh", lambda *a, **k: None)
+    page._podman_rollback({"name": "web"}, [], "/undo", ["db"], {"db": 1})
+    assert "not running under Docker: db" in said[-1][2]

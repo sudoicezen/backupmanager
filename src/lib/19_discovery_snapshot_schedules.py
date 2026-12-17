@@ -333,6 +333,7 @@ def scan_clonezilla_location(loc: str) -> tuple[list[dict], str]:
         try:
             if not base.is_dir():
                 return [], "folder does not exist"
+            os.listdir(base)      # (glob finds nothing, and no error, in a folder that can't be read)
             markers = sorted(base.glob("*/clonezilla-img"))
         except OSError as e:
             return [], f"couldn't be read: {e.strerror or e}"

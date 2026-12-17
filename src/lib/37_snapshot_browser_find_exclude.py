@@ -490,21 +490,26 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
             mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[1])      # (a space is written \040 there)
             places += [(mp.rstrip("/") + d, mp) for d in ("/.snapshots", "/.backupmanager-snapshots", "/snapshots", "/@snapshots")]
     for base, mp in dict(places[::-1]).items():      # (a folder named twice: whose snapshots they are, a schedule knows best)
-        if not os.path.isdir(base):
-            continue
         try:
             names = os.listdir(base)
-        except OSError as x:
-            note(base, x)
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        except OSError as x:      # (under a mount you can't enter at all: said only for a folder a schedule of yours uses)
+            if os.path.isdir(base) or any(base == j.get("dest_dir") for j in jobs or []):
+                note(base, x)
+            continue
+        shut = None      # (one line for a folder whose snapshots can't be entered, not one for each)
         for e in names:
             p = os.path.join(base, e, "snapshot") if os.path.isdir(os.path.join(base, e, "snapshot")) else os.path.join(base, e)
-            if not os.path.isdir(p):
-                continue
             try:
-                roots.append((p, f"Btrfs {e}", snap_made(e, p), mp))
+                if stat.S_ISDIR(os.stat(p).st_mode):
+                    roots.append((p, f"Btrfs {e}", snap_made(e, p), mp))
+            except FileNotFoundError:      # (just thinned out, or a broken link)
+                continue
             except OSError as x:
-                note(p, x)
+                shut = x
+        if shut:
+            note(base, shut)
     # (the newest first, by their date — by name, number 999 came before 1000, and one schedule's hid another's)
     roots.sort(key=lambda r: r[2], reverse=True)
     todo = len({r[0] for r in roots})

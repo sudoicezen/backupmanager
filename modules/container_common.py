@@ -2855,10 +2855,9 @@ echo ">>> ✅ Restored {name} — start its containers again."
             down = sorted(want or {})
             for _ in range(15):
                 have: dict[str, int] = {}
-                r = subprocess.run(self.eng.base + ["ps", "--filter", f"label=com.docker.compose.project={s['name']}",
-                                                    "--format", '{{.Label "com.docker.compose.service"}}'],
-                                   capture_output=True, text=True, timeout=30)
-                for sv in r.stdout.split() if r.returncode == 0 else []:
+                rc, txt = bm._run_quiet(self.eng.base + ["ps", "--filter", f"label=com.docker.compose.project={s['name']}",
+                                                         "--format", '{{.Label "com.docker.compose.service"}}'], timeout=30)
+                for sv in txt.split() if rc == 0 else []:
                     have[sv] = have.get(sv, 0) + 1
                 down = services_missing(want or {}, have)
                 if not down:

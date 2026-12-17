@@ -1066,7 +1066,7 @@ def path_mover(state: dict, old: str, new: str):
                 gather(v)
 
     def free_text(key) -> bool:
-        return str(key).endswith(("flags", "command", "cmd", "extra_args"))
+        return str(key).endswith(("flags", "command", "cmd", "extra_args", "sleep_after"))      # (sleep_after: what a wake step runs at the end)
 
     def loose(s: str) -> str:
         return rx.sub(lambda m: m.group(0) if any(s.startswith(x, m.start()) and s[m.start() + len(x):m.start() + len(x) + 1]

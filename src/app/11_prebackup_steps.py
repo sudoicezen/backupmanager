@@ -754,7 +754,7 @@
             ok2, msg2 = self._regenerate_job(kind, job)
             save_state(self.state)
             self.set_status(("✅ " if ok and ok2 else "❌ ") + f"Limits & conditions: {msg}" +
-                            ("" if ok2 else f" But the job's script couldn't be written again, so it may not use them yet: {msg2}"))
+                            ("" if ok2 else f" But writing the job's files again didn't end well, so it may not use them yet: {msg2}"))
 
         self.push_screen(FormModal("🚦 Limits & Conditions", fields, "Save", "success", validate), go)
 

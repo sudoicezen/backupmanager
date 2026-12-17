@@ -679,7 +679,8 @@ def mount_extra_flags(flags: list[tuple[str, str | None]]) -> list[str]:
 def rclone_flag_secret(flag: str) -> bool:
     """Does this "--flag=value" hold a password or key itself?"""
     name = flag.split("=", 1)[0]
-    return bool(re.search(r"pass|secret|token|-key$|key-pem", name)) and not name.endswith(("-command", "-file"))
+    return bool(re.search(r"pass|secret|token|-key$|key-pem|credentials$|sas-url|connection-string|^--header", name)) and \
+        not name.endswith(("-command", "-file"))
 
 
 def _unit_rclone_cmd(unit_path: Path) -> tuple[dict[str, list[str]], list[str]] | None:
@@ -695,8 +696,10 @@ def _unit_rclone_cmd(unit_path: Path) -> tuple[dict[str, list[str]], list[str]] 
         tokens = shlex.split(cmd)
     except ValueError:
         tokens = cmd.split()
-    at = next((i for i, x in enumerate(tokens) if os.path.basename(x.lstrip("-@:+!")) == "rclone"), -1)
-    tokens = tokens[at + 1:]
+    at = next((i for i, x in enumerate(tokens) if os.path.basename(x.lstrip("-@:+!")) == "rclone"), None)
+    if at is None and "mount" in tokens:      # (a program of another name, "rclone-beta": what's before "mount" isn't the remote)
+        at = tokens.index("mount") - 1
+    tokens = tokens[at + 1:] if at is not None else []
     return (directives, tokens) if "mount" in tokens else None
 
 
@@ -745,6 +748,8 @@ def mount_unit_left_out(m: dict) -> list[str]:
                     (key in ("ExecStartPre", "ExecStop") and re.search(r"fusermount|umount|mkdir", v)) or \
                     (key == "Environment" and v.strip('"') == f"RCLONE_CONFIG={rclone_config_path()}"):
                 continue
+            if key == "Environment":      # (a password in one isn't shown)
+                v = re.sub(r"(\w*(?:PASS|SECRET|TOKEN|KEY)\w*=).*", r"\1…", v, flags=re.I)
             out.append(f"{key}={v}")
     return out
 

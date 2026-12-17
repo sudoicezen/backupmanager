@@ -248,7 +248,7 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
             done
             idle=0; last=""
         done
-    ) </dev/null >/dev/null 2>&1 &   # (holds none of the script's outputs open: whoever reads them isn't kept waiting)
+    ) </dev/null >/dev/null 2>&1 200>&- 204>&- &   # (holds no lock of the job, and none of the script's outputs open: whoever reads them isn't kept waiting)
 }"""
 
 

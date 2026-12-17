@@ -29,23 +29,94 @@ def pre_hook_path(kind: str, job: dict) -> Path:
     return HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
 
 
-RESUME_BASH = r"""bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure
-    local f="$1" how cli c out bad=""
-    [[ -n "$f" && -s "$f" ]] || return 0
+# Containers the steps stop. A job notes what to start again in NAME.resume (beside its steps), and while it runs, in
+# NAME.held: "PID STARTED" of its run, then a line per container, the last one counts: stopping (asked to), held (it did
+# stop), no (it didn't), off (it wasn't running, and no job's note says why). Two jobs may stop the same container: the one that ends first leaves it to the other. Root's jobs
+# and your own never look at each other's notes (docs/DECISIONS.md: their locks stay apart) - there, a container that runs
+# again too early is said.
+RESUME_BASH = r"""bm_ct_notes() {   # bm_ct_notes FILE.resume resume|held → the other jobs' notes of that kind
+    local d x
+    for d in "${1%/*}" @@BR_DIR@@ @@LIB_DIR@@; do
+        [[ "$d" == "${1%/*}" || $EUID -eq 0 ]] || continue
+        for x in "$d"/*."$2"; do [[ -f "$x" && "$x" != "${1%.resume}.$2" ]] && printf '%s\n' "$x"; done
+    done
+}
+bm_ct_lock() {   # FILE.resume: one job at a time looks at a container and decides (2 minutes at most, then without it)
+    local d="${1%/*}"
+    [[ $EUID -eq 0 && -d @@BR_DIR@@ ]] && d=@@BR_DIR@@
+    [[ -O "$d" ]] && command -v flock >/dev/null 2>&1 && ( umask 077; : >> "$d/.containers.lock" ) 2>/dev/null || return 0
+    exec 206>>"$d/.containers.lock" && flock -w 120 206
+    return 0
+}
+bm_ct_unlock() { exec 206>&-; }
+bm_ct_since() { awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null; }   # when that process started
+bm_ct_wanted() {   # FILE.resume CLI NAME → another job that's running needs it stopped still: its name
+    local x p s how cli c on
+    while IFS= read -r x; do
+        on=""
+        { read -r p s; while read -r how cli c; do [[ "$cli $c" == "$2 $3" ]] && on="$how"; done; } < "$x"
+        [[ "$on" == held || "$on" == stopping ]] && [[ -n "$s" && "$(bm_ct_since "$p")" == "$s" ]] || continue
+        x="${x##*/}"; printf '%s' "${x%.held}"; return 0
+    done < <(bm_ct_notes "$1" held)
+    return 1
+}
+bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure
+    local f="$1" how cli c out st on by bad="" keep="" seen=$'\n' held=""
+    [[ -n "$f" ]] || return 0
+    # (what this very run held, not what a run that was killed left behind)
+    [[ "$(head -n 1 -- "${f%.resume}.held" 2>/dev/null)" == "$$ $(bm_ct_since $$)" ]] && held=$(tail -n +2 -- "${f%.resume}.held")
+    rm -f -- "${f%.resume}.held"
+    [[ -s "$f" || -n "$held" ]] || return 0
     while read -r how cli c; do
-        [[ -n "$c" ]] || continue
-        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi
+        [[ -n "$c" && "$seen" != *$'\n'"$how $cli $c"$'\n'* ]] || continue
+        seen+="$how $cli $c"$'\n'
         if [[ "$how" == -c ]]; then   # (an undo step: what it says goes to the log — a failure must be seen)
+            echo "$(date): undoing: $c"
             out=$("$cli" "$how" "$c" 2>&1) || { echo "$(date): WARNING: undoing failed: $c"; bad+="undoing a step failed: ${out:-$c}"$'\n'; }
             [[ -n "$out" ]] && echo "$out"
-        else
-            # (running and not paused already: nothing to do — a stop that failed was noted too)
-            [[ "$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)" == "true false" ]] && continue
-            for out in 2 5 10 0; do "$cli" "$how" "$c" >/dev/null 2>&1 && { out=ok; break; }; [[ "$out" == 0 ]] || sleep "${BM_RESUME_WAIT:-$out}"; done
-            [[ "$out" == ok ]] || { echo "$(date): WARNING: couldn't $how container $c — start it by hand"; bad+="container $c is still down: $cli $how $c"$'\n'; }
+            continue
         fi
-    done < "$f"
-    rm -f "$f"
+        bm_ct_lock "$f"
+        on=$(awk -v w="$cli $c" '$2 " " $3 == w { o = $1 } END { print o }' <<<"$held")
+        st=$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)
+        # (cut off while "stop" waited: it finishes the stop all the same, a moment later — and then nobody started it)
+        if [[ "$on" == stopping ]]; then
+            for out in $(seq 1 "${BM_STOP_WAIT:-65}"); do
+                [[ "$st" == "true false" ]] || break
+                sleep 1; st=$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)
+            done
+        fi
+        if [[ "$st" == "true false" ]]; then      # (nothing to do — a stop that failed was noted too)
+            if [[ "$on" == held ]]; then
+                echo "$(date): WARNING: container $c was running again before this ended (another job, an update tool, or by hand?)"
+                bad+="container $c was running again before this ended (another job, an update tool, or by hand?): its files may have been copied while it wrote them"$'\n'
+            fi
+            bm_ct_unlock; continue
+        fi
+        if by=$(bm_ct_wanted "$f" "$cli" "$c"); then
+            echo "$(date): container $c stays as it is: $by still needs it so, and starts it again when it ends"
+            bm_ct_unlock; continue
+        fi
+        # (by how it is now: one that was paused is simply off after a restart)
+        case "$st" in "true true") how=unpause ;; "false "*) how=start ;; esac
+        echo "$(date): ${how/unpause/resum}ing container $c again"
+        for out in 2 5 10 0; do "$cli" "$how" "$c" >/dev/null 2>&1 200>&- 204>&- 206>&- && { out=ok; break; }; [[ "$out" == 0 ]] || sleep "${BM_RESUME_WAIT:-$out}"; done
+        bm_ct_unlock
+        [[ "$out" == ok ]] && continue
+        if "$cli" ps -q >/dev/null 2>&1 && ! "$cli" inspect "$c" >/dev/null 2>&1; then      # (trying again would say so for ever)
+            echo "$(date): WARNING: container $c isn't there any more — not started again"; bad+="container $c was stopped for this, and isn't there any more: start its app by hand"$'\n'
+            continue
+        fi
+        echo "$(date): WARNING: couldn't $how container $c — start it by hand"; bad+="container $c is still down: $cli $how $c (the next run tries again)"$'\n'
+        keep+="$how $cli $c"$'\n'
+    done < <(cat -- "$f" 2>/dev/null)
+    while read -r how cli c; do      # (found stopped, so nothing was noted: one of root's jobs may have stopped it, or one of yours)
+        [[ "$how" == off && "$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)" == "true false" ]] || continue
+        echo "$(date): WARNING: container $c wasn't running when this began, and was started before it ended"
+        bad+="container $c wasn't running when this began, and was started before it ended: its files may have been copied while it wrote them"$'\n'
+    done <<<"$held"
+    # (what didn't start stays noted: the next run tries again, and the Setup Doctor and the daily health check say it)
+    if [[ -n "$keep" ]]; then printf '%s' "$keep" > "$f.new" && mv -f -- "$f.new" "$f"; else rm -f -- "$f"; fi
     # (it runs as the job ends, after its result went out: an app that stayed down, or a virtual machine left on its backup
     # snapshot, was one line in a log)
     if [[ -n "$bad" ]]; then
@@ -54,7 +125,63 @@ RESUME_BASH = r"""bm_resume_containers() {   # start / unpause the containers th
     fi
     return 0
 }
+""".replace("@@BR_DIR@@", shlex.quote(str(BR_SECRET_DIR))).replace("@@LIB_DIR@@", shlex.quote(str(ROOT_LIB_DIR)))
+
+
+HOLD_BASH = r"""bm_hold() {   # bm_hold CLI NAME stop|pause [OPTIONS of stop]: a container stands still until the job ends
+    local cli="$1" c="$2" how="$3" st x h n d by="" back=start doing=stopping
+    shift 3
+    [[ "$how" == pause ]] && back=unpause doing=pausing
+    bm_ct_lock "$RESUME"
+    # (no answer isn't "not running": its files were copied while it wrote them, and the run said ✅)
+    if ! st=$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>&1); then
+        echo "    FAILED: couldn't ask $cli about $c: $st"; FAIL=1
+    elif [[ "$st" == "true false" ]]; then
+        echo "$(date): $doing container $c for a consistent copy"
+        # (noted BEFORE: ended while "stop" waits, Docker finishes the stop all the same — and nobody knew to start it)
+        echo "$back $cli $c" >> "$RESUME"; echo "stopping $cli $c" >> "$HELD"
+        bm_ct_unlock
+        if "$cli" "$how" "$@" "$c" >/dev/null; then echo "held $cli $c" >> "$HELD"
+        else echo "    FAILED: couldn't $how $c"; echo "no $cli $c" >> "$HELD"; FAIL=1; fi
+    else
+        # (stopped by another job, or by a run of this one that was cut off: it's started again by the last one that needs it so)
+        while IFS= read -r x; do
+            while read -r h n d; do [[ "$h" != -c && "$n $d" == "$cli $c" ]] && by="$x" back="$h"; done < "$x"
+        done < <(bm_ct_notes "$RESUME" resume; [[ -f "$RESUME" ]] && printf '%s\n' "$RESUME")
+        if [[ -n "$by" ]]; then
+            by="${by##*/}"
+            echo "$(date): container $c was stopped for a backup already (${by%.resume}) — it stays so until this one is done too"
+            echo "$back $cli $c" >> "$RESUME"; echo "held $cli $c" >> "$HELD"
+        else echo "$(date): container $c isn't running — left as it is"; echo "off $cli $c" >> "$HELD"; fi
+    fi
+    bm_ct_unlock
+}
 """
+
+
+def left_stopped() -> list[dict]:
+    """Containers a job stopped for its backup and couldn't start again, that are still down while that job isn't running:
+    [{"job", "name", "cmd", "asked": whether docker / podman could be asked}]. Your own jobs' notes, and those of root's syncs (its plans' folder is root's alone)."""
+    out = []
+    for f in [x for d in (HOOKS_DIR, ROOT_LIB_DIR) for x in sorted(Path(d).glob("*.resume"))]:
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+            hook = f.with_suffix(".pre.sh")
+            if time.time() - f.stat().st_mtime < 86400 and hook.exists() and "bm_hold" not in hook.read_text(errors="replace"):
+                continue                                   # (written by an older version, which doesn't say whether its run goes on)
+        except OSError:
+            continue
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            pid, since = f.with_suffix(".held").read_text().splitlines()[0].split()
+            if Path(f"/proc/{int(pid)}/stat").read_text().rsplit(") ", 1)[1].split()[19] == since:
+                continue                                   # (its run is going on)
+        for how, cli, name in {tuple(x.split(None, 2)) for x in lines if len(x.split(None, 2)) == 3 and x.split()[1] in ("docker", "podman")}:
+            pre = ["sudo", "-n"] if f.parent == Path(ROOT_LIB_DIR) else []
+            rc, st = _run_quiet(pre + [cli, "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", name], timeout=15)
+            if (rc == 0 and st.strip() == "true false") or (rc != 0 and "no such" in st.lower()):
+                continue                                   # (it runs again, or there's nothing left to start)
+            out.append({"job": f.stem, "name": name, "cmd": shlex.join((["sudo"] if pre else []) + [cli, how, name]), "asked": rc == 0})
+    return sorted(out, key=lambda x: (x["job"], x["name"]))
 
 
 def pre_hook_bash(hook: str) -> str:
@@ -75,7 +202,7 @@ LIMITS="{limits}"
 if [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi
 if [[ -x "$PRE_HOOK" ]]; then
     log_line "Running pre-backup steps…"
-    if ! "$PRE_HOOK" >>"$RUN_LOG" 2>&1 200>&-; then      # (200: this job's lock - a program a step leaves running kept it)
+    if ! BM_JOB_PID=$$ "$PRE_HOOK" >>"$RUN_LOG" 2>&1 200>&-; then      # (200: this job's lock - a program a step leaves running kept it)
         if [[ -f "${{PRE_HOOK%.sh}}.strict" ]]; then
             log_line "ABORTED: a pre-backup step failed (see the log)."
             notify_discord "🛑 Backup Aborted (pre-backup step failed)" 15158332 "$(tail -n 8 "$RUN_LOG")"
@@ -97,10 +224,13 @@ def container_cli_plain() -> str:
     return ""
 
 
-def list_db_containers(cli: list[str]) -> list[dict]:
+def list_db_containers(cli: list[str]) -> list[dict] | None:
+    """The database containers that run now. None: couldn't be asked (never "there are none")."""
     rc, out = _run_quiet(cli + ["ps", "--format", "{{.Names}}\t{{.Image}}"], timeout=20)
+    if rc != 0:
+        return None
     found = []
-    for line in out.splitlines() if rc == 0 else []:
+    for line in out.splitlines():
         f = line.split("\t")
         if len(f) < 2:
             continue
@@ -231,16 +361,21 @@ def detect_databases(folders: list[str], excludes: list[str] | None = None) -> d
         res["notes"].append("Docker / Podman isn't available (or not without a password), so running databases "
                             "can't be listed.")
     running = list_db_containers(cli) if cli else []
+    if running is None:
+        running = []
+        res["notes"].append(f"⚠️ {cli[-1]} didn't answer, so running databases can't be listed now. Try again in a moment.")
     infos: dict[str, dict] = {}
     if running:   # every running container: an app's other containers tell whether its data is backed up
         rc, allnames = _run_quiet(cli + ["ps", "--format", "{{.Names}}"], timeout=20)
         names_all = [n for n in allnames.split() if n] if rc == 0 else []
         rc, js = _run_quiet(cli + ["inspect"] + (names_all or [c["name"] for c in running]), timeout=30)
-        try:
-            for i in json.loads(js) if rc == 0 else []:
+        try:      # (one that ended since: an error line along with the others' details)
+            for i in json.JSONDecoder().raw_decode(js, js.index("["))[0]:
                 infos[(i.get("Name") or "").lstrip("/")] = i
         except ValueError:
             pass
+        if silent := [c["name"] for c in running if c["name"] not in infos]:
+            res["notes"].append(f"⚠️ Couldn't ask {cli[-1]} where {', '.join(silent)} keeps its data: whether it belongs to this job isn't known.")
     app_data: dict[str, list[str]] = {}   # compose project → its data folders that are in this backup
     for i in infos.values():
         proj = ((i.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project", "")
@@ -369,7 +504,12 @@ def pre_hook_script(steps: list[dict], cli: str, root: bool = False) -> str:
              "set -o pipefail", "FAIL=0", PRESTEP_WRITE_BASH, ""]
     quiesce = [st for st in steps if st["type"] in ("quiesce", "vm")]
     if quiesce:   # the backup script starts them again when it ends (bm_resume_containers)
-        lines += ['RESUME="${BM_RESUME_FILE:-${0%.pre.sh}.resume}"', RESUME_BASH]
+        # (▶ a test has notes of its own: run while the job itself runs, it started that job's containers)
+        lines += ['RESUME="${BM_RESUME_FILE:-${0%.pre.sh}.resume}"; JOBPID="${BM_JOB_PID:-$PPID}"',
+                  '[[ -n "${BM_PRESTEP_TEST:-}" ]] && { RESUME="${RESUME%.resume}.test.resume"; JOBPID=$$; }',
+                  'HELD="${RESUME%.resume}.held"', RESUME_BASH + (HOLD_BASH if any(st["type"] == "quiesce" for st in quiesce) else "")]
+        if any(st["type"] == "quiesce" for st in quiesce):
+            lines += ['printf \'%s %s\\n\' "$JOBPID" "$(bm_ct_since "$JOBPID")" > "$HELD"', ""]
     # containers and VMs are stopped / frozen last, so database dumps still find them running
     ordered = [x for x in steps if x["type"] == "wake"] + \
         [x for x in steps if x["type"] not in ("quiesce", "wake", "vm")] + \
@@ -412,22 +552,10 @@ def pre_hook_script(steps: list[dict], cli: str, root: bool = False) -> str:
                 f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: database dump of {_bash_dq(c)}\"; FAIL=1",
                 "fi", ""]
         elif st["type"] == "quiesce":
-            how, back = ("pause", "unpause") if st.get("mode") == "pause" else ("stop", "start")
-            c_cli = scli
+            how = "pause" if st.get("mode") == "pause" else "stop"
             for c in st.get("containers") or []:
-                lines += [
-                    # (no answer isn't "not running": its files were copied while it wrote them, and the run said ✅)
-                    f"CST=$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>&1) || {{ "
-                    f"echo \"    FAILED: couldn't ask {c_cli} about {_bash_dq(c)}: $CST\"; FAIL=1; CST=unknown; }}",
-                    "if [[ \"$CST\" == \"true false\" ]]; then",
-                    f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {_bash_dq(c)} for a consistent copy\"",
-                    # (noted BEFORE: ended while "stop" waits, Docker finishes the stop all the same — and nobody knew to start it)
-                    f"    echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
-                    f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then :",
-                    f"    else echo \"    FAILED: couldn't {how} {_bash_dq(c)}\"; FAIL=1; fi",
-                    "elif [[ \"$CST\" != unknown ]]; then",
-                    f"    echo \"$(date): container {_bash_dq(c)} isn't running — left as it is\"",
-                    "fi"]
+                lines += [f"# {'pausing' if how == 'pause' else 'stopping'} container {re.sub(r'[^A-Za-z0-9_.-]', '_', c)}",
+                          f"bm_hold {scli} {q(c)} {how}{' -t 60' if how == 'stop' else ''}"]
             lines.append("")
         elif st["type"] in ("sqlite", "mongodb", "redis"):
             keep = max(1, int(st.get("keep", 3)))

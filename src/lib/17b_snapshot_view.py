@@ -109,7 +109,8 @@ bm_view_start() {
 _bm_view_hold() {
     local i ME
     ME=$(readlink /proc/self/ns/mnt)
-    unshare --mount --propagation private -- bash -c 'exec -a "bm-view-hold:$1" sleep 2147483647' _ "$BM_VIEW_TAG" &
+    unshare --mount --propagation private -- bash -c 'exec -a "bm-view-hold:$1" sleep 2147483647' _ "$BM_VIEW_TAG" 200>&- 204>&- &
+    # (never the job's own lock: left behind by a run that was killed, it would keep every later run out)
     BM_VIEW_NS=$!
     for i in $(seq 1 50); do
         [[ "$(readlink "/proc/$BM_VIEW_NS/ns/mnt" 2>/dev/null)" != "$ME" ]] && break

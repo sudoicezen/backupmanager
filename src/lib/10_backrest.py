@@ -710,9 +710,21 @@ mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
 bm_log_tidy {q(str(BR_LOG_DIR))} "{base}-{LOG_DATE_GLOB}.log"
 bm_log_tidy {q(str(BR_LOG_DIR))} "check-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log" 400
 bm_log_tidy {q(str(BR_LOG_DIR))} "drill-{job_stem("backrest", job)}-{LOG_DATE_GLOB}.log" 400
+# (one run of this plan at a time: started by hand while its timer's run is going, the second one gave back the containers the
+# first had stopped — and both read the same folders)
+LOCK="{BR_CACHE_DIR}/.run-{jobhash}.lock"
+( umask 077; : >> "$LOCK" ) 2>/dev/null
+if ! exec 200>>"$LOCK"; then echo "WARNING: couldn't open the lock file $LOCK - going on without it"
+elif ! flock -n 200; then
+    echo "SKIPPED: Another run of this plan is already in progress."
+    SK=$(( $(cat "$LOCK.skips" 2>/dev/null || echo 0) + 1 )); echo "$SK" > "$LOCK.skips"
+    [ "$SK" = 3 ] && notify "⚠️ Backup Skipped 3 Times in a Row" 15105570 "Each run found an earlier one still going - it may be stuck. Look at Active / Running jobs (or stop it there)."
+    [ -n "${{BM_MANUAL:-}}" ] || [ -z "${{INVOCATION_ID:-}}" ] && exit 4   # (started by you: say it didn't run)
+    exit 0
+else rm -f -- "$LOCK.skips"; fi
 LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
-exec > >(tee -a "$LOG") 2>&1
+exec > >(tee -a "$LOG" 200>&-) 2>&1
 {WATCHDOG_BASH}
 bm_wd_log() {{ echo "$(date): $*" >> "$LOG"; }}
 bm_watchdog bm_wd_log   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
@@ -1863,8 +1875,10 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
                     [("table", ("Tunnel", "Endpoint", "Config folder"), wgs)]))
     stacks = dr_host_stacks()
     dumps = db_dump_steps(state)
-    if stacks or dumps:
+    if stacks or dumps or stacks is None:
         items = []
+        if stacks is None:
+            items.append("The compose stacks couldn't be listed when this sheet was made (Docker / Podman didn't answer): make it again.")
         if stacks:
             items.append(("table", ("Stack", "Compose file"), [(x["name"], x["file"]) for x in stacks]))
             items.append("After their folders are restored: cd into each folder, then  docker compose up -d")
@@ -2461,22 +2475,26 @@ def firewall_kind() -> str:
     return ""
 
 
-def dr_host_stacks() -> list[dict]:
-    """Compose stacks this computer runs now (for the ones whose compose file isn't in any backup)."""
+def dr_host_stacks() -> list[dict] | None:
+    """Compose stacks this computer runs now (for the ones whose compose file isn't in any backup). None: couldn't be asked."""
+    silent = False
     for cli in ("docker", "podman"):
         if not shutil.which(cli):
             continue
         rc, out = _run_quiet([cli, "compose", "ls", "-a", "--format", "json"], timeout=30)
         try:
-            rows = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else []
+            rows = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else [] if rc == 0 else None
         except ValueError:
-            rows = []
+            rows = None
+        if rows is None:
+            silent = True
+            continue
         res = []
         for r in rows:
             f = (r.get("ConfigFiles") or "").split(",")[0].strip()
             if f:
                 res.append({"name": r.get("Name", ""), "file": f, "dir": os.path.dirname(f)})
         return res
-    return []
+    return None if silent else []
 
 

@@ -161,7 +161,8 @@ The uutils flag coverage is close to GNU but not complete. Guard any rare flag.
   fdatasyncs it.
 - **Hurts:** a plain `sync` flushes **all** filesystems: on a dead NFS mount it hangs forever, and on a busy server
   it causes an I/O storm. It can't detect a lying cheap USB bridge. BusyBox sync supports `-d -f` in 1.36 [m].
-- **Safe:** `timeout 300 sync -f -- "$dest"`, then `umount`, then check the umount exit code.
+- **Trap:** `timeout` can't end a `sync` that waits for a stuck disk: run it in the background and stop waiting instead (`bm_flush`).
+- **Safe:** `sync -f -- "$dest"`, then `umount`, then check the umount exit code.
 
 ### timeout: limit run time
 - **Helps:** stop hung SSH/NFS/rclone steps from blocking the next scheduled run forever.

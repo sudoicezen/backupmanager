@@ -220,6 +220,18 @@ Every fix was run by somebody else than its author. Planned for the next release
 - A rehearsal stack that holds only backup, sync or update tools counts as fine (left out on purpose). A service that should run but never got a container makes its stack a problem.
 - Whether a database is ready is asked over TCP inside its container (the image's first-start server doesn't listen there). A database set up to listen on its socket only would be reported as not started.
 
+### Power safe
+
+- 'Done' means on the disk. `sync -f` writes out one filesystem; a sync without -f (coreutils before 8.24) writes out everything. From the documentation and kernel behaviour, not tested on real mounts: over NFS it also commits on the server, over SMB it only hands the data over. FUSE passes nothing on, so for mergerfs and the like every local disk is written out, and sshfs or rclone mounts are skipped. rsync's --fsync was not used: it flushes file by file and needs 3.2.4 on both ends.
+- The limit is 25 minutes, under the watchdog's 30. Over it, the run is an error and the next one tries again. A disk that refuses data makes the next run compare by content even without a restart, because those files may be lost.
+- A server that can't be asked (rsync only, no shell) gets a line in the log, never a failed run: existing jobs must not start failing for ever. rclone remotes are not flushed and their files are not looked at after a cut.
+- One way, the source is the good side. If the files differ only by zeros in the source, the copy is left alone and it is said. If neither looks damaged, the source wins only when it was untouched since well before the run, or the old copy is kept aside; otherwise nothing is changed and it is said.
+- Two-way, when nobody can tell which file is right: the sync stops with a question (hold 'cutoff'). Approving leaves both files as they are and syncs on. Looked at again once an hour at most.
+- Two-way, an empty file with a new date may be somebody's own (a log that was emptied). It counts as damage only when it dates from right before the computer went off and `last -x` doesn't show a clean shutdown; with no cut-off run noted, only when `last -x` shows a crash. A file with a size and nothing but zeros always counts as damage.
+- The note of a cut-off run stays when a job is removed, like '.bringing': the next run on the same folders must still look.
+- Borg's damaged cache is renamed, not deleted, and only after a crash in Borg's cache code, never after one of Borg's own messages about a repository. The renamed folder can be large and is not cleaned up by itself.
+- An empty or all-zero password check of encrypted tar archives is made again with the present password; one that can't be read still stops the backup.
+
 ## How fixes are made and when a review is done (decided 2026-12-16)
 
 The owner asked whether the reviews were fixing the same things again. Of the 252 findings of the line-by-line review, 118

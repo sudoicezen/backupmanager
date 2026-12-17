@@ -338,6 +338,16 @@ pass. A full line-by-line review only before big releases. Numbers given to the 
       --cleanup` for repositories that are gone.
   17. **A backup that leaves the memory alone:** a limit (systemd `MemoryHigh`) so a run doesn't push your programs' files out
       of memory. Not tried; ZFS's own cache isn't covered by it; too low a limit makes big repositories slow.
+  18. **A restic repository that proves itself where it lies:** in `data/`, a file's name is the SHA-256 of its content, so
+      `sha256sum -c` on the NAS (or `rclone hashsum sha256` where the cloud gives that sum) finds a damaged pack without the
+      password and without a download. Tried: one changed byte in a 30 MB pack was found both ways. It shows the packs are
+      whole, not that none is missing or that files come back: the restore drill stays.
+  19. **The cloud login never on this computer:** restic talks over SSH to `rclone serve restic --stdio --append-only` on the NAS
+      (`-o rclone.program="ssh …" -o rclone.args=…`), which alone holds the cloud's login. Tried without the SSH part: backup
+      and list work, `forget` gets "403 Forbidden". Retention must then run on the NAS. Goes with no. 3.
+  20. **The whole backup against the live files, with no disk space:** `restic dump latest PATH | tar -d -f - -C /`. Tried:
+      one changed byte was named. Every file is also reported for its time (tar drops the fractions): filter that. Reads and
+      downloads everything; compare with a snapshot's files, or what changed since is reported too.
 - More built modules: what's left is either small or tangled — Virtual machines (Doctor uses `vm_rows`/
   `vm_unprotected`). The uptime monitor becomes an add-on (the trim, below the core list): its every-minute
   `--watch` timer runs from the local add-on file, never a download. `10_backrest.py`/`11_firewall.py` hold shared helpers (trash, activity log,

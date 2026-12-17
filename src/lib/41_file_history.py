@@ -92,7 +92,7 @@ def _fh_stored_path(v: dict, d: Path | None = None) -> Path:
     is: a crontab has no file to keep one beside)."""
     d = d or fh_dir()
     own = d / "originals" / "v" / v["stored"]
-    return own if own.exists() else d / "v" / v["stored"]
+    return own if os.path.exists(own) else d / "v" / v["stored"]
 
 
 def fh_secret_path(path: str) -> bool:
@@ -161,8 +161,24 @@ def fh_load(d: Path | None = None) -> dict:
         idx["files"] = {k: r for k, r in idx["files"].items() if not fh_secret_path(k)}
         with contextlib.suppress(Exception):
             fh_save(idx, d)
-    idx["versions"] = [v for v in idx["versions"] if v.get("stored") is None or _fh_stored_path(v, d).exists()]
+    idx["versions"] = [v for v in idx["versions"] if v.get("stored") is None or os.path.exists(_fh_stored_path(v, d))]
     return idx
+
+
+def fh_kept_versions() -> dict[str, str]:
+    """Every kept version in the copies folder (and in the default one, when it's another): {where its copy is: which file it's
+    a version of}. (A folder that can't be opened has none to name: os.path.exists, as Path.exists raises there.)"""
+    return {str(_fh_stored_path(v, d)): str(v.get("path") or "") for d in {fh_dir(), FH_DIR_DEFAULT}
+            for v in (fh_load(d)["versions"] if os.path.exists(d / "index.json") else []) if v.get("stored")}
+
+
+def fh_own_files(d: Path) -> list[Path]:
+    """What file history itself wrote in a copies folder — it may be a folder of yours with other things in it."""
+    out = [d / "index.json"]
+    for v in (d / "v", d / "originals" / "v"):
+        with contextlib.suppress(OSError):
+            out += sorted(p for p in v.iterdir() if FH_STORED_RE.fullmatch(p.name))
+    return out
 
 
 def fh_save(idx: dict, d: Path | None = None) -> None:
@@ -572,8 +588,14 @@ def fh_impact(state: dict, path: str, cur: bytes | None, new: bytes | None, when
     if when:
         idx = fh_load()
         for v in idx["versions"]:
-            if v["path"] != path and abs(v["when"] - when) <= FH_TOGETHER_SECS:
+            if v["path"] != path and v.get("stored") and abs(v["when"] - when) <= FH_TOGETHER_SECS:
                 together.append(v)
+        # (one version of each file, the nearest in time: with every one of them put back in turn, the newest won)
+        near: dict[str, dict] = {}
+        for v in together:
+            if v["path"] not in near or abs(v["when"] - when) < abs(near[v["path"]]["when"] - when):
+                near[v["path"]] = v
+        together = list(near.values())
     if together:
         warnings.append("These files were changed in the same step and may need to go back too, or they won't match: "
                         + ", ".join(sorted({fh_label(v['path']) for v in together})) + ".")

@@ -3906,8 +3906,8 @@ def test_config_backup_without_passwords_holds_none(tmp_path):
         with pytest.raises(ValueError):
             BM.state_without_secrets(broken)
     sh = BM.text_without_secrets('RESTIC_REPOSITORY="rest:https://me:SEKRIT@h:8000/x"\nécho\n//nas/x /mnt cifs user=me,password=SEKRIT,uid=1 0 0\n'
-                                 "pass=ok_in_a_script\n".encode())
-    assert b"SEKRIT" not in sh and b"user=me,password=,uid=1" in sh and b"pass=ok_in_a_script" in sh and "écho".encode() in sh
+                                 "pass=1\npass=SEKRIT\n".encode())      # (a counter stays, a password typed into a step doesn't)
+    assert b"SEKRIT" not in sh and b"user=me,password=,uid=1" in sh and b"pass=1\npass=\n" in sh and "écho".encode() in sh
     assert BM.text_without_secrets(b"\xff\x00bin") == b"\xff\x00bin"
     job = {"name": "nightly", "encrypt": True, "cats": ["app"], "dests": [{"source": BM.LOCAL_SOURCE, "folder": str(tmp_path)}]}
     BM.save_cfgbak_passphrase(job, "right one")

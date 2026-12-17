@@ -112,6 +112,41 @@ class Redactor:
                        # (unquoted: runs through , and ; unless they start the next name=value)
                        r"(\"(?:[^\"\\\n]|\\.){2,500}\"?|'[^'\n]{2,500}'?|(?:[^\s'\",;&]|[,;&](?![A-Za-z][\w-]{0,60}=)){2,})")
 
+    # (what comes before it, kept) and a secret known by where it stands: ping / push / webhook addresses
+    # (hc-ping, ntfy topics, n8n, Gotify, Telegram's bots…). Shared the same way
+    SECRET_PLACES = [re.compile(rx) for rx in (
+        r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com|hooks\.zapier\.com)/)(?!\$)[^\s\"'<>]+",
+        r"(?i)(https?://(?:[\w-]+\.)*ntfy[\w-]*(?:\.[\w-]+)+(?::\d+)?/)(?!\$)[^\s\"'<>]+",
+        r"(?i)(https?://api\.telegram\.org/bot)(?!\$)[^\s\"'<>]+",
+        r"(?i)(/api/webhooks/)(?!\$)[^\s\"'<>]+",
+        r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhook(?:s|b2)?|hooks?|api/push|ping|with/key)/)"
+        r"(?=[^\s/\"'<>?]{10,}(?:[/?\s\"'<>]|$))(?=[^\s/\"'<>?]*\d|(?-i:[^\s/\"'<>?]*[A-Z][^\s/\"'<>?]*[a-z])|"
+        r"[^\s/\"'<>?]{20,})(?!\$)[^\s\"'<>]+",
+        r"(?i)(?<![\w+.-])((?:tgram|discord|slack|pover|gotifys?|ntfys?|mailtos?|pbul|matrixs?|msteams|signals?|pushed|ifttt|rockets?|mmosts?)://)"
+        r"(?!\$)[^\s\"'<>]+")]
+
+    # a password given as a command's argument: (what comes before it)(it), and the word put in its place. One list for this
+    # report and for config backups made without passwords (_no_password_login)
+    # (a quoted word with a quote in it goes whole: 'it'"'"'s', 'it'\''s', "a\"b")
+    _ARG = r"(\"(?:[^\"\\\n]|\\.)*\"|" + SHELL_QUOTED + r"|\S+)"
+    ARG_SECRETS = [(re.compile(rx), hidden) for rx, hidden in (
+        (r"(\b(?:curl|wget)\b[^\n|;]{0,300}?\s(?:-u|--user|--http-user)(?:[\s=]+|(?=[^\s-])))"
+         r"(\"(?:[^\"\\\n]|\\.)*\"|" + SHELL_QUOTED + r"|[^\s\"':]+:(?:\"[^\"\n]*\"|'[^'\n]*'|\S+))", "<login>"),
+        (r"(\bsshpass\s+-p\s*)" + _ARG, "<hidden>"),
+        (r"(?m)((?:^|(?<=[\s|;&\"']))(?:\S*/)?(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)"
+         r"(?:\s+(?!-p)[^\s|;&]+){0,20}\s-p)(" + SHELL_QUOTED + r"|\"(?:[^\"\\\n]|\\.)*\"|[^\s\"']+)", "<hidden>"),
+        (r"(\b(?:redis-cli|valkey-cli)\b[^\n|;]{0,200}?\s-a\s+)" + _ARG, "<hidden>"),
+        (r"(\bmongo(?:dump|restore|export|sh)?\b[^\n|;]{0,300}?\s-p[\s=]*)(?!-)" + _ARG, "<hidden>"),
+        (r"(\b(?:7z|7za|7zr|7zz)\s(?:[^\n|;]{0,300}?\s)?-p)(?=\S)" + _ARG, "<hidden>"),
+        (r"(\bzip\s(?:[^\n|;]{0,300}?\s)?-P\s*)" + _ARG, "<hidden>"),
+        (r"(\b(?:smbclient|rpcclient|net)\s(?:[^\n|;]{0,300}?\s)?(?:-U|--user)[\s=]*[^\s%\"']+%)([^\s\"']+)", "<hidden>"),
+        (r"(\s--oauth2-bearer[\s=]+)" + _ARG, "<hidden>"),
+        (r"(\bdocker\s+login\b[^\n|;]{0,200}?\s(?:-p|--password)[\s=]+)" + _ARG, "<hidden>"),
+        (r"(?im)^((?:(?!\b(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)\b)[^\n]){0,400}?"
+         r"\s--?(?:pass|password|passwd|passphrase|token|api[-_]?key)\s+)(?!-)" + _ARG, "<hidden>"),
+        (r"(\brclone\s+obscure\s+)(?!-)" + _ARG, "<hidden>"),
+        (r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)" + _ARG, "<hidden>"))]
+
     @classmethod
     def secret_name(cls, name: str) -> bool:
         """Does a setting's name say its value is secret? Split at _ and -; a part counts when it is (or ends in) a
@@ -197,15 +232,11 @@ class Redactor:
         t = re.sub(r"(?i)(/api/webhooks/)[^\s\"'<>]+", r"\1<secret>", t)
         # private keys: the whole block
         t = self._private_keys(t)
-        # an address whose path IS the secret: ping / push / webhook URLs (hc-ping, ntfy topics, n8n, Gotify…)
-        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com|hooks\.zapier\.com)/)[^\s\"'<>]+",
-                   r"\1<secret>", t)
-        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*ntfy[\w-]*(?:\.[\w-]+)+(?::\d+)?/)[^\s\"'<>]+", r"\1<secret>", t)
+        # an address whose path IS the secret
+        for rx in self.SECRET_PLACES:
+            t = rx.sub(r"\1<secret>", t)
         # well-known token shapes (GitLab, GitHub, Slack, OpenAI-style keys)
         t = re.sub(r"\b(?:glpat-|ghp_|gho_|ghs_|github_pat_|xox[abposr]-|sk-(?:proj-)?)[A-Za-z0-9_-]{16,}", "<token>", t)
-        t = re.sub(r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhooks?|hooks?|api/push|ping|with/key)/)"
-                   r"(?=[^\s/\"'<>?]{10,}(?:[/?\s\"'<>]|$))(?=[^\s/\"'<>?]*\d|(?-i:[^\s/\"'<>?]*[A-Z][^\s/\"'<>?]*[a-z])|"
-                   r"[^\s/\"'<>?]{20,})[^\s\"'<>]+", r"\1<secret>", t)
         # notification-service addresses (Apprise: tgram://, pover://, gotify://, mailtos:// …): everything after
         # the scheme is tokens and logins — only well-known transfer schemes keep their address
         t = re.sub(r"(?i)(?<![\w+.-])((?!(?:https?|ftps?|sftp|ssh|smb|cifs|nfs|rest|s3|b2|gs|azure|swift|file|rclone|"
@@ -213,19 +244,10 @@ class Redactor:
                    r"http\+unix|unix|tcp|udp|docker|oci|docker-daemon|containers-storage|mqtts?|amqps?|ircs?|ldapi|"
                    r"nats|kafka|grpcs?|ipfs|qemu(?:\+\w+)?|git(?:\+ssh)?|svn(?:\+ssh)?|xen|lxc|vnc|spice)://)[a-z][a-z0-9+.-]{1,15})://[^\s\"'<>]+", r"\1://<hidden>", t)
         # passwords given as command arguments
-        t = re.sub(r"(\b(?:curl|wget)\b[^\n|;]{0,300}?\s(?:-u|--user|--http-user)(?:[\s=]+|(?=[^\s-])))"
-                   r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"':]+:(?:\"[^\"\n]*\"|'[^'\n]*'|\S+))", r"\1<login>", t)
-        t = re.sub(r"(\bsshpass\s+-p\s*)(\S+)", r"\1<hidden>", t)
-        t = re.sub(r"((?:^|(?<=[\s|;&\"']))(?:\S*/)?(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)"
-                   r"(?:\s+(?!-p)[^\s|;&]+){0,20}\s-p)(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s\"']+)", r"\1<hidden>", t, flags=re.M)
-        t = re.sub(r"(\bdocker\s+login\b[^\n|;]{0,200}?\s(?:-p|--password)[\s=]+)(\S+)", r"\1<hidden>", t)
-        t = re.sub(r"(?im)^((?:(?!\b(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)\b)[^\n]){0,400}?"
-                   r"\s--?(?:pass|password|passwd|passphrase|token|api[-_]?key)\s+)(?!-)(\S+)", r"\1<hidden>", t)
-        t = re.sub(r"(\brclone\s+obscure\s+)(?!-)(\S+)", r"\1<hidden>", t)
+        for rx, hidden in self.ARG_SECRETS:
+            t = rx.sub(rf"\1{hidden}", t)
         t = re.sub(r"(?im)(\b(?:machine|login)\s+\S+[^\n]{0,200}?\bpassword\s+)(\S+)", r"\1<hidden>", t)
         t = re.sub(r"(?im)^([ \t]*password[ \t]+)(?![:=<])(\S+)[ \t]*$", r"\1<hidden>", t)
-        t = re.sub(r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)"
-                   r"(\S+)", r"\1<hidden>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^/\s]{1,200}|(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1<login>@", t)   # (spaces too)
         # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)

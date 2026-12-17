@@ -232,7 +232,12 @@
             jobs = [(path, new, r["root"], (c["v"] or c).get("mode") or _fh_mode(path))]
             if v.get("together"):
                 for tv in info["together"]:
-                    jobs.append((tv["path"], fh_version_data(tv), _fh_is_root_path(tv["path"]), tv.get("mode") or _fh_mode(tv["path"])))
+                    data = fh_version_data(tv)
+                    if data is None:      # (nothing is put back before you know: None would remove the file)
+                        self._result("♻ Put back", False, f"The kept version of {fh_label(tv['path'])} can't be read, so nothing was "
+                                     "changed. Put this file back without the others.")
+                        return
+                    jobs.append((tv["path"], data, _fh_is_root_path(tv["path"]), tv.get("mode") or _fh_mode(tv["path"])))
             self._fh_do_restore(jobs, lbl, bool(v.get("pin")))
         self.push_screen(FormModal("♻ Put an earlier version back?", fields, "Put It Back", "error"), go)
 

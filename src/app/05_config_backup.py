@@ -289,9 +289,9 @@
             outside = cfgbak_left_outside(self.state, cats)
         except Exception as e:  # noqa: BLE001 — a full disk: said, it ended the whole app
             ok, msg, where, outside = False, f"It stopped: {type(e).__name__}: {e}\nIs the disk (or /tmp) full?", "", []
-        self.call_from_thread(self._cfgbak_created, ok, msg, where, bool(pw), outside)
+        self.call_from_thread(self._cfgbak_created, ok, msg, where, bool(pw), outside, cats)
 
-    def _cfgbak_created(self, ok: bool, msg: str, where: str, encrypted: bool, outside: list[str]) -> None:
+    def _cfgbak_created(self, ok: bool, msg: str, where: str, encrypted: bool, outside: list[str], cats: set[str]) -> None:
         if not ok:
             self.set_status(f"⚠️ Config backup failed: {msg}")
             self.push_screen(ResticSnapshotsModal("Config Backup Failed", msg))
@@ -304,7 +304,8 @@
                "Keep a copy of them too, or those backups can't be opened on a new computer:", *[f"  • {x}" for x in outside], ""]
               if outside else []),
             "🔒 Encrypted with your passphrase." if encrypted else
-            "⚠️ NOT encrypted — it contains passwords and private keys. Store it somewhere safe.",
+            "⚠️ NOT encrypted — it contains passwords and private keys. Store it somewhere safe." if cats & {"secrets", "sshkeys", "rclone"}
+            else "🔓 Not encrypted. You left out passwords and keys, but it still names your folders, computers and users.",
             "",
             "To restore after reinstalling your OS:",
             "  1. Install backupmanager again (see the README) and start it.",
@@ -1068,17 +1069,21 @@
                        "schedule": v["when"], "create_marker": True, "download_hash": False, "watch": "path1",
                        "settle_seconds": "", "max_wait_seconds": "", "bisync_poll_seconds": ""}
                 set_sync_dests(res, [dest])   # (one place, even with a comma in its name)
-                self._save_sync_job(res, None)
-                made = next((j for j in self.state.get("syncs", []) if j.get("label") == res["label"]), None)
-                if made:
-                    job.setdefault("linked_syncs", []).append(made["id"])
-                job.setdefault("protected_by", []).append(f"sync → {dest}")
-                save_state(self.state)
-                self._result("Config archives → sync job", True,
-                             f"Created the sync job 'config-backups-{job['name']}': {folder} → {dest}, "
-                             f"{v['when']} (cron), and also right after every run of the config backup. It mirrors "
-                             "the folder, so the rotation applies on the remote too.\n\nIt's on the Real-time Sync "
-                             "& Jobs page — ▶ Sync this job now to send the first copy.")
+
+                def saved(sj: dict, ok: bool, msg: str) -> None:      # (after its own questions: cancelled there, nothing is said or linked)
+                    cfg = next((j for j in self.state.get("cfgbak_jobs", []) if j.get("name") == job["name"]), job)
+                    cfg.setdefault("linked_syncs", []).append(sj["id"])
+                    cfg.setdefault("protected_by", []).append(f"sync → {sj['dest']}")
+                    save_state(self.state)
+                    self._result("Config archives → sync job", ok,
+                                 (f"Created the sync job '{sj['label']}': {sj['source']} → {sj['dest']}"
+                                  + (f", {sj['schedule']}" if sj.get("trigger") == "cron-user" else "") +
+                                  ", and also right after every run of the config backup. It mirrors the folder, so the rotation "
+                                  "applies on the remote too.\n\nIt's on the Real-time Sync & Jobs page — ▶ Sync this job now to "
+                                  "send the first copy.") if ok else
+                                 f"The sync job '{sj['label']}' is in the list, but it couldn't be set up, so nothing is copied yet:\n\n{msg}\n\n"
+                                 "Put that right, then open the job with ✏️ Edit and save it.")
+                self._save_sync_job({**res, "_saved": saved}, None)
                 return
             _x, kind, name = v["how"].split(":", 2)
             if kind == "backrest":

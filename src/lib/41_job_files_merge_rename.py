@@ -304,6 +304,49 @@ def gen_seed(state: dict) -> None:
     _gen_save(db)
 
 
+def _save_hand_edit(p: str, data: bytes, stamp: str) -> tuple[str, bool]:
+    """Your edited version of a file, kept beside it: (the copy's path, is it root's folder?)."""
+    copy = f"{p}.hand-edited-{stamp}"
+    root = not os.access(os.path.dirname(p), os.W_OK)
+    if root:
+        _sudo_install_bytes(data, Path(copy), 0o644)
+    else:
+        with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
+            fh.write(data)
+        with contextlib.suppress(OSError):      # (readable for whoever could read the file itself, no one else: it may hold a login)
+            os.chmod(copy, os.stat(p).st_mode & 0o666)
+    return copy, root
+
+
+def keep_hand_edits(paths, title: str, why: str) -> list[str]:
+    """Call BEFORE a job's scripts / units go for good (a rename, another place or trigger): each keeps a version in 🗂 Changed
+    Files, and one you edited by hand also a copy beside it. Returns what to tell; OSError when such a copy can't be made."""
+    paths = [str(p) for p in paths if os.path.exists(p)]
+    fh_keep_many(paths, why)
+    db, notes = _gen_db(), []
+    for p in paths:
+        if not _hand_edited(p, db["hashes"]):
+            continue
+        copy, _root = _save_hand_edit(p, Path(p).read_bytes(), time.strftime("%Y%m%d-%H%M%S"))
+        if not path_exists(Path(copy), True):
+            raise OSError(errno.EACCES, f"your edited {os.path.basename(p)} couldn't be copied (needs sudo)")
+        notes.append(f"✋ you had edited {os.path.basename(p)}: your version is kept as {copy}, and the job runs a newly written one. "
+                     "Copy your change over if you still need it" + (" (\"always keep mine\" was for the old file: set it again after that)"
+                                                                     if db["pinned"].get(p) else ""))
+        log_activity("Hand edit", f"Saved a copy of your edited {os.path.basename(p)} ({title})", copy, [{"type": "file", "path": copy}])
+    return notes
+
+
+def gen_forget(paths) -> None:
+    """These files are gone: what was noted of them (as written, "always keep mine") goes too."""
+    db = _gen_db()
+    for p in map(str, paths):
+        if not os.path.exists(p):
+            db["hashes"].pop(p, None)
+            db["pinned"].pop(p, None)
+    _gen_save(db)
+
+
 def _guard(kind_of, fn):
     """Wrap a generator: files you edited by hand since backupmanager wrote them are kept as a copy (or, if you
     said to keep yours, put straight back), and you're told."""
@@ -326,12 +369,7 @@ def _guard(kind_of, fn):
                 new = _file_sha(p)
                 if new == hashlib.sha256(data).hexdigest():
                     continue    # nothing changed in it after all
-                copy = f"{p}.hand-edited-{stamp}"
-                root = not os.access(os.path.dirname(p), os.W_OK)
-                if root:
-                    _sudo_install_bytes(data, Path(copy), 0o644)
-                else:
-                    Path(copy).write_bytes(data)
+                copy, root = _save_hand_edit(p, data, stamp)
                 pinned = db.get("pinned", {}).get(p)
                 if pinned:     # "always keep my version": put it straight back
                     mode = os.stat(p).st_mode & 0o777
@@ -464,6 +502,8 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # What a full disk can refuse comes first, while the job is still whole (OSError = nothing was changed): its password
     # files (only the ones backupmanager made) under the new name, and room for the new script and the settings.
     copies: dict[str, tuple[Path, Path]] = {}      # password_file as saved → (old file, new file)
+    files = [script, *(SYSTEMD_USER_DIR / f"{b}.{ext}" for b in (base, check_unit_base(kind, job), drill_unit_base(kind, job))
+                       for ext in ("timer", "service"))]
     try:
         with tempfile.TemporaryFile(dir=script.parent if script.parent.is_dir() else CONFIG_DIR) as fh:
             fh.write(b"0" * (2 * len(json.dumps(state)) + (script.stat().st_size if script.is_file() else 0) + 65536))
@@ -488,6 +528,7 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
                     copies[pf] = (p, np)
                     shutil.copy2(p, np)
                     notes.append(f"password file → {np}")
+        notes += keep_hand_edits(files, job_title(kind, job), f"before renaming it to {new}")
     except OSError:
         for _p, np in copies.values():
             with contextlib.suppress(OSError):
@@ -509,6 +550,7 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
         run_systemctl_user("disable", "--now", f"{b}.timer")
         for ext in ("timer", "service"):
             (SYSTEMD_USER_DIR / f"{b}.{ext}").unlink(missing_ok=True)
+    gen_forget(files)
     old_stem = job_stem(kind, job)
     run_systemctl_user("daemon-reload")
     for t in targets:            # (a file shared by several destinations: the new one for each)

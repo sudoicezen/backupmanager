@@ -154,7 +154,7 @@ def test_kopia_rename_keeps_its_records_and_kopia_keeps_all_when_empty(tmp_path)
     st = {"backup_jobs": [job], "restic_jobs": [], "syncs": []}
     BM.rename_backup_job(st, "kopia", job, "new")
     assert (log_dir / ".new.kopia-ignores.0123456789ab").exists() and other.exists() and not rec.exists()
-    assert '[[ "$SRC_EMPTY" == 1 ]] && KL=999999' in BM._kopia_script_body(job)
+    assert '[[ "$SRC_EMPTY" == 1 ]] && ! bm_away_over' in BM._kopia_script_body(job)      # (run in test_round9_b2_missing_folders.py)
 
 
 def test_rehearsal_mounts_and_disk_health_skips():

@@ -267,7 +267,8 @@ def test_a_backrest_plan_keeps_the_last_good_snapshot_too(tmp_path, monkeypatch)
            "real_paths": True, "tags": ["plan:docs"], "excludes": [], "iexcludes": [], "flags": [], "repo_flags": [],
            "retention": {"keep-last": 1}, "host": "h", "webhook": ""}      # (the shape early releases saved)
     text = BM.br_script(job)
-    block = text[text.index("    SRC_EMPTY=0\n"):text.index("    # (once a week per destination")]
+    block = text[text.index("bm_had() {"):text.index("# (a note of an older version")] + \
+        text[text.index("    SRC_EMPTY=0\n"):text.index("    # (once a week per destination")]
     pw.write_text("pw\n")
     for x in (d, e):
         x.mkdir()

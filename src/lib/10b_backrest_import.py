@@ -372,9 +372,9 @@ def br_convert_sources(job: dict) -> list[str]:
 
 def br_convert_excludes(d: dict) -> list[str]:
     """A destination's excludes, as they read on the real folders (a container path → the real one)."""
-    out, links = [], br_reads(d)[2]
+    out, (given, _inside, links) = [], br_reads(d)
     for e in d.get("excludes") or []:
-        out.append(br_follow(br_real_path(e if e.startswith("/") else br_rel_abs(e), d.get("maps") or []) or e, links))
+        out += br_only_inside(br_follow(br_real_path(e if e.startswith("/") else br_rel_abs(e), d.get("maps") or []) or e, links), list(given))
     return list(dict.fromkeys(out))
 
 

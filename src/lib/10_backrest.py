@@ -188,10 +188,43 @@ def br_map_order(maps: list[dict]) -> list[dict]:
 
 
 def br_left_out(snap: str, p: str, excludes: list[str] | None) -> bool:
-    """Does the plan itself leave out this folder, mounted inside its folder p?"""
-    names = snap[len(p.rstrip("/")):].strip("/").split("/")
-    return any(br_under(snap, (e if e.startswith("/") else br_rel_abs(e)).rstrip("/") or "/") if "/" in e else
-               any(fnmatch.fnmatchcase(n, e) for n in names) for e in excludes or [] if e)
+    """Does the plan itself leave out this folder, mounted inside its folder p? (Or all that's in it: cache/*.)"""
+    names = snap.strip("/").split("/")
+    below = len([x for x in p.split("/") if x])
+    return any(br_under(snap, (e if e.startswith("/") else br_rel_abs(e)).rstrip("/") or "/") if "/" in e and not re.search(r"[*?\[]", e) else
+               any(br_glob_parts(pat, names[:k]) for pat in br_glob_split(e) for k in range(below + 1, len(names) + 1))
+               for e in excludes or [] if e)
+
+
+def br_glob_split(e: str) -> list[list[str]]:
+    """An exclude as restic reads it, part by part ("**" first when it may match anywhere); one that means everything in a
+    folder (cache/*, cache/**) as that folder too."""
+    parts = ([] if e.startswith("/") else ["**"]) + [x for x in e.split("/") if x]
+    return [parts] + ([parts[:-1]] if parts[-1:] in (["*"], ["**"]) and [x for x in parts[:-1] if x != "**"] else [])
+
+
+def br_glob_parts(pat: list[str], names: list[str]) -> bool:
+    """Does the pattern mean exactly this folder?"""
+    if not pat:
+        return not names
+    if pat[0] == "**":
+        return any(br_glob_parts(pat[1:], names[i:]) for i in range(len(names) + 1))
+    return bool(names) and fnmatch.fnmatchcase(names[0], pat[0]) and br_glob_parts(pat[1:], names[1:])
+
+
+def br_only_inside(e: str, given: list[str], any_case: bool = False) -> list[str]:
+    """An exclude by name ("cache") for folders that are read at another place than the plan calls them: restic looks for
+    the name in the WHOLE path, so one on the way to the folder (/mnt/cache/photos) left out the folder itself, without a
+    word. Then it's asked for inside the folders only; else it stays as it is."""
+    name = e[4:] if e.startswith("/**/") else e
+    if name.startswith(("/", "!")) or not name:
+        return [e]
+    low = (lambda x: x.lower()) if any_case else (lambda x: x)
+    for g in given:
+        names = [low(x) for x in g.split("/") if x]
+        if any(br_glob_parts(["**", *[low(x) for x in name.split("/") if x]], names[:k]) for k in range(1, len(names) + 1)):
+            return [f"{restic_literal(x.rstrip('/'))}/**/{name}" for x in given]
+    return [e]
 
 
 def br_mapped_inside(job: dict) -> list[dict]:
@@ -359,7 +392,7 @@ bm_left_out() {   # bm_left_out [inner] → NETX: what's mounted inside the plan
     while IFS= read -r M; do bm_leave_out "$M" "a system / temporary filesystem, an automount point or someone's own FUSE mount"; done < <(bm_inner_skip "${PATHS[@]}")
 }
 bm_leave_out() {   # MOUNT WHY → into NETX. Never a folder the plan names itself (NAMED): that one was chosen, whatever it is on
-    local M="$1" N D E KEEP=() TODO=()
+    local M="$1" N D E KEEP=() TODO=() NAMES
     for N in "${NAMED[@]}"; do
         N="${N%/}"
         [ "$N" = "$M" ] && return 0
@@ -368,18 +401,40 @@ bm_leave_out() {   # MOUNT WHY → into NETX. Never a folder the plan names itse
     if [ ${#KEEP[@]} = 0 ]; then
         echo "    left out ($2): $M"; NETX+=(--exclude "$(bm_literal "$M")"); return 0
     fi
-    # (restic leaves out everything in a folder that's left out, one named by itself too: so all the rest in it, by name)
+    # (restic leaves out everything in a folder that's left out, one named by itself too. So: every other name in it, by patterns —
+    # never a list of what's in it: a share can hold 100000 files, or not let itself be listed)
     echo "    left out ($2), but not the plan's own folder(s) in it (${KEEP[*]}): $M"
     TODO=("$M")
     while [ ${#TODO[@]} -gt 0 ]; do
-        D="${TODO[0]}"; TODO=("${TODO[@]:1}")
-        while IFS= read -r -d '' E; do
-            for N in "${KEEP[@]}"; do
-                [ "$N" = "$E" ] && continue 2
-                [[ "$N" == "$E"/* ]] && { TODO+=("$E"); continue 2; }
+        D="${TODO[0]}"; TODO=("${TODO[@]:1}"); NAMES=()
+        for N in "${KEEP[@]}"; do
+            [[ "$N" == "$D"/* ]] || continue
+            E="${N#"$D"/}"; NAMES+=("${E%%/*}")
+            [ "$E" = "${E%%/*}" ] && continue
+            E="$D/${E%%/*}"      # (a folder on the way — unless it's named itself: then all of it is wanted)
+            bm_one_of "$E" "${KEEP[@]}" "${TODO[@]}" || TODO+=("$E")
+        done
+        while IFS= read -r E; do NETX+=(--exclude "$(bm_literal "$D")/$E"); done < <(bm_all_but "${NAMES[@]}")
+    done
+}
+bm_one_of() { local N="$1" X; shift; for X in "$@"; do [ "$X" = "$N" ] && return 0; done; return 1; }   # ITEM LIST…
+bm_all_but() {   # NAME… → patterns that match every name but these: for "ab" those are  a  [^a]*  a[^b]*  ab?*
+    local LC_ALL=C.UTF-8 N P C X I SET DONE=$'\n' TWO
+    TWO="é"
+    for N in "$@"; do
+        for (( I = 0; I <= ${#N}; I++ )); do
+            P="${N:0:I}"
+            [[ "$DONE" == *$'\n'"$P"$'\n'* ]] && continue
+            DONE+="$P"$'\n'; SET=""; C=0
+            for X in "$@"; do
+                [ "$X" = "$P" ] && { C=1; continue; }
+                [[ "${X:0:I}" == "$P" ]] && SET+="\\${X:I:1}"
             done
-            NETX+=(--exclude "$(bm_literal "$E")")
-        done < <(find "$D" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+            [ -z "$P" ] || [ $C = 1 ] || bm_literal "$P"$'\n'
+            # (no UTF-8 here: a letter of two bytes can't be told from its half. What begins the same is then kept: more, never less)
+            [[ "$SET" == *[!\ -~]* && ${#TWO} != 1 ]] && break
+            if [ -n "$SET" ]; then printf '%s[^%s]*\n' "$(bm_literal "$P")" "$SET"; else printf '%s?*\n' "$(bm_literal "$P")"; fi
+        done
     done
 }
 """
@@ -440,6 +495,10 @@ def br_script(job: dict) -> str:
             # 'immich/core/database' (matches anywhere) named a container folder: on the real folders it's the
             # real one — left as it was, it would match nothing and the folder would be backed up after all
             return br_follow(br_real_path(br_rel_abs(e), d_maps) or e, links)
+
+        def exs(es, flag: str, d_real=d_real, links=links, ex=ex) -> list[str]:
+            return [f"--{flag} {q(x)}" for e in es or [] for x in (
+                br_only_inside(ex(e), paths_d, flag == "iexclude") if d_real or links else [ex(e)])]
         # (the folders the "emptied" check looks at, on this computer: a plan still on container paths too (round 7 —
         # imported plans had no check), but only when EVERY one of its folders maps to a real one — one known only
         # inside the container: no check (never a guess that holds thinning))
@@ -478,7 +537,7 @@ def br_script(job: dict) -> str:
        FLAGS=({' '.join(q(f) for f in br_split_flags(d.get('repo_flags')))})
 {('       bm_sftp_ka && FLAGS+=(-o ' + q(SFTP_KEEPALIVE_OPT) + ')   # ssh keepalive: a dropped network noticed in ~3 minutes' + chr(10)) if sftp_keepalive_wanted(d.get('uri', ''), br_split_flags(d.get('repo_flags'))) else ''}       TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
        FIRST_TAG={q(br_forget_tag(d)) if d.get('tags') else '""'}
-       EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []] + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
+       EXCL=({' '.join(exs(d.get('excludes'), "exclude") + exs(d.get('iexcludes'), "iexclude") + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
        BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
@@ -682,7 +741,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     # the left of a pipe is lost — the skip was then said as "✅", and the old snapshots holding that folder were removed)
     if [ "$REAL" = 1 ]; then
         GOP=(); GOS=(); for P in "${{PATHS[@]}}"; do
-            if [ -f "$P" ] && [[ " ${{LINKS[*]}} " == *"::$P "* ]]; then LINKAWAY+=("$P"); LINKSAY+=("$P (a link leads to this file: name a folder instead)")
+            if [ -f "$P" ] && bm_one_of "$P" "${{LINKS[@]#*::}}"; then LINKAWAY+=("$P"); LINKSAY+=("$P (a link leads to this file: name a folder instead)")
             elif [ -d "$P" ] || [ -f "$P" ]; then GOP+=("$P")
             else GONE+=("$P"); fi
         done
@@ -691,7 +750,7 @@ for D in $(seq 0 $((NDEST - 1))); do
             if [ -z "$R" ]; then GONE+=("${{P%%::*}}")
             elif [ "$R" != "${{P#*::}}" ]; then LINKAWAY+=("${{P%%::*}}"); LINKSAY+=("${{P%%::*}} (leads to $R now, not where it did when the plan was saved. Moved it? $LINKTIP)"); fi
         done
-        for P in "${{SAVED[@]}}"; do [[ " ${{GOP[*]}} " == *" ${{P%%::*}} "* ]] && GOS+=("$P"); done
+        for P in "${{SAVED[@]}}"; do bm_one_of "${{P%%::*}}" "${{GOP[@]}}" && GOS+=("$P"); done
         [ ${{#GOP[@]}} -gt 0 ] && {{ PATHS=("${{GOP[@]}}"); SAVED=("${{GOS[@]}}"); }}
     fi
     # (a link named as a folder: the place it led to when the plan was saved is read, whatever it leads to now)
@@ -738,7 +797,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     # (skipped, or not there at the place its container path stands for: the snapshot is made without it, and the old ones hold
     # its last good copy)
     if [ "$REAL" != 1 ]; then for S in "${{KNOWN[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
-    AWAY=("${{GONE[@]}}" "${{LINKAWAY[@]}}"); GONE+=("${{LINKSAY[@]}}"); MEANT=()
+    AWAY=("${{GONE[@]}}" "${{LINKAWAY[@]}}"); MEANT=()
     # (empty now, with files at an earlier run, while others still have theirs: a drive that isn't mounted looks just like that)
     HADNOTE=""
     if [ "$SRC_EMPTY" != 1 ]; then for S in "${{KNOWN[@]}}"; do
@@ -780,8 +839,13 @@ for D in $(seq 0 $((NDEST - 1))); do
         [ "${{HL:-1}}" = 0 ] && rm -f -- "$HELD_F"
         [ "${{HN:-0}}" -gt 0 ] && echo "    $HN snapshot(s) kept since files went missing are cleaned up like the others again"
     fi
+    if [ ${{#LINKSAY[@]}} -gt 0 ]; then
+        {{ printf '      🔗 %s\\n' "${{LINKSAY[@]}}"; echo "      Old snapshots were NOT thinned: they may hold files that aren't backed up now"; }} | tee -a "$RES"; RES_RC=3
+    fi
     if [ ${{#GONE[@]}} -gt 0 ]; then
         echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. Old snapshots were NOT thinned: they hold its last good copy${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
+    elif [ ${{#LINKSAY[@]}} -gt 0 ]; then
+        echo "Retention: not this run (see above)."
     elif [ "$SRC_EMPTY" = 1 ]; then
         echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
     elif [ "$BACK_HOLD" != 0 ]; then

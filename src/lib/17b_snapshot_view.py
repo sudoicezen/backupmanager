@@ -24,6 +24,8 @@ _bm_view_start() {
     chmod 600 "$BM_VIEW_LIST"
     for S in "$@"; do
         S=$(realpath -m -- "$S"); S="${S%/}"
+        # (one file, mounted from inside another of the folders: it's in that one's snapshot)
+        if [[ -f "$S" ]]; then for N in "$@"; do N=$(realpath -m -- "$N"); [[ "$S" == "${N%/}"/* ]] && continue 2; done; fi
         [[ -d "$S" ]] || { BM_VIEW_WHY="$S isn't there"; return 1; }
         FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null | tail -n 1); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null | tail -n 1)
         MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null | tail -n 1)

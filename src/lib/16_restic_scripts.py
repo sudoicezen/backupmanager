@@ -330,6 +330,45 @@ def restic_literal(path: str) -> str:
     return re.sub(r"([\[\]*?\\])", r"\\\1", path)
 
 
+def path_as_exclude(kind: str, path: str, source: str = "") -> str:
+    """A real file or folder as an exclude: [ ] * ? and \\ in its name match themselves, in each tool's own way. ('Film [2020]'
+    left out 'Film 2' instead, and itself stayed in every backup.) source: the job's folder it's in."""
+    head = source.rstrip("/") if kind == "kopia" and source and path.startswith(source.rstrip("/") + "/") else ""
+    rest = path[len(head):]      # (Kopia's script looks for the job's folder at the start, as it is)
+    rest = re.sub(r"([\[*?])", r"[\1]", rest) if kind == "borg" else restic_literal(rest)
+    # (excludes are kept one per line, without spaces around them: such a character matches as "any one")
+    return head + re.sub(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|\s$", "?", rest)
+
+
+def restic_not_read(stderr: str) -> str:
+    """The line in which restic says it left a snapshot out because it couldn't read it ("" = none): it skips such a snapshot, and still ends
+    with 0. (A cache folder it can't make isn't that.)"""
+    for ln in (stderr or "").splitlines():
+        low = ln.lower()
+        if low.startswith("ignoring ") or ("permission denied" in low and re.search(r"<?(snapshot|index|key|data|lock|config)s?[/>]", low)
+                                           and "cache" not in low):
+            return ln.strip()[:200]
+    return ""
+
+
+def restic_repo_not_yours(repo: str) -> str:
+    """Why a repository on this computer can't be used as you, with the fix ("" = it can, or it isn't on this computer): files of it
+    root wrote. restic tries such a file for a minute, skips it and ends well."""
+    top = repo[6:] if repo.startswith("local:") else repo
+    if not top.startswith("/"):
+        return ""
+    # (only the repository's own parts: a disk's lost+found beside them is always root's)
+    parts = [p for p in (os.path.join(top, x) for x in ("config", "keys", "snapshots", "index", "data", "locks")) if os.path.lexists(p)]
+    if not parts:
+        return ""
+    _rc, out = _run_quiet(["find", *parts, "(", "!", "-readable", "-o", "-type", "d", "!", "-writable", ")", "-print", "-quit"], timeout=300)
+    bad = (out.splitlines() or [""])[0]
+    if not bad.startswith("/"):
+        return ""
+    return (f"you can {'read it but not write to it' if os.access(bad, os.R_OK) else 'not read all of it'} ({bad} belongs to root?). Make it all "
+            f"yours, right before you try again: sudo chown -R \"$USER\": {shlex.quote(top)}")
+
+
 def restic_repos(job: dict) -> list[dict]:
     """The job's repositories: the main one first, then any extra destinations."""
     main = {"repo": job["repo"], "password_file": job.get("password_file", ""),

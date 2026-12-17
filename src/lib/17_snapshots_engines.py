@@ -299,7 +299,7 @@ fi
 """
 
 
-def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], str, list[str]]:
+def resolve_link_sources(sources: list[str], excludes: str, kind: str = "restic") -> tuple[list[str], str, list[str]]:
     """A source folder given as a link (Documents -> /data/docs): backup tools save a link as a link — the backup
     would hold no files. Saved as the folder it points to instead, and an exclude written under the link's path
     follows it. Returns (sources, excludes, notes said to you)."""
@@ -317,7 +317,8 @@ def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], 
     for i, ex in enumerate(parts):
         for old, new in moved:
             if ex == old or ex.startswith(old + "/"):
-                parts[i] = new + ex[len(old):]
+                # (tar's and Kopia's scripts look for the job's folder at the start, as it is)
+                parts[i] = (path_as_exclude(kind, new) if kind in ("restic", "borg") else new) + ex[len(old):]
     return out, (excl_text(parts) if moved else excludes), notes
 
 
@@ -1132,10 +1133,13 @@ def _tar_script_body(job: dict) -> str:
     srcs = [os.path.expanduser(s).rstrip("/") for s in job_sources(job)]
     top = os.path.dirname(srcs[0]).rstrip("/") if len(srcs) == 1 else ""
     excludes, inside = tar_slash_excludes(excl_list(job.get("excludes", "")), srcs, top)
-    full = [ex for ex in excludes if any(ex.startswith(s + "/") for s in srcs)]
+    owner = {ex: s for ex in excludes for s in srcs if ex.startswith(s + "/")}
+    full = [ex for ex in excludes if ex in owner]
     flag = lambda x: '--exclude="' + _bash_dq(x) + '"'  # noqa: E731
+    # (the job's own folder in it is a name, not a pattern: "Docs [old]")
+    below_top = lambda ex: path_as_exclude("tar", owner[ex][len(top) + 1:]) + ex[len(owner[ex]):].rstrip("/")  # noqa: E731
     exclude_flags = " ".join([flag(ex) for ex in excludes if ex not in full] +
-                             (["--anchored", *(flag(ex[len(top) + 1:].rstrip("/")) for ex in full), *map(flag, inside), "--no-anchored"]
+                             (["--anchored", *(flag(below_top(ex)) for ex in full), *map(flag, inside), "--no-anchored"]
                               if full or inside else []))
     repos = restic_repos(job)
     dests = [r["repo"] for r in repos]

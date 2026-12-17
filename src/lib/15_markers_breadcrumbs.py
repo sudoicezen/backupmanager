@@ -558,18 +558,17 @@ def reset_bisync_baselines(state: dict, location: str, errors: list[str] | None 
             continue
         for d in sync_dests(j):
             if location in (j["source"], d):
-                h = hashlib.md5(f"{j['source']}|{d}".encode()).hexdigest()
-                files = [sync_run_dirs(j)["bisync"] / f"bisync_{h}{suffix}" for suffix in (".init", ".root.init")]
+                files = pair_baseline(j, d, False) + pair_baseline(j, d, True)
                 folder = files[0].parent
                 if not folder.exists() or os.access(folder, os.R_OK | os.W_OK | os.X_OK):
                     for f in files:
                         if f.exists():
                             f.unlink(missing_ok=True)
-                            n += 1
+                            n += f.suffix == ".init"      # (the rest belongs to one)
                     continue
                 # a root-cron sync's state lives in a root-owned folder: only root can see and remove it
                 r = subprocess.run(["sudo", "-n", "sh", "-c",
-                                    'n=0; for f; do if [ -e "$f" ]; then rm -f -- "$f" && n=$((n+1)); fi; done; '
+                                    'n=0; for f; do if [ -e "$f" ]; then rm -f -- "$f" && case "$f" in *.init) n=$((n+1)) ;; esac; fi; done; '
                                     'echo "$n"', "sh", *map(str, files)], capture_output=True, text=True)
                 if r.returncode == 0 and r.stdout.strip().isdecimal():
                     n += int(r.stdout.strip())

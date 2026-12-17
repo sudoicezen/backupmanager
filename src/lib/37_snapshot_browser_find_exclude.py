@@ -484,7 +484,7 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
                 roots.append((f"{mp}/.zfs/snapshot/{snapname}", f"ZFS {name}", when, mp))
     places: list[tuple[str, str]] = [(j["dest_dir"], j.get("target") or "/") for j in jobs or []
                                      if j.get("fs") == "btrfs" and j.get("dest_dir")]
-    for line in Path("/proc/mounts").read_text().splitlines() if os.path.exists("/proc/mounts") else []:
+    for line in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines() if os.path.exists("/proc/mounts") else []:
         f = line.split()
         if len(f) > 2 and f[2] == "btrfs":
             mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[1])      # (a space is written \040 there)

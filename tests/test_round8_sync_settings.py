@@ -212,7 +212,7 @@ def test_two_way_made_again_never_carries_old_deletions(tmp_path):
     rc, out = _run(job)
     assert rc == 0 and (b / "f8").exists(), out[-2000:]
     base = BM.sync_baselines(st, job)
-    assert [f.exists() for f in base] == [True]
+    assert all(f.exists() for f in base[:2])      # (the baseline, and what belongs to it)
     # another two-way job on the same two folders: it goes on as it was
     other = {**job, "id": "two-b"}
     st["syncs"].append(other)

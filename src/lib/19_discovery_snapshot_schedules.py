@@ -599,6 +599,7 @@ def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
 
 # Tiered rotation (like restic's / Borg's): the newest snapshot of each of the last H hours, D days, W weeks and M
 # months is kept — e.g. 24,7,4,6 reaches back half a year with ~40 snapshots. Reads NAMES / EPOCHS (oldest first).
+SNAPSHOT_CLOCK_DIR = Path("/var/lib/backupmanager/clock")      # (root's: when each schedule last ran, see bm_clock_steady)
 TIERS_BASH = r"""declare -A KEPT
 if [[ -n "$TIERS" ]]; then
     IFS=, read -r T_H T_D T_W T_M <<<"$TIERS"
@@ -638,6 +639,14 @@ def snapshot_rule_text(job: dict) -> str:
                                                     if job.get("max_days") else "")
 
 
+def _snapshot_clock_bash(job: dict) -> str:
+    """Before the rotation: "older than N days" counts only when the date can be trusted (one run with the clock a year ahead
+    took every snapshot but the newest). The rotation by number goes on."""
+    return (CLOCK_BASH.strip() + f'\nif ! bm_clock_steady "{_bash_dq(str(SNAPSHOT_CLOCK_DIR / job["name"]))}" && (( MAX_DAYS > 0 )); then\n'
+            '    echo "The date jumped (much later than usual, or back: this computer was off for long, the schedule runs seldom, or the clock is wrong): for 14 days no snapshot goes for its age alone"\n'
+            "    MAX_DAYS=0\nfi")
+
+
 def _snapshot_script(job: dict) -> str:
     slug = job["name"]
     keep = max(1, _int_or(job.get("keep"), 24))
@@ -661,6 +670,7 @@ if [[ "$1" != "--prune-only" ]]; then
     zfs snapshot {rflag} "$SNAP" || snap_fail "Snapshot of $DS failed"
     echo "Created $SNAP"
 fi
+{_snapshot_clock_bash(job)}
 NOW=$(date +%s)
 # oldest first: name <tab> creation (epoch)
 SNAPS=()
@@ -702,6 +712,7 @@ if [[ "$1" != "--prune-only" ]]; then
     NAME="${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
     btrfs subvolume snapshot -r "$SRC" "./$NAME" || snap_fail "Snapshot of $SRC failed"
 fi
+{_snapshot_clock_bash(job)}
 NOW=$(date +%s)
 # names carry the timestamp, so sorting by name = oldest first
 SNAPS=()

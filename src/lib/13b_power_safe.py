@@ -100,22 +100,130 @@ def flush_fd(fd: int) -> None:
             raise
 
 
+# Clearing by age ("older than N days") trusts today's date. A wrong one for a single run (an empty clock battery, a small
+# computer without one) made every copy look old, and all of them went. So each job notes when it ran: after a jump nothing is
+# cleared for its age for 14 days. A copy dated by the wrong clock then still gets 14 days too.
+# The same rule in bash and in Python, over the same note: "last run, longest usual gap, a jump not yet known to be real, hold until".
+CLOCK_BASH = r"""bm_clock_steady() {   # bm_clock_steady NOTE: may things go for their age? 0 yes; 1 no, the date just jumped; 2 no, it did in the last 14 days
+    local N L G P H X R=0 FIRST=1 HOLD=$(( 14 * 86400 ))
+    N=$(date +%s)
+    [[ -e "$1" ]] && FIRST=0
+    { read -r L G P H X < <(tr -d '\0' < "$1"); } 2>/dev/null
+    if (( FIRST )); then L=$N G=0 P=0 H=0      # (the first run: nothing to compare with)
+    elif [[ ! "$L $G $P $H" =~ ^[0-9]{1,12}\ [0-9]{1,12}\ [0-9]{1,12}\ [0-9]{1,12}$ ]]; then L=$N G=0 P=0 H=$((N + HOLD)) R=1      # (a damaged note)
+    elif (( N < L - 86400 )); then      # (back in time: it was ahead before, or is behind now. Some hours do no harm: a computer that
+        # also runs Windows starts with them wrong every time, and would never have cleared anything again)
+        G=0 P=0 H=$((N + HOLD)) R=1
+    else
+        (( P > G )) && G=$(( P < 7776000 ? P : 7776000 ))      # (it went on from there: the computer was off that long, and may be again. 90 days at most)
+        P=0
+        if (( N - L > 2 * G + 3 * 86400 )); then P=$((N - L)) H=$((N + HOLD)) R=1      # (much longer than ever between two runs)
+        else (( N - L > G )) && G=$((N - L)); (( N < H )) && R=2; fi
+    fi
+    { mkdir -p -- "${1%/*}" && printf '%s %s %s %s\n' "$N" "$G" "$P" "$H" > "$1.tmp" && mv -f -- "$1.tmp" "$1"; } 2>/dev/null
+    return $R
+}
+"""
+CLOCK_NOTE = HOME / ".cache" / "backupmanager" / "clock"      # (the app's own; a job's script keeps one beside its status)
+
+
+def clock_steady(note: Path | None = None) -> bool:
+    """bm_clock_steady in Python: may things go for their age today?"""
+    note = note or CLOCK_NOTE
+    now, hold, steady = int(time.time()), 14 * 86400, True
+    last, gap, jump, until = now, 0, 0, 0
+    with contextlib.suppress(FileNotFoundError):
+        try:
+            last, gap, jump, until = (int(x) for x in note.read_text().split())
+        except (OSError, ValueError) as e:
+            if isinstance(e, FileNotFoundError):
+                raise
+            until, steady = now + hold, False
+    if not steady:
+        pass
+    elif now < last - 86400:
+        gap, jump, until, steady = 0, 0, now + hold, False
+    else:
+        gap, jump = max(gap, min(jump, 90 * 86400)), 0
+        if now - last > 2 * gap + 3 * 86400:
+            jump, until, steady = now - last, now + hold, False
+        else:
+            gap, steady = max(gap, now - last), now >= until
+    with contextlib.suppress(OSError):
+        note.parent.mkdir(parents=True, exist_ok=True)
+        tmp = note.with_name(f"{note.name}.{os.getpid()}.tmp")
+        tmp.write_text(f"{now} {gap} {jump} {until}\n")
+        os.replace(tmp, note)
+    return steady
+
+
 # A sync that was cut off. A note says when a run began to write; it goes when the run's files are on the disk. One
 # that's still there after a restart: files changed on the copy since then are compared by what's IN them, once, and put
 # right from the good side (rclone and rsync compare size and date, and both are right on a file of zeros).
 CUT_BASH = r"""bm_boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown; }
+bm_note_places() {   # this pair's folders on this computer, one per line: the ones it writes into; then, each after a "<", the ones it reads
+    local S M
+    for M in "" "<"; do
+        for S in "$SOURCE" "$DEST"; do
+            [[ "$SYNC_MODE" == bisync || "$S" == "$([[ -z "$M" ]] && printf '%s' "$DEST" || printf '%s' "$SOURCE")" ]] || continue
+            [[ "$S" == /* && "$S" != *$'\n'* ]] && printf '%s%s\n' "$M" "$(realpath -m -- "$S" 2>/dev/null || printf '%s' "$S")"
+        done
+    done
+    return 0
+}
+bm_overlap() { [[ -n "$1" && -n "$2" && ( "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ) ]]; }      # (one folder is the other, or inside it)
+bm_waits_for() {   # syncs in a chain (A to B, then B to C): B may hold files a power cut emptied, and the sync that writes there hasn't
+    # put them right yet. Copied on now, they'd stay damaged in C: their size and date are right, so nobody looks again. True:
+    # this run waits (UP_JOB, UP_PLACE) - for a day at most, that sync may never run again
+    local F T B L R HIT STAMP="${STATUS_FILE%.last}.waits" NOW
+    local -a READS=() W=() OWN=()
+    UP_JOB="" UP_PLACE=""
+    for R in "$SOURCE" "$([[ "$SYNC_MODE" == bisync ]] && printf '%s' "${DESTS[0]}")"; do
+        [[ "$R" == /* ]] && READS+=("$(realpath -m -- "$R" 2>/dev/null || printf '%s' "$R")")
+    done
+    for F in "${STATUS_FILE%.last}".writing.*; do [[ -f "$F" ]] && mapfile -t -O "${#OWN[@]}" OWN < <(tail -n +2 -- "$F" 2>/dev/null | tr -d '\0' | grep -a '^/'); done
+    (( ${#READS[@]} )) && for F in "${STATUS_FILE%/*}"/*.writing.* "@@ROOT_STATUS@@"/*.writing.*; do
+        [[ -f "$F" && "$F" != *.tmp && "$F" != "${STATUS_FILE%.last}".writing.* ]] || continue
+        mapfile -t W < <(tr -d '\0' < "$F" 2>/dev/null)
+        read -r T B _ <<<"${W[0]:-}"
+        [[ "$B" == "$(bm_boot_id)" ]] && continue      # (it's running, or it was only ended: nothing is lost)
+        HIT=""
+        for L in "${W[@]:1}"; do
+            for R in "${READS[@]}"; do bm_overlap "$L" "$R" && { HIT="$L"; break 2; }; done
+        done
+        [[ -n "$HIT" ]] || continue
+        # (stopped, or it was going on while this computer was shut down as it should be: everything got to the disk)
+        [[ "$B" != failed && "$T" =~ ^[0-9]{1,12}$ && "$(bm_last_stop "$T")" == clean ]] && continue
+        # (a circle - two two-way syncs with a folder in common, or A to B and B to A - both cut off: one of them has to go first)
+        if [[ "${F##*/}" > "$JOB_ID.writing." ]]; then
+            for L in "${W[@]:1}"; do
+                [[ "$L" == "<"* ]] && for R in "${OWN[@]}"; do bm_overlap "${L#<}" "$R" && continue 3; done
+            done
+        fi
+        UP_JOB="${F##*/}" UP_JOB="${UP_JOB%%.writing.*}" UP_PLACE="$HIT"; break
+    done
+    if [[ -z "$UP_JOB" ]]; then rm -f -- "$STAMP"; return 1; fi
+    NOW=$(date +%s)
+    [[ -e "$STAMP" ]] || { : > "$STAMP"; give_back "$STAMP"; }
+    L=$(stat -c %Y -- "$STAMP" 2>/dev/null || echo 0)
+    (( NOW - L < 86400 && L <= NOW + 600 )) && return 0
+    [[ -s "$STAMP" ]] || { echo said > "$STAMP"; touch -d "@$(( L < NOW ? L : NOW - 86401 ))" -- "$STAMP"
+        log_msg "WARNING: $UP_PLACE may hold files a power cut damaged - sync $UP_JOB, which writes there, hasn't run since. This sync waited a day for it and goes on now"
+        send_sync_warning "Sync $JOB_ID went on without its check" "A power cut may have damaged files in $UP_PLACE. The sync '$UP_JOB', which writes there and puts them right, hasn't run for a day, so this one went on and may have copied damaged files. Run '$UP_JOB', then compare the two sides once."; }
+    return 1
+}
 bm_note_begin() {   # before the first thing a run writes: the note, on the disk itself. One that's there stays (its time counts)
     BM_WROTE=1
     [[ -e "$WNOTE" ]] && return 0
     MYNOTE=1
-    if { printf '%s %s\n' "$(date +%s)" "$(bm_boot_id)" > "$WNOTE.tmp" && mv -f -- "$WNOTE.tmp" "$WNOTE"; } 2>/dev/null; then
+    if { { printf '%s %s\n' "$(date +%s)" "$(bm_boot_id)"; bm_note_places; } > "$WNOTE.tmp" && mv -f -- "$WNOTE.tmp" "$WNOTE"; } 2>/dev/null; then
         give_back "$WNOTE"
         bm_bounded 60 /dev/null env LC_ALL=C sync -- "$WNOTE" "${WNOTE%/*}" && return 0
     fi
     log_msg "Note: couldn't write down that this run began ($WNOTE) - after a power cut during it, the next run wouldn't know what to check"
 }
 bm_note_failed() {   # bm_note_failed [SIDE]: files that run wrote may be lost, on both sides or that one (1 or 2) - compared by the next run
-    { printf '%s failed %s\n' "$(head -n 1 "$WNOTE" 2>/dev/null | grep -oaE '^[0-9]+' || date +%s)" "${1:-}" > "$WNOTE"; give_back "$WNOTE"; } 2>/dev/null
+    { printf '%s failed %s\n%s\n' "$(head -n 1 "$WNOTE" 2>/dev/null | grep -oaE '^[0-9]+' || date +%s)" "${1:-}" "$(bm_note_places)" > "$WNOTE"; give_back "$WNOTE"; } 2>/dev/null
 }
 bm_note_end() {   # all of it is on the disk: the note goes, for good (one that came back after a power cut would undo saved lists that are right)
     rm -f -- "$WNOTE"; bm_bounded 60 /dev/null env LC_ALL=C sync -- "${WNOTE%/*}"; return 0

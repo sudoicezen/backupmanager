@@ -400,7 +400,7 @@
         self.state["file_history"] = new
         save_state(self.state)
         self._fh_settings_sync()
-        gone = fh_purge(self.state)
+        gone = fh_purge(self.state, asked=True)
         ok, msg = fh_install_timer(self.state)
         log_activity("Changed files", "Changed what's kept: " + fh_settings_text(self.state).replace("[bold red]", "")
                      .replace("[/bold red]", ""))

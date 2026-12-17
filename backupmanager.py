@@ -4820,6 +4820,7 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     done; fi
     # (away or empty: since when is noted, for this destination. Back: is a file missing that the snapshot from before holds? Then
     # that one is marked to be kept for 30 days — the newest ones are all without it, and this very clean-up would remove it)
+    BM_CLOCK=0; bm_clock_steady "{BR_CACHE_DIR}/.clock-{jobhash}" || BM_CLOCK=$?
     BACK_HOLD=0; BM_RF=("${{FLAGS[@]}}"); BM_HOSTF=(--host "$HOST")
     SINCE_F="{BR_CACHE_DIR}/.hold-since-{jobhash}-$(repo_show | md5sum | cut -c1-12)"; HELD_F="${{SINCE_F/hold-since/held}}"
     [ "$SRC_EMPTY" = 1 ] && AWAY+=("${{EMPTYCHK[@]}}")
@@ -6078,8 +6079,11 @@ def _boot_time() -> float:
         return 0.0
 
 
-def trash_purge(keep: str) -> int:
-    """Clear copies of deleted jobs — and earlier compose / .env versions — past the 'keep' setting."""
+def trash_purge(keep: str, asked: bool = False) -> int:
+    """Clear copies of deleted jobs — and earlier compose / .env versions — past the 'keep' setting. Not asked (it runs by itself):
+    for their age only when the date can be trusted."""
+    if not asked and keep != "N" and not clock_steady():
+        return 0
     n, boot, btime = 0, _boot_id(), _boot_time()
     for m in trash_items():
         old = (keep == "N" and m.get("boot_id") != boot) or \
@@ -6161,7 +6165,8 @@ for x in {d}/*/; do
 done
 """
     else:
-        rule = f"[ -d {d} ] && find {d} -mindepth 1 -maxdepth 1 -type d -mtime +{int(keep) - 1} -exec rm -rf {{}} +\n"
+        rule = CLOCK_BASH + f"bm_clock_steady {shlex.quote(str(CLOCK_NOTE))} || exit 0   # (the date jumped: nothing goes for its age)\n"
+        rule += f"[ -d {d} ] && find {d} -mindepth 1 -maxdepth 1 -type d -mtime +{int(keep) - 1} -exec rm -rf {{}} +\n"
     h = shlex.quote(str(COMPOSE_HISTORY_DIR))
     rule += (f'[ -d {h} ] && find {h} -type f ! -newermt "@$(awk \'/^btime/{{print $2}}\' /proc/stat)" -delete\n'
              if keep == "N" else f"[ -d {h} ] && find {h} -type f -mtime +{int(keep) - 1} -delete\n")
@@ -10318,22 +10323,130 @@ def flush_fd(fd: int) -> None:
             raise
 
 
+# Clearing by age ("older than N days") trusts today's date. A wrong one for a single run (an empty clock battery, a small
+# computer without one) made every copy look old, and all of them went. So each job notes when it ran: after a jump nothing is
+# cleared for its age for 14 days. A copy dated by the wrong clock then still gets 14 days too.
+# The same rule in bash and in Python, over the same note: "last run, longest usual gap, a jump not yet known to be real, hold until".
+CLOCK_BASH = r"""bm_clock_steady() {   # bm_clock_steady NOTE: may things go for their age? 0 yes; 1 no, the date just jumped; 2 no, it did in the last 14 days
+    local N L G P H X R=0 FIRST=1 HOLD=$(( 14 * 86400 ))
+    N=$(date +%s)
+    [[ -e "$1" ]] && FIRST=0
+    { read -r L G P H X < <(tr -d '\0' < "$1"); } 2>/dev/null
+    if (( FIRST )); then L=$N G=0 P=0 H=0      # (the first run: nothing to compare with)
+    elif [[ ! "$L $G $P $H" =~ ^[0-9]{1,12}\ [0-9]{1,12}\ [0-9]{1,12}\ [0-9]{1,12}$ ]]; then L=$N G=0 P=0 H=$((N + HOLD)) R=1      # (a damaged note)
+    elif (( N < L - 86400 )); then      # (back in time: it was ahead before, or is behind now. Some hours do no harm: a computer that
+        # also runs Windows starts with them wrong every time, and would never have cleared anything again)
+        G=0 P=0 H=$((N + HOLD)) R=1
+    else
+        (( P > G )) && G=$(( P < 7776000 ? P : 7776000 ))      # (it went on from there: the computer was off that long, and may be again. 90 days at most)
+        P=0
+        if (( N - L > 2 * G + 3 * 86400 )); then P=$((N - L)) H=$((N + HOLD)) R=1      # (much longer than ever between two runs)
+        else (( N - L > G )) && G=$((N - L)); (( N < H )) && R=2; fi
+    fi
+    { mkdir -p -- "${1%/*}" && printf '%s %s %s %s\n' "$N" "$G" "$P" "$H" > "$1.tmp" && mv -f -- "$1.tmp" "$1"; } 2>/dev/null
+    return $R
+}
+"""
+CLOCK_NOTE = HOME / ".cache" / "backupmanager" / "clock"      # (the app's own; a job's script keeps one beside its status)
+
+
+def clock_steady(note: Path | None = None) -> bool:
+    """bm_clock_steady in Python: may things go for their age today?"""
+    note = note or CLOCK_NOTE
+    now, hold, steady = int(time.time()), 14 * 86400, True
+    last, gap, jump, until = now, 0, 0, 0
+    with contextlib.suppress(FileNotFoundError):
+        try:
+            last, gap, jump, until = (int(x) for x in note.read_text().split())
+        except (OSError, ValueError) as e:
+            if isinstance(e, FileNotFoundError):
+                raise
+            until, steady = now + hold, False
+    if not steady:
+        pass
+    elif now < last - 86400:
+        gap, jump, until, steady = 0, 0, now + hold, False
+    else:
+        gap, jump = max(gap, min(jump, 90 * 86400)), 0
+        if now - last > 2 * gap + 3 * 86400:
+            jump, until, steady = now - last, now + hold, False
+        else:
+            gap, steady = max(gap, now - last), now >= until
+    with contextlib.suppress(OSError):
+        note.parent.mkdir(parents=True, exist_ok=True)
+        tmp = note.with_name(f"{note.name}.{os.getpid()}.tmp")
+        tmp.write_text(f"{now} {gap} {jump} {until}\n")
+        os.replace(tmp, note)
+    return steady
+
+
 # A sync that was cut off. A note says when a run began to write; it goes when the run's files are on the disk. One
 # that's still there after a restart: files changed on the copy since then are compared by what's IN them, once, and put
 # right from the good side (rclone and rsync compare size and date, and both are right on a file of zeros).
 CUT_BASH = r"""bm_boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown; }
+bm_note_places() {   # this pair's folders on this computer, one per line: the ones it writes into; then, each after a "<", the ones it reads
+    local S M
+    for M in "" "<"; do
+        for S in "$SOURCE" "$DEST"; do
+            [[ "$SYNC_MODE" == bisync || "$S" == "$([[ -z "$M" ]] && printf '%s' "$DEST" || printf '%s' "$SOURCE")" ]] || continue
+            [[ "$S" == /* && "$S" != *$'\n'* ]] && printf '%s%s\n' "$M" "$(realpath -m -- "$S" 2>/dev/null || printf '%s' "$S")"
+        done
+    done
+    return 0
+}
+bm_overlap() { [[ -n "$1" && -n "$2" && ( "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ) ]]; }      # (one folder is the other, or inside it)
+bm_waits_for() {   # syncs in a chain (A to B, then B to C): B may hold files a power cut emptied, and the sync that writes there hasn't
+    # put them right yet. Copied on now, they'd stay damaged in C: their size and date are right, so nobody looks again. True:
+    # this run waits (UP_JOB, UP_PLACE) - for a day at most, that sync may never run again
+    local F T B L R HIT STAMP="${STATUS_FILE%.last}.waits" NOW
+    local -a READS=() W=() OWN=()
+    UP_JOB="" UP_PLACE=""
+    for R in "$SOURCE" "$([[ "$SYNC_MODE" == bisync ]] && printf '%s' "${DESTS[0]}")"; do
+        [[ "$R" == /* ]] && READS+=("$(realpath -m -- "$R" 2>/dev/null || printf '%s' "$R")")
+    done
+    for F in "${STATUS_FILE%.last}".writing.*; do [[ -f "$F" ]] && mapfile -t -O "${#OWN[@]}" OWN < <(tail -n +2 -- "$F" 2>/dev/null | tr -d '\0' | grep -a '^/'); done
+    (( ${#READS[@]} )) && for F in "${STATUS_FILE%/*}"/*.writing.* "@@ROOT_STATUS@@"/*.writing.*; do
+        [[ -f "$F" && "$F" != *.tmp && "$F" != "${STATUS_FILE%.last}".writing.* ]] || continue
+        mapfile -t W < <(tr -d '\0' < "$F" 2>/dev/null)
+        read -r T B _ <<<"${W[0]:-}"
+        [[ "$B" == "$(bm_boot_id)" ]] && continue      # (it's running, or it was only ended: nothing is lost)
+        HIT=""
+        for L in "${W[@]:1}"; do
+            for R in "${READS[@]}"; do bm_overlap "$L" "$R" && { HIT="$L"; break 2; }; done
+        done
+        [[ -n "$HIT" ]] || continue
+        # (stopped, or it was going on while this computer was shut down as it should be: everything got to the disk)
+        [[ "$B" != failed && "$T" =~ ^[0-9]{1,12}$ && "$(bm_last_stop "$T")" == clean ]] && continue
+        # (a circle - two two-way syncs with a folder in common, or A to B and B to A - both cut off: one of them has to go first)
+        if [[ "${F##*/}" > "$JOB_ID.writing." ]]; then
+            for L in "${W[@]:1}"; do
+                [[ "$L" == "<"* ]] && for R in "${OWN[@]}"; do bm_overlap "${L#<}" "$R" && continue 3; done
+            done
+        fi
+        UP_JOB="${F##*/}" UP_JOB="${UP_JOB%%.writing.*}" UP_PLACE="$HIT"; break
+    done
+    if [[ -z "$UP_JOB" ]]; then rm -f -- "$STAMP"; return 1; fi
+    NOW=$(date +%s)
+    [[ -e "$STAMP" ]] || { : > "$STAMP"; give_back "$STAMP"; }
+    L=$(stat -c %Y -- "$STAMP" 2>/dev/null || echo 0)
+    (( NOW - L < 86400 && L <= NOW + 600 )) && return 0
+    [[ -s "$STAMP" ]] || { echo said > "$STAMP"; touch -d "@$(( L < NOW ? L : NOW - 86401 ))" -- "$STAMP"
+        log_msg "WARNING: $UP_PLACE may hold files a power cut damaged - sync $UP_JOB, which writes there, hasn't run since. This sync waited a day for it and goes on now"
+        send_sync_warning "Sync $JOB_ID went on without its check" "A power cut may have damaged files in $UP_PLACE. The sync '$UP_JOB', which writes there and puts them right, hasn't run for a day, so this one went on and may have copied damaged files. Run '$UP_JOB', then compare the two sides once."; }
+    return 1
+}
 bm_note_begin() {   # before the first thing a run writes: the note, on the disk itself. One that's there stays (its time counts)
     BM_WROTE=1
     [[ -e "$WNOTE" ]] && return 0
     MYNOTE=1
-    if { printf '%s %s\n' "$(date +%s)" "$(bm_boot_id)" > "$WNOTE.tmp" && mv -f -- "$WNOTE.tmp" "$WNOTE"; } 2>/dev/null; then
+    if { { printf '%s %s\n' "$(date +%s)" "$(bm_boot_id)"; bm_note_places; } > "$WNOTE.tmp" && mv -f -- "$WNOTE.tmp" "$WNOTE"; } 2>/dev/null; then
         give_back "$WNOTE"
         bm_bounded 60 /dev/null env LC_ALL=C sync -- "$WNOTE" "${WNOTE%/*}" && return 0
     fi
     log_msg "Note: couldn't write down that this run began ($WNOTE) - after a power cut during it, the next run wouldn't know what to check"
 }
 bm_note_failed() {   # bm_note_failed [SIDE]: files that run wrote may be lost, on both sides or that one (1 or 2) - compared by the next run
-    { printf '%s failed %s\n' "$(head -n 1 "$WNOTE" 2>/dev/null | grep -oaE '^[0-9]+' || date +%s)" "${1:-}" > "$WNOTE"; give_back "$WNOTE"; } 2>/dev/null
+    { printf '%s failed %s\n%s\n' "$(head -n 1 "$WNOTE" 2>/dev/null | grep -oaE '^[0-9]+' || date +%s)" "${1:-}" "$(bm_note_places)" > "$WNOTE"; give_back "$WNOTE"; } 2>/dev/null
 }
 bm_note_end() {   # all of it is on the disk: the note goes, for good (one that came back after a power cut would undo saved lists that are right)
     rm -f -- "$WNOTE"; bm_bounded 60 /dev/null env LC_ALL=C sync -- "${WNOTE%/*}"; return 0
@@ -10972,6 +11085,7 @@ bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders old
     # kept file keeps its own old modification time)
     # (only this job's dated folders — and untagged ones from before tags, which no job can tell apart)
     local KR="$1" CUT KN JT
+    (( ${BM_CLOCK:-0} == 1 || ( ${KEEP_DAYS:-14} > 0 && ${BM_CLOCK:-0} ) )) && return 0      # (the date can't be trusted: see bm_clock_steady)
     JT=$(bm_jt)
     CUT=$(date -d "${KEEP_DAYS:-14} days ago" +%Y-%m-%d 2>/dev/null)   # (0 days: every day before today)
     [[ -n "$CUT" && -n "$KR" && "$KR" == *.backupmanager-kept* ]] || return 0
@@ -11019,6 +11133,7 @@ BMDF
 }
 bm_kept_make_room() {   # bm_kept_make_room FOLDER [user@host] — the oldest goes first, until there's room; the last 7 days stay
     local K="$1" CUT JT N=0 KN Q
+    (( ${BM_CLOCK:-0} == 1 )) && return 0      # ("the last 7 days" isn't known today)
     CUT=$(date -d "7 days ago" +%Y-%m-%d 2>/dev/null); JT=$(bm_jt)
     [[ -n "$CUT" && "$K" == *.backupmanager-kept* ]] && bm_kept_low_space "$K" "${2:-}" || return 0
     if [[ -n "${2:-}" ]]; then
@@ -11055,7 +11170,7 @@ bm_kept_tidy() {   # bm_kept_tidy FOLDER [user@host] — at the start of a one-w
 bm_keep_setup() {   # sets KEEPM (rclone's --backup-dir), KDM (this run's folder) and KROOT (where kept folders are)
     KEEPM=(); KROOT=$(bm_kept_root "$DEST"); KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)")
     if [[ -n "$KDM" && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KDM"; then
-        log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+        log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared$( (( BM_CLOCK == 1 )) && echo ", but not today: the date jumped")"
         KDM=""; KEEP_DAYS=0 bm_kept_prune "$KROOT"
     fi
     if [[ -n "$KDM" ]]; then
@@ -11135,6 +11250,11 @@ bm_cap_said() {   # bm_cap_said COUNT: a mirror was stopped by the number of del
         echo "ERROR: more files to delete in $DEST than counted just before ($1) - the mirror stopped; the next run counts again" >> "$RUN_LOG"
     fi
 }
+bm_rc_off() {   # bm_rc_off LOG LINE: did rclone stop because it couldn't open its port for the live progress? Then this run goes on without it
+    (( ${#RCO[@]} )) && tail -n +"$2" "$1" 2>/dev/null | grep -qi "failed to start remote control" || return 1
+    RCO=()
+    log_msg "Note: the port for the live progress (127.0.0.1:${RC_PORT:-}) is taken - this run goes on without it"
+}
 bm_rclone_tries() {   # bm_rclone_tries copy|sync FROM TO DELETIONS [flags]: the run, three tries in all ("" = deletions not limited).
     # (the tries are ours, never rclone's own --retries: it lists a drive that just dropped out again, finds an empty
     # folder, and deletes everything on the other side)
@@ -11142,8 +11262,9 @@ bm_rclone_tries() {   # bm_rclone_tries copy|sync FROM TO DELETIONS [flags]: the
     while :; do
         [[ -n "$LIM" ]] && X=(--max-delete "$LIM")
         N=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))
-        @@VR@@rclone "$MODE" "$A" "$B" "${OPTS[@]}" --retries=1 "${X[@]}" "$@" --log-file="$RUN_LOG"
+        @@VR@@rclone "$MODE" "$A" "$B" "${OPTS[@]}" "${RCO[@]}" --retries=1 "${X[@]}" "$@" --log-file="$RUN_LOG"
         EXIT_CODE=$?
+        (( EXIT_CODE )) && bm_rc_off "$RUN_LOG" "$N" && continue
         # (1, 3, 4, 5: worth another try; a wrong flag, a limit reached or a run that was stopped isn't)
         [[ $EXIT_CODE =~ ^(1|3|4|5)$ ]] && (( T < 3 )) && bm_both_there || return 0
         T=$((T + 1))
@@ -11179,6 +11300,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
         for KN in "$KD1" "$KD2"; do [[ "$KN" == /* ]] && bm_kept_low_space "$KN" && KLOW=1 KDAYS=0; done
     fi
     CUT=$(date -d "$KDAYS days ago" +%Y-%m-%d 2>/dev/null)
+    (( ${BM_CLOCK:-0} == 1 || ( KDAYS > 0 && ${BM_CLOCK:-0} ) )) && CUT=""      # (the date can't be trusted: nothing goes for its age)
     # (and where .160 kept a local side's copies — with the job's state — until they're all gone)
     for KR in "$KP1" "$KP2" "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path1" \
               "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path2"; do
@@ -11210,7 +11332,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
         KS="${KS%/}"
         [[ "$KS" == *: ]] && KR="${KS}.backupmanager-kept" || KR="$KS/.backupmanager-kept"
         KC="$CUT"
-        [[ "$KR" == /* && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
+        [[ "$KR" == /* && "$KEEP_LOW" == clear && "${BM_CLOCK:-0}" != 1 ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
         [[ -n "$KC" ]] || continue
         if [[ "$KR" == /* ]]; then
             # (root deletes only inside a root-only folder: a side that's yours is left as it is)
@@ -11234,7 +11356,13 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
 # a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
 # — an earlier try's "too many deletes" must never be what decides the next step
 # (rclone's own exit 7 — a critical stop, 1.69 and newer — is not this script's 7, "held for you to decide": 107)
-bm_bisync() { local BR; BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; BR=$?; (( BR == 7 )) && BR=107; return $BR; }
+bm_bisync() {
+    local BR; BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))
+    rclone bisync "$@" "${RCO[@]}"; BR=$?
+    (( BR )) && bm_rc_off "$RUN_LOG" "$BM_SEG" && { rclone bisync "$@"; BR=$?; }
+    (( BR == 7 )) && BR=107
+    return $BR
+}
 bm_twoway() {   # bm_twoway [flags]: a two-way run of this pair (BM_RAN=1: one really ran), only while both sides are there
     if ! bm_both_there; then BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); return 108; fi
     BM_RAN=1; bm_note_begin
@@ -11772,7 +11900,15 @@ acquire_slot() {
 # a user could swap a folder on the way for a link to /etc or /root, and root would copy those files out.
 bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own, none a link, none writable by others
     local P D W
-    [[ "$1" == *:* || $EUID -ne 0 ]] && return 0
+    [[ $EUID -ne 0 ]] && return 0
+    if is_remote "$1"; then      # (one that stands for a folder of this computer - alias, crypt…: that folder is what root reads)
+        local -a LED=()
+        case "$1" in
+@@LED_TO@@
+        esac
+        for P in "${LED[@]}"; do bm_root_read_ok "$P" || return 1; done
+        return 0
+    fi
     if [[ "@@ROOT_READ_USER@@" == 1 ]]; then
         # (you agreed root may read this folder of yours — still only the place it was when the job was saved: a
         # folder swapped for a link to /root or /etc by something running as you is refused)
@@ -11861,7 +11997,8 @@ sync_worker() {
     else
         BISYNC_MARKER="$BISYNC_STATE_DIR/bisync_${PAIR_HASH}.init"
     fi
-    RC_PORT=$((40000 + (16#${PAIR_HASH:0:6} % 20000)))
+    # (below 32768: from there on Linux gives ports to outgoing connections. One of those on this port answers nobody, and rclone couldn't start)
+    RC_PORT=$((21000 + (16#${PAIR_HASH:0:6} % 10000)))
     # (the live-progress port asks for a login made up for this run: other users of this computer can't read which
     # files are being copied — backupmanager, running as you, reads it from the run's own environment)
     export RCLONE_RC_USER=bm RCLONE_RC_PASS="$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
@@ -11878,6 +12015,10 @@ sync_worker() {
             exit 4
         }
         bm_write_locks || exit 13
+        local BM_CLOCK=0 CLOCK_F="${STATUS_FILE%.last}.clock.${PAIR_HASH:0:12}"
+        bm_clock_steady "$CLOCK_F" || BM_CLOCK=$?
+        give_back "$CLOCK_F"
+        (( BM_CLOCK == 1 )) && log_msg "Note: the date jumped since the last run (much later than usual, or back: the computer was off for long, the job runs seldom, or the clock is wrong): kept copies aren't cleared for their age in the next 14 days"
         bm_space_ok || exit 14
         acquire_slot
         if [[ "$SYNC_MODE" == bisync && "$SYNC_TOOL" != rsync ]]; then
@@ -11953,12 +12094,12 @@ sync_worker() {
             --retries=3
             --low-level-retries=10
             "${SYNC_EXCL[@]}"
-            --rc
-            --rc-addr="127.0.0.1:${RC_PORT}"
             --stats=1m
             --stats-one-line
             --log-level=INFO
         )
+        # (the live progress: for the runs that copy or count, not for lists. Taken away when rclone can't start it: bm_rc_off)
+        local RCO=(--rc --rc-addr="127.0.0.1:${RC_PORT}")
         local RUN_LOG EXIT_CODE=0 BM_RAN=0 BM_WROTE=0 MYNOTE=0 CUT_FAILED=0 CUT_N=0 SIDE_GONE="" SIDE_N=0 SIDE_RC=0 SIDE_WHY=""
         local WNOTE="${STATUS_FILE%.last}.writing.${PAIR_HASH:0:12}"     # (there while what a run wrote isn't surely on the disk)
         local DEL_CAP=""     # (how many deletions this run may do: from its own count, see bm_del_cap)
@@ -11977,14 +12118,16 @@ sync_worker() {
         # folders on this computer; new files don't count; small folders (< MC_MIN files) never hold.)
         local MC_PCT=@@MC_PCT@@ MC_MIN=20 MC_N=0 MC_T=0 MC_SIDE="" MC_SINCE="" MC_I=0 MC_NAMES=""
         # (the side's files — path, size, time; private; never the progress port or log options of the run; a listing
-        # that fails or stops part-way gives nothing: never "every file deleted")
+        # that fails or stops part-way gives nothing: never "every file deleted". In one fixed time zone: rclone writes local
+        # time, and a laptop on a trip had "30 of 30 files changed")
         bm_side_list() {
             local O LO=()
             for O in "${OPTS[@]}"; do
                 case "$O" in --rc|--rc-addr=*|--rc-*|--stats=*|--stats-one-line|--log-level=*|--log-file=*) ;; *) LO+=("$O") ;; esac
             done
-            rclone lsf -R --files-only --format pst --separator $'\t' "$1" "${LO[@]}" 2>/dev/null
+            TZ=UTC rclone lsf -R --files-only --format pst --separator $'\t' "$1" "${LO[@]}" 2>/dev/null
         }
+        bm_list_known() { [[ "$(cat "$1.sig" 2>/dev/null)" == "utc-$FILTER_SIG" ]]; }   # (made with the same things left out, and in that time zone)
         bm_side_share() {   # LIST-NOW LIST-SAVED → "changed total" + the first changed names (MC_NAMES)
             awk -F'\t' 'NR == FNR { old[$1] = $2 FS $3; n++; next }
                 ($1 in old) { if (old[$1] != $2 FS $3) { c++; if (c <= 10) print "  changed: " $1 > "/dev/stderr" } delete old[$1] }
@@ -11998,7 +12141,7 @@ sync_worker() {
                 [[ "$S" == /* && -s "$L" ]] || continue
                 # (what's left out changed since the list was made: files now left out would look deleted — not
                 # compared; the list is made again after this run)
-                [[ "$(cat "$L.sig" 2>/dev/null)" == "$FILTER_SIG" ]] || continue
+                bm_list_known "$L" || continue
                 NOW=$(mktemp) || continue
                 if ! (umask 077; bm_side_list "$S" > "$NOW"); then
                     log_msg "(couldn't list $S completely just now - the many-changes check is skipped this run)"
@@ -12016,25 +12159,36 @@ sync_worker() {
             done
             return 1
         }
-        bm_save_lists() {   # after a good run: each local side's list — made new once a day (or after an approval, or
-            # when what's left out changed); a scheduled renewal is skipped while many files changed since the last list
-            # (slow encryption mustn't become the new normal a day at a time)
-            local I=0 S L C T
+        bm_save_lists() {   # after a good run: each local side's list, "the files as they were when all was well". ONE rule:
+            # made anew when there's none, when you approved what changed or asked for a fresh start (--resync), or when it can't be
+            #   compared (what's left out changed); all of a pair's lists go with its baseline, see sync_baselines;
+            # renewed when it's a day old and no more than half the limit changed, or two days old and no more than the limit
+            #   changed: either way at most half the limit a day becomes normal, and it never stays old for good;
+            # held (bm_many_changed) when more than the limit changed since it was made, whatever its age.
+            local I=0 S L C T NEW
+            if (( MC_PCT <= 0 )); then      # (switched off: switched on later, it starts with what's there then)
+                rm -f -- "$BISYNC_MARKER".files.[12] "$BISYNC_MARKER".files.[12].sig; return 0
+            fi
             for S in "$SOURCE" "$DEST"; do
                 I=$((I + 1)); L="$BISYNC_MARKER.files.$I"
                 [[ "$S" == /* ]] || continue
-                if [[ ! -s "$L" || "$ALLOWED" == 1 || "$(cat "$L.sig" 2>/dev/null)" != "$FILTER_SIG" || \
-                      -n "$(find "$L" -mmin +1440 2>/dev/null)" ]]; then
-                    (umask 077; bm_side_list "$S" > "$L.tmp") || { rm -f "$L.tmp"; continue; }
-                    if [[ -s "$L" && "$ALLOWED" != 1 && "$(cat "$L.sig" 2>/dev/null)" == "$FILTER_SIG" ]]; then
-                        read -r C T < <(bm_side_share "$L.tmp" "$L" 2>/dev/null)
-                        if (( T > 0 && C * 200 > T * MC_PCT )); then
-                            log_msg "(the list of $S isn't renewed today: $C of $T files changed since $(date -r "$L" '+%Y-%m-%d' 2>/dev/null) - it's renewed when that settles or after an approval)"
-                            rm -f "$L.tmp"; continue
-                        fi
-                    fi
-                    mv -f "$L.tmp" "$L" && printf '%s' "$FILTER_SIG" > "$L.sig" && chmod 600 "$L" "$L.sig" && give_back "$L" && give_back "$L.sig"
+                NEW=0
+                if [[ ! -s "$L" || "$ALLOWED" == 1 || "$FORCE_RESYNC" == 1 ]] || ! bm_list_known "$L"; then NEW=1; fi
+                if (( ! NEW )); then
+                    # (dated by a clock that was ahead: its age counts from now)
+                    (( $(stat -c %Y -- "$L" 2>/dev/null || echo 0) > $(date +%s) + 600 )) && touch -- "$L"
+                    [[ -n "$(find "$L" -mmin +1380 2>/dev/null)" ]] || continue      # (an hour less than a day: a daily run isn't always on the minute)
                 fi
+                (umask 077; bm_side_list "$S" > "$L.tmp") || { rm -f "$L.tmp"; continue; }
+                if (( ! NEW )); then
+                    read -r C T < <(bm_side_share "$L.tmp" "$L" 2>/dev/null)
+                    # (a small folder is never held, so its list may always go on)
+                    if (( T >= MC_MIN && C * 200 > T * MC_PCT )) && { (( C * 100 > T * MC_PCT )) || [[ -z "$(find "$L" -mmin +2820 2>/dev/null)" ]]; }; then
+                        log_msg "(the list of $S isn't renewed today: $C of $T files changed since $(date -r "$L" '+%Y-%m-%d' 2>/dev/null) - it is tomorrow, unless more than ${MC_PCT}% have changed by then)"
+                        rm -f "$L.tmp"; continue
+                    fi
+                fi
+                mv -f "$L.tmp" "$L" && printf '%s' "utc-$FILTER_SIG" > "$L.sig" && chmod 600 "$L" "$L.sig" && give_back "$L" && give_back "$L.sig"
             done
         }
         # a run that waits for your answer: said the first time, then again every REMIND_DAYS days while it still waits
@@ -12179,7 +12333,7 @@ sync_worker() {
                 KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)" rsync)
                 local KEEPR=()
                 if [[ -n "$KDM" && "$KDM" == /* && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KDM"; then
-                    log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+                    log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared$( (( BM_CLOCK == 1 )) && echo ", but not today: the date jumped")"
                     KDM=""; KEEP_DAYS=0 bm_kept_prune "$KPR"
                 fi
                 if [[ -n "$KDM" ]]; then
@@ -12305,7 +12459,7 @@ sync_worker() {
                 [[ -z "$KD1" && "$SOURCE" == /* ]] && log_msg "Note: what this run deletes or replaces in $SOURCE isn't kept - there's no place beside it on the same disk"
                 [[ -z "$KD2" && "$DEST" == /* ]] && log_msg "Note: what this run deletes or replaces in $DEST isn't kept - there's no place beside it on the same disk"
                 if (( KLOW )); then
-                    log_msg "Note: a side's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+                    log_msg "Note: a side's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared$( (( BM_CLOCK == 1 )) && echo ", but not today: the date jumped")"
                     KD1=""; KD2=""
                 fi
                 for KN in "$KD1" "$KD2"; do   # (beside a local folder: private too)
@@ -12544,8 +12698,11 @@ sync_worker() {
                 # that many and stops, and an emptied source must be caught however few files would go
                 local DRY
                 DRY=$(mktemp)
-                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
-                DRC=$?
+                while :; do
+                    @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${RCO[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                    DRC=$?
+                    (( DRC )) && bm_rc_off "$DRY" 1 || break
+                done
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 NCP=$(grep -c "Skipped copy as --dry-run" "$DRY")
                 # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
@@ -12651,7 +12808,7 @@ sync_worker() {
 
 # rclone / rsync exit 3 and 4 (directory or file not found, …) are failures — not this script's own 3 (skipped:
 # no .sync marker), 4 (busy) and 12 (another computer syncing with the shared folder): moved out of their way
-tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 || $c -eq 12 || $c -eq 13 || $c -eq 14 ]]; then c=$((c + 100)); fi; exit "$c"; }
+tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 || $c -eq 12 || $c -eq 13 || $c -eq 14 || $c -eq 15 ]]; then c=$((c + 100)); fi; exit "$c"; }
 
 COUNT_FILE=""
 run_job() {
@@ -12666,6 +12823,13 @@ run_job() {
         send_discord_missing_marker "$SOURCE" "Path 1" "$MARKER_INFO"
         set_status skipped 0 "$(marker_word $MRC) in Path 1"
         return 3
+    fi
+    local UP_JOB UP_PLACE
+    if bm_waits_for; then
+        log_msg "SKIPPED: $UP_PLACE may hold files a power cut damaged - sync $UP_JOB, which writes there, puts them right first (this one waits for it, a day at most)"
+        echo "Skipped: waiting for the sync '$UP_JOB', which puts files in $UP_PLACE right after a power cut - run that one first" >&2
+        set_status skipped 0 "waits for sync $UP_JOB, which checks $UP_PLACE after a power cut"
+        return 15
     fi
     local READY=() PIDS=()
     for D in "${DESTS[@]}"; do
@@ -12879,7 +13043,7 @@ run_change() {
     run_job 0; RJ=$?
     # (also one that failed or was skipped — the network or a drive away for a moment: ten tries over an hour and a half;
     # not a held one (7), which waits for you)
-    while (( RJ == 4 || (RJ != 0 && RJ != 7 && RJ != 130 && RJ != 143 && RT < 10) )); do
+    while (( RJ == 4 || RJ == 15 || (RJ != 0 && RJ != 7 && RJ != 130 && RJ != 143 && RT < 10) )); do
         sleep "$W"
         RT=$((RT + 1))
         (( RJ != 12 && W < 600 )) && W=$(( W * 2 > 600 ? 600 : W * 2 ))
@@ -13135,15 +13299,90 @@ def rclone_bin_version(path: str) -> tuple[int, ...] | None:
     return tuple(int(x or 0) for x in m.groups()) if m else None
 
 
+def rclone_config_has_remotes() -> bool:
+    with contextlib.suppress(OSError), open(rclone_config_path(), errors="replace") as fh:
+        return any(re.match(r"\s*\[.+\]", ln) for ln in fh)
+    return False
+
+
+RCLONE_WRAPPERS = ("alias", "crypt", "chunker", "compress", "hasher", "cache", "archive")      # (each has one address it stands for)
+
+
+def remote_folders(place: str, conf: dict | None = None, depth: int = 0) -> list[str] | None:
+    """The folders on THIS computer an rclone address leads to: an alias, or encrypted storage (crypt) kept in a folder, is
+    that folder. [] = far away; None = it couldn't be looked up. Inside crypt the names are scrambled: the whole storage folder."""
+    place = str(place)[7:] if str(place).startswith("rclone:") else str(place)
+    if place.startswith(":local:"):
+        place = place[7:]
+    own = re.match(r"[^/:,]+,", place) is not None and ":" in place      # ("nas,option=…:x": settings of its own in the address)
+    if not own and ":" not in place.split("/", 1)[0]:
+        return [os.path.normpath("/" + os.path.expanduser(place).lstrip("/"))]
+    if place.startswith(":") or depth > 10:
+        return None
+    if conf is None:
+        conf = rclone_config_dump()
+        if not conf and (rclone_config_encrypted() or rclone_config_has_remotes()):      # (rclone couldn't read it, or didn't answer)
+            return None
+    name, sub = place.split(":", 1)
+    cfg = conf.get(name.split(",", 1)[0]) or {}
+    kind, sub_in = cfg.get("type", ""), sub.strip("/")
+    if own and kind in (*RCLONE_WRAPPERS, "union", "combine", "local"):      # (those can send it elsewhere)
+        return None
+    if kind == "local":
+        return [os.path.normpath("/" + sub.lstrip("/"))]
+    if kind in RCLONE_WRAPPERS:
+        at, under = [str(cfg.get("remote") or "")], "" if kind == "crypt" else sub_in
+    elif kind in ("union", "combine"):
+        import csv
+        try:
+            at = [x.strip() for x in next(csv.reader([str(cfg.get("upstreams") or "")], delimiter=" "), []) if x.strip()]
+        except csv.Error:
+            return None
+        under = sub_in
+        if kind == "union":
+            at = [re.sub(r":(ro|nc|writeback)$", "", x) for x in at]
+        else:      # (folder=address: the address's first folder says which one; none said = all of them)
+            first, _, rest = sub_in.partition("/")
+            pairs = [x.split("=", 1) for x in at if "=" in x]
+            at, under = [a for d, a in pairs if first in ("", d)], rest
+    else:
+        return []
+    out: list[str] = []
+    for a in at:
+        got = None if not a else remote_folders(a if not under else a + ("" if a.endswith((":", "/")) else "/") + under, conf, depth + 1)
+        if got is None:
+            return None
+        out += got
+    return list(dict.fromkeys(out))
+
+
+def root_local_sides(sides: list[str]) -> list[tuple[str, str]]:
+    """(side as it's named, folder here) for every folder of this computer these sides are or lead to; "" when that couldn't be
+    looked up."""
+    out: list[tuple[str, str]] = []
+    for s in sides:
+        if not is_rclone_remote(s):
+            if not is_ssh_location(s):
+                out.append((s, s))
+            continue
+        led = remote_folders(s)
+        out += [(s, "")] if led is None else [(s, x) for x in led]
+    return out
+
+
+LED_UNKNOWN = "where it leads couldn't be looked up: rclone's settings can't be read"
+
+
 def root_written_foreign_folders(job: dict) -> list[str]:
     """Local folders a root-scheduled sync writes and deletes in that aren't root's alone (a user's, or one others
     may write to): anything running as that user could put a link there and aim root's writes elsewhere."""
     sides = sync_dests(job) + ([job["source"]] if job.get("mode") == "bisync" else [])
     out = []
-    for s in sides:
-        if is_rclone_remote(s) or is_ssh_location(s):
+    for s, p in root_local_sides(sides):
+        if not p:
+            out.append(f"{s} ({LED_UNKNOWN})")
             continue
-        p = os.path.expanduser(s)
+        s, p = s if s == p else f"{s} = {p}", os.path.expanduser(p)
         while p and p != "/" and not os.path.exists(p):
             p = os.path.dirname(p)
         try:
@@ -13166,10 +13405,11 @@ def root_read_foreign_folders(job: dict) -> list[str]:
     the other side (test campaign, 2026-12-11)."""
     sides = [job["source"]] + (sync_dests(job) if job.get("mode") == "bisync" else [])
     out = []
-    for s in sides:
-        if is_rclone_remote(s) or is_ssh_location(s):
+    for s, p in root_local_sides(sides):
+        if not p:
+            out.append(f"{s} ({LED_UNKNOWN})")
             continue
-        p = os.path.abspath(os.path.expanduser(s))
+        s, p = s if s == p else f"{s} = {p}", os.path.abspath(os.path.expanduser(p))
         parts, cur = [], p
         while True:
             parts.append(cur)
@@ -13822,7 +14062,7 @@ def net_mounts_inside(folder: str) -> list[tuple[str, str]]:
     root = os.path.realpath(os.path.expanduser(folder)).rstrip("/")
     out = []
     try:
-        lines = Path("/proc/mounts").read_text().splitlines()
+        lines = Path("/proc/mounts").read_text(errors="surrogateescape").splitlines()
     except OSError:
         return out
     for ln in lines:
@@ -13889,7 +14129,7 @@ def _sync_skipped(job: dict):
                 out, k = out + ".*", k + 2
                 continue
             if c == "[":
-                e = body.find("]", k + 1)
+                e = body.find("]", k + 2)      # (a ] right after the [ is a character of the set: "[]]" means "]")
                 if e > k:
                     out, k = out + "[" + re.escape(body[k + 1:e]).replace("\\-", "-") + "]", e + 1
                     continue
@@ -13913,7 +14153,7 @@ def no_unix_perms(path: str) -> bool:
     """Is the folder on a filesystem without real Unix permissions (exFAT/NTFS/FAT, most Windows shares)?"""
     best, fs = "", ""
     try:
-        for ln in Path("/proc/mounts").read_text().splitlines():
+        for ln in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines():
             parts = ln.split()
             if len(parts) > 2:
                 mp = parts[1].replace("\\040", " ")
@@ -13979,17 +14219,24 @@ def _sync_scan(job: dict, limit: int, seconds: float) -> dict:
 
 def sync_unsafe_data(job: dict, limit: int = 20000, seconds: float = 3.0) -> dict:
     """A quick, bounded look at the job's folders on this computer, before it's saved (one filesystem each, its
-    skip list honoured, at most ~seconds — a folder on a share that stopped answering can't freeze it: then
-    nothing is reported). "damage": what a TWO-WAY sync corrupts or splits — a database in use (SQLite with its -wal
+    skip list honoured, at most ~seconds — a folder on a share that stopped answering can't freeze it).
+    "unsure": why it couldn't look ("" = it did). "damage": what a TWO-WAY sync corrupts or splits — a database in use (SQLite with its -wal
     file: synced apart, rows lost or "malformed"), a Git repository (history split between computers), a virtual
     machine disk (copied mid-write). "private": files and folders only their owner may read, when a side is a
     remote or a drive/share without Unix permissions — they arrive readable by everyone there. Up to 6 of each."""
     import threading
     box: dict = {}
-    t = threading.Thread(target=lambda: box.update(_sync_scan(job, limit, seconds)), daemon=True)
+
+    def look() -> None:
+        try:
+            box.update(_sync_scan(job, limit, seconds))
+        except Exception as e:  # noqa: BLE001 — (said; never "nothing found")
+            box["unsure"] = str(e) or type(e).__name__
+    t = threading.Thread(target=look, daemon=True)
     t.start()
     t.join(seconds + 2)
-    out = {"damage": box.get("damage", []), "private": box.get("private", [])}
+    out = {"damage": box.get("damage", []), "private": box.get("private", []),
+           "unsure": box.get("unsure", "") if "damage" in box or "unsure" in box else "a folder didn't answer in time"}
     if job.get("mode") != "bisync":
         out["damage"] = []
     return out
@@ -14066,10 +14313,24 @@ def sync_view_on(job: dict) -> bool:
         job.get("mode", "oneway") in ("oneway", "copy") and str(job.get("source", "")).startswith("/")
 
 
+def root_sync_places(job: dict) -> list[str]:
+    """The folders of this computer a root sync uses, also those a remote of it stands for."""
+    return list(dict.fromkeys(p for _s, p in root_local_sides([job.get("source", ""), *sync_dests(job)]) if p.startswith("/")))
+
+
+def root_led_bash(job: dict) -> str:
+    """For a root sync's own check: which folders here each remote side stands for."""
+    led: dict[str, list[str]] = {}
+    for s, p in root_local_sides([job.get("source", ""), *sync_dests(job)]) if job.get("trigger") == "cron-root" else []:
+        if p and is_rclone_remote(s):
+            led.setdefault(s, []).append(p)
+    return "\n".join(f'            "{_bash_dq(s)}") LED=({" ".join(chr(34) + _bash_dq(p) + chr(34) for p in ps)}) ;;'
+                     for s, ps in led.items()) or "            '') ;;"
+
+
 def sync_shield_vr(job: dict) -> str:
     """What runs the sync's reading commands for an agreed root sync: behind root's own layer, from its saved places."""
-    pairs = "\n".join(f"{x}::{root_realpath(x)}" for x in [job.get("source", "")] + sync_dests(job)
-                      if str(x).startswith("/"))
+    pairs = "\n".join(f"{x}::{root_realpath(x)}" for x in root_sync_places(job))
     ansi = pairs.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
     return f"BM_SHIELD_PAIRS=$'{ansi}' bm_shielded "
 
@@ -14219,8 +14480,11 @@ def render_sync_script(state: dict, job: dict) -> str:
         **sync_bwlimit_vals(job),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
-                                   for x in [job.get("source", "")] + sync_dests(job) if str(x).startswith("/"))
+                                   for x in (root_sync_places(job) if root else
+                                             [p for p in [job.get("source", "")] + sync_dests(job) if str(p).startswith("/")]))
                         or "            '') W='' ;;",
+        "LED_TO": root_led_bash(job),
+        "ROOT_STATUS": str(ROOT_SYNC_STATE_DIR / "status"),
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         # root cron: root's own copy (made when the job is saved) — your copy is yours to change, root's isn't
         "RCLONE_CONFIG": str(ROOT_RCLONE_CONFIG if job.get("trigger") == "cron-root" else rclone_config_path()),
@@ -14255,7 +14519,7 @@ def render_sync_script(state: dict, job: dict) -> str:
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
         safe = val if key in ("GATE", "WARN_HOW", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "ROOT_LOGS_FN", "RCLONE_BUILTIN_EXCL",
-                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "BWLIMIT_RCLONE",
+                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "LED_TO", "BWLIMIT_RCLONE",
                                   "BWLIMIT_RSYNC") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
@@ -14345,7 +14609,8 @@ def _crontab_cmd(root: bool, *args: str) -> list[str]:
 def crontab_read(root: bool = False) -> tuple[bool, str]:
     if not shutil.which("crontab"):
         return False, "crontab is not installed"
-    res = subprocess.run(_crontab_cmd(root, "-l"), capture_output=True, text=True)
+    # (a byte that isn't UTF-8, an old comment say, goes through and back as it was)
+    res = subprocess.run(_crontab_cmd(root, "-l"), capture_output=True, encoding="utf-8", errors="surrogateescape")
     if res.returncode != 0:
         if "no crontab" in (res.stderr + res.stdout).lower():
             return True, ""
@@ -14389,7 +14654,7 @@ def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tupl
     text = "\n".join(kept).strip("\n")
     text = text + "\n" if text else ""
     fh_keep("crontab:root" if root else "crontab:user", f"before changing the cron line of sync job {job_id}", text)
-    res = subprocess.run(_crontab_cmd(root, "-"), input=text, capture_output=True, text=True)
+    res = subprocess.run(_crontab_cmd(root, "-"), input=text, capture_output=True, encoding="utf-8", errors="surrogateescape")
     if res.returncode != 0:
         return False, (res.stderr or res.stdout).strip() or "crontab write failed"
     crontab_to_disk(root)
@@ -14468,7 +14733,10 @@ def sync_protect_home(job: dict) -> str:
                    for c in cands for h in homes)
     src = str(job.get("source") or "")
     sides = [src] + sync_dests(job)
-    writes = [d for d in sync_dests(job) if str(d).startswith("/")] + \
+    led = root_local_sides(sync_dests(job))      # (a remote can stand for a folder here: an alias, encrypted storage on a disk)
+    if any(not p for _s, p in led):
+        return ""
+    writes = [p for _s, p in led] + \
         [str(st.get("folder") or "") for st in job.get("pre_steps") or [] if st.get("folder")]
     if any(touches_home(w) for w in writes):
         return ""
@@ -14680,13 +14948,20 @@ def drop_root_sync_copies(state: dict) -> None:
                     f"rclone-{os.getuid()}-*", "-delete"], capture_output=True)
 
 
+def pair_baseline(job: dict, dest: str, root: bool) -> list[Path]:
+    """What a two-way pair's runs remember, all of it: the baseline first, how files were compared, and the day's lists of both
+    sides (left behind, the next job on these folders was held: "30 of 30 files changed"). Root keeps its own."""
+    base = str(sync_run_dirs(job)["bisync"] / ("bisync_" + hashlib.md5(f"{job.get('source')}|{dest}".encode(
+        errors="surrogateescape")).hexdigest() + (".root.init" if root else ".init")))
+    return [Path(base + x) for x in ("", ".compare", ".files.1", ".files.1.sig", ".files.2", ".files.2.sig")]
+
+
 def sync_baselines(state: dict, job: dict) -> list[Path]:
-    """The files that say a two-way job's places were in step (without one its next run starts afresh, which never
-    deletes) — but not for a pair another two-way job of the list still uses."""
+    """The files that say a two-way job's places were in step (without them its next run starts afresh, which never
+    deletes) — but not for a pair another two-way job of the list still uses. First the baseline of every pair, then what belongs to it."""
     def of(j: dict) -> list[Path]:
-        end = ".root.init" if j.get("trigger") == "cron-root" else ".init"      # (root keeps its own)
-        return [sync_run_dirs(j)["bisync"] / ("bisync_" + hashlib.md5(f"{j.get('source')}|{d}".encode(
-            errors="surrogateescape")).hexdigest() + end) for d in sync_dests(j)]
+        pairs = [pair_baseline(j, d, j.get("trigger") == "cron-root") for d in sync_dests(j)]
+        return [f for n in range(len(pairs[0])) for p in pairs for f in p[n:n + 1]] if pairs else []
     used = {f for o in state.get("syncs") or [] if isinstance(o, dict) and o is not job and o.get("id") != job.get("id")
             and o.get("mode") == "bisync" for f in of(o)}
     return [f for f in of(job) if f not in used]
@@ -14718,14 +14993,78 @@ def rm_sync_files(job: dict, files: list[Path]) -> bool:
     return ok
 
 
+SYNC_STILL_RUNS = "⏳ a run of it is still going"      # (how a note about that begins)
+
+
+def sync_run_pids(job: dict) -> list[int]:
+    """The runs of a sync's own script going on now, however they were started (timer, cron, ▶, a terminal)."""
+    script, out = str(job.get("script_path") or "").encode(), []
+    if not script:
+        return []
+    for d in os.listdir("/proc"):
+        if d.isdecimal():
+            with contextlib.suppress(OSError):
+                args = Path(f"/proc/{d}/cmdline").read_bytes().split(b"\0")
+                # (run by bash — never an editor or a pager that has it open)
+                if script in args[1:2] and os.path.basename(args[0]) in (b"bash", b"sh"):
+                    out.append(int(d))
+    return out
+
+
+def stop_sync_run(job: dict, seconds: float = 15) -> str:
+    """End the runs of a sync that's being removed, with everything they started, and wait for that: "" once nothing of it runs any
+    more, else what to say. (Taking its timer or cron line away doesn't stop a run that's going on.)"""
+    def alive(pid: int) -> bool:
+        try:
+            return Path(f"/proc/{pid}/stat").read_text(errors="replace").rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return False
+    root = job.get("trigger") == "cron-root"
+    units: list[str] = []
+    if root:      # (root's runs: its timer's service and ▶'s own units, also where /proc hides root's programs)
+        ids = re.sub(r"[^A-Za-z0-9_.-]", "-", str(job["id"]))[:100]
+        rc, out = _run_quiet(["systemctl", "list-units", "--type=service", "--state=activating,active,deactivating", "--no-legend", "--plain"],
+                             timeout=15)
+        ours = re.compile(re.escape(sync_timer_paths(job)[0].name) + rf"|bm-sync-now-{re.escape(ids)}-[0-9a-f]{{6}}\.service")
+        units = [w[0] for w in map(str.split, out.splitlines()) if rc == 0 and w and ours.fullmatch(w[0])]
+        if units:
+            _run_quiet(["sudo", "-n", "systemctl", "stop", "--no-block", *units], timeout=30)
+    tree = [p for top in sync_run_pids(job) for p in reversed(process_tree(top))]      # (the script before what it started: it never goes on to the next step)
+    if not tree and not units:
+        return ""
+    denied = []
+    for p in tree:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except PermissionError:
+            denied.append(str(p))
+        except ProcessLookupError:
+            pass
+    if denied:
+        _run_quiet(["sudo", "-n", "kill", "-TERM", *denied], timeout=15)
+    end, left = time.monotonic() + seconds, True
+    while left:
+        left = any(map(alive, tree)) or bool(sync_run_pids(job)) or \
+            any(_run_quiet(["systemctl", "is-active", u], timeout=10)[1].split()[:1] in (["active"], ["activating"], ["deactivating"]) for u in units)
+        if not left or time.monotonic() > end:
+            break
+        time.sleep(0.2)
+    if not root and sync_scheduler(job) == "timer":
+        run_systemctl_user("reset-failed", sync_timer_paths(job)[0].name)      # (ended on purpose: not a failed unit)
+    return f"{SYNC_STILL_RUNS}: it didn't stop within {int(seconds)} seconds, and may still copy or delete files until it ends" if left else ""
+
+
 def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
     """The one way a sync job is taken away (remove, merge, a remote removed…): its trigger, cron lines and script go,
     a copy is kept under ♻ Deleted, it leaves the list, and root's copies of your logins go when no sync of yours is
     run by root any more. When root's schedule for it couldn't be taken down, NOTHING else changes — it stays listed
-    (root would keep running it) — and (False, notes) says why."""
+    (root would keep running it) — and (False, notes) says why. A run that's going on is stopped; when it won't, a note says so
+    (SYNC_STILL_RUNS)."""
     notes = remove_sync_job(job)
     if root_teardown_failed(notes):
         return False, notes
+    if runs := stop_sync_run(job):
+        notes.append(runs)
     state["syncs"] = [j for j in state.get("syncs", []) if j is not job]
     if job.get("trigger") == "cron-root":
         drop_root_sync_copies(state)
@@ -14734,7 +15073,7 @@ def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
     # over. (a side being brought back, ".bringing", and a run that was cut off, ".writing", stay: the next run on these folders
     # has to finish that)
     if not rm_sync_files(job, sync_status_files(job, "last", "last.next", "ok", "emptied", "held.*", "asked.*", "mostly.*",
-                                                "@.tempnames", "@.symlinks") + sync_baselines(state, job)):
+                                                "@.tempnames", "@.symlinks", "clock.*", "waits") + sync_baselines(state, job)):
         notes.append("⚠️ what its runs wrote down (last run, questions) couldn't all be removed")
     return True, notes
 
@@ -14759,9 +15098,7 @@ def sync_place_changes(state: dict, job: dict) -> list[str]:
     was = {_bash_unq(a): _bash_unq(b) for a, b in re.findall(r'^\s+"(.+?)"\) W="(.*?)" ;;$', old, re.M)} \
         if rc == 0 else {}
     out = []
-    for x in [job.get("source", "")] + sync_dests(job):
-        if not str(x).startswith("/"):
-            continue
+    for x in root_sync_places(job):
         r = root_realpath(x)
         if x in was and was[x] != r:
             out.append(f"{x}: was {was[x]}, now {r}")
@@ -14808,12 +15145,20 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     SYNC_PLACES_OK.discard(job.get("id"))
     SYNC_TORN_DOWN.discard(job.get("id", ""))
     moved = False
-    if old and (old.get("source"), old.get("dest"), old.get("mode")) != (job.get("source"), job.get("dest"),
-                                                                       job.get("mode")):
+    what = lambda j: (j.get("source"), j.get("dest"), j.get("mode"), j.get("trigger") == "cron-root")  # noqa: E731
+    if old and what(old) != what(job):      # (root and you each remember for yourselves: what root knew from last year counts as little)
         # (a hold — "everything deleted on one side" — was about the old two places)
         if not rm_sync_files(old, sync_status_files(old, "emptied", "held.*")):
             debug_swallowed("apply_sync_job: the old places' holds")
         moved = True
+    def left_two_way() -> None:
+        """Once the new setup is in place: what these places knew as a two-way sync goes when the job leaves it, or leaves them — not
+        when it comes back: ↩ Undo and a restored config backup can't say what the job was in between."""
+        ended = ([old] if moved and old.get("mode") == "bisync" else []) + ([job] if job.get("mode") != "bisync" else [])
+        for j in ended:
+            others = [o for o in state.get("syncs") or [] if isinstance(o, dict) and o.get("id") != job.get("id")]
+            if not rm_sync_files(j, sync_baselines({"syncs": [*others, job]}, {**j, "id": ""})):
+                debug_swallowed("apply_sync_job: a two-way baseline that has ended")
     # (what a two-way sync knew is from before it was something else: files deleted meanwhile in Copy mode, which
     # promises to delete nothing — or while no job existed for these two folders — were deleted on the other side by its
     # first two-way run. It starts afresh, which never deletes; files that differ are shown to you first)
@@ -14850,6 +15195,7 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         except Exception as e:  # noqa: BLE001
             # (it IS paused — but its old script is still there: said as a failure, so a rewrite isn't counted as done)
             return False, f"{job.get('label') or job['id']} is paused, but its script couldn't be written ({e}) — save it again before ▶ Sync now"
+        left_two_way()
         if old and old.get("trigger") == "cron-root" and job.get("trigger") != "cron-root":
             drop_root_sync_copies(state)
         return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)
@@ -14934,6 +15280,7 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     notes = torn + notes
     SYNC_TORN_DOWN.add(job["id"])   # (from here on a failure can't be "nothing changed")
     job["script_path"] = str(script)
+    left_two_way()
 
     if live == "realtime":
         problem = realtime_watch_problem(job, sync_timing(state, job, "bisync_poll_seconds"))
@@ -16305,18 +16652,17 @@ def reset_bisync_baselines(state: dict, location: str, errors: list[str] | None 
             continue
         for d in sync_dests(j):
             if location in (j["source"], d):
-                h = hashlib.md5(f"{j['source']}|{d}".encode()).hexdigest()
-                files = [sync_run_dirs(j)["bisync"] / f"bisync_{h}{suffix}" for suffix in (".init", ".root.init")]
+                files = pair_baseline(j, d, False) + pair_baseline(j, d, True)
                 folder = files[0].parent
                 if not folder.exists() or os.access(folder, os.R_OK | os.W_OK | os.X_OK):
                     for f in files:
                         if f.exists():
                             f.unlink(missing_ok=True)
-                            n += 1
+                            n += f.suffix == ".init"      # (the rest belongs to one)
                     continue
                 # a root-cron sync's state lives in a root-owned folder: only root can see and remove it
                 r = subprocess.run(["sudo", "-n", "sh", "-c",
-                                    'n=0; for f; do if [ -e "$f" ]; then rm -f -- "$f" && n=$((n+1)); fi; done; '
+                                    'n=0; for f; do if [ -e "$f" ]; then rm -f -- "$f" && case "$f" in *.init) n=$((n+1)) ;; esac; fi; done; '
                                     'echo "$n"', "sh", *map(str, files)], capture_output=True, text=True)
                 if r.returncode == 0 and r.stdout.strip().isdecimal():
                     n += int(r.stdout.strip())
@@ -17331,7 +17677,7 @@ def restic_repos(job: dict) -> list[dict]:
 # Network and cloud mounts inside the folders being backed up are left out at run time: an rclone / sshfs / NFS /
 # SMB mount under ~/ would otherwise make every backup download (and store) that whole remote drive. Local disks
 # mounted there are kept. A folder that IS such a mount (you chose to back it up) is backed up as asked.
-NET_MOUNTS_BASH = r"""
+NET_MOUNTS_BASH = "\n" + CLOCK_BASH + r"""
 BM_T0=$(date +%s)   # (when this run began)
 bm_dests_inside() {   # bm_dests_inside FOLDER… → this job's own repositories inside them, one per line
     # (saved into itself, a repository grows by the whole of itself at every run)
@@ -17383,7 +17729,7 @@ for x in json.load(sys.stdin) or []:
     h = "bm-held" in (x.get("tags") or [])
     if u or h:
         go = sys.argv[1] == "all" or not h or (u and u[-1][9:] < sys.argv[2])
-        print("go" if go else "keep", x["id"], *(u + ["bm-held"] * h))' "$2" "$(date +%Y%m%d)" <<<"$L")
+        print("go" if go else "keep", x["id"], *(u + ["bm-held"] * h))' "$2" "$( (( ${BM_CLOCK:-0} )) && echo 00000000 || date +%Y%m%d)" <<<"$L")      # (a date that just jumped: no day has passed yet)
     done
     echo "$N $LEFT"
     return $BAD
@@ -17999,6 +18345,7 @@ if [[ "$1" == "--restore" ]]; then
     exit 0
 fi
 
+BM_CLOCK=0; bm_clock_steady "$LOG_DIR/.{slug}.clock" || BM_CLOCK=$?
 HELD_F="$LOG_DIR/.{slug}.held" HOLDS_F="$LOG_DIR/.{slug}.holds"   # (which destinations hold a backup set aside; how many runs in a row)
 held_note() {{   # held_note REPO LEFT — 0: none there any more. The file goes with the last one (the app's menu looks at it)
     local H; H=$(printf '%s' "$1" | md5sum | cut -c1-12)
@@ -21619,6 +21966,11 @@ def scan_network_for_ssh(cidr: str, ports: list[int], progress: dict, cancel: th
 
 
 def _free_local_port() -> int:
+    """A free port for rclone's live progress: below the ones Linux gives to outgoing connections (32768 on)."""
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s, contextlib.suppress(OSError):
+            s.bind(("127.0.0.1", 21000 + secrets.randbelow(10000)))
+            return s.getsockname()[1]
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
@@ -23553,6 +23905,7 @@ def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
 
 # Tiered rotation (like restic's / Borg's): the newest snapshot of each of the last H hours, D days, W weeks and M
 # months is kept — e.g. 24,7,4,6 reaches back half a year with ~40 snapshots. Reads NAMES / EPOCHS (oldest first).
+SNAPSHOT_CLOCK_DIR = Path("/var/lib/backupmanager/clock")      # (root's: when each schedule last ran, see bm_clock_steady)
 TIERS_BASH = r"""declare -A KEPT
 if [[ -n "$TIERS" ]]; then
     IFS=, read -r T_H T_D T_W T_M <<<"$TIERS"
@@ -23592,6 +23945,14 @@ def snapshot_rule_text(job: dict) -> str:
                                                     if job.get("max_days") else "")
 
 
+def _snapshot_clock_bash(job: dict) -> str:
+    """Before the rotation: "older than N days" counts only when the date can be trusted (one run with the clock a year ahead
+    took every snapshot but the newest). The rotation by number goes on."""
+    return (CLOCK_BASH.strip() + f'\nif ! bm_clock_steady "{_bash_dq(str(SNAPSHOT_CLOCK_DIR / job["name"]))}" && (( MAX_DAYS > 0 )); then\n'
+            '    echo "The date jumped (much later than usual, or back: this computer was off for long, the schedule runs seldom, or the clock is wrong): for 14 days no snapshot goes for its age alone"\n'
+            "    MAX_DAYS=0\nfi")
+
+
 def _snapshot_script(job: dict) -> str:
     slug = job["name"]
     keep = max(1, _int_or(job.get("keep"), 24))
@@ -23615,6 +23976,7 @@ if [[ "$1" != "--prune-only" ]]; then
     zfs snapshot {rflag} "$SNAP" || snap_fail "Snapshot of $DS failed"
     echo "Created $SNAP"
 fi
+{_snapshot_clock_bash(job)}
 NOW=$(date +%s)
 # oldest first: name <tab> creation (epoch)
 SNAPS=()
@@ -23656,6 +24018,7 @@ if [[ "$1" != "--prune-only" ]]; then
     NAME="${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
     btrfs subvolume snapshot -r "$SRC" "./$NAME" || snap_fail "Snapshot of $SRC failed"
 fi
+{_snapshot_clock_bash(job)}
 NOW=$(date +%s)
 # names carry the timestamp, so sorting by name = oldest first
 SNAPS=()
@@ -27836,6 +28199,7 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
         log(msg)
 
     say(f"Config backup '{job['name']}' started {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    steady = clock_steady()
     pw = ""
     if job.get("encrypt"):
         try:
@@ -27911,6 +28275,9 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                     if not left:
                         stored = True
                     keep, days = int(job.get("keep", 0) or 0), int(job.get("max_days", 0) or 0)
+                    if days and not steady:
+                        say("   ℹ️ the date jumped (much later than usual, or back: the computer was off for long, this backup runs seldom, or the clock is wrong): for 14 days no archive goes for its age")
+                        days = 0
                     if keep or days:
                         stay: list[str] = []
                         gone, kept, errs = prune_config_backups(d["source"], d["folder"], keep, days, job["name"],
@@ -36214,7 +36581,7 @@ PSEUDO_FS = {"proc", "sysfs", "devtmpfs", "tmpfs", "devpts", "cgroup", "cgroup2"
 def _pseudo_mounts() -> set[str]:
     out = set()
     try:
-        for ln in Path("/proc/mounts").read_text().splitlines():
+        for ln in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines():
             f = ln.split()
             if len(f) >= 3 and f[2] in PSEUDO_FS:
                 out.add(re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), f[1]))
@@ -40031,6 +40398,31 @@ def _try_files(what: str, fn, *args) -> tuple[bool, str]:
         return False, f"{what}: not rewritten ({getattr(e, 'strerror', None) or e})"
 
 
+def format_change_notes(state: dict, was: int) -> list[str]:
+    """What works differently for YOUR jobs once their files, written for settings format `was`, are written again. Plain notes: one
+    that starts with a warning sign would count as a file that couldn't be written."""
+    notes = []
+    for j in state.get("syncs", []):
+        if was < 44 and j.get("tool") != "rsync":
+            pats = [re.split(r"(?:^|\s)#(?:\s|$)", str(x), maxsplit=1)[0].strip() for x in j.get("skip") or []]
+            pats = [p for p in pats if re.search(r"[*?]", p) and not p.endswith("**")]
+            if pats:
+                notes.append(f"ℹ️ Sync '{sync_name(j)}': folders that match {', '.join(pats)} are now left out too, with everything in them, "
+                             "as \"Skip these\" says (before, only files were). To go on copying them, change the line.")
+        if was < 44 and j.get("trigger") == "cron-root" and not j.get("root_reads_user") and j.get("tool") != "rsync" and any(
+                is_rclone_remote(x) for x in [j.get("source", ""), *(sync_dests(j) if j.get("mode") == "bisync" else [])]):
+            reads = [x for x in root_read_foreign_folders(j) if " = " in x]
+            if reads:
+                notes.append(f"🔐 Sync '{sync_name(j)}' is run by root and reads a folder you control through a remote: {', '.join(reads)}. It "
+                             "doesn't run until you agree: ✏️ Edit it and Save, then answer the question (or let it run as you).")
+    for j in state.get("backup_jobs", []) if was < 44 else []:
+        pats = [x for x in excl_list(j.get("excludes", "")) if x.endswith("/") and not x.startswith("/")] if j.get("engine") == "tar" else []
+        if pats:
+            notes.append(f"ℹ️ tar job '{j.get('name')}': {', '.join(pats)} is now left out, as its excludes say (the / at the end made tar "
+                         "back it up all the same). To go on backing it up, take it off the list.")
+    return notes
+
+
 def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
     current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
@@ -40047,7 +40439,8 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             link_notes += [f"🔗 {j.get('name')}: {x}" for x in ln]
     if link_notes:
         save_state(state)
-    notes = link_notes + regenerate_alert_scripts(state, root_ok)
+    was = _int_or(state.get("settings_format"), 0)
+    notes = link_notes + (format_change_notes(state, was) if was < SETTINGS_FORMAT else []) + regenerate_alert_scripts(state, root_ok)
     n = skipped = 0
     for kind, j in all_jobs(state):
         if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
@@ -40105,9 +40498,17 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         run_systemctl_user("daemon-reload")
     if root_ok:
         notes += root_job_files(state)
+    # (the two daily clean-ups' scripts: written only when they were switched on, so no fix reached them)
+    for what, there, fn, arg in (("the clean-up of deleted jobs' copies", TRASH_TIMER, trash_install_timer, trash_keep_setting(state)),
+                                 ("the clean-up of changed files' copies", FH_CLEAN_TIMER, fh_install_timer, state)):
+        if (SCRIPTS_DIR / f"{there}.sh").exists():
+            ok, _m = _try_files(what, fn, arg)
+            n += ok
+            if not ok:
+                notes.append(f"⚠️ {what}: {_m}")
     notes += rewrite_emptied(state, root_ok)
     if n:
-        notes.append(f"Rewrote {n} limits / restore-drill file(s).")
+        notes.append(f"Rewrote {n} limits / restore-drill / clean-up file(s).")
     if skipped:
         notes.append(f"{skipped} Backrest plan(s) kept their drill / limits files (no sudo).")
     return notes
@@ -41002,7 +41403,7 @@ def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: in
                 roots.append((f"{mp}/.zfs/snapshot/{snapname}", f"ZFS {name}", when, mp))
     places: list[tuple[str, str]] = [(j["dest_dir"], j.get("target") or "/") for j in jobs or []
                                      if j.get("fs") == "btrfs" and j.get("dest_dir")]
-    for line in Path("/proc/mounts").read_text().splitlines() if os.path.exists("/proc/mounts") else []:
+    for line in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines() if os.path.exists("/proc/mounts") else []:
         f = line.split()
         if len(f) > 2 and f[2] == "btrfs":
             mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[1])      # (a space is written \040 there)
@@ -46110,7 +46511,7 @@ def fh_read(path: str) -> bytes | None:
     """The file as it is now (None = it doesn't exist). Root-only files are read with `sudo -n cat`."""
     if path in FH_PSEUDO:
         ok, text = crontab_read(path == "crontab:root")
-        return text.encode() if ok and text.strip() else None
+        return text.encode("utf-8", "surrogateescape") if ok and text.strip() else None
     p = Path(path)
     try:
         return p.read_bytes()
@@ -46228,7 +46629,7 @@ def _fh_keep(path: str, why: str, new) -> str:
     if s["orig"] == "none" and s["copies"] == "none":
         return ""
     if isinstance(new, str):
-        new = new.encode()
+        new = new.encode("utf-8", "surrogateescape")
     name = os.path.basename(path)
     if path.startswith(str(fh_dir()) + "/") or any(x in name for x in (".old-", ".hand-edited-", ".bak", ".tmp",
                                                                        ".restore-tmp")):
@@ -46531,10 +46932,9 @@ def fh_restore_user(path: str, data: bytes | None, mode: int) -> tuple[bool, str
     unit = _fh_is_unit(path)
     try:
         if path == "crontab:user":
-            r = subprocess.run(["crontab", "-"], input=(data or b"").decode(errors="replace"), capture_output=True,
-                               text=True)
+            r = subprocess.run(["crontab", "-"], input=data or b"", capture_output=True)      # (byte for byte: an old comment may not be UTF-8)
             crontab_to_disk()
-            return r.returncode == 0, (r.stderr or "Your crontab was put back.").strip()
+            return r.returncode == 0, (r.stderr.decode(errors="replace") or "Your crontab was put back.").strip()
         p = Path(path)
         if data is None:
             if unit:
@@ -46583,9 +46983,12 @@ def fh_delete_beside(path: str) -> tuple[bool, str]:
         return ok, (f"Deleted {b}." if ok else f"Couldn't delete {b} (root file — sudo needed).")
 
 
-def fh_purge(state: dict | None = None) -> int:
-    """Clear copies and originals that are past their time limit. Returns how many went."""
+def fh_purge(state: dict | None = None, asked: bool = False) -> int:
+    """Clear copies and originals that are past their time limit. Returns how many went. Not asked (it runs by itself): only when
+    the date can be trusted."""
     s = fh_settings(state)
+    if not asked and not clock_steady():
+        return 0
     n = 0
     now = time.time()
     with FH_LOCK:
@@ -46704,6 +47107,7 @@ def fh_install_timer(state: dict) -> tuple[bool, str]:
         put_file(script, "#!/bin/bash\n# Auto-generated by backupmanager: deletes copies of changed files older "
                           f"than {s['copies_days']} days.\n# The originals next to the files (*.old-…) are NOT "
                           "touched by this script.\n"
+                          + CLOCK_BASH + f"bm_clock_steady {shlex.quote(str(CLOCK_NOTE))} || exit 0   # (the date jumped: nothing goes for its age)\n"
                           f"[ -d {v} ] && find {v} -maxdepth 1 -type f -name {FH_STORED_GLOB} -mtime +{s['copies_days'] - 1} -delete\nexit 0\n", 0o700)
         put_file(svc, f"[Unit]\nDescription=backupmanager: delete copies of changed files older than "
                        f"{s['copies_days']} days\n\n[Service]\nType=oneshot\nExecStart=/bin/bash {script}\n", None)
@@ -51417,7 +51821,8 @@ class BackupManagerApp(App):
                       ("The restored settings" if after_restore else "Your settings") +
                       " come from an older backupmanager. Its job scripts and timers are written again with this "
                       "version, so every fix since then reaches them — your jobs, settings and backups stay exactly as "
-                      "they are (a file you edited by hand is kept as a copy next to it). Real-time syncs restart "
+                      "they are (a file you edited by hand is kept as a copy next to it); where a job works differently now, "
+                      "you're told afterwards. Real-time syncs restart "
                       "(a copy that's running stops and goes on at the next change).\n\nUntil then, older job "
                       "scripts keep running as they are; the 🩺 Setup Doctor reminds you."
                       + ("\n\nBackrest plans and root syncs need your sudo password." if state_has_root_jobs(
@@ -53143,6 +53548,9 @@ class BackupManagerApp(App):
                         "readable by everyone on that computer. Safer: leave private files "
                         "(keys, password databases, ~/.ssh) out of syncs, or sync them only between folders this "
                         "computer reaches, where they're kept private.")
+                if found.get("unsure"):
+                    parts.append(f"This sync's folders couldn't be looked through ({found['unsure']}), so nobody checked for a database in "
+                                 "use, a Git repository or private files in them. If you know what's in there, go on.")
                 if not parts:
                     again()
                     return
@@ -53360,7 +53768,7 @@ class BackupManagerApp(App):
                                  f"file that was replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} "
                                  "(hidden, never synced) — an edit of yours made meanwhile is in there too. It's cleared "
                                  f"after the job's {sync_keep_days(job) or 1} day(s), like its other kept copies.")
-                elif rc in (3, 4, 12, 13, 14):
+                elif rc in (3, 4, 12, 13, 14, 15):
                     self._result("↩ Bring the files back", False, "Not started: another run is going, or a side isn't there or "
                                  "is full (see the line at the bottom). Nothing was changed. Try again in a few minutes.")
                 else:
@@ -54098,6 +54506,8 @@ class BackupManagerApp(App):
                 self.set_status("⏳ Not started: an earlier run of this job is still going (maybe one you stopped "
                                 "the app during). Check ⚡ Active Running Sync Jobs below — stop it there if it's "
                                 "stuck or syncing the wrong folder — then run it again.")
+            elif proc.returncode == 15:      # (a chain of syncs after a power cut: the one before it goes first)
+                self.set_status("⏳ Not started: " + (err.splitlines() or ["Skipped: another sync has to run first"])[-1].removeprefix("Skipped: "))
             elif proc.returncode == 12:
                 self.set_status("⏳ Not started: another computer (or another sync) is syncing with the shared folder "
                                 "right now — they take turns. Try again in a few minutes.")
@@ -55910,7 +56320,8 @@ class BackupManagerApp(App):
                 if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab") and was.get("trigger") != "cron-root":
                     continue
                 if was.get("trigger") != "cron-root":
-                    ok, msg = apply_sync_job(self.state, j, dict(j))
+                    # (what it was here until now, so a two-way sync that was something else meanwhile starts afresh, which deletes nothing)
+                    ok, msg = apply_sync_job(self.state, j, {**j, **{k: was.get(k) for k in ("source", "dest", "dests", "mode")}})
                 else:
                     ok, msg = apply_sync_job(self.state, j, copy.deepcopy(was)) if sudo else (False, "sudo wasn't given")
                     if not ok and (not sudo or j["id"] not in SYNC_TORN_DOWN):     # (root's is still in place: shown as that)
@@ -57093,6 +57504,12 @@ class BackupManagerApp(App):
                              "stays listed and nothing was wiped:\n" + "\n".join(notes))
                 return
             save_state(self.state)
+            if any(n.startswith(SYNC_STILL_RUNS) for n in notes):      # (it would put files back while they're wiped)
+                self.refresh_all()
+                self._result(f"Remove job '{name}'", False, "The job is removed, but nothing was wiped: a run of it that's still going "
+                             "didn't stop, and would copy files back. Wait until it has ended (⚡ Active Running Sync Jobs), then bring "
+                             "the job back from ♻ Deleted and try again.\n" + "\n".join(notes))
+                return
             steps = [wipe_command(loc) for loc in targets]
             ok = self._run_terminal_steps(steps, f"🧨 Wiping {len(targets)} remote location(s) of job '{name}' "
                                                  "(the job is already removed)…")
@@ -57127,7 +57544,7 @@ class BackupManagerApp(App):
 
         self._confirm("Remove sync job?", f"Remove [bold]{job.get('label') or job['id']}[/bold]\n"
                       f"{job['source']} → {job['dest']}\n\nIts script, service and cron entry are "
-                      "removed. No files are deleted on either side (if it kept copies of files it deleted or replaced, "
+                      "removed, and a run that's going on is stopped. No files are deleted on either side (if it kept copies of files it deleted or replaced, "
                       "you're asked about those next).", "Remove", go, footer=AGREE_RESTORABLE)
 
     def _rsync_preview(self, job: dict) -> None:
@@ -65236,7 +65653,7 @@ class BackupManagerApp(App):
                 self.state.pop("trash_days", None)
                 save_state(self.state)
                 self._trash_settings_sync()
-                gone = trash_purge(keep)
+                gone = trash_purge(keep, asked=True)
                 ok, msg = trash_install_timer(keep)
                 self._trash_refresh()
                 self._result("⚙ Deleted-job copies", ok, msg + (f"\nCleared {gone} copy/copies that are now past "
@@ -73695,12 +74112,20 @@ class BackupManagerApp(App):
             self._switch_to_view("view-syncs")
         self.set_status(f"⏳ {what}: {src} ⇢ {dst} (see Active Running Sync Jobs below; log: {log_file})")
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "RCLONE_RC_USER": "bm", "RCLONE_RC_PASS": secrets.token_hex(12)}
-            )
-            self.refresh_active_jobs_table()
-            _, stderr = await proc.communicate()
+            while True:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, "RCLONE_RC_USER": "bm", "RCLONE_RC_PASS": secrets.token_hex(12)}
+                )
+                self.refresh_active_jobs_table()
+                _, stderr = await proc.communicate()
+                # (its port was taken meanwhile: the same copy goes on without the live progress)
+                if proc.returncode and "--rc" in cmd and "failed to start remote control" in (
+                        log_file.read_text(errors="replace") if log_file.exists() else "").lower():
+                    cmd = [x for x in cmd if not x.startswith("--rc")]
+                    log_file.unlink(missing_ok=True)
+                    continue
+                break
         except Exception as e:
             self.set_status(f"❌ Couldn't start rclone copy: {e}")
             return
@@ -76602,7 +77027,7 @@ class BackupManagerApp(App):
         self.state["file_history"] = new
         save_state(self.state)
         self._fh_settings_sync()
-        gone = fh_purge(self.state)
+        gone = fh_purge(self.state, asked=True)
         ok, msg = fh_install_timer(self.state)
         log_activity("Changed files", "Changed what's kept: " + fh_settings_text(self.state).replace("[bold red]", "")
                      .replace("[/bold red]", ""))

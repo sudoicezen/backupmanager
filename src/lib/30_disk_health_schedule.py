@@ -866,7 +866,7 @@ PSEUDO_FS = {"proc", "sysfs", "devtmpfs", "tmpfs", "devpts", "cgroup", "cgroup2"
 def _pseudo_mounts() -> set[str]:
     out = set()
     try:
-        for ln in Path("/proc/mounts").read_text().splitlines():
+        for ln in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines():
             f = ln.split()
             if len(f) >= 3 and f[2] in PSEUDO_FS:
                 out.add(re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), f[1]))

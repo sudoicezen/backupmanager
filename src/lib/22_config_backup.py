@@ -3198,6 +3198,7 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
         log(msg)
 
     say(f"Config backup '{job['name']}' started {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    steady = clock_steady()
     pw = ""
     if job.get("encrypt"):
         try:
@@ -3273,6 +3274,9 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                     if not left:
                         stored = True
                     keep, days = int(job.get("keep", 0) or 0), int(job.get("max_days", 0) or 0)
+                    if days and not steady:
+                        say("   ℹ️ the date jumped (much later than usual, or back: the computer was off for long, this backup runs seldom, or the clock is wrong): for 14 days no archive goes for its age")
+                        days = 0
                     if keep or days:
                         stay: list[str] = []
                         gone, kept, errs = prune_config_backups(d["source"], d["folder"], keep, days, job["name"],

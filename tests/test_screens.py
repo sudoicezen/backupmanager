@@ -10297,7 +10297,7 @@ def test_two_way_sync_holds_when_many_files_changed_like_ransomware(tmp_path):
         return subprocess.run(["bash", "-c", pre + body], capture_output=True, text=True, timeout=60).stdout
     run("bm_save_lists")
     lst = tmp_path / "m.files.1"
-    assert lst.read_text().count("\n") == 30 and (tmp_path / "m.files.1.sig").read_text() == "sig1"
+    assert lst.read_text().count("\n") == 30 and (tmp_path / "m.files.1.sig").read_text() == "utc-sig1"
     assert oct(lst.stat().st_mode & 0o777) == "0o600" and not (tmp_path / "m.files.2").exists()
     for i in range(40, 80):                                   # 40 new files: not a change
         (a / f"new{i}.txt").write_text("n")

@@ -838,6 +838,7 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     done; fi
     # (away or empty: since when is noted, for this destination. Back: is a file missing that the snapshot from before holds? Then
     # that one is marked to be kept for 30 days — the newest ones are all without it, and this very clean-up would remove it)
+    BM_CLOCK=0; bm_clock_steady "{BR_CACHE_DIR}/.clock-{jobhash}" || BM_CLOCK=$?
     BACK_HOLD=0; BM_RF=("${{FLAGS[@]}}"); BM_HOSTF=(--host "$HOST")
     SINCE_F="{BR_CACHE_DIR}/.hold-since-{jobhash}-$(repo_show | md5sum | cut -c1-12)"; HELD_F="${{SINCE_F/hold-since/held}}"
     [ "$SRC_EMPTY" = 1 ] && AWAY+=("${{EMPTYCHK[@]}}")
@@ -2096,8 +2097,11 @@ def _boot_time() -> float:
         return 0.0
 
 
-def trash_purge(keep: str) -> int:
-    """Clear copies of deleted jobs — and earlier compose / .env versions — past the 'keep' setting."""
+def trash_purge(keep: str, asked: bool = False) -> int:
+    """Clear copies of deleted jobs — and earlier compose / .env versions — past the 'keep' setting. Not asked (it runs by itself):
+    for their age only when the date can be trusted."""
+    if not asked and keep != "N" and not clock_steady():
+        return 0
     n, boot, btime = 0, _boot_id(), _boot_time()
     for m in trash_items():
         old = (keep == "N" and m.get("boot_id") != boot) or \
@@ -2179,7 +2183,8 @@ for x in {d}/*/; do
 done
 """
     else:
-        rule = f"[ -d {d} ] && find {d} -mindepth 1 -maxdepth 1 -type d -mtime +{int(keep) - 1} -exec rm -rf {{}} +\n"
+        rule = CLOCK_BASH + f"bm_clock_steady {shlex.quote(str(CLOCK_NOTE))} || exit 0   # (the date jumped: nothing goes for its age)\n"
+        rule += f"[ -d {d} ] && find {d} -mindepth 1 -maxdepth 1 -type d -mtime +{int(keep) - 1} -exec rm -rf {{}} +\n"
     h = shlex.quote(str(COMPOSE_HISTORY_DIR))
     rule += (f'[ -d {h} ] && find {h} -type f ! -newermt "@$(awk \'/^btime/{{print $2}}\' /proc/stat)" -delete\n'
              if keep == "N" else f"[ -d {h} ] && find {h} -type f -mtime +{int(keep) - 1} -delete\n")

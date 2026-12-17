@@ -520,7 +520,8 @@
                 if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab") and was.get("trigger") != "cron-root":
                     continue
                 if was.get("trigger") != "cron-root":
-                    ok, msg = apply_sync_job(self.state, j, dict(j))
+                    # (what it was here until now, so a two-way sync that was something else meanwhile starts afresh, which deletes nothing)
+                    ok, msg = apply_sync_job(self.state, j, {**j, **{k: was.get(k) for k in ("source", "dest", "dests", "mode")}})
                 else:
                     ok, msg = apply_sync_job(self.state, j, copy.deepcopy(was)) if sudo else (False, "sudo wasn't given")
                     if not ok and (not sudo or j["id"] not in SYNC_TORN_DOWN):     # (root's is still in place: shown as that)

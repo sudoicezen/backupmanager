@@ -846,3 +846,11 @@ def test_two_way_lists_are_on_the_disk_before_the_note_goes(tmp_path, monkeypatc
     assert s.run() == 0, s.out
     did = log.read_text()
     assert did.count(".path1.lst ") == 1 and did.count(".path2.lst-old") == 1 and _note(s, "").name in did.split(".path2.lst-old")[1], did
+
+
+def test_a_folder_only_root_may_open_is_asked_as_root(tmp_path, monkeypatch):
+    """A file root put back in a closed folder was "copied, but the disk refused it": the look at the disk was made as you."""
+    asked = []
+    monkeypatch.setitem(BM.on_disk_problem.__globals__, "_run_quiet", lambda cmd, timeout=60, **k: (asked.append(cmd), (0, ""))[1])
+    assert BM.on_disk_problem("/closed/f", True) == "" and asked[-1][:3] == ["sudo", "-n", "bash"]
+    assert BM.on_disk_problem("/mine/f") == "" and asked[-1][0] == "bash"

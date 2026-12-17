@@ -346,7 +346,7 @@ async def test_snapshot_restore_asks_for_sudo_where_you_cannot_write(bm, tmp_pat
         said, ran = [], []
 
         def quiet(cmd, timeout=60, env=None, input=None):
-            if "mkdir" in cmd or "cp" in cmd:
+            if "mkdir" in cmd or "cp" in cmd or "flush" in cmd:
                 ran.append(cmd)
                 return (0, "") if cmd[0] == "sudo" else (1, "mkdir: cannot create directory: Permission denied")
             return 1, ""
@@ -357,7 +357,7 @@ async def test_snapshot_restore_asks_for_sudo_where_you_cannot_write(bm, tmp_pat
         await pilot.pause(0.3)
         app.screen.dismiss({"where": "folder", "target": str(tmp_path / "root-only" / "x")})
         assert await _until(pilot, lambda: said)
-        assert said == [True] and [c[2] for c in ran if c[0] == "sudo"] == ["mkdir", "cp"]
+        assert said == [True] and [c[2] for c in ran if c[0] == "sudo"] == ["mkdir", "cp", "bash"]      # (and root asks the disk)
 
 
 # ----- 7 and x1: Save Settings -----

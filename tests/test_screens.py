@@ -5322,7 +5322,7 @@ def test_review9_step10_tier3():
     steps = BM.firewall_steps("firewalld", "samba", ["445/tcp"], "fd00::/64")
     assert 'family="ipv6"' in steps[0][-1]
     assert 'family="ipv4"' in BM.firewall_steps("firewalld", "samba", ["445/tcp"], "10.0.0.0/24")[0][-1]
-    assert '[ "$SIG" = test ] || echo "$SIG"' in BM.disk_health_script({})
+    assert re.search(r'\[ "\$SIG" = test \] \|\| \{[^}\n]*echo "\$SIG" >', BM.disk_health_script({}))      # (a test alert is never remembered)
     u = "rest:https://alex:pa ss word@host:8000/repo"
     assert BM._no_login(u) == "rest:https://host:8000/repo"
     assert "pa ss" not in BM._strip_logins("failed: " + u) and "pa ss" not in BM.Redactor()(u)
@@ -7166,7 +7166,9 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     assert "--ask-password=false" in sync and "RCLONE_RC_USER=bm" in sync
     assert '"Copy":false "Move":false' in sync and "features-$(printf" in sync     # (only a real "can't" turns them off)
     src = (BM.Path(__file__).resolve().parents[1] / "src" / "lib" / "17_snapshots_engines.py").read_text()
-    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 9 and "$BM_GPG_NC" in src
+    assert "ServerAliveInterval=30" in src and "$BM_GPG_NC" in src
+    borg = [ln for ln in src.splitlines() if re.search(r"(?:^\s*|\(|if |\{ )borg (?:info|list|create|prune|compact|diff) ", ln) and "list_current()" not in ln]      # (--list by hand: it answers at once)
+    assert len(borg) >= 9 and all("--lock-wait 600" in ln for ln in borg), borg
     # the outbox: a note that reached some services is tried again on the others only
     calls = []
 
@@ -9795,8 +9797,8 @@ def test_root_one_way_sync_from_a_snapshot_script():
     assert "bm_view" not in off and "VIEWRUN" not in off
     on = BM.render_sync_script({"syncs": [job]}, {**job, "snap_view": True})
     assert subprocess.run(["bash", "-n"], input=on, text=True).returncode == 0   # (from a file / stdin, as it runs)
-    # (the count, the look at an emptied source, and the ONE place every real run goes through: bm_rclone_tries)
-    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 3 and on.count("$VIEWRUN rsync") == 4
+    # (the count, the look at an emptied source, what a power cut damaged, and the ONE place every real run goes through: bm_rclone_tries)
+    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 4 and on.count("$VIEWRUN rsync") == 5
     # (review of .217: the emptied-source check reads the same snapshot as the copy — an app started again right after
     # the snapshot could write one file live and slip past it)
     assert on.count("$VIEWRUN find") == 0 and '$(@@VR@@' not in on

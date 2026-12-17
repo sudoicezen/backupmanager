@@ -10301,9 +10301,10 @@ def restore_on_disk(cmd: list[str], places: list[str]) -> list[str]:
     return [*sudo, "bash", "-c", RESTORE_FLUSH_SH, "restore", str(len(where)), *where.values(), *cmd[len(sudo):]]
 
 
-def on_disk_problem(path: str) -> str:
-    """What was just written at this place: "" once it's on the disk, else why not. May take minutes (never on the app's own thread)."""
-    rc, out = _run_quiet(["bash", "-c", FLUSH_BASH + 'bm_flush "$1" || { echo "$BM_FLUSH_WHY"; exit 1; }', "flush", path], timeout=1800)
+def on_disk_problem(path: str, root: bool = False) -> str:
+    """What was just written at this place: "" once it's on the disk, else why not. May take minutes (never on the app's own thread).
+    root: written as root - asked as root too (a folder closed to you can't be looked at: a good restore was called damaged)."""
+    rc, out = _run_quiet([*(["sudo", "-n"] if root else []), "bash", "-c", FLUSH_BASH + 'bm_flush "$1" || { echo "$BM_FLUSH_WHY"; exit 1; }', "flush", path], timeout=1800)
     return "" if rc == 0 else out.strip()[-300:] or "the disk gave no answer"
 
 
@@ -61315,7 +61316,7 @@ class BackupManagerApp(App):
                     return 1, f"{'; '.join(odd)}. Root doesn't write through a link: restore into a separate folder, and copy from there."
                 rc, out = _run_quiet(sudo + ["cp", "-a", *(["--remove-destination"] if root else []), *(["-T"] if m["type"] == "dir" else []),
                                              "--", m["src"], dest], timeout=3600)
-                unsafe = on_disk_problem(dest) if rc == 0 else ""
+                unsafe = on_disk_problem(dest, root) if rc == 0 else ""
                 return (1, f"Copied to {dest}, but {unsafe}. A power cut now would damage it: check that disk, then restore again.") if unsafe else (rc, out)
 
             def copy(root: bool = False) -> None:

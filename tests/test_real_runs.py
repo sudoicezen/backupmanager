@@ -4752,17 +4752,17 @@ def test_two_way_baseline_compares_in_any_language(tmp_path):
     side.mkdir()
     pw = subprocess.run(["rclone", "obscure", "x-y"], capture_output=True, text=True).stdout.strip()
     conf = tmp_path / "rc.conf"
-    conf.write_text(f"[vault]\ntype = crypt\nremote = {store}\npassword = {pw}\n")
+    conf.write_text(f"[vlang]\ntype = crypt\nremote = {store}\npassword = {pw}\n")
     env = {**os.environ, "RCLONE_CONFIG": str(conf), "LANG": "en_US.UTF-8"}
     env.pop("LC_ALL", None)
     for n in ("trip", "trip 1", "trip 2"):
         (side / n).write_text("N")
-    for c in (["copy", str(side), "vault:"], ["deletefile", "vault:trip 1"], ["touch", "vault:trip", "-t", "2026-11-01T10:00:00"]):
+    for c in (["copy", str(side), "vlang:"], ["deletefile", "vlang:trip 1"], ["touch", "vlang:trip", "-t", "2026-11-01T10:00:00"]):
         subprocess.run(["rclone", *c], env=env, check=True, capture_output=True)
     (side / "trip").write_text("O")
     BM.ensure_sync_marker(str(side))
-    subprocess.run(["rclone", "copyto", str(side / ".sync"), "vault:.sync"], env=env, check=True)
-    job = {"id": "vlang", "label": "v", "source": str(side), "dest": "vault:", "mode": "bisync", "trigger": "manual"}
+    subprocess.run(["rclone", "copyto", str(side / ".sync"), "vlang:.sync"], env=env, check=True)
+    job = {"id": "vlang", "label": "v", "source": str(side), "dest": "vlang:", "mode": "bisync", "trigger": "manual"}
     old = os.environ.get("RCLONE_CONFIG")
     os.environ["RCLONE_CONFIG"] = str(conf)
     try:
@@ -4770,7 +4770,7 @@ def test_two_way_baseline_compares_in_any_language(tmp_path):
     finally:
         os.environ.pop("RCLONE_CONFIG", None) if old is None else os.environ.update(RCLONE_CONFIG=old)
     r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300, env=env)
-    assert subprocess.run(["rclone", "cat", "vault:trip"], env=env, capture_output=True, text=True).stdout == "N", (r.stdout + r.stderr)[-1200:]
+    assert subprocess.run(["rclone", "cat", "vlang:trip"], env=env, capture_output=True, text=True).stdout == "N", (r.stdout + r.stderr)[-1200:]
     assert (BM.sync_hold(job) or {}).get("kind") == "join", (r.returncode, (r.stdout + r.stderr)[-1500:], "".join(
         x.read_text()[-2500:] for x in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log")))
 

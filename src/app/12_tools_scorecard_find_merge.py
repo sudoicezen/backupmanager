@@ -557,7 +557,7 @@
                     return 1, f"{'; '.join(odd)}. Root doesn't write through a link: restore into a separate folder, and copy from there."
                 rc, out = _run_quiet(sudo + ["cp", "-a", *(["--remove-destination"] if root else []), *(["-T"] if m["type"] == "dir" else []),
                                              "--", m["src"], dest], timeout=3600)
-                unsafe = on_disk_problem(dest) if rc == 0 else ""
+                unsafe = on_disk_problem(dest, root) if rc == 0 else ""
                 return (1, f"Copied to {dest}, but {unsafe}. A power cut now would damage it: check that disk, then restore again.") if unsafe else (rc, out)
 
             def copy(root: bool = False) -> None:

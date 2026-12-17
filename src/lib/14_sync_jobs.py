@@ -3457,6 +3457,12 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
         run_systemctl_user("daemon-reload")
         run_systemctl_user("reset-failed", unit)
         notes.append(f"removed {unit}")
+    if job.get("trigger") == "cron-root":     # (a timer of yours left by an undo or a restore from before: both would run it)
+        notes += remove_sync_timer({**job, "trigger": "cron-user"})
+    elif keep_trigger != "cron-root" and (left := sync_timer_paths({**job, "trigger": "cron-root"})[1]).exists():
+        # (the other way round, root's: only said — what's known here is that this job isn't root's)
+        notes.append(f"⚠️ root still has a timer for this sync from an earlier setting ({left.name}), so root runs it too. Take it "
+                     f"away: sudo systemctl disable --now {left.name} && sudo rm {left} {left.with_suffix('.service')}")
     if keep_trigger != "cron-user" and shutil.which("crontab") and cron_entry_present(job["id"]):
         ok, msg = crontab_set_entry(job["id"], None)
         notes.append("removed user cron entry" if ok else f"couldn't edit your crontab: {msg}")
@@ -3818,6 +3824,18 @@ WantedBy=default.target
     if old and old.get("trigger") == "cron-root" and trigger != "cron-root":   # (no longer run by root)
         drop_root_sync_copies(state)
     return True, f"{script.name} — " + "; ".join(notes)
+
+
+def put_back_sync_job(state: dict, job: dict, before: dict) -> str:
+    """A change of this sync didn't go through: its settings from before again, and what they run. "" or a ⚠️ line.
+    What the change had already put in place is told to apply_sync_job as the setup to take down: it only looks at the
+    trigger it's given, so left out, the new one (root's too) went on running next to the old one, on no page."""
+    tried = json.loads(json.dumps(job))
+    installed = tried if job["id"] in SYNC_TORN_DOWN else before     # (refused before anything was taken down: the old one is still there)
+    job.clear()
+    job.update(json.loads(json.dumps(before)))
+    ok, msg = apply_sync_job(state, job, json.loads(json.dumps(installed)))
+    return "" if ok else f"⚠️ Its script and schedule from before couldn't be written again: {msg}\nOpen it and press Save."
 
 
 def remove_sync_job(job: dict) -> list[str]:

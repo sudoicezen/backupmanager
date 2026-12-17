@@ -1298,19 +1298,15 @@
                             if ok:
                                 taken, gone = take_down_sync_job(self.state, o)
                                 if not taken:   # (root still runs it: the merge is undone — two jobs on the same
-                                    keep.clear()   # place would sync it twice)
-                                    keep.update(old)
-                                    apply_sync_job(self.state, keep)
+                                    bad = put_back_sync_job(self.state, keep, old)   # place would sync it twice)
                                     ok, msg = False, ("root's schedule for it couldn't be taken down, so nothing was "
-                                                      "merged: " + "; ".join(gone))
+                                                      "merged: " + "; ".join(gone) + (f"\n{bad}" if bad else ""))
                                 else:
                                     okh, mh = install_pre_hook("sync", keep)
                                     if not okh:
                                         msg = f"its steps weren't written: {mh}"
-                            else:
-                                keep.clear()
-                                keep.update(old)
-                                apply_sync_job(self.state, keep)
+                            elif bad := put_back_sync_job(self.state, keep, old):
+                                msg += f"\n{bad}"
                             res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
                                        + ("" if ok and "steps weren't" not in msg else f": {msg}"))
                             continue
@@ -1369,18 +1365,14 @@
                 merge_syncs(keep, other, when)
                 ok, msg = apply_sync_job(self.state, keep, old)
                 if not ok:
-                    keep.clear()
-                    keep.update(old)
-                    apply_sync_job(self.state, keep)
-                    self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged sync: {msg}")
+                    bad = put_back_sync_job(self.state, keep, old)
+                    self._result("🔀 Merge", False, f"Not merged — couldn't write the merged sync: {msg}" + (f"\n\n{bad}" if bad else ""))
                     return
                 taken, gone = take_down_sync_job(self.state, other)
                 if not taken:   # (root still runs the old one: undone — both would sync the place)
-                    keep.clear()
-                    keep.update(old)
-                    apply_sync_job(self.state, keep)
-                    self._result("🔀 Merge", False, f"Nothing changed — root's schedule for '{sync_name(other)}' "
-                                 "couldn't be taken down:\n" + "\n".join(gone))
+                    bad = put_back_sync_job(self.state, keep, old)
+                    self._result("🔀 Merge", False, f"Not merged — root's schedule for '{sync_name(other)}' "
+                                 "couldn't be taken down:\n" + "\n".join(gone) + (f"\n\n{bad}" if bad else ""))
                     return
                 okh, mh = install_pre_hook("sync", keep)
                 save_state(self.state)

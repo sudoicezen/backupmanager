@@ -1103,7 +1103,7 @@ class BackupManagerApp(App):
             self.call_from_thread(self._emptied_say, rows)
 
     def _emptied_say(self, rows: list[dict]) -> None:
-        again = [r for r in rows if not r["secret"]]
+        again = sorted((r for r in rows if not r["secret"]), key=lambda r: not r["main"])      # (what stops a whole job first)
         text = "\n".join(f"  • {r['title']}: {emptied_text(r)}" for r in (again + [r for r in rows if r["secret"]])[:12]) + (
             f"\n  … and {len(rows) - 12} more (🩺 Setup Doctor lists them all)" if len(rows) > 12 else "")
         pw = "\n\nA password can't be made again here: put it back in its file (it's on your recovery sheet / in your password manager)." \

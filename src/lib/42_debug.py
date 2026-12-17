@@ -1328,8 +1328,7 @@ def doctor_checks(state: dict) -> list[dict]:
             if not x["exists"]:
                 add("❌", kind, job, f"{os.path.basename(x['path'])} is missing", "Rewrite the job's files", "regen")
                 continue
-            if file_is_blank(x["path"]) or (x["root"] and x["secret"] and _run_quiet(["sudo", "-n", "sh", "-c", '[ -e "$1" ] && [ ! -s "$1" ] && echo EMPTY',
-                                                                                        "sh", x["path"]], timeout=10)[1].strip() == "EMPTY"):
+            if file_is_blank(x["path"]) or (x["root"] and not os.access(x["path"], os.R_OK) and root_file_is_blank(x["path"])):
                 bad = next((r_ for r_ in emptied if r_["path"] == os.path.realpath(x["path"]) or r_["path"] == x["path"]), None) or \
                     {"path": x["path"], "secret": x["secret"], "gone": False, "main": x["main"]}
                 said.add(bad["path"])

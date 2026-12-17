@@ -3538,14 +3538,15 @@ ROOT_CRON_FLUSH_SH = ('for f in /var/spool/cron/crontabs/root /var/spool/cron/ro
 
 
 def crontab_to_disk(root: bool = False) -> None:
-    """The crontab that was just written. Yours can't be opened by you, only the `crontab` program can: its whole disk is flushed
-    then, and not waited for beyond half a minute (a big copy may be under way)."""
+    """The crontab that was just written. Yours can't be opened by you, only the `crontab` program can (it flushes what's in
+    it): for its name the whole disk is flushed, and not waited for beyond 6 seconds — a backup being written can take minutes, the window
+    stands still meanwhile, and a name goes to the disk by itself after about 5."""
     if root:
         _run_quiet(["sudo", "-n", "sh", "-c", ROOT_CRON_FLUSH_SH], timeout=60)
         return
     spool = next((d for d in ("/var/spool/cron", "/var/spool", "/var") if os.access(d, os.R_OK)), "/")
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.Popen(["sync", "-f", spool], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait(timeout=30)
+        subprocess.Popen(["sync", "-f", spool], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait(timeout=6)
 
 
 def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tuple[bool, str]:

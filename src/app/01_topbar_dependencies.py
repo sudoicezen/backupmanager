@@ -413,6 +413,7 @@
                     press_enter("Press Enter to return to Backup Manager...")
                     self.refresh_all()
                     return
+                fsync_folder(priv_path, pub_path, pub_path.parent)      # (before any host knows it: empty after a power cut, it opens none of them)
             else:
                 print(f">>> Using existing public key {pub_path}\n")
             if many:

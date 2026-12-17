@@ -872,9 +872,7 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
     try:
         if not os.access(target.parent, os.W_OK) or not os.access(target, os.W_OK):
             fallback = HOME / "Downloads" / f"backupmanager-{got}.py"
-            fallback.parent.mkdir(parents=True, exist_ok=True)
-            fallback.write_bytes(data)
-            fallback.chmod(0o755)
+            put_file(fallback, data, 0o755)
             return False, (f"{target} isn't writable by you, so the new version was saved to {fallback} — "
                            f"copy it over the old one (e.g. with sudo)."), ""
         shutil.copy2(target, backup)

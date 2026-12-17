@@ -283,6 +283,13 @@ def file_is_blank(path) -> bool:
         return False
 
 
+def root_file_is_blank(path) -> bool:
+    """The same for one that only root may read (a plan's password; its script, when the cut left its length and only zeros). False when sudo
+    can't look now."""
+    return _run_quiet(["sudo", "-n", "sh", "-c", '[ -f "$1" ] && head -c 4096 -- "$1" >/dev/null && '
+                       '[ "$(head -c 4096 -- "$1" | tr -d "\\000\\r\\n\\t " | wc -c)" -eq 0 ] && echo EMPTY', "sh", str(path)], timeout=10)[1].strip() == "EMPTY"
+
+
 def job_on_schedule(kind: str, job: dict) -> bool:
     """Is it meant to run on its own now?"""
     if kind == "sync":
@@ -655,7 +662,8 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
                     # (copied, not moved: cut off before the settings were saved, they named a file that was gone — and
                     # saving the job again then made up a NEW password)
                     copies[pf] = (p, np)
-                    shutil.copy2(p, np)
+                    # (on the disk before the old one goes, below: after a power cut the new one was empty and the password nowhere)
+                    put_file(np, p.read_bytes(), p.stat().st_mode & 0o777)
                     notes.append(f"password file → {np}")
     except OSError:
         for _p, np in copies.values():

@@ -91,6 +91,8 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable backupmanager-rest-server >/dev/null
+# (on the disk: after a power cut an empty unit never starts, and an empty login file lets nobody in)
+sync -f /etc/systemd/system /usr/local/bin "$DATA" || sync
 systemctl restart backupmanager-rest-server
 sleep 1
 systemctl is-active --quiet backupmanager-rest-server && echo "✅ rest-server runs on port $PORT (data in $DATA)" || \\

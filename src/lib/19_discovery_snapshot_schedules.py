@@ -521,7 +521,7 @@ def selinux_relabel(path: Path | str, sudo: bool = True) -> None:
 # a temporary one of yours: anything running as you could change it in between), flushed, then moved over the old one. (`install` took the old
 # one away first and flushed nothing: after a power cut all of root's scripts and units were empty.) The same already there: only flushed.
 # $1 = the mode, $2 = the file, $3 = the mode of a folder that has to be made (755). Not run by root (a test): whose it is stays.
-ROOT_INSTALL_SH = r"""umask 077; D=$(dirname -- "$2"); fl() { sync -- "$@" 2>/dev/null || sync; }
+ROOT_INSTALL_SH = r"""umask 077; D=$(dirname -- "$2"); fl() { sync -- "$@" 2>/dev/null || sync; }   # (a folder that can't be flushed by itself: everything)
 [ -d "$D" ] || { install -d -m "${3:-755}" -- "$D" && fl "$(dirname -- "$D")"; } || exit 1
 T=$(mktemp -- "$2.new-XXXXXX") || exit 1
 trap 'rm -f -- "$T"' EXIT; trap 'exit 1' HUP INT TERM
@@ -529,7 +529,8 @@ cat > "$T" && chmod "$1" -- "$T" && { [ "$(id -u)" != 0 ] || chown 0:0 -- "$T"; 
 if [ -f "$2" ] && [ ! -L "$2" ] && [ "$(stat -c %a:%u:%g -- "$2")" = "$(stat -c %a:%u:%g -- "$T")" ] && cmp -s -- "$T" "$2"; then
     fl "$2" "$D"; exit 0
 fi
-fl "$T"; mv -fT -- "$T" "$2" || exit 1
+sync -- "$T" || exit 1      # (a disk that can't take it: the old one stays)
+mv -fT -- "$T" "$2" || exit 1
 fl "$D"
 """
 

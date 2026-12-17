@@ -417,7 +417,7 @@ def put_file(path, data: str | bytes, mode: int | None = 0o600, link: bool = Tru
             if Path(path).read_bytes() == raw:
                 fsync_folder(path, folder)
                 return
-    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path)[:80] + ".tmp-", dir=folder)      # (0600)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path)[:50] + ".tmp-", dir=folder)      # (0600)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(raw)

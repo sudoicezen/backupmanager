@@ -606,10 +606,7 @@
                     continue
                 if not f.exists():
                     written.append(f)
-                fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(data)
-                os.chmod(f, 0o600)
+                put_file(f, data)
                 r["password_file" if f.suffix == ".pass" else "env_file"] = str(f)
         # 3. the old snapshots: the app's tag, so retention thins them with the new ones (one history)
         for r in [draft] + draft["extra_repos"]:

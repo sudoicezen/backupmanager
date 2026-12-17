@@ -428,15 +428,15 @@ async def test_rename_on_a_full_disk_changes_nothing(bm, tmp_path, monkeypatch, 
         said = []
         monkeypatch.setattr(app, "_result", lambda title, ok, x: said.append((ok, x)))
         monkeypatch.setattr(app, "refresh_all", lambda: None)
-        real, done = bm.shutil.copy2, []
+        real, done = bm.put_file, []
 
-        def copy2(a, b, **k):
-            if done:
-                Path(b).write_text("")
-                raise OSError(errno.ENOSPC, "No space left on device")
-            done.append(1)
-            return real(a, b, **k)
-        monkeypatch.setattr(bm.shutil, "copy2", copy2)
+        def put(path, *a, **k):      # (the first password fits, the second doesn't)
+            if "r8new" in str(path):
+                if done:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                done.append(1)
+            return real(path, *a, **k)
+        monkeypatch.setattr(bm, "put_file", put)
         for full in (True, False):
             app._rename_job(kind, job)
             await pilot.pause(0.3)
@@ -446,7 +446,7 @@ async def test_rename_on_a_full_disk_changes_nothing(bm, tmp_path, monkeypatch, 
                 assert said[-1][0] is False and "Not renamed" in said[-1][1]
                 assert bm.json.dumps(job) == before and script.read_text() == text and app.state["pw_unsaved"] == ["r8old"]
                 assert not list(bm.RESTIC_SECRETS_DIR.glob("*r8new*"))
-                monkeypatch.setattr(bm.shutil, "copy2", real)
+                monkeypatch.setattr(bm, "put_file", real)
         new = [Path(job["password_file"]), Path(job["extra_repos"][0]["password_file"])]
         assert job["name"] == "r8new" and job["tag"] == "r8old" and not script.exists()
         assert [p.name for p in new] == [p.name.replace("r8old", "r8new") for p in pws] and not any(p.exists() for p in pws)

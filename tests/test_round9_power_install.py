@@ -125,7 +125,7 @@ def test_root_install_flushes_before_it_moves(tmp_path):
     assert os.listdir(dest.parent) == ["a.service"]
 
 
-@pytest.mark.parametrize("broken", ["cat", "chmod", "mv"])
+@pytest.mark.parametrize("broken", ["cat", "chmod", "mv", "sync"])
 def test_root_install_that_fails_leaves_the_old_file(tmp_path, broken):
     tools, dest = tmp_path / "bin", tmp_path / "d" / "p.pass"
     tools.mkdir()
@@ -217,6 +217,81 @@ def test_saving_flushes_each_file_once(world, monkeypatch):
     assert {p: p.stat().st_ino for p in made(w)} == was
 
 
+def test_a_password_is_on_the_disk_before_the_old_file_goes(world, monkeypatch):
+    """Renaming a job, removing one, converting a plan: each made a copy of the password, unflushed, and took the first one away."""
+    w = world
+    for k, v in {"CONFIG_DIR": w.top, "TRASH_DIR": w.top / "trash", "RESTIC_LOGS_DIR": w.top / "logs"}.items():
+        monkeypatch.setattr(BM, k, v)
+    monkeypatch.setattr(BM, "save_state", lambda s: None)
+    for e in ("restic", "borg"):
+        pw = w.sec / (("" if e == "restic" else "borg-") + "old.pass")
+        pw.write_text("the only one\n")
+        pw.chmod(0o600)
+        job = w.job("old", password_file=str(pw), **({} if e == "restic" else {"engine": e}))
+        with monkeypatch.context() as m:
+            c = Cut(m)
+            assert "Couldn't" not in BM.trash_save(e, job, [pw])
+            BM.rename_backup_job({"restic_jobs": [job]} if e == "restic" else {"backup_jobs": [job]}, e, job, "new")
+        new = Path(job["password_file"])
+        assert new.name.endswith("new.pass") and new.read_text() == "the only one\n" and new.stat().st_mode & 0o777 == 0o600 and not pw.exists()
+        assert not c.lost([new, *(p for p in (w.top / "trash").rglob("*") if p.is_file())])
+        new.unlink()
+        shutil.rmtree(w.top / "trash")
+
+
+def test_a_converted_plans_password_is_flushed(world, monkeypatch):
+    w = world
+    monkeypatch.setattr(BM, "br_convert_secret_bytes", lambda d: (b"pw\n", b"A=b\n"))
+    monkeypatch.setattr(BM, "restic_repo_not_yours", lambda r: "stop here")
+    me = type("Me", (), {"state": {}})()
+    plan = {"name": "plan", "plan_id": "plan", "paths": ["/x"], "uri": "/repo", "repo": "/repo", "schedule": "daily"}
+    draft = {"name": "n", "repo": "/repo", "extra_repos": []}
+    with monkeypatch.context() as m:
+        c = Cut(m)
+        assert "stop here" in BM.BackupManagerApp._br_convert_steps(me, plan, draft, {"notes": [], "written": [], "was_on": False})
+    got = sorted(w.sec.iterdir())
+    assert [p.name for p in got] == ["n--0.env", "n--0.pass"] and not c.lost(got) and all(p.stat().st_mode & 0o777 == 0o600 for p in got)
+
+
+async def test_a_new_ssh_key_is_flushed(bm, tmp_path, monkeypatch):
+    monkeypatch.setattr(bm, "SSH_DIR", tmp_path / "ssh")
+    monkeypatch.setattr(bm, "press_enter", lambda *a: None)
+
+    def keygen(cmd, **_k):
+        f = Path(cmd[cmd.index("-f") + 1])
+        f.write_text("key")
+        Path(f"{f}.pub").write_text("pub")
+        return subprocess.CompletedProcess(cmd, 0)
+    app, asked, seen = bm.BackupManagerApp(), [], set()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+        monkeypatch.setattr(app, "push_screen", lambda form, go=None: asked.append(go))
+        monkeypatch.setattr(app, "refresh_ssh_page", lambda: None)
+        app._ssh_generate_key()
+        with monkeypatch.context() as m:
+            m.setattr(bm, "fsync_folder", lambda *p: seen.update(map(str, p)))
+            m.setattr(bm.subprocess, "run", keygen)
+            asked[-1]({"name": "k", "type": "ed25519", "comment": ""})
+    assert (tmp_path / "ssh" / "k").read_text() == "key" and seen >= {str(tmp_path / "ssh" / n) for n in (".", "k", "k.pub")}
+
+
+def test_saving_a_cron_line_never_waits_for_a_whole_backup(monkeypatch):
+    """`sync -f` waits for everything on the disk: half a minute of a window that stands still."""
+    waited = []
+
+    class Busy:
+        def __init__(self, *a, **k):
+            pass
+
+        def wait(self, timeout=None):
+            waited.append(timeout)
+            raise subprocess.TimeoutExpired("sync", timeout)
+    monkeypatch.setattr(BM.subprocess, "Popen", Busy)
+    BM.crontab_to_disk()
+    assert waited and waited[0] <= 10
+
+
 # ----- (b) the ones an older version left empty -----
 def empty(*files):
     for f in files:
@@ -282,6 +357,33 @@ def test_an_empty_file_is_never_fine(saved, monkeypatch):
     assert all(v[0]["action"] == ("rewrite-all" if k.startswith((BM.OUTBOX_UNIT, BM.DISK_HEALTH_UNIT)) else "regen") for k, v in got.items())
     assert not [r for r in said if r["action"].startswith("enable:") and any(about(f, r) for f in hit)]
     assert {r["path"] for r in BM.emptied_files(w.st)} == set(map(str, hit))
+
+
+def test_roots_own_file_full_of_zeros(saved, monkeypatch):
+    """One only root may read, with its length left and nothing but zeros in it: sudo looks. Not knowing never means empty."""
+    w = saved
+
+    def sudo(cmd, input=None, **_k):
+        if cmd[:2] != ["sudo", "-n"]:
+            return 0, "enabled"
+        f = Path(cmd[-1])
+        if cmd[2] == "sh" and f.exists():
+            f.chmod(0o600)
+            r = subprocess.run(cmd[2:], capture_output=True, text=True)
+            f.chmod(0)
+            return r.returncode, r.stdout + r.stderr
+        return 1, ""
+    monkeypatch.setattr(BM, "_run_quiet", sudo)
+    f = w.lib / "backupmanager-backrest-plan.sh"
+    for data, blank in ((b"", True), (b"\0" * 9000, True), (b"\r\n\t ", True), (b"#!/bin/bash\n", False), (b"0", False), (b"\\000", False)):
+        f.chmod(0o600)
+        f.write_bytes(data)
+        f.chmod(0)
+        assert BM.root_file_is_blank(f) is blank, data
+        assert bool([r for r in BM.doctor_checks(w.st) if about(f, r) and "empty" in r["problem"] and r["action"] == "regen"]) is blank
+    assert not BM.root_file_is_blank(w.lib / "none.sh") and not BM.root_file_is_blank(w.lib)
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (1, "sudo: a password is required"))
+    assert not BM.root_file_is_blank(f)
 
 
 def test_masked_by_a_person_is_another_thing(saved, monkeypatch):

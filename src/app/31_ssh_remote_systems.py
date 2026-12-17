@@ -813,6 +813,7 @@
                 print("A passphrase means a stolen copy of the key is useless. Leave it empty only for a key that\n"
                       "rclone or scheduled backups must use on their own (then keep it for backups only).\n")
                 res = subprocess.run(cmd)
+                fsync_folder(priv, f"{priv}.pub", SSH_DIR)
                 press_enter()
             self.refresh_ssh_page()
             self.set_status(f"✅ Created {priv}" if res.returncode == 0 else "❌ ssh-keygen did not complete.")

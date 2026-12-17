@@ -1484,6 +1484,8 @@ def trash_save(kind: str, entry: dict, files: list, units: list[tuple[str, str]]
         fd = os.open(d / "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as fh:
             json.dump(manifest, fh, indent=2, default=str)
+        # (on the disk before the job's own files go: they hold the only copy of its repository's password)
+        fsync_folder(*(d / "files").iterdir(), d / "manifest.json", d / "files", d, TRASH_DIR)
         return "💾 A copy was kept — ↩ Bring Back a Removed Job brings it back." + (
             f" (Couldn't copy {len(missed)} root-only file(s).)" if missed else "")
     except OSError as e:

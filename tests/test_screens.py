@@ -4983,14 +4983,24 @@ def test_review9_step2(monkeypatch, tmp_path):
                                  {"name": "b", "repo": "/repos/x/", "password_file": str(p2)},
                                  {"name": "c", "repo": "/repos/other", "password_file": str(tmp_path / "c.pass")}],
                  "backup_jobs": [], "backrest_jobs": [], "syncs": []}
-    notes = app._also_new_password("restic", "/repos/x", "NEW", {str(p1)})
-    assert p2.read_text() == "NEW\n" and p1.read_text() == "old\n" and len(notes) == 1
+    monkeypatch.setattr(BM, "RESTIC_SECRETS_DIR", tmp_path / "own")
+    monkeypatch.setattr(BM, "save_state", lambda st: None)
+    monkeypatch.setattr(BM, "generate_restic_backup_files", lambda job, st: (True, ""))
+
+    def stored(new):
+        res = {"kind": "restic", "pl": {"repo": "/repos/x", "pass_file": str(p1)}, "name": "a", "done": set(), "left": set(), "copies": {},
+               "updated": [], "failed": [], "log": [], "scripts": [], "old_key": "", "kept": ""}
+        BM.store_repo_password(app.state, res, new)
+        return res
+    stored("NEW")
+    assert p2.read_text() == p1.read_text() == "NEW" and len(list(tmp_path.glob("*.pass.old-*"))) == 2
     assert not (tmp_path / "c.pass").exists()
     # a password file that also opens ANOTHER repository is left alone (it would lock that one out)
     p2.write_text("old\n")
     app.state["restic_jobs"][2]["password_file"] = str(p2)
-    notes = app._also_new_password("restic", "/repos/x", "NEW", {str(p1)})
-    assert p2.read_text() == "old\n" and "not changed" in notes[0]
+    stored("NEWER")
+    assert p2.read_text() == "old\n" and p1.read_text() == "NEWER" == open(app.state["restic_jobs"][1]["password_file"]).read()
+    assert app.state["restic_jobs"][2]["password_file"] == str(p2)
     # pruning works in a folder with a space in its name
     sp = tmp_path / "d x"
     sp.mkdir()

@@ -388,12 +388,11 @@
         was = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
         keep = was and not res.get("custom_pass_file") and not res.get("raw_pass") and was.get("password_file") and \
             repo_key(was.get("repo", "")) == repo_key(res["repo"])
-        pass_path = Path(os.path.expanduser(was["password_file"])) if keep else ensure_restic_password_file(
-            free_secret_slug(self.state, res["name"], "restic", res["name"]),
-            custom_pass_file=res.get("custom_pass_file", ""),
-            raw_password=res.get("raw_pass", ""),
-            generate_if_missing=not res.get("import_existing"),
-        )
+        pass_path = os.path.expanduser(was["password_file"]) if keep else self._job_password_file(
+            "restic", res["name"], res["repo"], free_secret_slug(self.state, res["name"], "restic", res["name"]),
+            res.get("custom_pass_file", ""), res.get("raw_pass", ""), not res.get("import_existing"))
+        if not pass_path:
+            return
         job_entry = {
             "name": res["name"],
             "source": sources[0],

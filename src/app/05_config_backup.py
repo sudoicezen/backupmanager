@@ -1334,6 +1334,22 @@
     def _open_restic_destinations(self, job: dict) -> None:
         self._open_destinations("restic", job)
 
+    def _job_password_file(self, kind: str, name: str, repo: str, slug: str, custom: str, typed: str, make: bool) -> str:
+        """The file with a job's password, written when one was typed or is to be made. name: the job whose main place this is ("" for
+        a new destination). "" when it couldn't be written (said): the file that was there is untouched."""
+        try:
+            slug, custom, left = own_password_file(self.state, kind, name, repo, slug, custom, typed)
+            path = ensure_restic_password_file(slug, custom_pass_file=custom, raw_password=typed, generate_if_missing=make)
+            if left:
+                if kind == "tar":      # (its next run takes the new password for its check file: changed on purpose)
+                    path.with_name(path.name + ".changed").write_text(f"{left}\n")
+                self.notify(f"{left} also opens another backup, so it stays as it is. The password you typed is in a file of its own: {path}",
+                            title="🔑 Password file", timeout=15)
+            return str(path)
+        except OSError as e:
+            self._result("🔑 Password file", False, f"The password couldn't be stored, so nothing was saved: {e.strerror or e}")
+            return ""
+
     def _regenerate_job(self, kind: str, job: dict) -> tuple[bool, str]:
         if kind == "restic":
             return generate_restic_backup_files(job, self.state)
@@ -1513,6 +1529,8 @@
             if kind == "borg" and (is_rclone_remote(repo) or repo.startswith("rclone:")):
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")
+            if has_pass and not (kind == "borg" and v.get("import")):      # (an existing Borg one may really end with a space: its file keeps it)
+                return typed_password_problem(v.get("rawpass") or "", bool(v.get("import")))
             return None
 
         def handle(v: dict | None) -> None:
@@ -1537,9 +1555,9 @@
                 imported = False if force_new else (mark_import or bool(v.get("import")))
                 pass_path = ""
                 if has_pass:
-                    pass_path = str(ensure_restic_password_file(
-                        secret_name, custom_pass_file=v.get("passfile", ""), raw_password=v.get("rawpass", ""),
-                        generate_if_missing=not imported))
+                    pass_path = self._job_password_file(kind, "", repo, secret_name, v.get("passfile", ""), v.get("rawpass", ""), not imported)
+                    if not pass_path:
+                        return
                 job.setdefault("extra_repos", []).append(
                     {"repo": repo, "password_file": pass_path, "import_existing": imported})
                 no_folder = kopia_make_local_folders(job, {repo})   # (made now, while you're here — never by a rewrite)

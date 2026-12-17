@@ -318,7 +318,7 @@
                 ctx = self._restic_ctx_for_br(d)
                 # the real address (with its login) and the keys go to restic through its environment, not argv
                 places.append({"label": _no_login(d["uri"]), "repo": d["uri"], "pass_file": ctx["pass_file"],
-                               "sudo": True, "env": ctx["env"], "br_job": d})
+                               "sudo": True, "env": ctx["env"], "flags": ctx["flags"], "br_job": d})
             self._restic_key_dialog(f"migrated plan '{job['plan_id']}'", places)
         elif bid == "btn-br-edit":
             self._br_edit(job)

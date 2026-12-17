@@ -1422,8 +1422,8 @@ def doctor_checks(state: dict) -> list[dict]:
         with contextlib.suppress(OSError):
             if time.time() - f.stat().st_mtime > 1800:
                 add("❌", "password", {"name": f.name}, f"a password change didn't finish ({time.strftime('%Y-%m-%d %H:%M', time.localtime(f.stat().st_mtime))}): "
-                    f"the NEW password is only in {f}", "If that job's backups say \"wrong password\", put this password in its password "
-                    "file (⚙️ Edit). If they work, delete this file", "")
+                    f"the NEW password is only in {f}", "If that job's backups say \"wrong password\", type this password in its "
+                    "⚙️ Edit window (a file other backups need too is left alone). If they work, delete this file", "")
     for j in state.get("backrest_jobs", []):
         if j.get("converting") and not j.get("converted_to"):
             add("❌", "backrest", j, "its conversion to a normal job was cut off half-way: the plan is switched off, so nothing backs "

@@ -290,14 +290,96 @@ bm_keep_setup() {   # sets KEEPM (rclone's --backup-dir), KDM (this run's folder
         log_msg "Note: files it deletes or replaces in $DEST aren't kept - it has no place for them"
     fi
 }
-bm_keep_after() {   # bm_keep_after copy|sync [extra flags]: kept folders past their days go (failed run or not); a
+# ONE question for every kind of run (mirror, copy, two-way, bringing back; rclone and rsync): are both sides still there,
+# by their .sync markers? A mount that drops out while a run goes on leaves its empty folder behind: tried again, a mirror
+# took that for "everything was deleted" and emptied the other side, and what was written into the bare folder counted as
+# synced. Asked before every further try, and before a run counts as good, ends a bring-back or saves its lists.
+bm_both_there() {   # bm_both_there [once] — false: SIDE_GONE is the side, SIDE_N its number, SIDE_RC check_marker's answer
+    # (4 = it couldn't be asked: not the same as gone), SIDE_WHY in words
+    local S N=0 RC W
+    SIDE_GONE="" SIDE_RC=0 SIDE_N=0 SIDE_WHY=""
+    for S in "$SOURCE" "$DEST"; do
+        N=$((N + 1))
+        for W in 5 20 ""; do     # (a server that doesn't answer for a moment is asked again)
+            RCLONE_LOW_LEVEL_RETRIES=2 RCLONE_CONTIMEOUT=20s check_marker "$S"; RC=$?
+            [[ $RC -eq 4 && -n "$W" && "${1:-}" != once ]] || break
+            sleep "${BM_LOOK_WAIT:-$W}"
+        done
+        (( RC == 0 )) && continue
+        SIDE_GONE="$S" SIDE_N=$N SIDE_RC=$RC SIDE_WHY="$MARKER_INFO"
+        (( RC == 4 )) || return 1
+    done
+    [[ -z "$SIDE_GONE" ]]
+}
+bm_run_end() {   # after every run, whatever it ended with: false when a side went away meanwhile — the run is an error then
+    # (EXIT_CODE), never ok and never "waiting for you", and a two-way pair starts from a fresh baseline (deletes nothing)
+    local SAY
+    if (( EXIT_CODE == 108 )) && [[ -n "$SIDE_GONE" ]]; then :      # (found before a try: it may be back by now)
+    elif (( EXIT_CODE == 0 )); then bm_both_there && return 0
+    else
+        bm_both_there once && return 0
+        (( SIDE_RC == 4 )) && return 1     # (it failed, or it's held: what it said already stays)
+    fi
+    if (( SIDE_RC == 4 )); then
+        SAY="ERROR: Path $SIDE_N ($SIDE_GONE) couldn't be looked at after the run ($SIDE_WHY) - it may not be complete. The next run tries again."
+    else
+        SAY="ERROR: Path $SIDE_N ($SIDE_GONE) went away while it ran: $SIDE_WHY"
+        if [[ "$BM_WROTE" == 1 && "$SIDE_GONE" == /* && ( $SIDE_N == 2 || "$SYNC_MODE" == bisync ) ]]; then
+            SAY+=" Files may have been written into that folder on this computer's own disk (you don't see them while the drive is there)."
+        fi
+        # (a two-way run's saved lists may name files only the bare folder got: the next run would see them "deleted" and
+        # delete them on the other side too. A run that failed with nothing written there: its lists are still right)
+        if [[ "$SYNC_MODE" == bisync && "$BM_RAN" == 1 ]] && { (( EXIT_CODE == 0 || SIDE_RC == 3 )) || [[ "$SIDE_GONE" != /* || \
+                -n "$(find "$SIDE_GONE" -mindepth 1 ! -type d -print -quit 2>/dev/null)" ]]; }; then
+            rm -f -- "$BISYNC_MARKER"
+            SAY+=" Once it's back, both sides are compared afresh: nothing is deleted then, files you deleted since the last good run come back, and you're asked when a file differs on the two sides."
+        fi
+        rm -f -- "$HOLD" "${STATUS_FILE%.last}.emptied"     # (no question for you: what it counted was an empty folder)
+    fi
+    QUIET_ALERT=0
+    (( EXIT_CODE == 0 || EXIT_CODE == 7 )) && EXIT_CODE=108
+    log_msg "$SAY"
+    echo "$SAY" >> "$RUN_LOG"
+    return 1
+}
+bm_del_cap() {   # bm_del_cap LIMIT COUNT → how many deletions the real run may do: what was counted just before, and a little more
+    # (a folder in use goes on meanwhile), never over LIMIT ("" = none set). A source that goes away in between can't cost more
+    local C=$(( $2 + $2 / 10 + 20 ))
+    [[ -n "$1" ]] && (( $1 < C )) && C=$1
+    echo "$C"
+}
+bm_cap_said() {   # bm_cap_said COUNT: a mirror was stopped by the number of deletions it may do
+    if (( MAX_DELETE > 0 && $1 + $1 / 10 + 20 >= MAX_DELETE )); then
+        log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
+        echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
+    else
+        log_msg "STOPPED: more files were about to be deleted in $DEST than this run had counted just before ($1) - nothing more was deleted. Files went on vanishing from $SOURCE while it ran; the next run counts again."
+        echo "ERROR: more files to delete in $DEST than counted just before ($1) - the mirror stopped; the next run counts again" >> "$RUN_LOG"
+    fi
+}
+bm_rclone_tries() {   # bm_rclone_tries copy|sync FROM TO DELETIONS [flags]: the run, three tries in all ("" = deletions not limited).
+    # (the tries are ours, never rclone's own --retries: it lists a drive that just dropped out again, finds an empty
+    # folder, and deletes everything on the other side)
+    local MODE="$1" A="$2" B="$3" LIM="$4" T=1 N X=(); shift 4; BM_WROTE=1
+    while :; do
+        [[ -n "$LIM" ]] && X=(--max-delete "$LIM")
+        N=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 ))
+        @@VR@@rclone "$MODE" "$A" "$B" "${OPTS[@]}" --retries=1 "${X[@]}" "$@" --log-file="$RUN_LOG"
+        EXIT_CODE=$?
+        # (1, 3, 4, 5: worth another try; a wrong flag, a limit reached or a run that was stopped isn't)
+        [[ $EXIT_CODE =~ ^(1|3|4|5)$ ]] && (( T < 3 )) && bm_both_there || return 0
+        T=$((T + 1))
+        # (one limit for all tries together)
+        [[ -n "$LIM" ]] && LIM=$(( LIM - $(tail -n +"$N" "$RUN_LOG" | grep -cE 'INFO +: .*: (Deleted|Moved into backup dir)') )) && (( LIM < 0 )) && LIM=0
+        log_msg "Not everything went through (rclone: code $EXIT_CODE) - both sides are still there: try $T of 3"
+    done
+}
+bm_keep_after() {   # bm_keep_after copy|sync DELETIONS: kept folders past their days go (failed run or not); a
     # storage that can't take the kept folder → the same run again without it (rclone's own words only)
-    local MODE="$1"; shift
-    if [ "$EXIT_CODE" -ne 0 ] && (( ${#KEEPM[@]} )) && grep -qE "ERROR.*(can't use --backup-dir|\.backupmanager-kept/[0-9]{4}-)|--backup-dir mustn.t overlap" "$RUN_LOG" 2>/dev/null; then   # (the last: rclone before 1.59, Ubuntu 22.04's)
+    if [ "$EXIT_CODE" -ne 0 ] && (( ${#KEEPM[@]} )) && grep -qE "ERROR.*(can't use --backup-dir|\.backupmanager-kept/[0-9]{4}-)|--backup-dir mustn.t overlap" "$RUN_LOG" 2>/dev/null && bm_both_there; then   # (the last: rclone before 1.59, Ubuntu 22.04's)
         log_msg "Note: $DEST can't keep deleted / replaced files - ran again without keeping them"
         KEEPM=(); KDM=""
-        @@VR@@rclone "$MODE" "$SOURCE" "$DEST" "${OPTS[@]}" "$@" --log-file="$RUN_LOG"
-        EXIT_CODE=$?
+        bm_rclone_tries "$1" "$SOURCE" "$DEST" "${2:-}"
     fi
     return 0
 }
@@ -375,6 +457,11 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
 # — an earlier try's "too many deletes" must never be what decides the next step
 # (rclone's own exit 7 — a critical stop, 1.69 and newer — is not this script's 7, "held for you to decide": 107)
 bm_bisync() { local BR; BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; BR=$?; (( BR == 7 )) && BR=107; return $BR; }
+bm_twoway() {   # bm_twoway [flags]: a two-way run of this pair (BM_RAN=1: one really ran), only while both sides are there
+    if ! bm_both_there; then BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); return 108; fi
+    BM_RAN=1 BM_WROTE=1
+    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "$@" --log-file="$RUN_LOG"
+}
 bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
@@ -1097,7 +1184,8 @@ sync_worker() {
             --stats-one-line
             --log-level=INFO
         )
-        local RUN_LOG EXIT_CODE=0
+        local RUN_LOG EXIT_CODE=0 BM_RAN=0 BM_WROTE=0 SIDE_GONE="" SIDE_N=0 SIDE_RC=0 SIDE_WHY=""
+        local DEL_CAP=""     # (how many deletions this run may do: from its own count, see bm_del_cap)
         RUN_LOG=$(mktemp)
         # a hold ("more deletions than allowed", "everything deleted on one side", "too many deletes") is about the
         # LAST run only: cleared now, set again below if it still is (said once - not again on every check)
@@ -1270,7 +1358,14 @@ sync_worker() {
                 fi
             fi
             [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) )) && ROPTS+=(--max-delete="$ALLOW_MAX")
-            if (( DRC != 0 )); then
+            if [[ "$SYNC_MODE" == "oneway" ]] && (( DRC == 0 )); then
+                DEL_CAP="$MAX_DELETE"; (( MAX_DELETE > 0 )) || DEL_CAP=""
+                (( ALLOWED == 1 )) && { DEL_CAP=""; (( ALLOW_MAX > 0 || ALLOW_NONE )) && DEL_CAP="$ALLOW_MAX"; }
+                DEL_CAP=$(bm_del_cap "$DEL_CAP" "$NDEL"); ROPTS+=(--max-delete="$DEL_CAP")     # (the last one counts)
+            fi
+            if (( DRC == 0 )) && ! bm_both_there; then
+                EXIT_CODE=108     # (gone since the run began — said below. What was counted says nothing: no question for you)
+            elif (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
                 { echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced"
@@ -1305,9 +1400,10 @@ sync_worker() {
                 elif (( ${KEEP_DAYS:-0} > 0 )); then
                     log_msg "Note: files it deletes or replaces in $DEST aren't kept - it has no place for them"
                 fi
+                BM_WROTE=1
                 @@VR@@rsync "${ROPTS[@]}" "${KEEPR[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
-                if (( ${#KEEPR[@]} )) && [[ $EXIT_CODE -eq 11 || $EXIT_CODE -eq 23 ]] && grep -qE "make_backup|make_bak_dir|\.backupmanager-kept/[0-9]{4}-" "$RUN_LOG"; then
+                if (( ${#KEEPR[@]} )) && [[ $EXIT_CODE -eq 11 || $EXIT_CODE -eq 23 ]] && grep -qE "make_backup|make_bak_dir|\.backupmanager-kept/[0-9]{4}-" "$RUN_LOG" && bm_both_there; then
                     # (the kept folder couldn't be made or written there: the same run again without keeping)
                     log_msg "Note: $DEST can't keep deleted / replaced files - ran again without keeping them"
                     KEEPR=(); KDM=""
@@ -1322,13 +1418,13 @@ sync_worker() {
                     EXIT_CODE=0
                 fi
             fi
+            bm_run_end
             if [[ -n "$COUNT_FILE" ]]; then
                 echo "$(grep -cE '^([<>]f|cd|\*deleting)' "$RUN_LOG") 0 0" >> "$COUNT_FILE"
             fi
             append_log_file "$RUN_LOG"
             if [ $EXIT_CODE -eq 25 ]; then   # rsync: --max-delete stopped it
-                log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
-                echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
+                bm_cap_said "$NDEL"
             fi
             if [ $EXIT_CODE -ne 0 ]; then
                 log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE): $(bm_why "$RUN_LOG")"
@@ -1411,7 +1507,7 @@ sync_worker() {
                     local JC; join_check; JC=$?
                     (( JC != 0 )) && return "$JC"
                 fi
-                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                bm_twoway "${RESYNC_OPTS[@]}"
             }
             # a baseline settles files that differ on the two sides by keeping the newer one — the other one is kept
             # in a dated folder beside its side, never just overwritten (rclone 1.66+; older ones can't)
@@ -1463,9 +1559,11 @@ sync_worker() {
                 fi
                 BT="${BRING_STAMP:-$(date +%Y-%m-%d_%H%M%S)}"
                 log_msg "Bringing the files back: $BO -> $BH (what's replaced there goes to .backupmanager-kept/replaced-$BT)"
-                rclone sync "$BO" "$BH" "${OPTS[@]}" --backup-dir "$(if [[ "$BH" == *: ]]; then printf '%s' "$BH"; else printf '%s/' "${BH%/}"; fi).backupmanager-kept/replaced-$BT" --log-file="$RUN_LOG"
-                EXIT_CODE=$?
-                [[ "$EXIT_CODE" == 7 ]] && EXIT_CODE=107     # (rclone's own, not "held": tried again)
+                if bm_both_there; then
+                    bm_rclone_tries sync "$BO" "$BH" "" --backup-dir "$(if [[ "$BH" == *: ]]; then printf '%s' "$BH"; else printf '%s/' "${BH%/}"; fi).backupmanager-kept/replaced-$BT"
+                    [[ "$EXIT_CODE" == 7 ]] && EXIT_CODE=107     # (rclone's own, not "held": tried again)
+                else EXIT_CODE=108; fi
+                bm_run_end     # (a side that went away: the note stays, and the next run goes on with it)
                 if (( EXIT_CODE != 0 )); then
                     log_msg "ERROR: bringing the files back to $BH didn't finish (code $EXIT_CODE): $(bm_why "$RUN_LOG"). Nothing was synced; the next run goes on with it first."
                     append_log_file "$RUN_LOG"
@@ -1489,7 +1587,7 @@ sync_worker() {
                     # the folder for kept copies can't be made there (a read-only parent, a bucket…): without it, as
                     # before — said in the log, so it's known that differing files keep only the newer copy
                     log_msg "Couldn't make the folder for kept copies (${KD1:-} ${KD2:-}) - running the baseline without it: files that differ keep only the newer copy"
-                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                    bm_twoway --resync --resync-mode newer
                     EXIT_CODE=$?
                 fi
             elif (( ALLOWED == 0 )) && bm_many_changed; then
@@ -1497,12 +1595,12 @@ sync_worker() {
                 [[ -n "$MC_NAMES" ]] && { log_msg "$MC_NAMES"; printf '%s\n' "$MC_NAMES" >> "$RUN_LOG"; }
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
+                bm_twoway "${KEEPRUN[@]}"
                 EXIT_CODE=$?
                 if [ $EXIT_CODE -ne 0 ] && (( ${#KEEPRUN[@]} )) && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                     log_msg "Couldn't make the folder for kept copies - running without it: what this run deletes or overwrites isn't kept"
                     KEEPRUN=()
-                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                    bm_twoway
                     EXIT_CODE=$?
                 fi
                 if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qi "prior lock file found"; then
@@ -1514,7 +1612,7 @@ sync_worker() {
                     if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $(printf '%s' "$SOURCE" | sed 's/[][\.*^$+?(){}|]/\\&/g') " >/dev/null 2>&1; then
                         log_msg "Removing stale bisync lock left by an interrupted run: $LCK"
                         rm -f "$LCK"
-                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
+                        bm_twoway "${KEEPRUN[@]}"
                         EXIT_CODE=$?
                     else
                         log_msg "Bisync lock is held by another running rclone bisync of these paths - try again when it finishes"
@@ -1586,7 +1684,7 @@ sync_worker() {
                                 EXIT_CODE=$?
                                 if [ $EXIT_CODE -ne 0 ] && [ $EXIT_CODE -ne 7 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                                     log_msg "Couldn't make the folder for kept copies - running the baseline without it"
-                                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                                    bm_twoway --resync --resync-mode newer
                                     EXIT_CODE=$?
                                 fi
                             fi
@@ -1604,7 +1702,7 @@ sync_worker() {
                         [[ -n "${KD1:-}" ]] && KEEPX+=(--backup-dir1 "$KD1")
                         [[ -n "${KD2:-}" ]] && KEEPX+=(--backup-dir2 "$KD2")
                         log_msg "Applying the deletions you approved (--force)$( (( ${#KEEPX[@]} )) && echo " - what's deleted on the other side is kept in ${KD1:-} ${KD2:-}")"
-                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPX[@]}" --log-file="$RUN_LOG"
+                        bm_twoway --force "${KEEPX[@]}"
                         EXIT_CODE=$?
                     else
                         hold "toomany" "Many files were deleted (or a big folder renamed) on one side - rclone's two-way sync stops instead of copying that across. Nothing was changed. Decide in backupmanager: apply it once, or bring the files back."
@@ -1623,7 +1721,7 @@ sync_worker() {
                     if LSA=$(rclone lsf -R --files-only "$SOURCE" "${OPTS[@]}" 2>/dev/null); then NF=$(grep -c . <<<"$LSA"); else NF=99; fi
                     if (( ALLOWED == 1 )) || { (( NF <= 5 )) && (( ${#KEEPA[@]} )); }; then
                         log_msg "Every file changed on one side ($( (( ALLOWED == 1 )) && echo "approved" || echo "a small folder - $NF file(s)")) - applying it (--force); what's overwritten is kept in ${KD1:-} ${KD2:-}"
-                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPA[@]}" --log-file="$RUN_LOG"
+                        bm_twoway --force "${KEEPA[@]}"
                         EXIT_CODE=$?
                         (( ALLOWED == 1 || EXIT_CODE != 0 )) || send_sync_warning "Every file changed in a small synced folder" "Every file changed on one side of $SOURCE <-> $DEST ($NF file(s)) and was copied across. If that wasn't you, the copies from before are in ${KD1:-}${KD2:+ $KD2} $( (( KEEP_DAYS > 0 )) && echo "for $KEEP_DAYS days" || echo "until the next run")."
                     else
@@ -1631,6 +1729,7 @@ sync_worker() {
                     fi
                 fi
             fi
+            bm_run_end
             if [ $EXIT_CODE -eq 0 ]; then
                 bm_save_lists
                 rm -f "${STATUS_FILE%.last}.emptied"
@@ -1642,9 +1741,11 @@ sync_worker() {
             bm_kept_tidy "$(bm_kept_root "$DEST")"   # (also with keeping off: what was kept before goes)
             bm_keep_setup
             log_msg "One-way copying (never deletes) $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            @@VR@@rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
-            EXIT_CODE=$?
-            bm_keep_after copy
+            if bm_both_there; then
+                bm_rclone_tries copy "$SOURCE" "$DEST" "" "${KEEPM[@]}"
+                bm_keep_after copy
+            else EXIT_CODE=108; fi
+            bm_run_end
         else
             bm_kept_tidy "$(bm_kept_root "$DEST")"   # (before any hold: a held run clears old copies too)
             local MD=() NDEL=0 EMPTIED_SRC=0 DRC=0 DT=0 DCH=0 NDF=0 NCP=0
@@ -1685,7 +1786,9 @@ sync_worker() {
                 fi
             }
             (( ALLOWED == 1 && (ALLOW_MAX > 0 || ALLOW_NONE) )) && MD=(--max-delete "$ALLOW_MAX")
-            if (( DRC != 0 )); then
+            if (( DRC == 0 )) && ! bm_both_there; then
+                EXIT_CODE=108     # (gone since the run began — said below. What was counted says nothing: no question for you)
+            elif (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
                 log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
                 { echo "ERROR: couldn't list the folders to count the deletions first (rclone exit $DRC) - nothing was synced"
@@ -1708,14 +1811,19 @@ sync_worker() {
                 # (storage that can copy but not move — S3 and the like: putting a file in the kept folder is a copy + a
                 # delete there, and rclone counts that delete too: one for each replaced file, two for each deleted one.
                 # With the limit as it is, a run that only replaces files was stopped part-way. The count above decides)
+                # (and never more than it just counted, see bm_del_cap. Where a file can't be moved aside in one go — such
+                # storage, or another disk inside the destination — rclone counts the moves as deletions too)
+                local REPL="$NCP"; [[ "$DEST" == /* ]] && (( DT > 0 )) && REPL="$DCH"
+                DEL_CAP=$(bm_del_cap "" "$NDEL"); (( ${#KEEPM[@]} )) && DEL_CAP=$(( 2 * DEL_CAP + REPL ))
                 local MDK=("${MD[@]}")
                 if (( ${#MD[@]} && ${#KEEPM[@]} )) && [[ "$DEST" != /* ]] && bm_remote_copies_only "${DEST%%:*}"; then
                     MDK=(--max-delete $(( 2 * MD[1] + NCP )))
                 fi
-                @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MDK[@]}" "${KEEPM[@]}" --log-file="$RUN_LOG"
-                EXIT_CODE=$?
-                bm_keep_after sync "${MD[@]}"
+                (( ${#MDK[@]} )) && (( MDK[1] < DEL_CAP )) && DEL_CAP="${MDK[1]}"
+                bm_rclone_tries sync "$SOURCE" "$DEST" "$DEL_CAP" "${KEEPM[@]}"
+                bm_keep_after sync "$(bm_del_cap "${MD[1]:-}" "$NDEL")"
             fi
+            bm_run_end
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
         # (rclone's own 7, a critical stop, isn't this script's "held for you to decide": a real-time sync tries it again)
@@ -1730,8 +1838,7 @@ sync_worker() {
         append_log_file "$RUN_LOG"
         # rclone's own words only (a failed file called max-delete-notes.txt mustn't look like the limit)
         if [ $EXIT_CODE -ne 0 ] && grep -qE -- "--max-delete(-size)? threshold reached" "$RUN_LOG"; then
-            log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
-            echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
+            bm_cap_said "$NDEL"
         fi
         if [ $EXIT_CODE -ne 0 ]; then
             log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE): $(bm_why "$RUN_LOG")"

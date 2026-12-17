@@ -311,7 +311,10 @@ def _save_hand_edit(p: str, data: bytes, stamp: str) -> tuple[str, bool]:
     if root:
         _sudo_install_bytes(data, Path(copy), 0o644)
     else:
-        Path(copy).write_bytes(data)
+        with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
+            fh.write(data)
+        with contextlib.suppress(OSError):      # (readable for whoever could read the file itself, no one else: it may hold a login)
+            os.chmod(copy, os.stat(p).st_mode & 0o666)
     return copy, root
 
 

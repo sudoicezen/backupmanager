@@ -3788,7 +3788,9 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
     if keep_trigger is not None:      # (an edit or a pause: files you changed by hand that go now are kept as a copy)
         gone = [Path(job["script_path"])] if job.get("script_path") and Path(job["script_path"]) != keep_script else []
         if keep_trigger != job.get("trigger"):
-            gone += [SYSTEMD_USER_DIR / sync_unit_name(job), *sync_timer_paths(job)]
+            gone.append(SYSTEMD_USER_DIR / sync_unit_name(job))
+        if keep_trigger != job.get("trigger") or not keep_timer:      # (a schedule no timer can have: back to cron)
+            gone += sync_timer_paths(job)
         try:
             notes += keep_hand_edits(gone, job_title("sync", job), "before the sync was set up another way")
         except OSError as e:

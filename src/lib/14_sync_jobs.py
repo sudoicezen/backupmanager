@@ -49,9 +49,10 @@ def root_logs_bash() -> str:
     """Bash: bm_own_logs FOLDER, for every script root runs that keeps logs. They name files in folders others may not see, and hold
     whatever a step of yours prints: the folder is root's, readable by this one user (the app reads its logs without sudo)."""
     return r'''bm_own_logs() {   # FOLDER: root's, plus read for this one user — not a whole group several accounts may share
+    # (x for what's made in it too: a folder in here, like the syncs' own, can't be opened without it. A new file never gets it)
     [[ $EUID -eq 0 && -d "$1" && ! -L "$1" ]] || return 0
     if command -v setfacl >/dev/null 2>&1 && chown 0:0 "$1" && chmod 0750 "$1" && \
-            setfacl -m "u:@UID@:rx" -m "d:u:@UID@:r" "$1" 2>/dev/null; then
+            setfacl -m "u:@UID@:rx" -m "d:u:@UID@:rx" "$1" 2>/dev/null; then
         :
     else
         chown "0:@GID@" "$1" 2>/dev/null && chmod 2750 "$1" 2>/dev/null

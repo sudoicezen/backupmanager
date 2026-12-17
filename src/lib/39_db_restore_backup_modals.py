@@ -1713,12 +1713,15 @@ def restore_links(ctx: dict, sid: str, units: list[dict], recorded: dict[str, st
             out.append(f"{h} leads to {root_realpath(h)} now (when the plan was last saved: {recorded[h]})")
         else:
             out += links_on_the_way(place, h)
+            there = root_realpath(place)
+            if there != place and there not in (os.path.realpath(place), os.path.realpath(place).strip()):      # (a link in a folder that's closed to you: only root sees it)
+                out.append(f"{place} leads to {there}")
         # (3: a folder it couldn't look into, or no sudo. Nothing there at all: nothing in the way)
         rc, found = _run_quiet(["sudo", "-n", "sh", "-c", '[ -e "$1" ] || exit 0; [ -d "$1" ] || exit 0; find "$1/" -mindepth 1 -type l -print0 || exit 3',
                                 "links", place], timeout=1800)
         if rc != 0:
-            out.append(f"{place}: couldn't be looked through for links")
-            continue
+            # (one folder it couldn't look into, say someone's own cloud mount: the links it did find still count)
+            out.append(f"{place}: couldn't be looked through completely for links")
         base = place.rstrip("/") + "/"
         links = {top.rstrip("/") + "/" + x[len(base):].lstrip("/"): x for x in found.split("\0") if x.startswith(base)}
         if not links:

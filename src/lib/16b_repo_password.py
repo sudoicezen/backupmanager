@@ -84,7 +84,7 @@ def keep_password_copy(path: str, new: str, root: bool = False) -> tuple[str, st
         if not os.path.lexists(path):
             return "", ""
         data = Path(path).read_bytes()
-        if not data.strip() or data.strip() == new.encode().strip():
+        if not data.strip() or data.rstrip(b"\r\n") == new.encode().rstrip(b"\r\n"):      # (a space at an end counts: Borg reads it)
             return "", ""
         for n in range(1, 1000):
             try:
@@ -149,6 +149,118 @@ def kopia_forget_format(config: Path) -> None:
                 (Path(config).parent / cache / name).unlink()
 
 
+# Kopia writes two small files at a password change, one after the other. Stopped between them (seen with Kopia 0.23, 2026-12-16) NEITHER
+# password opens the repository any more. So both are set aside first, beside the new password's own copy: what was begun can be put back.
+KOPIA_FORMAT = ("kopia.repository.f", "kopia.blobcfg.f")
+
+
+def _kopia_format_copy(repo: str, name: str, local: Path, put: bool = False) -> str:
+    """One of those files, copied from the repository to a file here, or back. "" = done, "none" = the repository has none, else why not."""
+    try:
+        if not repo.startswith("rclone:"):
+            there = Path(os.path.expanduser(repo)) / name
+            if not put:
+                if not there.parent.is_dir():
+                    return f"{there.parent} isn't there"
+                if not there.exists():
+                    return "none"
+            a, b = (local, there) if put else (there, local)
+            mode = there.stat().st_mode & 0o777 if put and there.exists() else 0o600
+            fd, tmp = tempfile.mkstemp(prefix=b.name + ".tmp.", dir=b.parent)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(a.read_bytes())
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, mode)
+                os.replace(tmp, b)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            fsync_folder(b.parent)
+            return ""
+        where = repo[len("rclone:"):].rstrip("/")
+        there = where + ("" if where.endswith(":") else "/") + name
+        if put:
+            rc, out = _run_quiet(["rclone", "copyto", "--ignore-times", str(local), there], timeout=300, input="")
+            return "" if rc == 0 else out.strip()[-200:] or "rclone couldn't copy it"
+        rc, out = _run_quiet(["rclone", "lsf", "--files-only", "--max-depth", "1", "--include", f"/{name}", where], timeout=300, input="")
+        if rc != 0:
+            return out.strip()[-200:] or "rclone couldn't list it"
+        if name not in out.split():
+            return "none"
+        rc, out = _run_quiet(["rclone", "copyto", there, str(local)], timeout=300, input="")
+        if rc != 0 or not local.is_file():
+            return out.strip()[-200:] or "rclone couldn't copy it"
+        local.chmod(0o600)
+        with open(local, "rb") as fh:
+            os.fsync(fh.fileno())
+        fsync_folder(local.parent)
+        return ""
+    except OSError as e:
+        return str(e.strerror or e)
+
+
+def kopia_set_aside(repo: str, kept: str) -> str:
+    """Both files, beside the new password's own copy (KEPT.kopia.….key: filed with the passwords in a config backup; an old
+    repository without the second: an empty one). "" = done, else why not."""
+    for name in KOPIA_FORMAT:
+        to = Path(f"{kept}.{name}.key")
+        why = _kopia_format_copy(repo, name, to)
+        if why == "none" and name != KOPIA_FORMAT[0]:
+            try:
+                to.touch(mode=0o600)
+                continue
+            except OSError as e:
+                return str(e.strerror or e)
+        if why:
+            return f"{name} isn't in the repository" if why == "none" else why
+    return ""
+
+
+def _kopia_format_take_out(repo: str, name: str) -> bool:
+    """A file that wasn't there before the change: out of Kopia's sight, not deleted."""
+    if repo.startswith("rclone:"):
+        there = repo[len("rclone:"):].rstrip("/")
+        there += ("" if there.endswith(":") else "/") + name
+        return _run_quiet(["rclone", "moveto", there, f"{there}.cut-off"], timeout=300, input="")[0] == 0
+    try:
+        there = Path(os.path.expanduser(repo)) / name
+        os.replace(there, f"{there}.cut-off")
+        return True
+    except OSError:
+        return False
+
+
+def kopia_drop_aside(kept: str) -> None:
+    for name in KOPIA_FORMAT:
+        with contextlib.suppress(OSError):
+            os.unlink(f"{kept}.{name}.key")
+
+
+def kopia_put_back(repo: str) -> str:
+    """A password change that was stopped between Kopia's two files: the one it had written is put back, and the old password opens the
+    repository again. Only for exactly that: the other file is still, byte for byte, the one set aside. Returns the copy it was told by."""
+    with tempfile.TemporaryDirectory(prefix="bm-kopia-") as td:
+        now = {}
+        for name in KOPIA_FORMAT:
+            if _kopia_format_copy(repo, name, Path(td) / name):
+                return ""      # (can't look, or not there: nothing is touched)
+            now[name] = (Path(td) / name).read_bytes()
+    main, cfg = KOPIA_FORMAT
+    for f in sorted(RESTIC_SECRETS_DIR.glob(f"new-password-*.{main}.key")):
+        kept = str(f)[:-len(f".{main}.key")]
+        try:
+            was, same = Path(f"{kept}.{cfg}.key").read_bytes(), f.read_bytes() == now[main]
+        except OSError:
+            continue
+        if same and was != now[cfg] and (not _kopia_format_copy(repo, cfg, Path(f"{kept}.{cfg}.key"), put=True) if was else
+                                         _kopia_format_take_out(repo, cfg)):
+            return kept
+    return ""
+
+
 def _engine_password_env(kind: str, pl: dict, password: str | None = None) -> dict:
     """How this engine is given the password: the stored one (None), or this one. Never on a command line."""
     if kind == "borg":
@@ -172,18 +284,24 @@ def repo_password_opens(kind: str, pl: dict, password: str | None = None) -> boo
 
 def _engine_password_set(kind: str, pl: dict, new: str, before) -> tuple[bool, list[str]]:
     """Borg and Kopia know one password: it's replaced in one go."""
+    log = []
     if not repo_password_opens(kind, pl):
-        return False, ["The stored password doesn't open this repository, or it can't be reached right now."]
+        kept = kopia_put_back(pl["repo"]) if kind == "kopia" else ""      # (an earlier change, cut off half-way)
+        if not kept or not repo_password_opens(kind, pl):
+            return False, ["The stored password doesn't open this repository, or it can't be reached right now."]
+        log.append("An earlier password change was cut off half-way. What it had written was put back first: the stored password opens the "
+                   f"repository again, and {kept} (that change's new password) isn't needed any more.")
+        kopia_drop_aside(kept)
     why = before()
     if why:
-        return False, [why]
+        return False, [*log, why]
     var, cmd = ("BORG_NEW_PASSPHRASE", ["borg", "key", "change-passphrase", pl["repo"]]) if kind == "borg" else \
         ("KOPIA_NEW_PASSWORD", ["kopia", "repository", "change-password"])
     rc, out = _run_quiet(cmd, timeout=600, env={**_engine_password_env(kind, pl), var: new}, input="")
     if rc != 0:
-        return False, [f"{kind} couldn't change it: {out.strip()[-400:]}"]
+        return False, [*log, f"{kind} couldn't change it: {out.strip()[-400:]}"]
     ok = repo_password_opens(kind, pl, new)
-    return ok, ["Password changed, and checked: the new one opens the repository." if ok else
+    return ok, [*log, "Password changed, and checked: the new one opens the repository." if ok else
                 "The password was changed, but the new one doesn't open the repository yet."]
 
 
@@ -223,6 +341,9 @@ def repo_password_change(state: dict, kind: str, pl: dict, action: str, new: str
                 fh.flush()
                 os.fsync(fh.fileno())
             fsync_folder(RESTIC_SECRETS_DIR)
+            why = kopia_set_aside(pl["repo"], res["kept"]) if kind == "kopia" else ""
+            if why:
+                return f"Kopia's own files that the password opens couldn't be copied first ({why}), so nothing was changed."
         except OSError as e:
             return f"The new password couldn't be put on this disk first ({e.strerror or e}), so nothing was changed."
         ready = True
@@ -240,7 +361,14 @@ def repo_password_change(state: dict, kind: str, pl: dict, action: str, new: str
         if repo_password_opens(kind, pl, new):
             res["ok"] = True
             res["log"].append("The repository takes the new password all the same.")
-        elif not repo_password_opens(kind, pl):
+        elif repo_password_opens(kind, pl):
+            if kind != "restic" and any("timed out after" in x for x in res["log"]):      # (the far side may still finish it)
+                unsure = True
+                res["log"].append("It took too long and was stopped. The old password still opens the repository. In case the change goes "
+                                  f"through after all, the new one is kept in {res['kept']}.")
+        elif kind == "kopia" and kopia_put_back(pl["repo"]) and repo_password_opens(kind, pl):
+            res["log"].append("Kopia was stopped half-way. What it had written was put back: the old password opens the repository as before.")
+        else:
             unsure = True
             res["log"].append("⚠️ Neither password opens the repository right now, so it isn't known which one counts. The new one is kept in "
                               f"{res['kept']} — try again when the repository can be reached.")
@@ -250,8 +378,12 @@ def repo_password_change(state: dict, kind: str, pl: dict, action: str, new: str
         for p in [*copies, *([res["kept"]] if res["kept"] else [])]:
             with contextlib.suppress(OSError):
                 os.unlink(p)
+        if kind == "kopia" and res["kept"]:
+            kopia_drop_aside(res["kept"])
         res["kept"], res["copies"] = "", {}
     if res["ok"]:
+        if kind == "kopia":      # (changed as a whole: nothing to put back)
+            kopia_drop_aside(res["kept"])
         log_activity("Security", f"Password changed for {_no_login(pl['repo'])} ({name})")
         store_repo_password(state, res, new)
     return res
@@ -337,6 +469,10 @@ def _store_own_password_files(state: dict, res: dict, moved: list) -> None:
         except Exception as e:  # noqa: BLE001 — (a full disk: the jobs go on with the file they have)
             for at, old in before:
                 at["password_file"] = old
+            was = {own: r["path"] for _a, r, own in moved}      # (taken in from another window meanwhile: they're other objects now)
+            for r in stored_passwords(state):
+                if r["at"] is not None and r["path"] in was:
+                    r["at"]["password_file"] = was[r["path"]]
             for own in {o for _a, _r, o in moved}:
                 with contextlib.suppress(OSError):
                     os.unlink(own)
@@ -368,7 +504,7 @@ def own_password_file(state: dict, kind: str, name: str, repo: str, slug: str, c
     (the name to use, the chosen file — "" when the job gets one of its own instead —, the file left alone or "")."""
     path = password_path(custom or RESTIC_SECRETS_DIR / f"{slug}.pass")
     have = read_password_file(path)
-    if not typed or not have or have.strip() == typed.strip():
+    if not typed or not have or have == typed:
         return slug, custom, ""
     rows = [r for r in stored_passwords(state) if not (r["kind"] == kind and r["job"].get("name") == name and r["at"] is r["job"])]
     if not any(r["path"] == path and (kind == "tar" or r["kind"] != kind or repo_key(r["repo"]) != repo_key(repo)) for r in rows):

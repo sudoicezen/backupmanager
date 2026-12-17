@@ -1031,7 +1031,7 @@ def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
     if password is not None:
         _copy, err = keep_password_copy(str(secret) + ".pass", password, True)      # (another repository's, until now: its backups need it)
-        if err.startswith(NO_PASSWORD_COPY):
+        if err:
             return False, f"Couldn't store the password: {err}"
         ok, err = _sudo_install_bytes(password.encode(), Path(str(secret) + ".pass"), 0o600)
         if not ok:

@@ -227,6 +227,10 @@ def test_a_plan_set_up_again_keeps_roots_old_password(monkeypatch, tmp_path):
     assert not list(root.glob("*.old-*"))
     BM._install_br_job(job, NEW)
     assert [_pw(c) for c in root.glob("*.old-*")] == [OLD]
+    # root doesn't answer: the old one can't be copied, so it isn't written over
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (1, "sudo: a password is required"))
+    ok, why = BM._install_br_job(job, NEW + "er")
+    assert not ok and "password" in why and _pw(root / "plan.pass") == NEW
 
 
 # ----- cut off before any step: some file on the disk opens each repository, and (restic) so does each job's own -----
@@ -265,7 +269,7 @@ def test_cut_off_at_every_step(world, monkeypatch):
     for n, at in enumerate(cuts):
         secrets = at / "settings" / "restic-secrets"
         assert _pw(secrets / "shared.pass") == OLD, n                           # (the other repository's: never touched)
-        there = {_pw(f) for f in secrets.iterdir()}
+        there = {_pw(f) for f in secrets.iterdir() if ".kopia." not in f.name}
         opening = {p for p in there if p and w.opens_now(str(at / "one"), p, known)}
         assert opening, n
         was |= {frozenset(opening)}
@@ -301,6 +305,127 @@ def test_a_disk_that_fills_up_after_the_change(world, monkeypatch, full):
         assert a["password_file"] == str(pf)                                    # (the settings name a file that's there)
     assert w.opens(w.one, _pw(a["password_file"])) == (w.engine == "restic" or full == "stored file")
     assert any(_pw(x) == OLD for x in w.secrets.glob("c.pass*"))
+
+
+# ----- Kopia writes two files at a change: stopped between them, neither password opens the repository -----
+@pytest.mark.parametrize("where", ["folder", "rclone", "old"])      # (old: made before Kopia had the second file)
+@pytest.mark.parametrize("then", ["the app lives on", "power cut"])
+def test_kopia_stopped_between_its_two_files(tmp_path, monkeypatch, where, then):
+    if not shutil.which("kopia") or (where == "rclone" and not shutil.which("rclone")):
+        pytest.skip("kopia or rclone isn't installed")
+    w = _world("kopia", tmp_path, monkeypatch)
+    main, cfg = (Path(w.one) / n for n in BM.KOPIA_FORMAT)
+    monkeypatch.setenv("KOPIA_PASSWORD", "")
+    pf = _file(w.secrets / "a.pass")
+    a = w.job("a", w.one, pf)
+    if where == "rclone":
+        (tmp_path / "rclone.conf").write_text("[disk]\ntype = local\n")
+        monkeypatch.setenv("RCLONE_CONFIG", str(tmp_path / "rclone.conf"))
+        a["repo"] = f"rclone:disk:{w.one}"
+        conf = BM.kopia_config_path(a, a["repo"])
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["kopia", "repository", "connect", "rclone", f"--remote-path=disk:{w.one}", "--no-persist-credentials"],
+                       env={**w.env(OLD, 0, conf), "KOPIA_CACHE_DIRECTORY": str(conf) + ".cache"}, check=True, capture_output=True)
+    else:
+        w.connect(a)
+    if where == "old":
+        cfg.unlink()
+    st, place, real, before = w.state(a), w.place(a), BM._run_quiet, main.read_bytes()
+
+    class PowerCut(BaseException):
+        pass
+
+    def cut(cmd, *x, **k):
+        got = real(cmd, *x, **k)
+        if "change-password" not in cmd:
+            return got
+        assert got[0] == 0, got
+        main.write_bytes(before)                                                # (what a kill before the second file leaves)
+        assert not w.opens(w.one, OLD) and not w.opens(w.one, NEW)
+        if then == "power cut":
+            raise PowerCut
+        return 137, "Killed"
+    with monkeypatch.context() as m:
+        m.setattr(BM, "_run_quiet", cut)
+        if then == "power cut":
+            with pytest.raises(PowerCut):
+                BM.repo_password_change(st, "kopia", place, "passwd", NEW, "a")
+            assert _pw(next(w.secrets.glob("new-password-*.pass"))) == NEW and not w.opens(w.one, _pw(pf))
+            left = next(w.secrets.glob("new-password-*.pass"))
+            os.utime(left, (1, 1))
+            said = [c for c in BM.doctor_checks(st) if left.name in str(c)]
+            assert len(said) == 1 and "Change its password once more" in str(said[0])
+        else:
+            res = BM.repo_password_change(st, "kopia", place, "passwd", NEW, "a")
+            assert not res["ok"] and not w.left() and w.opens(w.one, _pw(pf)) and _pw(pf) == OLD, res
+    res = w.change(st, a)      # (once more: puts right what was left half done, then changes it)
+    assert res["ok"] and w.opens(w.one, NEW) and not w.opens(w.one, OLD) and _pw(pf) == NEW, res
+    assert not [f for f in w.secrets.iterdir() if ".kopia." in f.name]
+
+
+def test_kopia_put_back_touches_nothing_else(tmp_path, monkeypatch):
+    """Only the very state a cut-off change leaves is put right: never a repository whose password was changed since."""
+    monkeypatch.setattr(BM, "RESTIC_SECRETS_DIR", tmp_path / "s")
+    repo, kept = tmp_path / "r", str(tmp_path / "s" / "new-password-a-x.pass")
+    repo.mkdir()
+    (tmp_path / "s").mkdir()
+    main, cfg = (repo / n for n in BM.KOPIA_FORMAT)
+    main.write_bytes(b"one")
+    cfg.write_bytes(b"two")
+    assert BM.kopia_set_aside(str(repo), kept) == "" and BM.kopia_put_back(str(repo)) == ""      # (as it was)
+    assert all(BM.cfgbak_is_secret(("restic-secrets",), f.name) for f in (tmp_path / "s").iterdir())
+    main.write_bytes(b"changed")
+    cfg.write_bytes(b"changed too")
+    assert BM.kopia_put_back(str(repo)) == "" and cfg.read_bytes() == b"changed too"             # (changed as a whole)
+    main.write_bytes(b"one")
+    assert BM.kopia_put_back(str(repo)) == kept and cfg.read_bytes() == b"two"
+    shutil.rmtree(repo)
+    assert BM.kopia_set_aside(str(repo), kept) and not repo.exists()                             # (not plugged in: said, nothing made)
+
+
+@pytest.mark.parametrize("engine", ["borg", "kopia"])
+def test_a_change_that_took_too_long_keeps_the_new_password(tmp_path, monkeypatch, engine):
+    """The old one still opens it now, but the far side may finish what it was asked."""
+    if not shutil.which(engine):
+        pytest.skip(f"{engine} isn't installed")
+    w = _world(engine, tmp_path, monkeypatch)
+    a = w.job("a", w.one, _file(w.secrets / "a.pass"))
+    w.connect(a)
+    place, real = w.place(a), BM._run_quiet
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, *x, **k: (127, str(subprocess.TimeoutExpired(cmd, 600)))
+                        if {"change-passphrase", "change-password"} & set(cmd) else real(cmd, *x, **k))
+    res = BM.repo_password_change(w.state(a), engine, place, "passwd", NEW, "a")
+    assert not res["ok"] and _pw(res["kept"]) == NEW and _pw(a["password_file"]) == OLD and w.opens(w.one, OLD)
+
+
+def test_a_space_at_the_end_is_another_password(monkeypatch, tmp_path):
+    """Borg reads it: a file with one is copied before it's written over, and never counts as the same password."""
+    monkeypatch.setattr(BM, "RESTIC_SECRETS_DIR", tmp_path / "s")
+    root = _root(monkeypatch, tmp_path)
+    for pf, is_root in ((_file(tmp_path / "b.pass", OLD + " \n"), False), (_file(root / "b.pass", OLD + " \n"), True)):
+        copy, why = BM.keep_password_copy(str(pf), OLD, is_root)
+        assert not why and Path(copy).read_text() == OLD + " \n"
+        assert BM.keep_password_copy(str(pf), OLD + " ", is_root) == ("", "")
+    pf = tmp_path / "b.pass"
+    st = {"backup_jobs": [{"name": n, "engine": "borg", "repo": f"/r/{n}", "password_file": str(pf)} for n in "ab"]}
+    assert BM.own_password_file(st, "borg", "a", "/r/a", "borg-a", str(pf), OLD)[1:] == ("", str(pf))
+
+
+def test_the_settings_never_name_a_file_taken_back(rworld, monkeypatch):
+    """Another window saved meanwhile (its changes are taken in: the destinations are new objects), and then the disk is full."""
+    w = rworld
+    pf = _file(w.secrets / "shared.pass")
+    a = w.job("a", w.two, pf, extra_repos=[{"repo": w.one, "password_file": str(pf)}])
+    st = w.state(a)
+
+    def full(state):
+        for j in state["restic_jobs"]:
+            j["extra_repos"] = [dict(r) for r in j["extra_repos"]]
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(BM, "save_state", full)
+    res = w.change(st, a, i=2)
+    now = st["restic_jobs"][0]["extra_repos"][0]["password_file"]
+    assert res["ok"] and res["failed"] and now == str(pf) and w.opens(w.one, _pw(now)) and _pw(res["kept"]) == NEW
 
 
 def test_nothing_changes_when_the_old_password_cant_be_put_aside(world):

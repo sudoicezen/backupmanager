@@ -481,8 +481,9 @@
             if loc in {r["repo"] for r in restic_repos(job_entry)}:
                 continue
             known = (res.get("extra_known") or {}).get(loc)   # a repository already in use: its own password
-            pw = known or str(ensure_restic_password_file(f"{res['name']}--{slugify(loc, 'dest')}",
-                                                          generate_if_missing=True))
+            pw = known or self._job_password_file("restic", "", loc, f"{res['name']}--{slugify(loc, 'dest')}", "", "", True)
+            if not pw:
+                return
             job_entry.setdefault("extra_repos", []).append({"repo": loc, "password_file": pw,
                                                             "import_existing": bool(known)})
         # (in its place in the list: moved to the end, the cursor stood on another job, and the next key acted on that one)

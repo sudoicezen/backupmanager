@@ -3,6 +3,7 @@ the look at a job's folders and the backup; a mirror whose count of deletions co
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -132,3 +133,55 @@ def test_a_mirror_that_cant_write_down_its_count_deletes_nothing(tool, files, tm
     # with room again: held, as an emptied folder always is
     assert s.run() != 0 and "has no files left" in s.log()
     assert sorted(p.name for p in s.b.rglob("f*") if ".backupmanager-kept" not in str(p)) == there
+
+
+@pytest.mark.parametrize("many", [False, True])
+def test_a_realtime_sync_goes_on_once_the_drive_is_back(tmp_path, monkeypatch, many):
+    """A file saved while the copy's drive was away was tried ten times, then forgotten until some other file changed."""
+    if not shutil.which("inotifywait") or not shutil.which("rclone"):
+        pytest.skip("needs inotifywait and rclone")
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    for d in (a, b, c):
+        d.mkdir()
+        assert BM.ensure_sync_marker(str(d))[0]
+    (a / "one").write_text("1")
+    job = {"id": f"rtback{int(many)}", "label": "rtback", "source": str(a), "dest": str(b), "mode": "oneway", "trigger": "realtime",
+           "tool": "rclone", "settle_seconds": "1", "max_wait_seconds": "5"}
+    if many:
+        BM.set_sync_dests(job, [str(b), str(c)])
+    assert BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)[0]
+
+    def until(what, secs):
+        end = time.time() + secs
+        while time.time() < end and not what():
+            time.sleep(0.2)
+        return what()
+
+    def log():
+        return "".join(p.read_text(errors="replace") for p in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log"))[start:]
+    start = 0
+    start = len(log())
+    p = subprocess.Popen(["bash", job["script_path"], "--watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env={**os.environ, "BM_RETRY_SECS": "0.1", "BM_LOOK_SECS": "1"}, start_new_session=True)
+    try:
+        assert until(lambda: (b / "one").exists() and "Finished syncing" in log(), 60)
+        time.sleep(2)
+        b.rename(tmp_path / "b.disk")
+        b.mkdir()
+        (a / "two").write_text("2")
+        assert until(lambda: log().count("SKIPPED") >= 11, 120), log()[-2000:]      # (the first one and ten tries)
+        time.sleep(3)
+        said = log().count("SKIPPED")
+        time.sleep(5)
+        assert log().count("SKIPPED") == said, "looking for the drive runs nothing and says nothing"
+        if many:                                             # (the other place isn't held up by it)
+            (a / "three").write_text("3")
+            assert until(lambda: (c / "three").exists(), 60)
+        b.rmdir()
+        (tmp_path / "b.disk").rename(b)
+        assert until(lambda: (b / "two").exists(), 60), log()[-2000:]
+        assert not many or until(lambda: (b / "three").exists(), 60)
+    finally:
+        os.killpg(p.pid, 15)
+        p.wait(30)

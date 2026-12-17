@@ -13146,9 +13146,34 @@ run_change() {
         (( RJ != 12 && W < 600 )) && W=$(( W * 2 > 600 ? 600 : W * 2 ))
         run_job 0; RJ=$?
     done
+    owed "$RJ"
     return $RJ
 }
+# What a run still owes after those tries (a drive away overnight, a full disk) isn't forgotten: OWED=1 until a run went
+# through or waits for you. AWAY: the sides that aren't there — looked at every 5 minutes, and a run starts once one is back
+sides_away() { local S; for S in "$SOURCE" "${DESTS[@]}"; do ( check_marker "$S" ) >/dev/null 2>&1 || printf '%s\n' "$S"; done; }
+owed() {
+    OWED=0 AWAY="" OWED_AT=$SECONDS
+    case "$1" in 0|7|130|143) return 0 ;; esac
+    OWED=1 AWAY=$(sides_away)
+    log_msg "Not everything went through yet: tried again $([[ -n "$AWAY" ]] && echo "as soon as this is back: ${AWAY//$'\n'/, }" || echo "in 6 hours"), or at the next change."
+}
+owed_look() {   # nothing changed for a while: is a side back, or is it time for another try?
+    local NOW
+    if [[ -n "$AWAY" ]]; then
+        NOW=$(sides_away)
+        [[ "$NOW" == "$AWAY" ]] && return 0
+        # (another side went away as well: nothing new to do. One came back: a run)
+        if [[ -z "$(LC_ALL=C comm -23 <(LC_ALL=C sort <<<"$AWAY") <(LC_ALL=C sort <<<"$NOW"))" ]]; then AWAY="$NOW"; return 0; fi
+        log_msg "A side that was away is back - syncing what's still to do."
+    else
+        (( SECONDS - OWED_AT >= ${BM_OWED_SECS:-21600} )) || return 0
+        log_msg "Trying again what didn't go through."
+    fi
+    run_job 0; owed $?
+}
 
+OWED=0
 run_change
 if (( ${#WATCH_REMOTE[@]} > 0 && BISYNC_POLL_SECONDS > 0 )); then
     (
@@ -13171,7 +13196,14 @@ if (( ${#WATCH_LOCAL[@]} == 0 )); then
 fi
 
 BURST=0
-while read -r -u 3 FIRST_CHANGED; do
+while :; do
+    if (( OWED )); then
+        read -r -u 3 -t "${BM_LOOK_SECS:-300}" FIRST_CHANGED; RR=$?
+        (( RR > 128 )) && { owed_look; continue; }
+        (( RR == 0 )) || break
+    else
+        read -r -u 3 FIRST_CHANGED || break
+    fi
     BURST=1
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
     START=$SECONDS

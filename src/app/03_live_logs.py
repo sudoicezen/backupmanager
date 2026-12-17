@@ -317,20 +317,36 @@
             {"kind": "checkbox", "id": "carry", "value": True,
              "label": f"Update them to {new} too (settings and scripts)"}], "Save", "primary"), go)
 
+    @staticmethod
+    def _keep_unit_file(f: Path, move: bool = False) -> str:
+        """A copy of a unit beside it (an earlier copy is never written over). Returns its name."""
+        keep, n = f.with_name(f.name + ".bak-backupmanager"), 2
+        while os.path.lexists(keep):
+            keep, n = f.with_name(f"{f.name}.bak-backupmanager-{n}"), n + 1
+        if move:
+            f.rename(keep)
+        else:
+            shutil.copy2(f, keep)
+        return keep.name
+
     def _save_mount_entry(self, res: dict) -> None:
         old = next((m for m in self.state["mounts"] if m["name"] == res["name"]), None)
+        notes: list[str] = []
+        was = mount_with_own_flags(old) if old else {}
+        res["extra_args"] = list(was.get("extra_args") or [])      # (your own flags stay)
+        goes_to = SYSTEMD_USER_DIR / f"rclone-mount-{safe_unit_slug(res['name'])}.service"
+        if mount_file_ours(goes_to) is False:      # (a service of that name you made yourself)
+            notes.append(f"your own {goes_to.name} is kept as {self._keep_unit_file(goes_to)}")
         unit_path = generate_mount_service(res)     # (it tidies the name: the old entry goes, whatever it was called)
         self.state["mounts"] = [m for m in self.state["mounts"] if m is not old]
-        notes: list[str] = []
         if old and old.get("unit_name") and old["unit_name"] != unit_path.name:
             # The discovered unit had a different filename (or was a system unit). Leaving it
             # running next to the new rclone-mount-*.service stacks two mounts on one path.
             if old.get("scope", "user") == "user":
                 run_systemctl_user("disable", "--now", old["unit_name"])
                 old_file = Path(old.get("unit_path") or SYSTEMD_USER_DIR / old["unit_name"])
-                if old_file.exists():
-                    old_file.rename(old_file.with_name(old_file.name + ".bak-backupmanager"))
-                notes.append(f"replaced {old['unit_name']} (backup kept as .bak-backupmanager)")
+                notes.append(f"replaced {old['unit_name']}" + (f" (kept as {self._keep_unit_file(old_file, move=True)})"
+                                                               if old_file.exists() else ""))
             else:
                 notes.append(
                     f"system unit {old['unit_name']} still exists — disable it via 'Scan & Fix Stale Mounts'"

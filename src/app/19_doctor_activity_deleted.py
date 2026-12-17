@@ -284,9 +284,14 @@
                 elif kind == "cfgbak":
                     ok, msg = write_cfgbak_job_units(job)
                 elif kind == "mount":
-                    generate_mount_service(job)
-                    run_systemctl_user("daemon-reload")
-                    msg = "Mount service rewritten."
+                    if mount_unit_ours(job) is False:
+                        ok, msg = False, (f"{mount_unit_path(job)} isn't a service backupmanager made, so it isn't written again. Change it "
+                                          "there by hand.")
+                    else:
+                        job.update(mount_with_own_flags(job))
+                        generate_mount_service(job)
+                        run_systemctl_user("daemon-reload")
+                        msg = "Mount service rewritten."
                 if ok and kind in ("sync", "backrest") and job.get("pre_steps"):
                     okp, msgp = install_pre_hook(kind, job)
                     ok, msg = okp, msg if okp else msgp

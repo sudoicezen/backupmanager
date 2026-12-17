@@ -643,14 +643,10 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         if m.get("scope", "user") == "user" and m.get("remote") and m.get("mount_point"):
             # (only units the app made — named and written by it: a unit you made by hand, or named yourself, keeps
             # your own flags and stays the only one)
-            uf = SYSTEMD_USER_DIR / f"rclone-mount-{safe_unit_slug(m.get('name', ''))}.service"
-            try:
-                if (m.get("unit_name") and m["unit_name"] != uf.name) or not uf.is_file() or \
-                        "Description=Rclone Mount (" not in uf.read_text(errors="replace"):
-                    continue
-            except OSError:
+            if not mount_unit_ours(m):
                 continue
             try:
+                m.update(mount_with_own_flags(m))
                 generate_mount_service(m)
                 nm += 1
             except OSError as e:

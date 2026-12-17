@@ -893,12 +893,9 @@
             if v["action"] == "auto":
                 lim["auto_unlock"] = not auto
                 ok, msg = install_limits(kind, job)
-                if kind == "restic":
-                    generate_restic_backup_files(job, self.state)
-                elif kind == "backrest":
-                    install_br_job(job, None)
-                else:
-                    generate_engine_backup_files(job, self.state)
+                ok2, msg2 = self._regenerate_job(kind, job)
+                if not ok2:
+                    ok, msg = False, (("" if ok else msg + " ") + f"But the job's script couldn't be written again: {msg2}").strip()
                 save_state(self.state)
                 self.set_status(("✅ " if ok else "❌ ") + (
                     "Stale locks are now removed before each backup, prune and check." if lim["auto_unlock"] and not borg else

@@ -146,7 +146,7 @@
             save_state(self.state)
             log_activity("Breadcrumbs", f"{old} → {new} (found by its breadcrumb)", "\n".join(notes))
             self.refresh_all()
-            self._result("🧭 Updated", True, f"Every job now uses {new} instead of {old}:\n\n" +
+            self._result("🧭 Updated", not any(n.startswith("❌") for n in notes), f"Every job now uses {new} instead of {old}:\n\n" +
                          ("\n".join(notes) or "(nothing referred to the old place)"))
             self._doctor_run()
         self._confirm(f"Point everything at {new}?",

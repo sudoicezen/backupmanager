@@ -1885,6 +1885,9 @@ def state_without_secrets(data: bytes) -> bytes:
                     r["repo"] = _no_password_login(r["repo"])
     if isinstance(st.get("notify"), dict) and st["notify"].get("ntfy_url"):
         st["notify"]["ntfy_url"] = ""
+    for m in [*(st.get("mounts") or []), *(x["job"] for x in aside if x.get("list") == "mounts")]:
+        if isinstance(m.get("extra_args"), list):      # (your own flags: "--rc-pass=…")
+            m["extra_args"] = [f for f in m["extra_args"] if not rclone_flag_secret(str(f))]
     st = _strip_all_logins(st)
     st["_secrets_left_out"] = True
     return json.dumps(st, indent=2).encode()

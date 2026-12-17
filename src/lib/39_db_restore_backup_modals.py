@@ -660,9 +660,7 @@ class SnapshotBrowserModal(ModalScreen[None]):
                 if kind == "restic":
                     rc, out = _run_quiet(restic_ctx_cmd(self.ctx, "diff", older["id"], newer["id"]), timeout=3600)
                 else:
-                    r = subprocess.run(["borg", "diff", f"::{older['id']}", newer["id"]], capture_output=True, text=True,
-                                       env=_ctx_env(self.ctx), timeout=3600)
-                    rc, out = r.returncode, r.stdout + r.stderr
+                    rc, out = _run_quiet(["borg", "diff", f"::{older['id']}", newer["id"]], env=_ctx_env(self.ctx), timeout=3600)
                 title = f"⚖️ {older.get('short_id', '')} ({older.get('time', '')[:16]}) → {newer.get('short_id', '')} ({newer.get('time', '')[:16]})"
                 self.app.call_from_thread(self.app._show_text, title, out.strip() or "No differences.")
                 self.app.call_from_thread(self.status, "" if rc == 0 else "⚠️ The comparison reported a problem.")
@@ -1315,6 +1313,15 @@ class MountEditorModal(EscModal):   # → dict | None
                     )
                 else:
                     yield Label("[bold green]✅ Health Check Passed: All recommended VFS & systemd flags are active.[/bold green]")
+
+                own = mount_with_own_flags(m).get("extra_args") or []
+                if own:
+                    yield Label(f"Kept as they are (no box for them here): {' '.join(x.split('=')[0] + '=…' if rclone_flag_secret(x) else x for x in own)}", markup=False, id="m-own-flags")
+                if mount_unit_ours(m) is False:
+                    lost = mount_unit_left_out(m)
+                    yield Label(f"⚠️ {mount_unit_path(m)} isn't a service backupmanager made. Saving makes a new one in its place"
+                                + ("; the old one stays" if m.get("scope") == "system" else ", and keeps a copy of yours") +
+                                (". Not in the new one: " + "; ".join(lost) if lost else "."), markup=False, id="m-not-ours")
 
             yield Label("\nRclone remote to mount:")
             opts = self._remote_options(cur_remote)

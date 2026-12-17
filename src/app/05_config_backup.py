@@ -1363,6 +1363,8 @@
     def _regenerate_job(self, kind: str, job: dict) -> tuple[bool, str]:
         if kind == "restic":
             return generate_restic_backup_files(job, self.state)
+        if kind == "backrest":
+            return install_br_job(job, None)
         return generate_engine_backup_files(job, self.state)
 
     def _release_held(self, job: dict, kind: str = "restic") -> None:

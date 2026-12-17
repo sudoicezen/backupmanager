@@ -230,6 +230,7 @@ def test_snapshot_view_sees_a_disk_inside_an_accented_folder(tmp_path, monkeypat
     f = tmp_path / "Données"
     f.mkdir()
     monkeypatch.setattr(BM, "snapview_split", lambda paths: (list(paths), []))
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: f"/usr/bin/{n}")      # (also where ZFS isn't installed)
     raw = str(f).replace("é", "\\xc3\\xa9") + "/disk ext4\n"
     monkeypatch.setattr(BM.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, raw, ""))
     assert "is mounted inside" in (BM.snapview_problem([str(f)]) or "")

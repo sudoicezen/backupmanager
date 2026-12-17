@@ -184,8 +184,11 @@ def pbs_script(job: dict) -> str:
     # (written here, not inside the text below: Python before 3.12 takes no # there)
     skip_alert = alert_call_bash('"📂 PBS backup ' + _bash_dq(job['name']) + ': ${#AWAY[@]} folder(s) skipped on $(uname -n)" '
                                  '15105570 "$WITHOUT" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")
-    thin_if = ('if (( ${#AWAY[@]} || EMPTY == ${#SRCS[@]} )); then echo "NOT thinned: a folder is empty, so the old backups '
-               'may hold its last good copies"; else') if keep else ""
+    thin_if = ('if (( AWAY_HOLD || EMPTY == ${#SRCS[@]} )); then echo "NOT thinned: a folder is empty or not there, so the old backups '
+               'may hold its last good copies"\n'
+               'elif (( $(head -n 1 "$BACKHELD" 2>/dev/null || echo 0) > BM_T0 )); then echo "NOT thinned: a folder came back with fewer '
+               'files than it had, so old backups stay until $(date -d "@$(head -n 1 "$BACKHELD")" +%F). All as it should be? rm \'$BACKHELD\'"\n'
+               'else') if keep else ""
     return f"""#!/usr/bin/env bash
 # backupmanager: Proxmox Backup Server job '{job['name']}' — plain script, works without backupmanager.
 set -uo pipefail
@@ -199,6 +202,14 @@ echo "=== $(date) — backing up to $PBS_REPOSITORY"
 # 📂 a folder whose disk isn't mounted looks empty: backed up like that, the clean-up would push out the good backups one
 # by one. Such a folder is left out, and while one is, nothing old is removed
 SRCS=({" ".join(q(p) for p in job["sources"])}); ALL=({archives})
+BM_T0=$(date +%s); AWAY_DAYS={adv_value(job, "away_days")}   # old backups stay while a folder is away (0), for this many days, or are cleaned up all the same (-1)
+SINCE="$NOTES.hold-since"; BACKHELD="$NOTES.back-held"
+{AWAY_BASH}
+how_many() {{   # how many files a folder has; nothing said for very many (the whole system): counting those at every run takes too long
+    local N; [ "$1" = / ] && return 0
+    N=$(timeout 120 find "${{1%/}}/" -xdev -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -printf x 2>/dev/null | head -c 200001 | wc -c)
+    (( $? != 124 && N <= 200000 )) && echo "$N"; return 0
+}}
 had_files() {{ echo "$NOTES.had-files.$(printf '%s' "$1" | md5sum | cut -c1-12)"; }}
 not_mounted() {{   # FOLDER → the place in /etc/fstab it is on, or the usual places for drives, with nothing mounted there
     local T M
@@ -211,12 +222,22 @@ not_mounted() {{   # FOLDER → the place in /etc/fstab it is on, or the usual p
     case "$M" in /|/mnt|/media|/run|/run/media) return 0 ;; esac
     return 1
 }}
-GO=(); AWAY=(); EMPTY=0
+GO=(); AWAY=(); EMPTY=0; HERE=(); HAVE=(); FEWER=""
 for k in "${{!SRCS[@]}}"; do
     S="${{SRCS[$k]}}"
+    if [ ! -e "$S" ]; then
+        AWAY+=("$S"); echo "SKIPPED: $S isn't there - is its drive or share away? (Not coming back? Make the job again without it)"; continue
+    fi
     if [ -d "$S" ]; then
         if [ -n "$(find "${{S%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then
-            : > "$(had_files "$S")"
+            N=$(how_many "$S")
+            # (was it away or empty at the last runs, and does it hold fewer files than before that? The note has their number. None, as in
+            # one of an older version: it can't be told, and the old ones stay a while too)
+            WAS=$(cat "$(had_files "$S")" 2>/dev/null)
+            if [ -n "$(bm_since_lines "$SINCE" "$S")" ] || {{ [ -z "$WAS" ] && [[ " $(cat "$NOTES.skipped" 2>/dev/null) " == *" $S "* ]]; }}; then
+                if [ -z "$WAS" ] || [ -z "$N" ] || (( N < WAS )); then FEWER+="$S is back${{N:+ with $N files}}${{WAS:+ (it had $WAS)}}. "; fi
+            fi
+            HERE+=("$S"); HAVE+=("$N")
         elif not_mounted "$S"; then
             AWAY+=("$S"); echo "SKIPPED: $S is empty and no disk is mounted there (No disk belongs there? Put any file in it, or make the job again without it)"; continue
         elif [ -e "$(had_files "$S")" ]; then
@@ -225,10 +246,14 @@ for k in "${{!SRCS[@]}}"; do
     fi
     GO+=("${{ALL[$k]}}")
 done
-(( ${{#GO[@]}} )) || fail "nothing to back up: ${{AWAY[*]}} empty - is the disk mounted? No backup was made and no old one removed"
-WITHOUT=""
+(( ${{#GO[@]}} )) || fail "nothing to back up: ${{AWAY[*]}} empty or not there - is the disk mounted? No backup was made and no old one removed"
+WITHOUT=""; AWAY_HOLD=0
 if (( ${{#AWAY[@]}} )); then
-    WITHOUT="Left out, empty now - is the disk mounted? ${{AWAY[*]}}. No old backup is removed until it's back (the job's script and its output say more)."
+    for S in "${{AWAY[@]}}"; do bm_since_add "$SINCE" "" "$S"; done
+    if bm_away_over "$SINCE" "${{AWAY[@]}}"; then RULE="Old backups are cleaned up all the same (this job's own choice), so after a while none holds its files"
+    else AWAY_HOLD=1; RULE="No old backup is removed until it's back"; (( AWAY_DAYS > 0 )) && RULE="No old backup is removed for $AWAY_DAYS days"; fi
+    WITHOUT="Left out, empty or not there now - is the disk mounted? ${{AWAY[*]}}. $RULE (the job's script and its output say more)."
+    echo "$RULE."
     # (said when it starts or changes, then once a week)
     if [ "$(cat "$NOTES.skipped" 2>/dev/null)" != "${{AWAY[*]}}" ] || [ -n "$(find "$NOTES.skipped" -mtime +6 2>/dev/null)" ]; then
         {skip_alert}
@@ -251,6 +276,12 @@ OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
 proxmox-backup-client backup "${{GO[@]}}" --backup-id "$BACKUP_ID"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} "${{DEVS[@]}}" 2>&1 | tee "$OUT"
 [ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
 date +%s > "$NOTES"   # (the daily check reads when it last worked)
+for k in "${{!HERE[@]}}"; do echo "${{HAVE[$k]}}" > "$(had_files "${{HERE[$k]}}")"; [ -f "$SINCE" ] && bm_since_drop "$SINCE" "${{HERE[$k]}}"; done
+if [ -n "$FEWER" ]; then
+    echo $((BM_T0 + 30 * 86400)) > "$BACKHELD"
+    FEWER+="Files missing? They're in the backup from before it went away, so this job removes no old backup for 30 days (all as it should be? rm '$BACKHELD')."
+    WITHOUT+="${{WITHOUT:+ }}$FEWER"; echo "NOTE: $FEWER"
+fi
 SKIPPED=$(grep -i "skip mount point" "$OUT" | head -n 20); rm -f "$OUT"
 [ -n "$SKIPPED" ] && echo "NOTE: left out (network / cloud / system mounts, not this computer's files): $SKIPPED"
 {thin_if}

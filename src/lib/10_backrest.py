@@ -354,12 +354,24 @@ def br_added_problem(job: dict, added: list[str], snaps: list[str] | None = None
         if p in seen:
             return f"{a} is listed twice."
         seen.add(p)
-        if not os.path.exists(p) and _run_quiet(["sudo", "-n", "test", "-e", p], timeout=10)[0] != 0:
-            # (as you first; a folder only root may open — Docker's own, say — through sudo)
+        there = folder_or_file(p)
+        if there == "":
             return f"{a} isn't there (moved, renamed, or a drive that isn't plugged in?)."
+        if there == "file":
+            return f"{a} is a file: add the folder it's in ({os.path.dirname(p)})."
         if root_realpath(p) == "/":
             return f"{a} is a link to the whole computer: pick the folders to back up."
     return None
+
+
+def folder_or_file(p: str) -> str:
+    """What's there: "folder", "file" or "". As you first; a place only root may open (Docker's own, say) through sudo."""
+    if os.path.isdir(p):
+        return "folder"
+    for t, what in (("-d", "folder"), ("-e", "file")):
+        if (t == "-e" and os.path.exists(p)) or _run_quiet(["sudo", "-n", "test", t, p], timeout=10)[0] == 0:
+            return what
+    return ""
 
 
 def br_set_added(job: dict, added: list[str]) -> None:
@@ -465,15 +477,18 @@ def br_script(job: dict) -> str:
             order = [(7 + n if n < 3 else 17 + n, m) for n, m in enumerate(br_map_order(d.get("maps") or []))]
             inner_cases.append(f"      {i})\n" + "\n".join([
                 # (REAL/. — a directory and nothing else: a planted pipe or device can't hang or poke the root job)
+                # (a mapping of one file: nothing can be shown there that way. Left out and said — it stopped the whole destination)
+                f"        if [ -f {q(places[m['host']])} ]; then echo \"    a single file, left out: {_bash_dq(m['host'])}\"; else\n"
                 f"        exec {fd}<{q(places[m['host']] + '/.')} || {{ echo \"REFUSED: {_bash_dq(m['host'])} isn't a folder there now - not backed up\"; exit 22; }}\n"
                 f"        [ \"$(readlink /proc/self/fd/{fd})\" = {q(places[m['host']])} ] || {{ echo \"REFUSED: "
                 f"{_bash_dq(m['host'])} now leads to $(readlink /proc/self/fd/{fd}), not where it did when the plan was saved "
-                f"({_bash_dq(places[m['host']])}) - a folder swapped for a link? Not backed up.\"; exit 22; }}"
+                f"({_bash_dq(places[m['host']])}) - a folder swapped for a link? Not backed up.\"; exit 22; }}; fi"
                 for fd, m in order] + [
                 # (-c: the opened folder itself is mounted — without it, mount turns it back into a path, looked up again)
+                f"        if [ -e /proc/self/fd/{fd} ]; then\n"
                 f"        mount -c --rbind /proc/self/fd/{fd} {q(m['snap'])} || exit 21\n"
                 f"        exec {fd}<&-\n"
-                f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true" for fd, m in order]) +
+                f"        mount -o remount,bind,ro {q(m['snap'])} 2>/dev/null || true; fi" for fd, m in order]) +
                 " ;;")
             snapdirs += [m["snap"] for m in d.get("maps") or [] if m["snap"] not in snapdirs]
     mounts = ("    case \"${3:-0}\" in\n" + "\n".join(inner_cases) + "\n    esac") if inner_cases else ""
@@ -618,6 +633,7 @@ bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
+AWAY_DAYS={adv_value(job, "away_days")}   # a folder is away or empty: old snapshots stay until it's back (0), for this many days, or are cleaned up all the same (-1)
 {SFTP_KEEPALIVE_BASH}{DEST_THERE_BASH}use_dest() {{   # the repository, password and settings of destination N
   case "$1" in
 {chr(10).join(cases)}
@@ -745,6 +761,20 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
 RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(uname -n)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
+bm_had() {{ echo "{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$1" | md5sum | cut -c1-12)"; }}   # FOLDER → its note: it had files (its date: the last run)
+bm_had_time() {{ local N T; N=$(bm_had "$1"); T=$(stat -c %Y -- "$N" 2>/dev/null) || return 0; [ -s "$N" ] || T="e$T"; echo "$T"; }}   # ("e": see bm_before)
+bm_files_in() {{ [ -n "$(find "${{1%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; }}
+since_file() {{ echo "{BR_CACHE_DIR}/.hold-since-{jobhash}-$(repo_show | md5sum | cut -c1-12)"; }}
+# (a note of an older version — 2026.12.16.1: an empty file, made at a run's end — says nothing about runs that skipped the folder
+# since: each destination is asked once, after its backup, whether there were any)
+if [ -z "$DRY" ] && [ -n "$(find {q(BR_CACHE_DIR)}/ -maxdepth 1 -name '.had-files-{jobhash}-*' -empty -print -quit 2>/dev/null)" ]; then
+    for BM_D in $(seq 0 $((NDEST - 1))); do
+      ( use_dest "$BM_D"
+        for S in "${{KNOWN[@]}}"; do
+            [ -e "$(bm_had "$S")" ] && [ ! -s "$(bm_had "$S")" ] && bm_files_in "$S" && bm_since_maybe "$(since_file)" "$(bm_had_time "$S")" "$S"
+        done )
+    done
+fi
 for BM_D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$BM_D"; GONE=(); LINKAWAY=(); LINKSAY=()
@@ -764,7 +794,8 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     if [ "$REAL" = 1 ]; then
         GOP=(); GOS=(); for P in "${{PATHS[@]}}"; do
             if [ -f "$P" ] && bm_one_of "$P" "${{LINKS[@]#*::}}"; then LINKAWAY+=("$P"); LINKSAY+=("$P (a link leads to this file: name a folder instead)")
-            elif [ -d "$P" ] || [ -f "$P" ]; then GOP+=("$P")
+            elif [ -f "$P" ]; then LINKAWAY+=("$P"); LINKSAY+=("$P (a single file: root backs up folders here, so it was left out. Back to the plan's own paths, where it was backed up: Enter on the plan › 🔁)")
+            elif [ -d "$P" ]; then GOP+=("$P")
             else GONE+=("$P"); fi
         done
         for P in "${{INSIDE[@]}}"; do
@@ -787,6 +818,9 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     while IFS= read -r P; do
         P="${{P#*not its files: }}"; LINKAWAY+=("${{P%% leads to *}}"); LINKSAY+=("$P (a link: only the link was saved, not the files. $LINKTIP)")
     done < <(grep "^    only the link itself is saved, not its files: /" "$DLOG")
+    while IFS= read -r P; do
+        P="${{P#*left out: }}"; LINKAWAY+=("$P"); LINKSAY+=("$P (a single file: it can't be shown at the plan's path, so it was left out. Map the folder it's in instead, or take that mapping out: ✏️ Edit)")
+    done < <(grep "^    a single file, left out: /" "$DLOG")
     SNAP=$(grep -oE "^snapshot [0-9a-f]+ saved" "$DLOG" | tail -n 1 | awk '{{print $2}}')
     ADDED=$(grep -E "^Added to the repository" "$DLOG" | tail -n 1 | sed 's/^Added to the repository: //')
     DONE="${{SNAP:+snapshot $SNAP}}${{ADDED:+, added $ADDED}}"
@@ -820,34 +854,36 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         SRC_EMPTY=1
         for S in "${{EMPTYCHK[@]}}"; do
             [ -d "$S" ] && [ ! -L "${{S%/}}" ] || {{ SRC_EMPTY=0; break; }}
-            [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
+            [ -n "$(find "${{S%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
         done
     fi
     # (skipped, or not there at the place its container path stands for: the snapshot is made without it, and the old ones hold
     # its last good copy)
     if [ "$REAL" != 1 ]; then for S in "${{KNOWN[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
-    AWAY=("${{GONE[@]}}" "${{LINKAWAY[@]}}"); MEANT=()
+    AWAY=("${{GONE[@]}}"); MEANT=()
     # (empty now, with files at an earlier run, while others still have theirs: a drive that isn't mounted looks just like that)
     HADNOTE=""
     if [ "$SRC_EMPTY" != 1 ]; then for S in "${{KNOWN[@]}}"; do
         [ -d "$S" ] && [ ! -L "${{S%/}}" ] || continue      # (a link by now: said above)
-        HN="{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$S" | md5sum | cut -c1-12)"
-        if [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then {{ : > "$HN" && touch -d "@$BM_T0" "$HN"; }} 2>/dev/null
+        HN=$(bm_had "$S")
+        if bm_files_in "$S"; then {{ echo "$BM_T0" > "$HN" && touch -d "@$BM_T0" "$HN"; }} 2>/dev/null
         elif [ -e "$HN" ]; then GONE+=("$S (empty now, it had files before)"); AWAY+=("$S"); HADNOTE="$HADNOTE $HN"
         else MEANT+=("$S"); fi      # (its note was taken away: meant to be empty)
     done; fi
     # (away or empty: since when is noted, for this destination. Back: is a file missing that the snapshot from before holds? Then
     # that one is marked to be kept for 30 days — the newest ones are all without it, and this very clean-up would remove it)
     BACK_HOLD=0; BM_RF=("${{FLAGS[@]}}"); BM_HOSTF=(--host "$HOST")
-    SINCE_F="{BR_CACHE_DIR}/.hold-since-{jobhash}-$(repo_show | md5sum | cut -c1-12)"; HELD_F="${{SINCE_F/hold-since/held}}"
+    SINCE_F=$(since_file); HELD_F="${{SINCE_F/hold-since/held}}"; AWAY_HOLD=0
     [ "$SRC_EMPTY" = 1 ] && AWAY+=("${{EMPTYCHK[@]}}")
+    # (the plan's own choice, in ⚙️ Advanced, is about folders that are away or empty. One that leads elsewhere, or a single file: always held)
+    [ $(( ${{#AWAY[@]}} + ${{#LINKAWAY[@]}} )) -gt 0 ] && AWAY_HOLD=1
     if [ ${{#KEEP[@]}} -eq 0 ] || [ -z "$FIRST_TAG" ]; then rm -f -- "$SINCE_F"      # (nothing is ever thinned)
-    elif [ ${{#AWAY[@]}} -gt 0 ]; then
-        for S in "${{AWAY[@]}}"; do
-            bm_since_add "$SINCE_F" "$(stat -c %Y -- "{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$S" | md5sum | cut -c1-12)" 2>/dev/null)" "$S"
-        done
-    elif [ -f "$SINCE_F" ]; then
-        BACKF=(); for S in "${{KNOWN[@]}}" "${{PATHS[@]}}"; do [[ " ${{MEANT[*]}} " == *" $S "* ]] || BACKF+=("$S"); done
+    else
+        for S in "${{AWAY[@]}}" "${{LINKAWAY[@]}}"; do bm_since_add "$SINCE_F" "$(bm_had_time "$S")" "$S"; done
+        [ ${{#LINKAWAY[@]}} -eq 0 ] && bm_away_over "$SINCE_F" "${{AWAY[@]}}" && AWAY_HOLD=0
+    fi
+    if [ $AWAY_HOLD = 0 ] && [ -f "$SINCE_F" ]; then
+        BACKF=(); for S in "${{KNOWN[@]}}" "${{PATHS[@]}}"; do bm_one_of "$S" "${{MEANT[@]}}" "${{AWAY[@]}}" || BACKF+=("$S"); done
         BLINES=$(bm_since_lines "$SINCE_F" "${{BACKF[@]}}")
         if [ -n "$BLINES" ]; then
             BM_BACK_ALL=""; [ "$REAL" = 1 ] || BM_BACK_ALL=1
@@ -855,8 +891,9 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         fi
         if [ $BACK_HOLD = 2 ]; then
             echo "      ⚠️ a folder that was away or empty is back, and the snapshot from before couldn't be looked at or marked to keep: old snapshots were NOT thinned, the next run tries again" | tee -a "$RES"; RES_RC=3
-        else
-            rm -f -- "$SINCE_F"
+        else      # (compared: forgotten, but not a folder that's still away)
+            BLINES=""; [ ${{#AWAY[@]}} -gt 0 ] && BLINES=$(bm_since_lines "$SINCE_F" "${{AWAY[@]}}")
+            if [ -n "$BLINES" ]; then printf '%s\n' "$BLINES" > "$SINCE_F"; else rm -f -- "$SINCE_F"; fi
         fi
         if [ $BACK_HOLD = 1 ]; then
             : > "$HELD_F"
@@ -871,12 +908,17 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     if [ ${{#LINKSAY[@]}} -gt 0 ]; then
         {{ printf '      🔗 %s\\n' "${{LINKSAY[@]}}"; echo "      Old snapshots were NOT thinned: they may hold files that aren't backed up now"; }} | tee -a "$RES"; RES_RC=3
     fi
+    THIN="Old snapshots were NOT thinned: they hold its last good copy"
+    [ $AWAY_HOLD = 1 ] || THIN="Old snapshots are cleaned up all the same (this plan's own choice, in ⚙️ Advanced), so after a while none holds its files"
     if [ ${{#GONE[@]}} -gt 0 ]; then
-        echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. Old snapshots were NOT thinned: they hold its last good copy${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
-    elif [ ${{#LINKSAY[@]}} -gt 0 ]; then
-        echo "Retention: not this run (see above)."
+        echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. $THIN${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
+    elif [ "$SRC_EMPTY" = 1 ] && [ $AWAY_HOLD = 0 ]; then
+        echo "      ⚠️ its folders hold no files (deleted by mistake?). $THIN" >> "$RES"; RES_RC=3
     elif [ "$SRC_EMPTY" = 1 ]; then
         echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
+    fi
+    if [ $AWAY_HOLD = 1 ]; then
+        echo "Retention: not this run (see above)."
     elif [ "$BACK_HOLD" != 0 ]; then
         echo "Retention: not this run (see above)."
     elif [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then

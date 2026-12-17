@@ -1232,6 +1232,12 @@
             keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))
             unlock_on = merge_auto_unlock(keep, other)
             # both plans' pre-backup steps (a database dump…) run before the merged plan
+            careful_merge(keep, other, "backrest")
+            left = br_notes_hand_over(other, keep)      # (before its timer can run: a backup kept for 30 days stays kept)
+            if left:
+                keep.clear()
+                keep.update(before)
+                return False, left
             have = {_step_key(x) for x in keep.get("pre_steps") or []}
             for st in other.get("pre_steps") or []:
                 if _step_key(st) not in have:
@@ -1257,6 +1263,10 @@
         before = json.loads(json.dumps(keep))
         if kind == "restic" and mode == "copy" and env_login_clash(keep, other):
             mode = "backup"    # (both need a login of the same kind: a copy could never run — its own backup instead)
+        try:      # (before its files are written: its timer may run at once, and clean up a backup that was promised to stay)
+            notes = held_hand_over(kind, other, keep)
+        except OSError as e:
+            return False, f"the notes about backups that are kept couldn't be handed over ({e.strerror or e})"
         merge_jobs(keep, other, schedule, excl, mode, kind)
         keep["timer_enabled"] = bool(before.get("timer_enabled", True) or other.get("timer_enabled", True))
         ok, msg = write_whole_job(kind, keep, self.state)      # (with the steps and limits that came with the job folded in)
@@ -1266,6 +1276,7 @@
                              ") — turn it on from the job's row (Toggle Timer) or with "
                              f"systemctl --user enable --now {job_stem(kind, keep)}.timer")
         if not ok:
+            hand_over_undo(notes)
             keep.clear()
             keep.update(before)
             if not keep.get("limits"):
@@ -1277,8 +1288,6 @@
                                  f"\n⚠️ '{keep['name']}' couldn't be put back as it was either ({msgb}): open it with ✏️ Edit and save it.")
         pool.remove(other)
         if kind == "restic":
-            with contextlib.suppress(OSError):
-                held_hand_over(other, keep)
             remove_restic_job_files(other["name"], other)
         else:
             remove_backup_job_files(kind, other["name"], other)

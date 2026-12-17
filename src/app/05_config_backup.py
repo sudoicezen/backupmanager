@@ -1403,6 +1403,10 @@
 
     def _skipped_folders_menu(self, kind: str, job: dict) -> None:
         """📂 A folder of the job that its runs skip for now: what to do about it, one by one."""
+        after = adv_value(job, "away_days")
+        rule = "no old backup is removed, so its last good copies stay" if after == 0 else \
+            f"no old backup is removed for {after} days, then they're cleaned up again (your choice for this job, ⚙️ Advanced)" if after > 0 else \
+            "old backups are cleaned up all the same (your choice for this job, ⚙️ Advanced), so after a while none holds its files"
         empty_all = emptied_folders(kind, job)       # (every folder was empty: backed up, but nothing old is thinned)
         gone = list(dict.fromkeys([*skipped_folders(kind, job), *empty_all]))
         if not gone:
@@ -1437,10 +1441,10 @@
                              "as it has files again, they're backed up too. Old backups are cleaned up again.")
             empty = os.path.isdir(path) and not os.path.islink(path)
             self._menu_fns(f"📂 {path}\n" + ("It held no files at the last run, like all of this job's folders. Until it has files "
-                           "again, no old backup is removed, so the last good copies stay (Prune Now waits too)." if path in empty_all else
+                           f"again, {rule}{' (Prune Now waits too)' if after == 0 else ''}." if path in empty_all else
                            "It's there, but empty, or its .sync marker is missing." if empty else "It isn't "
                            "there: is its drive or share away?") + ("" if path in empty_all else " Its runs skip it, the job's other "
-                           "folders are backed up, and no old backup is removed, so its last good copies stay. It's picked up again "
+                           f"folders are backed up, and {rule}. It's picked up again "
                            "by itself as soon as it's back."), [
                                ("⏳ Leave it like this (nothing to do)", lambda: None),
                                *([("✅ It's meant to be empty", lambda: self._confirm(

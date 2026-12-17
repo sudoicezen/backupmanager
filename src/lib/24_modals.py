@@ -470,7 +470,7 @@ class ResticJobModal(EscModal):   # → dict | None
         src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
-        self.adv = {k: src[k] for k in ("hold_days",) if k in src}     # (⚙️ Advanced…)
+        self.adv = {k: src[k] for k in adv_keys(src, "restic") if k in src}     # (⚙️ Advanced…)
         self.known: dict[str, str] = dict(src.get("extra_known") or {})      # repository picked from 'already in use' → its password file
 
     def compose(self) -> ComposeResult:

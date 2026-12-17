@@ -54,6 +54,9 @@
         fields.append(self._presteps_field("backrest", draft, lambda m: {
             **job, "maps": [{"host": x["host"], "snap": x["container"]} for x in parse_mappings(m.collect()["maps"])[0]]}))
 
+        adv = {k: job[k] for k in adv_keys(job, "backrest") if k in job}
+        fields.append(self._adv_field("backrest", adv))
+
         def validate(v: dict) -> str | None:
             why = oncalendar_problem(v.get("sched-custom") or "")
             if why:
@@ -71,6 +74,9 @@
             if bad:
                 return bad
             for m in maps:
+                if m["host"].rstrip("/") not in [x["host"].rstrip("/") for x in job.get("maps") or []] and \
+                        not os.path.isdir(m["host"]) and os.path.exists(m["host"]):
+                    return f"{m['host']} is a file: map the folder it's in."
                 g = path_guard(m["container"])
                 if g and m["container"] not in ("/mnt", "/srv", "/media", "/opt"):
                     return f"{m['container']}: {g}."
@@ -106,6 +112,7 @@
             if pick_dests:
                 for i, d in enumerate(br_dests(new)):
                     d["disabled"] = not v.get(f"dest{i}")
+            new.update(adv)
             new["pre_steps"], new["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
             lim = new.setdefault("limits", {})
             unlock = bool(lim.get("auto_unlock")) != bool(v.get("auto_unlock"))
@@ -197,8 +204,7 @@
         again (restic stores content, not paths); older snapshots stay and still restore to the right place."""
         name = job.get("plan_id") or job["name"]
         if job.get("real_paths"):
-            self._result("🔁 Real paths", True, f"'{name}' already backs up the real folders:\n  " +
-                         "\n  ".join(br_live_paths(job)))
+            self._br_real_paths_back(job)
             return
         maps = job.get("maps", [])
         # (every destination's: they all switch)
@@ -213,8 +219,13 @@
             return
         if not self._prime_sudo():
             return
-        gone = [r for _p, rs in pairs for r in rs
-                if subprocess.run(["sudo", "-n", "test", "-e", r], capture_output=True).returncode]
+        there = {r: folder_or_file(r) for _p, rs in pairs for r in rs}
+        files = [r for r, what in there.items() if what == "file"]
+        if files:      # (root's layer is put over folders: the plan stopped at every run, its other folders too)
+            self._result("🔁 Real paths", False, "These are single files, and with real paths root only backs up folders:\n  " +
+                         "\n  ".join(files) + "\n\nThe plan stays as it is, and goes on backing them up.")
+            return
+        gone = [r for r, what in there.items() if not what]
         if gone:
             self._result("🔁 Real paths", False, "These folders don't exist on this computer, so the backup would "
                          "fail:\n  " + "\n  ".join(gone) + "\n\nFix the mapping (✏️ Edit…) or create them first.")
@@ -260,6 +271,35 @@
                 ("▶ Run the first backup now (recommended — the slow one, while you're watching)", run),
                 ("⏰ Let the timer do it at its next run", lambda: None)])
         self._confirm(f"🔁 Switch '{name}' to the real paths?", body, "🔁 Switch", go, variant="warning")
+
+    def _br_real_paths_back(self, job: dict) -> None:
+        """It reads the real folders: say which, and offer the plan's own paths again."""
+        name = job.get("plan_id") or job["name"]
+        now = f"'{name}' already backs up the real folders:\n  " + "\n  ".join(br_live_paths(job))
+        if job.get("added_paths"):
+            self._result("🔁 Real paths", True, now + "\n\nBack to the plan's own paths? Take its ➕ added folders out first (✏️ Edit).")
+            return
+
+        def back() -> None:
+            if not self._prime_sudo():
+                return
+            prev = json.loads(json.dumps(job))
+            for d in br_dests(job):
+                d.pop("real_paths", None)
+            ok, msg = install_br_job(job, None)
+            if not ok:
+                left = br_put_back(job, prev)
+                self._result("🔁 Real paths", False, f"Couldn't update the plan{'' if left else ' (nothing changed)'}: {msg}" +
+                             (f"\n\n{left}" if left else ""))
+                return
+            save_state(self.state)
+            self.refresh_all()
+            self._result("🔁 Real paths", True, f"'{name}' uses its own paths again, as Backrest did. Its next run reads every file once; nothing "
+                         "is uploaded again, and every snapshot stays.")
+        self._menu_fns(now, [("Leave it like this (recommended)", lambda: None), ("↩ Back to the plan's own paths…", lambda: self._confirm(
+            f"Back to '{name}'s own paths?", "New snapshots hold its folders under the names Backrest used:\n  " +
+            "\n  ".join(dict.fromkeys(p for d in br_dests(job) for p in d.get("paths") or [])) +
+            "\n\nNothing is uploaded again, and snapshots made since the switch stay.", "↩ Go back", back, variant="warning"))])
 
     def _handle_backrest_button(self, bid: str, forced: dict | None = None) -> bool:
         if not bid.startswith("btn-br-"):

@@ -25,6 +25,16 @@
                           *getattr(self, "_engine_health_cache", {}).get(f"{engine}:{j['name']}", ("…", "…")))
         self._engine_health_at = 0.0
 
+    def _adv_field(self, kind: str, adv: dict) -> dict:
+        """A form row: ⚙️ Advanced… and whether anything there isn't as recommended. The choices are kept in `adv` until Save."""
+        def press(modal) -> None:
+            def chosen(v: dict | None) -> None:
+                if v is not None:
+                    adv.update(adv_from(v))
+                    modal.set_status("advanced", adv_summary(adv, kind, {}))
+            self.push_screen(FormModal("⚙️ Advanced", adv_fields(adv, kind, {}), "Use These", "primary", adv_problem), chosen)
+        return {"kind": "button", "id": "advanced", "label": "⚙️ Advanced…", "status": adv_summary(adv, kind, {}), "on_press": press}
+
     def _backup_job_fields(self, engine: str, j: dict, editing: bool) -> list[dict]:
         eng = BACKUP_ENGINES[engine]
         cur_sched = j.get("schedule", "*-*-* 02:00:00")
@@ -149,9 +159,11 @@
 
         draft = {"pre_steps": [dict(x) for x in base.get("pre_steps") or []], "pre_strict": bool(base.get("pre_strict"))}
 
+        adv = {k: base[k] for k in adv_keys(base, engine) if k in base}
+
         def handle(v: dict | None) -> None:
             if v:
-                v.update(pre_steps=draft["pre_steps"], pre_strict=draft["pre_strict"])
+                v.update(pre_steps=draft["pre_steps"], pre_strict=draft["pre_strict"], adv=adv)
                 self._save_backup_entry(engine, v, existing)
 
         title = f"🛡️ Edit {eng['label']} Job: {existing['name']}" if editing else (
@@ -162,6 +174,7 @@
         fields.append(self._presteps_field(engine, draft, lambda m: {
             "name": sanitize_slug(m.collect().get("name") or base.get("name", "")) or "new-job",
             "sources": list(m.collect().get("source") or [])}))
+        fields.append(self._adv_field(engine, adv))
         self.push_screen(FormModal(title, fields, "Save Job", "success", validate), handle)
 
     def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
@@ -203,6 +216,7 @@
             "password_file": pass_file,
             "import_existing": bool(v.get("import")),
             "timer_enabled": True,
+            **(v.get("adv") or {}),
         }
         if eng["dwm"]:
             job.update({k: int(v.get(k) or 0) for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly")})

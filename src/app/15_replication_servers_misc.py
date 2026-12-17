@@ -363,6 +363,7 @@
                          "Proxmox's client repository (pbs-client) — see pbs.proxmox.com › Documentation › Backup "
                          "Client Installation — then: sudo apt install proxmox-backup-client.")
             return
+        adv: dict = {}
         fields = [
             {"kind": "input", "id": "name", "label": "Name:", "value": "pbs-home"},
             {"kind": "input", "id": "repo", "label": "Repository (user@realm@server:datastore):",
@@ -375,7 +376,8 @@
              "options": [("Every night 02:30", "*-*-* 02:30:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
                          ("Only when I start it", "manual")]},
             {"kind": "input", "id": "keep", "label": "Keep daily/weekly/monthly (empty = the server prunes):",
-             "value": "7/4/6"}]
+             "value": "7/4/6"},
+            self._adv_field("pbs", adv)]
 
         def validate(v: dict) -> str | None:
             if not re.match(r"^[A-Za-z0-9_.-]+$", v["name"].strip()):
@@ -406,7 +408,7 @@
                    "fingerprint": v["fp"].strip(), "namespace": v["ns"].strip(),
                    "sources": parse_source_lines(v["src"]),
                    "schedule": v["schedule"],
-                   "keep": dict(zip(("daily", "weekly", "monthly"), kd)) if kd else {}}
+                   "keep": dict(zip(("daily", "weekly", "monthly"), kd)) if kd else {}, **adv}
             own = pbs_own_id([*self.state.get("pbs_jobs", []), job], job)
             if own:
                 job["backup_id"] = own
@@ -735,7 +737,12 @@
         def go() -> None:
             made = []
             for i in sorted(idxs, reverse=True):      # from the back, so the numbers stay right
-                new = split_restic_dest(job, i, self.state)
+                try:
+                    new = split_restic_dest(job, i, self.state)
+                except OSError as e:
+                    made.append(f"❌ {restic_repos(job)[i - 1]['repo']} stays in '{job['name']}': the notes about its backups that are kept "
+                                f"couldn't go along ({e.strerror or e})")
+                    continue
                 ok, msg = write_whole_job("restic", new, self.state)      # (its limits too: they were shown and didn't apply)
                 made.append(("✅ " if ok or "timer" in msg else "⚠️ ") + f"'{new['name']}' → {new['repo']}" +
                             ("" if ok else f" ({msg[:120]})"))
@@ -743,7 +750,7 @@
             save_state(self.state)
             log_activity("Merge", f"Split {len(idxs)} destination(s) off '{job['name']}'", "\n".join(made))
             self.refresh_all()
-            self._result("✂️ Split", True, "\n".join(made) + f"\n\n'{job['name']}' keeps {restic_repos(job)[0]['repo']}"
+            self._result("✂️ Split", not any(m.startswith("❌") for m in made), "\n".join(made) + f"\n\n'{job['name']}' keeps {restic_repos(job)[0]['repo']}"
                          + ("" if ok or "timer" in msg else f"\n⚠️ {msg}") + "\n\nEach job has the same folders, "
                          "schedule and excludes; every repository keeps its history." + note)
         self._confirm("✂️ Split it?", f"{len(idxs)} destination(s) of '{job['name']}' become separate jobs again "
@@ -770,6 +777,9 @@
                 if m.pop("disabled", None):   # (a plan of its own has its timer: switched off, every run would fail)
                     res.append(f"▶ {m['plan_id']} was switched off as a destination: it backs up again now")
                 self.state["backrest_jobs"].append(m)
+                left = br_notes_hand_over(leader, m)
+                if left:
+                    res.append(f"⚠️ {m['plan_id']}: {left}")
                 ok, msg = install_br_job(m, None)
                 # (its own repository check comes back too — the merge had taken its timer away)
                 if ok and (m.get("check") or {}).get("enabled"):

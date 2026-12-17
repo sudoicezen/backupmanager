@@ -629,10 +629,13 @@ for (( i = 0; i < N_REPOS; i++ )); do
 {size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
     # (since when a folder is away, or all are empty: once it's back, the backup from before is compared — see bm_back_engine)
+    # (Kopia keeps a history of its own for each folder: one that's skipped loses nothing)
     bm_since_skips "$TARGET_NAME"{" all-only" if label == "Kopia" else ""}
-    if (( ${{#SRC_SKIPPED[@]}} )) && [[ "{label}" != Kopia ]]; then    # (Kopia keeps a history of its own for each folder)
+    AWAY_HOLD=0; bm_away_hold "$TARGET_NAME"{" all-only" if label == "Kopia" else ""} && AWAY_HOLD=1
+    (( SRC_EMPTY && ! AWAY_HOLD )) && NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left). Old {kind_word} are cleaned up all the same (this job's own choice, in ⚙️ Advanced): get files back while there are any: ♻️ Get a File Back."
+    if (( AWAY_HOLD && ${{#SRC_SKIPPED[@]}} )) && [[ "{label}" != Kopia ]]; then
         log_line "Retention held: ${{#SRC_SKIPPED[@]}} folder(s) skipped - the old {kind_word} hold their last good copies."
-    elif [[ "$SRC_EMPTY" == 1 ]]; then
+    elif (( AWAY_HOLD )); then
         log_line "WARNING: the source has no files left (only its .sync marker) - old {kind_word} on $TARGET_NAME were kept, not thinned"
         NOTES+=$'\n'"⚠️ $TARGET_NAME: the folders being backed up are EMPTY (only their .sync marker left) - deleted by mistake? Old {kind_word} were kept (none thinned) so a good copy stays. Get files back: ♻️ Get a File Back."
     elif bm_back_engine "$TARGET_NAME" {label.lower()}; then :      # (said there)
@@ -1006,9 +1009,9 @@ backup_current() {{
     # (Kopia thins old snapshots by itself right after making one: with the folders EMPTY (deleted by mistake?) the
     # empty snapshot would push the good ones out — so this run keeps every one; the next normal run sets it back)
     local KL={1 if any(int(job.get(k, d) or 0) for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0))) else 999999}   # (every keep number 0: no rule, so all are kept)
-    [[ "$SRC_EMPTY" == 1 ]] && KL=999999
+    [[ "$SRC_EMPTY" == 1 ]] && ! bm_away_over "$(bm_since_file "$TARGET_NAME")" "${{SRC_EMPTIED[@]}}" && KL=999999
     # (the first run with files again, and 30 days from then when some are missing: looked at after it — see bm_back_engine)
-    [[ -s "$(bm_since_file "$TARGET_NAME")" || -n "$(bm_kept_ids "$TARGET_NAME")" ]] && KL=999999
+    [[ -n "$(bm_since_back "$TARGET_NAME")" || -n "$(bm_kept_ids "$TARGET_NAME")" ]] && KL=999999
     # (one dated later than now — the clock was, or is, wrong: every one is kept until that's past)
     for S in "${{SOURCE_DIRS[@]}}"; do
         M=$(kopia snapshot list --json "$S" 2>/dev/null | bm_clock_odd); [[ -n "$M" ]] || continue
@@ -1412,13 +1415,22 @@ backup_current() {{
     # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
     # (only the one THIS computer left: another computer with a job of this name may be writing its own right now —
     # it was deleted under it, and that backup failed. Its name is noted before it's written)
-    local HALF HL
+    # (the note is on the disk before the archive is begun: a power cut took it along, and the half one stayed for good)
+    local HALF HL LEFT="" HRC
     HL="$(made_list).partial"
-    HALF=$(head -n 1 -- "$HL" 2>/dev/null)
-    if [[ "$HALF" == "$PREFIX"-[0-9][0-9][0-9][0-9]-*.partial && "$HALF" != */* ]]; then
-        if is_remote; then rclone deletefile "$(dest_path "$HALF")" >/dev/null 2>&1; else rm -f -- "$(dest_path "$HALF")"; fi
+    while IFS= read -r HALF; do
+        [[ "$HALF" == "$PREFIX"-[0-9][0-9][0-9][0-9]-*.partial && "$HALF" != */* ]] || continue
+        if is_remote; then rclone deletefile "$(dest_path "$HALF")" >/dev/null 2>&1; HRC=$?; (( HRC == 3 || HRC == 4 )) && HRC=0      # (3, 4: it isn't there)
+        else rm -f -- "$(dest_path "$HALF")"; HRC=$?; fi
+        (( HRC == 0 )) || LEFT+="$HALF"$'\n'      # (couldn't be removed now: the next run tries again)
+    done < <(cat -- "$HL" 2>/dev/null)
+    printf '%s%s\n' "$LEFT" "$NAME.partial" > "$HL" 2>/dev/null
+    bm_flush_one "$HL" file && bm_flush_one "$LOG_DIR" file || log_line "NOTE: $HL isn't safely on the disk ($BM_FLUSH_WHY) - after a power cut now, a half archive would stay in $DEST"
+    if ! is_remote; then      # (from before that, or another computer's: which, nobody can tell)
+        while IFS= read -r HALF; do
+            log_line "NOTE: $HALF is the half of an archive that was cut off - if no other computer is writing it, delete it by hand"
+        done < <(find "$DEST/" -maxdepth 1 -type f -name "$(bm_literal "$PREFIX")-[0-9][0-9][0-9][0-9]-*.partial" ! -name "*.pwcheck.*" -mtime +1 2>/dev/null)
     fi
-    echo "$NAME.partial" > "$HL" 2>/dev/null
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
@@ -1508,9 +1520,8 @@ def kopia_make_local_folders(job: dict, only: list[str] | set[str] | None = None
         if r.get("import_existing") or not repo.startswith("/") or os.path.exists(repo):
             continue
         par = os.path.dirname(repo)
-        unplugged = re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par)
         try:
-            if unplugged or not os.path.isdir(par):
+            if not os.path.isdir(par) or drive_looks_away(par):
                 raise OSError
             os.mkdir(repo, 0o700)
         except OSError:
@@ -1533,7 +1544,8 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     log_dir = backup_logs_dir(engine)
     log_dir.mkdir(parents=True, exist_ok=True)
     unit_base = backup_unit_base(engine, slug)
-    body = src_empty_skip_bash(job, engine) + "\n" + \
+    body = src_empty_skip_bash(job, engine) + f"\nAWAY_DAYS={adv_value(job, 'away_days')}   # a folder is away or empty: old backups stay " \
+        "until it's back (0), for this many days, or are cleaned up all the same (-1)\n" + \
         {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(

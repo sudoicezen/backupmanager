@@ -218,9 +218,14 @@
                 return
 
             def test() -> None:
-                checkin_send("ok", "backupmanager", "test")
-                self.set_status("📡 Test check-in sent as '" + checkin_slug(socket.gethostname().split(".")[0],
-                                                                            "backupmanager", "test") + "'.")
+                def work_() -> None:
+                    ok_t = checkin_send("ok", "backupmanager", "test", test=True)
+                    self.call_from_thread(self._result, "🧪 Test check-in", ok_t, (
+                        "The service took it, as '" + checkin_slug(socket.gethostname().split(".")[0], "backupmanager", "test") + "'.") if ok_t else
+                        "The service didn't take it, so no job's check-in would arrive either. Check the " +
+                        ("address and the ping key" if new["kind"] == "hc" else "address") + " (📡 Check-ins), and that this computer is online.")
+                self.set_status("📡 Sending a test check-in…")
+                self.run_worker(work_, thread=True, group="notify")
             self._menu_fns(f"📡 {msg}", [
                 ("🔄 Update sync jobs and Backrest plans so they report in too", self._checkin_apply),
                 ("🧪 Send a test check-in now", test),
@@ -707,6 +712,9 @@
     def _notify_digest(self) -> None:
         def work_() -> None:
             text, nbad = health_report(self.state)
+            look = needs_a_look(self.state)
+            if look:
+                text, nbad = text + "\n\nAlso needs a look:\n" + "\n".join(f"⚠️ {x}" for x in look), nbad + len(look)
             errs = send_notifications(self.state, f"📰 Backup summary — {socket.gethostname()}" +
                                       (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Backup summary")
             self.call_from_thread(self.set_status, "📰 Summary sent." if not errs else "⚠️ " + "; ".join(errs))

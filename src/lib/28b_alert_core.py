@@ -100,19 +100,20 @@ def tag_payload(payload: dict, source: str, detail: str = "") -> dict:
     return payload
 
 
-def checkin_send(mode: str, source: str, name: str) -> None:
-    """Called for every job message (--notify): success → ok, failure → fail. Never raises."""
+def checkin_send(mode: str, source: str, name: str, test: bool = False) -> bool:
+    """Called for every job message (--notify): success → ok, failure → fail. Never raises. With test: did the service take it?"""
     if not CHECKIN_BIN.exists() or mode not in ("ok", "fail", "start"):
-        return
+        return False
     try:
         if CHECKIN_BIN.stat().st_mode & 0o077:   # (made before .104: readable by everyone — it holds the ping key)
             os.chmod(CHECKIN_BIN, 0o700)
     except OSError:
         pass
     try:
-        subprocess.run(["bash", str(CHECKIN_BIN), mode, source or "job", name or ""], capture_output=True, timeout=45)
+        return subprocess.run(["bash", str(CHECKIN_BIN), mode, source or "job", name or ""], capture_output=True, timeout=45,
+                              env={**os.environ, "BM_CHECKIN_TEST": "1"} if test else None).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        pass
+        return False
 
 
 ALERT_ERRORS_FILE = Path.home() / ".config" / "backupmanager" / "alert-errors.log"

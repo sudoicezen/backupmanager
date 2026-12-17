@@ -93,6 +93,13 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 ---
 
 
+## After a first sync you're asked who should hear about trouble (the owner, 2026-12-17)
+
+Planned for the next release.
+
+- Only the first-backup guide asked this. Somebody with syncs alone could have one stop and wait for an answer without knowing. Now a new sync asks the same question when no alerts are set up: once, and not for a sync whose own alerts are off.
+- The desktop notification is recommended only where it can show (a desktop session, and notify-send installed). Otherwise phone or email comes first, also in the first-backup guide, which recommended the desktop on servers too.
+
 ## What a sync leaves behind when a drive is away, half there, or the wrong one (decided 2026-12-17)
 
 Planned for the next release. Found by pulling and swapping drives in a test computer.

@@ -796,6 +796,12 @@
         then = getattr(self, "_sync_saved_then", {}).pop(job["id"], None)
         if then:
             then(job, ok, msg + note + extra)
+        # (a sync can stop and wait for an answer: with no alerts set up nobody would know. Asked once, like after a first backup)
+        if ok and new and (job.get("alert") or "") != "off" and not os_alerts_go_to(self.state, {}) and \
+                not (self.state.get("notify") or {}).get("asked_sync"):
+            self.state.setdefault("notify", {})["asked_sync"] = True
+            save_state(self.state)
+            self._ask_who_hears(f"✅ The sync '{job.get('label') or job['id']}' is set up. 🔔 Who should hear about it when it fails, or stops to ask you something?")
 
     # --- LOST / REPLACED .sync MARKERS ---
     def _open_lost_markers(self) -> None:

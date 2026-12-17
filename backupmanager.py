@@ -55182,6 +55182,12 @@ class BackupManagerApp(App):
         then = getattr(self, "_sync_saved_then", {}).pop(job["id"], None)
         if then:
             then(job, ok, msg + note + extra)
+        # (a sync can stop and wait for an answer: with no alerts set up nobody would know. Asked once, like after a first backup)
+        if ok and new and (job.get("alert") or "") != "off" and not os_alerts_go_to(self.state, {}) and \
+                not (self.state.get("notify") or {}).get("asked_sync"):
+            self.state.setdefault("notify", {})["asked_sync"] = True
+            save_state(self.state)
+            self._ask_who_hears(f"✅ The sync '{job.get('label') or job['id']}' is set up. 🔔 Who should hear about it when it fails, or stops to ask you something?")
 
     # --- LOST / REPLACED .sync MARKERS ---
     def _open_lost_markers(self) -> None:
@@ -79367,6 +79373,30 @@ class BackupManagerApp(App):
             name, n = f"{base}-{n}", n + 1
         return name
 
+    def _ask_who_hears(self, title: str, then=None) -> None:
+        """No alerts are set up: ask once who should hear about trouble. THEN runs after any answer."""
+        go_on = then or (lambda: None)
+        tool = bool(shutil.which("notify-send"))
+        screen = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+        def desktop_on() -> None:
+            self.state.setdefault("notify", {})["desktop"] = True
+            save_state(self.state)
+            self.notify("🖥 Desktop notifications are on (more choices: 🔔 Alerts)." if tool else
+                        "🖥 Desktop notifications are on, but nothing shows until notify-send is installed: libnotify-bin "
+                        "(Debian/Ubuntu) or libnotify.", severity="information" if tool else "warning", timeout=8 if tool else 20)
+            go_on()
+
+        def others() -> None:
+            self._switch_to_view("view-notify")
+            go_on()
+        # (recommended only where it can show: never on a server without a desktop)
+        desk = ("🖥 A notification on this computer's desktop" + (
+            " (needs notify-send, which isn't installed)" if not tool else
+            " (recommended — nothing to set up)" if screen else " (shows only while you're logged in to a desktop here)"), desktop_on)
+        phone = ("📱 My phone or email (ntfy, email, Discord…) — opens 🔔 Alerts" + ("" if tool and screen else " (recommended)"), others)
+        self._menu_fns(title, [*([desk, phone] if tool and screen else [phone, desk]), ("Nobody for now", go_on)])
+
     def _firstrun_after_create(self, job: dict, name: str, engine: str, pw_saved: bool = False) -> None:
         """After the guide made the job: its password (made here: shown once, and saved somewhere off this computer
         before going on — kept only here, a dead computer would take every backup with it), who hears about
@@ -79386,22 +79416,9 @@ class BackupManagerApp(App):
         if not pw_saved and how == "own":
             self.notify("🔑 Keep the password you typed somewhere other than this computer (a password manager) — "
                         "the backup can't be opened without it.", severity="warning", timeout=15)
-        cfg = notify_cfg(self.state)
-        told = bool(discord_channels(self.state) or cfg.get("desktop") or cfg.get("ntfy_url") or
-                    cfg.get("gotify_url") or cfg.get("email_to"))
-
-        def desktop_on() -> None:
-            self.state.setdefault("notify", {})["desktop"] = True
-            save_state(self.state)
-            self.notify("🖥 Desktop notifications are on — a failed backup tells you (more choices: 🔔 Alerts).",
-                        timeout=8)
-            self._firstrun_next(job, name, engine)
-        if not told:      # (a backup that fails without anyone knowing is the commonest way to lose data)
-            self._menu_fns(f"✅ '{name}' is set up. 🔔 Who should hear about it when a backup fails?", [
-                ("🖥 A notification on this computer's desktop (recommended — nothing to set up)", desktop_on),
-                ("📱 My phone or email (ntfy, email, Discord…) — opens 🔔 Alerts", lambda: (
-                    self._switch_to_view("view-notify"), self._firstrun_next(job, name, engine))),
-                ("Nobody for now", lambda: self._firstrun_next(job, name, engine))])
+        if not os_alerts_go_to(self.state, {}):      # (a backup that fails without anyone knowing is the commonest way to lose data)
+            self._ask_who_hears(f"✅ '{name}' is set up. 🔔 Who should hear about it when a backup fails?",
+                                lambda: self._firstrun_next(job, name, engine))
             return
         self._firstrun_next(job, name, engine)
 

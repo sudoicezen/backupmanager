@@ -1289,6 +1289,12 @@ def doctor_checks(state: dict) -> list[dict]:
                                f"aside as {f.name}: jobs missing here still run from their own scripts, but alerts may be off",
                     "fix": "Restore your newest config backup (🛟 Backups › Config Backup › ♻️ Restore). When all is back, delete "
                            f"{f} — this line goes with it"})
+    left = [n for n in kit_restore_left() if not n["running"]]
+    if left:
+        out.append({"sev": "❌", "job": "Restore script", "kind": "all", "ref": {}, "action": "",
+                    "problem": f"a restore begun {time.strftime('%Y-%m-%d %H:%M', time.localtime(min(n['when'] for n in left)))} never finished "
+                               f"({', '.join(dict.fromkeys(n['key'] for n in left if n['key'])) or 'its note is damaged'}): files may be there only half",
+                    "fix": KIT_LEFT_TEXT.split("\n\n")[1]})
     try:
         remotes = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()} if shutil.which("rclone") else set()
     except Exception:  # noqa: BLE001

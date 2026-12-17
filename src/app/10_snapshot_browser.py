@@ -214,6 +214,8 @@
                     full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
                 full = restore_on_disk(full, places(v))
                 restore_note(full, places(v), replaces)
+                self._restored_whole = {**getattr(self, "_restored_whole", {}),
+                                        restore_note_id(full): [] if left or v["where"] == "folder" else places(v)}
                 self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full, left)
 
             self.set_status("⏳ Getting the restore ready…")
@@ -251,6 +253,8 @@
         if left:
             self._result("♻️ Restore", rc == 0, ("Done, but for:" if rc == 0 else f"The restore failed (exit {rc}). Also not put "
                          "back:") + "\n\n" + "\n".join(left))
+        if rc == 0:
+            self._markers_after_restore(getattr(self, "_restored_whole", {}).pop(restore_note_id(cmd), []))
 
     def _engine_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
         kind = ctx["kind"]
@@ -305,6 +309,7 @@
             dest = t if v["where"] == "folder" else "the original location"
             cmd = restore_on_disk(cmd, places)
             restore_note(cmd, places, v.get("overwrite") != "never")
+            self._restored_whole = {**getattr(self, "_restored_whole", {}), restore_note_id(cmd): places if v["where"] == "original" else []}
             self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
 
         # (a typed "I agree" only where something of yours can be overwritten — a new, separate folder touches nothing)
@@ -317,6 +322,36 @@
                                                        f"{RESTORE_SLUG}-{restore_note_id(cmd)}", False)
         restore_note_done(cmd, rc == 0, out != "busy")
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
+        if rc == 0:
+            self._markers_after_restore(getattr(self, "_restored_whole", {}).pop(restore_note_id(cmd), []))
+
+    def _markers_after_restore(self, places: list[str]) -> None:
+        """Files came back to where they were: the folders that lost their .sync marker get their own one back, or it's asked."""
+        if not places or not any(not is_remote_location(x) for x in marker_locations(self.state)):
+            return
+        self._in_background(lambda: markers_after_restore(self.state, places), self._markers_after_restore_done)
+
+    def _markers_after_restore_done(self, res: dict) -> None:
+        def put(locs: list[str]) -> None:
+            said = [(p, *marker_put_back(p)) for p in locs]
+            bad = [f"{p}: {why}" for p, ok, why in said if not ok]
+            good = [p for p, ok, _w in said if ok]
+            if good:
+                log_activity("Restore", ".sync marker put back: " + ", ".join(good))
+                self.set_status("🧷 .sync marker put back in " + ", ".join(good) + ": the jobs on it run again.")
+            if bad:
+                self._result("🧷 .sync markers", False, "The files are back, but these folders have no .sync marker, and their jobs don't run "
+                             "without it (🧷 .sync Markers, Enter on the job, makes it):\n" + "\n".join(bad))
+        put(res["put"])
+        if res["part"]:
+            self._result("🧷 Only part of a folder came back", False, "These folders have no .sync marker, so their jobs don't run. Bring back "
+                         "the rest of them first; then 🧷 .sync Markers (Enter on the job) makes the marker:\n  " + "\n  ".join(res["part"]))
+        if res["ask"]:
+            self._confirm("🧷 Syncs on this folder start again?", "The files are back. A sync that deletes uses:\n  " + "\n  ".join(res["ask"]) +
+                          "\n\nIt waits, because the folder lost its .sync marker. With the marker back it runs again, and deletes on the other "
+                          "side what isn't here: files newer than this backup, and what the backup leaves out (your excludes). Look first "
+                          "whether the other side has files you miss here.", "All is here, put the marker back", lambda: put(res["ask"]),
+                          "warning")
 
     def _engine_ctx(self, engine: str, job: dict, idx: int = 1) -> dict:
         r = restic_repos(job)[idx - 1]
@@ -341,6 +376,7 @@
                "envd": envd, "flags": [], "filter": [], "maps": [], "name": job["name"], "script": str(script),
                "repo_index": idx, "sources": srcs, "prefix": r.get("tag") or job["name"],
                "imported": bool(r.get("import_existing")),
+               "keep_extra": bool(job.get("keep_extra")),
                "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/"}
         return ctx
 

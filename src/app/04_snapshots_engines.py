@@ -153,6 +153,13 @@
                     yield Button("↩ Bring Back a Removed Job…", id=f"btn-trash-open-snapshot-{fs}")
                 yield DataTable(id=f"{fs}sched-table")
 
+    def _after_restore_script(self) -> None:
+        """backupmanager-restore.sh ran here before: what it left for the app, and a restore of it that was cut off."""
+        if any(not n["running"] for n in kit_restore_left()):
+            self._result("♻️ A restore didn't finish", False, KIT_LEFT_TEXT)
+        if (CONFIG_DIR / "restoring" / "needs-app").exists():
+            self._in_background(kit_left_for_app, lambda said: [self.notify(x, timeout=15) for x in said])
+
     def _setup_extra_tables(self) -> None:
         os.environ["BM_INSIDE"] = "1"   # shells started from here don't auto-open another backupmanager
         os.environ["BACKUPMANAGER_RUNNING"] = "1"   # (the SSH-login block checks this one)
@@ -160,8 +167,10 @@
         self.set_timer(2, self._central_startup)
         self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
         self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
-        if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists():
+        if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists() or timers_need_job_copy():
             install_job_script_copy()   # the timers run this copy; keep it current with the running version
+        if not DEMO:
+            self.set_timer(4, self._after_restore_script)
         install_alert_helper()   # (written only when missing or different: never from an archive — round 6)
         self.discovery_results: list[dict] = []
         self._disc_progress: dict = {}

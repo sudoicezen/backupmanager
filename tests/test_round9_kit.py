@@ -102,7 +102,8 @@ kill -9 0
     lo, hi = map(float, beat.read_text().split())
     beat.write_text(f"{lo - 5000} {hi - 5000}\n")
     out = D("check", key)
-    assert engine == "oldrestic" or "changed after a restore that didn't finish" in "\n".join(out) and "in part" not in "\n".join(out), out
+    # (sub/b.txt has the backup's date and changed later than that: a date proves nothing, so it's brought again)
+    assert engine == "oldrestic" or "have a look at them: video.bin" in "\n".join(out) and "(sub/b.txt)" in "\n".join(out), out
     beat.write_text(f"{lo} {hi}\n")
     assert D("check", key)[0] == "part"
 

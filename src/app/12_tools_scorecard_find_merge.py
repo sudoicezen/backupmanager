@@ -570,6 +570,8 @@
                                                                                                    " (failed)"), dest)
                     self.set_status("✅ Restored." if rc == 0 else "❌ The restore didn't go through.")
                     self._result("↩ Restore", rc == 0, f"Copied to {dest}." if rc == 0 else out.strip()[-400:])
+                    if rc == 0 and v["where"] == "original":
+                        self._markers_after_restore([dest])
                 self._in_background(lambda: work(root), done, f"⏳ Copying {m['path']} back…")
             if os.path.lexists(dest):
                 self._confirm("Replace what's there now?",

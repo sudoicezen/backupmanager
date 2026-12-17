@@ -430,6 +430,48 @@ def reestablish_marker(location: str, mounts: list[dict] | None = None,
     return ok, err
 
 
+def markers_after_restore(state: dict, places: list[str]) -> dict:
+    """Files were brought back to where they were (places: the folders or files, all of it, ended well). Backups leave the .sync marker out,
+    so a folder that was gone has none now, and every job on it refuses. → {"put": its own marker can go back, "ask": a mirror or two-way
+    sync uses it (it would delete on the other side what the backup didn't have), "part": only some of the folder came back}."""
+    out: dict[str, list[str]] = {"put": [], "ask": [], "part": []}
+    tidy = lambda p: os.path.realpath(os.path.expanduser(p)).rstrip("/") or "/"        # noqa: E731
+    back = [tidy(p) for p in places]
+    for loc in marker_locations(state):
+        if not loc or is_remote_location(loc):
+            continue
+        p, pin = tidy(loc), read_pin(loc)
+        whole = any(p == b or b == "/" or p.startswith(b + "/") for b in back)
+        if not pin or not (whole or any(b.startswith(p + "/") for b in back)) or not os.path.isdir(p) or \
+                read_marker(loc)[0] != "absent" or unmounted_drive_problem(loc, state.get("mounts", []), pin):
+            continue
+        try:
+            if not any(x not in (".sync", CRUMB_NAME) for x in os.listdir(p)):
+                continue
+        except OSError:      # (closed to you: root's job goes by it, and only root sees what's in it)
+            whole = False
+        # (the same folder under another name - ~/Docs, a link, a slash at the end - has the same marker)
+        deletes = any(p == tidy(x) for j in state.get("syncs", []) if (mode := j.get("mode", "oneway")) in ("oneway", "bisync")
+                      for x in (j["source"], *(sync_dests(j) if mode == "bisync" else ())) if not is_remote_location(x))
+        if any(restore_overlap(n["places"], [p]) for n in kit_restore_left()):      # (the restore script put it away: files may still be half)
+            whole = False
+        out["part" if not whole else "ask" if deletes else "put"].append(loc)
+    return out
+
+
+def marker_put_back(location: str) -> tuple[bool, str]:
+    """The recorded marker itself, back in its folder. Never over one that's there."""
+    pin = read_pin(location)
+    if not pin:
+        return False, "no marker was recorded for it"
+    if read_marker(location)[0] != "absent":
+        return True, ""
+    ok, why = write_marker(location, pin)
+    if not ok and os.path.isdir(os.path.expanduser(location)) and "denied" in why.lower():
+        why += " (the folder belongs to another user)"
+    return ok, why
+
+
 def marker_diagnostics(location: str, mounts: list[dict] | None = None, st: dict | None = None) -> list[str]:
     st = st or marker_status(location)
     pin = st.get("pin") or {}

@@ -186,7 +186,7 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
             # (Kopia stops at the first file that's there already: the missing ones after it never came back. It goes on with
             # --ignore-errors — and then always ends "fine", so its own words decide: anything but "already exists" is a failure)
             return ["bash", "-c", 'mkdir -p -- "$1" || exit 1; shift; O=$(mktemp) || exit 1; "$@" 2>&1 | tee "$O"; R=${PIPESTATUS[0]}; '
-                    'if tr "\\r" "\\n" < "$O" | grep -iE "error|fail|denied" | grep -vE "^(Restored|Processed) " | '
+                    'if tr "\\r" "\\n" < "$O" | grep -iE "error|fail|denied" | grep -vE "^(Restored|Restoring|Processed) " | '
                     'grep -viqE "already exist|not overwrite existing"; then R=1; fi; rm -f "$O"; exit $R', "bash",
                     os.path.dirname(dest) or "/", "kopia", "snapshot", "restore", "--no-overwrite-files",
                     "--no-overwrite-symlinks", "--ignore-errors",
@@ -200,7 +200,8 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
         base = tar_snap_base(ctx, snap["id"])
         member = os.path.relpath(path, base) if path else ""
         dest = base if original else os.path.join(target, base.lstrip("/"))
-        keep = " --skip-old-files" if overwrite == "never" else ""   # (--keep-old-files would count each one as an error)
+        # (what the job keeps comes back too: without it the next backup held no ACLs and attributes either)
+        keep = (" --acls --xattrs" if ctx.get("keep_extra") else "") + (" --skip-old-files" if overwrite == "never" else "")   # (--keep-old-files would count each one as an error)
         # (pipefail: a damaged archive — gzip's checksum, gpg's "manipulated" — is a failure, never "done")
         return ["bash", "-c", f"set -o pipefail; mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
                 # (--no-unquote: the name is the real one, as listed and decoded — tar would decode a \\n in it again;
@@ -1667,7 +1668,7 @@ def restore_overlap(a: list[str], b: list[str]) -> bool:
 
 def restore_unfinished(places: list[str]) -> float:
     """When a restore into one of these places was started that never ended well — 0: there's none."""
-    last, done = 0.0, {}
+    last, done = max([0.0, *(n["when"] for n in kit_restore_left() if restore_overlap(n["places"], places))]), {}
     if not RESTORE_NOTES_DIR.is_dir():
         return last
     for d in TASKS_DIR.glob("*/rc"):      # (one that went on by itself after backupmanager was closed, and ended well)
@@ -1697,6 +1698,33 @@ def restore_unfinished(places: list[str]) -> float:
         restore_replaced(replaced)
         return restore_unfinished(places)
     return last
+
+
+def kit_restore_left() -> list[dict]:
+    """What the restore script was bringing back and never finished: [{places, when, key}]. (Its own notes: CONFIG_DIR/restoring/*.json. They go
+    when all of it is on the disk. After a power cut a file there can have the right size and date, and hold nothing but zeros.)"""
+    out = []
+    for f in sorted(RESTORE_NOTES_DIR.parent.glob("*.json")):
+        try:
+            n = json.loads(f.read_text())
+            where = [str(n["dir"])] if n["names"] is None else [os.path.join(str(n["dir"]), x) for x in n["names"]]
+            key = str(n["key"])
+        except (OSError, ValueError, KeyError, TypeError):      # (can't be read: never as if there was none)
+            where, key = ["/"], ""
+        with contextlib.suppress(OSError):
+            try:        # (by what it runs: after a restart another program has its number)
+                on = b"/d.py\0" in Path(f"/proc/{f.stem.split('-')[-1]}/cmdline").read_bytes()
+            except OSError:
+                on = False
+            out.append({"places": where, "when": f.stat().st_mtime, "key": key, "running": on})
+    return out
+
+
+KIT_LEFT_TEXT = ("The restore script (backupmanager-restore.sh) was bringing files back and never finished: the power went, or it was stopped. "
+                 "Some files may be there only half, or hold nothing but zeros.\n\nRun it again first, with the same backup: it goes on where it "
+                 "stopped, and turns the jobs on when everything is whole. Until then don't run these jobs, and don't make new .sync markers for "
+                 "their folders: a backup or a sync would carry the damaged files over the good copies. (If you can't run it any more: look through "
+                 f"those folders yourself, then delete the .json files in {RESTORE_NOTES_DIR.parent}. 🧷 .sync Markers makes the markers again.)")
 
 
 def restores_running() -> set[str]:

@@ -1234,6 +1234,11 @@
         detach: it runs as its own task (systemd unit + log), so it keeps going when backupmanager is closed and
         any copy of backupmanager can watch it. attach_dir: watch such a task that's already running."""
         repos: set[str] = set()
+        # (a plan of root's knows no .sync marker that would stop it)
+        plan = next((j for j in self.state.get("backrest_jobs", []) if job_key == f"br:{j['name']}"), None) if not attach_dir else None
+        if plan and any(restore_overlap(n["places"], [os.path.realpath(p) for d in br_dests(plan) for p in br_live_paths(d)]) for n in kit_restore_left()):
+            self._result(title, False, KIT_LEFT_TEXT)
+            return 1, "busy"
         if not attach_dir:
             # ⛔ Something is already using this repository? Starting would only hit its lock — and unlocking
             # to get past it would break the running one.

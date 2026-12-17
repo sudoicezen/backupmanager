@@ -5024,8 +5024,8 @@ def test_restore_kit_whole_everything_gone(tmp_path):
     out, on, paused = kit("--yes")
     assert on == {"backupmanager-check-restic-p.timer"} and paused == {"work", "two", "cam"} and not tab.exists(), (out[-2500:], on, paused)
     assert "4 job(s) are PAUSED" in out and not (data / "Work").exists()
-    out, on, paused = kit("--yes", "--data")
-    assert on == ALL_ON and not paused and "backupmanager-sync:cam" in tab.read_text(), (out[-3000:], on, paused)
+    out, on, paused = kit("--yes", "--data")          # (the check's timer is on since the first run: a second one only looks at what stayed paused)
+    assert on == ALL_ON - {"backupmanager-check-restic-p.timer"} and not paused and "backupmanager-sync:cam" in tab.read_text(), (out[-3000:], on, paused)
     after = {str(p.relative_to(data)): p.read_text() for p in data.rglob("*") if p.is_file() and p.name != ".sync"}
     assert after == before, set(before) ^ set(after)
     assert "id=markPhotos" in (data / "Photos/.sync").read_text() and "id=markWork" in (data / "Work/.sync").read_text()
@@ -5047,7 +5047,7 @@ def test_restore_kit_only_where_its_needed(tmp_path):
     out, on, paused = kit("--yes")
     assert "restic-backup-p.timer" not in on and paused == {"work"} and "newer in" in out and (data / "Work/a.txt").read_text() == "Work a.txt\n", out[-3000:]
     out, on, paused = kit("--yes", "--data")
-    assert on == ALL_ON and not paused and (data / "Music/sub/b [1].txt").is_file(), out[-3000:]
+    assert on == {"restic-backup-p.timer", "backupmanager-sync-work.timer"} and not paused and (data / "Music/sub/b [1].txt").is_file(), out[-3000:]
     assert (data / "Photos/a.txt").read_text() == "edited here since\n" and (data / "Work/a.txt").read_text() == "newer there\n"
     kept = list((data / "Work/.backupmanager-kept").rglob("a.txt"))
     assert len(kept) == 1 and kept[0].read_text() == "Work a.txt\n"
@@ -5061,7 +5061,7 @@ def test_restore_kit_only_where_its_needed(tmp_path):
     out, on, paused = kit("--yes")
     assert paused == {"two"} and "rclone-sync-two.service" not in on and (drive / "Two/a.txt").is_file(), out[-3000:]
     (drive / "Cam").rename(drive / "away")
-    out, on, paused = kit("--yes")
+    out, on, paused = kit("--yes", "--files")       # (all of them again, not only the one that stayed paused)
     assert "cam" in paused and "backupmanager-sync:cam" not in tab.read_text(), out[-2500:]
 
 

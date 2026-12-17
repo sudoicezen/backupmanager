@@ -268,8 +268,8 @@
         stop = (" || { echo " + q(f"❌ Restoring the files failed — {s['name']} stays stopped (its folders may be half "
                                    "restored). Check the output above, then run the restore again.") + "; exit 1; }")
         if kind == "restic":
-            lines.append(shlex.join(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", "/",
-                                                   *[a for f in covered for a in ("--include", restic_literal(f))])) + stop)
+            lines.append(shlex.join(restore_on_disk(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", "/",
+                                                                   *[a for f in covered for a in ("--include", restic_literal(f))]), covered)) + stop)
         else:
             env = ["env"] + [f"{k}={v}" for k, v in ctx.get("envd", {}).items()]
             lines.append("( cd / && " + shlex.join(env + ["borg", "extract", f"{ctx['repo']}::{snap['id']}",
@@ -318,6 +318,8 @@
             log_activity("Restore", f"Stack {s['name']} restored to {when}" + ("" if ok else " (problems)"))
             self._result("♻ Stack restore", ok, f"{s['name']} is back to {when} and running." if ok else
                          "Something went wrong — see the terminal output above.")
+            if ok:
+                self._markers_after_restore(covered)
         self._confirm(f"♻ Restore {s['name']} to {when}?", body.replace("[bold]", "").replace("[/bold]", ""),
                       "♻ Restore it", run)
 

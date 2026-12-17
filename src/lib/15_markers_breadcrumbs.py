@@ -448,8 +448,11 @@ def markers_after_restore(state: dict, places: list[str]) -> dict:
                 continue
         except OSError:      # (closed to you: root's job goes by it, and only root sees what's in it)
             whole = False
-        deletes = any((j.get("mode", "oneway") == "oneway" and j["source"] == loc) or
-                      (j.get("mode") == "bisync" and loc in (j["source"], *sync_dests(j))) for j in state.get("syncs", []))
+        # (the same folder under another name - ~/Docs, a link, a slash at the end - has the same marker)
+        deletes = any(p == tidy(x) for j in state.get("syncs", []) if (mode := j.get("mode", "oneway")) in ("oneway", "bisync")
+                      for x in (j["source"], *(sync_dests(j) if mode == "bisync" else ())) if not is_remote_location(x))
+        if any(restore_overlap(n["places"], [p]) for n in kit_restore_left()):      # (the restore script put it away: files may still be half)
+            whole = False
         out["part" if not whole else "ask" if deletes else "put"].append(loc)
     return out
 

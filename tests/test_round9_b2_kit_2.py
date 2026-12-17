@@ -654,3 +654,156 @@ def test_markers_come_back_with_their_folder(tmp_path):
             assert BM.marker_status(str(m))["state"] == "ok"
             app.state.update(restic_jobs=[], syncs=[])
     asyncio.run(go())
+
+
+# ---------- the second look at all of this ----------
+def test_another_program_with_the_old_runs_number(tmp_path):
+    """After a restart the number of the run that was cut off belongs to something else: the note stayed, and the app said a restore was going on."""
+    _needs("tar")
+    docs = tmp_path / "home/Docs"
+    docs.mkdir(parents=True)
+    (docs / "a").write_text("good")
+    D = _helper(tmp_path, {"backup_jobs": [_backup(tmp_path, "tar", tmp_path / "repo", docs)]})
+    _zeros(docs / "a")
+    notes = _note(tmp_path / "home", docs, None, dirs={str(docs): [docs.stat().st_ino, os.getuid(), os.getgid(), 0o700]})
+    for f in list(notes.iterdir()):
+        f.rename(notes / f"1-{os.getpid()}{f.suffix}")
+    docs.chmod(0o755)
+    for x in (".beat", ".json.tmp"):      # (one that was cut off before its note was there)
+        (notes / f"2-999999999{x}").write_text("x")
+    D("jobs")
+    assert docs.stat().st_mode & 0o777 == 0o700 and not list(notes.glob("2-*"))
+    d = BM.CONFIG_DIR / "restoring"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copy(notes / f"1-{os.getpid()}.json", d)
+        assert [n["running"] for n in BM.kit_restore_left()] == [False]
+        assert any(r["job"] == "Restore script" for r in BM.doctor_checks({}))
+    finally:
+        shutil.rmtree(d)
+    D("check", "tar:j")
+    D("bring", "tar:j")
+    assert (docs / "a").read_text() == "good" and not list(notes.iterdir())
+
+
+def _on_off(c, tmp_path, *on):
+    """systemctl with a memory: which units are on."""
+    d = tmp_path / "units-on"
+    d.mkdir()
+    for u in on:
+        (d / u).write_text("")
+    c.stub("systemctl", f"""for U; do :; done
+case "$*" in *--user*) ;; *) case "$*" in *is-enabled*) exit 1 ;; esac ;; esac
+case "$*" in *is-enabled*) [ -e "{d}/$U" ]; exit ;; *disable*) rm -f "{d}/$U" ;; *enable*) touch "{d}/$U" ;; esac""")
+    return lambda: sorted(x.name for x in d.iterdir())
+
+
+def _two(tmp_path, **far):
+    src = tmp_path / "s/Docs"
+    src.mkdir(parents=True)
+    for n in "ab":
+        (src / n).write_text(n)
+    job = {**_backup(tmp_path, "tar", tmp_path / "repo", src), "schedule": "daily"}
+    (tmp_path / "repo2").mkdir()
+    shutil.copy(next((tmp_path / "repo").iterdir()), tmp_path / "repo2/far-2026-12-01_01-00-00.tar.gz")
+    return job, {**job, "name": "far", "repo": str(tmp_path / "repo2"), **far}
+
+
+def test_turn_nothing_on_leaves_on_what_ran(tmp_path):
+    """"Turn on the timers? n", then files brought back: the timer that ran on that folder was turned off for it, and stayed off, unsaid."""
+    _needs("tar")
+    job, far = _two(tmp_path)
+    c = _Computer(tmp_path, {"backup_jobs": [job, far]}, units=["tar-backup-j.timer", "tar-backup-far.timer"])
+    on = _on_off(c, tmp_path, "tar-backup-far.timer")
+    (c.home / "Docs").mkdir()
+    (c.home / "Docs/a").write_text("a")
+    out, _ = c.talk(("Turn on the timers", "n"), ("Number [", "1"))
+    assert (c.home / "Docs/b").read_text() == "b" and "disable --now tar-backup-far.timer" in c.asked(), out[-3000:]
+    assert on() == ["tar-backup-far.timer"], out[-3000:]
+    assert not (c.home / ".config/backupmanager/restoring/off").exists()
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_job_made_since_the_backup_waits_too_and_runs_again(tmp_path, cut):
+    """Its timer went on over half files; and turned off for the restore when the power went, nothing turned it on again."""
+    _needs("tar")
+    job, far = _two(tmp_path)
+    c = _Computer(tmp_path, {"backup_jobs": [job]}, units=["tar-backup-j.timer"])
+    on = _on_off(c, tmp_path, "tar-backup-far.timer")
+    cfg = c.home / ".config/backupmanager"
+    cfg.mkdir(parents=True)
+    (cfg / "state.json").write_text(json.dumps({"backup_jobs": [job, far]}))
+    real = shutil.which("tar")
+    c.stub("tar", f"""case " $* " in *" --strip-components"*) ls {tmp_path}/units-on > {tmp_path}/during; {'kill -9 0' if cut else ''} ;; esac; exec {real} "$@" """, log=False)
+    r = c.run("--yes", "--data")
+    assert (tmp_path / "during").read_text() == "", r.stdout[-3000:]
+    if cut:
+        assert on() == []
+        (c.bin / "tar").unlink()
+        r = c.run("--yes", "--data")
+    assert (c.home / "Docs/b").read_text() == "b" and on() == ["tar-backup-far.timer", "tar-backup-j.timer"], r.stdout[-3000:]
+    assert "1 of 1 job(s) have all their files" in r.stdout and "far" in [j["name"] for j in json.loads((cfg / "state.json").read_text())["backup_jobs"]]
+    assert not (cfg / "restoring/off").exists()
+
+
+def test_a_mirror_that_calls_the_folder_something_else_is_asked_about(tmp_path):
+    """The backup says /home/x/Docs, the mirror a link to it (or the same with a slash): the marker came back unasked, and the mirror deleted."""
+    d, ln = tmp_path / "Docs", tmp_path / "ln"
+    d.mkdir()
+    (d / "f").write_text("f")
+    ln.symlink_to(d)
+    assert BM.ensure_sync_marker(str(d))[0]
+    (d / ".sync").unlink()
+    jobs = {"restic_jobs": [{"name": "j", "sources": [str(d)], "repo": "/r"}]}
+    for sync in ({"source": str(ln), "dest": "/nowhere"}, {"source": str(d) + "/", "dest": "/nowhere", "mode": "oneway"}, {"source": "/nowhere", "dest": str(ln), "mode": "bisync"}):
+        got = BM.markers_after_restore({**jobs, "syncs": [{"id": "s", **sync}]}, [str(d)])
+        assert str(d) in got["ask"] and not got["put"], (sync, got)
+    assert BM.markers_after_restore({**jobs, "syncs": [{"id": "s", "source": str(ln), "dest": "/nowhere", "mode": "copy"}]}, [str(d)])["put"] == [str(d)]
+    # (the restore script put it away, over files that may be half: it isn't the app's to bring back)
+    r = BM.CONFIG_DIR / "restoring"
+    r.mkdir(parents=True, exist_ok=True)
+    try:
+        (r / "1-999999999.json").write_text(json.dumps({"key": "tar:j", "dir": str(d), "names": None, "root": False, "stamps": False, "ok": []}))
+        assert BM.markers_after_restore(jobs, [str(d)]) == {"put": [], "ask": [], "part": [str(d)]}
+    finally:
+        shutil.rmtree(r)
+
+
+def test_only_what_was_turned_on_is_said(tmp_path, monkeypatch):
+    d = BM.CONFIG_DIR / "restoring"
+    monkeypatch.setattr(BM, "SYSTEMD_USER_DIR", tmp_path)
+    monkeypatch.setattr(BM, "install_job_script_copy", lambda: (True, ""))
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        (d / "needs-app").write_text("gone.timer\n")
+        assert BM.kit_left_for_app() == [] and not (d / "needs-app").exists()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_what_the_app_filled_in_is_no_change_of_yours(tmp_path):
+    """Settings of an older version, opened in the app since, and a backup without logins: every such job was "changed", and its sync stayed paused."""
+    _needs("rsync")
+    a, b = tmp_path / "home/a", tmp_path / "usb/b"
+    sync = {"id": "s", "source": str(a), "dest": str(b), "tool": "rsync", "mode": "oneway", "trigger": "realtime"}
+    job = {"name": "j", "source": str(tmp_path / "none"), "repo": "rest:https://nas.local/r", "password_file": str(tmp_path / "pw")}
+    c = _Computer(tmp_path, {"syncs": [sync], "restic_jobs": [job]}, units=["rclone-sync-s.service"])
+    a.mkdir()
+    (a / "f").write_text("f")
+    r = c.run("--yes")
+    assert "are PAUSED" in r.stdout, r.stdout[-2000:]
+    st = c.home / ".config/backupmanager/state.json"
+    now = json.loads(st.read_text())
+    now["syncs"][0].update(dests=[str(b)], schedule="0 * * * *", skip=[])
+    now["restic_jobs"][0].update(repo="rest:https://me:pw@nas.local/r", excludes=[], extra_repos=[])
+    st.write_text(json.dumps(now))
+    shutil.copytree(a, b)
+    r = c.run("--yes")
+    assert "you changed when it runs" not in r.stdout and "enable --now rclone-sync-s.service" in c.asked(), r.stdout[-2500:]
+    r = c.run("--yes", "--files")
+    assert "Changed here since" not in r.stdout, r.stdout[-2500:]
+    now = json.loads(st.read_text())
+    now["syncs"][0]["source"] = "/else"
+    st.write_text(json.dumps(now))
+    assert "Changed here since this backup, and as they were in it again" in c.run("--yes", "--files").stdout

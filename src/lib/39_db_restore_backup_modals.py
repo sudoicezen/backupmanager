@@ -1714,14 +1714,19 @@ def kit_restore_left() -> list[dict]:
         except (OSError, ValueError, KeyError, TypeError):      # (can't be read: never as if there was none)
             where, key = ["/"], ""
         with contextlib.suppress(OSError):
-            out.append({"places": where, "when": f.stat().st_mtime, "key": key, "running": os.path.exists(f"/proc/{f.stem.split('-')[-1]}")})
+            try:        # (by what it runs: after a restart another program has its number)
+                on = b"/d.py\0" in Path(f"/proc/{f.stem.split('-')[-1]}/cmdline").read_bytes()
+            except OSError:
+                on = False
+            out.append({"places": where, "when": f.stat().st_mtime, "key": key, "running": on})
     return out
 
 
 KIT_LEFT_TEXT = ("The restore script (backupmanager-restore.sh) was bringing files back and never finished: the power went, or it was stopped. "
                  "Some files may be there only half, or hold nothing but zeros.\n\nRun it again first, with the same backup: it goes on where it "
                  "stopped, and turns the jobs on when everything is whole. Until then don't run these jobs, and don't make new .sync markers for "
-                 "their folders: a backup or a sync would carry the damaged files over the good copies.")
+                 "their folders: a backup or a sync would carry the damaged files over the good copies. (If you can't run it any more: look through "
+                 f"those folders yourself, then delete the .json files in {RESTORE_NOTES_DIR.parent}. 🧷 .sync Markers makes the markers again.)")
 
 
 def restores_running() -> set[str]:

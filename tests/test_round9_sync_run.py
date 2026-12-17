@@ -339,9 +339,10 @@ def test_a_share_mounted_again_by_its_automount_point_isnt_gone(tmp_path, auto):
     d = tmp_path / "my nas"
     d.mkdir()
     point = str(d).replace(" ", "\\x20")
+    mounts = "printf '%s\\n' " + shlex.quote(point) if auto else ":"
     body = f"""
 stat() {{ echo "$N"; }}
-findmnt() {{ case "$*" in *"-t autofs"*) {"printf '%s\\n' " + shlex.quote(point) if auto else ":"} ;; *) printf '%s autofs\\n%s cifs\\n' {shlex.quote(point)} {shlex.quote(point)} ;; esac; }}
+findmnt() {{ case "$*" in *"-t autofs"*) {mounts} ;; *) printf '%s autofs\\n%s cifs\\n' {shlex.quote(point)} {shlex.quote(point)} ;; esac; }}
 N=64; bm_dest_note {shlex.quote(str(d))}
 bm_dest_there || {{ echo "gone at once"; exit; }}
 N=71; bm_dest_there && echo there || echo "$BM_GONE"

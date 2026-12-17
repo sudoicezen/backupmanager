@@ -214,8 +214,11 @@
             self._result("🔁 Real paths", False, "These folders don't exist on this computer, so the backup would "
                          "fail:\n  " + "\n  ".join(gone) + "\n\nFix the mapping (✏️ Edit…) or create them first.")
             return
+
+        def real_name(r: str) -> str:
+            return r if br_given(r) == r else f"{br_given(r)} ({r} is a link to it)"
         body = ("New snapshots will hold the folders under their real names:\n" +
-                "\n".join(f"  {p}  →  {', '.join(rs)}" for p, rs in pairs) +
+                "\n".join(f"  {p}  →  {', '.join(real_name(r) for r in rs)}" for p, rs in pairs) +
                 ("\n  (a folder made of several mounted folders becomes those folders — everything that was "
                  "in it is still backed up)" if any(len(rs) > 1 or (maps and br_real_path(p, maps) is None)
                                                   for p, rs in pairs) else "") +

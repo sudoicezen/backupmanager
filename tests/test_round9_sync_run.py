@@ -119,7 +119,7 @@ def test_a_source_that_drops_out_never_empties_the_mirror(tmp_path, monkeypatch,
     rc = s.run_and_pull(s.a, big_there(s.b))
     assert rc != 0 and s.state()[1] == "error" and "went away while it ran" in s.log(), s.log()[-2500:]
     assert len([n for n in tree(s.b) if "big" not in n]) == 300
-    assert "Finished syncing" not in s.log().split("pulled")[-1].split("went away")[-1]
+    assert "[r9] Finished syncing" not in s.log().split("pulled")[-1].split("went away")[-1]     # (the folder holds other tests' logs too)
     s.back(s.a)
     assert s.run() == 0 and tree(s.a) == tree(s.b), s.log()[-2000:]
 

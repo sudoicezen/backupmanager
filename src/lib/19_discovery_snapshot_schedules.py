@@ -669,13 +669,14 @@ exit "${{PF:-0}}"
 
 
 ROOT_DIR_GUARD_BASH = r"""bm_enter_root_dir() {   # bm_enter_root_dir DIR MODE: work only inside a folder that only root can change
-    local WANT
+    local WANT AT
     [[ -L "$1" ]] && { echo "$1 is a link — refusing to work through it"; return 1; }
     WANT=$(realpath -m -- "$1") || return 1
     if [[ ! -e "$1" ]]; then mkdir -p -m "$2" -- "$1" || return 1; fi
     cd -P -- "$1" || return 1
     # where it really is now (a folder swapped for a link meanwhile lands somewhere else: refused)
-    [[ "$(pwd -P)" == "$WANT" ]] || { echo "$1 changed while it was opened — refusing"; return 1; }
+    AT=$(pwd -P); [[ "$AT" == //* ]] && AT="${AT#/}"   # (bash keeps two slashes at the start, as in //home; realpath doesn't)
+    [[ "$AT" == "$WANT" ]] || { echo "$1 changed while it was opened — refusing"; return 1; }
     # (a folder your user owns, or one others may write to, could hold links that aim root's deletes elsewhere;
     # an existing folder's permissions are never changed here)
     [[ "$(stat -c %u .)" == 0 ]] || { echo "$1 isn't root's own folder — make it root's (sudo chown root: $1) or pick another"; return 1; }

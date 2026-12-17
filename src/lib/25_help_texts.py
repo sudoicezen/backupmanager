@@ -499,7 +499,8 @@ Tokens and the SMTP password are kept readable only by you in `~/.config/backupm
 - **➕ Add Device…** (server tunnels) — creates the device's keys and config, shows it (and a QR code for
   phones if `qrencode` is installed) and saves it in `~/.config/backupmanager/wireguard/`.
 - **📦 Deploy to Hosts…** — for a server tunnel: creates a peer for each ticked SSH host, copies its config to
-  `/etc/wireguard/` there (installing wireguard-tools if you allow it) and starts it.
+  `/etc/wireguard/` there (installing wireguard-tools if you allow it) and starts it. Where the tunnel runs already, you
+  choose: restart it now with the new key, or not now, and then nothing changes on either side.
 - **🧭 Routing…** (client tunnels) — choose what uses the tunnel: **everything** (optionally keeping your local
   network direct), **only certain networks / hosts**, or **only the tunnel's own network**; and optionally
   **only certain Linux users** (policy routing by user — run a program as that user, e.g.

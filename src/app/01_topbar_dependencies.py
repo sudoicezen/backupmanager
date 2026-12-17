@@ -398,8 +398,8 @@
             pub_path = Path(selected_pub)
             priv_path = pub_path.with_suffix("")
 
-        if gen_new and os.path.lexists(priv_path) and pub_path.exists():
-            self._result("🔑 SSH key", False, f"{priv_path} exists already, and the hosts, syncs and backups that use it would be locked out "
+        if gen_new and pub_path.exists():      # (only its .pub: the key itself is on a stick or in an agent)
+            self._result("🔑 SSH key", False, f"A key called {priv_path} exists already, and the hosts, syncs and backups that use it would be locked out "
                          "by a new key in its place. Nothing was changed: choose another name for the new key, or use the one you have.")
             return
 

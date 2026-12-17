@@ -644,7 +644,7 @@
         """What the key wizard is asked for a host and a key file (none = the key you have, or the usual name for a new one)."""
         mine = list_local_ssh_pubkeys() if not key else []
         path = os.path.expanduser(key) if key else mine[0]["priv_path"] if mine else str(SSH_DIR / "id_ed25519")
-        if path.endswith(".pub") and os.path.isfile(path[:-4]):      # (the public half was picked)
+        if path.endswith(".pub"):      # (the public half was picked)
             path = path[:-4]
         path = path if os.path.isabs(path) else str(SSH_DIR / path)
         have = os.path.lexists(path) or os.path.exists(f"{path}.pub")      # (only the .pub: the key is on a stick, or in an agent)

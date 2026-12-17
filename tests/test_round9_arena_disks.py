@@ -239,3 +239,51 @@ def test_a_put_back_version_somebody_changed_is_still_asked_about(tmp_path, monk
         s.run()
     both = [f.read_text() for d in (s.a, s.b) for f in d.rglob("f0003*") if f.is_file()]
     assert "my own edit of it" in both and "a newer, longer version" in both, (both, s.log()[-2500:])
+
+
+@pytest.mark.parametrize("then", ["right drive", "bring back", "approve"])
+def test_an_older_clone_of_the_drive_is_asked_about(tmp_path, monkeypatch, then):
+    """Same .sync, older files: 10 new files were deleted on the side that stayed, 8 newer versions replaced, "ok"."""
+    _two_way()
+    s = Sync(tmp_path, monkeypatch, "bisync", files=60)
+    assert s.run() == 0
+    clone = tmp_path / "clone"
+    shutil.copytree(s.b, clone, copy_function=shutil.copy2)
+    time.sleep(2.1)
+    for i in range(8):
+        (s.a / f"d{i}" / f"f{i:04}").write_text(f"newer {i}")
+    for i in range(10):
+        (s.a / f"d{i}" / f"new{i}").write_text("new")
+    assert s.run() == 0, s.log()[-2000:]
+    newest = tree(s.a)
+    s.b.rename(tmp_path / "real")
+    clone.rename(s.b)
+    assert s.run() == 7 and tree(s.a) == newest, s.log()[-3000:]
+    h = BM.sync_hold(s.job)
+    assert h["kind"] == "manychanged" and h["older"] == 8 and h["side"] == 2 and "looks like an older copy" in s.log()
+    if then == "right drive":
+        s.b.rename(clone)
+        (tmp_path / "real").rename(s.b)
+        assert s.run() == 0 and tree(s.a) == tree(s.b) == newest, s.log()[-3000:]
+    elif then == "bring back":
+        assert s.run("--bring-back", "2", "2026-12-17_100000", str(s.b)) == 0, s.log()[-3000:]
+        assert tree(s.a) == tree(s.b) == newest
+    else:
+        assert s.run("--allow-deletes", "-1", str(s.b)) == 0, s.log()[-3000:]
+        assert tree(s.a) == tree(s.b) and (s.a / "d0/f0000").read_text() == "good 0" and not (s.a / "d0/new0").exists()
+
+
+def test_an_ordinary_old_file_or_two_isnt_asked_about(tmp_path, monkeypatch):
+    """Two files put back, many edited, and a drive that keeps local time after the clocks changed: no question."""
+    _two_way()
+    s = Sync(tmp_path, monkeypatch, "bisync", files=60)
+    assert s.run() == 0
+    for i in range(2):
+        p = s.b / f"d{i}" / f"f{i:04}"
+        p.write_text("from before")
+        os.utime(p, (1_600_000_000, 1_600_000_000))
+    for i in range(3, 9):
+        p = s.b / f"d{i}" / f"f{i:04}"
+        os.utime(p, ns=(p.stat().st_atime_ns, p.stat().st_mtime_ns - 3600 * 10**9))
+    assert s.run() == 0, s.log()[-3000:]
+    assert (s.a / "d0/f0000").read_text() == "from before" and tree(s.a) == tree(s.b)

@@ -725,6 +725,12 @@
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
                     "— open a few files first. If the change is right, approving copies it across once; what's "
                     "overwritten on the other side goes into a dated .backupmanager-kept folder, " + kept + ".")
+        elif h["kind"] == "manychanged" and h.get("older"):
+            what = (f"{job['source'] if h.get('side') == 1 else h['dest']} looks like an OLDER copy: {h['older']} files there are older than when "
+                    "this sync last ran (their names are in the sync's log). A clone or a backup of the drive plugged in at its place looks like "
+                    "this, and so does a folder put back from before. Approving makes the other side the same: its newer versions are replaced and "
+                    "files this copy doesn't have are deleted there; both go into a dated .backupmanager-kept folder, " + kept + ". Wrong drive? "
+                    "Cancel, plug in the right one and press ▶ Sync now.")
         elif h["kind"] == "manychanged":
             what = (f"{h.get('changed', '?')} of the {h.get('total', '?')} files one side of {job['source']} ⇄ "
                     f"{h['dest']} already had were changed or deleted since its list of the day — more than this sync "

@@ -93,6 +93,17 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 ---
 
 
+## What a sync leaves behind when a drive is away, half there, or the wrong one (decided 2026-12-17)
+
+Planned for the next release. Found by pulling and swapping drives in a test computer.
+
+- A real-time sync no longer gives up on a change. After its ten quick tries it looks every 5 minutes whether the missing side is back, and only then runs: no run, no log line and no alert in between. A run that failed for another reason (a full disk) is tried again after 6 hours. A new change still starts a run at once.
+- rclone moves the old version of a file aside before the new one has arrived. One file it couldn't read was then missing in the copy, at every run. After a failed run the old versions whose new ones never came go back. What the run deleted stays deleted. rsync never had this.
+- In a two-way sync such an old version isn't asked about afterwards, but only while it's untouched and the other side's is newer. Edited since, it's asked about like any other file that differs. On a side that isn't a local folder it's always asked about.
+- A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
+- Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
+- What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
 ## A backup's folders are looked at again after it, and a mirror's count must be whole (decided 2026-12-17)
 
 Planned for the next release. Found by pulling drives and filling disks in a test computer.

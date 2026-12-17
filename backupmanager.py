@@ -12248,7 +12248,7 @@ sync_worker() {
         # (two-way: a side where many files it already had were changed or deleted since its list of the day was
         # made — ransomware encrypting a folder, even slowly over many live runs — is held, not copied across. Only
         # folders on this computer; new files don't count; small folders (< MC_MIN files) never hold.)
-        local MC_PCT=@@MC_PCT@@ MC_MIN=20 MC_N=0 MC_T=0 MC_SIDE="" MC_SINCE="" MC_I=0 MC_NAMES=""
+        local MC_PCT=@@MC_PCT@@ MC_MIN=20 MC_N=0 MC_T=0 MC_SIDE="" MC_SINCE="" MC_I=0 MC_NAMES="" MC_OLD=0
         # (the side's files — path, size, time; private; never the progress port or log options of the run; a listing
         # that fails or stops part-way gives nothing: never "every file deleted". In one fixed time zone: rclone writes local
         # time, and a laptop on a trip had "30 of 30 files changed")
@@ -12265,12 +12265,38 @@ sync_worker() {
                 ($1 in old) { if (old[$1] != $2 FS $3) { c++; if (c <= 10) print "  changed: " $1 > "/dev/stderr" } delete old[$1] }
                 END { for (k in old) { c++; if (c <= 10) print "  deleted: " k > "/dev/stderr" } print c + 0, n + 0 }' "$2" "$1"
         }
+        bm_went_back() {   # LIST-NOW LIST-OF-THE-LAST-RUN (rclone's own) → "older newer deleted total" + the first names. An older copy of the
+            # drive at its place (a clone has the same .sync), or a folder put back from before: files there are OLDER than when the last
+            # run ended. Synced, its old versions replace the newer ones, and what it doesn't have yet is deleted on the other side.
+            # (whole hours apart at the same size: a drive that keeps local time, after the clocks changed)
+            TZ=UTC awk 'function secs(d, t) { gsub(/[-:T]/, " ", d); gsub(/:/, " ", t); return mktime(d " " t) }
+                NR == FNR { if ($1 != "-" || !match($0, /"[^"]*"$/)) next
+                    f = substr($0, RSTART + 1, RLENGTH - 2); if (f ~ /\\/) next
+                    size[f] = $2; at[f] = secs(substr($5, 1, 10), substr($5, 12, 8)); n++; next }
+                { split($0, c, "\t") } !(c[1] in at) { next }
+                { w = at[c[1]] - secs(substr(c[3], 1, 10), substr(c[3], 12, 8))
+                  if (w > 2 && !(c[2] == size[c[1]] && w % 3600 == 0)) { o++; if (o <= 10) print "  older than at the last run: " c[1] > "/dev/stderr" } else if (w < -2) e++
+                  delete at[c[1]] }
+                END { for (f in at) { g++; if (g <= 10) print "  not there any more: " f > "/dev/stderr" } print o + 0, e + 0, g + 0, n + 0 }' "$2" "$1"
+        }
         bm_many_changed() {
-            local I=0 S L NOW
+            local I=0 S L NOW LAST O E G T; LAST=$(bm_lists)
             (( MC_PCT > 0 )) || return 1
             for S in "$SOURCE" "$DEST"; do
                 I=$((I + 1)); L="$BISYNC_MARKER.files.$I"
-                [[ "$S" == /* && -s "$L" ]] || continue
+                [[ "$S" == /* ]] || continue
+                if [[ -n "$LAST" && -s "$LAST.path$I.lst" ]]; then
+                    NOW=$(mktemp) || continue
+                    if (umask 077; bm_into "$NOW" out bm_side_list "$S"); then
+                        read -r O E G T < <(bm_went_back "$NOW" "$LAST.path$I.lst" 2>"$NOW.names")
+                        if (( O >= 3 && O > E )); then
+                            MC_OLD=$O MC_N=$((O + E + G)) MC_T=$T MC_SIDE="$S" MC_I=$I MC_NAMES=$(cat "$NOW.names" 2>/dev/null)
+                            MC_SINCE=$(date -r "$LAST.path$I.lst" '+%Y-%m-%d %H:%M' 2>/dev/null); rm -f "$NOW" "$NOW.names"; return 0
+                        fi
+                    fi
+                    rm -f "$NOW" "$NOW.names"
+                fi
+                [[ -s "$L" ]] || continue
                 # (what's left out changed since the list was made: files now left out would look deleted — not
                 # compared; the list is made again after this run)
                 bm_list_known "$L" || continue
@@ -12672,7 +12698,9 @@ sync_worker() {
                     EXIT_CODE=$?
                 fi
             elif (( ALLOWED == 0 )) && bm_many_changed; then
-                hold "manychanged $MC_N $MC_T $MC_I" "$MC_N of $MC_T files on $MC_SIDE were changed or deleted since $MC_SINCE - more than ${MC_PCT}%. A two-way sync stops instead of copying that to the other side (it can mean ransomware encrypting files). Nothing was changed. Open a few of them (listed below); if the change is right, approve it once in backupmanager (what's overwritten is kept aside) - if not, bring the files back from the other side there."
+                if (( MC_OLD )); then
+                    hold "manychanged $MC_N $MC_T $MC_I $MC_OLD" "$MC_SIDE looks like an older copy: $MC_OLD files there are older than when this sync last ran ($MC_SINCE), and $((MC_N - MC_OLD)) more changed or aren't there any more. Is it a clone or a backup of the drive, or were files put back from before? Nothing was changed. Not what you want? Bring the files back from the other side in backupmanager, or plug in the right drive. If the older files are right, approve it once there (what's overwritten is kept aside)."
+                else hold "manychanged $MC_N $MC_T $MC_I" "$MC_N of $MC_T files on $MC_SIDE were changed or deleted since $MC_SINCE - more than ${MC_PCT}%. A two-way sync stops instead of copying that to the other side (it can mean ransomware encrypting files). Nothing was changed. Open a few of them (listed below); if the change is right, approve it once in backupmanager (what's overwritten is kept aside) - if not, bring the files back from the other side there."; fi
                 [[ -n "$MC_NAMES" ]] && { log_msg "$MC_NAMES"; printf '%s\n' "$MC_NAMES" >> "$RUN_LOG"; }
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
@@ -15681,9 +15709,10 @@ def sync_hold(job: dict) -> dict | None:
             nums = [int(x) for x in what[1:4] if x.isdecimal()] + [0, 0, 0]
             return {"kind": "mirrorchanged", "dest": dest, "changed": nums[0], "total": nums[1], "n": nums[2], "gone": nums[2]}
         if what[:1] == ["manychanged"]:  # (many files it had changed or deleted on one side: ransomware?)
-            nums = [int(x) for x in what[1:4] if x.isdecimal()]
+            nums = [int(x) for x in what[1:5] if x.isdecimal()]
             return {"kind": "manychanged", "dest": dest, "changed": nums[0] if nums else 0,
-                    "total": nums[1] if len(nums) > 1 else 0, "side": nums[2] if len(nums) > 2 else 0}
+                    "total": nums[1] if len(nums) > 1 else 0, "side": nums[2] if len(nums) > 2 else 0,
+                    **({"older": nums[3]} if len(nums) > 3 else {})}     # (files that went back in time: an older copy of the drive?)
     return None
 
 
@@ -55082,6 +55111,12 @@ class BackupManagerApp(App):
                     "stopped instead of copying that across. In a big folder that can mean ransomware rewrote everything "
                     "— open a few files first. If the change is right, approving copies it across once; what's "
                     "overwritten on the other side goes into a dated .backupmanager-kept folder, " + kept + ".")
+        elif h["kind"] == "manychanged" and h.get("older"):
+            what = (f"{job['source'] if h.get('side') == 1 else h['dest']} looks like an OLDER copy: {h['older']} files there are older than when "
+                    "this sync last ran (their names are in the sync's log). A clone or a backup of the drive plugged in at its place looks like "
+                    "this, and so does a folder put back from before. Approving makes the other side the same: its newer versions are replaced and "
+                    "files this copy doesn't have are deleted there; both go into a dated .backupmanager-kept folder, " + kept + ". Wrong drive? "
+                    "Cancel, plug in the right one and press ▶ Sync now.")
         elif h["kind"] == "manychanged":
             what = (f"{h.get('changed', '?')} of the {h.get('total', '?')} files one side of {job['source']} ⇄ "
                     f"{h['dest']} already had were changed or deleted since its list of the day — more than this sync "
@@ -76203,6 +76238,8 @@ class BackupManagerApp(App):
                       if hold["kind"] == "cutoff"
                       else "✏️ Every file changed on one side — check, then approve copying it across…"
                       if hold["kind"] == "allchanged"
+                      else f"🕰 One side looks like an older copy ({hold['older']} files went back in time) — check, then approve using it…"
+                      if hold["kind"] == "manychanged" and hold.get("older")
                       else f"✏️ {hold.get('changed', 'Many')} files changed or deleted on one side (ransomware?) — check, "
                       "then approve copying it across…" if hold["kind"] == "manychanged"
                       else f"✏️ {hold.get('changed', 'Most')} files of this mirror changed at once (ransomware?) — check, then approve replacing them…"
@@ -76212,7 +76249,8 @@ class BackupManagerApp(App):
             if hold["kind"] == "toomany":
                 held.append(("↩ Bring the deleted files back from the other side", "__sync:emptied-back"))
             if hold["kind"] == "manychanged":
-                held.append(("↩ Not me (ransomware?) — bring the files back from the other side…", "__sync:many-back"))
+                held.append(("↩ Not what I want — bring the newer files back from the other side…" if hold.get("older") else
+                             "↩ Not me (ransomware?) — bring the files back from the other side…", "__sync:many-back"))
             gone_items = held
         else:
             gone_items = []

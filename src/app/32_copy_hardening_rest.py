@@ -883,6 +883,8 @@
                       if hold["kind"] == "cutoff"
                       else "✏️ Every file changed on one side — check, then approve copying it across…"
                       if hold["kind"] == "allchanged"
+                      else f"🕰 One side looks like an older copy ({hold['older']} files went back in time) — check, then approve using it…"
+                      if hold["kind"] == "manychanged" and hold.get("older")
                       else f"✏️ {hold.get('changed', 'Many')} files changed or deleted on one side (ransomware?) — check, "
                       "then approve copying it across…" if hold["kind"] == "manychanged"
                       else f"✏️ {hold.get('changed', 'Most')} files of this mirror changed at once (ransomware?) — check, then approve replacing them…"
@@ -892,7 +894,8 @@
             if hold["kind"] == "toomany":
                 held.append(("↩ Bring the deleted files back from the other side", "__sync:emptied-back"))
             if hold["kind"] == "manychanged":
-                held.append(("↩ Not me (ransomware?) — bring the files back from the other side…", "__sync:many-back"))
+                held.append(("↩ Not what I want — bring the newer files back from the other side…" if hold.get("older") else
+                             "↩ Not me (ransomware?) — bring the files back from the other side…", "__sync:many-back"))
             gone_items = held
         else:
             gone_items = []

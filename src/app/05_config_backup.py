@@ -1520,6 +1520,8 @@
             fields += [
                 {"kind": "input", "id": "rawpass", "label": "Its password (required for an existing repository; "
                  "blank = generate one for a new repository):", "value": "", "password": True},
+                {"kind": "input", "id": "rawpass2", "label": PASSWORD_AGAIN_LABEL, "value": "", "password": True,
+                 "placeholder": "Not needed for an existing repository"},
                 {"kind": "input", "id": "passfile", "label": "…or an existing password file (optional):",
                  "value": pre.get("password_file", ""),
                  "placeholder": "blank = stored in ~/.config/backupmanager/restic-secrets/"},
@@ -1552,7 +1554,11 @@
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")
             if has_pass and not (kind == "borg" and v.get("import")):      # (an existing Borg one may really end with a space: its file keeps it)
-                return typed_password_problem(v.get("rawpass") or "", bool(v.get("import")))
+                why = typed_password_problem(v.get("rawpass") or "", bool(v.get("import")))
+                if why:
+                    return why
+            if has_pass:
+                return password_again_problem(v.get("rawpass") or "", v.get("rawpass2") or "", bool(v.get("import")))
             return None
 
         def handle(v: dict | None) -> None:

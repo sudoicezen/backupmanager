@@ -9,6 +9,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 ## Contents
 
 - [A backup's folders are looked at again after it, and a mirror's count must be whole (decided 2026-12-17)](#a-backups-folders-are-looked-at-again-after-it-and-a-mirrors-count-must-be-whole-decided-2026-12-17)
+- [A new password is typed twice (decided 2026-12-17)](#a-new-password-is-typed-twice-decided-2026-12-17)
 - [The second full review: what was decided while fixing it (decided 2026-12-17)](#the-second-full-review-what-was-decided-while-fixing-it-decided-2026-12-17)
 - [How fixes are made and when a review is done (decided 2026-12-16)](#how-fixes-are-made-and-when-a-review-is-done-decided-2026-12-16)
 - [The restore script looks at every folder before it turns a job on (decided 2026-12-16)](#the-restore-script-looks-at-every-folder-before-it-turns-a-job-on-decided-2026-12-16)
@@ -100,6 +101,17 @@ Planned for the next release. Found by pulling drives and filling disks in a tes
 - Kopia thins while it makes a backup, so nothing could be held afterwards. It now keeps every one while it runs, and the job's own rule is set again after the look. A run that's cut off in between leaves "keep every one" until the next run: more space for a day, nothing lost.
 - A mirror reads how many files it would delete from a list in the temporary folder. With a full system disk rclone and rsync write nothing and still end well, so it read "none". A list that couldn't be written whole now stops the run, and says which disk is full. The same for the comparison before a two-way baseline.
 - What stays: a drive that goes between that count and the mirror's own listing can cost about 20 files more than counted (kept aside where the job keeps them). No tool here can look and delete in one step.
+
+## A new password is typed twice (decided 2026-12-17)
+
+Planned for the next release. The owner's wish: people make typing mistakes, and these boxes hide what is typed. A mistake
+in a new repository's password becomes its real password, and shows only when the backup is needed on another computer.
+
+- **Asked twice wherever a new password is chosen:** the restic window, the Borg / Kopia / tar form, another destination, and
+  an encrypted rclone folder (its second password too). The first-backup guide, a password change and config backups did so already.
+- **Asked once for a repository that already exists** ("Existing repository" ticked): a wrong password fails there at once.
+- **Nothing is asked when the boxes stay empty:** the app makes a password, as before.
+- One shared check, `password_again_problem`, except where a window had its own. Existing jobs aren't touched.
 
 ## The second full review: what was decided while fixing it (decided 2026-12-17)
 

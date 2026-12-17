@@ -560,6 +560,8 @@ class ResticJobModal(EscModal):   # → dict | None
             yield Label("Repository Password (needed for an existing repository; blank = keep current, "
                         "or generate one for a brand-new repository):")
             yield Input(value="", password=True, placeholder="Leave blank unless setting a specific passphrase", id="r-rawpass")
+            yield Label(PASSWORD_AGAIN_LABEL)
+            yield Input(value="", password=True, placeholder="Not needed for an existing repository", id="r-rawpass2")
 
             yield Checkbox(
                 "Existing repository — import it",
@@ -695,7 +697,8 @@ class ResticJobModal(EscModal):   # → dict | None
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value
         why = password_file_problem(custom_pass_file) or \
-            typed_password_problem(raw_pass, self.query_one("#r-import", Checkbox).value or bool(self.existing))
+            typed_password_problem(raw_pass, self.query_one("#r-import", Checkbox).value or bool(self.existing)) or \
+            password_again_problem(raw_pass, self.query_one("#r-rawpass2", Input).value, self.query_one("#r-import", Checkbox).value)
         if why:
             self.app.notify(why, severity="error", timeout=12)
             return

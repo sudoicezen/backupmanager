@@ -89,6 +89,8 @@
              "label": "Repository Password (needed for an existing repository; blank = keep current, "
                       "or generate one for a brand-new repository):",
              "value": "", "password": True, "placeholder": "Leave blank to keep existing / auto-generate"},
+            {"kind": "input", "id": "rawpass2", "label": PASSWORD_AGAIN_LABEL, "value": "", "password": True,
+             "placeholder": "Not needed for an existing repository"},
             {"kind": "note", "value": "[dim]Tick the next box for a repository that already exists: it is never "
                                       "re-initialised, and its existing password is required.[/dim]"},
             {"kind": "checkbox", "id": "import",
@@ -147,6 +149,8 @@
             needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
             # (a new one's only: an existing Borg or tar backup may really have such a password, and its file keeps the space)
             why = typed_password_problem(v.get("rawpass") or "") if needs_pass and not editing and not v.get("import") else None
+            if needs_pass:
+                why = why or password_again_problem(v.get("rawpass") or "", v.get("rawpass2") or "", bool(v.get("import")))
             if why:
                 return why
             if needs_pass and v.get("import") and not v.get("rawpass"):

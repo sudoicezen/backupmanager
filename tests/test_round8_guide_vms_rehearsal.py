@@ -279,7 +279,7 @@ async def test_guide_and_editors_refuse_it(bm):
         v = {"name": "x", "repo": "/r", "source": [str(bm.HOME)], "rawpass": "twelve characters ", "keep_daily": "7"}
         check = got["form"].validate_fn if hasattr(got["form"], "validate_fn") else next(
             x for x in vars(got["form"]).values() if callable(x) and getattr(x, "__name__", "") == "validate")
-        assert "space" in (check(v) or "") and not check({**v, "import": True}) and not check({**v, "rawpass": "twelve"})
+        assert "space" in (check(v) or "") and not check({**v, "import": True}) and not check({**v, "rawpass": "twelve", "rawpass2": "twelve"})
 
 
 # ---------- the rehearsal, on this computer

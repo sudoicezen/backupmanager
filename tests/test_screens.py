@@ -10433,7 +10433,7 @@ async def test_backrest_reimport_keeps_what_you_set_here(bm, monkeypatch):
            "rclone_conf": "", "paths": ["/docs"], "maps": [], "excludes": ["*.iso"], "iexcludes": [], "flags": [],
            "repo_flags": [], "schedule": "*-*-* 00/6:00:00", "retention": {"keep-last": 90}, "max_unused": 10,
            "check": {"enabled": False}, "host": "h", "tags": ["plan:docs"], "alert": "", "timer_enabled": False,
-           "merged_plans": [{"plan_id": "photos", "repo_id": "r2", "uri": "/srv/photos-repo", "tags": ["plan:photos"]}]}
+           "merged_plans": [{"name": "photos", "plan_id": "photos", "repo_id": "r2", "uri": "/srv/photos-repo", "tags": ["plan:photos"]}]}
     app = bm.BackupManagerApp()
     async with app.run_test(size=(160, 50)) as pilot:
         await pilot.pause(0.3)

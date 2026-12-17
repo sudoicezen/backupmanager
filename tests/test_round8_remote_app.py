@@ -124,7 +124,7 @@ def test_a_skipped_rule_is_a_failure_and_the_old_one_comes_back(monkeypatch):
     ran, (rc, _out) = _run_fw(monkeypatch, cmds, [("delete limit", (0, "Rule deleted\nRule deleted (v6)")),
                                                   ("delete", (0, "Could not delete non-existent rule")),
                                                   ("prepend deny", (1, "ERROR: problem running"))])
-    assert rc == 1 and ran[-1] == ["ufw", "prepend", "limit", "proto", "tcp", "from", "any", "to", "any", "port", "8080"]
+    assert rc == 1 and ran[-1] == ["ufw", "limit", "proto", "tcp", "from", "any", "to", "any", "port", "8080"]
     assert len(ran) == len(cmds) + 1
     # (ufw that's off says "Rules updated" instead)
     ran, (rc, _out) = _run_fw(monkeypatch, cmds, [("delete allow", (0, "Rules updated\nRules updated (v6)")),

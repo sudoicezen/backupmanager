@@ -210,6 +210,8 @@
     def _smb_review(self, share: dict, existing: dict | None, open_fw: bool, label_se: bool, fw: str,
                     chmod: bool = False) -> None:
         shares = [s for s in self.state.get("smb_shares", []) if s is not existing] + [share]
+        if open_fw and fw == "ufw":
+            self._prime_sudo()      # (its rules are read first, to put the new one where it counts)
         steps, tmps, err = self._smb_apply_plan(shares, share, open_fw, label_se, fw, chmod)
         if err:
             self._show_text("SMB share not created", err)
@@ -517,6 +519,8 @@
 
     def _nfs_review(self, ex: dict, existing: dict | None, open_fw: bool, fw: str) -> None:
         exports = [e for e in self.state.get("nfs_exports", []) if e is not existing] + [ex]
+        if open_fw and fw == "ufw":
+            self._prime_sudo()
         steps, tmps = self._nfs_apply_plan(exports, ex, open_fw, fw)
         text = (f"Export line (in {NFS_EXPORTS_FILE}):\n\n{nfs_export_line(ex)}\n\n"
                 "These commands run in the terminal:\n\n" + "\n".join(shlex.join(c) for c in steps))

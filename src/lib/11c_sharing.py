@@ -228,13 +228,6 @@ def firewall_steps(kind: str, service: str, ports: list[str], subnet: str = "") 
                     ["sudo", "firewall-cmd", "--reload"]]
         return [["sudo", "firewall-cmd", "--permanent", f"--add-service={service}"],
                 ["sudo", "firewall-cmd", "--reload"]]
-    if kind == "ufw":
-        out = []
-        for p in ports:
-            num, _, proto = p.partition("/")
-            out.append(["sudo", "ufw", "allow", "from", subnet, "to", "any", "port", num, "proto", proto or "tcp"]
-                       if subnet else ["sudo", "ufw", "allow", p])
-        return out
     return []
 
 
@@ -256,6 +249,9 @@ def client_networks(clients: str) -> list[str]:
 
 def share_firewall_steps(kind: str, service: str, ports: list[str], clients: str) -> list[list[str]]:
     """One rule per allowed network — never opened to everyone when the clients aren't networks (then: none)."""
+    if kind == "ufw":      # (in one go: each rule moves the numbers of the next)
+        nets = client_networks(clients)
+        return ufw_open_steps(ports, nets, ufw_read_rules()) if nets else []
     return [s for net in client_networks(clients) for s in firewall_steps(kind, service, ports, net)
             if s[-1] not in ("--reload",)] + ([["sudo", "firewall-cmd", "--reload"]] if kind == "firewalld" and
                                                client_networks(clients) else [])
@@ -312,11 +308,14 @@ def firewall_review_text(fw: str, open_fw: bool, steps: list[list[str]], what: s
         return ""
     if open_fw:
         rules = [shlex.join(c) for c in steps if c[:2] in (["sudo", "firewall-cmd"], ["sudo", "ufw"])]
+        said = "".join("\n" + c[-1] for c in steps if c[:1] == ["printf"])
+        if not rules and said:
+            return "\n\nFirewall: not changed." + said
         if not rules:
             return (f"\n\nFirewall: not changed — the allowed clients aren't networks or addresses (a name or '*'), "
                     f"and opening {ports} to everyone isn't done for you. Allow it from your network yourself.")
         return ("\n\n⚠️ FIREWALL WILL BE CHANGED (you opted in): " + "; ".join(rules)
-                + ". This rule stays after you stop sharing; remove it yourself if you no longer need it.")
+                + ". This rule stays after you stop sharing; remove it yourself if you no longer need it." + said)
     return (f"\n\nFirewall: not changed. If other computers can't connect, {fw} may be blocking {what} — "
             f"allow {ports} from your network yourself, or run this wizard again and opt in.")
 

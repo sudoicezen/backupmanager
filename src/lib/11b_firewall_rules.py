@@ -216,46 +216,6 @@ def ssh_port() -> str:
     return (ssh_ports() or ["22"])[0]
 
 
-def ufw_rule_cmds(action: str, port: str, proto: str, src: str, note: str = "", apps: list[str] | None = None) -> list[list[str]]:
-    """The ufw commands that add one rule (without sudo). A block or limit goes to the top: the first rule that fits
-    wins. "ufw prepend" leaves a rule for the same port, protocol and sender where and as it is, whatever its action
-    ("Skipping inserting existing rule", exit 0): that one is deleted first (deleting one that isn't there is fine)."""
-    number = port.replace(":", "").isdecimal()
-    tail: list[str] = []
-    is_app = not number and any(port.lower() == a.lower() for a in apps or [])
-    served = []
-    if not number and not is_app:
-        for p in ("tcp", "udp"):
-            with contextlib.suppress(OSError):
-                socket.getservbyname(port, p)
-                served.append(p)
-    if number or served:      # (a service name, like http, is a port to ufw: "app http" is a profile it doesn't have)
-        if proto != "any" and (number or proto in served):
-            tail += ["proto", proto]
-        tail += ["from", src or "any", "to", "any", "port", port]
-    elif src:
-        tail += ["from", src, "to", "any", "app", port]
-    else:
-        tail.append(port)
-    say = ["comment", note[:60]] if note else []
-    if action == "allow":      # (changes the same rule in place)
-        return [["ufw", action, *tail, *say]]
-    return [["ufw", "--force", "delete", a, *tail] for a in UFW_ACTIONS] + [["ufw", "prepend", action, *tail, *say]]
-
-
-UFW_ACTIONS = ("allow", "limit", "deny", "reject")
-
-
-def ufw_put_back(done: list[tuple[list[str], str]]) -> list[list[str]]:
-    """The commands that add again what "ufw delete <action> …" took away, from [(command, its output)]."""
-    back = []
-    for cmd, out in done:
-        if cmd[:3] == ["ufw", "--force", "delete"] and len(cmd) > 4 and cmd[3] in UFW_ACTIONS and \
-                re.search(r"^Rules? (deleted|updated)", out, re.M):      # (ufw that's off says "Rules updated")
-            back.append(["ufw"] + (["prepend"] if cmd[3] != "allow" else []) + cmd[3:])
-    return back
-
-
 def ufw_settings(verbose: str, root: str = "/") -> dict:
     """{"in", "out", "log"} as ufw has them now ("" = couldn't tell). ufw that's off says nothing about them: then from
     its own files."""
@@ -332,6 +292,7 @@ def firewall_report(root_ok: bool) -> dict:
             r["ufw_now"] = ufw_settings(out)
             rc, out = _sudo_out("ufw", "app", "list")
             r["ufw_apps"] = [l.strip() for l in out.splitlines()[1:] if l.strip()] if rc == 0 else []
+            r["ufw_order"] = ufw_read_rules()
         elif run_systemctl_system_active("ufw"):
             r["ufw"] = "active?"         # the service runs; reading its rules needs sudo
     rc, out = _run_quiet(["iptables", "-V"], timeout=10)

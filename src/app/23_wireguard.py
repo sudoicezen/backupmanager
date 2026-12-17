@@ -196,7 +196,7 @@
             return [["sudo", "firewall-cmd", "--permanent", f"--add-port={port}/udp"],
                     ["sudo", "firewall-cmd", "--reload"]]
         if fw == "ufw":
-            return [["sudo", "ufw", "allow", f"{port}/udp"]]
+            return ufw_open_steps([f"{port}/udp"], [""], ufw_read_rules() if self._prime_sudo() else None)
         return []
 
     def _wg_new(self) -> None:

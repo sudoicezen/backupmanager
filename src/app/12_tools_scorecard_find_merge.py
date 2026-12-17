@@ -70,9 +70,12 @@
                 {"dev": d["path"], "model": d["model"], "ok": None, "issues": [], "temp": "", "hours": "",
                  "note": "needs sudo" if shutil.which("smartctl") else "smartmontools isn't installed"}
                 for d in disks]
-        self.call_from_thread(self._dh_show, rows, scrub_targets())
+        self.call_from_thread(self._dh_show, rows, scrub_targets(), disks_away())
 
-    def _dh_show(self, rows: list[dict], scrubs: list[dict]) -> None:
+    def _dh_show(self, rows: list[dict], scrubs: list[dict], away: list[dict] | None = None) -> None:
+        # (a disk with an open warning that isn't connected: a row of its own, never counted as healthy)
+        rows = rows + [{"away": a, "dev": "not connected", "model": a["name"], "ok": None, "issues": a["lines"], "temp": "", "hours": "",
+                        "note": ""} for a in away or []]
         self.dh_rows, self.dh_scrubs = rows, scrubs
         try:
             t, sc = self.query_one("#dh-disks", DataTable), self.query_one("#dh-scrubs", DataTable)
@@ -83,9 +86,13 @@
             issues = r.get("issues") or []
             flag = "❌" if r.get("ok") is False or any("FAILING" in i or "critical" in i for i in issues) else \
                 ("⚠️" if issues else ("✅" if r.get("ok") else "○"))
+            flag = "🔌" if r.get("away") else flag
             r["flag"] = flag
             t.add_row(flag, r["dev"], (r.get("model") or "")[:30], r.get("temp", ""), r.get("hours", ""),
-                      (r.get("last_test") or "—")[:40], ", ".join(issues) or r.get("note") or "—")
+                      (r.get("last_test") or "—")[:40], (f"open since it was last seen ({r['away']['seen']}): " if r.get("away") else "") +
+                      ", ".join(issues) or r.get("note") or ("SMART gave no verdict" if r.get("ok") is None else "—"))
+        with contextlib.suppress(Exception):
+            self.query_one("#btn-dh-forget", Button).display = bool(away)
         sc.clear()
         for x in scrubs:
             sc.add_row("❌" if x["problem"] else ("✅" if x["schedule"] else "⚠️"), x["kind"], x["name"],
@@ -93,10 +100,13 @@
         if not scrubs:
             sc.add_row("", "", "No ZFS pools or Btrfs filesystems", "", "")
         bad = sum(r.get("flag") in ("❌", "⚠️") for r in rows)
+        unread = sum(r.get("flag") == "○" for r in rows)
         unsched = sum(not x["schedule"] for x in scrubs)
+        said = ([f"{bad} need attention"] if bad else []) + ([f"{unread} not checked"] if unread else []) + (
+            [f"{len(away)} not connected, with an open warning"] if away else [])
         alert = run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}.timer")
         self.query_one("#dh-summary", Label).update(
-            f"{len(rows)} disk(s){', ' + str(bad) + ' need attention' if bad else ', all healthy as far as SMART can tell'}"
+            f"{len(rows) - len(away or [])} disk(s), {', '.join(said) or 'all healthy as far as SMART can tell'}"
             f" · {len(scrubs)} pool(s) / filesystem(s){', ' + str(unsched) + ' without a scrub schedule' if unsched else ''}"
             f" · daily check & alerts: {'on' if alert else 'off'}")
 
@@ -104,6 +114,8 @@
         r = self._table_row("dh-disks", getattr(self, "dh_rows", []))
         if not r:
             return []
+        if r.get("away"):
+            return [("🗑 Forget this disk (it's gone for good)…", lambda: self._dh_forget(r["away"]))]
 
         def full() -> None:
             if self._prime_sudo():
@@ -123,6 +135,35 @@
                           "Start Test", go, "primary")
         return [("📄 Full SMART report", full), ("🧪 Run a short self-test (minutes)", lambda: test("short")),
                 ("🧪 Run a long self-test (reads the whole disk)", lambda: test("long"))]
+
+    def _dh_forget_pick(self) -> None:
+        """The page's button: the row it's on, else the only one, else a list."""
+        rows = [r for r in getattr(self, "dh_rows", []) if r.get("away")]
+        if not rows:
+            self.set_status("No disk with an open warning is missing: nothing to forget.")
+            return
+        t = self.query_one("#dh-disks", DataTable)
+        cur = self.dh_rows[t.cursor_row] if t.cursor_row is not None and 0 <= t.cursor_row < len(self.dh_rows) else {}
+        one = cur if cur.get("away") else rows[0] if len(rows) == 1 else None
+        if one:
+            self._dh_forget(one["away"])
+        else:
+            self._menu_fns("🗑 Forget which disk?", [(f"{r['away']['name']} ({r['away']['serial']})",
+                                                     lambda r=r: self._dh_forget(r["away"])) for r in rows])
+
+    def _dh_forget(self, a: dict) -> None:
+        def go() -> None:
+            if not self._prime_sudo():
+                return
+            ok, err = forget_disk(a["key"])
+            if ok:
+                log_activity("Disk health", f"Forgot {a['name']} ({a['serial']})", "\n".join(a["lines"]))
+            self._result("🗑 Forget this disk", ok, f"{a['name']} ({a['serial']}) is forgotten." if ok else err)
+            self._dh_refresh(prompt=False)
+        self._confirm("🗑 Forget this disk?", f"Disk: {escape_markup(a['name'])}\nSerial number: {escape_markup(a['serial'])}\nLast seen: {a['seen']}\n"
+                      "Its open warning:\n" + "\n".join("  " + escape_markup(x) for x in a["lines"]) +
+                      "\n\nDo this when the disk is gone for good (replaced, sold, thrown away). Only the note about it goes; nothing on any disk "
+                      "changes. If it's plugged in again, it's checked like any other disk.", "Forget It", go, "primary")
 
     def _dh_scrub_menu(self) -> list:
         x = self._table_row("dh-scrubs", getattr(self, "dh_scrubs", []))
@@ -168,14 +209,16 @@
         on = run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}.timer")
         fields = [
             {"kind": "note", "value": "Once a day (as root), every disk's SMART health and key warning counters, "
-                                      "ZFS pool status and Btrfs error counters are checked. A Discord alert goes out "
-                                      "when something new turns up (not again every day for the same problem)."},
+                                      "ZFS pool status and Btrfs error counters are checked. An alert goes out "
+                                      "when something new turns up (not again every day for the same problem). A disk "
+                                      "counts as healthy again only once it was checked and passed: asleep or unplugged, "
+                                      "its warning stays open."},
             {"kind": "checkbox", "id": "on", "value": True, "label": "Daily check & alerts on"
                                                                    + (" (it's on now — untick to turn it off)" if on else "")},
         ]
-        if not default_channel(self.state):
-            fields.append({"kind": "note", "value": "[yellow]No universal Discord webhook is set (Notifications → "
-                                                    "💬 Discord Webhooks) — problems are only written to the journal."
+        if not os_alerts_go_to(self.state, {}):
+            fields.append({"kind": "note", "value": "[yellow]Nothing is set up under 🔔 Notifications (Discord, ntfy, email…), so "
+                                                    "nobody would be told — problems are only written to the journal."
                                                     "[/yellow]"})
 
         def go(v: dict | None) -> None:

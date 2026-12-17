@@ -214,8 +214,10 @@ case "$KIND" in
   *)   exit 0 ;;
 esac
 [ -n "$U" ] || exit 0
-if command -v curl >/dev/null 2>&1; then curl -fsS -m 10 --retry 3 -o /dev/null -K <(printf 'url = "%s"\\n' "$U") 2>/dev/null
-else printf '%s\\n' "$U" | wget -q -T 10 -O /dev/null -i - 2>/dev/null; fi
+RC=0
+if command -v curl >/dev/null 2>&1; then curl -fsS -m 10 --retry 3 -o /dev/null -K <(printf 'url = "%s"\\n' "$U") 2>/dev/null || RC=$?
+else printf '%s\\n' "$U" | wget -q -T 10 -O /dev/null -i - 2>/dev/null || RC=$?; fi
+[ -n "${{BM_CHECKIN_TEST:-}}" ] && exit "$RC"     # (the test button wants to know; a job never fails because of a check-in)
 exit 0
 """
 
@@ -596,6 +598,7 @@ def sync_overdue(state: dict) -> list[str]:
     slack = max(0, int(notify_cfg(state).get("stale_days", 2)) - 1)
     mute = not notify_cfg(state).get("off_overdue", True)     # ("Off" means nothing at all, if you chose that)
     for j in state.get("syncs", []):
+        waits = ""
         if mute and j.get("alert") == "off":
             continue
         trig, name = j.get("trigger"), j.get("label") or j.get("id")
@@ -606,10 +609,10 @@ def sync_overdue(state: dict) -> list[str]:
         if runs is not None and now - runs < 7 * 86400 and trig != "realtime":    # (a week: past that it may hang)
             continue
         try:
-            ts, st = (sync_run_dirs(j)["status"] / f"{j['id']}.last").read_text().strip().split("|")[:2]
+            ts, st, _n, why = ((sync_run_dirs(j)["status"] / f"{j['id']}.last").read_text().strip().split("|", 3) + ["", "", ""])[:4]
             last, word = float(ts), st
         except (OSError, ValueError, KeyError):
-            last, word = None, ""
+            last, word, why = None, "", ""
         if trig == "realtime":
             if not _sync_watcher_active(j):
                 out.append(f"{name} (real-time sync): not running — changes aren't copied")
@@ -617,6 +620,12 @@ def sync_overdue(state: dict) -> list[str]:
         gap = cron_max_gap_days(j.get("schedule") or "")
         if gap is None:
             continue
+        if syncs_waiting({"syncs": [j]}):
+            # (it runs, and waits for your answer: that has its own reminder, as often as you chose. Only while its last run really
+            # ended that way and isn't old — exit code 7 — or a dead timer or another failure behind the question went unsaid)
+            if word == "error" and why == "exit code 7" and last and -86400 < now - last <= (max(gap, 1) + slack) * 86400:
+                continue
+            waits = " — it also waits for your answer"
         if word != "ok":      # (it ran, but did it sync? Its last good run counts — none known: since its script was written)
             last = None
             with contextlib.suppress(OSError, ValueError, KeyError):
@@ -630,7 +639,7 @@ def sync_overdue(state: dict) -> list[str]:
         if now - since > (max(gap, 1) + slack) * 86400:
             out.append(f"{name} (sync): " + (f"last {'good ' if word != 'ok' else ''}run {fmt_age((now - last) / 86400)}" + (
                 f", it ended with '{word}'" if word and word != "ok" else "") if last else f"no good run known, the last one ended with '{word}'" if word else "hasn't run yet")
-                + (f" — one is still going, since {fmt_age((now - runs) / 86400)}" if runs is not None else ""))
+                + (f" — one is still going, since {fmt_age((now - runs) / 86400)}" if runs is not None else "") + waits)
     # config backups: the one thing a rebuild needs, and nothing looked whether it still ran
     for j in state.get("cfgbak_jobs", []):
         days = expected_interval_days(j.get("schedule") or "manual") if j.get("name") else None
@@ -708,6 +717,34 @@ def sync_overdue(state: dict) -> list[str]:
             what = "replication" if kind == "replication" else "snapshot schedule"
             out.append(f"{j['name']} ({what}): " + (f"last good run {fmt_age((now - last) / 86400)}" if last else
                                                     "no good run known"))
+    return out
+
+
+def needs_a_look(state: dict) -> list[str]:
+    """What the reports say beside the backups' own rows, one line each: every sync that waits for your answer, is late, or whose
+    last run failed or was skipped (each once), then what else is late (config backups, checks, replication…). Used by every report:
+    one that only counts the syncs can't call them healthy."""
+    out, mute = [], not notify_cfg(state).get("off_overdue", True)
+    for j in state.get("syncs") or []:
+        if not isinstance(j, dict) or j.get("paused") or (mute and j.get("alert") == "off"):
+            continue
+        one = {**state, "syncs": [j], "cfgbak_jobs": [], "pbs_jobs": [], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": [],
+               "replications": [], "snapshot_jobs": []}
+        try:
+            late, wait, last = sync_overdue(one), syncs_waiting(one), sync_last_run(j)
+        except Exception as e:  # noqa: BLE001
+            out.append(f"{sync_name(j)} (sync): couldn't be looked at ({e})")
+            continue
+        if late:
+            out += late
+        elif wait:
+            out += [f"{w} — nothing is copied until you decide" for w in wait]
+        elif last.startswith(("❌", "🛑", "⏹")):
+            out.append(f"{sync_name(j)} (sync): last run {last}")
+    try:
+        out += sync_overdue({**state, "syncs": []})
+    except Exception as e:  # noqa: BLE001
+        out.append(f"whether the other jobs ran in time couldn't be looked at ({e})")
     return out
 
 

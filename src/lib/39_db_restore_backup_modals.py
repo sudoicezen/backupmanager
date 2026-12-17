@@ -833,7 +833,7 @@ FAILURE_HINTS = [
     (r"allow-https-downgrade",
      "The server redirects from https to plain http, which rclone 1.76+ refuses — fix the server's address (use its "
      "https address) or its proxy settings."),
-    (r"login rejected|\b(401|403)\b|unauthori|token.*(expired|revoked)",
+    (r"login rejected|" + LOGIN_REFUSED,
      "The cloud login was refused — reconnect the remote: ☁️ Sync & Cloud › Rclone: Remotes → Enter on it."),
     (r"Is there a repository at the following location|unable to open config file|repository .* does not exist|"
      r"Repository .* does not exist|not a valid repository|unable to open repository",
@@ -851,7 +851,9 @@ FAILURE_HINTS = [
 def failure_hint(text: str) -> str | None:
     """What a failed run's output most likely means, said in one line with where to fix it (None = not known)."""
     for pat, hint in FAILURE_HINTS:
-        if re.search(pat, text or "", re.I):
+        # (a folder called "room-403" doesn't mean that the login was refused)
+        login = LOGIN_REFUSED in pat
+        if re.search(pat, names_taken_out(text) if login else text or "", re.I | (re.M if login else 0)):
             return hint
     return None
 

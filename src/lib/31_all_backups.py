@@ -137,8 +137,14 @@ def monthly_report(state: dict) -> tuple[str, int]:
                         if r["size"] else "")
                      + (f"\n     {r['check']}" if r["check"] else "\n     ⚠️ no check / restore drill on record"))
     syncs = state.get("syncs", [])
-    head = (f"{len(rows)} backup job(s), {len(syncs)} sync(s)" + (f", {human_size(tot)} stored" if tot else "") +
-            (f" — {nbad} need attention" if nbad else " — all healthy") + "\n\n")
+    look = needs_a_look(state)      # (the syncs too: they were only counted, and "all healthy" was said of one that failed every time)
+    nbad += len(look)
+    paused = sum(bool(isinstance(j, dict) and j.get("paused")) for j in syncs)
+    # (a job that never ran or isn't checked, a paused sync: no problem known isn't healthy)
+    sure = not paused and all(health_flag(r) in ("✅", "⏳") for r in rows)
+    head = (f"{len(rows)} backup job(s), {len(syncs)} sync(s)" + (f" ({paused} paused)" if paused else "") +
+            (f", {human_size(tot)} stored" if tot else "") +
+            (f" — {nbad} need attention" if nbad else " — all healthy" if sure else " — no problem found") + "\n\n")
     tips = []
     if rows and not any("drill" in (r["check"] or "") for r in rows):
         tips.append("💡 No restore drill this month — a drill proves the backups can actually be restored.")
@@ -147,6 +153,8 @@ def monthly_report(state: dict) -> tuple[str, int]:
     lr = limit_rows(state)
     if lr:
         fct += "\n\n📐 Your storage limits:\n" + limit_text(lr)
+    if look:
+        lines += ["", "Also needs a look:"] + [f"⚠️ {x}" for x in look]
     return head + ("\n".join(lines) or "No backup jobs.") + fct + ("\n\n" + "\n".join(tips) if tips else ""), nbad
 
 

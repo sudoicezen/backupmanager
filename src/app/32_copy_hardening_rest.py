@@ -1272,6 +1272,9 @@
         if bid == "btn-dh-alerts":
             self._dh_alerts()
             return
+        if bid == "btn-dh-forget":
+            self._dh_forget_pick()
+            return
         if bid in ("btn-st-start", "btn-st-share", "btn-st-web", "btn-st-refresh"):
             if bid == "btn-st-web":
                 if graphical_session() and shutil.which("xdg-open"):

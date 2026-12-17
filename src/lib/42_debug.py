@@ -1328,7 +1328,7 @@ def doctor_checks(state: dict) -> list[dict]:
                         "different folders, each with part of the backups", "Find both (look in your home folder first), "
                         "then set the full path with ✏️ Edit", "")
         a = job_artifacts(state, kind, job)
-        if any(x.get("scope") == "user" and str(x.get("unit", "")).endswith(".timer") for x in a["files"]):
+        if any(x.get("scope") == "user" and str(x.get("unit", "")).endswith(".timer") and x["exists"] is not False for x in a["files"]):
             user_timed.append((kind, job))
         for x in a["files"]:
             if x["exists"] is None:          # only root may look, and sudo needs your password: not "missing"
@@ -1342,6 +1342,17 @@ def doctor_checks(state: dict) -> list[dict]:
             if not x["exists"] and x["secret"] and str(x["path"]).endswith((".pass", "password")):
                 add("❌", kind, job, f"its password file {x['path']} is missing: the job can't open its repository",
                     "Put the password back (it's on your recovery sheet / in your password manager, or in a config backup)")
+                continue
+            # (which timer it is: the job's own, or the one of its repository check / restore drill, with a switch of their own)
+            part = next((k for k, w in (("check", "repository check"), ("drill", "restore drill")) if x["what"].startswith(w)), "")
+            sched = str((job.get(part) or {}).get("schedule") or CHECK_DEFAULT_SCHEDULE if part else job.get("schedule") or "").strip()
+            off_on_purpose = not (job.get(part) or {}).get("enabled") if part else (
+                job.get("timer_disabled") or job.get("timer_enabled") is False or not job.get("enabled", True))
+            if not x["exists"] and x["unit"].endswith(".timer") and kind in ("restic", "borg", "kopia", "tar", "backrest") and \
+                    (off_on_purpose or sched.lower() in ("", "manual")):      # (no timer file: the app takes it away for these)
+                if sched.lower() not in ("", "manual"):
+                    add("ℹ️", kind, job, f"its timer is switched off — it runs only when started by hand (schedule: {sched})",
+                        "Turn it on: ✏️ Edit › 'Run on this schedule', or here", "timeron")
                 continue
             if not x["exists"]:
                 add("❌", kind, job, f"{os.path.basename(x['path'])} is missing", "Rewrite the job's files", "regen")
@@ -1362,9 +1373,12 @@ def doctor_checks(state: dict) -> list[dict]:
                     "Fine — it's kept; saving the job asks what to do", "")
             if x["unit"].endswith(".timer") and kind not in ("mount",):
                 en, ac = unit_state(x["unit"], x["scope"])
-                off_on_purpose = job.get("timer_disabled") or job.get("timer_enabled") is False or \
-                    not job.get("enabled", True)
-                if en not in ("enabled", "static") and off_on_purpose:
+                if part and en not in ("enabled", "static"):
+                    if not off_on_purpose:
+                        add("⚠️", kind, job, f"its {'repository check' if part == 'check' else 'restore drill'} is scheduled ({sched}), but its "
+                            f"timer {x['unit']} is {en or 'not installed'} — so it won't run then", "Turn that timer on",
+                            f"enable:{x['scope']}:{x['unit']}")
+                elif en not in ("enabled", "static") and off_on_purpose:
                     add("ℹ️", kind, job, f"its timer is switched off — it runs only when started by hand "
                         f"(schedule: {job.get('schedule') or 'none'})", "Turn it on: ✏️ Edit › 'Run on this "
                         "schedule', or here", f"enable:{x['scope']}:{x['unit']}")

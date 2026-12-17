@@ -137,6 +137,10 @@ def everything_report(state: dict) -> tuple[str, int]:
     text, nb = health_report(state)
     bad += nb
     lines += ["🛟 Backups" + (f" — {nb} need attention" if nb else ""), *("  " + x for x in text.splitlines()), ""]
+    look = needs_a_look(state)
+    bad += len(look)
+    if look:
+        lines += ["🔄 Syncs and other jobs that need a look", *(f"  ⚠️ {x}" for x in look), ""]
     try:
         un = backup_anomalies(state)
     except Exception:  # noqa: BLE001

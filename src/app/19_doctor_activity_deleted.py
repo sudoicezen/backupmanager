@@ -270,9 +270,13 @@
                 self._merge_sync_dialog(job, other)
             return
         try:
-            if act == "regen":
+            if act in ("regen", "timeron"):
                 if (kind == "snapshot" or _root_hook(kind, job)) and not self._prime_sudo():
                     return
+                was = {k: job[k] for k in ("timer_enabled", "timer_disabled") if k in job}
+                if act == "timeron":      # (switched off on purpose: its timer file is gone, so it's written again)
+                    job["timer_enabled"] = True
+                    job.pop("timer_disabled", None)
                 if kind in ("restic", "borg", "kopia", "tar"):
                     ok, msg = write_whole_job(kind, job, self.state)
                 elif kind == "sync":
@@ -291,6 +295,13 @@
                 if ok and kind in ("sync", "backrest") and job.get("pre_steps"):
                     okp, msgp = install_pre_hook(kind, job)
                     ok, msg = okp, msg if okp else msgp
+                if act == "timeron":
+                    if ok:
+                        br_runs_again(job, self.state)
+                        save_state(self.state)
+                    else:
+                        job.pop("timer_enabled", None)
+                        job.update(was)
             elif act.startswith("chmod:"):
                 os.chmod(act[6:], 0o600)
                 msg = f"{act[6:]} is private again (600)."
@@ -313,7 +324,10 @@
                 else:
                     rc, out = _run_quiet(pre + ["start", unit], timeout=60)
                 ok, msg = rc == 0, (f"{unit} is on." if rc == 0 else out.strip()[-300:])
-                if ok and verb == "enable" and unit.endswith(".timer") and isinstance(job, dict):
+                side = kind in ("restic", "borg", "kopia", "tar", "backrest", "sync") and unit in (
+                    f"{check_unit_base(kind, job)}.timer", f"{drill_unit_base(kind, job)}.timer")
+                # (the job's own timer only: turning its check on set the backup's switch too, and the next save started that)
+                if ok and verb == "enable" and unit.endswith(".timer") and isinstance(job, dict) and not side:
                     job["timer_enabled"] = True       # remembered: saving the job keeps it on
                     job.pop("timer_disabled", None)
                     br_runs_again(job, self.state)

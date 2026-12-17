@@ -33,6 +33,9 @@
             with Horizontal(classes="toolbar"):
                 yield Button("🔄 Refresh (sudo)", variant="primary", id="btn-dh-refresh")
                 yield Button("🔔 Daily Check & Alerts…", variant="success", id="btn-dh-alerts")
+                forget = Button("🗑 Forget This Disk…", id="btn-dh-forget")
+                forget.display = False      # (only while a disk with an open warning isn't connected)
+                yield forget
             yield Label("Disks (SMART):", classes="section-header")
             yield DataTable(id="dh-disks")
             yield Label("Scrubs (ZFS pools, Btrfs filesystems):", classes="section-header")

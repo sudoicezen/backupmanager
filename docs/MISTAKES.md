@@ -21,5 +21,7 @@ Ids are findings in the reviews of December 2026.
 ## Before a fix
 
 1. Is it on this page, or in `docs/DECISIONS.md`? Search both, and the code's history.
-2. Does a Linux tool already do it (`docs/LINUX_TOOLS.md`)? What do the tool's own documentation and other well-kept projects do?
+2. Does a Linux tool already do it (`docs/LINUX_TOOLS.md`)? What do the tool's own documentation and other well-kept projects do? And what
+   can two tools do together that neither does alone? Look at what each already knows or writes down: restic names a file by
+   its checksum, so `sha256sum` can check a repository without the password. Discover before inventing.
 3. Not sure, or the second try didn't hold? Say so, look outside or ask, and don't try a third guess.

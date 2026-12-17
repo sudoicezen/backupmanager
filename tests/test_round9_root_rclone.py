@@ -468,11 +468,14 @@ def test_a_refused_plan_changes_nothing_root_has(tmp_path, monkeypatch):
     monkeypatch.setattr(BM, "_sudo_install_bytes", lambda data, dest, mode, **k: (did.append(str(dest)), (True, ""))[1])
     monkeypatch.setattr(BM, "_sudo_install_file", lambda text, dest, mode, **k: (did.append(str(dest)), (True, ""))[1])
     monkeypatch.setattr(BM, "br_remove_side_units", lambda d: did.append("side units of " + d["name"]))
+    monkeypatch.setattr(BM, "keep_password_copy", lambda *a, **k: ("", ""))      # (its own tests: test_round9_password.py)
     job = plan_of("one", uri="rclone:nas:r", rclone_conf=str(cf), env={"A": "new"}, schedule="", merged_plans=[plan_of("two")])
     ok, why = BM._install_br_job(job, "pw")
     assert not ok and NEW in why and did == []
     cf.write_bytes(conf("type = sftp"))
-    assert BM._install_br_job(job, "pw")[0] and "side units of two" in did and any(x.endswith("one.env") for x in did)
+    ok, why = BM._install_br_job(job, "pw")
+    assert ok, why
+    assert "side units of two" in did and any(x.endswith("one.env") for x in did)
 
 
 def test_a_remote_renamed_on_the_way_keeps_your_yes(tmp_path, monkeypatch):

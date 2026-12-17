@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [How fixes are made and when a review is done (decided 2026-12-16)](#how-fixes-are-made-and-when-a-review-is-done-decided-2026-12-16)
 - [The restore script looks at every folder before it turns a job on (decided 2026-12-16)](#the-restore-script-looks-at-every-folder-before-it-turns-a-job-on-decided-2026-12-16)
 - [The microscope review: what was decided while fixing it (decided 2026-12-15)](#the-microscope-review-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)](#ten-review-passes-7-and-9-odd-data-and-two-things-at-once-decided-2026-12-15)
@@ -88,6 +89,19 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## How fixes are made and when a review is done (decided 2026-12-16)
+
+The owner asked whether the reviews were fixing the same things again. Of the 252 findings of the line-by-line review, 118
+were old mistakes found for the first time, 90 had been fixed before (48 in another place, 42 not completely), 26 were
+made by an earlier patch and 18 came with a feature.
+
+- **Chosen:** six rules and a finish line, in `CLAUDE.md` under "Fixing and reviewing". A fix covers every place with the
+  same cause; its history is looked up first; somebody else runs it; its reason is written down with it; tests can't
+  reach the real computer; small batches.
+- **Given up:** speed for each fix, and the idea that a review ends when nothing at all is found: every full pass finds
+  something. A release waits for "nothing critical or high in the new changes", and what is left is listed.
+- **For people using the app:** nothing changes by itself; fewer fixes that need a fix.
 
 ## The restore script looks at every folder before it turns a job on (decided 2026-12-16)
 

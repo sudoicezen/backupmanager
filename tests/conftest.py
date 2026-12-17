@@ -22,6 +22,25 @@ os.environ.pop("SSH_CONNECTION", None)
 (Path(_HOME) / ".config" / "backupmanager").mkdir(parents=True, exist_ok=True)
 
 
+def _stand_ins() -> None:
+    """Nothing a test starts reaches the real desktop, session or root, also from inside a bash script (a made-up "storage
+    full" alert popped up on somebody's screen). A test's own stand-ins go in front of these."""
+    folder = Path(_HOME) / ".stand-ins"
+    folder.mkdir()
+    for names, body in ((("notify-send", "xdg-open", "zenity", "kdialog"), "exit 0"),
+                        (("sudo", "pkexec", "systemctl", "systemd-run", "crontab"),
+                         'echo "${0##*/} is disabled in tests" >&2; exit 1')):
+        for n in names:
+            (folder / n).write_text(f"#!/bin/sh\n{body}\n")
+            (folder / n).chmod(0o755)
+    os.environ["PATH"] = f"{folder}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+    for k in ("DISPLAY", "WAYLAND_DISPLAY"):
+        os.environ.pop(k, None)
+
+
+_stand_ins()
+
+
 def _remove_test_home() -> None:     # (each run made its own throw-away HOME and left it behind: 1 GB after a while)
     import shutil
     shutil.rmtree(_HOME, ignore_errors=True)

@@ -218,7 +218,9 @@ def test_bringing_back_leaves_permissions_alone(tmp_path, tool):
 def test_bringing_back_as_root_leaves_the_owner(tmp_path, tool):
     _needs(tool)
     ns = ["unshare", "-r", "--map-auto"]
-    if not shutil.which("unshare") or subprocess.run([*ns, "true"], capture_output=True).returncode:
+    # (in a container it can hang for good instead of failing)
+    if not shutil.which("unshare") or not shutil.which("timeout") or \
+            subprocess.run(["timeout", "-k", "2", "20", *ns, "true"], capture_output=True).returncode:
         pytest.skip("needs user namespaces with more than one user")
     src, dst = tmp_path / "docs", tmp_path / "stick"
     for d in (src, dst):

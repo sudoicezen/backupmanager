@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [How fixes are made and when a review is done (decided 2026-12-16)](#how-fixes-are-made-and-when-a-review-is-done-decided-2026-12-16)
 - [The restore script looks at every folder before it turns a job on (decided 2026-12-16)](#the-restore-script-looks-at-every-folder-before-it-turns-a-job-on-decided-2026-12-16)
 - [The microscope review: what was decided while fixing it (decided 2026-12-15)](#the-microscope-review-what-was-decided-while-fixing-it-decided-2026-12-15)
 - [Ten review passes, 7 and 9: odd data, and two things at once (decided 2026-12-15)](#ten-review-passes-7-and-9-odd-data-and-two-things-at-once-decided-2026-12-15)
@@ -88,6 +89,34 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## How fixes are made and when a review is done (decided 2026-12-16)
+
+The owner asked whether the reviews were fixing the same things again. Of the 252 findings of the line-by-line review, 118
+were old mistakes found for the first time, 90 had been fixed before (48 in another place, 42 not completely), 26 were
+made by an earlier patch and 18 came with a feature.
+
+- **Chosen:** seven rules and a finish line, in `CLAUDE.md` under "Fixing and reviewing". A fix covers every place with the
+  same cause; its history is looked up first; somebody else runs it; its reason is written down with it; tests can't
+  reach the real computer; small batches; a rule becomes a test where it can.
+- **Whose they are:** Claude's proposals, agreed by the owner. They're open to review, unlike the owner's own rules.
+
+  | Rule | Why it was added |
+  |---|---|
+  | 1. Everywhere, not the spot | 90 of 252 findings had been fixed before |
+  | 2. Look back first | 26 of 252 were made by an earlier patch (sharpens the owner's fix-loop rule of 2026-12-15) |
+  | 3. Somebody else runs it | the checkers found 2 critical and 5 high mistakes in the first round's own patches |
+  | 4. Reason with the fix | the first round's reasons weren't written down (repeats the owner's rule on decisions) |
+  | 5. Never the real computer | a made-up alert and crash notices showed up on the owner's screen |
+  | 6. Small batches | with 278 fixes merged at once it was hard to see what broke what |
+  | 7. Rules into tests | Claude's remark that the owner made a rule; folding duplicates together is the owner's idea |
+  | The finish line | every full pass finds something, so "nothing left" never comes |
+
+- **Look at them again:** before the last batch of the second review's fixes, and before the next big release. Keep a rule
+  that stopped something, replace it by its test where there is one, drop it when it only costs time.
+- **Given up:** speed for each fix, and the idea that a review ends when nothing at all is found: every full pass finds
+  something. A release waits for "nothing critical or high in the new changes", and what is left is listed.
+- **For people using the app:** nothing changes by itself; fewer fixes that need a fix.
 
 ## The restore script looks at every folder before it turns a job on (decided 2026-12-16)
 

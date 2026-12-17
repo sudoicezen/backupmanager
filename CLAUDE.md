@@ -146,6 +146,36 @@ to run or restore their backups.
 - **Guide, don't own:** generate plain scripts/units/cron lines the user can read and run without the app.
 - User-facing text: plain words, short, beginner-friendly; explain the idea before the command.
 
+## Fixing and reviewing (written by Claude, agreed by the owner 2026-12-16 — open to review)
+
+Claude proposed these rules; they aren't the owner's own like the list above. Follow them, and say so when one doesn't earn
+its place. Where each came from, and when to look at them again: `docs/DECISIONS.md`, "How fixes are made and when a
+review is done".
+
+**Start with `docs/MISTAKES.md`:** one page of the mistakes made again and again here, and what to do instead. Keep it up to date.
+
+Two full reviews showed where errors came from: of 252 findings, 90 were something already fixed, in another place or not
+completely, and 26 were made by an earlier patch.
+
+1. **Fix the mistake everywhere, not the spot.** Before a patch, search for every place with the same cause (the other
+   engines, Backrest plans native and imported, the add-ons, the restore script). Fix it in the shared code, with one
+   test that goes over all of them.
+2. **Look back before patching.** `git log` / `git blame` the faulty lines and search `docs/REVIEW-*.md` and
+   `docs/DECISIONS.md`: was this fixed before, did a patch cause it? If a patch did, undoing it is the first candidate.
+   The fourth change of the same behaviour goes to the owner: both outcomes and a recommendation.
+3. **A fix counts only when somebody other than its author has RUN it:** the ordinary run, a job saved by an older version,
+   a second destination, a run cut off halfway.
+4. **The reason goes in with the fix:** its `docs/DECISIONS.md` entry is in the same commit.
+5. **Tests and reviews never reach the real computer:** no popups, browser, sudo or session services (`tests/conftest.py`
+   puts stand-ins first in PATH; scripts outside pytest load it too). Work happens only in its own clone or worktree:
+   `cd … || exit 1`.
+6. **Small batches:** critical and high first, then the whole suite, then the rest.
+7. **Turn a rule into a test where a test can check it,** and keep one test per rule: look for an existing one to extend
+   first, and fold duplicates together. A failure names the rule, the file and every place. The text here then only says why.
+
+**The finish line:** release when a check of only the new changes finds nothing critical or high and all four test setups
+pass. A full line-by-line review only before big releases. Numbers given to the owner are counted, not estimated.
+
 ## The core and the feature budget (decided 2026-12-10 — keep it)
 
 - **The core** is what this app is for: **backups, restores, syncs, snapshots and alerts** — plus what protects
@@ -257,6 +287,57 @@ to run or restore their backups.
 
 ## Ideas not done yet
 
+- **Road map, agreed by the owner 2026-12-16. Low priority: nothing here is started until the rest is stable** (the review's
+  fixes are released and hold). Then pick an order across the whole list first. Nothing is built; what was tried is said.
+  1. **Try a restore for real, every week, without touching the real app:** clone the newest ZFS snapshot (Btrfs: a writable
+     snapshot), start a second copy of one container stack from the clone on a network with no way out, check that it
+     answers and its database is healthy, then remove the copy. To settle first: the copy must never reach the real
+     database, mail or ports; which root commands it takes; what is removed after a run that was cut off; memory and time.
+     Belongs with the restore drills and the rehearsal add-on.
+  2. **An early alarm when far more changes than usual:** ZFS counts what was written since a snapshot
+     (`zfs get written@SNAPSHOT`) without reading a file. Compare with the dataset's own normal days, before the next
+     backup. Must not cry wolf over one big download.
+  3. **A key per job that can only do that job** (SSH): made and installed by the app for a sync, replication or backup to
+     another computer: one folder, no shell, for backups add but not delete. Look first at what exists: `rrsync` (comes with
+     rsync), `rclone serve restic --append-only`, `borg serve --append-only`, OpenSSH's `restrict`, and our own per-key limits.
+     To settle: mirrors must delete, retention then has to run on the server, and existing jobs keep their key until asked.
+  4. **A tripwire key** (SSH): a made-up private key left on this computer; on the server it can only send an alert with the
+     address it came from. Its entry must never give a login, and our own scans and backups must not set it off.
+  5. **A key that ends by itself** (SSH): `expiry-time` in authorized_keys, for a helper's access. Say when it ended.
+  6. **A renamed file or folder isn't uploaded again** (rclone `--track-renames`): tried once, 30 MB between two local folders,
+     0 bytes copied. To settle: which clouds can move on their side; crypt has no checksums, so another
+     `--track-renames-strategy`, and whether that can take one file for another; how it counts in our own "too many deleted"
+     hold and with kept copies; the rclone version it needs; rsync syncs.
+  7. **A vault** (S3 Object Lock, `--s3-object-lock-mode` and `--s3-object-lock-retain-until-date`): copies nobody can delete
+     before a date, the owner included, and that are paid for until then: a loud warning and typed consent.
+  8. **A weekly look at a few random files** (rclone `check --download` on a small list): downloads them from the copy and
+     compares. A file edited since the last run isn't a fault.
+  Of the three rclone ones, 6 comes first.
+  9. **Cut a big file out of all old backups** (`restic rewrite --forget --exclude …`, then prune), with a view of what takes
+     the most space. Tried on a small repository (restic 0.16.4): 42 MB became 1.1 MB, the rest stayed. It can't be undone:
+     show exactly what goes, typed consent, a check of the repository first. Not for append-only places; every snapshot gets
+     a new id, so notes that name one (held, last good) must follow.
+  10. **Find backups deleted by mistake** (`restic recover`): works until the next prune. Tried: all snapshots forgotten, the
+      file came back. The old name, date and host are lost; the new snapshot must not count as a job's newest good one.
+      First thing to do: stop the next clean-up.
+  11. **Open a backup as a folder** (`restic mount`, also `borg mount` and `kopia mount`): read-only, needs FUSE. Not tried.
+      Unmount it when the app closes, and never let a backup or scan walk into it.
+  12. **ext4's own error count in the disk health check:** `/sys/fs/ext4/<device>/errors_count` with the first and last error's
+      time; readable without root on the owner's computer, wakes no disk. Alert when it goes up, with what to do (a check
+      with the disk unmounted). Small: the first candidate of the ext4 ones.
+  13. **The 5% ext4 keeps for root, on data disks:** `tune2fs -m 1` (about 160 GB more on a 4 TB disk). Never for the system disk
+      or one that Docker or a database lives on without saying what the reserve is for. Tried on an image file only.
+  14. **Where ext4's spare superblocks are, in the restore kit:** per disk its block size and spare places, with the repair
+      command. Tried on an image: first block wiped, `e2fsck -b 32768 -B 4096` on it, the file inside was back. Repair a
+      copy of the disk where there is one.
+  15. **"Copied" means arrived, also through a cloud mount** (rclone's VFS cache): a run that writes to an rclone mount can be
+      done while files are only in the cache here. Clonezilla images already wait for rclone's "Dirty" marks
+      (`17_snapshots_engines.py`); from reading, other jobs and unmounting don't. It's about a wrong ✅, so look at it first
+      when this list is opened: prove it with a run, then wait or say "done, N GB still uploading".
+  16. **Caches that can't fill the disk:** `--vfs-cache-min-free-space` for mounts beside the maximum size; `restic cache
+      --cleanup` for repositories that are gone.
+  17. **A backup that leaves the memory alone:** a limit (systemd `MemoryHigh`) so a run doesn't push your programs' files out
+      of memory. Not tried; ZFS's own cache isn't covered by it; too low a limit makes big repositories slow.
 - More built modules: what's left is either small or tangled — Virtual machines (Doctor uses `vm_rows`/
   `vm_unprotected`). The uptime monitor becomes an add-on (the trim, below the core list): its every-minute
   `--watch` timer runs from the local add-on file, never a download. `10_backrest.py`/`11_firewall.py` hold shared helpers (trash, activity log,

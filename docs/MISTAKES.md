@@ -1,0 +1,25 @@
+# Mistakes we keep making
+
+Read this before changing or reviewing code. One line per kind of mistake, with what to do instead. Keep it on one page: add to a
+line before adding a new one, and take a line out when a test makes the mistake impossible (name the test in its place).
+Ids are findings in the reviews of December 2026.
+
+| The mistake | Seen in | Do this instead |
+|---|---|---|
+| Fixed for one engine, plan type or window; the others still had it | restic first, then Borg, Kopia and tar in later rounds; Backrest plans that never ran in a container | search for the cause first; one shared function, one test over all |
+| Two versions of one action drift apart | two windows that change a password; convert, split, merge and the guide each write a job | one function per action |
+| "✅" after a step that failed | put back after an undo, convert, rewrites | whoever calls something that can fail looks at its answer |
+| "Couldn't look" taken for "nothing there" | containers, unreadable files, an unplugged disk that counted as healthy | three answers: yes, no, couldn't tell; the last one never deletes or clears anything |
+| Checked before the run, not after | a drive that went away while files were copied | look again before another try and before saying it's done |
+| A note a job keeps is forgotten when it's renamed, merged, split or converted | held backups, kept copies, breadcrumbs | one list of a job's notes, used by all four |
+| Another spelling gets past a check | settings root may use from rclone | allow what's known to be safe, don't list what's bad |
+| Two names for one place don't match | `/srv/repo` and `local:/srv/repo`, links, a slash at the end | compare with the shared function (`repo_key`), never with `==` |
+| A folder right under `/`, or named like its parent | `/home` in Btrfs replication, `/data/nas/data` in tar | try both with every path rule |
+| A warning that never ends, or comes when nothing is wrong | two-way syncs held after a change of time zone | for each warning: what ends it? what harmless thing sets it off? |
+| Found, noted, not fixed, found again | ST-16, ST-18, LA-18, RN-27 | every finding ends as fixed, decided against with the reason, or on the open list |
+
+## Before a fix
+
+1. Is it on this page, or in `docs/DECISIONS.md`? Search both, and the code's history.
+2. Does a Linux tool already do it (`docs/LINUX_TOOLS.md`)? What do the tool's own documentation and other well-kept projects do?
+3. Not sure, or the second try didn't hold? Say so, look outside or ask, and don't try a third guess.

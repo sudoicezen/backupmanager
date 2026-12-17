@@ -1141,24 +1141,26 @@
                                # (0 for the script is "no cap": none at all is said as such)
                                ["--allow-deletes", "none" if allow_deletes == 0 else str(max(0, int(allow_deletes))), allow_dest, str(allow_changed)]
                                if allow_deletes or allow_changed else [])
-        if job.get("trigger") == "cron-root":
-            cmd = ["sudo", "-n"] + cmd
+        root, unit = job.get("trigger") == "cron-root", ""
+        if root:
+            unit, cmd = root_sync_now_cmd(job, cmd)
         arrow = "<->" if job.get("mode") == "bisync" else "->"
         label = "Bisync --resync" if force_resync else f"Sync ({job.get('mode', 'oneway')})"
         where = f"{job['source']} {arrow} {job['dest']}"
         self.set_status(f"{label} running: {where} ...")
         try:
             # (its own process group: ⏹ Stop reaches everything it started — each destination runs in the
-            # background inside the script — the way systemd stops a timer's run)
+            # background inside the script — the way systemd stops a timer's run. Root's is a unit instead, and sudo
+            # stays in this terminal's session: in a new one it doesn't find your password and refuses)
             proc = await asyncio.create_subprocess_exec(      # (no keyboard: never a prompt on the app's screen)
                 *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                start_new_session=True)
+                start_new_session=not root)
             # (shown under ⚡ Running now and in 📈 progress like a backup — the owner, 2026-12-14)
             ms = self.__dict__.setdefault("_manual_syncs", {})
             sid = str(job["id"])
             self._stopped_units = getattr(self, "_stopped_units", set()) - {f"manual:{sid}"}
             if sid not in ms or ms[sid]["proc"].returncode is not None:   # (▶ twice: the first run stays listed)
-                ms[sid] = {"proc": proc, "start": time.time(), "job": job, "root": job.get("trigger") == "cron-root"}
+                ms[sid] = {"proc": proc, "start": time.time(), "job": job, "root": root, "unit": unit}
             try:
                 _, stderr = await proc.communicate()
             finally:
@@ -1166,6 +1168,8 @@
                     ms.pop(sid, None)
             self.refresh_active_jobs_table()
             err = stderr.decode("utf-8", errors="replace").strip()
+            if root and proc.returncode == 203 and not err:      # (systemd's own code: it couldn't start the script)
+                err = f"root's script for it ({script.name}) isn't there or can't be started — open the sync and press Save"
             if proc.returncode == 0:
                 self.set_status(f"✅ {label} finished: {where} — {sync_last_run(job).split('· ', 1)[-1]}")
                 self._refresh_last_run_column()

@@ -3339,6 +3339,25 @@ def sync_protect_home(job: dict) -> str:
     return "yes"
 
 
+def sync_root_props(job: dict) -> list[str]:
+    """What root's service of a sync is given: HOME=/root as cron gave it, and the wall before the home folders."""
+    wall = sync_protect_home(job) if sync_scheduler(job) == "timer" else ""
+    return [f"Environment=HOME={ROOT_SYNC_STATE_DIR if wall == 'yes' else '/root'}"] + ([f"ProtectHome={wall}"] if wall else [])
+
+
+def root_sync_now_cmd(job: dict, argv: list[str]) -> tuple[str, list[str]]:
+    """▶ Sync now of a sync root runs: (its unit, the command). As a unit of its own, like its timer's run, so ⏹ Stop can
+    reach all of it by name. The command has to be started from this terminal's own session: sudo remembers your
+    password per terminal, so in a new session it refuses (it's only not seen where sudo never asks). systemd-run waits
+    and passes the script's output and its exit code on (3, 4, 7, 12… have a meaning)."""
+    unit = f"bm-sync-now-{re.sub(r'[^A-Za-z0-9_.-]', '-', str(job['id']))[:100]}-{secrets.token_hex(3)}.service"
+    return unit, ["sudo", "-n", "systemd-run", "--quiet", "--collect", "--wait", "--pipe", f"--unit={unit}",
+                  f"--description=backupmanager: sync {job['id']}, started by hand",
+                  *[x for p in sync_root_props(job) for x in ("-p", p)],
+                  # (systemd expands $… in a unit's arguments: $$ hands the script a plain $)
+                  argv[0], *[a.replace("$", "$$") for a in argv[1:]]]
+
+
 def sync_timer_units(job: dict, script: Path | str, oncal: str) -> tuple[str, str]:
     """The service (runs the script once, like cron did) and its timer. Persistent=true: a run missed while the
     computer was off happens soon after it starts again (cron skipped it). A run still going when the next is due
@@ -3356,11 +3375,9 @@ Type=oneshot
 ExecStart="{systemd_quote(script)}" --cron
 StandardOutput=null
 StandardError=null
-{(('Environment=HOME=/root' + chr(10)) if sync_protect_home(job) != "yes" else
-   (f'Environment=HOME={ROOT_SYNC_STATE_DIR}' + chr(10))) +
-  ((f'ProtectHome={sync_protect_home(job)}' + chr(10) +
-    '# (an extra wall: the home folders are hidden from this sync, or read-only where it reads yours — added by '
-    'backupmanager 2026.12.10.240)' + chr(10)) if sync_protect_home(job) else '') if root else ''}"""
+{(chr(10).join(sync_root_props({**job, 'scheduler': 'timer'})) + chr(10) +
+  ('# (an extra wall: the home folders are hidden from this sync, or read-only where it reads yours — added by '
+   'backupmanager 2026.12.10.240)' + chr(10) if sync_protect_home(job) else '')) if root else ''}"""
     timer = f"""[Unit]
 Description=backupmanager schedule for sync {job['id']}
 

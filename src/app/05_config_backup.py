@@ -1068,17 +1068,21 @@
                        "schedule": v["when"], "create_marker": True, "download_hash": False, "watch": "path1",
                        "settle_seconds": "", "max_wait_seconds": "", "bisync_poll_seconds": ""}
                 set_sync_dests(res, [dest])   # (one place, even with a comma in its name)
-                self._save_sync_job(res, None)
-                made = next((j for j in self.state.get("syncs", []) if j.get("label") == res["label"]), None)
-                if made:
-                    job.setdefault("linked_syncs", []).append(made["id"])
-                job.setdefault("protected_by", []).append(f"sync → {dest}")
-                save_state(self.state)
-                self._result("Config archives → sync job", True,
-                             f"Created the sync job 'config-backups-{job['name']}': {folder} → {dest}, "
-                             f"{v['when']} (cron), and also right after every run of the config backup. It mirrors "
-                             "the folder, so the rotation applies on the remote too.\n\nIt's on the Real-time Sync "
-                             "& Jobs page — ▶ Sync this job now to send the first copy.")
+
+                def saved(sj: dict, ok: bool, msg: str) -> None:      # (after its own questions: cancelled there, nothing is said or linked)
+                    cfg = next((j for j in self.state.get("cfgbak_jobs", []) if j.get("name") == job["name"]), job)
+                    cfg.setdefault("linked_syncs", []).append(sj["id"])
+                    cfg.setdefault("protected_by", []).append(f"sync → {sj['dest']}")
+                    save_state(self.state)
+                    self._result("Config archives → sync job", ok,
+                                 (f"Created the sync job '{sj['label']}': {sj['source']} → {sj['dest']}"
+                                  + (f", {sj['schedule']}" if sj.get("trigger") == "cron-user" else "") +
+                                  ", and also right after every run of the config backup. It mirrors the folder, so the rotation "
+                                  "applies on the remote too.\n\nIt's on the Real-time Sync & Jobs page — ▶ Sync this job now to "
+                                  "send the first copy.") if ok else
+                                 f"The sync job '{sj['label']}' is in the list, but it couldn't be set up, so nothing is copied yet:\n\n{msg}\n\n"
+                                 "Put that right, then open the job with ✏️ Edit and save it.")
+                self._save_sync_job({**res, "_saved": saved}, None)
                 return
             _x, kind, name = v["how"].split(":", 2)
             if kind == "backrest":

@@ -317,6 +317,7 @@
                 return
             places_ok_now = True
         # (what was answered on the way here — kept until now, so no question or dry run comes twice; never saved)
+        then = res.pop("_saved", None)     # (called with the job once it's saved; carried through every question until here)
         for k in ("_previewed", "_unsafe_ok", "_gap_ok", "_shared_ok", "_cmp_ok", "_root_read_ok", "_root_ok", "_crypt_asked"):
             res.pop(k, None)
         if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":
@@ -344,6 +345,8 @@
             if places_ok_now:          # (looked at — or nothing to look at — just now: this save may record the places)
                 SYNC_PLACES_OK.add(job["id"])
             save_state(self.state)
+            if then:
+                self._sync_saved_then = {**getattr(self, "_sync_saved_then", {}), job["id"]: then}
             ROOT_CMDS_OK.update((job_stem("sync", job), c) for c in cmds)
             self.set_status(f"⏳ Saving sync job {job['id']}…")
             self._sync_save_worker(job, old, create_marker, note)
@@ -776,6 +779,9 @@
             self._job_markers("sync", job, after_save=True)   # a side without its .sync marker: say so now
         if ok and new:
             self.set_timer(2.0, lambda: self._size_check("sync", job))
+        then = getattr(self, "_sync_saved_then", {}).pop(job["id"], None)
+        if then:
+            then(job, ok, msg + note + extra)
 
     # --- LOST / REPLACED .sync MARKERS ---
     def _open_lost_markers(self) -> None:

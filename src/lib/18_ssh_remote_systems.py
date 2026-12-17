@@ -117,6 +117,11 @@ def scan_network_for_ssh(cidr: str, ports: list[int], progress: dict, cancel: th
 
 
 def _free_local_port() -> int:
+    """A free port for rclone's live progress: below the ones Linux gives to outgoing connections (32768 on)."""
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s, contextlib.suppress(OSError):
+            s.bind(("127.0.0.1", 21000 + secrets.randbelow(10000)))
+            return s.getsockname()[1]
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]

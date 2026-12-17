@@ -1083,7 +1083,8 @@ class BackupManagerApp(App):
                       ("The restored settings" if after_restore else "Your settings") +
                       " come from an older backupmanager. Its job scripts and timers are written again with this "
                       "version, so every fix since then reaches them — your jobs, settings and backups stay exactly as "
-                      "they are (a file you edited by hand is kept as a copy next to it). Real-time syncs restart "
+                      "they are (a file you edited by hand is kept as a copy next to it); where a job works differently now, "
+                      "you're told afterwards. Real-time syncs restart "
                       "(a copy that's running stops and goes on at the next change).\n\nUntil then, older job "
                       "scripts keep running as they are; the 🩺 Setup Doctor reminds you."
                       + ("\n\nBackrest plans and root syncs need your sudo password." if state_has_root_jobs(

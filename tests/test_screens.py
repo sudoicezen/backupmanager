@@ -9795,8 +9795,9 @@ def test_root_one_way_sync_from_a_snapshot_script():
     assert "bm_view" not in off and "VIEWRUN" not in off
     on = BM.render_sync_script({"syncs": [job]}, {**job, "snap_view": True})
     assert subprocess.run(["bash", "-n"], input=on, text=True).returncode == 0   # (from a file / stdin, as it runs)
-    # (the count, the look at an emptied source, and the ONE place every real run goes through: bm_rclone_tries)
-    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 3 and on.count("$VIEWRUN rsync") == 4
+    # (the count, the look at an emptied source, the ONE place every real run goes through: bm_rclone_tries, and what puts files
+    # a power cut damaged right: bm_cut_put)
+    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 4 and on.count("$VIEWRUN rsync") == 5
     # (review of .217: the emptied-source check reads the same snapshot as the copy — an app started again right after
     # the snapshot could write one file live and slip past it)
     assert on.count("$VIEWRUN find") == 0 and '$(@@VR@@' not in on
@@ -10295,7 +10296,7 @@ def test_two_way_sync_holds_when_many_files_changed_like_ransomware(tmp_path):
         return subprocess.run(["bash", "-c", pre + body], capture_output=True, text=True, timeout=60).stdout
     run("bm_save_lists")
     lst = tmp_path / "m.files.1"
-    assert lst.read_text().count("\n") == 30 and (tmp_path / "m.files.1.sig").read_text() == "sig1"
+    assert lst.read_text().count("\n") == 30 and (tmp_path / "m.files.1.sig").read_text() == "utc-sig1"
     assert oct(lst.stat().st_mode & 0o777) == "0o600" and not (tmp_path / "m.files.2").exists()
     for i in range(40, 80):                                   # 40 new files: not a change
         (a / f"new{i}.txt").write_text("n")

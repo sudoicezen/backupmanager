@@ -377,7 +377,7 @@ def restic_repos(job: dict) -> list[dict]:
 # Network and cloud mounts inside the folders being backed up are left out at run time: an rclone / sshfs / NFS /
 # SMB mount under ~/ would otherwise make every backup download (and store) that whole remote drive. Local disks
 # mounted there are kept. A folder that IS such a mount (you chose to back it up) is backed up as asked.
-NET_MOUNTS_BASH = r"""
+NET_MOUNTS_BASH = "\n" + CLOCK_BASH + r"""
 BM_T0=$(date +%s)   # (when this run began)
 bm_dests_inside() {   # bm_dests_inside FOLDER… → this job's own repositories inside them, one per line
     # (saved into itself, a repository grows by the whole of itself at every run)
@@ -429,7 +429,7 @@ for x in json.load(sys.stdin) or []:
     h = "bm-held" in (x.get("tags") or [])
     if u or h:
         go = sys.argv[1] == "all" or not h or (u and u[-1][9:] < sys.argv[2])
-        print("go" if go else "keep", x["id"], *(u + ["bm-held"] * h))' "$2" "$(date +%Y%m%d)" <<<"$L")
+        print("go" if go else "keep", x["id"], *(u + ["bm-held"] * h))' "$2" "$( (( ${BM_CLOCK:-0} )) && echo 00000000 || date +%Y%m%d)" <<<"$L")      # (a date that just jumped: no day has passed yet)
     done
     echo "$N $LEFT"
     return $BAD
@@ -1045,6 +1045,7 @@ if [[ "$1" == "--restore" ]]; then
     exit 0
 fi
 
+BM_CLOCK=0; bm_clock_steady "$LOG_DIR/.{slug}.clock" || BM_CLOCK=$?
 HELD_F="$LOG_DIR/.{slug}.held" HOLDS_F="$LOG_DIR/.{slug}.holds"   # (which destinations hold a backup set aside; how many runs in a row)
 held_note() {{   # held_note REPO LEFT — 0: none there any more. The file goes with the last one (the app's menu looks at it)
     local H; H=$(printf '%s' "$1" | md5sum | cut -c1-12)

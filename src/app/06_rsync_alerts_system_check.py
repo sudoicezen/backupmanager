@@ -98,6 +98,12 @@
                              "stays listed and nothing was wiped:\n" + "\n".join(notes))
                 return
             save_state(self.state)
+            if any(n.startswith(SYNC_STILL_RUNS) for n in notes):      # (it would put files back while they're wiped)
+                self.refresh_all()
+                self._result(f"Remove job '{name}'", False, "The job is removed, but nothing was wiped: a run of it that's still going "
+                             "didn't stop, and would copy files back. Wait until it has ended (⚡ Active Running Sync Jobs), then bring "
+                             "the job back from ♻ Deleted and try again.\n" + "\n".join(notes))
+                return
             steps = [wipe_command(loc) for loc in targets]
             ok = self._run_terminal_steps(steps, f"🧨 Wiping {len(targets)} remote location(s) of job '{name}' "
                                                  "(the job is already removed)…")
@@ -132,7 +138,7 @@
 
         self._confirm("Remove sync job?", f"Remove [bold]{job.get('label') or job['id']}[/bold]\n"
                       f"{job['source']} → {job['dest']}\n\nIts script, service and cron entry are "
-                      "removed. No files are deleted on either side (if it kept copies of files it deleted or replaced, "
+                      "removed, and a run that's going on is stopped. No files are deleted on either side (if it kept copies of files it deleted or replaced, "
                       "you're asked about those next).", "Remove", go, footer=AGREE_RESTORABLE)
 
     def _rsync_preview(self, job: dict) -> None:

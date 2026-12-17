@@ -581,6 +581,31 @@ def _try_files(what: str, fn, *args) -> tuple[bool, str]:
         return False, f"{what}: not rewritten ({getattr(e, 'strerror', None) or e})"
 
 
+def format_change_notes(state: dict, was: int) -> list[str]:
+    """What works differently for YOUR jobs once their files, written for settings format `was`, are written again. Plain notes: one
+    that starts with a warning sign would count as a file that couldn't be written."""
+    notes = []
+    for j in state.get("syncs", []):
+        if was < 44 and j.get("tool") != "rsync":
+            pats = [re.split(r"(?:^|\s)#(?:\s|$)", str(x), maxsplit=1)[0].strip() for x in j.get("skip") or []]
+            pats = [p for p in pats if re.search(r"[*?]", p) and not p.endswith("**")]
+            if pats:
+                notes.append(f"ℹ️ Sync '{sync_name(j)}': folders that match {', '.join(pats)} are now left out too, with everything in them, "
+                             "as \"Skip these\" says (before, only files were). To go on copying them, change the line.")
+        if was < 44 and j.get("trigger") == "cron-root" and not j.get("root_reads_user") and j.get("tool") != "rsync" and any(
+                is_rclone_remote(x) for x in [j.get("source", ""), *(sync_dests(j) if j.get("mode") == "bisync" else [])]):
+            reads = [x for x in root_read_foreign_folders(j) if " = " in x]
+            if reads:
+                notes.append(f"🔐 Sync '{sync_name(j)}' is run by root and reads a folder you control through a remote: {', '.join(reads)}. It "
+                             "doesn't run until you agree: ✏️ Edit it and Save, then answer the question (or let it run as you).")
+    for j in state.get("backup_jobs", []) if was < 44 else []:
+        pats = [x for x in excl_list(j.get("excludes", "")) if x.endswith("/") and not x.startswith("/")] if j.get("engine") == "tar" else []
+        if pats:
+            notes.append(f"ℹ️ tar job '{j.get('name')}': {', '.join(pats)} is now left out, as its excludes say (the / at the end made tar "
+                         "back it up all the same). To go on backing it up, take it off the list.")
+    return notes
+
+
 def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
     current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
@@ -597,7 +622,8 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             link_notes += [f"🔗 {j.get('name')}: {x}" for x in ln]
     if link_notes:
         save_state(state)
-    notes = link_notes + regenerate_alert_scripts(state, root_ok)
+    was = _int_or(state.get("settings_format"), 0)
+    notes = link_notes + (format_change_notes(state, was) if was < SETTINGS_FORMAT else []) + regenerate_alert_scripts(state, root_ok)
     n = skipped = 0
     for kind, j in all_jobs(state):
         if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
@@ -655,8 +681,16 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         run_systemctl_user("daemon-reload")
     if root_ok:
         notes += root_job_files(state)
+    # (the two daily clean-ups' scripts: written only when they were switched on, so no fix reached them)
+    for what, there, fn, arg in (("the clean-up of deleted jobs' copies", TRASH_TIMER, trash_install_timer, trash_keep_setting(state)),
+                                 ("the clean-up of changed files' copies", FH_CLEAN_TIMER, fh_install_timer, state)):
+        if (SCRIPTS_DIR / f"{there}.sh").exists():
+            ok, _m = _try_files(what, fn, arg)
+            n += ok
+            if not ok:
+                notes.append(f"⚠️ {what}: {_m}")
     if n:
-        notes.append(f"Rewrote {n} limits / restore-drill file(s).")
+        notes.append(f"Rewrote {n} limits / restore-drill / clean-up file(s).")
     if skipped:
         notes.append(f"{skipped} Backrest plan(s) kept their drill / limits files (no sudo).")
     return notes

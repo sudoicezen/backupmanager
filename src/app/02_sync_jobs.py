@@ -244,6 +244,9 @@
                         "readable by everyone on that computer. Safer: leave private files "
                         "(keys, password databases, ~/.ssh) out of syncs, or sync them only between folders this "
                         "computer reaches, where they're kept private.")
+                if found.get("unsure"):
+                    parts.append(f"This sync's folders couldn't be looked through ({found['unsure']}), so nobody checked for a database in "
+                                 "use, a Git repository or private files in them. If you know what's in there, go on.")
                 if not parts:
                     again()
                     return
@@ -461,7 +464,7 @@
                                  f"file that was replaced or removed there is in {here}/.backupmanager-kept/replaced-{stamp} "
                                  "(hidden, never synced) — an edit of yours made meanwhile is in there too. It's cleared "
                                  f"after the job's {sync_keep_days(job) or 1} day(s), like its other kept copies.")
-                elif rc in (3, 4, 12, 13, 14):
+                elif rc in (3, 4, 12, 13, 14, 15):
                     self._result("↩ Bring the files back", False, "Not started: another run is going, or a side isn't there or "
                                  "is full (see the line at the bottom). Nothing was changed. Try again in a few minutes.")
                 else:
@@ -1199,6 +1202,8 @@
                 self.set_status("⏳ Not started: an earlier run of this job is still going (maybe one you stopped "
                                 "the app during). Check ⚡ Active Running Sync Jobs below — stop it there if it's "
                                 "stuck or syncing the wrong folder — then run it again.")
+            elif proc.returncode == 15:      # (a chain of syncs after a power cut: the one before it goes first)
+                self.set_status("⏳ Not started: " + (err.splitlines() or ["Skipped: another sync has to run first"])[-1].removeprefix("Skipped: "))
             elif proc.returncode == 12:
                 self.set_status("⏳ Not started: another computer (or another sync) is syncing with the shared folder "
                                 "right now — they take turns. Try again in a few minutes.")

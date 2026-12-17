@@ -36,12 +36,20 @@
             self._switch_to_view("view-syncs")
         self.set_status(f"⏳ {what}: {src} ⇢ {dst} (see Active Running Sync Jobs below; log: {log_file})")
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "RCLONE_RC_USER": "bm", "RCLONE_RC_PASS": secrets.token_hex(12)}
-            )
-            self.refresh_active_jobs_table()
-            _, stderr = await proc.communicate()
+            while True:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, "RCLONE_RC_USER": "bm", "RCLONE_RC_PASS": secrets.token_hex(12)}
+                )
+                self.refresh_active_jobs_table()
+                _, stderr = await proc.communicate()
+                # (its port was taken meanwhile: the same copy goes on without the live progress)
+                if proc.returncode and "--rc" in cmd and "failed to start remote control" in (
+                        log_file.read_text(errors="replace") if log_file.exists() else "").lower():
+                    cmd = [x for x in cmd if not x.startswith("--rc")]
+                    log_file.unlink(missing_ok=True)
+                    continue
+                break
         except Exception as e:
             self.set_status(f"❌ Couldn't start rclone copy: {e}")
             return

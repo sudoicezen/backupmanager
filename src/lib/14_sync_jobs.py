@@ -1077,6 +1077,14 @@ perm_real() {   # DIR — a filesystem with real permissions? (asked, nothing wr
     esac
     return 0
 }
+bm_into() {   # bm_into FILE out|all COMMAND…: what it says, whole, in that file; "all": its errors too. rclone and rsync end well when the disk
+    # is full and their list couldn't be written: "nothing would be deleted", said of a mirror about to delete everything. cat says it (28)
+    local F="$1" W="$2"; local -a P; shift 2
+    if [[ "$W" == all ]]; then "$@" 2>&1 | cat > "$F"; P=("${PIPESTATUS[@]}"); else "$@" | cat > "$F"; P=("${PIPESTATUS[@]}"); fi 2>/dev/null
+    (( P[1] == 0 )) || return 28
+    return "${P[0]}"
+}
+bm_count_why() { if [[ "$2" == 28 ]]; then echo "no space left on device: the list couldn't be written to ${TMPDIR:-/tmp} - free some space there"; else echo "$1 exit $2"; fi; }
 keep_private() {
     local A="$1" B="$2" C L LOPTS=() O
     [[ -d "$A" && -d "$B" ]] || return 0
@@ -1275,7 +1283,7 @@ sync_worker() {
                 # compared; the list is made again after this run)
                 bm_list_known "$L" || continue
                 NOW=$(mktemp) || continue
-                if ! (umask 077; bm_side_list "$S" > "$NOW"); then
+                if ! (umask 077; bm_into "$NOW" out bm_side_list "$S"); then
                     log_msg "(couldn't list $S completely just now - the many-changes check is skipped this run)"
                     rm -f "$NOW"; continue
                 fi
@@ -1311,7 +1319,7 @@ sync_worker() {
                     (( $(stat -c %Y -- "$L" 2>/dev/null || echo 0) > $(date +%s) + 600 )) && touch -- "$L"
                     [[ -n "$(find "$L" -mmin +1380 2>/dev/null)" ]] || continue      # (an hour less than a day: a daily run isn't always on the minute)
                 fi
-                (umask 077; bm_side_list "$S" > "$L.tmp") || { rm -f "$L.tmp"; continue; }
+                (umask 077; bm_into "$L.tmp" out bm_side_list "$S") || { rm -f "$L.tmp"; continue; }
                 if (( ! NEW )); then
                     read -r C T < <(bm_side_share "$L.tmp" "$L" 2>/dev/null)
                     # (a small folder is never held, so its list may always go on)
@@ -1403,7 +1411,7 @@ sync_worker() {
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
                 # that many and stops, and an emptied source must be caught however few files would go
                 local DRYF; DRYF=$(mktemp)
-                @@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$DRYF" 2>&1
+                bm_into "$DRYF" all @@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/"
                 DRC=$?
                 NDEL=$(grep -c '^\*deleting' "$DRYF")
                 # (an unreadable file or two: rsync says so and deletes nothing that run — the count is still good)
@@ -1442,8 +1450,8 @@ sync_worker() {
                 EXIT_CODE=108     # (gone since the run began — said below. What was counted says nothing: no question for you)
             elif (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
-                log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
-                { echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced"
+                log_msg "ERROR: couldn't count what this run would delete in $DEST ($(bm_count_why rsync "$DRC")) - nothing was synced; the next run tries again"
+                { echo "ERROR: couldn't count the deletions first ($(bm_count_why rsync "$DRC")) - nothing was synced"
                   cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
@@ -1545,6 +1553,9 @@ sync_worker() {
                 D=$(mktemp); E=$(mktemp)
                 OUT=$(rclone check "$SOURCE" "$DEST" "${OPTS[@]}" --differ "$D" --error "$E" 2>&1); RCC=$?
                 touch "$CHK" 2>/dev/null; give_back "$CHK"
+                # (a full disk: rclone can't write the names down, and says nothing differs)
+                { echo ok > "$E.room" && [[ -s "$E.room" ]]; } 2>/dev/null || echo "no space left on device in ${TMPDIR:-/tmp}" > "$E" || RCC=28
+                rm -f "$E.room"
                 if [[ -s "$E" ]] || (( RCC != 0 && RCC != 1 )); then
                     log_msg "Couldn't compare $SOURCE and $DEST before a two-way baseline ($(head -n 3 "$E" | paste -sd ',' | cut -c1-200)) - nothing was changed; the next run tries again."
                     rm -f "$D" "$E"; return 1
@@ -1553,8 +1564,8 @@ sync_worker() {
                     # (no checksum both sides know: by size AND time then — files whose size or time differs)
                     local A B
                     A=$(mktemp); B=$(mktemp)
-                    if ! rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" > "$A" 2>/dev/null || \
-                       ! rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}" > "$B" 2>/dev/null; then
+                    if ! bm_into "$A" out rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" || \
+                       ! bm_into "$B" out rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}"; then
                         log_msg "Couldn't list both sides to compare them before a two-way baseline - nothing was changed; the next run tries again."
                         rm -f "$A" "$B" "$D" "$E"; return 1
                     fi
@@ -1831,19 +1842,22 @@ sync_worker() {
                 local DRY
                 DRY=$(mktemp)
                 while :; do
-                    @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${RCO[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                    # (JOURNAL_STREAM empty: else a run by systemd writes its lines another way)
+                    JOURNAL_STREAM="" bm_into "$DRY" all @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${RCO[@]}" --dry-run
                     DRC=$?
                     (( DRC )) && bm_rc_off "$DRY" 1 || break
                 done
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 NCP=$(grep -c "Skipped copy as --dry-run" "$DRY")
                 # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
-                grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
+                (( DRC != 28 )) && grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
                 (( DRC != 0 )) && tail -n 20 -- "$DRY" > "$RUN_LOG.count"   # (rclone's own reason, for the log)
                 # (from 20 files on: how many are there now, and how many of those this run would replace. Not listed: only the number counts)
                 if (( DRC == 0 && (NDEL >= 20 || NCP >= 20) )) && { (( MAX_PCT > 0 )) || [[ "$CHG_MODE" != off ]]; }; then
                     local DL; DL=$(mktemp)
-                    if rclone lsf -R --files-only "$DEST" --timeout=@@SLOW@@m "${SYNC_EXCL[@]}" > "$DL" 2>/dev/null; then
+                    bm_into "$DL" out rclone lsf -R --files-only "$DEST" --timeout=@@SLOW@@m "${SYNC_EXCL[@]}"; local DLRC=$?
+                    (( DLRC == 28 )) && DRC=28
+                    if (( DLRC == 0 )); then
                         DT=$(grep -c '' "$DL")
                         DCH=$(LC_ALL=C comm -12 <(sed -nE 's/^.* NOTICE *: (.*): Skipped copy as --dry-run.*/\1/p' "$DRY" | LC_ALL=C sort) <(LC_ALL=C sort "$DL") | grep -c '')
                     fi
@@ -1868,8 +1882,8 @@ sync_worker() {
                 EXIT_CODE=108     # (gone since the run began — said below. What was counted says nothing: no question for you)
             elif (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
-                log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
-                { echo "ERROR: couldn't list the folders to count the deletions first (rclone exit $DRC) - nothing was synced"
+                log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST ($(bm_count_why rclone "$DRC")) - nothing was synced; the next run tries again"
+                { echo "ERROR: couldn't list the folders to count the deletions first ($(bm_count_why rclone "$DRC")) - nothing was synced"
                   cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then

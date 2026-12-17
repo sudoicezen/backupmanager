@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A backup's folders are looked at again after it, and a mirror's count must be whole (decided 2026-12-17)](#a-backups-folders-are-looked-at-again-after-it-and-a-mirrors-count-must-be-whole-decided-2026-12-17)
 - [The second full review: what was decided while fixing it (decided 2026-12-17)](#the-second-full-review-what-was-decided-while-fixing-it-decided-2026-12-17)
 - [How fixes are made and when a review is done (decided 2026-12-16)](#how-fixes-are-made-and-when-a-review-is-done-decided-2026-12-16)
 - [The restore script looks at every folder before it turns a job on (decided 2026-12-16)](#the-restore-script-looks-at-every-folder-before-it-turns-a-job-on-decided-2026-12-16)
@@ -90,6 +91,15 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A backup's folders are looked at again after it, and a mirror's count must be whole (decided 2026-12-17)
+
+Planned for the next release. Found by pulling drives and filling disks in a test computer.
+
+- A job looked at its folders before the backup only. A drive that went after that gave an empty or partial backup, and the clean-up in the same run removed the last whole one. Every engine now looks again right after the backup: a folder that went counts as "away", so the rule for those holds (nothing old goes, unless the job chose otherwise). None of the folders left: the backup doesn't count and the run is a failure.
+- Kopia thins while it makes a backup, so nothing could be held afterwards. It now keeps every one while it runs, and the job's own rule is set again after the look. A run that's cut off in between leaves "keep every one" until the next run: more space for a day, nothing lost.
+- A mirror reads how many files it would delete from a list in the temporary folder. With a full system disk rclone and rsync write nothing and still end well, so it read "none". A list that couldn't be written whole now stops the run, and says which disk is full. The same for the comparison before a two-way baseline.
+- What stays: a drive that goes between that count and the mirror's own listing can cost about 20 files more than counted (kept aside where the job keeps them). No tool here can look and delete in one step.
 
 ## The second full review: what was decided while fixing it (decided 2026-12-17)
 

@@ -12028,6 +12028,14 @@ perm_real() {   # DIR — a filesystem with real permissions? (asked, nothing wr
     esac
     return 0
 }
+bm_into() {   # bm_into FILE out|all COMMAND…: what it says, whole, in that file; "all": its errors too. rclone and rsync end well when the disk
+    # is full and their list couldn't be written: "nothing would be deleted", said of a mirror about to delete everything. cat says it (28)
+    local F="$1" W="$2"; local -a P; shift 2
+    if [[ "$W" == all ]]; then "$@" 2>&1 | cat > "$F"; P=("${PIPESTATUS[@]}"); else "$@" | cat > "$F"; P=("${PIPESTATUS[@]}"); fi 2>/dev/null
+    (( P[1] == 0 )) || return 28
+    return "${P[0]}"
+}
+bm_count_why() { if [[ "$2" == 28 ]]; then echo "no space left on device: the list couldn't be written to ${TMPDIR:-/tmp} - free some space there"; else echo "$1 exit $2"; fi; }
 keep_private() {
     local A="$1" B="$2" C L LOPTS=() O
     [[ -d "$A" && -d "$B" ]] || return 0
@@ -12226,7 +12234,7 @@ sync_worker() {
                 # compared; the list is made again after this run)
                 bm_list_known "$L" || continue
                 NOW=$(mktemp) || continue
-                if ! (umask 077; bm_side_list "$S" > "$NOW"); then
+                if ! (umask 077; bm_into "$NOW" out bm_side_list "$S"); then
                     log_msg "(couldn't list $S completely just now - the many-changes check is skipped this run)"
                     rm -f "$NOW"; continue
                 fi
@@ -12262,7 +12270,7 @@ sync_worker() {
                     (( $(stat -c %Y -- "$L" 2>/dev/null || echo 0) > $(date +%s) + 600 )) && touch -- "$L"
                     [[ -n "$(find "$L" -mmin +1380 2>/dev/null)" ]] || continue      # (an hour less than a day: a daily run isn't always on the minute)
                 fi
-                (umask 077; bm_side_list "$S" > "$L.tmp") || { rm -f "$L.tmp"; continue; }
+                (umask 077; bm_into "$L.tmp" out bm_side_list "$S") || { rm -f "$L.tmp"; continue; }
                 if (( ! NEW )); then
                     read -r C T < <(bm_side_share "$L.tmp" "$L" 2>/dev/null)
                     # (a small folder is never held, so its list may always go on)
@@ -12354,7 +12362,7 @@ sync_worker() {
                 # count first — always, whatever the limit (0 = no limit, not no checks): --max-delete alone deletes
                 # that many and stops, and an emptied source must be caught however few files would go
                 local DRYF; DRYF=$(mktemp)
-                @@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/" > "$DRYF" 2>&1
+                bm_into "$DRYF" all @@VR@@rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6" "${SOURCE%/}/" "${DEST%/}/"
                 DRC=$?
                 NDEL=$(grep -c '^\*deleting' "$DRYF")
                 # (an unreadable file or two: rsync says so and deletes nothing that run — the count is still good)
@@ -12393,8 +12401,8 @@ sync_worker() {
                 EXIT_CODE=108     # (gone since the run began — said below. What was counted says nothing: no question for you)
             elif (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
-                log_msg "ERROR: couldn't count what this run would delete in $DEST (rsync exit $DRC) - nothing was synced; the next run tries again"
-                { echo "ERROR: couldn't count the deletions first (rsync exit $DRC) - nothing was synced"
+                log_msg "ERROR: couldn't count what this run would delete in $DEST ($(bm_count_why rsync "$DRC")) - nothing was synced; the next run tries again"
+                { echo "ERROR: couldn't count the deletions first ($(bm_count_why rsync "$DRC")) - nothing was synced"
                   cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
@@ -12496,6 +12504,9 @@ sync_worker() {
                 D=$(mktemp); E=$(mktemp)
                 OUT=$(rclone check "$SOURCE" "$DEST" "${OPTS[@]}" --differ "$D" --error "$E" 2>&1); RCC=$?
                 touch "$CHK" 2>/dev/null; give_back "$CHK"
+                # (a full disk: rclone can't write the names down, and says nothing differs)
+                { echo ok > "$E.room" && [[ -s "$E.room" ]]; } 2>/dev/null || echo "no space left on device in ${TMPDIR:-/tmp}" > "$E" || RCC=28
+                rm -f "$E.room"
                 if [[ -s "$E" ]] || (( RCC != 0 && RCC != 1 )); then
                     log_msg "Couldn't compare $SOURCE and $DEST before a two-way baseline ($(head -n 3 "$E" | paste -sd ',' | cut -c1-200)) - nothing was changed; the next run tries again."
                     rm -f "$D" "$E"; return 1
@@ -12504,8 +12515,8 @@ sync_worker() {
                     # (no checksum both sides know: by size AND time then — files whose size or time differs)
                     local A B
                     A=$(mktemp); B=$(mktemp)
-                    if ! rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" > "$A" 2>/dev/null || \
-                       ! rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}" > "$B" 2>/dev/null; then
+                    if ! bm_into "$A" out rclone lsf -R --files-only --format pst --separator $'\t' "$SOURCE" "${OPTS[@]}" || \
+                       ! bm_into "$B" out rclone lsf -R --files-only --format pst --separator $'\t' "$DEST" "${OPTS[@]}"; then
                         log_msg "Couldn't list both sides to compare them before a two-way baseline - nothing was changed; the next run tries again."
                         rm -f "$A" "$B" "$D" "$E"; return 1
                     fi
@@ -12782,19 +12793,22 @@ sync_worker() {
                 local DRY
                 DRY=$(mktemp)
                 while :; do
-                    @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${RCO[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                    # (JOURNAL_STREAM empty: else a run by systemd writes its lines another way)
+                    JOURNAL_STREAM="" bm_into "$DRY" all @@VR@@rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${RCO[@]}" --dry-run
                     DRC=$?
                     (( DRC )) && bm_rc_off "$DRY" 1 || break
                 done
                 NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
                 NCP=$(grep -c "Skipped copy as --dry-run" "$DRY")
                 # (an unreadable file or two: rclone says so and deletes nothing that run — the count is still good)
-                grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
+                (( DRC != 28 )) && grep -qE "not deleting (files|directories) as there were IO errors" "$DRY" && DRC=0
                 (( DRC != 0 )) && tail -n 20 -- "$DRY" > "$RUN_LOG.count"   # (rclone's own reason, for the log)
                 # (from 20 files on: how many are there now, and how many of those this run would replace. Not listed: only the number counts)
                 if (( DRC == 0 && (NDEL >= 20 || NCP >= 20) )) && { (( MAX_PCT > 0 )) || [[ "$CHG_MODE" != off ]]; }; then
                     local DL; DL=$(mktemp)
-                    if rclone lsf -R --files-only "$DEST" --timeout=@@SLOW@@m "${SYNC_EXCL[@]}" > "$DL" 2>/dev/null; then
+                    bm_into "$DL" out rclone lsf -R --files-only "$DEST" --timeout=@@SLOW@@m "${SYNC_EXCL[@]}"; local DLRC=$?
+                    (( DLRC == 28 )) && DRC=28
+                    if (( DLRC == 0 )); then
                         DT=$(grep -c '' "$DL")
                         DCH=$(LC_ALL=C comm -12 <(sed -nE 's/^.* NOTICE *: (.*): Skipped copy as --dry-run.*/\1/p' "$DRY" | LC_ALL=C sort) <(LC_ALL=C sort "$DL") | grep -c '')
                     fi
@@ -12819,8 +12833,8 @@ sync_worker() {
                 EXIT_CODE=108     # (gone since the run began — said below. What was counted says nothing: no question for you)
             elif (( DRC != 0 )); then
                 # (the count failed or was stopped: never the real mirror without it — this run does nothing)
-                log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST (rclone exit $DRC) - nothing was synced; the next run tries again"
-                { echo "ERROR: couldn't list the folders to count the deletions first (rclone exit $DRC) - nothing was synced"
+                log_msg "ERROR: couldn't list the folders to see what this run would delete in $DEST ($(bm_count_why rclone "$DRC")) - nothing was synced; the next run tries again"
+                { echo "ERROR: couldn't list the folders to count the deletions first ($(bm_count_why rclone "$DRC")) - nothing was synced"
                   cat -- "$RUN_LOG.count" 2>/dev/null; } > "$RUN_LOG"; rm -f -- "$RUN_LOG.count"
                 EXIT_CODE=$DRC
             elif [[ "${EMPTIED_SRC:-0}" == 1 ]]; then
@@ -17574,7 +17588,7 @@ bm_since_file() { echo "$LOG_DIR/.$SRC_JOB.hold-since.$(bm_src_hash "$1")"; }   
 bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the folders to back up now; SRC_SKIPPED: the others
     local ENGINE="$1" k S WHY BACK="" SAY="" OLD="" OUT=""
     local -a GO=() IDS=() WHYS=() EMPTY=() BAD=() NOW=()
-    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_EMPTIED=(); SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
+    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_EMPTIED=(); SRC_FULL=(); SRC_LATE=(); SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
     for k in "${!SOURCE_DIRS[@]}"; do
         S="${SOURCE_DIRS[$k]}"; WHY=""
         if [[ ! -d "$S" ]]; then WHY="Source directory $S does not exist - is its drive or share away?"
@@ -17585,7 +17599,7 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
         fi
         if [[ -n "$WHY" ]]; then BAD+=("$S"); WHYS+=("$WHY"); continue; fi
         if bm_src_empty "$S"; then EMPTY+=("$k")
-        else bm_src_had "$S"; rm -f -- "$(bm_src_meant "$S")"; fi
+        else bm_src_had "$S"; SRC_FULL+=("$S"); rm -f -- "$(bm_src_meant "$S")"; fi
         GO+=("$k")
     done
     if (( ${#GO[@]} == 0 )); then
@@ -17647,6 +17661,30 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
     fi
     return 0
 }
+bm_in() { local X="$1" Y; shift; for Y; do [[ "$X" == "$Y" ]] && return 0; done; return 1; }   # WORD LIST…
+bm_sources_again() {   # bm_sources_again ENGINE DESTINATION, right after a backup: is each folder it read still there? A drive can go after
+    # bm_sources looked: the backup then holds none of its files, or a part, and the clean-up that follows would remove the last whole
+    # one. Such a folder counts as skipped from here on. False: none of the job's folders is left
+    local k S WHY; local -a NOW=() IDS=() WHYS=()
+    for k in "${!SOURCE_DIRS[@]}"; do
+        S="${SOURCE_DIRS[$k]}"; WHY=""
+        if [[ ! -d "$S" ]]; then WHY="$S isn't there any more"
+        elif ! check_marker "$S"; then WHY="$S: $MARKER_INFO"
+        elif ! crumb_guard source "$S" "${CRUMB_SRC_IDS[$k]:-}"; then WHY="$CRUMB_INFO"
+        elif bm_in "$S" "${SRC_FULL[@]}" && bm_src_empty "$S"; then WHY="$S holds no files any more"
+        fi
+        if [[ -n "$WHY" ]]; then
+            WHYS+=("$WHY"); SRC_LATE+=("$S"); SRC_SKIPPED+=("$S")
+            bm_since_add "$(bm_since_file "$2")" "" "$S"
+        else NOW+=("$S"); IDS+=("${CRUMB_SRC_IDS[$k]:-}"); fi
+    done
+    (( ${#WHYS[@]} )) || return 0
+    SOURCE_DIRS=("${NOW[@]}"); CRUMB_SRC_IDS=("${IDS[@]}"); bm_away_set
+    printf '%s\n' "${SRC_SKIPPED[@]}" > "$SRC_STATE"
+    for WHY in "${WHYS[@]}"; do log_line "WENT AWAY while it was backed up: $WHY"; done
+    notify_discord "📂 $1: a folder went away during the backup" 15105570 "$(printf '%s\n' "${WHYS[@]}")"$'\n\n'"The backup just made in $(bm_hide_login "$2") doesn't hold all of its files: use an older one to get them back. $(bm_away_rule)"
+    (( ${#SOURCE_DIRS[@]} ))
+}
 bm_away_set() {   # SRC_AWAY: the folders that are away or empty now; SRC_HERE: the job's others
     local S A
     SRC_AWAY=("${SRC_SKIPPED[@]}" "${SRC_EMPTIED[@]}"); SRC_HERE=()
@@ -17678,7 +17716,11 @@ bm_list() { local IFS=,; echo "$*"; }
 bm_since_skips() {   # bm_since_skips DESTINATION [all-only]: a folder is skipped, or all are empty → since when, for that destination
     local S; local -a W=("${SRC_AWAY[@]}")
     [[ "${2:-}" == all-only ]] && W=("${SRC_EMPTIED[@]}")
-    for S in "${W[@]}"; do bm_since_add "$(bm_since_file "$1")" "$(stat -c %Y -- "$(bm_src_note "$S")" 2>/dev/null)" "$S"; done
+    for S in "${W[@]}"; do
+        # (one that went during this run: its note says "had files" now, and this run's own backup is the one without them)
+        if bm_in "$S" "${SRC_LATE[@]}"; then bm_since_add "$(bm_since_file "$1")" "" "$S"
+        else bm_since_add "$(bm_since_file "$1")" "$(stat -c %Y -- "$(bm_src_note "$S")" 2>/dev/null)" "$S"; fi
+    done
 }
 bm_away_hold() {   # bm_away_hold DESTINATION [all-only] → true: a folder is away or empty, so nothing old is removed there (said by the caller)
     local -a W=("${SRC_AWAY[@]}")
@@ -18768,6 +18810,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "Skipping ${{REPOS[$i]}} — switched off (backupmanager › ✏️ Edit)"
         continue
     fi
+    if (( ${{#SOURCE_DIRS[@]}} == 0 )); then      # (they went away during an earlier destination's backup)
+        FAILED_REPOS+=("${{REPOS[$i]}} - none of the folders is there any more")
+        continue
+    fi
     use_repo "$i"
     # the first repository's real address (a login file's can hold the login): copies read from it
     (( i == 0 )) && FROM_REPO="$RESTIC_REPOSITORY"
@@ -18883,6 +18929,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "ERROR: the backup to ${{REPOS[$i]}} doesn't count: $BM_GONE"
         notify_discord "⚠️ Restic Backup Failed" 15158332 "${{REPOS[$i]}}: $BM_GONE"
         FAILED_REPOS+=("${{REPOS[$i]}} - $BM_GONE")
+        continue
+    fi
+    if [[ "${{MODES[$i]}}" != copy ]] && ! bm_sources_again Restic "${{REPOS[$i]}}"; then
+        log_line "ERROR: the backup to ${{REPOS[$i]}} doesn't count: its folders went away while they were read. Nothing old is removed."
+        FAILED_REPOS+=("${{REPOS[$i]}} - the folders went away while they were read")
         continue
     fi
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
@@ -20282,6 +20333,10 @@ FAILED_REPOS=()
 NOTES=""
 for (( i = 0; i < N_REPOS; i++ )); do
     use_repo "$i"
+    if (( ${{#SOURCE_DIRS[@]}} == 0 )); then      # (they went away during an earlier destination's backup)
+        FAILED_REPOS+=("$TARGET_NAME - none of the folders is there any more")
+        continue
+    fi
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
         log_line "SKIPPED $TARGET_NAME: $CRUMB_INFO"
         notify_discord "🛑 {label} Backup: wrong or missing drive" 15105570 "$TARGET_NAME: $CRUMB_INFO"
@@ -20313,6 +20368,11 @@ for (( i = 0; i < N_REPOS; i++ )); do
         log_line "ERROR: the backup to $TARGET_NAME doesn't count: $BM_GONE"
         notify_discord "⚠️ {label} Backup Failed" 15158332 "$TARGET_NAME: $BM_GONE"
         FAILED_REPOS+=("$TARGET_NAME - $BM_GONE")
+        continue
+    fi
+    if ! bm_sources_again {label} "$TARGET_NAME"; then
+        log_line "ERROR: the backup to $TARGET_NAME doesn't count: its folders went away while they were read. Nothing old is removed."
+        FAILED_REPOS+=("$TARGET_NAME - the folders went away while they were read")
         continue
     fi
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
@@ -20711,8 +20771,9 @@ backup_current() {{
         log_line "WARNING: a snapshot of $S on $TARGET_NAME is dated ${{M#* }}, later than now - old snapshots are kept, not thinned"
         NOTES+=$'\n'"🕰 $TARGET_NAME: a snapshot of $S (${{M%% *}}) is dated ${{M#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that one was made: delete just that one (kopia snapshot delete ${{M%% *}} --delete), or leave it - cleaning up starts again once that date has passed."
     done
+    KL_AFTER=$KL      # (while the snapshot is made every one is kept: a drive can go just before it's read. prune_current sets the job's own rule)
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
-        kopia policy set "$S" --keep-latest "$KL" --keep-hourly 0 \\
+        kopia policy set "$S" --keep-latest 999999 --keep-hourly 0 \\
             --keep-daily {_kopia_keep(job.get('keep_daily', 7))} --keep-weekly {_kopia_keep(job.get('keep_weekly', 4))} \\
             --keep-monthly {_kopia_keep(job.get('keep_monthly', 6))} --keep-annual {_kopia_keep(job.get('keep_yearly', 0))} \\
             --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1
@@ -20791,6 +20852,8 @@ others_fix() {{ :; }}
 prune_current() {{
     local S RC=0
     for S in "${{SOURCE_DIRS[@]}}"; do
+        # (after a backup: the job's own rule again, see backup_current. By hand: as the last run left it)
+        if [[ -n "${{KL_AFTER:-}}" ]]; then kopia policy set "$S" --keep-latest "$KL_AFTER" >>"$RUN_LOG" 2>&1 || {{ RC=$?; continue; }}; fi
         kopia snapshot expire "$S" --delete >>"$RUN_LOG" 2>&1 || RC=$?
     done
     kopia maintenance run >>"$RUN_LOG" 2>&1
@@ -25283,7 +25346,19 @@ proxmox-backup-client backup "${{GO[@]}}" --backup-id "$BACKUP_ID"{(' --ns ' + q
 [ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
 date +%s > "$NOTES"   # (the daily check reads when it last worked)
 [ -n "$FEWER" ] && echo $((BM_T0 + 30 * 86400)) > "$BACKHELD"      # (first this: cut off in between, it would be forgotten)
-for k in "${{!HERE[@]}}"; do echo "${{HAVE[$k]}}" > "$(had_files "${{HERE[$k]}}")"; [ -f "$SINCE" ] && bm_since_drop "$SINCE" "${{HERE[$k]}}"; done
+LATE=()
+for k in "${{!HERE[@]}}"; do
+    S="${{HERE[$k]}}"; echo "${{HAVE[$k]}}" > "$(had_files "$S")"
+    # (looked at again: a drive that went after the first look is in this backup without its files, or with a part)
+    if [ ! -d "$S" ] || [ -z "$(find "${{S%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then
+        LATE+=("$S"); bm_since_add "$SINCE" "" "$S"
+    elif [ -f "$SINCE" ]; then bm_since_drop "$SINCE" "$S"; fi
+done
+if (( ${{#LATE[@]}} )); then
+    AWAY_HOLD=1
+    WITHOUT+="${{WITHOUT:+ }}Went away while it was backed up, so this backup doesn't hold all of its files: ${{LATE[*]}}. No old backup was removed."
+    echo "WARNING: went away while it was backed up: ${{LATE[*]}}"
+fi
 if [ -n "$FEWER" ]; then
     FEWER+="Files missing? They're in the backup from before it went away, so this job removes no old backup for 30 days (all as it should be? rm '$BACKHELD')."
     WITHOUT+="${{WITHOUT:+ }}$FEWER"; echo "NOTE: $FEWER"

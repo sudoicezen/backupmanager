@@ -591,6 +591,10 @@ FAILED_REPOS=()
 NOTES=""
 for (( i = 0; i < N_REPOS; i++ )); do
     use_repo "$i"
+    if (( ${{#SOURCE_DIRS[@]}} == 0 )); then      # (they went away during an earlier destination's backup)
+        FAILED_REPOS+=("$TARGET_NAME - none of the folders is there any more")
+        continue
+    fi
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
         log_line "SKIPPED $TARGET_NAME: $CRUMB_INFO"
         notify_discord "🛑 {label} Backup: wrong or missing drive" 15105570 "$TARGET_NAME: $CRUMB_INFO"
@@ -622,6 +626,11 @@ for (( i = 0; i < N_REPOS; i++ )); do
         log_line "ERROR: the backup to $TARGET_NAME doesn't count: $BM_GONE"
         notify_discord "⚠️ {label} Backup Failed" 15158332 "$TARGET_NAME: $BM_GONE"
         FAILED_REPOS+=("$TARGET_NAME - $BM_GONE")
+        continue
+    fi
+    if ! bm_sources_again {label} "$TARGET_NAME"; then
+        log_line "ERROR: the backup to $TARGET_NAME doesn't count: its folders went away while they were read. Nothing old is removed."
+        FAILED_REPOS+=("$TARGET_NAME - the folders went away while they were read")
         continue
     fi
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
@@ -1020,8 +1029,9 @@ backup_current() {{
         log_line "WARNING: a snapshot of $S on $TARGET_NAME is dated ${{M#* }}, later than now - old snapshots are kept, not thinned"
         NOTES+=$'\n'"🕰 $TARGET_NAME: a snapshot of $S (${{M%% *}}) is dated ${{M#* }}, and this computer says it's $(date '+%Y-%m-%d %H:%M'). Cleaning up by date would now delete the wrong ones, so nothing is removed. Is this computer's clock right? If it is, the clock was wrong when that one was made: delete just that one (kopia snapshot delete ${{M%% *}} --delete), or leave it - cleaning up starts again once that date has passed."
     done
+    KL_AFTER=$KL      # (while the snapshot is made every one is kept: a drive can go just before it's read. prune_current sets the job's own rule)
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
-        kopia policy set "$S" --keep-latest "$KL" --keep-hourly 0 \\
+        kopia policy set "$S" --keep-latest 999999 --keep-hourly 0 \\
             --keep-daily {_kopia_keep(job.get('keep_daily', 7))} --keep-weekly {_kopia_keep(job.get('keep_weekly', 4))} \\
             --keep-monthly {_kopia_keep(job.get('keep_monthly', 6))} --keep-annual {_kopia_keep(job.get('keep_yearly', 0))} \\
             --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1
@@ -1100,6 +1110,8 @@ others_fix() {{ :; }}
 prune_current() {{
     local S RC=0
     for S in "${{SOURCE_DIRS[@]}}"; do
+        # (after a backup: the job's own rule again, see backup_current. By hand: as the last run left it)
+        if [[ -n "${{KL_AFTER:-}}" ]]; then kopia policy set "$S" --keep-latest "$KL_AFTER" >>"$RUN_LOG" 2>&1 || {{ RC=$?; continue; }}; fi
         kopia snapshot expire "$S" --delete >>"$RUN_LOG" 2>&1 || RC=$?
     done
     kopia maintenance run >>"$RUN_LOG" 2>&1

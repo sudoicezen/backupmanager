@@ -44,7 +44,7 @@ bm_since_file() { echo "$LOG_DIR/.$SRC_JOB.hold-since.$(bm_src_hash "$1")"; }   
 bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the folders to back up now; SRC_SKIPPED: the others
     local ENGINE="$1" k S WHY BACK="" SAY="" OLD="" OUT=""
     local -a GO=() IDS=() WHYS=() EMPTY=() BAD=() NOW=()
-    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_EMPTIED=(); SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
+    SRC_JOB="$2"; SRC_SKIPPED=(); SRC_EMPTY=0; SRC_EMPTIED=(); SRC_FULL=(); SRC_LATE=(); SRC_STATE="$LOG_DIR/.$SRC_JOB.skipped-folders"
     for k in "${!SOURCE_DIRS[@]}"; do
         S="${SOURCE_DIRS[$k]}"; WHY=""
         if [[ ! -d "$S" ]]; then WHY="Source directory $S does not exist - is its drive or share away?"
@@ -55,7 +55,7 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
         fi
         if [[ -n "$WHY" ]]; then BAD+=("$S"); WHYS+=("$WHY"); continue; fi
         if bm_src_empty "$S"; then EMPTY+=("$k")
-        else bm_src_had "$S"; rm -f -- "$(bm_src_meant "$S")"; fi
+        else bm_src_had "$S"; SRC_FULL+=("$S"); rm -f -- "$(bm_src_meant "$S")"; fi
         GO+=("$k")
     done
     if (( ${#GO[@]} == 0 )); then
@@ -117,6 +117,30 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
     fi
     return 0
 }
+bm_in() { local X="$1" Y; shift; for Y; do [[ "$X" == "$Y" ]] && return 0; done; return 1; }   # WORD LIST…
+bm_sources_again() {   # bm_sources_again ENGINE DESTINATION, right after a backup: is each folder it read still there? A drive can go after
+    # bm_sources looked: the backup then holds none of its files, or a part, and the clean-up that follows would remove the last whole
+    # one. Such a folder counts as skipped from here on. False: none of the job's folders is left
+    local k S WHY; local -a NOW=() IDS=() WHYS=()
+    for k in "${!SOURCE_DIRS[@]}"; do
+        S="${SOURCE_DIRS[$k]}"; WHY=""
+        if [[ ! -d "$S" ]]; then WHY="$S isn't there any more"
+        elif ! check_marker "$S"; then WHY="$S: $MARKER_INFO"
+        elif ! crumb_guard source "$S" "${CRUMB_SRC_IDS[$k]:-}"; then WHY="$CRUMB_INFO"
+        elif bm_in "$S" "${SRC_FULL[@]}" && bm_src_empty "$S"; then WHY="$S holds no files any more"
+        fi
+        if [[ -n "$WHY" ]]; then
+            WHYS+=("$WHY"); SRC_LATE+=("$S"); SRC_SKIPPED+=("$S")
+            bm_since_add "$(bm_since_file "$2")" "" "$S"
+        else NOW+=("$S"); IDS+=("${CRUMB_SRC_IDS[$k]:-}"); fi
+    done
+    (( ${#WHYS[@]} )) || return 0
+    SOURCE_DIRS=("${NOW[@]}"); CRUMB_SRC_IDS=("${IDS[@]}"); bm_away_set
+    printf '%s\n' "${SRC_SKIPPED[@]}" > "$SRC_STATE"
+    for WHY in "${WHYS[@]}"; do log_line "WENT AWAY while it was backed up: $WHY"; done
+    notify_discord "📂 $1: a folder went away during the backup" 15105570 "$(printf '%s\n' "${WHYS[@]}")"$'\n\n'"The backup just made in $(bm_hide_login "$2") doesn't hold all of its files: use an older one to get them back. $(bm_away_rule)"
+    (( ${#SOURCE_DIRS[@]} ))
+}
 bm_away_set() {   # SRC_AWAY: the folders that are away or empty now; SRC_HERE: the job's others
     local S A
     SRC_AWAY=("${SRC_SKIPPED[@]}" "${SRC_EMPTIED[@]}"); SRC_HERE=()
@@ -148,7 +172,11 @@ bm_list() { local IFS=,; echo "$*"; }
 bm_since_skips() {   # bm_since_skips DESTINATION [all-only]: a folder is skipped, or all are empty → since when, for that destination
     local S; local -a W=("${SRC_AWAY[@]}")
     [[ "${2:-}" == all-only ]] && W=("${SRC_EMPTIED[@]}")
-    for S in "${W[@]}"; do bm_since_add "$(bm_since_file "$1")" "$(stat -c %Y -- "$(bm_src_note "$S")" 2>/dev/null)" "$S"; done
+    for S in "${W[@]}"; do
+        # (one that went during this run: its note says "had files" now, and this run's own backup is the one without them)
+        if bm_in "$S" "${SRC_LATE[@]}"; then bm_since_add "$(bm_since_file "$1")" "" "$S"
+        else bm_since_add "$(bm_since_file "$1")" "$(stat -c %Y -- "$(bm_src_note "$S")" 2>/dev/null)" "$S"; fi
+    done
 }
 bm_away_hold() {   # bm_away_hold DESTINATION [all-only] → true: a folder is away or empty, so nothing old is removed there (said by the caller)
     local -a W=("${SRC_AWAY[@]}")
@@ -1238,6 +1266,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "Skipping ${{REPOS[$i]}} — switched off (backupmanager › ✏️ Edit)"
         continue
     fi
+    if (( ${{#SOURCE_DIRS[@]}} == 0 )); then      # (they went away during an earlier destination's backup)
+        FAILED_REPOS+=("${{REPOS[$i]}} - none of the folders is there any more")
+        continue
+    fi
     use_repo "$i"
     # the first repository's real address (a login file's can hold the login): copies read from it
     (( i == 0 )) && FROM_REPO="$RESTIC_REPOSITORY"
@@ -1353,6 +1385,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "ERROR: the backup to ${{REPOS[$i]}} doesn't count: $BM_GONE"
         notify_discord "⚠️ Restic Backup Failed" 15158332 "${{REPOS[$i]}}: $BM_GONE"
         FAILED_REPOS+=("${{REPOS[$i]}} - $BM_GONE")
+        continue
+    fi
+    if [[ "${{MODES[$i]}}" != copy ]] && ! bm_sources_again Restic "${{REPOS[$i]}}"; then
+        log_line "ERROR: the backup to ${{REPOS[$i]}} doesn't count: its folders went away while they were read. Nothing old is removed."
+        FAILED_REPOS+=("${{REPOS[$i]}} - the folders went away while they were read")
         continue
     fi
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")

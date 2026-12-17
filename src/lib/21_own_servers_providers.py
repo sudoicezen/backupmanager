@@ -277,7 +277,19 @@ proxmox-backup-client backup "${{GO[@]}}" --backup-id "$BACKUP_ID"{(' --ns ' + q
 [ "${{PIPESTATUS[0]}}" = 0 ] || {{ rm -f "$OUT"; fail "backup failed"; }}
 date +%s > "$NOTES"   # (the daily check reads when it last worked)
 [ -n "$FEWER" ] && echo $((BM_T0 + 30 * 86400)) > "$BACKHELD"      # (first this: cut off in between, it would be forgotten)
-for k in "${{!HERE[@]}}"; do echo "${{HAVE[$k]}}" > "$(had_files "${{HERE[$k]}}")"; [ -f "$SINCE" ] && bm_since_drop "$SINCE" "${{HERE[$k]}}"; done
+LATE=()
+for k in "${{!HERE[@]}}"; do
+    S="${{HERE[$k]}}"; echo "${{HAVE[$k]}}" > "$(had_files "$S")"
+    # (looked at again: a drive that went after the first look is in this backup without its files, or with a part)
+    if [ ! -d "$S" ] || [ -z "$(find "${{S%/}}/" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then
+        LATE+=("$S"); bm_since_add "$SINCE" "" "$S"
+    elif [ -f "$SINCE" ]; then bm_since_drop "$SINCE" "$S"; fi
+done
+if (( ${{#LATE[@]}} )); then
+    AWAY_HOLD=1
+    WITHOUT+="${{WITHOUT:+ }}Went away while it was backed up, so this backup doesn't hold all of its files: ${{LATE[*]}}. No old backup was removed."
+    echo "WARNING: went away while it was backed up: ${{LATE[*]}}"
+fi
 if [ -n "$FEWER" ]; then
     FEWER+="Files missing? They're in the backup from before it went away, so this job removes no old backup for 30 days (all as it should be? rm '$BACKHELD')."
     WITHOUT+="${{WITHOUT:+ }}$FEWER"; echo "NOTE: $FEWER"

@@ -281,15 +281,21 @@
             for m in self.state.get("mounts", []):
                 if _spec_uses_remote(m.get("remote", ""), prefix):
                     svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
-                    if m.get("scope") == "system" and not self._prime_sudo():
+                    system = m.get("scope") == "system"
+                    unit = system_mount_unit(m) if system else ""
+                    if system and not unit:      # (names a file that can't be its own: off the list, and no file touched)
+                        removed_mounts += 1
+                        continue
+                    svc = os.path.basename(unit) or svc
+                    if system and not self._prime_sudo():
                         keep_mounts.append(m)
                         continue
-                    trash_save("mount", m, [m.get("unit_path") or str(SYSTEMD_USER_DIR / svc)],
+                    trash_save("mount", m, [unit or m.get("unit_path") or str(SYSTEMD_USER_DIR / svc)],
                                [(svc, m.get("scope") or "user")])
-                    if m.get("scope") == "system":       # a system service found on the computer: needs sudo
+                    if system:       # a system service found on the computer: needs sudo
                         self._sudo_systemctl("disable", "--now", svc)
                         unmount_path_lazy(m["mount_point"])
-                        subprocess.run(["sudo", "-n", "rm", "-f", m.get("unit_path") or str(SYSTEMD_SYSTEM_DIR / svc)],
+                        subprocess.run(["sudo", "-n", "rm", "-f", "--", unit],
                                        capture_output=True)
                         self._sudo_systemctl("daemon-reload")
                         removed_mounts += 1

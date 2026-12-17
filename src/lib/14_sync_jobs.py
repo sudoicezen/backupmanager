@@ -45,6 +45,26 @@ bm_log_cap() {   # bm_log_cap DIR PATTERN MB — the oldest go until all of them
     return 0
 }'''
 # a run log's name: <name>-YYYY-MM-DD_HH-MM-SS.log — matched whole, so job "home" never takes "home-2024"'s logs
+def root_logs_bash() -> str:
+    """Bash: bm_own_logs FOLDER, for every script root runs that keeps logs. They name files in folders others may not see, and hold
+    whatever a step of yours prints: the folder is root's, readable by this one user (the app reads its logs without sudo)."""
+    return r'''bm_own_logs() {   # FOLDER: root's, plus read for this one user — not a whole group several accounts may share
+    [[ $EUID -eq 0 && -d "$1" && ! -L "$1" ]] || return 0
+    if command -v setfacl >/dev/null 2>&1 && chown 0:0 "$1" && chmod 0750 "$1" && \
+            setfacl -m "u:@UID@:rx" -m "d:u:@UID@:r" "$1" 2>/dev/null; then
+        :
+    else
+        chown "0:@GID@" "$1" 2>/dev/null && chmod 2750 "$1" 2>/dev/null
+    fi
+}'''.replace("@UID@", str(os.getuid())).replace("@GID@", str(os.getgid()))
+
+
+def close_root_logs() -> None:
+    """/var/log/backupmanager, made or closed right away (the logs already in it too). Needs cached sudo."""
+    subprocess.run(["sudo", "-n", "bash", "-c", root_logs_bash() + '\nmkdir -p -- "$1"; bm_own_logs "$1"', "logs", str(BR_LOG_DIR)],
+                   capture_output=True)
+
+
 LOG_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
 SYNC_DAY_LOG_MB = 20     # a sync day log past this: only one line per run from then on (that day)
 
@@ -500,15 +520,10 @@ renice -n 10 -p $$ >/dev/null 2>&1; ionice -c 2 -n 7 -p $$ >/dev/null 2>&1
 mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
 # (your own runs' locks: yours alone — another account on this computer can't hold one to stop your syncs)
 [[ "@@ROOT_RUN@@" == 1 ]] || chmod 700 "$LOCK_DIR" 2>/dev/null
-# (run by root: its logs name every file it copied or deleted, maybe in folders other users may not see — a folder of
-# this user's own: root's, readable by this user's group only; new logs take that group)
+# (run by root: its logs name every file it copied or deleted, maybe in folders other users may not see)
+@@ROOT_LOGS_FN@@
 if [[ "@@ROOT_RUN@@" == 1 && $EUID -eq 0 ]]; then
-    if command -v setfacl >/dev/null 2>&1 && chown 0:0 "$LOG_DIR" && chmod 0750 "$LOG_DIR" && \
-            setfacl -m "u:@@OWNER_UID@@:rx" -m "d:u:@@OWNER_UID@@:r" "$LOG_DIR" 2>/dev/null; then
-        :   # (root's, plus read for this one user — not a whole group several accounts may share)
-    else
-        chown "0:@@OWNER_GID@@" "$LOG_DIR" 2>/dev/null && chmod 2750 "$LOG_DIR" 2>/dev/null
-    fi
+    bm_own_logs "$LOG_DIR"
     # (logs from before 2026.12.10.173, every user's mixed in one folder: no longer readable by everyone)
     find "${LOG_DIR%/*}" -maxdepth 1 -type f -name 'sync-*.log' -perm /044 -exec chmod 600 {} + 2>/dev/null
 fi
@@ -2291,6 +2306,23 @@ def root_safe_dir(d: str) -> bool:
         return False
 
 
+def roots_place(path, *folders, ends: str | tuple = "", read: bool = False) -> bool:
+    """Is this path — named by your settings, an index or a deleted job, all files anything running as you can change — one of root's own
+    places: a plain file name directly in one of these folders, written without a way round (no "..")? Asked before every sudo cat / rm
+    of such a path. read: and not a link either (root would read what it leads to, and hand you the copy)."""
+    p = str(path)
+    name = os.path.basename(p)
+    return os.path.dirname(p) in {str(f) for f in folders} and p == os.path.normpath(p) and name.isprintable() and \
+        name.endswith(ends) and not (read and os.path.islink(p))
+
+
+def system_mount_unit(m: dict) -> str:
+    """The unit file of a mount a system service keeps up ("" when the settings name something else: then nothing of root's is touched).
+    Only ever one the scan can have found: a .service right in /etc/systemd/system."""
+    p = m.get("unit_path") or SYSTEMD_SYSTEM_DIR / (m.get("unit_name") or f"rclone-mount-{m.get('name')}.service")
+    return str(p) if roots_place(p, SYSTEMD_SYSTEM_DIR, ends=".service") else ""
+
+
 def root_safe_dir_as_root(d: str) -> bool:
     """root_safe_dir as root sees it — for a folder your user can't open (root's own, /root/…): every folder from it
     up to / belongs to root, isn't writable by others, and isn't a link. Needs cached sudo; anything unknown = no."""
@@ -2703,7 +2735,10 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
             # (a short hash too: [a b] and [a_b] must never share a file)
             section = re.sub(r"[^A-Za-z0-9_.-]", "_", remote) + "-" + hashlib.md5(remote.encode("utf-8", "surrogateescape")).hexdigest()[:6]
             dest = dest_dir / f"{tag}-{section}-{re.sub(r'[^A-Za-z0-9_.-]', '_', key)}"
-            extra.append((read_bytes_maybe_root(f) if os.path.lexists(f) else None, dest))
+            fdata = read_bytes_maybe_root(f) if os.path.lexists(f) else None
+            if fdata and rclone_conf_key(key) in ("shared_credentials_file", "config_file") and b"credential_process" in fdata.lower():
+                fdata = None      # (looked at before: swapped since. Never copied, and said as one that can't be read)
+            extra.append((fdata, dest))
             lines[n] = f"{left} {dest}"
     return ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape"), extra
 
@@ -3422,6 +3457,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
         "SKIP_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in skip_patterns(job)),
         "LOG_TIDY_FN": LOG_TIDY_BASH,
+        "ROOT_LOGS_FN": root_logs_bash(),
         "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip() + "\n" + WHY_BASH.strip() + "\n" + SKIP_REPORT_BASH.strip() +
                          "\n# 📄 what a run couldn't read, and why (root's syncs keep theirs in root's own folder)\n"
                          f"SKIP_DIR={shlex.quote(str(BR_SKIPPED_DIR if root else SKIPPED_DIR))}",   # (root: never your folder)
@@ -3437,7 +3473,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("GATE", "WARN_HOW", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "RCLONE_BUILTIN_EXCL",
+        safe = val if key in ("GATE", "WARN_HOW", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "ROOT_LOGS_FN", "RCLONE_BUILTIN_EXCL",
                                   "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "BWLIMIT_RCLONE",
                                   "BWLIMIT_RSYNC") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)

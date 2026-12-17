@@ -701,10 +701,20 @@ case "$1" in
       ) || PRC=$?
     done
     exit $PRC ;;
-  --restore) exec restic "${{FLAGS[@]}}" restore "$2" --target "$3" ${{4:+--include "$4"}} ;;
+  --restore)   # (back into place: each folder still leads where it did when the plan was saved; one that's gone is fine)
+    if [ "$3" = / ] && [ "${{BM_PLACES_OK:-0}}" != 1 ]; then
+        for P in "${{SAVED[@]}}"; do
+            R=$(realpath -m -- "${{P%%::*}}"); [ "$R" = "${{P#*::}}" ] && continue
+            echo "Nothing restored: ${{P%%::*}} leads to $R now, not to ${{P#*::}} as when the plan was saved. You moved it? Then run this again with BM_PLACES_OK=1 in front." >&2
+            exit 22
+        done
+    fi
+    exec restic "${{FLAGS[@]}}" restore "$2" --target "$3" ${{4:+--include "$4"}} ;;
 esac
 
 mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
+{root_logs_bash()}
+bm_own_logs {q(str(BR_LOG_DIR))}
 {LOG_TIDY_BASH}
 # (root's logs in /var/log never fill it: this plan's own, its checks' and drills' — 60 days, the newest 200 at most)
 bm_log_tidy {q(str(BR_LOG_DIR))} "{base}-{LOG_DATE_GLOB}.log"
@@ -1000,11 +1010,11 @@ def read_bytes_maybe_root(path: str) -> bytes | None:
         return None
 
 
-def br_root_copies(job: dict) -> list[tuple[bytes | None, Path]]:
-    """The files root keeps for a plan's destinations: its copies of rclone configs and login addresses. A source
-    that couldn't be read comes back as (None, root's copy) — never quietly left out (br_ensure_root_files keeps a
-    copy root already has, or says so)."""
-    out = []
+def br_root_copies(job: dict) -> tuple[list[tuple[bytes | None, Path]], str]:
+    """(the files root keeps for a plan's destinations: its copies of rclone configs and login addresses; why they can't go to root, or
+    ""). A source that couldn't be read comes back as (None, root's copy) — never quietly left out (br_ensure_root_files keeps a copy
+    root already has, or says so). Each config is read ONCE: looked at in one read and copied in another, it could be swapped in between."""
+    out: list[tuple[bytes | None, Path]] = []
     for d in br_dests(job):
         rc = d.get("rclone_conf", "")
         if rc and br_rclone_conf(d) != rc:
@@ -1012,26 +1022,26 @@ def br_root_copies(job: dict) -> list[tuple[bytes | None, Path]]:
             if data is None:
                 out.append((None, Path(br_rclone_conf(d))))
             else:
+                why = root_conf_problem(data, str((d.get("env") or {}).get("RCLONE_CONFIG_PASS", ""))) if data else None
+                if why:      # (a config that would make root run a program: never installed — an old copy neither)
+                    return [], f"{rc} can't go to root as it is: {why}"
                 conf, extra = root_rclone_conf_copy(data, BR_SECRET_DIR, f"{d['name']}.rclone")
                 out += extra + [(conf, Path(br_rclone_conf(d)))]   # (key files first, then the config naming them)
         if br_repo_file(d):
             out.append((d["uri"].encode() + b"\n", Path(br_repo_file(d))))
-    return out
+    return out, ""
 
 
 def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     """Make root's copies (all of them with refresh, else the missing ones: a plan installed by an older version).
     Needs cached sudo."""
-    for d in br_dests(job):   # (a config that would make root run a program: never installed — an old copy neither)
-        rc = d.get("rclone_conf", "")
-        data = read_bytes_maybe_root(rc) if rc and br_rclone_conf(d) != rc else None
-        why = root_conf_problem(data, str((d.get("env") or {}).get("RCLONE_CONFIG_PASS", ""))) if data else None
-        if why:
-            return False, f"{rc} can't go to root as it is: {why}"
+    copies, why = br_root_copies(job)      # (all of them looked at before the first one is written)
+    if why:
+        return False, why
     ok, err = rclone_agreed_save()
     if not ok:
         return False, f"couldn't note which rclone settings you allowed: {err}"
-    for data, dest in br_root_copies(job):
+    for data, dest in copies:
         have = subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0
         if data is None:   # (its source is gone or can't be read: the copy root has stays; none at all → said)
             if have:
@@ -1070,11 +1080,26 @@ def br_places_comment(job: dict) -> str:
     return "\n".join(f"# bm-place: {h} -> {r}" for h, r in sorted(br_places(job).items())) or "# bm-place: (none)"
 
 
+def br_recorded_places(job: dict) -> dict[str, str]:
+    """Where each folder of a plan led when it was last saved, from root's own script ({} when it can't be read or recorded none)."""
+    rc, old = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=15)
+    return dict(re.findall(r"^# bm-place: (.+?) -> (.+)$", old, re.M)) if rc == 0 else {}
+
+
+def links_on_the_way(path: str, top: str = "") -> list[str]:
+    """Links in this path (below top, when given) that stand where others than root could have put them."""
+    out, p = [], os.path.normpath("/" + str(path).lstrip("/"))      # (normpath leaves two slashes in front as they are)
+    while p != "/" and p != top.rstrip("/"):
+        if os.path.islink(p) and not root_safe_dir(os.path.dirname(p)):
+            out.append(f"{p} is a link to {os.path.realpath(p)}")
+        p = os.path.dirname(p)
+    return out[::-1]
+
+
 def br_place_changes(job: dict) -> list[str]:
     """Folders whose real place differs from what the plan's installed script recorded (a folder you moved — or one
     swapped for a link by something running as you). Read from root's copy; [] when it can't be read or recorded none."""
-    rc, old = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=15)
-    was = dict(re.findall(r"^# bm-place: (.+?) -> (.+)$", old, re.M)) if rc == 0 else {}
+    was = br_recorded_places(job)
     now = br_places(job)
     out = [f"{h}: was {was[h]}, now {r}" for h, r in sorted(now.items()) if h in was and was[h] != r]
     # (nothing recorded yet — a script from before 2026.12.10.220: the place found now becomes the record; one leading
@@ -1159,6 +1184,17 @@ def br_flags_problem(plans: list[dict]) -> str | None:
     return None
 
 
+def root_restic_problem(flags: list | None, repo: str = "", env: dict | None = None) -> str | None:
+    """THE gate for a restic command root runs outside a plan's own files (browse, restore, repair, unlock, key change, sizes, drills
+    started here…): why its options, address or environment (env: only where root is given it straight from your settings) may not go to
+    root. None: they may. Asked in restic_ctx_cmd and restic_env_run, so no page can go round it. Only what can make root run or read
+    something of yours — a plan's odd name or folder names never stop anyone from getting files back."""
+    env = {k: v for k, v in (env or {}).items() if k != "RCLONE_CONFIG" and not (k == "RESTIC_PASSWORD_COMMAND" and not v)}
+    bad = br_flags_problem([{"repo_flags": list(flags or []), "env": env}]) or root_address_problem(repo)
+    return bad and (f"not run as root: {bad}. It's in the plan's saved settings ({STATE_FILE}): take it out there, or import the plan "
+                    "again (🔁 Migrate from Backrest)")
+
+
 def br_env_after_bash(d: dict, indent: str = "    ") -> str:
     """Bash for right after a migrated plan's saved settings (.env) were loaded: they never decide the password, the
     repository or root's cache, and nothing in them may point into a person's home folder (root never reads there).
@@ -1233,15 +1269,15 @@ def br_plan_problem(job: dict) -> str | None:
     return f"Backrest plan {job.get('name')!r} not written: {bad}." if bad else None
 
 
-def br_put_back(job: dict, prev: dict | None = None, steps: bool = False) -> str:
+def br_put_back(job: dict, prev: dict | None = None, steps: bool = False, password: str | None = None) -> str:
     """A change to a plan that didn't go through: its settings as they were, and root's files written from them again (steps: its steps
-    too). "" when that worked — else what to tell: "nothing was changed" was said while the plan didn't run any more."""
+    too; password: the one it had, where the change had brought another). "" when that worked — else what to tell: "nothing was changed" was said while the plan didn't run any more."""
     if prev is not None:
         job.clear()
         job.update(prev)
     wrote = prev is None or job["name"] in BR_WROTE      # (refused before anything was written: the plan runs on as it did, whatever comes now)
     try:
-        ok, msg = install_br_job(job, None)
+        ok, msg = install_br_job(job, password)
         if ok and steps:
             ok, msg = install_pre_hook("backrest", job)
     except Exception as e:  # noqa: BLE001 — (a full disk, say: whoever puts a plan back has to hear it)
@@ -1280,6 +1316,7 @@ def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     if not ok:
         return False, err
     BR_WROTE.add(job["name"])      # (from here on something of root's has changed: a failure is put back)
+    close_root_logs()
     for d in job.get("merged_plans") or []:
         br_remove_side_units(d)
     if password is not None:
@@ -1384,6 +1421,8 @@ def _unit_enabled(unit: str, scope: str) -> bool:
 
 def trash_save(kind: str, entry: dict, files: list, units: list[tuple[str, str]] = ()) -> str:
     """Copy a job's settings and files before they're deleted. Returns a note for the report ('' when off)."""
+    def as_root(f: str) -> bool:     # (the copy is yours to read: root never fetches another file for it, nor through a link)
+        return roots_place(f, BR_SECRET_DIR, ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR, SYSTEMD_SYSTEM_DIR, read=True)
     if not _TRASH_STATE.get("trash_enabled", True):
         return ""
     try:
@@ -1401,6 +1440,9 @@ def trash_save(kind: str, entry: dict, files: list, units: list[tuple[str, str]]
             try:
                 st = fp.stat()
             except PermissionError:   # in a root-only folder (Backrest plans): ask root (cached sudo)
+                if not as_root(f):
+                    missed.append(f)
+                    continue
                 r = subprocess.run(["sudo", "-n", "stat", "-c", "%a %u", f], capture_output=True, text=True)
                 if r.returncode != 0:
                     continue
@@ -1411,8 +1453,8 @@ def trash_save(kind: str, entry: dict, files: list, units: list[tuple[str, str]]
             try:
                 data = fp.read_bytes()
             except PermissionError:
-                r = subprocess.run(["sudo", "-n", "cat", f], capture_output=True)
-                if r.returncode != 0:
+                r = subprocess.run(["sudo", "-n", "cat", f], capture_output=True) if as_root(f) else None
+                if not r or r.returncode != 0:
                     missed.append(f)
                     continue
                 data = r.stdout
@@ -2139,6 +2181,50 @@ def _trash_restore_stack(m: dict, state: dict) -> tuple[bool, list[str]]:
     return True, notes
 
 
+def job_histories(kind: str, job: dict) -> list[dict]:
+    """The histories a restic job or a Backrest plan keeps, one per destination: {repo, tags: [each set it thins by],
+    host ("" = this computer's own), names: what that destination was called as a job of its own, extra: not its first destination}."""
+    if kind == "backrest":
+        return [{"repo": repo_key(d.get("uri") or ""), "tags": [set(br_forget_tag(d).split(",")) - {""}], "host": d.get("host") or "",
+                 "names": {d.get("name"), d.get("plan_id")} - {None, ""}, "extra": i > 0} for i, d in enumerate(br_dests(job))]
+    first = job_tag(job)
+    return [{"repo": repo_key(r["repo"]), "tags": [set(t.split(",")) for t in [
+                 first if not i or r.get("mode") == "copy" else r.get("tag") or job["name"], *(r.get("prune_tags") or [])]],
+             "host": (job.get("host") if not i or r.get("mode") == "copy" else r.get("host")) or "",
+             "names": {r.get("merged_from") if i else job["name"]} - {None, ""}, "extra": i > 0} for i, r in enumerate(restic_repos(job))]
+
+
+def history_taken(kind: str, entry: dict, state: dict) -> str:
+    """Why a deleted job can't come back as it was ("" = it can): another job goes on with its backups, and both would add to them and
+    thin them. Several restic jobs and plans in one repository are normal, each with its own tag; a Borg, Kopia or tar job has it alone."""
+    tagged = ("restic", "backrest")
+    for k2, j2 in all_jobs(state):
+        if k2 not in (*tagged, "borg", "kopia", "tar"):
+            continue
+        other = j2.get("plan_id") or j2["name"]
+        if kind in tagged and k2 in tagged:
+            for a in job_histories(kind, entry):
+                for b in job_histories(k2, j2):
+                    if a["repo"] != b["repo"] or not a["repo"]:
+                        continue
+                    # (restic finds snapshots that have ALL the tags asked for: the shorter list finds the other one's too)
+                    if b["extra"] and a["names"] & b["names"]:
+                        return (f"'{other}' goes on with its backups in {a['repo']} (it was merged into it). To make it a job of its own "
+                                f"again, use ✂️ Split on '{other}' instead.")
+                    if any(x <= y or y <= x for x in a["tags"] for y in b["tags"]) and (not a["host"] or not b["host"] or a["host"] == b["host"]):
+                        return (f"'{other}' already keeps the same backups in {a['repo']} (same repository, same tag): both would thin "
+                                "them by their own rules. " + (f"Use ✂️ Split on '{other}' to make that destination a job of its own."
+                                if b["extra"] else f"Remove '{other}' first if you want this one instead."))
+            continue
+        both = {repo_key(d) for d in job_dest_uris(kind, entry) if d} & {repo_key(d) for d in job_dest_uris(k2, j2) if d}
+        if both:
+            extra = both <= {repo_key(d) for d in job_dest_uris(k2, j2)[1:]}
+            return (f"'{other}' already backs up to {sorted(both)[0]}" + (" (it was probably merged into it). Take that destination out of "
+                    f"'{other}' first (🗂️ Destinations… — its backups stay), then bring this one back." if extra else
+                    f". Change or remove '{other}' first, then bring this one back."))
+    return ""
+
+
 def trash_restore(m: dict, state: dict, places_ok: bool = False) -> tuple[bool, list[str]]:
     """Put a deleted job back: its files (with sudo for root-owned ones), its settings, and its timers / services
     as they were (enabled ones are enabled again). Sync jobs are re-installed from their settings. places_ok: you were
@@ -2158,15 +2244,9 @@ def trash_restore(m: dict, state: dict, places_ok: bool = False) -> tuple[bool, 
     # its repository now belongs to another job (it was merged into it): bringing it back would back up and prune
     # the same repository twice
     if kind in ("restic", "borg", "kopia", "tar", "br"):
-        mine = {repo_key(d) for d in (job_dest_uris("backrest" if kind == "br" else kind, entry)) if d}
-        for k2, j2 in all_jobs(state):
-            if k2 not in ("restic", "borg", "kopia", "tar", "backrest"):
-                continue
-            both = mine & {repo_key(d) for d in job_dest_uris(k2, j2) if d}
-            if both:
-                other = j2.get("plan_id") or j2["name"]
-                return False, [f"'{other}' already backs up to {sorted(both)[0]} (it was probably merged into it). "
-                               f"To make it a job of its own again, use ✂️ Split on '{other}' instead."]
+        why = history_taken("backrest" if kind == "br" else kind, entry, state)
+        if why:
+            return False, [why]
     if kind == "br":   # (root's files go by name, also those of a plan merged into another one)
         both = {d.get("name") for d in br_dests(entry)} & {d.get("name") for j in state.get(lst_key, []) for d in br_dests(j)}
         if both:
@@ -2286,6 +2366,8 @@ def remove_br_job(job: dict) -> None:
 
 def _br_remove_root_files(job: dict, side: list | None = None) -> None:
     """Take a Backrest plan's root files away (its timer stopped first)."""
+    if not all(SAFE_ID_RE.fullmatch(str(d.get("name") or "")) for d in br_dests(job)):
+        return      # (root's files go by name: with ../ in it, others would go. One like that was never written)
     base = br_unit_base(job)
     if side is None:
         side, _u = job_side_paths("backrest", job)
@@ -2312,7 +2394,7 @@ def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = ""
     base = {"RESTIC_REPOSITORY": repo, **(env or {}), "RESTIC_PASSWORD_COMMAND": ""}   # logins and keys: never on the command line
 
     def run(pw_file: str, *args: str, timeout: int = 300) -> tuple[int, str]:
-        return restic_env_run({**base, "RESTIC_PASSWORD_FILE": pw_file}, [*(flags or []), *args], sudo=sudo, timeout=timeout)
+        return restic_env_run({**base, "RESTIC_PASSWORD_FILE": pw_file}, list(args), sudo=sudo, timeout=timeout, flags=flags)
 
     rc, out = run(pass_file, "key", "list", "--json")
     keys: list[dict] = []

@@ -127,7 +127,7 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
     elif kind == "mount":
         svc = job.get("unit_name") or f"rclone-mount-{job['name']}.service"
         system = job.get("scope") == "system"
-        path = job.get("unit_path") or str((sysd if system else SYSTEMD_USER_DIR) / svc)
+        path = (system_mount_unit(job) or str(sysd / os.path.basename(svc))) if system else job.get("unit_path") or str(SYSTEMD_USER_DIR / svc)
         f(path, "systemd service that keeps the mount up", root=system, unit=svc, scope="system" if system else "user")
         sc = "sudo systemctl" if system else "systemctl --user"
         run = [f"{sc} start {svc}", f"{sc} status {svc}"]

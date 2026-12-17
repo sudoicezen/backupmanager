@@ -306,6 +306,10 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     """A restic command for a repository context (user job or root-run migrated plan). Login settings (cloud keys,
     a rest-server address with its password) are read from the context's login file when the command runs — never
     put on the command line, where `ps`, sudo's log, the screen and the activity log would show them."""
+    if ctx.get("sudo") or ctx.get("br_job"):      # (a plan's: the repair and the drill run as root already, without sudo in front)
+        why = root_restic_problem(ctx.get("flags"), ctx.get("repo_id") or ctx.get("repo") or "")
+        if why:      # (a command that only says so, and fails: whoever runs it shows it like any other error of restic's)
+            return ["sh", "-c", 'printf "%s\\n" "$1" >&2; exit 1', "refused", why]
     # a repository address with a login in it (rest:https://user:pw@…) is read from root's private copy of it
     env = [f"RESTIC_REPOSITORY_FILE={ctx['repo_file']}" if ctx.get("repo_file") else f"RESTIC_REPOSITORY={ctx['repo']}",
            f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"]
@@ -328,8 +332,10 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
         # (root's commands: the login file never decides the password, the repository or the cache — what was set
         # here stays. Yours: as written — a rest-server login file sets the address WITH its login on purpose)
         load = ('f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; exec restic "$@"' if not ctx.get("sudo") else
-                'P=$RESTIC_PASSWORD_FILE; R=${RESTIC_REPOSITORY:-}; RF=${RESTIC_REPOSITORY_FILE:-}; C=${RESTIC_CACHE_DIR:-}; '
+                'P=$RESTIC_PASSWORD_FILE; R=${RESTIC_REPOSITORY:-}; RF=${RESTIC_REPOSITORY_FILE:-}; C=${RESTIC_CACHE_DIR:-}; X=${RCLONE_CONFIG:-}; '
                 'f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; '
+                # (nor rclone's settings: an old login file can still name a config of yours)
+                'if [ -n "$X" ]; then export RCLONE_CONFIG="$X"; else unset RCLONE_CONFIG; fi; '
                 'unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_CACHE_DIR; export RESTIC_PASSWORD_FILE="$P"; '
                 'if [ -n "$RF" ]; then export RESTIC_REPOSITORY_FILE="$RF"; unset RESTIC_REPOSITORY; '
                 'else export RESTIC_REPOSITORY="$R"; unset RESTIC_REPOSITORY_FILE; fi; '
@@ -339,9 +345,17 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     return pre + env + ["restic", *ctx.get("flags", []), *args]
 
 
-def restic_env_run(env: dict, args: list[str], sudo: bool, timeout: float = 300) -> tuple[int, str]:
+def restic_env_run(env: dict, args: list[str], sudo: bool, timeout: float = 300, flags: list[str] | None = None) -> tuple[int, str]:
     """restic with settings that may hold secrets (a repository address with its login, cloud keys): given to it
-    through its environment — as root, on stdin — never on the command line, where `ps` and sudo's log show them."""
+    through its environment — as root, on stdin — never on the command line, where `ps` and sudo's log show them.
+    flags: the plan's own options (root's are looked at first, like its environment)."""
+    if sudo:
+        why = root_restic_problem(flags, env.get("RESTIC_REPOSITORY") or "", env)
+        if not why and env.get("RCLONE_CONFIG") and not root_may_read(env["RCLONE_CONFIG"]):
+            why = f"not run as root: the rclone config {env['RCLONE_CONFIG']} isn't root's alone"
+        if why:
+            return 1, why
+    args = [*(flags or []), *args]
     env = {k: str(v) for k, v in env.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)}
     if not sudo or os.geteuid() == 0:
         return _run_quiet(["restic", *args], timeout=timeout, env=env)
@@ -1684,6 +1698,47 @@ def restore_replaced(places: list[str], but: set[str] | None = None) -> None:
                 f.unlink(missing_ok=True)
         except (OSError, ValueError, KeyError, TypeError):
             continue
+
+
+def restore_links(ctx: dict, sid: str, units: list[dict], recorded: dict[str, str]) -> list[str]:
+    """Before root puts a plan's files back where they were: the links that stand where the backup has a folder or a file. restic writes
+    through them, so one put there by anything running as you aims root's writes elsewhere — or it's a folder you moved on purpose.
+    units: {"to", "inc", "src"} as put_back_units gives them; recorded: where the plan's folders led when it was saved. Needs cached sudo."""
+    out: list[str] = []
+    for u in units:
+        place = os.path.normpath(u["to"].rstrip("/") + "/" + u["inc"].lstrip("/"))
+        top = os.path.normpath(u["src"].partition(":")[2].rstrip("/") + "/" + u["inc"].lstrip("/"))      # (the same place, as the backup calls it)
+        h = max((x for x in recorded if place == x or place.startswith(x.rstrip("/") + "/")), key=len, default="")
+        if h and root_realpath(h) != recorded[h]:
+            out.append(f"{h} leads to {root_realpath(h)} now (when the plan was last saved: {recorded[h]})")
+        else:
+            out += links_on_the_way(place, h)
+        # (3: a folder it couldn't look into, or no sudo. Nothing there at all: nothing in the way)
+        rc, found = _run_quiet(["sudo", "-n", "sh", "-c", '[ -e "$1" ] || exit 0; [ -d "$1" ] || exit 0; find "$1/" -mindepth 1 -type l -print0 || exit 3',
+                                "links", place], timeout=1800)
+        if rc != 0:
+            out.append(f"{place}: couldn't be looked through for links")
+            continue
+        base = place.rstrip("/") + "/"
+        links = {top.rstrip("/") + "/" + x[len(base):].lstrip("/"): x for x in found.split("\0") if x.startswith(base)}
+        if not links:
+            continue
+        try:
+            p = subprocess.Popen(restic_ctx_cmd(ctx, "ls", "--json", "--recursive", sid, top), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, errors="surrogateescape")
+            with p:
+                for ln in p.stdout:      # (line by line: a big backup's list doesn't fit in memory)
+                    if '"path"' not in ln:
+                        continue
+                    n = json.loads(ln)
+                    at = links.get(n.get("path"))
+                    if at and n.get("type") != "symlink" and not any(br_under(n["path"], top.rstrip("/") + c) for c in u["cut"]):
+                        out.append(f"{at.replace('//', '/')} is a link to {root_realpath(at)}, and a {'folder' if n.get('type') == 'dir' else 'file'} in the backup")
+            if p.returncode:
+                out.append(f"{place}: {len(links)} link(s) in it couldn't be compared with the backup")
+        except (OSError, ValueError):
+            out.append(f"{place}: {len(links)} link(s) in it couldn't be compared with the backup")
+    return list(dict.fromkeys(out))
 
 
 def restore_needs_agree(v: dict) -> bool:

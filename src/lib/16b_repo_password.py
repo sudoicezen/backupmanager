@@ -279,7 +279,7 @@ def repo_password_opens(kind: str, pl: dict, password: str | None = None) -> boo
     if kind == "kopia":
         kopia_forget_format(Path(env.get("KOPIA_CONFIG_PATH") or "/nonexistent"))
         return _run_quiet(["kopia", "repository", "status"], timeout=300, env=env, input="")[0] == 0
-    return restic_env_run(env, [*(pl.get("flags") or []), "cat", "config"], sudo=bool(pl.get("sudo")))[0] == 0
+    return restic_env_run(env, ["cat", "config"], sudo=bool(pl.get("sudo")), flags=pl.get("flags"))[0] == 0
 
 
 def _engine_password_set(kind: str, pl: dict, new: str, before) -> tuple[bool, list[str]]:
@@ -442,7 +442,7 @@ def store_repo_password(state: dict, res: dict, new: str) -> None:
         return
     if res["old_key"]:
         env = _engine_password_env("restic", pl, new)
-        rc, out = restic_env_run(env, [*(pl.get("flags") or []), "key", "remove", res["old_key"]], sudo=bool(pl.get("sudo")))
+        rc, out = restic_env_run(env, ["key", "remove", res["old_key"]], sudo=bool(pl.get("sudo")), flags=pl.get("flags"))
         res["log"].append(f"Removed the old key {res['old_key'][:8]}: the old password no longer opens it." if rc == 0 else
                           f"⚠️ Couldn't remove the old key {res['old_key'][:8]} ({out.strip()[-200:]}): the old password still works too.")
         res["old_key"] = ""

@@ -352,15 +352,16 @@
 
         def validate(v: dict) -> str | None:
             f = Path(os.path.expanduser(v["file"].strip()))
-            if not f.is_file():
-                return f"{f} isn't a file."
+            text, why = read_typed_file(str(f))
+            if why:
+                return why + (". Use 🔍 Add Existing Tunnels for the configs in that folder." if f.parent == WG_DIR else ".")
             name = v["name"].strip() or re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
             bad = wg_iface_problem(name)
             if bad or name in names:
                 return bad or f"A tunnel named {name} exists — type another interface name."
             # (the second value is the PRIVATE KEY, or why it can't be read: it was shown on the screen as the error, and no
             # config could ever be imported)
-            conf, why = parse_wg_conf(f.read_text(errors="replace"))
+            conf, why = parse_wg_conf(text)
             if not conf:
                 return why
             if conf["left_out"] and not v.get("ok_left"):
@@ -383,7 +384,11 @@
                 return
             f = Path(os.path.expanduser(v["file"].strip()))
             name = v["name"].strip() or re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
-            conf, priv = parse_wg_conf(f.read_text(errors="replace"))
+            text, why = read_typed_file(str(f))
+            conf, priv = parse_wg_conf(text) if not why else (None, "")
+            if not conf:      # (changed or gone since it was looked at)
+                self._show_text("📥 Import", f"{why or f'{f} changed meanwhile'}. Nothing was imported.")
+                return
             try:
                 pub = wg_pubkey(priv)
             except (OSError, subprocess.CalledProcessError):
@@ -755,7 +760,7 @@
             if ok:
                 os.replace(tmp, f)
                 p["conf_file"] = str(f)
-                if psk and os.path.dirname(os.path.realpath(psk)) == str(WG_DIR):
+                if psk and roots_place(psk, WG_DIR, ends=".psk"):
                     _run_quiet(["sudo", "-n", "rm", "-f", "--", psk], timeout=10)   # (only ever inside /etc/wireguard)
             else:
                 tmp.unlink(missing_ok=True)
@@ -1024,9 +1029,12 @@
                          "taking it over would mean two tools fighting over one tunnel. Edit it with "
                          "nm-connection-editor, or delete it there and 📥 Import its config here.")
             return
+        conf = t.get("conf_path") or str(WG_DIR / f"{t['name']}.conf")
+        if not roots_place(conf, WG_DIR, ends=".conf", read=True):
+            self._result("🛠 Take over", False, f"{conf} isn't a config file in {WG_DIR}: root doesn't read it.")
+            return
         if not self._prime_sudo():
             return
-        conf = t.get("conf_path") or str(WG_DIR / f"{t['name']}.conf")
         text = _quiet_out(["sudo", "-n", "cat", conf])
         if not text.strip():
             self._result("🛠 Take over", False, f"Couldn't read {conf}.")
@@ -1133,7 +1141,9 @@
             return True
         unit = f"wg-quick@{name}"
         if bid == "btn-wg-show":
-            text = _quiet_out(["sudo", "-n", "cat", t.get("conf_path") or str(WG_DIR / f"{name}.conf")])
+            conf = t.get("conf_path") or str(WG_DIR / f"{name}.conf")
+            text = _quiet_out(["sudo", "-n", "cat", "--", conf]) if roots_place(conf, WG_DIR, ends=".conf", read=True) else \
+                f"Not shown: {conf} isn't a config file in {WG_DIR}."
             text = re.sub(r"(?im)^(\s*(PrivateKey|PresharedKey)\s*=\s*).*$", r"\1(hidden)", text)
             self._show_text(f"📄 {t.get('conf_path') or name}", text or "Couldn't read the config.")
         elif bid == "btn-wg-status":
@@ -1238,9 +1248,9 @@
                 if wg_iface_up(t["name"]):
                     _run_quiet(["sudo", "-n", "wg-quick", "down", t["name"]], timeout=60)
                 wg_clear_user_rules(t)      # (a kill switch outlived its tunnel, with no page left to turn it off)
-                _run_quiet(["sudo", "-n", "rm", "-f", str(WG_DIR / f"{t['name']}.conf"),
-                            str(WG_DIR / f"{t['name']}.key")] + [p["psk_file"] for p in t.get("peers", [])
-                                                                if p.get("psk_file")], timeout=15)
+                files = [WG_DIR / f"{t['name']}.conf", WG_DIR / f"{t['name']}.key", *[p.get("psk_file") or "" for p in t.get("peers", [])]]
+                _run_quiet(["sudo", "-n", "rm", "-f", "--", *[str(f) for f in files if roots_place(f, WG_DIR, ends=(".conf", ".key", ".psk"))]],
+                           timeout=15)
                 self.state["wg_tunnels"] = [x for x in self._wg_tunnels() if x is not t]
                 save_state(self.state)
                 self.refresh_wg_page()

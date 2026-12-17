@@ -767,14 +767,16 @@
         parts = ["RC=0"] + [f"echo {shlex.quote('=== ' + x + ': switched off - not repaired ===')}" for x in off]
         as_root = all(c.get("sudo") for c in ctxs)
         if as_root:   # one root script instead of sudo inside it: it can then run on its own (survives closing)
-            ctxs = [{**c, "sudo": False} for c in ctxs]
+            cmd = _root_restic_cmd
+        else:
+            cmd = restic_ctx_cmd
         for ctx in ctxs:
             parts += [f"echo {shlex.quote('=== ' + _no_login(ctx['repo']) + ' ===')}",
-                      f"{q(restic_ctx_cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
+                      f"{q(cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
                       f"echo '>>> restic {' '.join(args)}'",
-                      f"{q(restic_ctx_cmd(ctx, *args))} || RC=1"]
+                      f"{q(cmd(ctx, *args))} || RC=1"]
             if do_check:
-                parts += ["echo '>>> restic check'", f"{q(restic_ctx_cmd(ctx, 'check'))} || RC=1"]
+                parts += ["echo '>>> restic check'", f"{q(cmd(ctx, 'check'))} || RC=1"]
         parts += ['[ $RC = 0 ] && echo "=== Repair finished — the repository is OK. ===" || '
                   'echo "=== Problems remain — see above. ==="', "exit $RC"]
         rc, out = await self._run_backup_with_progress(
@@ -977,7 +979,11 @@
                 # backupmanager or your Python (anything running as you could change those)
                 if not self._prime_sudo():
                     return
+                if bad := br_plan_problem(job):      # (as for a scheduled one: root's script is written from these settings)
+                    self.set_status(f"❌ {bad}")
+                    return
                 br_ensure_root_files(job)
+                close_root_logs()
                 install_outbox()
                 drill_py = ROOT_LIB_DIR / f"{drill_unit_base(kind, job)}.py"
                 ok, err = _sudo_install_file(br_drill_script(job), drill_py, "0700")

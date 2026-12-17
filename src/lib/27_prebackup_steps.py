@@ -506,8 +506,10 @@ def pre_hook_script(steps: list[dict], cli: str, root: bool = False) -> str:
         elif st["type"] == "vm":
             lines += vm_step_bash(st, root) + [""]
         else:
-            lines += [f"echo \"$(date): running:\" {q(st['command'][:80])}",
-                      f"bash -c {q(st['command'])} || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
+            # (a command can hold a password: the log and the alert name its place in the list, never the command or the label made from
+            # it, and it's handed over in the environment, which other accounts can't see — a command line they can, in `ps`)
+            lines += [f"echo \"$(date): running step {i} of {len(ordered)} (a command of yours)\"",
+                      f"BM_STEP={q(st['command'])} bash -c 'S=$BM_STEP; unset BM_STEP; eval \"$S\"' || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
     if quiesce:   # ▶ Test the steps: nothing backs up, so start them again straight away
         lines += ['if [[ -n "${BM_PRESTEP_TEST:-}" ]]; then sleep 2; bm_resume_containers "$RESUME"; fi', ""]
     lines.append("exit $FAIL")
@@ -753,6 +755,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"# backupmanager: repository check for {kind} job '{job['name']}'",
         "set -o pipefail",
         f"LOG_DIR={q(str(log_dir))}; mkdir -p \"$LOG_DIR\"",
+        *([root_logs_bash(), 'bm_own_logs "$LOG_DIR"'] if kind == "backrest" else []),
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
         *alert,

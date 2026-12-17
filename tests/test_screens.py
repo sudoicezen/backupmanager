@@ -191,7 +191,7 @@ def test_fleet_summary_and_quiesce_script():
     assert s["grade"] == "❌" and len(s["bad"]) == 1 and len(s["stale"]) == 1
     sh = BM.pre_hook_script([{"type": "quiesce", "containers": ["db"], "mode": "stop"},
                              {"type": "command", "command": "true"}], "docker")
-    assert sh.index('running:" true') < sh.index("stopping container db") and "bm_resume_containers" in sh
+    assert sh.index("BM_STEP=true") < sh.index("stopping container db") and "bm_resume_containers" in sh
 
 
 def test_exclude_advice_and_checkin(tmp_path):
@@ -1715,7 +1715,7 @@ def test_audit4_root_scripts_never_run_text(tmp_path, monkeypatch):
     marker = tmp_path / "ran"
     st = {"type": "command", "command": f'sh -c "true && touch {marker}"'}
     sh = BM.pre_hook_script([st], "restic")
-    line = next(ln for ln in sh.splitlines() if "running:" in ln)
+    line = next(ln for ln in sh.splitlines() if "running step" in ln)
     subprocess.run(["bash", "-c", line], cwd=tmp_path, capture_output=True)
     assert not marker.exists()                                             # the log line ran nothing
     assert BM.rep_names_problem({"host": "nas$(touch${IFS}/x)", "user": "alex"})
@@ -2373,8 +2373,8 @@ def test_tier1_backup_job_fixes(tmp_path, monkeypatch):
     idx = 1 + next(i for i, r in enumerate(a["extra_repos"], 1) if r["repo"].startswith("rest:"))
     new = BM.split_restic_dest(a, idx, st)
     assert new["tag"] == "b" and BM.restic_repos(new)[0]["env_file"] == "/e/b"
-    # restore-deleted: refused while another job owns that repository
-    m = {"kind": "restic", "entry": {"name": "gone", "repo": "/r/1", "password_file": str(pw)}, "files": [],
+    # restore-deleted: refused while the job it was merged into goes on with its backups
+    m = {"kind": "restic", "entry": {"name": "b", "repo": "/r/2", "password_file": str(pw)}, "files": [],
          "dir": str(tmp_path)}
     ok, notes = BM.trash_restore(m, st)
     assert not ok and "Split" in notes[0]
@@ -7709,7 +7709,7 @@ def test_root_sync_smaller_fixes_173(monkeypatch, tmp_path):
     job = {"id": "j9", "source": str(tmp_path), "dest": "nas:x", "mode": "oneway", "trigger": "cron-root", "interval": 15}
     assert BM.sync_run_dirs(job)["log"] == BM.ROOT_SYNC_LOGS_DIR / str(BM.os.getuid())
     script = BM.render_sync_script({"syncs": [job]}, job)
-    assert 'chmod 2750 "$LOG_DIR"' in script and script.count("umask 027") == 2
+    assert 'chmod 2750 "$1"' in script and 'bm_own_logs "$LOG_DIR"' in script and script.count("umask 027") == 2
     import subprocess
     assert subprocess.run(["bash", "-n"], input=script, text=True).returncode == 0
     ran = []

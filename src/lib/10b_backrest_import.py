@@ -319,12 +319,12 @@ def br_probe(view: dict, password: str) -> dict:
         if rcf:
             env["RCLONE_CONFIG"] = rcf
         try:
-            rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
+            rc, out = restic_env_run(env, ["snapshots", "--json",
                                            # (this installation's own: another computer's Backrest can share the
                                            # repository — its newest snapshot must never become this job's identity)
                                            "--tag", f"plan:{view['plan_id']}" + (
                                                f",created-by:{view['instance']}" if view.get("instance") else "")],
-                                 sudo=True)
+                                 sudo=True, flags=br_split_flags(view.get("repo_flags")))
             snaps = None
             if rc == 0:
                 try:
@@ -334,8 +334,9 @@ def br_probe(view: dict, password: str) -> dict:
             if snaps == [] and view.get("instance"):
                 # (an older Backrest didn't tag created-by: its snapshots — and only ones with no installation tag at
                 # all; asked while the temporary rclone settings are still there)
-                rc, out = restic_env_run(env, [*br_split_flags(view.get("repo_flags")), "snapshots", "--json",
-                                               "--tag", f"plan:{view['plan_id']}"], sudo=True)
+                rc, out = restic_env_run(env, ["snapshots", "--json",
+                                               "--tag", f"plan:{view['plan_id']}"], sudo=True,
+                                         flags=br_split_flags(view.get("repo_flags")))
                 if rc == 0:
                     try:
                         snaps = [x for x in (json.loads(out[out.index("["):]) if "[" in out else [])

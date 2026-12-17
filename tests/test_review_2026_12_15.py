@@ -1455,6 +1455,7 @@ def test_microscope_last_high_gaps(tmp_path, monkeypatch):
     for t in (t1, t2):
         assert subprocess.run(["bash", "-n"], input=t, capture_output=True, text=True).stderr == ""
     st = {"pbs_jobs": [a], "restic_jobs": [{"name": "chk", "repo": "/r", "source": "/s", "check": {"enabled": True, "schedule": "weekly"}}]}
+    BM.pbs_ok_file(a).unlink(missing_ok=True)      # (another test's job "one", run by the same worker, leaves one)
     late = BM.sync_overdue(st)
     assert any("one (Proxmox backup)" in x for x in late) and any("chk (its repository check): never finished" in x for x in late), late
     BM.pbs_ok_file(a).parent.mkdir(parents=True, exist_ok=True)

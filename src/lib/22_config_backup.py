@@ -466,7 +466,7 @@ KX, KC, KARG = sys.argv[1], sys.argv[2], sys.argv[3:]
 sys.argv = [sys.argv[0], KX, "none"]
 import hashlib, io, os
 exec(compile(open(os.path.join(os.path.dirname(os.path.abspath(KX)), "h.py")).read(), "h.py", "exec"))
-import calendar, fnmatch, subprocess, tempfile, threading, time
+import calendar, contextlib, fnmatch, subprocess, tempfile, threading, time
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True)     # (a file name may hold any bytes)
 W = os.path.dirname(os.path.abspath(KX))
 OLD = man.get("home") or HOME
@@ -569,7 +569,8 @@ class noted:      # with noted(…): the tool runs, and brings these names (None
         os.close(s.fd)
         if typ is None:
             drop_note(s.f)
-            for n in notes():      # (an earlier note is done when nothing it left half is still like that)
+            for n in notes():      # (an earlier note is done when nothing it left half is still like that - where that can be seen: not on a drive that's away)
+                if not (under(n["dir"], s.n["dir"]) or under(s.n["dir"], n["dir"])) or away(n["dir"]): continue
                 n["ok"] = sorted({*n["ok"], *s.done})
                 if not any(k != "n" for k in halves([n]).values()) and not os.path.exists("/proc/" + n["file"].split("-")[-1]): drop_note(n["file"])
                 else: write_note(n["file"], n)
@@ -841,7 +842,7 @@ def in_copy(R, frm, to):     # its newest snapshots there that hold files of thi
             up = os.path.dirname(base)
             return sid, when, [(os.path.basename(base), False)], next((m for p, d, m in R.last[1] if p == up and d), 0), when != L[0][1], True
         inside = [(p[len(base) + 1:], d) for p, d, _ in R.last[1] if p.startswith(base + "/")]
-        inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT]
+        inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT and not under(os.path.join(to, p), NOTES)]     # (notes of a restore that was going on)
         if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1], False
     return None
 def check_backup(kind, j, only):
@@ -983,12 +984,17 @@ def check_sync(j, only):
         for r in res:
             if r["state"] == "unseen": r["state"] = "blind"
     # (a file that a backup's restore left half is newer than the good one on the other side: this sync would put it over that)
-    H = [p for p, k in halves().items() if k != "n"]
+    own = {os.path.join(os.path.realpath(src), x) for r in res for x in r.get("again", [])}      # (its own: it brings them again)
+    H = [p for p, k in halves().items() if k != "n" and p not in own]
     for p in [src] + ([real(d) for d in sync_dests(j)] if j.get("mode") == "bisync" else []) if H else []:
         b = os.path.realpath(p)
         L = sorted(x[len(b.rstrip("/")) + 1:] for x in H if under(x, b)) if local(p) else []
         if L: res.append({"to": p, "state": "half", "n": len(L), "eg": L[:3]})
     return res
+def begun(j, src):      # what this sync's own "bring them back" left half (an rclone before 1.63 writes right under the file's name)
+    if not local(src): return []
+    N = [n for n in notes() if n["key"] == f"sync:{j['id']}"]; b = os.path.realpath(src)
+    return sorted(p[len(b.rstrip("/")) + 1:] for p, k in halves(N).items() if k != "n" and under(p, b)) if N else []
 def check_pair(j, src, n):
     raw = sync_dests(j)[n - 1]; dst = real(raw); root = j.get("trigger") == "cron-root"
     if local(dst) and away(dst): raise No(f"{away(dst)} isn't connected (the drive or share it's on)")
@@ -998,16 +1004,19 @@ def check_pair(j, src, n):
     look = src
     if local(src) and j.get("tool") == "rsync" and not there(src, root): look = tempfile.mkdtemp(dir=W)    # (rsync needs a folder, also to only look)
     miss, _, _ = reverse(j, look, dst, True, "")
+    again = begun(j, src)
+    if again:
+        have = set(reverse(j, tempfile.mkdtemp(dir=W), dst, True, "")[0]); again = [x for x in again if x in have]; miss += again
     newer, how = [], "time"
     if not empty and j.get("mode") != "bisync":
         how = "time" if keeps_times(j, src) and keeps_times(j, dst) else "size"
         a, b, _ = reverse(j, look, dst, True, how)
         newer = [x for x in b or a if x not in set(miss)]
-    r = {"to": src, "frm": dst, "at": n, "n": len(miss), "eg": (miss + newer)[:3], "newer": len(newer), "how": how, "two": j.get("mode") == "bisync", "copy": j.get("mode") == "copy"}
+    r = {"to": src, "frm": dst, "at": n, "n": len(miss), "eg": (miss + newer)[:3], "newer": len(newer), "how": how, "two": j.get("mode") == "bisync", "copy": j.get("mode") == "copy", "cut": len(again), "again": again}
     if empty: r["state"] = "empty" if miss else "nocopy"; r["why"] = f"{dst} has no files either"
     # (two-way: what's only on the other side comes over in its own first run, which never deletes)
     elif not (miss or newer): r["state"] = "ok"
-    elif r["two"]: r["state"] = "part" if knows(j, raw) else "ok"
+    elif r["two"]: r["state"] = "part" if again or knows(j, raw) else "ok"
     else: r["state"] = "unsure" if newer and how == "size" else "part"
     return r
 
@@ -1127,13 +1136,17 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
                 here = local(r["to"]); new = here and folder(r["to"], root)
                 # (looked at first: only what's missing or newer is asked for, and what was there keeps its owner and permissions —
                 # a copy on a USB stick or a share knows neither)
+                cut = begun(j, r["to"]) if r.get("again") else []; cut = [x for x in r["again"] if x in cut] if cut else []      # (kept aside: then it's missing)
+                if cut: py("import os,shutil,sys\na,k=map(os.fsencode,sys.argv[1:])\nfor p in sys.stdin.buffer.read().split(b'\\0'):\n    q=os.path.join(a,k,p); os.makedirs(os.path.dirname(q),exist_ok=True); shutil.move(os.path.join(a,p),q)",
+                           r["to"], KEPT, root=root, data=b"\0".join(os.fsencode(x) for x in cut))
                 newer = reverse(j, r["to"], r["frm"], True, r["how"])[0 if j.get("tool") != "rsync" else 1] if r.get("newer") else []
                 miss, _, dirs = reverse(j, r["to"], r["frm"], True, "")
-                names = b"\0".join(os.fsencode(x) for x in [*miss, *dirs, *newer, *(f"{KEPT}/{x}" for x in newer)])
+                names = b"\0".join(os.fsencode(x) for x in [*miss, *dirs, *newer, *(f"{KEPT}/{x}" for x in newer + cut)])
                 was_so = py(STAT, r["to"], root=root, data=names) if here else b""
                 try:
-                    if newer: reverse(j, r["to"], r["frm"], False, r["how"], newer)
-                    reverse(j, r["to"], r["frm"], False, "", None if new else miss + dirs)
+                    with noted(KARG[0], r["to"], miss + newer, root, True) if here and j.get("tool") != "rsync" else contextlib.nullcontext():
+                        if newer: reverse(j, r["to"], r["frm"], False, r["how"], newer)
+                        reverse(j, r["to"], r["frm"], False, "", None if new else miss + dirs)
                 finally:
                     if here: py(OWN, r["to"], root=root, data=was_so.strip() + b"\n" + names)
                 continue

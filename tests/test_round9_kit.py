@@ -113,6 +113,67 @@ kill -9 0
     assert sorted(p.name for p in docs.iterdir()) == ["link", "mine.txt", "sub", "video.bin"]
 
 
+@pytest.mark.parametrize("mode,trigger", [("oneway", "cron-user"), ("bisync", "cron-user"), ("oneway", "cron-root")])
+def test_a_syncs_own_half_file_is_brought_again(tmp_path, mode, trigger):
+    """rclone before 1.63 (Ubuntu 24.04, Debian 12) writes right under the file's name. Cut off, the half file was the newer one: "whole", and the mirror
+    would have put it over the good copy."""
+    _needs("rclone")
+    src, cp = tmp_path / "home/My Docs", tmp_path / "copy"
+    src.mkdir(parents=True)
+    (cp / "sub").mkdir(parents=True)
+    good = os.urandom(400000)
+    for p in (cp / "sub/v.bin", cp / "new.bin", cp / "a"):
+        p.write_bytes(good if p.suffix else b"a")
+        os.utime(p, (1.7e9, 1.7e9))
+    shutil.copy2(cp / "a", src / "a")
+    (src / "new.bin").write_text("an older one")
+    os.utime(src / "new.bin", (1.6e9, 1.6e9))
+    D = _helper(tmp_path, {"syncs": [{"id": "m", "source": str(src), "dest": str(cp), "tool": "rclone", "mode": mode, "trigger": trigger}]})
+    if mode == "bisync":
+        f = tmp_path / f"home/.config/backupmanager/bisync-initialized/bisync_{hashlib.md5(f'{src}|{cp}'.encode()).hexdigest()}.init"
+        f.parent.mkdir(parents=True)
+        f.write_text("")
+    assert D("check", "sync:m")[0] == "part"
+    real, stub = shutil.which("rclone"), tmp_path / "sbin/rclone"
+    stub.write_text(f"""#!/bin/bash
+case " $* " in *--dry-run*) exec {real} "$@" ;; *" copy "*) ;; *) exec {real} "$@" ;; esac
+mkdir -p "{src}/sub"; head -c 100000 "{cp}/sub/v.bin" > "{src}/sub/v.bin"
+kill -9 0
+""")
+    stub.chmod(0o755)
+    with pytest.raises(AssertionError):
+        D("bring", "sync:m", pre=["setsid", "-w"])
+    stub.unlink()
+    assert (src / "sub/v.bin").stat().st_size == 100000
+    out = D("check", "sync:m")
+    assert out[0] == "part" and "only brought back in part" in "\n".join(out), out
+    D("bring", "sync:m")
+    assert (src / "sub/v.bin").read_bytes() == good and D("check", "sync:m")[0] == "ok"
+    assert (src / "new.bin").read_bytes() == (good if mode == "oneway" else b"an older one")
+    assert (src / ".backupmanager-kept/replaced-S/sub/v.bin").stat().st_size == 100000 and not list((tmp_path / "home/.config/backupmanager/restoring").iterdir())
+
+
+def test_notes_inside_a_backup_of_the_home_folder_are_not_missing(tmp_path):
+    """Backed up while a restore was going on: its note was "missing" here, came back, went again - and the job stayed paused for ever."""
+    _needs("tar")
+    home = tmp_path / "home"
+    notes = home / ".config/backupmanager/restoring"
+    (notes / "app").mkdir(parents=True)
+    (home / "x").write_text("x")
+    (home / ".config/backupmanager/state.json").write_text("{}")
+    (notes / "app/1.json").write_text("{}")
+    now = time.time()
+    (notes / "1-999999999.json").write_text(json.dumps({"key": "tar:j", "dir": str(home), "names": ["x"], "root": False, "stamps": False, "ok": []}))
+    (notes / "1-999999999.beat").write_text(f"{now - 500} {now - 400}\n")
+    job = {**_backup(tmp_path, "tar", tmp_path / "repo", home), "sources": [str(home)]}
+    shutil.rmtree(notes)
+    (home / "x").unlink()
+    D = _helper(tmp_path, {"backup_jobs": [job]})
+    assert D("check", "tar:j")[0] == "part"
+    D("bring", "tar:j")
+    assert (home / "x").read_text() == "x" and D("check", "tar:j") == ["ok", f"whole: {home}"]
+
+
 def test_kopia_never_replaces_a_link_of_yours(tmp_path):
     """The app's "only restore missing files" put a link that points somewhere else now back to where it was."""
     _needs("kopia")
@@ -357,6 +418,116 @@ async def test_never_replace_asks_after_a_restore_that_was_cut_off(tmp_path, mon
             assert (out / str(src)[1:] / "video.bin").stat().st_size == 100000
         await restore("never")                      # (it ended well: nothing to ask any more)
         assert len(runs) == 4 and not menus and not list((tmp_path / "notes").glob("*.json"))
+
+
+def test_you_looked_is_not_asked_again(tmp_path, monkeypatch):
+    """A restore that can't end well (one file it may not write) asked at every later restore into that place, whatever you answered."""
+    monkeypatch.setattr(BM, "RESTORE_NOTES_DIR", tmp_path / "notes")
+    monkeypatch.setattr(BM, "TASKS_DIR", tmp_path / "tasks")
+    out = tmp_path / "out"
+    (out / "a").mkdir(parents=True)
+    BM.restore_note(["x"], [str(out / "a")], True)
+    BM.restore_note(["runs"], [str(out / "a")], True)
+    t = tmp_path / "tasks/1"
+    t.mkdir(parents=True)
+    (t / "meta.json").write_text(json.dumps({"slug": f"{BM.RESTORE_SLUG}-{BM.restore_note_id(['runs'])}", "start": time.time()}))
+    BM.restore_looked([str(out)])
+    assert [f.stem for f in (tmp_path / "notes").iterdir()] == [BM.restore_note_id(["runs"])]      # (that one may still leave a half file)
+
+
+def test_an_old_task_that_ended_well_takes_its_note_along(tmp_path, monkeypatch):
+    """Opened again after weeks: the task was cleared away first, and its restore counted as unfinished for ever."""
+    monkeypatch.setattr(BM, "RESTORE_NOTES_DIR", tmp_path / "notes")
+    monkeypatch.setattr(BM, "TASKS_DIR", tmp_path / "tasks")
+    (tmp_path / "a").mkdir()
+    BM.restore_note(["z"], [str(tmp_path / "a")], False)
+    note = next((tmp_path / "notes").iterdir())
+    note.write_text(json.dumps({**json.loads(note.read_text()), "when": time.time() - 40 * 86400}))
+    t = tmp_path / "tasks/1"
+    t.mkdir(parents=True)
+    (t / "meta.json").write_text(json.dumps({"slug": f"{BM.RESTORE_SLUG}-{note.stem}"}))
+    (t / "rc").write_text("0\n")
+    for p in (t / "rc", t):
+        os.utime(p, (time.time() - 39 * 86400,) * 2)
+    BM.tasks_cleanup()
+    assert not t.exists() and not BM.restore_unfinished([str(tmp_path / "a")])
+
+
+async def test_replace_if_they_differ_reads_the_files_after_a_cut_off_restore(tmp_path, monkeypatch):
+    """restic gives a file its full size first, and its date even when reading it went wrong: by size and date alone it counted as the same."""
+    monkeypatch.setattr(BM, "RESTORE_NOTES_DIR", tmp_path / "notes")
+    monkeypatch.setattr(BM, "restic_version", lambda *a: (0, 18, 0))
+    ctx = {"kind": "restic", "repo": str(tmp_path / "repo"), "name": "j", "label": "j", "env": {}, "sudo": False, "maps": [], "flags": [], "filter": [],
+           "pass_file": str(tmp_path / "pw")}
+    app = BM.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        forms, runs = [], []
+        monkeypatch.setattr(app, "push_screen", lambda m, cb=None, *a, **k: forms.append(cb))
+
+        async def fake(title, cmd, *a, **k):
+            runs.append(" ".join(cmd))
+            return (1, "cut off") if len(runs) == 1 else (0, "")
+        monkeypatch.setattr(app, "_run_backup_with_progress", fake)
+        (tmp_path / "out/d").mkdir(parents=True)
+        for n in (1, 2, 3):
+            app._snapshot_restore(ctx, {"id": "s1", "short_id": "s1", "time": "2026-12-01T01:00:00", "paths": ["/d"]}, None, True)
+            forms.pop()({"where": "folder", "target": str(tmp_path / "out"), "overwrite": "if-changed", "override": False})
+            for _ in range(100):
+                await pilot.pause(0.05)
+                if len(runs) == n:
+                    break
+            await pilot.pause(0.1)
+        assert ["--overwrite always" in r for r in runs] == [False, True, False], runs
+
+
+def test_a_note_stays_while_its_drive_is_away(tmp_path, monkeypatch):
+    """The drive unplugged in the middle of a restore: the files "weren't there", so the note went, and nothing was asked once it was back."""
+    monkeypatch.setattr(BM, "RESTORE_NOTES_DIR", tmp_path / "notes")
+    monkeypatch.setattr(BM, "TASKS_DIR", tmp_path / "tasks")
+    usb, on, real = tmp_path / "usb", [True], os.path.ismount
+    monkeypatch.setattr(BM.os.path, "ismount", lambda p: on[0] if str(p) == str(usb) else real(p))
+    (usb / "out").mkdir(parents=True)
+    BM.restore_note(["x"], [str(usb / "out/d")], True)
+    on[0] = False
+    shutil.rmtree(usb)
+    assert BM.restore_unfinished([str(usb / "out")])
+    on[0] = True
+    (usb / "out/d").mkdir(parents=True)
+    assert BM.restore_unfinished([str(usb / "out")])
+    shutil.rmtree(usb / "out/d")
+    assert not BM.restore_unfinished([str(usb / "out")])
+    note = next((tmp_path / "notes").iterdir())      # (kept a while: a restore that has only just started made nothing yet)
+    note.write_text(json.dumps({**json.loads(note.read_text()), "when": time.time() - 3600}))
+    assert not BM.restore_unfinished([str(usb / "out")]) and not note.exists()
+
+
+def test_the_scripts_note_stays_while_its_drive_is_away(tmp_path):
+    """Another job's folder brought back meanwhile: nothing of the first one could be seen, so its note went and its half file counted as whole."""
+    _needs("tar")
+    jobs = []
+    for n in "ab":
+        d = tmp_path / f"{n}/home/D{n}"
+        d.mkdir(parents=True)
+        (d / "f").write_text("whole")
+        (tmp_path / n / "home").joinpath("x").write_text("")
+        j = _backup(tmp_path / n, "tar", tmp_path / n / "repo", d)
+        os.rename(tmp_path / n / "repo/j-2026-12-01_01-00-00.tar.gz", tmp_path / n / f"repo/{n}-2026-12-01_01-00-00.tar.gz")
+        jobs.append({**j, "name": n, "sources": [str(d)]})
+    D = _helper(tmp_path, {"backup_jobs": jobs})
+    a, b = (Path(j["sources"][0]) for j in jobs)
+    now, notes = time.time(), tmp_path / "home/.config/backupmanager/restoring"
+    notes.mkdir(parents=True)
+    (notes / "1-999999999.json").write_text(json.dumps({"key": "tar:a", "dir": str(a), "names": ["f"], "root": False, "stamps": False, "ok": []}))
+    (notes / "1-999999999.beat").write_text(f"{now - 500} {now + 500}\n")
+    (a / "f").write_text("wh")
+    os.rename(a, tmp_path / "unplugged")
+    (b / "f").unlink()
+    assert D("check", "tar:b")[0] == "empty"
+    D("bring", "tar:b")
+    assert (b / "f").read_text() == "whole"
+    os.rename(tmp_path / "unplugged", a)
+    assert D("check", "tar:a")[0] == "part"
 
 
 def test_notes_of_a_restore_stay_out_of_the_config_backup(tmp_path, monkeypatch):

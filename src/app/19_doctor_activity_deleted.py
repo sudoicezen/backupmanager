@@ -996,7 +996,7 @@
                 self.state.pop("trash_days", None)
                 save_state(self.state)
                 self._trash_settings_sync()
-                gone = trash_purge(keep)
+                gone = trash_purge(keep, asked=True)
                 ok, msg = trash_install_timer(keep)
                 self._trash_refresh()
                 self._result("⚙ Deleted-job copies", ok, msg + (f"\nCleared {gone} copy/copies that are now past "

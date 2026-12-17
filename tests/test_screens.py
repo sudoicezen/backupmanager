@@ -9800,7 +9800,11 @@ def test_root_one_way_sync_from_a_snapshot_script():
     on = BM.render_sync_script({"syncs": [job]}, {**job, "snap_view": True})
     assert subprocess.run(["bash", "-n"], input=on, text=True).returncode == 0   # (from a file / stdin, as it runs)
     # (the count, the look at an emptied source, what a power cut damaged, and the ONE place every real run goes through: bm_rclone_tries)
-    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rclone") == 4 and on.count("$VIEWRUN rsync") == 5
+    assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rsync") == 5
+    # (every rclone that copies, mirrors or moves for a one-way run goes through it - whatever their number)
+    import re
+    runs = re.findall(r'(\$VIEWRUN )?rclone (?:"\$MODE"|sync "\$SOURCE"|copy "\$SOURCE"|move "\$K")', on)
+    assert len(runs) >= 3 and all(runs), runs
     # (review of .217: the emptied-source check reads the same snapshot as the copy — an app started again right after
     # the snapshot could write one file live and slip past it)
     assert on.count("$VIEWRUN find") == 0 and '$(@@VR@@' not in on

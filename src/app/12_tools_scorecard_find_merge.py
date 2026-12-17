@@ -784,8 +784,10 @@
              "options": [("Make strong ones for me (shown once — save them)", "gen"), ("I'll type my own", "mine")]},
             {"kind": "input", "id": "pw1", "label": "Password (if typing your own — 12+ characters):", "value": "",
              "password": True},
+            {"kind": "input", "id": "pw1b", "label": "The same password again:", "value": "", "password": True},
             {"kind": "input", "id": "pw2", "label": "Second password / salt (optional, adds strength):", "value": "",
              "password": True},
+            {"kind": "input", "id": "pw2b", "label": "The second password again:", "value": "", "password": True},
             {"kind": "note", "value": "[bold red]Lose these passwords and the encrypted files can't be read by anyone "
                                       "— not by you either.[/bold red] Keep them in a password manager or on paper."},
         ]
@@ -801,6 +803,10 @@
                 return "Give the folder a name (e.g. encrypted)."
             if v["pw"] == "mine" and len(v["pw1"]) < 12:
                 return "Use at least 12 characters (or let it make one)."
+            if v["pw"] == "mine" and v["pw1"] != v["pw1b"]:
+                return "The two passwords aren't the same. Type them again."
+            if v["pw"] == "mine" and v["pw2"] != v["pw2b"]:
+                return "The second password (salt) isn't the same in both boxes. Type it again, or leave both empty."
             return None
 
         def go(v: dict | None) -> None:

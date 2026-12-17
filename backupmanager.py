@@ -17207,6 +17207,21 @@ def typed_password_problem(pw: str, exists: bool = False) -> str | None:
     return "The password can't start or end with a space: it would be left out, and what you typed wouldn't open the backup later."
 
 
+PASSWORD_AGAIN_LABEL = "The same password again (if you typed a new one):"
+
+
+def password_again_problem(pw: str, again: str, exists: bool = False) -> str | None:
+    """A new password is typed twice: you can't see what you type, and a typing mistake becomes the backup's real password -
+    found out on the day it's needed. An existing repository (exists) says so itself when the password is wrong."""
+    if exists or pw == again:
+        return None
+    if not pw:
+        return "You only filled in the second password box. Type the password in both, or leave both empty to have one made for you."
+    if not again:
+        return "Type the new password a second time, in the box under it. (For a repository that already exists, tick 'Existing repository'.)"
+    return "The two passwords aren't the same. Type them again."
+
+
 def password_file_problem(path: str) -> str | None:
     """Can this be a job's password file? (Only root may open it, or it's a folder: the app ended, or every run failed.)"""
     p = Path(os.path.expanduser((path or "").strip()))
@@ -29825,6 +29840,8 @@ class ResticJobModal(EscModal):   # → dict | None
             yield Label("Repository Password (needed for an existing repository; blank = keep current, "
                         "or generate one for a brand-new repository):")
             yield Input(value="", password=True, placeholder="Leave blank unless setting a specific passphrase", id="r-rawpass")
+            yield Label(PASSWORD_AGAIN_LABEL)
+            yield Input(value="", password=True, placeholder="Not needed for an existing repository", id="r-rawpass2")
 
             yield Checkbox(
                 "Existing repository — import it",
@@ -29960,7 +29977,8 @@ class ResticJobModal(EscModal):   # → dict | None
         custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
         raw_pass = self.query_one("#r-rawpass", Input).value
         why = password_file_problem(custom_pass_file) or \
-            typed_password_problem(raw_pass, self.query_one("#r-import", Checkbox).value or bool(self.existing))
+            typed_password_problem(raw_pass, self.query_one("#r-import", Checkbox).value or bool(self.existing)) or \
+            password_again_problem(raw_pass, self.query_one("#r-rawpass2", Input).value, self.query_one("#r-import", Checkbox).value)
         if why:
             self.app.notify(why, severity="error", timeout=12)
             return
@@ -56905,6 +56923,8 @@ class BackupManagerApp(App):
             fields += [
                 {"kind": "input", "id": "rawpass", "label": "Its password (required for an existing repository; "
                  "blank = generate one for a new repository):", "value": "", "password": True},
+                {"kind": "input", "id": "rawpass2", "label": PASSWORD_AGAIN_LABEL, "value": "", "password": True,
+                 "placeholder": "Not needed for an existing repository"},
                 {"kind": "input", "id": "passfile", "label": "…or an existing password file (optional):",
                  "value": pre.get("password_file", ""),
                  "placeholder": "blank = stored in ~/.config/backupmanager/restic-secrets/"},
@@ -56937,7 +56957,11 @@ class BackupManagerApp(App):
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")
             if has_pass and not (kind == "borg" and v.get("import")):      # (an existing Borg one may really end with a space: its file keeps it)
-                return typed_password_problem(v.get("rawpass") or "", bool(v.get("import")))
+                why = typed_password_problem(v.get("rawpass") or "", bool(v.get("import")))
+                if why:
+                    return why
+            if has_pass:
+                return password_again_problem(v.get("rawpass") or "", v.get("rawpass2") or "", bool(v.get("import")))
             return None
 
         def handle(v: dict | None) -> None:
@@ -61543,8 +61567,10 @@ class BackupManagerApp(App):
              "options": [("Make strong ones for me (shown once — save them)", "gen"), ("I'll type my own", "mine")]},
             {"kind": "input", "id": "pw1", "label": "Password (if typing your own — 12+ characters):", "value": "",
              "password": True},
+            {"kind": "input", "id": "pw1b", "label": "The same password again:", "value": "", "password": True},
             {"kind": "input", "id": "pw2", "label": "Second password / salt (optional, adds strength):", "value": "",
              "password": True},
+            {"kind": "input", "id": "pw2b", "label": "The second password again:", "value": "", "password": True},
             {"kind": "note", "value": "[bold red]Lose these passwords and the encrypted files can't be read by anyone "
                                       "— not by you either.[/bold red] Keep them in a password manager or on paper."},
         ]
@@ -61560,6 +61586,10 @@ class BackupManagerApp(App):
                 return "Give the folder a name (e.g. encrypted)."
             if v["pw"] == "mine" and len(v["pw1"]) < 12:
                 return "Use at least 12 characters (or let it make one)."
+            if v["pw"] == "mine" and v["pw1"] != v["pw1b"]:
+                return "The two passwords aren't the same. Type them again."
+            if v["pw"] == "mine" and v["pw2"] != v["pw2b"]:
+                return "The second password (salt) isn't the same in both boxes. Type it again, or leave both empty."
             return None
 
         def go(v: dict | None) -> None:
@@ -70717,6 +70747,8 @@ class BackupManagerApp(App):
              "label": "Repository Password (needed for an existing repository; blank = keep current, "
                       "or generate one for a brand-new repository):",
              "value": "", "password": True, "placeholder": "Leave blank to keep existing / auto-generate"},
+            {"kind": "input", "id": "rawpass2", "label": PASSWORD_AGAIN_LABEL, "value": "", "password": True,
+             "placeholder": "Not needed for an existing repository"},
             {"kind": "note", "value": "[dim]Tick the next box for a repository that already exists: it is never "
                                       "re-initialised, and its existing password is required.[/dim]"},
             {"kind": "checkbox", "id": "import",
@@ -70775,6 +70807,8 @@ class BackupManagerApp(App):
             needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
             # (a new one's only: an existing Borg or tar backup may really have such a password, and its file keeps the space)
             why = typed_password_problem(v.get("rawpass") or "") if needs_pass and not editing and not v.get("import") else None
+            if needs_pass:
+                why = why or password_again_problem(v.get("rawpass") or "", v.get("rawpass2") or "", bool(v.get("import")))
             if why:
                 return why
             if needs_pass and v.get("import") and not v.get("rawpass"):

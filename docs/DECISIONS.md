@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A new password is typed twice (decided 2026-12-17)](#a-new-password-is-typed-twice-decided-2026-12-17)
 - [The second full review: what was decided while fixing it (decided 2026-12-17)](#the-second-full-review-what-was-decided-while-fixing-it-decided-2026-12-17)
 - [How fixes are made and when a review is done (decided 2026-12-16)](#how-fixes-are-made-and-when-a-review-is-done-decided-2026-12-16)
 - [The restore script looks at every folder before it turns a job on (decided 2026-12-16)](#the-restore-script-looks-at-every-folder-before-it-turns-a-job-on-decided-2026-12-16)
@@ -90,6 +91,17 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A new password is typed twice (decided 2026-12-17)
+
+Planned for the next release. The owner's wish: people make typing mistakes, and these boxes hide what is typed. A mistake
+in a new repository's password becomes its real password, and shows only when the backup is needed on another computer.
+
+- **Asked twice wherever a new password is chosen:** the restic window, the Borg / Kopia / tar form, another destination, and
+  an encrypted rclone folder (its second password too). The first-backup guide, a password change and config backups did so already.
+- **Asked once for a repository that already exists** ("Existing repository" ticked): a wrong password fails there at once.
+- **Nothing is asked when the boxes stay empty:** the app makes a password, as before.
+- One shared check, `password_again_problem`, except where a window had its own. Existing jobs aren't touched.
 
 ## The second full review: what was decided while fixing it (decided 2026-12-17)
 

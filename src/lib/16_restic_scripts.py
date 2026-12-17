@@ -253,6 +253,21 @@ def typed_password_problem(pw: str, exists: bool = False) -> str | None:
     return "The password can't start or end with a space: it would be left out, and what you typed wouldn't open the backup later."
 
 
+PASSWORD_AGAIN_LABEL = "The same password again (if you typed a new one):"
+
+
+def password_again_problem(pw: str, again: str, exists: bool = False) -> str | None:
+    """A new password is typed twice: you can't see what you type, and a typing mistake becomes the backup's real password -
+    found out on the day it's needed. An existing repository (exists) says so itself when the password is wrong."""
+    if exists or pw == again:
+        return None
+    if not pw:
+        return "You only filled in the second password box. Type the password in both, or leave both empty to have one made for you."
+    if not again:
+        return "Type the new password a second time, in the box under it. (For a repository that already exists, tick 'Existing repository'.)"
+    return "The two passwords aren't the same. Type them again."
+
+
 def password_file_problem(path: str) -> str | None:
     """Can this be a job's password file? (Only root may open it, or it's a folder: the app ended, or every run failed.)"""
     p = Path(os.path.expanduser((path or "").strip()))

@@ -974,6 +974,11 @@
                     if need_root and not self._prime_sudo():
                         self._result("♻ Restore", False, "This needs sudo (it puts back root-owned files).")
                         return
+                    # (an rclone setting root may not use yet: asked here, the deleted job is in no list the Doctor goes through)
+                    self._root_rclone_first([("backrest" if m["kind"] == "br" else m["kind"], m["entry"])] if need_root else [], places, lambda: self._result(
+                        "♻ Restore", False, "Not restored: root may not use that rclone setting. The deleted copy stays here."))
+
+                def places() -> None:
                     if m["kind"] == "br":   # (root has no record of its folders any more: you look first, as on saving)
                         seen = copy.deepcopy(m["entry"])
                         seen.pop("_places_ok", None)

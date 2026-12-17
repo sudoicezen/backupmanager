@@ -348,12 +348,17 @@
             self.set_status(f"⏳ Saving sync job {job['id']}…")
             self._sync_save_worker(job, old, create_marker, note)
 
-        if cmds:
-            self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], commit,
-                                    lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its "
-                                                         "pre-sync steps, or let it run as you instead of as root."))
-            return
-        commit()
+        def commands() -> None:
+            if cmds:
+                self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], commit,
+                                        lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its "
+                                                             "pre-sync steps, or let it run as you instead of as root."))
+            else:
+                commit()
+        # (an rclone setting root hasn't been allowed yet comes first)
+        self._root_rclone_first([("sync", probe)], commands, lambda: self._result(
+            "🔐 Root's rclone settings", True, "Nothing was saved. Take that setting out of the remote (rclone config), or let the sync run as you "
+            "instead of as root."))
 
     @work(thread=True, group="sync-save")
     def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:

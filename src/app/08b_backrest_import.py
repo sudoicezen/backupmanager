@@ -257,7 +257,12 @@
                 results = [(c, br_probe(c, c["password"])) for c in chosen]
                 self.call_from_thread(self._br_confirm, results, opts, container)
 
-            self.run_worker(probe, thread=True, group="backrest")
+            def start() -> None:
+                self.run_worker(probe, thread=True, group="backrest")
+            # (yours too when they're to use it. Declined: those plans are listed with why, or keep Backrest's)
+            mine = [{**c, "rclone_conf": str(rclone_config_path())} for c in chosen
+                    if opts["userconf"] and str(c["uri"]).startswith("rclone:") and not _uses_own_rclone_conf(c)]
+            self._root_rclone_first([("backrest", c) for c in chosen + mine], start, start)
 
         self.push_screen(FormModal("📋 Backrest plans to migrate", fields, "Check Repositories ›", "primary", validate),
                          go)

@@ -112,6 +112,9 @@
             lim["auto_unlock"] = bool(v.get("auto_unlock"))
 
             def put_in() -> tuple[bool, str]:
+                if root_rclone_new([("backrest", new)]):
+                    self._root_rclone_first([("backrest", new)], put_in)
+                    return False, "waiting for your answer about what root may use"
                 cmds = root_commands_new("backrest", new)
                 if cmds:
                     self._root_commands_ask([("backrest", new, cmds)], put_in)

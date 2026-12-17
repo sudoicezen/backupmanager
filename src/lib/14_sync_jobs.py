@@ -2262,17 +2262,121 @@ def root_read_foreign_folders(job: dict) -> list[str]:
     return out
 
 
-# (programs rclone runs on THIS computer — never the server-side ones sftp's own setup saves: md5sum_command,
-# sha1sum_command… and server_command run on the server)
-ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|metadata_mapper|(?!((md5|sha1|sha256|crc32|blake3|xxh3|xxh128)sum|server)"
-                                    r"_command$).*_command)$", re.I)
-# (a line of it: opening, key, closing — rclone reads "key: value", quoted keys and dotted ones (global.x, override.x) too)
-RCLONE_CONF_LINE = re.compile(r"^(\s*[\"'`]*)([A-Za-z0-9_.\-]+)([\"'`]*\s*[=:]\s*)(.+?)\s*$")
+# What root may use from an rclone config (and from RCLONE_CONFIG_* in a plan's environment) is an allow-list (the owner, 2026-12-16): the settings
+# of rclone's own backends that only say where, who and how ("rclone config providers" of 1.76, and what older versions saved). Anything else is shown
+# and asked about once ("Allow this one too"); what makes rclone RUN a program here is never root's. Not in it on purpose: cache's folders, unix_socket
+# and kerberos_ccache (places on this computer root would write to or follow). The ..._command ones in it run on the server.
+RCLONE_SAFE_KEYS = frozenset("""
+2fa access access_grant access_key_id access_scopes access_tier access_token account account_id acknowledge_abuse acl action_policy
+adjust_media_files_extensions allow_import_name_change allow_insecure_tls_ciphers alternate_export anonymous api_key api_password api_secret api_url
+api_version app_folder app_id app_key app_secret app_token app_version apple_id application_credential_id application_credential_name
+application_credential_secret archive_tier_delete ask_password attempt_resume_upload auth auth_owner_only auth_redirect auth_token auth_url auth_version
+authorization authorization_expiry auto_size av_override base_folder_uuid batch_commit_timeout batch_mode batch_size batch_timeout bearer_token
+blake3sum_command box_config_file box_sub_type bucket_acl bucket_object_lock_enabled bucket_policy_only bypass_governance_retention cache_time
+case_insensitive case_sensitive cdn check_hash checkpoint chunk_clean_interval chunk_no_memory chunk_size chunk_total_size ciphers client_access_token
+client_certificate_password client_certificate_path client_credentials client_id client_refresh_token client_salted_key_pass client_secret
+client_send_certificate_chain client_uid close_timeout cloud_name cloud_region commit_retries compartment concurrency config_credentials config_file
+config_profile configversion connection_retries connection_string connections cookies copy_concurrency copy_cutoff copy_is_hardlink copy_links
+copy_shortcut_content copy_timeout copy_total_concurrency crc32sum_command create_library create_policy data_transfer_protection db_purge db_wait_time debug
+decompress delete_snapshots deleted_id delta description device device_id directory_bucket directory_markers directory_name_encryption disable_checksum
+disable_concurrent_reads disable_concurrent_writes disable_epsv disable_fetching_member_count disable_hashcheck disable_http2 disable_instance_discovery
+disable_mlsd disable_site_permission disable_tls13 disable_utf8 discard doi doi_resolver_api_url domain download_auth_duration download_url drive_id
+drive_type effective_upload_time email enable_caching encoding endpoint endpoint_type env_auth eventually_consistent_delay explicit_tls export_formats
+expose_onenote_files fail_hard fast_list_bug_fix fatal_if_no_space fetch_until_empty_page file_password filename_encoding filename_encryption folder_password
+force_list_hidden force_path_style formats front_endpoint hard_delete hash_memory_limit hash_type hashes headers hide_special_share hns host
+host_key_algorithms host_keys hostname http_proxy ibm_api_key ibm_iam_endpoint ibm_resource_instance_id idle_timeout impersonate impersonate_admin
+import_formats include_archived info_age item_derive item_metadata keep_revision_forever key key_exchange key_file key_file_pass key_pem key_use_agent
+known_hosts_file leave_parts_on_error level library library_key lifecycle link_password link_scope link_type links list_chunk list_folder_burst
+list_folder_limit list_folder_window list_page_size list_parallelism list_url_encode list_version list_versions_oldest_first location location_constraint macs
+mailbox_password master_key master_keys max_age max_stream_size max_upload_parts maximal_summary_chunk_size md5_memory_limit md5sum_command media_extensions
+memory_pool_flush_time memory_pool_use_mmap meta_format metadata_enforce_expansive_access metadata_labels metadata_owner metadata_permissions
+metadata_restore_special_bits might_gzip min_free_space minimal_chunk_size mnemonic mode mountid mountpoint msi_client_id msi_mi_res_id msi_object_id
+multithread_upload name_format namenode namespace nextcloud_chunk_size no_check_bucket no_check_certificate no_check_container no_check_updated
+no_check_upload no_chunk no_clone no_data_encryption no_escape no_head no_head_object no_head_size no_head_time no_large_objects no_media_link no_preallocate
+no_set_modtime no_slash no_sparse no_system_metadata no_versions nounc object_acl object_lock_legal_hold_status object_lock_mode object_lock_retain_until_date
+object_lock_set_after_upload object_lock_supported one_file_system only_signed original_file_size otp_secret_key owncloud_exclude_mounts
+owncloud_exclude_shares owned_by pacer_burst pacer_min_sleep partial_page_fetch_threshold pass pass_bad_blocks passphrase password password2 path_override
+permanent_token pin_host_key plex_insecure plex_password plex_token plex_url plex_username port private_access_key private_key profile project_number protocol
+provider proxy pubkey pubkey_file public_access public_key quirks ram_cache_limit read_only read_retries read_size refresh_token region remote remotes
+replace_existing_draft requester_pays resource_key resource_url role_arn role_external_id role_session_duration role_session_name root_folder_id
+root_folder_slug root_id root_namespace root_prefix rps sas_url satellite_address scope scope_access scope_role sdk_log_mode search_policy secret
+secret_access_key server_command server_side_across_configs server_side_encryption service service_account_credentials service_account_file
+service_principal_file service_principal_name session_id session_token set_env set_modtime setmtime sha1sum_command sha256sum_command share_name
+shared_credentials_file shared_files shared_folder shared_folders shared_with_me shell_type show_all_exports show_all_gdocs show_mapping shut_timeout
+sign_accept_encoding site size_as_quota skip_checksum_gphotos skip_dangling_shortcuts skip_exports skip_gdocs skip_hash_validation skip_links
+skip_project_folders skip_shared_folders skip_shortcuts skip_specials skip_unowned_folders socks_proxy speedup_enable speedup_file_patterns speedup_max_disk
+speedup_max_memory spn spoof_ua sse_customer_algorithm sse_customer_key sse_customer_key_base64 sse_customer_key_file sse_customer_key_md5
+sse_customer_key_sha256 sse_kms_key_id starred_only start_from start_year stop_on_download_limit stop_on_upload_limit storage_class storage_policy
+storage_tier storage_url strict_names sts_endpoint subsystem suffix team_drive templink_threshold tenant tenant_api_version tenant_domain tenant_id tenant_url
+test_mode time_type tls tls_cache_size tmp_wait_time token token_expiry token_url tokenurl tpslimit tpslimit_burst transactions trashed_only trust_token type
+unicode_normalization upload_concurrency upload_cutoff upload_prefix upload_preset upload_resume_limit upload_tags upload_wait upload_wait_per_gb upstreams
+url use_accelerate_endpoint use_accept_encoding_gzip use_already_exists use_arn_region use_arrow_list use_az use_copy_blob use_created_date
+use_data_integrity_protections use_dual_stack use_emulator use_fstat use_https use_insecure_cipher use_kerberos use_msi use_multipart_etag
+use_multipart_uploads use_presigned_request use_segments_container use_shared_date use_trash use_unsigned_payload use_x_id user user_agent user_id
+user_project username v2_auth v2_download_min_size vendor version version_at version_deleted versions wait_archive web_token workers workspace_id workstation
+writes writing_mdtm xxh128sum_command xxh3sum_command zero_size_links zone
+""".split())
+# (a "global." or "override." line in a remote is one of rclone's own options, for the whole run or for that remote: the ones about speed, the
+# network and comparing)
+RCLONE_SAFE_GLOBALS = frozenset("""
+allow_https_downgrade bind buffer_size bwlimit ca_cert check_first checkers checksum client_cert client_key client_pass contimeout default_time
+disable_http2 disable_http_keep_alives expect_continue_timeout fast_list header header_download header_upload http_proxy ignore_size ignore_times immutable
+inplace links list_cutoff low_level_retries max_backlog max_buffer_memory max_connections metadata modify_window multi_thread_chunk_size multi_thread_cutoff
+multi_thread_streams multi_thread_write_buffer_size no_check_certificate no_gzip_encoding no_traverse no_unicode_normalization no_update_dir_modtime
+no_update_modtime partial_suffix retries retries_sleep server_side_across_configs size_only streaming_upload_cutoff timeout tpslimit tpslimit_burst transfers
+use_cookies use_mmap use_server_modtime user_agent
+""".split())
+RCLONE_PROGRAM_KEYS = re.compile(r"^ssh$|(^|_)(command|cmd|program|exec|executable|script|hook|mapper|plugin)$")
+# (exactly as Go's TrimSpace does it, which reads the config for rclone)
+RCLONE_SPACES = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
 def rclone_conf_key(key: str) -> str:
     """The setting a config line is about: "global." and "override." only say where it counts."""
     return re.sub(r"^((global|override)\.)+", "", key.lower()).replace("-", "_")
+
+
+def rclone_conf_read(text: str) -> list[tuple[int, str, str, str, str]]:
+    """Every setting of an rclone config, exactly as rclone reads it (its parser, goconfig): (line number from 0, remote, key, value, the line up to
+    and with its = or :). The ONE reader for everything root gets: "key: value" counts, `…` and \"\"\"…\"\"\" around a key or value are taken off, plain
+    quotes around a value stay part of it. ValueError (the line's number, from 1) where rclone itself stops."""
+    out, remote = [], "DEFAULT"
+    for n, raw in enumerate(text.removeprefix("\ufeff").split("\n")):     # (only there: other "line ends" are just spaces to it)
+        ln = raw.strip(RCLONE_SPACES)
+        if not ln or ln[0] in "#;":
+            continue
+        if ln[0] == "[" and ln[-1] == "]":
+            remote = ln[1:-1].strip(RCLONE_SPACES)
+            continue
+        if not remote:      # (a setting below "[]")
+            raise ValueError(n + 1)
+        quote = '"""' if ln.startswith('"""') and len(ln) >= 6 else ln[0] if ln[0] in "\"`" else ""
+        end = ln.find(quote, len(quote)) if quote else 0
+        sep = re.compile("[=:]").search(ln, end) if end >= 0 else None
+        if not sep or sep.start() == 0:
+            raise ValueError(n + 1)
+        key = ln[len(quote):end] if quote else ln[:sep.start()].strip(RCLONE_SPACES)
+        val = ln[sep.end():].strip(RCLONE_SPACES)
+        quote = "`" if val[:1] == "`" and len(val) >= 2 else '"""' if val.startswith('"""') and len(val) >= 6 else ""
+        if quote:
+            end = val.rfind(quote, len(quote))
+            if end < 0:
+                raise ValueError(n + 1)
+            val = val[len(quote):end]
+        out.append((n, remote, key, val, ln[:sep.end()]))
+    return out
+
+
+def rclone_file_key(key: str) -> bool:
+    """Does this setting (rclone_conf_key) name a file rclone reads?"""
+    return key.endswith("_file") and key != "bwlimit_file" or key in ("client_certificate_path", "ca_cert", "client_cert", "client_key")
+
+
+def rclone_file_path(val: str) -> str:
+    """The file such a setting names, as it's meant for you (~ and $HOME: your home folder). "" when that can't be told: not a full path (root's
+    jobs start in /, so "home/you/key" would still be found), or another variable in it."""
+    p = os.path.expanduser(re.sub(r"^\$(HOME\b|\{HOME\})", "~", val))
+    return p if p.startswith("/") and not re.search(r"\$(\{|[A-Za-z_])", p) else ""
 
 
 def rclone_wrapped_settings(val: str, several: bool = False) -> bool:
@@ -2295,69 +2399,176 @@ def rclone_wrapped_settings(val: str, several: bool = False) -> bool:
     return False
 
 
-def _rclone_conf_plain(data: bytes) -> str | None:
-    """An encrypted rclone config's settings, read with the password stored for jobs (RCLONE_PASS_FILE) — through
-    rclone's environment, never a command line; a private temporary copy. None when it can't be read."""
-    try:
-        pw = RCLONE_PASS_FILE.read_text().rstrip("\r\n")
-    except OSError:
-        return None
-    if not pw or not shutil.which("rclone"):
+def _rclone_conf_plain(data: bytes, password: str = "") -> list[tuple[int, str, str, str, str]] | None:
+    """An encrypted rclone config's settings, like rclone_conf_read's, asked of rclone itself: with the plan's own password, the one stored for jobs
+    (RCLONE_PASS_FILE) or this session's — through rclone's environment, never a command line; a private temporary copy. None: can't be read."""
+    pws = [password]
+    with contextlib.suppress(OSError):
+        pws.append(RCLONE_PASS_FILE.read_text().rstrip("\r\n"))
+    pws.append(os.environ.get("RCLONE_CONFIG_PASS", ""))
+    if not any(pws) or not shutil.which("rclone"):
         return None
     fd, tmp = tempfile.mkstemp(prefix="bm-rc-", suffix=".conf")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")}
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        r = subprocess.run(["rclone", "--config", tmp, "config", "show"], capture_output=True, text=True, timeout=30,
-                           env={**os.environ, "RCLONE_CONFIG_PASS": pw, "RCLONE_ASK_PASSWORD": "false"})
-        return r.stdout if r.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
+        for pw in dict.fromkeys(p for p in pws if p):
+            with contextlib.suppress(subprocess.TimeoutExpired, ValueError, AttributeError):
+                r = subprocess.run(["rclone", "--config", tmp, "config", "dump"], capture_output=True, timeout=30,
+                                   env={**env, "RCLONE_CONFIG_PASS": pw, "RCLONE_ASK_PASSWORD": "false"})
+                if r.returncode == 0:
+                    return [(0, remote, k, str(v), k + " =") for remote, kv in json.loads(r.stdout).items() for k, v in kv.items()]
+        return None
+    except OSError:
         return None
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
 
 
-def root_conf_problem(data: bytes) -> str | None:
-    """Why an rclone config must not go to root as it is: a setting that makes rclone RUN a program (an sftp remote's
-    `ssh = …`, a `…_command`) — root would run it at every run, and the config is yours to change. Checked like a
-    Backrest plan's own options (round 6, the owner's strict rule)."""
-    text = data.decode("utf-8", "replace")
-    if rclone_conf_encrypted(text):
-        text = _rclone_conf_plain(data)   # (read with its stored password; none stored: root couldn't open it either)
-        if text is None:
-            return None
-    encrypted = rclone_conf_encrypted(data.decode("utf-8", "replace"))
-    for ln in text.split("\n"):     # (only there, as rclone does: other "line ends" are just spaces to it)
-        kv = RCLONE_CONF_LINE.match(ln)
-        if not kv:
-            continue
-        shown, key, val = kv.group(2), rclone_conf_key(kv.group(2)), kv.group(4)
-        if re.search(r"%\([^)]*\)s", val):     # (rclone puts another line's value there: what it says can't be checked)
-            return (f"its `{shown}` uses `%(…)s`, which stands for another line of the config. Write the value itself "
-                    "there, or run this job as you")
-        if key in ("remote", "remotes", "upstreams") and rclone_wrapped_settings(val, key != "remote"):
-            # (the address itself is never shown: its settings can hold a password)
-            return (f"its `{shown} = …` has rclone settings inside the address, and those can make rclone "
-                    "run a program. Put them in the remote it names instead (rclone config: a line of their own there, "
-                    "like `shared_with_me = true`), or run this job as you")
-        if ROOT_CONF_COMMAND_KEYS.match(key):
-            return (f"its setting `{shown} = …` makes rclone run a program — root would run it at every run. "
-                    "Use rclone's own SSH (key_file) for that remote, or run this job as you")
-        if key in ("shared_credentials_file", "config_file"):
-            f = os.path.expanduser(val)
-            if b"credential_process" in (read_bytes_maybe_root(f) or b"" if os.path.lexists(f) else b""):
-                return (f"its `{shown}` ({f}) has a credential_process line — a program root would run. Put the "
-                        "keys in the remote itself, or run this job as you")
+def root_setting_verdict(key: str, val: str, encrypted: bool = False) -> tuple[str, str]:
+    """May root use this setting of an rclone config? ("ok", ""), ("ask", "") — not a known one, you decide — or ("no", why). key and val as
+    rclone_conf_read gives them."""
+    name, said = rclone_conf_key(key), shown_exactly(key, markup=False)
+    if re.search(r"%\([^)]*\)s", val):     # (rclone puts another line's value there: what it says can't be checked)
+        return "no", (f"its `{said}` uses `%(…)s`, which stands for another line of the config. Write the value itself "
+                      "there, or run this job as you")
+    if name in ("remote", "remotes", "upstreams") and rclone_wrapped_settings(val, name != "remote"):
+        # (the address itself is never shown: its settings can hold a password)
+        return "no", (f"its `{said} = …` has rclone settings inside the address, and those can make rclone "
+                      "run a program. Put them in the remote it names instead (rclone config: a line of their own there, "
+                      "like `shared_with_me = true`), or run this job as you")
+    known = name in RCLONE_SAFE_GLOBALS if "global." in key.lower() else \
+        name in RCLONE_SAFE_KEYS or "override." in key.lower() and name in RCLONE_SAFE_GLOBALS
+    if not known and RCLONE_PROGRAM_KEYS.search(name):
+        return "no", (f"its setting `{said} = …` makes rclone run a program — root would run it at every run. "
+                      "Use rclone's own SSH (key_file) for that remote, or run this job as you")
+    if rclone_file_key(name) and val and (known or rclone_file_path(val)):      # (one that isn't known may be no path at all: you see it)
+        f = rclone_file_path(val)
+        if not f:
+            return "no", f"its `{said}` ({val}) isn't the full path of a file. Write it out from / on, or run this job as you"
+        if name in ("shared_credentials_file", "config_file") and \
+                b"credential_process" in (read_bytes_maybe_root(f) or b"" if os.path.lexists(f) else b"").lower():
+            return "no", (f"its `{said}` ({f}) has a credential_process line — a program root would run. Put the "
+                          "keys in the remote itself, or run this job as you")
         # (an encrypted config can't be given root's own copies of the files it names — root_rclone_conf_copy
         # rewrites plain text only: a key file root may not use as it is would be read from your folders)
-        if encrypted and key.endswith("_file"):
-            val = os.path.expanduser(val)
-            if val.startswith("/") and not os.path.isdir(val) and not root_may_read(val):
-                return (f"it's encrypted and its `{shown}` is {val} — a file root would read from your folders "
-                        "at every run. Move that file somewhere only root can change, or use a config that isn't "
-                        "encrypted, or run this job as you")
-    return None
+        if encrypted and not os.path.isdir(f) and not root_may_read(f):
+            return "no", (f"it's encrypted and its `{said}` is {f} — a file root would read from your folders "
+                          "at every run. Move that file somewhere only root can change, or use a config that isn't "
+                          "encrypted, or run this job as you")
+    return ("ok", "") if known else ("ask", "")
+
+
+def root_conf_check(data: bytes, password: str = "") -> tuple[str | None, list[tuple[str, str, str]]]:
+    """An rclone config on its way to root: (why it can't go there at all, or None; the settings you haven't allowed yet: [(remote, key, value)]).
+    password: what opens an encrypted one, when a Backrest plan brings its own."""
+    text = data.decode("utf-8", "surrogateescape")
+    encrypted = rclone_conf_encrypted(text)
+    if encrypted:
+        found = _rclone_conf_plain(data, password)
+        if found is None:       # (a plan's own password could still open it later, unchecked)
+            return ("it's encrypted and couldn't be opened to look at it. Yours: 🩺 Setup Doctor › its row "
+                    "'rclone settings' stores the password. A plan's own: RCLONE_CONFIG_PASS among the plan's settings. Or run this job as you"), []
+    else:
+        try:
+            found = rclone_conf_read(text)
+        except ValueError as e:
+            return f"rclone can't read its line {e}. Put that line right (rclone config)", []
+    asks, agreed = [], None
+    for _n, remote, key, val, _left in found:
+        kind, why = root_setting_verdict(key, val, encrypted)
+        if kind == "no":
+            return why, []
+        if kind == "ask":
+            agreed = rclone_agreed() if agreed is None else agreed
+            if rclone_setting_id(remote, key, val) not in agreed and (remote, key, val) not in asks:
+                asks.append((remote, key, val))
+    return None, asks
+
+
+def root_env_check(env: dict) -> tuple[str | None, list[tuple[str, str, str]]]:
+    """The same rule for rclone settings in a plan's environment (RCLONE_CONFIG_NAS_TYPE=… makes or changes the remote "nas"; RCLONE_ALIAS_REMOTE=…
+    sets it for all of a kind): (why not, or None; what you haven't allowed yet: [("", name, value)]). The value is never quoted there."""
+    asks = []
+    for k, v in env.items():
+        k, v = str(k), str(v)
+        if m := re.match(r"RCLONE_[A-Z0-9_]*_(REMOTES?|UPSTREAMS)$", k):
+            if rclone_wrapped_settings(v, m.group(1) != "REMOTE"):
+                return f"the environment setting {k!r} has rclone settings inside the address, and those can make root run a program", []
+        if not k.startswith("RCLONE_CONFIG_") or k in ("RCLONE_CONFIG_PASS", "RCLONE_CONFIG_DIR"):
+            continue
+        parts = k[len("RCLONE_CONFIG_"):].lower().split("_")
+        ends = ["_".join(parts[i:]) for i in range(1, len(parts))]      # (where the remote's name ends can't be told: each could be the setting)
+        if not ends:
+            continue
+        known = [e for e in ends if e in RCLONE_SAFE_KEYS]
+        if {"ssh", "bearer_token_command", "metadata_mapper"} & set(ends) or not known and RCLONE_PROGRAM_KEYS.search(ends[0]):
+            return f"the environment setting {k!r} makes rclone run a program — root would run it at every run", []
+        if v and any(map(rclone_file_key, known)) and not (rclone_file_path(v) == v and root_may_read(v)):
+            return f"the environment setting {k!r} points to {v}, a file that isn't root's alone", []
+        if not known and rclone_setting_id("", k, v) not in rclone_agreed():
+            asks.append(("", k, v))
+    return None, asks
+
+
+ROOT_RCLONE_AGREED = ROOT_SYNC_STATE_DIR / f"rclone-{os.getuid()}.agreed"      # root's own list of what you allowed (only root can add to it)
+ROOT_RCLONE_OK: set[str] = set()      # … and what you just said yes to: added to it when root's copy is made
+
+
+def rclone_setting_id(remote: str, key: str, val: str) -> str:
+    """One allowed setting: this value of it, in this remote (another value is asked about again). A hash: a value can be a secret."""
+    return hashlib.sha256(json.dumps([remote, key, val]).encode()).hexdigest()
+
+
+def rclone_agreed() -> set[str]:
+    return set((read_bytes_maybe_root(str(ROOT_RCLONE_AGREED)) or b"").decode("ascii", "replace").split()) | ROOT_RCLONE_OK
+
+
+def rclone_agreed_save() -> tuple[bool, str]:
+    """What you just allowed goes into root's own list. Needs cached sudo; nothing new: nothing done."""
+    have = set((read_bytes_maybe_root(str(ROOT_RCLONE_AGREED)) or b"").decode("ascii", "replace").split())
+    if ROOT_RCLONE_OK <= have:
+        return True, ""
+    return _sudo_install_bytes(("\n".join(sorted(have | ROOT_RCLONE_OK)) + "\n").encode(), ROOT_RCLONE_AGREED, 0o644)
+
+
+def root_asks_text(asks: list[tuple[str, str, str]]) -> str:
+    """Why root's copy waits for you: the settings (never their values: this goes into messages and logs), and where you're asked."""
+    names = ", ".join(shown_exactly(f"`{k}`" + (f" (remote {r})" if r else ""), markup=False) for r, k, _v in asks)
+    return (f"root hasn't been allowed to use this rclone setting yet: {names}. Nothing changed: what root runs now goes on as before. To allow it: save or "
+            "import the job again, or 🩺 Setup Doctor › 🔄 Rewrite All Job Files for all of them. That shows the exact setting and asks")
+
+
+def root_conf_problem(data: bytes, password: str = "") -> str | None:
+    """Why an rclone config must not go to root as it is (None: it may): a setting that makes rclone RUN a program — root would run it at every run,
+    and the config is yours to change — or one you haven't allowed yet. Checked like a Backrest plan's own options (round 6, the owner's strict rule)."""
+    why, asks = root_conf_check(data, password)
+    return why or (root_asks_text(asks) if asks else None)
+
+
+def root_rclone_new(jobs: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]]:
+    """Every rclone setting these root jobs (kind, job) bring that you haven't allowed yet: [(where it is, remote, key, value)]."""
+    out: list[tuple[str, str, str, str]] = []
+    synced = False
+    for kind, j in jobs:
+        if kind == "sync":
+            if synced or j.get("trigger") != "cron-root" or j.get("tool") == "rsync":
+                continue
+            synced = True
+            with contextlib.suppress(OSError):
+                out += [("your rclone config", *a) for a in root_conf_check(Path(rclone_config_path()).read_bytes())[1]]
+        elif kind == "backrest":
+            for d in br_dests(j):
+                env = d.get("env") or {}
+                rc = d.get("rclone_conf", "")
+                data = read_bytes_maybe_root(rc) if rc and not root_may_read(rc) else None      # (a plan being imported has no name yet)
+                if data:
+                    out += [(rc, *a) for a in root_conf_check(data, str(env.get("RCLONE_CONFIG_PASS", "")))[1]]
+                out += [(f"the environment of plan {d.get('plan_id') or d.get('name')}", *a) for a in root_env_check(env)[1]]
+    seen: set[tuple[str, str, str]] = set()
+    return [x for x in out if x[1:] not in seen and not seen.add(x[1:])]
 
 
 def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes, list[tuple[bytes, Path]]]:
@@ -2365,28 +2576,27 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
     service_account_file, a known_hosts_file…) when your user could change them: root then never reads a file
     in your folders (a link put there could make root log in with its own key, or read root's files).
     Returns (the config with those paths pointing at root's copies, [(file data, root path)])."""
-    text = data.decode("utf-8", "replace")
+    text = data.decode("utf-8", "surrogateescape")
     if rclone_conf_encrypted(text):
         return data, []   # (encrypted: can't be read here — copied as it is)
-    out, extra, section = [], [], ""
-    for ln in text.removesuffix("\n").split("\n"):
-        m = re.match(r"^\s*\[(.+)\]\s*$", ln)
-        if m:   # (a short hash too: [a b] and [a_b] must never share a file)
-            section = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1)) + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:6]
-        kv = RCLONE_CONF_LINE.match(ln)
-        if kv and section:
-            val = os.path.expanduser(kv.group(4))
-            # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
-            # remote's `remote = /home/…`) is left as it is. One root may not use directly is copied for root, read
-            # through the one reader; one that isn't there is said by the caller (None) — never left pointing into
-            # a home folder)
-            if kv.group(2).lower().endswith("_file") and val.startswith("/") and not os.path.isdir(val) \
-                    and not root_may_read(val):
-                dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
-                extra.append((read_bytes_maybe_root(val) if os.path.lexists(val) else None, dest))
-                ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
-        out.append(ln)
-    return ("\n".join(out) + "\n").encode(), extra
+    try:
+        found = rclone_conf_read(text)
+    except ValueError:    # (rclone stops at it too: root_conf_problem says so)
+        return data, []
+    lines, extra = text.removesuffix("\n").split("\n"), []
+    for n, remote, key, val, left in found:
+        # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
+        # remote's `remote = /home/…`) is left as it is. One root may not use directly is copied for root, read
+        # through the one reader; one that isn't there is said by the caller (None) — never left pointing into
+        # a home folder)
+        f = rclone_file_path(val) if val and rclone_file_key(rclone_conf_key(key)) else ""
+        if f and not os.path.isdir(f) and not root_may_read(f):
+            # (a short hash too: [a b] and [a_b] must never share a file)
+            section = re.sub(r"[^A-Za-z0-9_.-]", "_", remote) + "-" + hashlib.md5(remote.encode("utf-8", "surrogateescape")).hexdigest()[:6]
+            dest = dest_dir / f"{tag}-{section}-{re.sub(r'[^A-Za-z0-9_.-]', '_', key)}"
+            extra.append((read_bytes_maybe_root(f) if os.path.lexists(f) else None, dest))
+            lines[n] = f"{left} {dest}"
+    return ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape"), extra
 
 
 # an encrypted rclone config, opened by jobs that run without you: its password in a file only you can read (root's
@@ -2469,6 +2679,9 @@ def install_root_rclone_config() -> tuple[bool, str]:
     why = root_conf_problem(data)
     if why:
         return False, f"Your rclone config can't go to root as it is: {why}"
+    ok, err = rclone_agreed_save()
+    if not ok:
+        return False, f"couldn't note which rclone settings you allowed: {err}"
     data, extra = root_rclone_conf_copy(data, ROOT_SYNC_STATE_DIR, f"rclone-{os.getuid()}")
     if any(fdata is None for fdata, _d in extra):   # (a key file it names can't be read: nothing changed, said)
         return False, "a key file your rclone config names isn't there or can't be read — root's copy wasn't changed"
@@ -3645,7 +3858,9 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             content = render_sync_script(state, job)
             if job.get("trigger") == "cron-root":
                 if job.get("tool") != "rsync":
-                    install_root_rclone_config()
+                    ok_c, err_c = install_root_rclone_config()
+                    if not ok_c:      # (▶ Sync now uses root's copy: the one from before)
+                        notes.append(f"⚠️ root's copy of your rclone config wasn't renewed: {err_c}")
                 copy_pins_for_root([job["source"], *sync_dests(job)])
                 ok_o, err_o = install_outbox()
                 if not ok_o:

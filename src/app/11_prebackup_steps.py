@@ -235,14 +235,41 @@
                       "\n\nAre they yours, and do you know what they do? If you didn't add them, cancel: something else may have put them "
                       "in your settings.", "Let Root Run It", yes, variant="error", **({"on_cancel": otherwise} if otherwise else {}))
 
-    def _root_commands_first(self, root_ok: bool, go) -> None:
-        """Before every job's files are written again: commands root doesn't run yet (a restored or copied setup) are shown once, all together.
-        Declined: the rest is written, and those steps are named."""
-        found = root_commands_all_new(self.state) if root_ok else []
-        if found:
-            self._root_commands_ask(found, go, go)
-        else:
+    def _root_rclone_first(self, jobs: list[tuple[str, dict]], go, otherwise=None) -> None:
+        """Before root gets a copy of an rclone config for these root jobs (kind, job): settings in it that aren't on the known list are shown exactly
+        as they are and allowed one by one value ("Allow this one too"). Nothing new: straight on. Declined: otherwise(), or nothing."""
+        found = root_rclone_new(jobs)
+        if not found:
             go()
+            return
+        one = len(found) == 1
+        text = "\n\n".join(f"{shown_exactly(where)}:\n    " + shown_exactly(f"[{r}] " if r else "") + shown_exactly(f"{k} = {v}")
+                           for where, r, k, v in found)
+
+        def yes() -> None:
+            ROOT_RCLONE_OK.update(rclone_setting_id(r, k, v) for _w, r, k, v in found)
+            # (never the values: one can be a password)
+            log_activity("Root", f"Allowed {len(found)} rclone setting(s) for root", ", ".join(f"[{r}] {k}" if r else k for _w, r, k, _v in found)[:500])
+            go()
+        self._confirm("🔐 Allow " + ("this rclone setting" if one else "these rclone settings") + " for root too?",
+                      "Root uses a copy of your rclone settings, and only with settings known to be safe for it. " +
+                      ("This one isn't" if one else "These aren't") + " on that list:\n\n" + text +
+                      "\n\nIt may well be fine: an option of a newer rclone, say. Did you put it there, and do you know what it does? If not, "
+                      "cancel: something else may have. Your yes is for exactly this value; a changed one is asked about again.",
+                      "Allow This One Too" if one else "Allow These Too", yes, variant="error", on_cancel=otherwise,
+                      footer="What root runs now goes on as before until you decide. Your own rclone settings aren't changed.")
+
+    def _root_commands_first(self, root_ok: bool, go) -> None:
+        """Before every job's files are written again: rclone settings root may not use yet and commands root doesn't run yet (a restored or copied
+        setup, a newer rclone) are shown once, all together. Declined: the rest is written, and those jobs or steps are named."""
+        def commands() -> None:
+            found = root_commands_all_new(self.state) if root_ok else []
+            if found:
+                self._root_commands_ask(found, go, go)
+            else:
+                go()
+        self._root_rclone_first([("sync", j) for j in self.state.get("syncs") or []] +
+                                [("backrest", j) for j in self.state.get("backrest_jobs") or []] if root_ok else [], commands, commands)
 
     def _presteps_dialog(self, kind: str, job: dict, draft_cb=None) -> None:
         """A small menu: test, detect databases, add / remove steps, what happens when a step fails.
@@ -748,6 +775,12 @@
                       "Switch & test", lambda: self._br_switch_confs([job]), "primary")
 
     def _br_switch_confs(self, jobs: list[dict]) -> None:
+        # (root reads your config from then on: a setting in it root may not use yet is asked about now — in both, the remote is copied over)
+        mine = str(rclone_config_path())
+        self._root_rclone_first([("backrest", {**j, "rclone_conf": rc}) for j in jobs for rc in (j.get("rclone_conf", ""), mine)],
+                                lambda: self._br_switch_confs_start(jobs))
+
+    def _br_switch_confs_start(self, jobs: list[dict]) -> None:
         self.set_status(f"🔗 Switching {len(jobs)} plan(s) to this computer's rclone config…")
         self.notify("Switching… this takes a few seconds.", title="🔗 rclone config", timeout=4)
         self.run_worker(lambda: self._br_switch_confs_work(jobs), thread=True, group="br-conf", exclusive=True)

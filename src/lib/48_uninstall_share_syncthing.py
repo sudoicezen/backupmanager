@@ -94,6 +94,8 @@ def uninstall_plan(state: dict) -> dict:
     if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
         root_files.add(str(ROOT_RCLONE_CONFIG))
     root_files.update(str(p) for p in Path(ROOT_SYNC_STATE_DIR).glob(f"rclone-{os.getuid()}-*"))   # (its key files)
+    if Path(ROOT_RCLONE_AGREED).exists():   # (which of its settings you allowed for root)
+        root_files.add(str(ROOT_RCLONE_AGREED))
     if Path(ROOT_RCLONE_PASS).exists() or Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of its password
         root_files.add(str(ROOT_RCLONE_PASS))
     if outbox_dir().exists():

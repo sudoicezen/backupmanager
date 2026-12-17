@@ -296,7 +296,8 @@ def br_probe(view: dict, password: str) -> dict:
     # (the same refusals as when the plan is saved, before root starts anything with these settings)
     rcf = view.get("rclone_conf", "")
     data = read_bytes_maybe_root(rcf) if rcf and not root_may_read(rcf) else None
-    bad = br_flags_problem([view]) or root_address_problem(view["uri"]) or (root_conf_problem(data) if data else None)
+    bad = br_flags_problem([view]) or root_address_problem(view["uri"]) or (
+        root_conf_problem(data, str((view.get("env") or {}).get("RCLONE_CONFIG_PASS", ""))) if data else None)
     if bad:
         return {"error": f"not checked: {bad}"}
     with tempfile.TemporaryDirectory(prefix="bm-br-") as td:

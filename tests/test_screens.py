@@ -2277,8 +2277,8 @@ def test_always_unlock_survives_a_merge_and_covers_every_destination(tmp_path):
     keep = dict(plans[0], merged_plans=[dict(p) for p in plans[1:]])
     t = BM.br_script(keep)
     assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
-    loop = t[t.index("for D in $(seq 0"):]
-    assert loop.index('use_dest "$D"') < loop.index("bm-stale-unlock") < loop.index("RC=${PIPESTATUS[0]}")
+    loop = t[t.index("for BM_D in $(seq 0"):]
+    assert loop.index('use_dest "$BM_D"') < loop.index("bm-stale-unlock") < loop.index("RC=${PIPESTATUS[0]}")
     assert BM.job_repo_set({}, "backrest", keep) == {BM._norm_repo(f"/repos/r{i}") for i in range(3)}
 
 

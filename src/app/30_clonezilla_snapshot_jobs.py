@@ -342,9 +342,10 @@
                 with self.suspend():
                     print(f"\n>>> {cmd}\n")
                     rc = subprocess.run(["bash", "-c", cmd]).returncode
-                    print("\n✅ Sent." if rc == 0 else f"\n❌ Failed (exit {rc}).")
+                    unsafe = on_disk_problem(dest) if rc == 0 and not is_rclone_remote(dest) else ""
+                    print(f"\n❌ Sent, but {unsafe}" if unsafe else "\n✅ Sent." if rc == 0 else f"\n❌ Failed (exit {rc}).")
                     press_enter()
-                self.set_status(f"✅ Sent {snap_id} to {dest}" if rc == 0 else "❌ Snapshot send failed." + (
+                self.set_status(f"❌ Sent {snap_id} to {dest}, but {unsafe}" if unsafe else f"✅ Sent {snap_id} to {dest}" if rc == 0 else "❌ Snapshot send failed." + (
                     f" What was sent of it may still be at {dest}.partial: delete that." if rc == 9 else ""))
 
             def looked(res: tuple[bool | None, str]) -> None:

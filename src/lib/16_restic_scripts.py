@@ -852,6 +852,7 @@ log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
 }}
 {WATCHDOG_BASH}
+{FLUSH_BASH}
 SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}   # what a run didn't back up, and why (📄 a report per run)
 {SKIP_REPORT_BASH}
 {NET_MOUNTS_BASH}
@@ -1039,8 +1040,9 @@ if [[ "$1" == "--restore" ]]; then
         MINE=(--tag "${{REPO_TAGS[$IDX]}}" --host "${{HOSTS[$IDX]:-$(uname -n)}}")
         restic snapshots --json "${{MINE[@]}}" 2>/dev/null | grep -q '"id"' || MINE=()
     fi
-    restic restore "$2" "${{MINE[@]}}" --target "$3"
-    exit $?
+    restic restore "$2" "${{MINE[@]}}" --target "$3" || exit
+    bm_flush "$3" || {{ echo "ERROR: the files were put back, but $BM_FLUSH_WHY. They may not survive a power cut: check that disk, then restore again."; exit 1; }}
+    exit 0
 fi
 
 HELD_F="$LOG_DIR/.{slug}.held" HOLDS_F="$LOG_DIR/.{slug}.holds"   # (which destinations hold a backup set aside; how many runs in a row)

@@ -394,6 +394,7 @@ log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
 {WATCHDOG_BASH}
+{FLUSH_BASH}
 {NET_MOUNTS_BASH}
 {WHY_BASH}
 SKIP_DIR={shlex.quote(str(SKIPPED_DIR))}; SKIP_KEY={shlex.quote(unit_base)}   # 📄 what a run didn't back up, and why
@@ -533,8 +534,9 @@ case "$1" in
         restore_args_or_die "$2" "$3"
         use_repo "$IDX"
         repo_ready || exit 1
-        restore_current "$2" "$3"
-        exit $?
+        restore_current "$2" "$3" || exit
+        bm_flush "$3" || {{ echo "ERROR: the files were put back, but $BM_FLUSH_WHY. They may not survive a power cut: check that disk, then restore again."; exit 1; }}
+        exit 0
         ;;
     --test)   # (reads an archive whole — fetched, decrypted, unpacked to nowhere: every byte checked, nothing written)
         use_repo "$IDX"
@@ -746,6 +748,7 @@ use_repo() {{
     read -r KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY <<<"${{KEEPS[$1]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
 }}
 
+{BORG_CACHE_BASH}
 repo_ready() {{
     # (no password = no backup: an empty one would make a repository anyone can open — a lost or truncated password
     # file must never turn into that)
@@ -759,6 +762,7 @@ repo_ready() {{
 {borg_unlock_bash('"' + _bash_dq(str(HOOKS_DIR)) + '/borg-backup-$JOB_SLUG.unlock"', "borg", "    ", raw=True)}
     OUT=$(borg info --lock-wait 600 "$BORG_REPO" 2>&1 >/dev/null)
     RC=$?
+    if (( RC != 0 )) && bm_borg_cache_aside "$OUT"; then OUT=$(borg info --lock-wait 600 "$BORG_REPO" 2>&1 >/dev/null); RC=$?; fi
     [[ $RC -eq 0 ]] && {{ : > "$(opened_note)"; return 0; }}
     # (a folder that holds nothing but the note backupmanager put there when the job was saved: still a new one — Borg
     # takes only an empty folder)
@@ -1214,6 +1218,10 @@ pw_same() {{
         [[ -n "$(rclone lsf --files-only --max-depth 1 "$DEST" --include "/$PWCHECK" 2>/dev/null)" ]] && HAVE=1
     else
         [[ -e "$DEST/$PWCHECK" ]] && HAVE=1
+        # (a power cut left it empty, or all zeros: it can't tell anything any more, and every backup stopped on it)
+        if (( HAVE )) && [[ -r "$DEST/$PWCHECK" && -z "$(tr -d '\\0' < "$DEST/$PWCHECK" | head -c 1)" ]]; then
+            HAVE=0; log_line "NOTE: $PWCHECK in $DEST was empty (a power cut?) - made again with the password as it is now"
+        fi
     fi
     if (( HAVE )); then
         if is_remote; then GOT=$(rclone cat "$(dest_path "$PWCHECK")" 2>/dev/null | base64 -w0); RC=${{PIPESTATUS[0]}}
@@ -1244,7 +1252,7 @@ pw_same() {{
             rclone copyto "$T" "$(dest_path "$PWCHECK.partial")" >/dev/null 2>&1 && \
                 rclone moveto "$(dest_path "$PWCHECK.partial")" "$(dest_path "$PWCHECK")" >/dev/null 2>&1
         else
-            cp -- "$T" "$DEST/$PWCHECK.partial" 2>/dev/null && mv -f -- "$DEST/$PWCHECK.partial" "$DEST/$PWCHECK" 2>/dev/null
+            cp -- "$T" "$DEST/$PWCHECK.partial" 2>/dev/null && bm_place "$DEST/$PWCHECK.partial" "$DEST/$PWCHECK" 2>/dev/null
         fi
     fi
     rm -f "$T"
@@ -1380,7 +1388,6 @@ TAR_ARGS=("${{TAR_ARGS[@]:0:2}}" --exclude-caches --no-unquote --anchored --no-w
 # The first destination gets the archive written straight there (no big local temp copy); every other
 # destination gets a copy of that file — the folders are packed, compressed and encrypted only once.
 STAMP=$(date +%Y-%m-%d_%H-%M-%S)
-bm_flush() {{ sync -- "$1" 2>/dev/null || sync; }}   # (a file to disk; old coreutils: everything)
 backup_current() {{
     local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
     local -a KEPT=(); local X
@@ -1415,12 +1422,13 @@ backup_current() {{
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
-            cp -- "$BUILT_TARGET" "$TARGET.partial" && bm_flush "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ note_made "$NAME"; BACKUP_NOTE="copied $NAME"; return 0; }}
+            BM_FLUSH_WHY=""; cp -- "$BUILT_TARGET" "$TARGET.partial" 2>>"$RUN_LOG" && bm_place "$TARGET.partial" "$TARGET" && {{ note_made "$NAME"; BACKUP_NOTE="copied $NAME"; return 0; }}
         elif command -v rclone >/dev/null 2>&1; then
             # (--timeout: how long the server may take to answer after the upload — one archive holds everything)
             rclone copyto --timeout=30m "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
                 rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ note_made "$NAME"; BACKUP_NOTE="copied $NAME"; return 0; }}
         fi
+        [[ "$BUILT_TARGET" == /* ]] && ! is_remote && [[ -n "$BM_FLUSH_WHY" ]] && log_line "$BM_FLUSH_WHY"
         log_line "Copying failed — making the archive for $DEST from the folders instead."
     fi
     TAR_ERR=$(mktemp)
@@ -1468,9 +1476,8 @@ backup_current() {{
     if is_remote; then
         rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 || {{ log_line "couldn't rename $TARGET.partial"; return 1; }}
     else
-        # (a disk that fills up at the last moment: never "created" for an archive that isn't there)
-        bm_flush "$TARGET.partial"
-        mv -- "$TARGET.partial" "$TARGET" 2>>"$RUN_LOG" || {{ log_line "ERROR: couldn't rename $TARGET.partial"; rm -f -- "$TARGET.partial"; return 1; }}
+        # (a disk that fills up at the last moment, or refuses it: never "created" for an archive that isn't there, and no old one goes for it)
+        bm_place "$TARGET.partial" "$TARGET" 2>>"$RUN_LOG" || {{ log_line "ERROR: the archive isn't safely on the disk: $BM_FLUSH_WHY"; rm -f -- "$TARGET.partial"; return 1; }}
     fi
     [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
     note_made "$NAME"   # (one this computer made: the only kind its retention removes)

@@ -77,7 +77,13 @@
             return
         copied = sum(1 for ln in log_text.splitlines() if ": Copied (" in ln)
         errors = sum(1 for ln in log_text.splitlines() if " ERROR " in ln)
-        if proc.returncode == 0:
+        unsafe = ""
+        if proc.returncode == 0 and copied and dst.startswith("/"):
+            self.set_status(f"⏳ Copied {copied} file(s) to {dst} - writing them out to the disk…")
+            unsafe = await asyncio.to_thread(on_disk_problem, dst)
+        if unsafe:
+            self.set_status(f"❌ {copied} file(s) were copied to {dst}, but {unsafe}. A power cut now would damage them: copy again.")
+        elif proc.returncode == 0:
             self.set_status(f"✅ Copy finished: {copied} file(s) copied to {dst}. Log: {log_file}")
         else:
             err = (stderr.decode(errors="replace").strip().splitlines() or [f"{errors} error(s)"])[-1]
@@ -865,6 +871,8 @@
             held = [((f"🗑 Approve the {hold['n']} held deletions in Path 2 (typed confirm)…" if hold["kind"] == "deletes"
                       else "🔀 Files differ on the two sides (a two-way baseline) — check, then approve (newer copy kept)…"
                       if hold["kind"] == "join"
+                      else "⚡ Files differ after a power cut — check them, then approve to sync on…"
+                      if hold["kind"] == "cutoff"
                       else "✏️ Every file changed on one side — check, then approve copying it across…"
                       if hold["kind"] == "allchanged"
                       else f"✏️ {hold.get('changed', 'Many')} files changed or deleted on one side (ransomware?) — check, "

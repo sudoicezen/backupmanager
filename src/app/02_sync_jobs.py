@@ -729,6 +729,10 @@
                     "encrypting files looks like this — open a few of them first (the sync's log names the side). If "
                     "the change is right (you reorganised, re-tagged or edited many files), approving copies it across "
                     "once; what's overwritten on the other side goes into a dated .backupmanager-kept folder, " + kept + ".")
+        elif h["kind"] == "cutoff":
+            what = (f"After a run that was cut off (a power cut?), {h['files']} file(s) differ between {job['source']} and {h['dest']} although their "
+                    "date is the same, and nobody can tell from here which one is right (their names are in the sync's log). Best: open "
+                    "them on both sides, and copy the good one over the other. Approving leaves them as they are, and the sync goes on.")
         elif h["kind"] == "join":
             what = (f"A two-way baseline of {job['source']} and {h['dest']} (its first sync, or one rebuilt after its "
                     "saved state was lost) found files that differ on the two sides (their names are in the sync's log). Nobody can tell from here which copy is the right one — "
@@ -748,6 +752,7 @@
             # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
             self.trigger_manual_sync(job, allow_deletes=h["n"] if "n" in h else -1, allow_dest=h.get("dest", ""), allow_changed=int(h.get("changed") or 0))
         self._confirm("🔀 Approve the two-way baseline?" if h["kind"] == "join" else
+                      "⚡ Leave these files as they are?" if h["kind"] == "cutoff" else
                       "✏️ Approve copying every changed file?" if h["kind"] in ("allchanged", "manychanged", "mirrorchanged") else
                       "🗑 Approve the deletions?", what,
                       "Approve — Run It Once", go, variant="error")

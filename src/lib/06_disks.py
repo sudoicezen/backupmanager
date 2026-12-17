@@ -85,11 +85,42 @@ def device_family(d: dict, rows: list[dict]) -> list[dict]:
     paths, out = {d["path"]}, [x for x in rows if x["path"] == d["path"]][:1] or [d]
     grew = True
     while grew:
-        more = {x["path"]: x for x in rows if x.get("parent") in paths and x["path"] not in paths}
+        held = {p for x in out for p in x.get("logicals") or []}
+        more = {x["path"]: x for x in rows if (x.get("parent") in paths or x["path"] in held) and x["path"] not in paths}
         paths |= set(more)
         out += more.values()
         grew = bool(more)
     return out
+
+
+def mark_extended(rows: list[dict]) -> None:
+    """An MBR disk's extended partition only holds the list of the logical ones (sda5, sda6…): lsblk shows it as an empty 1 KB
+    partition and hangs them under the disk, yet they all go with it. Marked here: "extended", and "logicals" = those."""
+    for d in rows:
+        if d.get("type") != "part":
+            continue
+        mates = [(x["path"], partition_number(x["path"])) for x in rows if x.get("type") == "part" and x["path"] != d["path"]
+                 and x.get("parent") in (d.get("parent"), d["path"])]
+        kind = d.get("parttype") or ""
+        if kind:
+            ext = bool(re.fullmatch(r"0x0*(5|f|85)", kind.lower()))
+        else:      # (no type known: the kernel gives an extended one a size of 1 KB, 4 KB on a disk with 4K blocks)
+            ext = 0 < int(d.get("size") or 0) <= 4096 and (partition_number(d["path"]) or 9) <= 4 and any((n or 0) >= 5 for _p, n in mates)
+        if ext:
+            # (one whose number isn't known counts as inside: better named once too often)
+            d["extended"], d["logicals"] = True, [p for p, n in mates if n is None or n >= 5]
+
+
+def extended_text(d: dict) -> str:
+    """'extended (holds sda5, sda6)' — in place of "no filesystem"; "" for anything else."""
+    if not d.get("extended"):
+        return ""
+    return f"extended (holds {', '.join(os.path.basename(p) for p in d['logicals']) or 'no partitions'})"
+
+
+def device_busy(d: dict, rows: list[dict]) -> bool:
+    """Mounted, or a disk / extended partition with a mounted partition."""
+    return bool(d["mounts"]) or any(x["mounts"] for x in rows if x.get("parent") == d["path"] or x["path"] in (d.get("logicals") or []))
 
 
 def spec_is_device(spec: str, x: dict) -> bool:
@@ -159,7 +190,7 @@ def list_block_devices() -> tuple[list[dict], str]:
     if not shutil.which("lsblk"):
         return [], "lsblk is not installed (util-linux)."
     rc, out = _run_quiet(["lsblk", "-J", "-b", "-p", "-o",
-                          "NAME,KNAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL,PKNAME,RM,RO,TRAN"],
+                          "NAME,KNAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL,PKNAME,RM,RO,TRAN,PARTTYPE"],
                          timeout=30)
     if rc != 0:
         return [], out.strip() or "lsblk failed"
@@ -213,12 +244,14 @@ def list_block_devices() -> tuple[list[dict], str]:
                 "tran": n.get("tran") or "", "depth": depth, "stable": stable, "stable_kind": kind,
                 "seq": disk_seq(kname) or disk_seq(parent),
                 "children": [c.get("kname") or c.get("name") for c in n.get("children") or []],
+                "parttype": n.get("parttype") or "",
             })
             walk(n.get("children") or [], depth + 1, kname, portable)
 
     walk(data.get("blockdevices") or [], 0, "")
     # zram / loop / rom devices are never what you want to partition or mount here
     flat = [d for d in flat if not d["path"].startswith(("/dev/zram", "/dev/loop", "/dev/sr", "/dev/ram"))]
+    mark_extended(flat)
     return flat, ""
 
 
@@ -275,6 +308,11 @@ def protected_devices() -> dict[str, str]:
                 if str(vd.get("path", "")).startswith("/dev/"):
                     for a in _ancestors(os.path.realpath(vd["path"])):
                         out.setdefault(a, f"a disk of the virtual machine '{vm['name']}'")
+    # (an extended partition goes with what's in it: lsblk doesn't name it above its logical partitions)
+    for x in list_block_devices()[0] if out else []:
+        hit = next((p for p in x.get("logicals") or [] if p in out), None)
+        if hit:
+            out.setdefault(x["path"], f"{out[hit]}, on {os.path.basename(hit)} inside it")
     return out
 
 
@@ -395,20 +433,30 @@ def _wipe_all_steps(dev: str) -> list[list[str]]:
     return [["sudo", "wipefs", "-a", x] for x in parts[::-1]] + [["sudo", "wipefs", "-a", dev]]
 
 
-def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
+def device_guard(dev: dict, devices: list[dict], protected: dict[str, str], delete: bool = False) -> tuple[str | None, str | None]:
     """(hard block, overridable warning) for a destructive action on dev: a mounted device (or one with a
-    mounted partition) can't be changed at all; one holding the system or a home folder needs an override."""
+    mounted partition) can't be changed at all; one holding the system or a home folder needs an override.
+    delete: its entry in the partition table goes — the only thing that can be done to an extended partition."""
     by_path = {d["path"]: d for d in devices}
+    if dev.get("extended") and not delete:
+        names = ", ".join(os.path.basename(p) for p in dev["logicals"])
+        return (f"{dev['path']} is an extended partition: it holds no files, only the list of the partitions inside it"
+                f"{f' ({names})' if names else ''}. Written over, all of those would be gone. Pick "
+                + ("one of those instead, or " if names else "") + "🗑 Delete Partition for the extended one"
+                + (" with everything in it." if names else ".")), None
     family = [dev["path"]]
     i = 0
     while i < len(family):
-        for c in (by_path.get(family[i]) or {}).get("children", []):
+        x = by_path.get(family[i]) or {}
+        for c in [*x.get("children", []), *(x.get("logicals") or [])]:
             if c not in family:
                 family.append(c)
         i += 1
     block, _w = member_guard(dev, family, by_path)
     if block:
         return block, None
+    if dev.get("extended"):      # (one inside it that's mounted: no override — the partition table can't change under it)
+        protected = {k: w for k, w in protected.items() if not any((by_path.get(f) or {}).get("mounts") for f in family)}
     for k in family:
         why = protected.get(k)
         if why:

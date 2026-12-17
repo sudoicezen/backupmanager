@@ -26,13 +26,11 @@
             return
 
         def show(rows: list[dict], prot: dict) -> None:
-            def busy(x: dict) -> bool:
-                return bool(x["mounts"]) or any(y["mounts"] for y in rows if y.get("parent") == x["path"])
             cands = []
             for x in rows:
                 if x["type"] not in ("disk", "zvol", "part") or (x["type"] in ("disk", "zvol") and x["children"]):
                     continue
-                if busy(x):
+                if device_busy(x, rows):
                     continue
                 block, warn = device_guard(x, rows, prot)
                 if block:

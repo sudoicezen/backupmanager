@@ -84,7 +84,7 @@
                     notes.insert(0, d["model"])
                 indent = ("  " * (d["depth"] - 1) + "└ ") if d["depth"] else ""
                 t.add_row(indent + d["stable"], d["path"].rsplit("/", 1)[-1], human_size(d["size"]), d["type"],
-                          d["fstype"] or "—", d["label"], ", ".join(d["mounts"]), " · ".join(notes))
+                          d["fstype"] or extended_text(d) or "—", d["label"], ", ".join(d["mounts"]), " · ".join(notes))
             msg = err or (f"{len(devices)} device(s); {len({k for k in protected})} protected. Stable names "
                           "(/dev/disk/by-id, /dev/zvol) don't change when disks are added or reordered.")
             self.query_one("#disks-summary", Label).update(msg)
@@ -101,7 +101,7 @@
 
     @staticmethod
     def _disk_summary(d: dict) -> str:
-        bits = [human_size(d["size"]), d["type"], d["fstype"] or "no filesystem"]
+        bits = [human_size(d["size"]), d["type"], d["fstype"] or extended_text(d) or "no filesystem"]
         if d["label"]:
             bits.append(f"label '{d['label']}'")
         if d["model"]:
@@ -109,11 +109,12 @@
         return f"[bold]{d['stable']}[/bold]\n  = {d['path']} · " + " · ".join(bits)
 
     def _disk_guarded(self, d: dict, title: str, what: str, extra: list[dict], button: str, go,
-                      typed: bool = True, validate_extra=None) -> None:
+                      typed: bool = True, validate_extra=None, delete: bool = False) -> None:
         erases = typed
-        block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
+        block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}), delete)
         if block:
-            self._show_text("Can't change a device that's in use", block)
+            self._show_text("That's an extended partition" if d.get("extended") and not delete else
+                            "Can't change a device that's in use", block)
             return
         short = d["path"].rsplit("/", 1)[-1]
         fields: list[dict] = [{"kind": "note", "value": self._disk_summary(d)},
@@ -142,10 +143,10 @@
             return validate_extra(v) if validate_extra else None
 
         self.push_screen(FormModal(title, fields, button, "error", validate),
-                         lambda v: self._disk_go(d, v, go, mounts) if v else None)
+                         lambda v: self._disk_go(d, v, go, mounts, delete) if v else None)
 
-    def _disk_go(self, d: dict, v: dict, go, mounts: list[dict]) -> None:
-        if not self._disk_still_same(d):
+    def _disk_go(self, d: dict, v: dict, go, mounts: list[dict], delete: bool = False) -> None:
+        if not self._disk_still_same(d, delete):
             return
         go(v)
         if v.get("fstab_off"):
@@ -191,7 +192,7 @@
                     self.refresh_fstab_page()      # (its older copy still had the line on: mounting there again was refused)
                 self.notify("Switched off in /etc/fstab (what it mounted is erased): " + ", ".join(e["file"] for e in found), timeout=12)
 
-    def _disk_still_same(self, d: dict) -> bool:
+    def _disk_still_same(self, d: dict, delete: bool = False) -> bool:
         """Right before a disk tool changes anything: the disks are read again — is the kernel name still the SAME
         drive (a USB drive re-plugged while the form was open can get another one's name) and still not in use?
         Said and refused otherwise: nothing is done."""
@@ -203,8 +204,10 @@
         elif now["stable"] != d["stable"] or now["size"] != d["size"] or (d.get("seq") and now.get("seq") != d["seq"]):
             why = (f"{d['path']} is a different drive now ({now['stable']}, {human_size(now['size'])}) — was it "
                    "unplugged and another one plugged in?")
+        elif (now.get("logicals") or []) != (d.get("logicals") or []):
+            why = f"What {d['path']} holds changed meanwhile: {extended_text(now) or 'it is no extended partition now'}."
         else:
-            block, _w = device_guard(now, rows, protected_devices())
+            block, _w = device_guard(now, rows, protected_devices(), delete)
             if block:
                 why = block
         if why:
@@ -362,30 +365,31 @@
         whole = lambda x: x["type"] in ("disk", "zvol")
         part = lambda x: x["type"] == "part"
         anyd = lambda x: x["type"] in ("disk", "zvol", "part")
+        erasable = lambda x: anyd(x) and not x.get("extended")      # (that one can only be deleted, with all it holds)
         return {
             "btn-disk-mount": ("📂 Mount which partition?", lambda x: x["fstype"] and x["fstype"] not in
                                NOT_MOUNTABLE_FS and not x["mounts"],
                                lambda d: self._fs_local_form(self.disk_rows, self.disk_protected, d["path"])),
             "btn-disk-table": ("🧩 New partition table on which disk?", whole, lambda d: self._disk_new_table(d)),
             "btn-disk-addpart": ("➕ Add a partition to which disk?", whole, lambda d: self._disk_add_partition(d)),
-            "btn-disk-format": ("🧹 Format which device?", lambda x: part(x) or (whole(x) and not x["children"]),
+            "btn-disk-format": ("🧹 Format which device?", lambda x: erasable(x) and not (whole(x) and x["children"]),
                                 self._disk_format),
             "btn-disk-delpart": ("🗑 Delete which partition?", part, lambda d: self._disk_delete_partition(d)),
-            "btn-disk-wipe": ("🧨 Wipe which device?", anyd, lambda d: self._disk_wipe(d)),
+            "btn-disk-wipe": ("🧨 Wipe which device?", erasable, lambda d: self._disk_wipe(d)),
             "btn-disk-editor": ("🖥 Open the partition editor on which disk?", whole, self._disk_editor),
             "btn-disk-info": ("ℹ️ Details of which device?", anyd, self._disk_info),
             "btn-disk-guided": ("🧭 Guided partitioning — which disk?", whole, lambda d: self._disk_guided(d)),
             "btn-disk-usb": ("💿 Write the bootable image to which USB drive?", is_usb_drive, self._disk_bootable),
-            "btn-disk-nuke": ("☢ Which drive should be zeroed?", anyd, lambda d: self._disk_nuke(d)),
+            "btn-disk-nuke": ("☢ Which drive should be zeroed?", erasable, lambda d: self._disk_nuke(d)),
             "btn-disk-zpool": ("🗄 Create a ZFS pool",
-                               lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_zfs_pool),
+                               lambda x: erasable(x) and not (whole(x) and x["children"]), self._disk_zfs_pool),
             "btn-disk-mkbtrfs": ("🌳 Create a Btrfs filesystem",
-                                 lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_btrfs_new),
+                                 lambda x: erasable(x) and not (whole(x) and x["children"]), self._disk_btrfs_new),
         }
 
     def _disk_label(self, d: dict) -> str:
         prot = getattr(self, "disk_protected", {}).get(d["path"])
-        bits = [human_size(d["size"]), d["type"], d["fstype"] or "empty"]
+        bits = [human_size(d["size"]), d["type"], d["fstype"] or extended_text(d) or "empty"]
         if d["label"]:
             bits.append(f"“{d['label']}”")
         if d["model"]:
@@ -396,9 +400,7 @@
 
     def _disk_pick(self, title: str, fits, then) -> None:
         def show(devices: list[dict], protected: dict) -> None:
-            def busy(x: dict) -> bool:      # mounted, or a disk with a mounted partition
-                return bool(x["mounts"]) or any(y["mounts"] for y in devices if y.get("parent") == x["path"])
-            cands = [d for d in devices if fits(d) and (title.startswith("ℹ️") or not busy(d))]
+            cands = [d for d in devices if fits(d) and (title.startswith("ℹ️") or not device_busy(d, devices))]
             if not cands:
                 self._show_text(title.rstrip("?"), "No device fits that action right now.")
                 return
@@ -435,7 +437,7 @@
                                               "unless it's moved to another one)" if d["stable_kind"] == "by-path"
                                               else ""),
             f"Kernel name:  {d['path']}", f"Size:         {human_size(d['size'])} ({d['size']} bytes)",
-            f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or '—'}", f"Label:        {d['label']}",
+            f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or extended_text(d) or '—'}", f"Label:        {d['label']}",
             f"UUID:         {d['uuid']}", f"Model:        {d['model']}", f"Serial:       {d['serial']}",
             f"Connection:   {d['tran']}" if d["tran"] else "", f"Mounted at:   {', '.join(d['mounts']) or '—'}",
             f"🛡 Protected:  {p}" if p else "",
@@ -448,7 +450,8 @@
             return []
         whole, part = d["type"] in ("disk", "zvol"), d["type"] == "part"
         rows = getattr(self, "disk_rows", [])
-        family_mounts = [m for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"] for m in x["mounts"]]
+        family_mounts = [m for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"]
+                         or x["path"] in (d.get("logicals") or []) for m in x["mounts"]]
         prot = getattr(self, "disk_protected", {}).get(d["path"])
         fs = d["fstype"] or ""
         it: list = []
@@ -470,7 +473,12 @@
         if family_mounts:
             it.append((f"⏏ In use ({', '.join(family_mounts)[:50]}) — unmount it on the fstab page",
                        lambda: self._switch_to_view("view-fstab")))
-        if not family_mounts:
+        if d.get("extended"):      # (it holds other partitions, no files: nothing can be made on it or written over it)
+            if "disktools" not in NS_LOADED:
+                it.append(("🧩 Delete it with the partitions in it (the disk tools add-on)…", lambda: self._ns_offer("disktools")))
+            elif not family_mounts:
+                it.append(("🗑 Delete it, with every partition in it…", lambda: self._disk_delete_partition(d)))
+        elif not family_mounts:
             blank = not fs and d["type"] != "zvol" and (part or (whole and not d["children"]))
             make = [("🗄 Create a ZFS pool on it…", lambda: self._disk_zfs_pool(d)),
                     ("🌳 Create a Btrfs filesystem on it…", lambda: self._disk_btrfs_new(d))]

@@ -435,6 +435,8 @@ offer to turn it on.
   formatted (ext4, xfs, btrfs, exFAT, FAT32, NTFS) and added to fstab.
 - **➕ Add Partition…** — a new partition in free space (size like `20G`, or `100%`).
 - **🧹 Format…**, **🗑 Delete Partition…**, **📂 Mount (fstab)…**.
+- **An extended partition** (older MBR disks) holds no files, only the list of the partitions inside it (`sda5`, `sda6`…).
+  It can only be deleted, and they all go with it: the window names each one.
 - **🧨 Wipe…** — erase filesystem signatures (fast), zero the first 10 MiB, or zero the whole device with
   `dd`. `dd` doesn't create partitions — partitions are made with `parted`; `dd` only erases (or images).
 - **🖥 Partition Editor** opens `cfdisk` (or `parted`) in the terminal for anything else.

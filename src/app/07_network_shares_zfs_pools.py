@@ -320,7 +320,7 @@
             old = v["old"]
 
             def fits(x: dict) -> bool:
-                if x["type"] not in ("disk", "part") or x["mounts"] or x.get("fstype") == "zfs_member":
+                if x["type"] not in ("disk", "part") or x["mounts"] or x.get("extended") or x.get("fstype") == "zfs_member":
                     return False
                 busy = zpool_member_disks(status_all, getattr(self, "disk_rows", []) or [])
                 top = x

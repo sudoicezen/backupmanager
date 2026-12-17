@@ -152,6 +152,9 @@ def test_everything_a_pair_remembers_goes_together(tmp_path, monkeypatch, quiet,
     st = {"syncs": [s.job]}
     assert s.run() == 0 and s.run() == 0
     files = BM.sync_baselines(st, s.job)
+    for f in files:
+        if ".older." in f.name:      # (there only after a run that failed)
+            f.write_text("6 1 gone\n")
     assert all(f.exists() for f in files), files
     assert {p for p in files[0].parent.iterdir() if p.name.startswith(files[0].name)} == set(files)      # (nothing of it is left out here)
     if how == "removed":

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from conftest import load_bm
 from test_round8_restic import box, holds, make, needs, run  # noqa: F401 (box: a fixture)
-from test_round9_sync_run import Sync
+from test_round9_sync_run import Sync, _two_way, tree
 
 BM = load_bm()
 
@@ -185,3 +185,57 @@ def test_a_realtime_sync_goes_on_once_the_drive_is_back(tmp_path, monkeypatch, m
     finally:
         os.killpg(p.pid, 15)
         p.wait(30)
+
+
+@pytest.mark.parametrize("mode", ["oneway", "copy", "bisync"])
+def test_an_old_version_stays_until_the_new_one_is_there(tmp_path, monkeypatch, mode):
+    """rclone moves the old version to the kept folder first: one file it couldn't read was then in the copy no more, at every run."""
+    if mode == "bisync":
+        _two_way()
+    s = Sync(tmp_path, monkeypatch, mode, files=40)
+    assert s.run() == 0, s.log()[-2000:]
+    time.sleep(1.1)
+    bad, good, gone = "d3/f0003", "d4/f0004", "d5/f0005"
+    for n in (bad, good):
+        (s.a / n).write_text("a newer, longer version")
+    (s.a / gone).unlink()
+    (s.a / bad).chmod(0)
+    for _ in range(2):
+        assert s.run() != 0
+        assert (s.b / bad).read_text() == "good 3", s.log()[-3000:]
+        assert (s.b / good).read_text().startswith(("a newer", "good 4"))
+    assert "the earlier one was put back" in s.log()
+    (s.a / bad).chmod(0o644)
+    s.run()
+    assert s.run() == 0, s.log()[-3000:]
+    assert (s.b / bad).read_text() == (s.b / good).read_text() == "a newer, longer version"
+    assert mode != "oneway" or not (s.b / gone).exists()
+
+
+def test_a_source_pulled_half_way_leaves_the_copy_whole(tmp_path, monkeypatch):
+    s = Sync(tmp_path, monkeypatch, "oneway", files=40)
+    s.big(s.a)
+    assert s.run() == 0, s.log()[-2000:]
+    had = set(tree(s.b))
+    s.big(s.a, b"newr")
+    assert s.run_and_pull(s.a, lambda: any(s.b.glob(".backupmanager-kept/*/d*/big"))) != 0
+    assert set(tree(s.b)) == had, s.log()[-3000:]
+    s.back(s.a)
+    assert s.run() == 0 and tree(s.a) == tree(s.b)
+
+
+def test_a_put_back_version_somebody_changed_is_still_asked_about(tmp_path, monkeypatch):
+    """Put back and then edited: an edit on both sides. Never settled by itself."""
+    _two_way()
+    s = Sync(tmp_path, monkeypatch, "bisync", files=40)
+    assert s.run() == 0
+    time.sleep(1.1)
+    (s.a / "d3/f0003").write_text("a newer, longer version")
+    (s.a / "d3/f0003").chmod(0)
+    assert s.run() != 0 and (s.b / "d3/f0003").read_text() == "good 3"
+    (s.b / "d3/f0003").write_text("my own edit of it")
+    (s.a / "d3/f0003").chmod(0o644)
+    for _ in range(2):
+        s.run()
+    both = [f.read_text() for d in (s.a, s.b) for f in d.rglob("f0003*") if f.is_file()]
+    assert "my own edit of it" in both and "a newer, longer version" in both, (both, s.log()[-2500:])

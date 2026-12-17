@@ -59,7 +59,8 @@ class Sync:
         ok, err = BM.apply_sync_job({"syncs": [self.job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, self.job)
         assert ok, err
         self.script = Path(self.job["script_path"])
-        for p in Path(BM.sync_run_dirs(self.job)["log"]).glob("sync-*.log"):    # (other tests' logs: log() reads them all)
+        # (what other tests with the same job name left: log() reads every log, held() every question)
+        for p in [*Path(BM.sync_run_dirs(self.job)["log"]).glob("sync-*.log"), *BM.sync_status_files(self.job, "held.*", "emptied")]:
             p.unlink()
         self.env = {**os.environ, "HUB_LOCK_SETTLE": "0", "HUB_LOCK_WAIT": "0", "BM_LOOK_WAIT": "0"}
 

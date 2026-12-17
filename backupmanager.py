@@ -11318,6 +11318,47 @@ bm_sides_end() {   # (bm_run_end's) after every run, whatever it ended with: fal
     echo "$SAY" >> "$RUN_LOG"
     return 1
 }
+bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclone moves the old version aside before the new one has arrived: a file
+    # that can't be read, a source that dropped out or a full disk left that side with neither. Those old versions go back (a file that's
+    # there stays as it is, and what the run deleted stays deleted). NOTE: which ones, and how they look, for bm_known_older
+    local K="$1" S="$2" L N F
+    [[ -n "$K" && "$EXIT_CODE" != 0 && "$EXIT_CODE" != 7 ]] || return 0
+    L=$(mktemp) || return 0
+    awk '{ sub(/\r$/, "") } !/ INFO +: / { next } { sub(/^.* INFO +: /, "") }
+         sub(/: Moved into backup dir$/, "") { delete A[$0]; next }
+         sub(/: (Moved|Copied) \(server-side( copy)?\)$/, "") { A[$0] = 1 } END { for (F in A) print F }' "$RUN_LOG" > "$L" 2>/dev/null
+    if [[ -s "$L" ]] && ( check_marker "$S" ) >/dev/null 2>&1; then
+        N=$(JOURNAL_STREAM="" @@VR@@rclone move "$K" "$S" --ignore-existing --files-from-raw "$L" --retries=1 -v 2>&1)
+        # (none kept there: the other side's, or they all arrived)
+        if grep -q ' ERROR ' <<<"$N" && ! grep -q 'directory not found' <<<"$N"; then
+            log_msg "WARNING: files may be missing in $S until a run goes through - their earlier versions are in $K"
+            echo "ERROR: files may be missing in $S until a run goes through: their earlier versions are in $K" >> "$RUN_LOG"
+        fi
+        N=$(sed -nE 's/^.* INFO +: (.*): (Moved|Copied) \(server-side( copy)?\)$/\1/p' <<<"$N")
+        [[ -n "${3:-}" && "$S" == /* && -n "$N" ]] && while IFS= read -r F; do
+            printf '%s %s\n' "$(stat -c '%s %Y' -- "${S%/}/$F" 2>/dev/null)" "$F" >> "$3"
+        done <<<"$N"
+        N=$(grep -c . <<<"$N")
+        (( N )) && log_msg "$N file(s) in $S couldn't be replaced by their new version: the earlier one was put back"
+    fi
+    rm -f -- "$L"
+    return 0
+}
+bm_known_older() {   # bm_known_older LIST: names that differ on the two sides of a two-way pair; out go those bm_put_back put back, untouched
+    # since, with a newer one on the other side: no copy anybody has to ask about - the new one just hadn't arrived
+    local F X Y N Z
+    [[ -s "$1" && "$SOURCE" == /* && "$DEST" == /* ]] && [[ -s "$BISYNC_MARKER.older.1" || -s "$BISYNC_MARKER.older.2" ]] || return 0
+    Z=$(mktemp) || return 0
+    while IFS= read -r F; do
+        for N in 1 2; do
+            if [[ $N == 1 ]]; then X="${SOURCE%/}/$F" Y="${DEST%/}/$F"; else X="${DEST%/}/$F" Y="${SOURCE%/}/$F"; fi
+            [[ "$Y" -nt "$X" ]] && LC_ALL=C grep -qxF -- "$(stat -c '%s %Y' -- "$X" 2>/dev/null) $F" "$BISYNC_MARKER.older.$N" 2>/dev/null && continue 2
+        done
+        printf '%s\n' "$F"
+    done < "$1" > "$Z" && echo ok > "$Z.room" 2>/dev/null && [[ -s "$Z.room" ]] && cat -- "$Z" > "$1"
+    rm -f -- "$Z" "$Z.room"
+    return 0
+}
 bm_del_cap() {   # bm_del_cap LIMIT COUNT → how many deletions the real run may do: what was counted just before, and a little more
     # (a folder in use goes on meanwhile), never over LIMIT ("" = none set). A source that goes away in between can't cost more
     local C=$(( $2 + $2 / 10 + 20 ))
@@ -12530,6 +12571,7 @@ sync_worker() {
                     < "$J" awk -F'\t' '$2 != $4 || substr($3, 1, 19) != substr($5, 1, 19) {print $1}' >> "$D"
                     rm -f "$A" "$B" "$J"
                 fi
+                bm_known_older "$D"
                 if [[ -s "$D" ]]; then
                     log_msg "These differ between $SOURCE and $DEST: $(sort -u "$D" | head -n 10 | paste -sd ',' | cut -c1-400)"
                     hold "join" "$(sort -u "$D" | grep -c .) file(s) differ between $SOURCE and $DEST, and a two-way baseline would keep only one copy of each - nothing was changed. Check which copy is the right one; approving it in backupmanager keeps the newer copy of each, and puts the other aside in the kept-copies folder."
@@ -12583,7 +12625,7 @@ sync_worker() {
             # the other again, here, with every lock held. While it runs — or after it was cut off — the files not back yet
             # look deleted, and a two-way run would delete the good copies too: so it's noted first, and until it's done
             # every run of this pair finishes it before it syncs anything. What's replaced is moved aside.
-            local BRING="${STATUS_FILE%.last}.bringing.${PAIR_HASH:0:12}" BS="" BH BO
+            local BRING="${STATUS_FILE%.last}.bringing.${PAIR_HASH:0:12}" BS="" BH BO BK
             if [[ -n "${BRING_SIDE:-}" && ( -z "${ALLOW_DEST:-}" || "$ALLOW_DEST" == "$DEST" ) ]]; then
                 printf '%s\n' "$BRING_SIDE" > "$BRING" || { log_msg "ERROR: couldn't note that files are being brought back ($BRING) - nothing was changed"; rm -f "$RUN_LOG"; exit 1; }
                 sync -- "$BRING" 2>/dev/null
@@ -12597,7 +12639,9 @@ sync_worker() {
                 BT="${BRING_STAMP:-$(date +%Y-%m-%d_%H%M%S)}"
                 log_msg "Bringing the files back: $BO -> $BH (what's replaced there goes to .backupmanager-kept/replaced-$BT)"
                 if bm_both_there; then
-                    bm_rclone_tries sync "$BO" "$BH" "" --backup-dir "$(if [[ "$BH" == *: ]]; then printf '%s' "$BH"; else printf '%s/' "${BH%/}"; fi).backupmanager-kept/replaced-$BT"
+                    BK="$(if [[ "$BH" == *: ]]; then printf '%s' "$BH"; else printf '%s/' "${BH%/}"; fi).backupmanager-kept/replaced-$BT"
+                    bm_rclone_tries sync "$BO" "$BH" "" --backup-dir "$BK"
+                    bm_put_back "$BK" "$BH"
                     [[ "$EXIT_CODE" == 7 ]] && EXIT_CODE=107     # (rclone's own, not "held": tried again)
                 else EXIT_CODE=108; fi
                 bm_run_end     # (a side that went away: the note stays, and the next run goes on with it)
@@ -12766,8 +12810,10 @@ sync_worker() {
                     fi
                 fi
             fi
+            bm_put_back "${KD1:-}" "$SOURCE" "$BISYNC_MARKER.older.1"; bm_put_back "${KD2:-}" "$DEST" "$BISYNC_MARKER.older.2"
             bm_run_end
             if [ $EXIT_CODE -eq 0 ]; then
+                rm -f -- "$BISYNC_MARKER.older.1" "$BISYNC_MARKER.older.2"
                 bm_save_lists
                 rm -f "${STATUS_FILE%.last}.emptied"
                 printf '%s' "$FILTER_SIG" > "$BISYNC_MARKER"
@@ -12781,6 +12827,7 @@ sync_worker() {
             if bm_both_there; then
                 bm_rclone_tries copy "$SOURCE" "$DEST" "" "${KEEPM[@]}"
                 bm_keep_after copy
+                bm_put_back "$KDM" "$DEST"
             else EXIT_CODE=108; fi
             bm_run_end
         else
@@ -12865,6 +12912,7 @@ sync_worker() {
                 (( ${#MDK[@]} )) && (( MDK[1] < DEL_CAP )) && DEL_CAP="${MDK[1]}"
                 bm_rclone_tries sync "$SOURCE" "$DEST" "$DEL_CAP" "${KEEPM[@]}"
                 bm_keep_after sync "$(bm_del_cap "${MD[1]:-}" "$NDEL")"
+                bm_put_back "$KDM" "$DEST"
             fi
             bm_run_end
         fi
@@ -15082,7 +15130,7 @@ def pair_baseline(job: dict, dest: str, root: bool) -> list[Path]:
     sides (left behind, the next job on these folders was held: "30 of 30 files changed"). Root keeps its own."""
     base = str(sync_run_dirs(job)["bisync"] / ("bisync_" + hashlib.md5(f"{job.get('source')}|{dest}".encode(
         errors="surrogateescape")).hexdigest() + (".root.init" if root else ".init")))
-    return [Path(base + x) for x in ("", ".compare", ".files.1", ".files.1.sig", ".files.2", ".files.2.sig")]
+    return [Path(base + x) for x in ("", ".compare", ".files.1", ".files.1.sig", ".files.2", ".files.2.sig", ".older.1", ".older.2")]
 
 
 def sync_baselines(state: dict, job: dict) -> list[Path]:

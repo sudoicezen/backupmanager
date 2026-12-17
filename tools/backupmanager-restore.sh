@@ -540,7 +540,7 @@ def shown(t): return time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t els
 
 # ----- backups: snapshots (newest first), the files in one, and bringing chosen ones back -----
 class Restic:
-    note, root, flags, stamps = "", False, [], False
+    note, root, flags, stamps, tops = "", False, [], False, ()
     def __init__(s, j, n):
         r = ([{"repo": j["repo"], "password_file": j.get("password_file"), "env_file": j.get("env_file", "")}] + list(j.get("extra_repos") or []))[n - 1]
         tag = j.get("tag") or j["name"]
@@ -554,17 +554,21 @@ class Restic:
             f"unset RESTIC_REPOSITORY; export RESTIC_REPOSITORY_FILE={q(uri_file(repo, 'r-%s-%d' % (slugged(j['name']), n)))}; " if no_login(repo) != repo else f"export RESTIC_REPOSITORY={q(repo)}; "
     def snaps(s, src, frm):
         a = ["restic", *s.flags, "snapshots", "--json", "--tag", s.tag] + (["--host", s.host] if s.host else [])
-        L = [x for x in json.loads(call(a, s.pre, s.root) or b"[]") or []
-             if any(under(frm, p.rstrip("/") or "/") or under(p, frm.rstrip("/") or "/") for p in x.get("paths") or [frm])]
+        L = json.loads(call(a, s.pre, s.root) or b"[]") or []
+        s.tops = next((x.get("paths") or [] for sid, _ in newest_first([(x["id"], moment(x["time"])) for x in L]) for x in L if x["id"] == sid), ())
+        L = [x for x in L if any(under(frm, p.rstrip("/") or "/") or under(p, frm.rstrip("/") or "/") for p in x.get("paths") or [frm])]
         return newest_first([(x["id"], moment(x["time"])) for x in L])
     def files(s, sid, frm):
-        out = []
+        out, s.links = [], set()
         for ln in call(["restic", *s.flags, "ls", "--json", sid], s.pre, s.root).splitlines():
             try: d = json.loads(ln)
             except ValueError: continue
-            if d.get("struct_type") == "node" or d.get("message_type") == "node": out.append((d["path"], d.get("type") == "dir", (d.get("mode") or 0) & 0o777))
+            if d.get("struct_type") == "node" or d.get("message_type") == "node":
+                out.append((d["path"], d.get("type") == "dir", (d.get("mode") or 0) & 0o777))
+                if d.get("type") == "symlink": s.links.add(d["path"])
         return out
     def bring(s, sid, frm, to, miss, over):      # (only what's missing is named, so nothing that's there is touched. None: everything. over: what's there is replaced)
+        to = os.path.realpath(to)      # (a link here stays: newer restics put a folder in its place)
         v = re.match(rb"restic (\d+)\.(\d+)", call(["restic", "version"], s.pre, s.root))
         if frm == to:
             for b in batches(lambda m: ["--include", lit(frm.rstrip("/") + ("/" + m if m else ""))], miss or [""]):
@@ -627,9 +631,10 @@ class Borg:
         if L and not own and me: s.note = f"the archives called {s.name}-… there were made by {', '.join(sorted({x[2] for x in L})[:3])}, not by {me}"; own = L
         return newest_first([(x[0], moment(x[1])) for x in own])
     def files(s, sid, frm):
-        out = []
+        out, s.links = [], set()
         for x in call(["borg", "list", "--json-lines", f"{s.repo}::{sid}"], s.pre, ok=(0, 1)).splitlines():
             d = json.loads(x); m = d.get("mode") or ""
+            if d.get("type") == "l": s.links.add("/" + d["path"].lstrip("/"))
             out.append(("/" + d["path"].lstrip("/"), d.get("type") == "d", sum(1 << (8 - i) for i, c in enumerate(m[1:10]) if c in "rwxst")))
         return out
     def bring(s, sid, frm, to, miss, over):
@@ -687,10 +692,12 @@ class Tar:
         gpg = f" | gpg --batch --yes --pinentry-mode loopback --passphrase-file {q(s.pf)} -d 2>/dev/null" if n.endswith(".gpg") else ""
         return call(["bash", "-c", f"set -o pipefail; {cat}{gpg} | {un} | {tail}"], **k)
     def files(s, sid, frm):
-        out = []      # (tar writes a line break in a name as \n, and any byte that isn't a letter as \ooo)
+        out, s.links = [], set()      # (tar writes a line break in a name as \n, and any byte that isn't a letter as \ooo)
         for x in s.read(sid, "LC_ALL=C tar --quoting-style=escape -t").split(b"\n"):
             x = re.sub(rb"\\([0-7]{3}|.)", lambda m: bytes([int(m.group(1), 8)]) if len(m.group(1)) == 3 else {b"n": b"\n", b"t": b"\t", b"r": b"\r", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"v": b"\v"}.get(m.group(1), m.group(1)), x)
             if x: out.append((os.path.join(s.base, os.fsdecode(x)).rstrip("/"), x.endswith(b"/"), 0))
+        if any(p == frm.rstrip("/") and not d for p, d, _ in out):      # (one file - or the folder was a link by then? Only the long list says)
+            if s.read(sid, f"LC_ALL=C tar --no-wildcards -tv -- {shlex.quote(os.path.relpath(frm, s.base))}").startswith(b"l"): s.links.add(frm.rstrip("/"))
         return out
     def bring(s, sid, frm, to, miss, over):      # (members as they're called in the archive; another user name's folder goes to this one)
         rel = os.path.relpath(frm, s.base)
@@ -701,11 +708,48 @@ class Tar:
 ENGINE = {"restic": Restic, "borg": Borg, "kopia": Kopia, "tar": Tar, "backrest": Backrest}
 def sources(j):
     return [real(x) for x in (j.get("sources") or [j.get("source", "")]) if x]
-def places(kind, j):      # (the folder in its backups, the folder here)
-    if kind == "backrest":
-        if j.get("maps") and not j.get("real_paths"): return [(m["snap"], m["host"]) for m in j["maps"]]
-        return [(p, p) for p in j.get("paths", [])]
-    return [(was(s), s) for s in sources(j)]
+def left_out(snap, p, d):      # does the plan leave out this folder, mounted inside its folder p? (or all that's in it)
+    names = snap.strip("/").split("/")
+    def fits(pat, N): return not N if not pat else any(fits(pat[1:], N[i:]) for i in range(len(N) + 1)) if pat[0] == "**" else bool(N) and fnmatch.fnmatchcase(N[0], pat[0]) and fits(pat[1:], N[1:])
+    for e in d.get("excludes") or []:
+        pat = [x for x in e.split("/") if x]
+        while pat[-1:] in (["*"], ["**"]): pat.pop()
+        if pat and any(fits(pat if e.startswith("/") else ["**"] + pat, names[:n]) for n in range(len([x for x in p.split("/") if x]) + 1, len(names) + 1)): return True
+    return False
+def plan_folders(d):      # what one destination of a Backrest plan reads: (the folder here, what Backrest's container calls it), as the app works it out
+    tidy = lambda p: p.rstrip("/") or "/"
+    P = [tidy(p if p.startswith("/") else "/" + re.sub(r"^(?:\./)+", "", p)) for p in d.get("paths") or []]
+    M = sorted([(tidy(m["snap"]), tidy(m["host"])) for m in d.get("maps") or []], key=lambda m: len(m[0]))
+    if not M: return [(p, p) for p in P]
+    if not d.get("real_paths"):      # (a mapping that has nothing to do with its folders isn't in any backup)
+        return [(h, m) for m, h in M if not P or any(under(p, m) or (under(m, p) and not left_out(m, p, d)) for p in P)]
+    out = []
+    for p in P:
+        top = [(m, h) for m, h in M if under(p, m)][-1:]
+        L = [(tidy(h.rstrip("/") + p[len(m.rstrip("/")):]), p) for m, h in top] + [(h, m) for m, h in M if m != p and under(m, p) and not left_out(m, p, d)]
+        out += L or [(p, p)]
+    return list(dict.fromkeys(out))
+def places(kind, j, ns=None):      # every folder of the job, as each of its places calls it → {here: the folder as the settings call it, to: where its files are,
+    # names: {place: what it's called in the backups there, newest way first}, inner: {name: what's in it but is another folder of the job}, mount, links}
+    if kind != "backrest": return [{"here": s, "to": s, "names": dict.fromkeys(range(1, len(dests(kind, j)) + 1), [was(s)]), "inner": {}, "mount": "", "links": []} for s in sources(j)]
+    D, out = [j] + list(j.get("merged_plans") or []), {}
+    for n in ns or [n for n in range(1, len(D) + 1) if not off(kind, j, n)] or range(1, len(D) + 1):
+        d, mine = D[n - 1], []
+        for here, name in plan_folders(d):
+            # (a folder behind a link is backed up as the place the link led to. The app wrote down where that was: the link isn't in the backup,
+            # and not on a new computer. Without that note: where it leads here, if it does)
+            k = (d.get("links_seen") or {}).get(here) or {}
+            to = k.get("real") or os.path.realpath(here)
+            N = [name] if d.get("maps") and not d.get("real_paths") else [k.get("name") or to, to, here, name]
+            N = list(dict.fromkeys(y for x in N for y in (was(x), x)))
+            e = out.setdefault(to, {"here": here, "to": to, "names": {}, "inner": {}, "mount": k.get("mount", ""), "links": []})
+            e["links"] += [x for x in k.get("links") or [] if x not in e["links"]]
+            e["names"].setdefault(n, []); e["names"][n] += [x for x in N if x not in e["names"][n]]
+            mine.append((to, was(name)))
+        # (a disk mounted inside another folder of the plan: its files go to its own place, never into the folder around it)
+        for to, name in mine:
+            for x in out[to]["names"][n]: out[to]["inner"].setdefault(x, []).extend(y for t, y in mine if y != x and under(y, x) and t != to and not under(t, to))
+    return list(out.values())
 
 def jobs():
     # (backups first: they hold permissions and links, a sync's copy often doesn't. Then the syncs, whose copy may be newer)
@@ -740,8 +784,8 @@ def pin(p):
             return dict(x.split("=", 1) for x in t.splitlines() if "=" in x)
         except (OSError, ValueError): pass
     return {}
-def away(p):   # the drive or share this folder was on isn't connected: files brought "back" would fill the system disk instead
-    mp = pin(p).get("mount", "")
+def away(p, mp=""):   # the drive or share this folder was on isn't connected: files brought "back" would fill the system disk instead. (mp: known already)
+    mp = mp or pin(p).get("mount", "")
     if mp and mp not in ("/", "/home", "/var", "/srv", "/opt", "/usr") and not under(HOME, mp): return "" if os.path.ismount(mp) else mp
     if not mp and p.startswith(("/media/", "/run/media/", "/mnt/")):
         a = p
@@ -757,20 +801,36 @@ def has_files(p):      # (anything but markers and temporary files)
 def there(p, root=False):
     return subprocess.call([*SUDO, "test", "-d", p]) == 0 if root else os.path.isdir(p)
 
-def in_copy(R, frm, to):     # its newest snapshots there that hold files of this folder → (id, when, files, folders' modes) or None
-    # → also: is it one file, not a folder (its place is then the folder it's in)
-    L = R.snaps(to, frm); base = frm.rstrip("/")
-    # (the newest backup may have been made after the files were gone, or while that folder was skipped: the newest one that has any)
-    for sid, when in L[:40]:
-        if R.__dict__.get("last", ("",))[0] != sid: R.last = (sid, R.files(sid, frm))
-        # (a link to a folder is only the link in a backup: what's behind it isn't there)
-        if any(p == base and not d for p, d, _ in R.last[1]) and not (os.path.islink(to) and os.path.isdir(to)):
-            up = os.path.dirname(base)
-            return sid, when, [(os.path.basename(base), False)], next((m for p, d, m in R.last[1] if p == up and d), 0), when != L[0][1], True
-        inside = [(p[len(base) + 1:], d) for p, d, _ in R.last[1] if p.startswith(base + "/")]
-        inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT and not under(os.path.join(to, p), NOTES)]     # (notes of a restore that was going on)
-        if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1], False
+def in_copy(R, names, to, inner):     # its newest snapshots there that hold files of this folder, under any of its names → (id, when, files, its folder's mode, are
+    # there newer ones, is it one file (its place is then the folder it's in), the name) or None
+    L = newest_first({sid: (sid, when) for f in names for sid, when in R.snaps(to, f)}.values()); R.link = ""
+    # (the newest backup may have been made after the files were gone, or while that folder was skipped: the newest one that has any. One with only
+    # the link in it is quick to look at: it never counts)
+    n = 0
+    for sid, when in L:
+        n += 1
+        if n > 40 and not R.link: break
+        for f in names:
+            base = f.rstrip("/")
+            if R.__dict__.get("last", ("",))[0] != sid: R.last = (sid, R.files(sid, f))
+            # (a link to a folder is only the link in a backup: what's behind it isn't there)
+            if any(p == base and not d for p, d, _ in R.last[1]) and not (os.path.islink(to) and os.path.isdir(to)):
+                if base in getattr(R, "links", ()) and not os.path.isfile(to): R.link = f; continue
+                up = os.path.dirname(base)
+                return sid, when, [(os.path.basename(base), False)], next((m for p, d, m in R.last[1] if p == up and d), 0), when != L[0][1], True, f
+            inside = [(p[len(base) + 1:], d) for p, d, _ in R.last[1] if p.startswith(base + "/") and not any(under(p, x) for x in inner.get(f, []))]
+            inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT and not under(os.path.join(to, p), NOTES)]     # (notes of a restore that was going on)
+            if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1], False, f
     return None
+def not_there(E, P, R):     # why no backup holds files of this folder: never "there's nothing" when they may be there under another name
+    link = any(getattr(r, "link", "") for r in R if r)
+    why = "only the link itself is in the backups there, not the files it led to" if link else "no backup there holds files of it"
+    if E["links"]: return why + f" (looked for as {' and '.join(dict.fromkeys(x for L in E['names'].values() for x in L))})"
+    known = [x for e in P for L in e["names"].values() for x in L]
+    other = sorted({x for r in R if r for x in getattr(r, "tops", ()) if not any(under(x, y) or under(y, x) for y in known)})
+    if other: why += (f". But they hold {', '.join(other[:5])}{', …' if len(other) > 5 else ''}, which isn't in the settings by that name: if {E['here']} was a link to "
+                      f"{'that' if len(other) == 1 else 'one of those'}, its files are there. Make the link again (sudo ln -s {shlex.quote(other[0]) if len(other) == 1 else 'FOLDER'} {shlex.quote(E['here'])}) and run this script again")
+    return why
 def check_backup(kind, j, only):
     # every place that is on is asked; those whose copy is as new as the newest (within a day: one run fills them one after the other)
     # are each compared: a USB drive last plugged in a month ago is never taken for the newest
@@ -779,20 +839,21 @@ def check_backup(kind, j, only):
     for n in R:
         try: R[n] = ENGINE[kind](j, n)
         except (No, OSError, KeyError, IndexError, ValueError) as e: bad.append((n, str(e) or type(e).__name__))
-    for frm, to in places(kind, j):
-        a = away(to)
-        if a: res.append({"to": to, "state": "away", "why": a}); continue
+    P = places(kind, j, sorted({*R, *(n for n in range(1, len(dests(kind, j)) + 1) if not off(kind, j, n))}))
+    for E in P:
+        to = E["to"]; a = away(to, E["mount"] or pin(E["here"]).get("mount", ""))
+        if a: res.append({"to": to, "here": E["here"], "state": "away", "why": a}); continue
         got = {}
         for n, r in R.items():
-            if not r or any(n == b for b, _ in bad): continue
-            try: got[n] = in_copy(r, frm, to)
+            if not r or n not in E["names"] or any(n == b for b, _ in bad): continue
+            try: got[n] = in_copy(r, E["names"][n], to, E["inner"])
             except (No, OSError, KeyError, ValueError) as e: bad.append((n, str(e) or type(e).__name__))
         got = {n: g for n, g in got.items() if g}
         if not got:
-            res.append({"to": to, "state": "error" if bad else "nocopy", "why": bad[0][1] if bad else "no backup there holds files of it"}); continue
+            res.append({"to": to, "state": "error" if bad else "nocopy", "why": bad[0][1] if bad else not_there(E, P, R.values())}); continue
         now = time.time() + 86400; top_t = max((g[1] for g in got.values() if g[1] < now), default=max(g[1] for g in got.values()))
         for n in got:
-            sid, when, inside, mode, older, one = got[n]
+            sid, when, inside, mode, older, one, frm = got[n]
             if one and os.path.basename(to) != os.path.basename(frm):      # (a folder Backrest saw under another name)
                 if not lost(os.path.dirname(to), [os.path.basename(to)], R[n].root): res.append({"to": to, "state": "ok"})
                 else: res.append({"to": to, "state": "error", "why": f"{to} is gone; it's called {frm} in the backup: bring it back by hand"})
@@ -805,9 +866,12 @@ def check_backup(kind, j, only):
             files = [p for p, d in inside if not d]; miss = [p for p in files if p in gone]
             cut, mine = half(at, files), sorted(half(at, files, "n"))
             # (a folder that's gone as a whole is asked for once, not file by file)
-            top = [p for p, _ in inside if p in gone and os.path.dirname(p) not in gone]
+            # (unless something in it isn't this folder's: then what's in it, one by one)
+            rest = [y[len(frm.rstrip("/")) + 1:] for y in E["inner"].get(frm, [])]; split = {x for x, d in inside if d and any(under(y, x) for y in rest)}
+            top = [p for p, _ in inside if p in gone and p not in split and (os.path.dirname(p) not in gone or os.path.dirname(p) in split)]
             res.append({"to": to, "dir": at, "frm": old, "one": inside[0][0] if one else "", "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) and not cut else "part", "cut": len(cut), "mine": len(mine), "mine_eg": mine[:3], "sid": sid, "when": shown(when),
-                        "older": older, "n": len(miss), "miss": top, "eg": miss[:3], "mode": mode, "odd": len(odd), "note": R[n].note, "off": off(kind, j, n)})
+                        "older": older, "n": len(miss), "miss": top, "all": files if rest else [], "eg": miss[:3], "mode": mode, "odd": len(odd), "note": R[n].note, "off": off(kind, j, n)})
+            if E["here"] != to: res[-1]["here"] = E["here"]
             if miss and (R[n].note or off(kind, j, n)): res[-1]["state"] = "unsure"
             if not miss and off(kind, j, n): res[-1]["state"] = "unsure"
     for n, why in bad:
@@ -983,10 +1047,24 @@ for d in reversed(need):
     if os.geteuid()==0 and s.st_uid: os.chown(d,s.st_uid,s.st_gid)
 print(1 if need else 0)"""
     return py(code, to, root=root).strip() == b"1"
-def put_marker(p, crumbs):    # the folder is the right one, and whole: its own .sync marker back (never over another one)
+def put_links(E):     # the links on the way to this folder that aren't here, made again. What's there under that name stays
+    for at, to in E["links"]:
+        x = call([sys.executable or "python3", "-I", "-c", """import os,sys
+a,t=sys.argv[1:]
+if os.path.lexists(a): print('' if os.path.realpath(a)==os.path.realpath(t) else f'{a} was a link to {t} on the old computer. It leads somewhere else here, and is left as it is'); sys.exit()
+if not os.path.isdir(t): print(f'{a} was a link to {t}: not made again, as {t} is not there'); sys.exit()
+if a.split('/')[1] in ('etc','usr','bin','sbin','lib','lib32','lib64','libx32','boot','dev','proc','sys'): print(f'{a} was a link to {t}: make it yourself, it is in a folder of the system'); sys.exit()
+need,d=[],os.path.dirname(a)
+while not os.path.isdir(d): need.append(d); d=os.path.dirname(d)
+s=os.stat(d)
+for x in need[::-1]: os.mkdir(x,0o755); os.chown(x,s.st_uid,s.st_gid)
+os.symlink(t,a); os.lchown(a,s.st_uid,s.st_gid)
+print(f'made the link again: {a} -> {t}')""", at, to], root=True).decode(errors="replace").strip()
+        if x: print(x)
+def put_marker(p, crumbs, here=""):    # the folder is the right one, and whole: its own .sync marker back (never over another one)
     if not local(p):
         return
-    f, rec = p.rstrip("/") + "/.sync", pin(p)
+    f, rec = p.rstrip("/") + "/.sync", pin(p) or pin(here or p)
     if not os.path.lexists(f):
         body = "# backupmanager .sync safety marker: syncs and backups only run while this file is here.\n" + \
             "".join(f"{k}={rec[k]}\n" for k in ("id", "created", "generation", "host", "mount", "filesystem") if rec.get(k)) if rec.get("id") else ""
@@ -996,14 +1074,14 @@ def put_marker(p, crumbs):    # the folder is the right one, and whole: its own 
             call(["sh", "-c", '[ -e "$1" ] || [ -L "$1" ] || cat > "$1"', "sh", f], root=True, data=body.encode())
     if not os.path.lexists(p.rstrip("/") + "/" + LEFT[1]):     # (its breadcrumb is written again by the job's next run)
         for c in crumbs or []:
-            if c.get("id") and c.get("role") != "destination" and c.get("path") in (p, was(p)):
+            if c.get("id") and c.get("role") != "destination" and c.get("path") in (p, was(p), here or p, was(here or p)):
                 try: os.unlink(CFG + f"/hooks/crumbs/{os.path.basename(str(c['id']))}.seen")
                 except OSError: pass
 
 J = {k: (kind, j) for k, kind, j in jobs()}
 if KC == "jobs":       # key \t kind \t name \t what \t how many destinations \t its units
     for k, (kind, j) in J.items():
-        what = ", ".join(t for _, t in places(kind, j)) if kind != "sync" else f"{j.get('source')} {'<->' if j.get('mode') == 'bisync' else '->'} {', '.join(dests(kind, j))}"
+        what = ", ".join(dict.fromkeys(E["here"] for E in places(kind, j))) if kind != "sync" else f"{j.get('source')} {'<->' if j.get('mode') == 'bisync' else '->'} {', '.join(dests(kind, j))}"
         print("\t".join([k, kind, str(j.get("label") or j.get("plan_id") or j.get("name") or j.get("id")), what, str(len(dests(kind, j))), " ".join(units(kind, j))]))
 elif KC == "some":     # --from=local|cloud: its places of that kind (nothing: all of them)
     kind, j = J[KARG[0]]
@@ -1041,6 +1119,7 @@ elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure 
         elif s == "unseen": print(f"not looked at: {t} - {r['why']}. If it holds newer files, run this again when it's there")
         elif s == "blind": print(f"not looked at: {t} - {r['why']}. This sync deletes there what isn't here, so it stays off until that was compared")
         else: print(f"couldn't look: {r['why']}")
+        if r.get("here", t) != t: print(f"  ({r['here']} in the settings: a link led from there to {t})")
         if r.get("note"): print(f"  ({r['note']})")
         if r.get("mine"): print(f"  ({r['mine']} file(s) here were changed after a restore that didn't finish, and are left as they are - have a look at them: {', '.join(r['mine_eg'])}{', …' if r['mine'] > 3 else ''})")
         if r.get("older"): print(f"  (newer backups hold nothing of {t}: this is the newest that does)")
@@ -1078,7 +1157,7 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
                 continue
             # (the folder itself is made here, and some tools leave it as it's made: what the backup says about it counts)
             to = r["dir"]; new = folder(to, root)
-            miss = [r["one"]] if r["one"] else None
+            miss = [r["one"]] if r["one"] else r.get("all") or None
             if KC == "bring":       # (another place may have brought some of them back already)
                 gone = lost(to, r["miss"], root); miss = [x for x in r["miss"] if x in gone]
                 if not miss: continue
@@ -1103,14 +1182,20 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
             if x not in bad: bad.append(x)
     if bad:
         print("\n".join(bad)); sys.exit(1)
+    try:
+        for E in places(kind, j) if kind == "backrest" else []: put_links(E)
+    except (No, OSError) as e:
+        print(f"a link couldn't be made again: {e}")
 elif KC == "fine":     # "it's fine as it is": what its restores left is as it should be
     for n in notes():
         if n["key"] == KARG[0]: drop_note(n["file"])
 elif KC == "marker":
     kind, j = J[KARG[0]]
     try:
-        for p in ([real(j["source"])] if kind == "sync" else [t for _, t in places(kind, j)]):
-            if os.path.isdir(p): put_marker(p, j.get("crumbs"))
+        if kind == "sync" and os.path.isdir(real(j["source"])): put_marker(real(j["source"]), j.get("crumbs"))
+        for E in places(kind, j) if kind != "sync" else []:
+            if os.path.isdir(E["to"]): put_marker(E["to"], j.get("crumbs"), E["here"])
+            put_links(E)
     except (No, OSError) as e:
         print(e); sys.exit(1)
 elif KC == "twoway":
@@ -1488,6 +1573,7 @@ bring() {   # bring KEY [whole] → true when nothing is missing any more
     if [ "$DRY" = 1 ]; then say "   would bring the missing files back"; return 1; fi
     say "   Bringing them back… (this can take long)"
     E=$(D "$how" "$1") || { bad=1; warn "$E"; }
+    [ -n "$bad" ] || [ -z "$E" ] || say "$E" | sed 's/^/   /'
     # shellcheck disable=SC2086
     look "$1" $ONLY; say "$SAID" | sed 's/^/   /'
     [ "${KINDOF[$1]}" = sync ] && BACKSYNC=1
@@ -1564,7 +1650,9 @@ for key in "${KEYS[@]}"; do
         E=$(D rootconf "$key") || { PLAN[$key]=pause; WHY[$key]="$E - open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files"; }
     fi
     # (its own .sync marker first: without it the job won't run)
-    [ "${PLAN[$key]}" = on ] && [ "$DRY" = 0 ] && { E=$(D marker "$key") || warn "Couldn't put the .sync marker back for ${WHATIS[$key]}: $E"; }
+    [ "${PLAN[$key]}" = on ] && [ "$DRY" = 0 ] && {
+        if E=$(D marker "$key"); then [ -z "$E" ] || say "$E" | sed 's/^/   /'
+        else warn "Couldn't put the .sync marker back for ${WHATIS[$key]}: $E"; fi; }
     while IFS=$'\t' read -r unit sys state; do
         [ -n "$unit" ] && [ "$state" = enabled ] || continue
         case " ${UNITS_OF[$key]} " in *" ${unit%.*} "*) ;; *) continue ;; esac

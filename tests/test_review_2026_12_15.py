@@ -1959,10 +1959,13 @@ def test_old_lists_never_write_an_old_job():
     async def check(app, pilot):
         app.state["restic_jobs"] = [new]
         wrote, said = [], []
-        app._regenerate_job = lambda k, j: wrote.append(j) or (True, "")
+        real, BM.write_whole_job = BM.write_whole_job, lambda k, j, st: wrote.append(j) or (True, "")
         app._result = lambda t, ok, text: said.append(text)
         app._doctor_run = lambda: None
-        app._doctor_fix("restic", old, "regen")
+        try:
+            app._doctor_fix("restic", old, "regen")
+        finally:
+            BM.write_whole_job = real
         assert wrote == [new]
         app.state["restic_jobs"] = []
         app._doctor_fix("restic", old, "regen")
@@ -2054,8 +2057,11 @@ def test_damaged_settings_are_said_once_and_never_over_a_window():
             await pilot.pause(0.3)
             app._say_damaged_settings()
             assert not said, "never over an open window"
-            app.pop_screen()
-            await pilot.pause(0.2)
+            for _ in range(40):      # (on a busy computer another start-up window may have come in between)
+                if len(app.screen_stack) == 1:
+                    break
+                app.pop_screen()
+                await pilot.pause(0.2)
             app._say_damaged_settings()
             app._say_damaged_settings()
             assert len(said) == 1

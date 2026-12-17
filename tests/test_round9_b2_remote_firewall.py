@@ -109,6 +109,11 @@ def test_one_computer_goes_above_the_ban_for_everyone(monkeypatch, tmp_path):
     # (and where it would have to: said, nothing changed)
     plan, _r, _t = _add(monkeypatch, tmp_path, list(reversed(before)), ("allow", "8080", "tcp", "192.168.1.0/24", ""))
     assert not plan["cmds"] and "192.168.1.66" in plan["problem"]
+    # (which rule it's about is said: "Turn ufw on" plans several; and the command given does take that ban away)
+    assert plan["problem"].startswith("“allow 8080/tcp from 192.168.1.0/24” has to go above “deny 8080/tcp from anywhere”")
+    hint = BM.re.search(r"\(sudo (ufw delete [^)]*)\)", plan["problem"]).group(1)
+    said, after, _t = _ufw_run(tmp_path, [["ufw", *b.split()] for b in reversed(before)] + [BM.shlex.split(hint)])
+    assert "FAILED" not in said and _says(after[4]) == ["deny 8080/tcp from anywhere"], said
 
 
 def test_bans_go_above_what_they_block(monkeypatch, tmp_path):
@@ -181,6 +186,38 @@ def test_a_rule_that_failed_leaves_the_old_order(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "_fw_after", lambda title, rc, out, backup: shown.append(rc))
     App._fw_run_worker.__wrapped__(app, "t", plan["cmds"], plan=plan)
     assert shown == [1] and ran[-1][:2] == ["ufw", "insert"] and "my SSH" in ran[-1]
+
+
+def test_a_ban_added_while_the_form_was_open(monkeypatch, tmp_path):
+    """The places were counted when the form opened. fail2ban's "ufw insert 1 deny from X" meanwhile moved them all, and the limit
+    went above that ban."""
+    before = [["ufw", "allow", "22"]]
+    _s, then, _t = _ufw_run(tmp_path, before)
+    plan = BM.ufw_place_all(then, [("limit", "22", "tcp", "", "SSH")])
+    before.append(["ufw", "insert", "1", "deny", "from", BAN, "to", "any"])
+    _s, now, _t = _ufw_run(tmp_path, before)
+
+    def press(rules):
+        ran, shown = [], []
+        monkeypatch.setattr(BM, "ufw_read_rules", lambda root="/": copy.deepcopy(rules))
+        monkeypatch.setattr(BM, "_sudo_out", lambda *c, timeout=20: (ran.append(list(c)), (0, "Rule inserted"))[1])
+        monkeypatch.setattr(BM, "fw_backup", lambda t: "/nonexistent")
+        monkeypatch.delenv("SSH_CONNECTION", raising=False)
+        app = _bare(monkeypatch)
+        monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
+        monkeypatch.setattr(app, "_fw_after", lambda title, rc, out, backup: shown.append((rc, out)))
+        App._fw_run_worker.__wrapped__(app, "t", plan["cmds"] + [["ufw", "--force", "enable"]], plan=copy.deepcopy(plan))
+        return ran, shown
+    ran, _shown = press(now)
+    assert ran[-1] == ["ufw", "--force", "enable"], "what comes after the rules still does"
+    _s, after, _t = _ufw_run(tmp_path, before + ran)
+    assert _says(after[4]) == [f"deny any from {BAN}/32", "limit 22/tcp from anywhere (SSH)", "allow 22 from anywhere"]
+    # (it can't be placed any more: nothing is run, and why is said. Not readable now: as planned)
+    ban = {**now[4][0], "note": ""}
+    wide = {**ban, "src": BM.ipaddress.ip_network("0.0.0.0/0")}
+    ran, shown = press({4: [wide, ban], 6: []})
+    assert ran == [] and shown[0][0] == 1 and BAN in shown[0][1]
+    assert press(None)[0] == plan["cmds"] + [["ufw", "--force", "enable"]]
 
 
 def test_rules_that_cannot_be_read(monkeypatch):
@@ -327,6 +364,18 @@ def test_key_setup_never_replaces_a_key(keys, monkeypatch, case):
     assert app.state["ssh_hosts"][0]["key_file"] == str(key)
 
 
+def test_a_lone_pub_is_kept_and_used(keys):
+    """The .pub picked, with its key on a stick or in an agent: "id.pub.pub" was looked for. And ssh-keygen replaces a .pub without
+    a question."""
+    app, pub = keys.app, keys.dir / "agent.pub"
+    shutil.copy2(f"{keys.key}.pub", pub)
+    was = pub.read_text()
+    app._run_ssh_key_wizard({"target": "alex@nas", "gen_new": True, "key_name": "agent", "selected_pub": ""})
+    assert pub.read_text() == was and not (keys.dir / "agent").exists() and not keys.copied.exists()
+    app._run_ssh_key_wizard(app._ssh_key_cfg("alex", "nas", "22", str(pub)))
+    assert pub.read_text() == was and not (keys.dir / "agent").exists() and keys.copied.read_text() == was
+
+
 def test_a_new_key_is_still_made(keys):
     """... where there's none; and "a brand-new one" under a name that's taken is refused, not asked about."""
     app = keys.app
@@ -417,7 +466,7 @@ def test_a_comment_behind_a_section_loses_no_device(heads):
     t, priv, psks, _kept, dropped = BM.wg_takeover_plan(text)
     assert [(p["public_key"], p["allowed_ips"]) for p in t["peers"]] == [(A, "10.8.0.2/32"), (B, "10.8.0.3/32")]
     assert t["role"] == "server" and priv == S and psks == {A: S} and t["peers"][1]["name"] in ("laptop", "peer2")
-    assert BM.wg_takeover_problem(text, t) == "" and len(BM.wg_parse_any(text)["peers"]) == 2
+    assert BM.wg_peers_problem(text, t) == "" and len(BM.wg_parse_any(text)["peers"]) == 2
     assert "Odd = 1" in str(dropped) and S[:20] not in str(dropped), "never a key on the screen"
     conf, key = BM.parse_wg_conf(text.replace(f"PresharedKey = {S}\n", ""))
     assert key == S and len(conf["peers"]) == 2
@@ -645,3 +694,28 @@ def test_the_remote_script_has_no_third_state(tmp_path):
         assert (x.rc, x.key, x.up, x.log) == (7, "", True, ""), x
     x = _install(tmp_path, "0", "0", "K", "0", up=False)      # (not running: the new key counts from its first start)
     assert (x.rc, x.key, x.up) == (0, "NEW", False)
+
+
+async def test_an_import_keeps_out_the_servers_it_can_find(bm, monkeypatch, tmp_path):
+    """One server's name that can't be looked up took every server's address off the list, the gateway's too: the tunnel swallowed its
+    own packets. And a server with an IPv6 address was called "none, couldn't be looked up"."""
+    monkeypatch.setattr(bm, "resolve_targets", lambda x: ([], "no") if "office" in x else ([f"{x}/128" if ":" in x else f"{x}/32"], "") if x
+                        else ([], ""))
+    assert bm.wg_endpoint_ips([{"endpoint": "office.example.com:1"}, {"endpoint": "203.0.113.9:1"}]) == (["203.0.113.9/32"], "office.example.com")
+    monkeypatch.setattr(bm, "wg_ssh_client", lambda: "198.51.100.7")
+    monkeypatch.setattr(bm, "wg_via_tunnel", lambda c, t: False)
+    monkeypatch.setattr(bm, "wg_pubkey", lambda p: "PUB")
+    app, done = _bare(monkeypatch, wg_tunnels=[]), []
+    monkeypatch.setattr(app, "_wg_finish_new", lambda t, priv, start, boot, fw, note: done.append((t, note)))
+    f = tmp_path / "vpn.conf"
+    for first, second in (("office.example.com", "203.0.113.9"), (None, "[2001:db8::9]")):
+        f.write_text("[Interface]\nPrivateKey = x\nAddress = 10.8.0.2/24\n" + (f"[Peer]\nPublicKey = A\nAllowedIPs = 10.20.0.0/16\n"
+                     f"Endpoint = {first}:51820\n" if first else "") + f"[Peer]\nPublicKey = B\nAllowedIPs = 0.0.0.0/0\nEndpoint = {second}:51820\n")
+        app._wg_import()
+        modal, cb = app.windows[-1]
+        cb(_answers(modal, file=str(f), start=False, boot=False))
+        t, note = done[-1]
+        assert ("couldn't be looked up" in note) == bool(first), note
+        if first:
+            assert "office.example.com" in note and t["routing"]["exclude"] == ["198.51.100.7/32", "203.0.113.9/32"]
+            assert not bm.wg_covers(t["peers"][1]["allowed_ips"], "203.0.113.9") and t["peers"][0]["allowed_ips"] == "10.20.0.0/16"

@@ -761,7 +761,7 @@ def _ufw_target(port: str, proto: str, apps: list[str] | None) -> tuple[str, str
 
 def _ufw_tail(app: str, proto: str, port: str, src: str) -> list[str]:
     return (["proto", proto] if proto != "any" else []) + ["from", src or "any", "to", "any"] + \
-        (["app", app] if app else ["port", port])
+        (["app", app] if app else ["port", port] if port != "any" else [])
 
 
 def ufw_rule_cmds(action: str, port: str, proto: str, src: str, note: str = "", apps: list[str] | None = None) -> list[list[str]]:
@@ -809,8 +809,11 @@ def ufw_place(rules: dict | None, action: str, port: str, proto: str, src: str, 
             # (going above the wide ban would take it above a narrower one that stands below it)
             lost = [r for i, r in near if i > pos and r["act"] not in UFW_LETS_IN and not _ufw_holds(r, new)]
             if lost:
-                plan["problem"] = (f"This rule has to go above “{ufw_rule_says(rest[pos])}” to work, and then “{ufw_rule_says(lost[0])}”, "
-                                   "which stands below that, would no longer block. Nothing was changed. Delete that one, add this "
+                b = lost[0]
+                how = "" if b["part"] else " (sudo " + shlex.join(["ufw", "delete", b["act"], *([b["log"]] if b["log"] else []), *_ufw_tail(
+                    b["app"], "any" if b["app"] else b["proto"], b["port"], str(b["src"]) if b["src"].prefixlen else "")]) + ")"
+                plan["problem"] = (f"“{ufw_rule_says(new)}” has to go above “{ufw_rule_says(rest[pos])}” to work, and then “{ufw_rule_says(b)}”, "
+                                   f"which stands below that, would no longer block. Nothing was changed. Delete that last one{how}, add this "
                                    "rule, then add the ban again: a ban goes above what it blocks.")
                 return plan
         stay = at is None and pos == len(rest)

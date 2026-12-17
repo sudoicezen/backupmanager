@@ -138,6 +138,16 @@
                     self.call_from_thread(self._fw_no_backup, title, cmds, backup, plan)
                     return
             armed = False
+            # (planned anew on the rules as they are now: one added while the form was open, by fail2ban say, moves every number, and a
+            # limit went above its ban)
+            now = ufw_read_rules() if plan else None
+            if plan and now:
+                fresh = ufw_place_all(now, plan["specs"])
+                if fresh["problem"]:
+                    self._fw_armed = False
+                    self.call_from_thread(self._fw_after, title, 1, fresh["problem"], backup)
+                    return
+                cmds, plan = fresh["cmds"] + cmds[len(plan["cmds"]):], fresh
             ufw = any(c and c[0] == "ufw" for c in cmds)
             if os.environ.get("SSH_CONNECTION") and backup and os.path.isdir(backup) and \
                     (ufw or any(c and c[0] in ("iptables", "ip6tables", "iptables-restore", "ip6tables-restore")

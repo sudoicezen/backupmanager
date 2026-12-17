@@ -201,7 +201,7 @@ zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{RE
             f'[ "$(realpath -e -- "$SRC" 2>/dev/null)" = {q(os.path.realpath(job["source"]))} ] || '
             'fail "$SRC leads somewhere else now than when this replication was saved - not sent. If you moved it, save the '
             'replication again"\n')
-        body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
+        body = f"""UP=$(dirname "$SRC"); SNAPDIR="${{UP%/}}/.{REP_PREFIX}-$(basename "$SRC")"   # (right under /, like /home: one slash)
 # (a disk mounted at its own folder, /mnt/data: the folder beside it is on another disk, and Btrfs can't put a snapshot
 # there - its snapshots go in a folder inside it instead)
 fs_of() {{ findmnt -nvo UUID -T "$1" 2>/dev/null | tail -n 1; }}

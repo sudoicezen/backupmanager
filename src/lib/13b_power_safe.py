@@ -99,6 +99,23 @@ def flush_fd(fd: int) -> None:
             raise
 
 
+def write_flushed(path: Path, text: str) -> None:
+    """A small file, on the disk when this returns: what's noted about it elsewhere counts on it."""
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        flush_fd(fh.fileno())
+
+
+def flush_folder(folder: Path) -> None:
+    """The names in a folder, to its disk."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flush_fd(fd)
+    finally:
+        os.close(fd)
+
+
 # A sync that was cut off. A note says when a run began to write; it goes when the run's files are on the disk. One
 # that's still there after a restart: files changed on the copy since then are compared by what's IN them, once, and put
 # right from the good side (rclone and rsync compare size and date, and both are right on a file of zeros).

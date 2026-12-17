@@ -172,6 +172,19 @@ def _is_under(path: str, root: str) -> bool:
     return root != "/" and (path == root or path.startswith(root + "/"))
 
 
+def drive_looks_away(folder: str) -> bool:
+    """Is this the empty folder a disk that isn't plugged in leaves behind? Only in the usual places for disks, or on a line of
+    /etc/fstab. What counts is the nearest mount point above it: an empty folder ON a mounted drive is just a new folder."""
+    path = os.path.abspath(os.path.expanduser(folder))
+    top = path
+    while not os.path.ismount(top):
+        top = os.path.dirname(top)
+    if any(_is_under(path, mp) and not _is_under(top, mp) for mp in fstab_mount_points()):
+        return True
+    return bool(re.match(r"^/(mnt|media|run/media)/", path + "/")) and \
+        top in ("/", "/mnt", "/media", "/run", "/run/media") and _empty_dir(path)
+
+
 def unmounted_drive_problem(location: str, mounts: list[dict] | None = None,
                             pin: dict | None = None) -> str | None:
     """Why this local folder looks like it's sitting where a drive or mount should be, or None."""
@@ -238,7 +251,7 @@ def write_marker(location: str, info: dict) -> tuple[bool, str]:
             return False, ((res.stderr or res.stdout).strip().splitlines() or ["rclone rcat failed"])[-1]
         return True, ""
     try:
-        Path(_marker_file(location)).write_text(text)  # never creates the folder itself
+        write_flushed(Path(_marker_file(location)), text)  # never creates the folder itself
         return True, ""
     except OSError as e:
         return False, e.strerror or str(e)
@@ -704,6 +717,8 @@ location=$P"
                     return 0
                 fi
             fi
+            # (on its disk before it's recorded: after a power cut the record was there and the marker empty - "replaced", for ever)
+            if declare -F bm_flush_one >/dev/null && ! bm_flush_one "$D"; then return 0; fi
         fi
     fi
     local REC
@@ -788,21 +803,47 @@ def crumb_write(folder: str, cid: str, role: str, jobs: list[str]) -> bool:
             "created": old.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S"),
             "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "about": "backupmanager breadcrumb: identifies this folder for its backup jobs, so a missing or "
-                     "moved one is noticed and found again. Safe to keep; delete it and the next save rewrites it."}
+                     "moved one is noticed and found again. Keep it: without it the jobs stop until 🩺 Setup Doctor › 🧭 puts it back."}
     tmp = p / (CRUMB_NAME + ".tmp")
     try:
         try:
-            tmp.write_text(json.dumps(data, indent=2) + "\n")
+            write_flushed(tmp, json.dumps(data, indent=2) + "\n")
             os.replace(tmp, p / CRUMB_NAME)
+            flush_folder(p)      # (first this, then the note that it's there: after a power cut the note was there and it wasn't)
         except OSError:     # (a full disk: no half note left in your folder)
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
             raise
         CRUMB_STATE_DIR.mkdir(parents=True, exist_ok=True)
-        (CRUMB_STATE_DIR / f"{cid}.seen").touch()
+        seen, disk = CRUMB_STATE_DIR / f"{cid}.seen", crumb_disk(str(p))
+        if not seen.exists() or (disk and seen.read_text(errors="replace").strip() != disk):
+            seen.write_text(disk + "\n" if disk else "")
         return True
     except OSError:
         return False
+
+
+def crumb_disk(folder: str) -> str:
+    """Which file system a folder is on, as the scripts write it down beside "a breadcrumb is there" ("" = can't be told)."""
+    rc, out = _run_quiet(["bash", "-c", CRUMB_DISK_BASH + 'bm_disk_of "$1"', "disk", folder], timeout=15)
+    return out.strip() if rc == 0 else ""
+
+
+def crumb_cut_off(folder: str, cid: str) -> bool:
+    """The breadcrumb that was here is empty or gone, and this is still the same place for certain (a power cut took it): the
+    scripts' own check (bm_crumb_cut). For a folder that can't be told, False."""
+    rc, _o = _run_quiet(["bash", "-c", crumb_fn_bash("") + 'bm_crumb_cut "$1" "$2"', "cut", folder, cid], timeout=30)
+    return rc == 0
+
+
+def folder_holds(path: str) -> str:
+    """In a few words: which disk a folder is on, and what's in it."""
+    mp, src = local_mount_info(path)
+    try:
+        names = sorted(os.listdir(path))
+    except OSError as e:
+        return f"it can't be looked into ({e.strerror or e})"
+    return f"on {src or 'a disk'} (mounted at {mp}), " + ("empty" if not names else ", ".join(names[:5]) + (" …" if len(names) > 5 else ""))
 
 
 def crumb_places(kind: str, job: dict) -> list[tuple[str, str]]:
@@ -834,7 +875,13 @@ def ensure_job_crumbs(kind: str, job: dict) -> dict:
             (uuid.uuid5(uuid.NAMESPACE_URL, "bm-crumb:" + os.path.realpath(path)).hex if role == "destination"
              else uuid.uuid4().hex)
         try:
-            if os.path.isdir(path) and (role == "destination" or any(os.scandir(path))):
+            # (a destination that had one, and hasn't now: an unplugged drive leaves its bare folder behind, and a breadcrumb put there let
+            # the next backups go onto this computer's own disk. The Doctor's 🧭 takes it when it's meant so)
+            if role == "destination" and not on_disk and (CRUMB_STATE_DIR / f"{cid}.seen").exists():
+                fits = crumb_cut_off(path, cid)
+            else:
+                fits = role == "destination" or any(os.scandir(path))
+            if os.path.isdir(path) and fits:
                 crumb_write(path, cid, role, [name])
         except OSError:
             pass
@@ -859,13 +906,18 @@ def crumb_accept(state: dict, path: str) -> list[tuple[str, dict, list]]:
     return out
 
 
+def crumb_fn_bash(job: str) -> str:
+    return CRUMB_BASH.replace("@@STATE@@", _bash_dq(str(CRUMB_STATE_DIR))).replace("@@JOB@@", _bash_dq(job)).replace(
+        "@@MADE@@", _bash_dq(str(backup_logs_dir("tar"))))
+
+
 def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS") -> str:
     """Bash: crumb_guard / crumb_write and the ids of this job's sources (CRUMB_SRC_IDS) and destinations."""
     ids = ensure_job_crumbs(kind, job)
     srcs = [os.path.expanduser(s) for s in job_sources(job)]
     dsts = [os.path.expanduser(r["repo"]) if _is_local(r["repo"]) and kind != "kopia" else "" for r in restic_repos(job)]
     q = shlex.quote
-    return (DEST_THERE_BASH + CRUMB_BASH.replace("@@STATE@@", _bash_dq(str(CRUMB_STATE_DIR))).replace("@@JOB@@", _bash_dq(f"{kind}:{job.get('name')}")) +
+    return (DEST_THERE_BASH + crumb_fn_bash(f"{kind}:{job.get('name')}") +
             "CRUMB_SRC_IDS=(" + " ".join(q(ids.get(s, "")) for s in srcs) + ")\n"
             "CRUMB_DST_PATHS=(" + " ".join(q(d) for d in dsts) + ")\n"
             "CRUMB_DST_IDS=(" + " ".join(q(ids.get(d, "")) for d in dsts) + ")\n")
@@ -909,8 +961,20 @@ bm_dest_there() {   # bm_dest_there [COMMAND…] — is it still that place? Ask
 """
 
 
-CRUMB_BASH = r"""# --- breadcrumbs (generated by backupmanager): is this the right folder / drive? ---
+CRUMB_DISK_BASH = r"""
+bm_disk_of() {   # FOLDER → which file system it's on, the same after a restart ("" = can't be told: a network share, some USB adapters)
+    local U R F
+    read -r F < <(findmnt -n -o FSTYPE -T "$1" 2>/dev/null | tail -n 1)
+    read -r U < <(findmnt -n -o UUID -T "$1" 2>/dev/null | tail -n 1)
+    if [[ "$F" == zfs ]]; then U=$(stat -f -c %i -- "$1" 2>/dev/null); R=/
+    else read -r R < <(findmnt -n -o FSROOT -T "$1" 2>/dev/null | tail -n 1); fi      # (Btrfs: the subvolume too, they share one id)
+    [[ -n "$U" && -n "$R" ]] && printf '%s\n' "$F $U $R"
+    return 0
+}
+"""
+CRUMB_BASH = CRUMB_DISK_BASH + r"""# --- breadcrumbs (generated by backupmanager): is this the right folder / drive? ---
 CRUMB_NAME=".backupmanager-crumb.json"
+CRUMB_MADE="@@MADE@@"     # (where tar jobs list the archives they made)
 CRUMB_STATE="@@STATE@@"
 CRUMB_INFO=""
 crumb_write() {   # crumb_write ROLE PATH ID  (under another name first: on a full disk no empty note stays behind; *.tmp: syncs leave it out)
@@ -918,23 +982,48 @@ crumb_write() {   # crumb_write ROLE PATH ID  (under another name first: on a fu
     P=${P//\\/\\\\}; P=${P//\"/\\\"}; P=${P//$'\n'/\\n}; P=${P//$'\t'/\\t}
     J=${J//\\/\\\\}; J=${J//\"/\\\"}
     if ! { printf '{\n  "backupmanager_crumb": 1,\n  "id": "%s",\n  "role": "%s",\n  "path": "%s",\n  "host": "%s",\n  "jobs": ["%s"],\n  "created": "%s"\n}\n' \
-        "$3" "$1" "$P" "$(uname -n)" "$J" "$(date +%Y-%m-%dT%H:%M:%S)" > "$T" && [[ -s "$T" ]] && mv -f -- "$T" "$2/$CRUMB_NAME"; } 2>/dev/null; then
+        "$3" "$1" "$P" "$(uname -n)" "$J" "$(date +%Y-%m-%dT%H:%M:%S)" > "$T" && [[ -s "$T" ]] && bm_crumb_place "$T" "$2/$CRUMB_NAME"; } 2>/dev/null; then
         rm -f -- "$T" 2>/dev/null
         return 1
     fi
-    mkdir -p "$CRUMB_STATE" && : > "$CRUMB_STATE/$3.seen"
+    bm_crumb_seen "$2" "$3"
+}
+# (on the drive first, then the note that it's there: a power cut left the note without the breadcrumb, and the job never ran again)
+bm_crumb_place() { if declare -F bm_place >/dev/null; then bm_place "$1" "$2"; else mv -f -- "$1" "$2"; fi; }
+bm_crumb_seen() {   # PATH ID: "this breadcrumb is there", and on which file system
+    local D F="$CRUMB_STATE/$2.seen"; D=$(bm_disk_of "$1")
+    [[ -e "$F" ]] && [[ -z "$D" || "$(head -n 1 -- "$F" 2>/dev/null)" == "$D" ]] && return 0
+    mkdir -p "$CRUMB_STATE" && { [[ -n "$D" ]] && printf '%s\n' "$D"; :; } > "$F"
+}
+bm_crumb_blank() { [[ -r "$1" && -z "$(tr -d '\0' < "$1" 2>/dev/null | head -c 1)" ]]; }     # (nothing in it, or only zeros: a full disk or a power cut)
+bm_crumb_cut() {   # PATH ID → true: its breadcrumb is empty or gone, and this is the same place for certain: the file system it was written on, and
+    # either the empty breadcrumb itself or this job's kind of backups in it. Anything less may be another drive, or the bare folder of one that's away
+    local P="${1%/}" WAS L N
+    WAS=$(head -n 1 -- "$CRUMB_STATE/$2.seen" 2>/dev/null)
+    [[ -n "$WAS" && -d "$P" && "$(bm_disk_of "$P")" == "$WAS" ]] || return 1
+    if [[ -e "$P/$CRUMB_NAME" ]]; then [[ -f "$P/$CRUMB_NAME" ]] && bm_crumb_blank "$P/$CRUMB_NAME"; return; fi
+    [[ -s "$P/config" && -d "$P/data" ]] && return 0      # (restic, Borg)
+    for L in "$CRUMB_MADE"/.*.made."$(printf '%s' "$P" | md5sum | cut -c1-12)" "$CRUMB_MADE"/.*.made."$(printf '%s' "$P/" | md5sum | cut -c1-12)"; do
+        N=$(tail -n 1 -- "$L" 2>/dev/null); [[ -n "$N" && -s "$P/$N" ]] && return 0      # (tar: the newest one made there)
+    done
+    return 1
 }
 crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (CRUMB_INFO says why)
     local ROLE="$1" P="${2%/}" ID="$3"
     CRUMB_INFO=""
     [[ -n "$ID" && -n "$P" ]] || return 0
-    if [[ -s "$P/$CRUMB_NAME" ]]; then   # (an empty one says nothing: a full disk left it)
-        grep -q "\"id\": *\"$ID\"" "$P/$CRUMB_NAME" && return 0
+    if [[ -s "$P/$CRUMB_NAME" ]] && ! bm_crumb_blank "$P/$CRUMB_NAME"; then   # (an empty one says nothing: a full disk left it)
+        grep -q "\"id\": *\"$ID\"" "$P/$CRUMB_NAME" && { bm_crumb_seen "$P" "$ID"; return 0; }
         CRUMB_INFO="a different folder or drive is at $P (its breadcrumb belongs to something else) - wrong drive plugged in? (A new one on purpose: Setup Doctor › 🧭)"
         return 1
     fi
+    if [[ -e "$CRUMB_STATE/$ID.seen" ]] && bm_crumb_cut "$P" "$ID"; then
+        crumb_write "$ROLE" "$P" "$ID"
+        declare -F log_line >/dev/null && log_line "NOTE: the breadcrumb at $P was empty or gone (a power cut?) - it's the same disk and folder, so it was written again"
+        return 0
+    fi
     if [[ -e "$CRUMB_STATE/$ID.seen" ]]; then
-        CRUMB_INFO="the breadcrumb at $P is gone - drive not plugged in / not mounted, or the folder was replaced or moved (Setup Doctor › 🧭 can find it)"
+        CRUMB_INFO="the breadcrumb at $P is gone - drive not plugged in / not mounted, or the folder was replaced or moved (Setup Doctor › 🧭 finds it, or takes this one if it's right)"
         return 1
     fi
     if [[ "$ROLE" == source ]]; then

@@ -94,6 +94,9 @@
                 other.append(c["path"])
                 items.append((f"🔁 {c['path']}: the drive or folder there now is a new one, on purpose…",
                               lambda c=c: self._crumb_other_drive(c["path"])))
+            elif c["why"] != CRUMB_OTHER and c["role"] == "destination" and os.path.isdir(c["path"]) and c["path"] not in other:
+                other.append(c["path"])
+                items.append((f"✅ {c['path']}: that's the right drive or folder, put its breadcrumb back…", lambda c=c: self._crumb_put_back(c["path"])))
             cands = [f for f in found.get(c["id"], []) if os.path.normpath(f["path"]) != os.path.normpath(c["path"])]
             if not cands:
                 lost.append(f"• {title}: {c['role']} {c['path']} — {c['why']}; not found on any mounted disk")
@@ -139,6 +142,40 @@
                       "only if you changed it on purpose (a new drive, say). If the wrong drive is plugged in, plug in the right one "
                       "instead: nothing needs changing then.\n\nA folder that's backed up or synced also needs its new .sync marker "
                       "(Enter on the job › 🧷 .sync Markers).", "Use It", go, variant="warning")
+
+    def _crumb_put_back(self, path: str) -> None:
+        """A destination without its breadcrumb: the drive's bare folder, or the right place after a power cut or a new, empty drive. Only
+        you can tell: nothing puts it back by itself."""
+        holds = folder_holds(path)
+
+        def go() -> None:
+            notes = []
+            for kind, job in all_jobs(self.state):
+                mine = [c for c in job.get("crumbs") or [] if c.get("path") == path and c.get("id")] if kind in ("restic", "borg", "tar", "sync") else []
+                if not mine:
+                    continue
+                for c in mine:
+                    with contextlib.suppress(OSError):
+                        (CRUMB_STATE_DIR / f"{c['id']}.seen").unlink(missing_ok=True)
+                ensure_job_crumbs(kind, job)
+                ok = (crumb_read(path) or {}).get("id") in [c["id"] for c in mine]
+                notes.append(("✅ " if ok else "❌ ") + job_title(kind, job) + ("" if ok else ": couldn't write there (read-only, or full?)"))
+                if not ok:      # (it stays refused: the folder may be the wrong one after all)
+                    CRUMB_STATE_DIR.mkdir(parents=True, exist_ok=True)
+                    for c in mine:
+                        (CRUMB_STATE_DIR / f"{c['id']}.seen").touch()
+            save_state(self.state)
+            log_activity("Breadcrumbs", f"{path}: the right drive or folder, its breadcrumb put back", "\n".join(notes))
+            self.refresh_all()
+            self._result("🧭 Breadcrumb", bool(notes) and not any(n.startswith("❌") for n in notes), f"{path}:\n\n" + "\n".join(notes) +
+                         "\n\nBackups go there again from the next run. A new, empty drive: a restic or Borg job says at that run how to let it "
+                         "begin there.")
+            self._doctor_run()
+        self._confirm("Is that the right drive?",
+                      f"{path} had a breadcrumb that tells your jobs it's the right place, and now it has none. There now: {holds}.\n\n"
+                      "Say yes when the right drive is plugged in (a power cut can take the breadcrumb along), or when it's a new, empty "
+                      "one on purpose. If the drive isn't plugged in, this is only its empty folder on this computer's own disk: your "
+                      "backups would go there.", "It's the Right One", go, variant="warning")
 
     def _crumb_move(self, old: str, new: str) -> None:
         def go() -> None:

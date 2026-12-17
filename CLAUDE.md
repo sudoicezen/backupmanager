@@ -146,6 +146,28 @@ to run or restore their backups.
 - **Guide, don't own:** generate plain scripts/units/cron lines the user can read and run without the app.
 - User-facing text: plain words, short, beginner-friendly; explain the idea before the command.
 
+## Fixing and reviewing (owner, 2026-12-16 — keep it)
+
+Two full reviews showed where errors came from: of 252 findings, 90 were something already fixed, in another place or not
+completely, and 26 were made by an earlier patch.
+
+1. **Fix the mistake everywhere, not the spot.** Before a patch, search for every place with the same cause (the other
+   engines, Backrest plans native and imported, the add-ons, the restore script). Fix it in the shared code, with one
+   test that goes over all of them.
+2. **Look back before patching.** `git log` / `git blame` the faulty lines and search `docs/REVIEW-*.md` and
+   `docs/DECISIONS.md`: was this fixed before, did a patch cause it? If a patch did, undoing it is the first candidate.
+   The fourth change of the same behaviour goes to the owner: both outcomes and a recommendation.
+3. **A fix counts only when somebody other than its author has RUN it:** the ordinary run, a job saved by an older version,
+   a second destination, a run cut off halfway.
+4. **The reason goes in with the fix:** its `docs/DECISIONS.md` entry is in the same commit.
+5. **Tests and reviews never reach the real computer:** no popups, browser, sudo or session services (`tests/conftest.py`
+   puts stand-ins first in PATH; scripts outside pytest load it too). Work happens only in its own clone or worktree:
+   `cd … || exit 1`.
+6. **Small batches:** critical and high first, then the whole suite, then the rest.
+
+**The finish line:** release when a check of only the new changes finds nothing critical or high and all four test setups
+pass. A full line-by-line review only before big releases. Numbers given to the owner are counted, not estimated.
+
 ## The core and the feature budget (decided 2026-12-10 — keep it)
 
 - **The core** is what this app is for: **backups, restores, syncs, snapshots and alerts** — plus what protects

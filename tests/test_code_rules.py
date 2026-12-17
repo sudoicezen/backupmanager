@@ -96,3 +96,12 @@ def test_app_methods_stay_readable():
              if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)) and x.name != "compose"
              and x.end_lineno - x.lineno + 1 > 300]
     assert not long_, "\n".join(long_)
+
+
+def test_nothing_reaches_the_real_desktop_session_or_root():
+    """Also from inside a script: each of these is the tests' own stand-in (conftest.py)."""
+    import os
+    for n in ("notify-send", "xdg-open", "sudo", "pkexec", "systemctl", "systemd-run", "crontab"):
+        r = subprocess.run(["bash", "-c", f"command -v {n}"], capture_output=True, text=True, timeout=30)
+        assert r.stdout.startswith(os.environ["HOME"]), (n, r.stdout)
+    assert "DISPLAY" not in os.environ and "WAYLAND_DISPLAY" not in os.environ

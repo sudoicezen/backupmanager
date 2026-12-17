@@ -525,4 +525,145 @@ async def test_no_form_ends_the_app_on_a_closed_folder(bm, monkeypatch, shut, tm
         handle({**s, "dest": "/srv/snaps"})
         assert [j["dest_dir"] for j in jobs] == [str(shut / "sub/.backupmanager-snapshots"), str(shut / "sub/.snapshots"), "/srv/snaps"]
     await with_app(bm, monkeypatch, body)
+
+
+# ── found when this was checked again ───────────────────────────────────────────────────────────────────────────
+
+def test_you_can_still_read_what_is_made_in_roots_log_folder(tmp_path):
+    """The syncs' logs are two folders further down: made after a plan had closed the folder, they couldn't be opened by anyone but root."""
+    me = os.getuid()
+    if not me or not shutil.which("setfacl") or subprocess.run(["unshare", "--map-auto", "-rm", "setpriv", "--reuid", str(me), "true"],
+                                                               capture_output=True).returncode:
+        pytest.skip("needs setfacl and spare user ids")
+    (tmp_path / "fn.sh").write_text(BM.root_logs_bash())
+    r = subprocess.run(["unshare", "--map-auto", "-rm", "bash", "-c", f"""mount -t tmpfs x /mnt || exit 9; . '{tmp_path}/fn.sh'; umask 022; mkdir /mnt/log
+        echo old > /mnt/log/old.log; chmod 755 /mnt /mnt/log; bm_own_logs /mnt/log; umask 027
+        mkdir -p /mnt/log/sync/1 /mnt/log/skipped; bm_own_logs /mnt/log/sync/1
+        for f in new.log sync/1/a.log skipped/p.txt; do echo x > /mnt/log/$f; done
+        for u in {me} {me + 1}; do for f in old.log new.log sync/1/a.log skipped/p.txt; do
+            setpriv --reuid $u --regid $u --clear-groups cat /mnt/log/$f >/dev/null 2>&1 && echo $u $f; done; done; true"""],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode == 9 or "setfacl" in r.stderr:
+        pytest.skip(f"not here: {r.stderr}")
+    assert r.stdout.splitlines() == [f"{me} {x}" for x in ("old.log", "new.log", "sync/1/a.log", "skipped/p.txt")], r.stderr
+
+
+def test_a_failed_step_is_named_by_its_number_in_your_list(tmp_path):
+    """Containers are paused last, whatever the list says: the log counted in its own order, so it named another step than the window."""
+    steps = [{"type": "quiesce", "containers": ["db"], "mode": "stop"}, {"type": "wake", "host": "nas", "mac": "00:11:22:33:44:55", "wait": 5,
+             "sleep_after": "poweroff -p pw"}, {"type": "command", "command": "exit 4"}]
+    hook, tools = tmp_path / "p.pre.sh", tmp_path / "bin"
+    tools.mkdir()
+    for name, text in (("docker", "exit 1"), ("sleep", "exit 0"), ("python3", "exit 0"),
+                       # (asleep when it's first looked at, awake after)
+                       ("timeout", f"[ -e '{tmp_path}/up' ] && exit 0; touch '{tmp_path}/up'; exit 1")):
+        (tools / name).write_text(f"#!/bin/sh\n{text}\n")
+        (tools / name).chmod(0o755)
+    hook.write_text(BM.pre_hook_script(steps, "docker", True))
+    r = subprocess.run(["bash", str(hook)], env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=60)
+    assert "running step 3 of 3" in r.stdout and "FAILED (exit 4)" in r.stdout, r
+    after = tmp_path / "p.after"      # (what it runs when the backup is over can hold a password too)
+    assert after.read_text() == "poweroff -p pw\n" and not after.stat().st_mode & 0o077
+
+
+async def test_agreeing_to_a_command_keeps_it_out_of_the_activity_log(bm, monkeypatch):
+    def body(w, app):
+        said = []
+        monkeypatch.setattr(bm, "log_activity", lambda *a, **k: said.append(a))
+        app._confirm = lambda *a, **k: a[3]()
+        app._root_commands_ask([("backrest", plan_of("docs"), [f"mysqldump -p{SECRET_MARK}"])], lambda: None)
+        assert said and "docs" in str(said) and SECRET_MARK not in str(said)
+    await with_app(bm, monkeypatch, body)
+
+
+@needs_restic
+def test_links_count_also_where_not_everything_can_be_looked_at(tmp_path, root, monkeypatch):
+    """One folder that find couldn't enter, and the links it had found weren't named any more; a link in a folder that's closed to you wasn't seen."""
+    repo, data, away = tmp_path / "repo", tmp_path / "data", folder(tmp_path / "away")
+    folder(data / "app")
+    folder(data / "shut")
+    (root["BR_SECRET_DIR"] / "p.pass").write_text("pw\n")
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(root["BR_SECRET_DIR"] / "p.pass"), "RESTIC_CACHE_DIR": str(tmp_path / "c")}
+    subprocess.run(["restic", "init"], env=env, check=True, capture_output=True)
+    subprocess.run(["restic", "backup", str(data)], env=env, check=True, capture_output=True)
+    ctx = ctx_of(plan_of(uri=str(repo), paths=[str(data)]))
+    unit = {"src": "latest", "inc": str(data), "to": "/", "cut": [], "look": "", "guard": str(data)}
+    shutil.rmtree(data / "app")
+    (data / "app").symlink_to(away)
+    if os.geteuid():
+        (data / "shut").chmod(0)
+        try:
+            got = BM.restore_links(ctx, "latest", [unit], {str(data): str(data)})
+        finally:
+            (data / "shut").chmod(0o700)
+        assert len(got) == 2 and "completely" in got[0] and f"{data}/app is a link to {away}" in got[1], got
+    (data / "app").unlink()
+    assert BM.restore_links(ctx, "latest", [unit], {}) == []
+    monkeypatch.setattr(BM, "root_realpath", lambda p: "/etc" if p == str(data) else os.path.realpath(p))      # (as only root sees it)
+    assert BM.restore_links(ctx, "latest", [unit], {}) == [f"{data} leads to /etc"]
+
+
+def test_path_1_in_a_folder_closed_to_you(shut):
+    """The sync form ended the app. Root's own job may read it; yours can't."""
+    assert "another user" in BM.sync_source_problem(str(shut / "x"), "oneway")
+    assert BM.sync_source_problem(str(shut / "x"), "oneway", True) is None
+
+
+async def test_restoring_an_engine_job_into_a_closed_folder(bm, monkeypatch, shut, tmp_path):
+    """The folder typed as the target, and the app was gone."""
+    script = tmp_path / "list.sh"
+    script.write_text("#!/bin/sh\necho t-2026-12-01_10-00-00.tar.zst\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(bm, "backup_script_path", lambda *a: script)
+    (tmp_path / "full").mkdir()
+    (tmp_path / "full/f").write_text("x")
+
+    def body(w, app):
+        import asyncio
+        app.restore_flow_worker("tar", {"name": "t", "engine": "tar", "repo": str(tmp_path / "r"), "sources": [str(tmp_path / "src")]})
+
+        async def wait():
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if w.cb:
+                    break
+            check = lambda p: w.cb[-1][0].validate({"rid": "x", "target": str(p)})  # noqa: E731
+            assert "another user" in check(shut / "back") and "is a file" in check(tmp_path / "full/f") and "isn't empty" in check(tmp_path / "full")
+            assert check(tmp_path / "new") is None
+        return wait()
+    await with_app(bm, monkeypatch, body)
+
+
+def test_the_restore_script_refuses_what_the_app_refuses(tmp_path):
+    """Its own short copy of the gate; and root's old login file doesn't choose rclone's settings there either."""
+    import re
+    import shlex
+    kit = BM.RESTORE_KIT_SH
+    part = kit[kit.index("class Restic"):kit.index("class Borg")]
+
+    class No(Exception):
+        pass
+    ns = {"re": re, "shlex": shlex, "os": os, "json": json, "No": No, "call": lambda *a, **k: b"", "uri_file": lambda u, n: str(tmp_path / n),
+          "slugged": lambda x: x}
+    exec(part, ns)
+
+    def opens(**kw) -> bool:
+        try:
+            ns["kit"] = ns["Backrest"](plan_of(**kw), 1)
+            return True
+        except No:
+            return False
+    for kw in ({"uri": "sftp:h:/x", "repo_flags": ["-o sftp.command=/x"]}, {"uri": "sftp:h:/x", "repo_flags": ["-o", "rclone.program=/x"]},
+               {"repo_flags": ["--password-command=/x"]}, {"uri": "rclone::sftp,ssh=/x:y"}, {"uri": "rclone:nas,ssh=/x:y"}, {"uri": "sftp:-oProxyCommand=x:/y"},
+               {"uri": "/srv/a,b"}, {"uri": "rclone:nas:a,b/c:d"}, {"uri": "sftp:me@h:/x-y"}, {"uri": "rest:https://u:p@h:8000/a,b"}, {"uri": "s3:s3.example.com/b"},
+               {"repo_flags": ["--compression max", "--limit-upload=5"]}):
+        p = plan_of(**kw)
+        assert opens(**kw) == (not BM.root_restic_problem(BM.br_split_flags(p["repo_flags"]), p["uri"])), kw
+    assert opens()
+    (tmp_path / "p.env").write_text("RCLONE_CONFIG=/home/alex/rclone.conf\nB2_ACCOUNT_ID=me\n")
+    pre = ns["kit"].pre.replace("/etc/backupmanager/backrest", str(tmp_path))
+    r = subprocess.run(["bash", "-c", pre + 'echo "${RCLONE_CONFIG:-none} $B2_ACCOUNT_ID"'], capture_output=True, text=True)
+    assert r.stdout == "none me\n", r
+
+
 assert OPTS and App

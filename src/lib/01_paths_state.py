@@ -42,7 +42,7 @@ def path_look(path) -> str:
 
 
 def cant_look_text(path) -> str:
-    return f"{path} can't be looked at: only another user (root?) may open it, or the folder it's in"
+    return f"{path} can't be looked at: only another user (root?) may open it, or the folder it's in (or its drive or share doesn't answer)"
 
 
 def read_typed_file(path: str) -> tuple[str, str]:

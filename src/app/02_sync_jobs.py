@@ -115,7 +115,7 @@
                 editing.get("mode", "oneway") == res.get("mode", "oneway") and \
                 set(sync_dests(editing)) == set(sync_dests(res))
             # a job you already run with an empty Path 1 (an inbox that gets emptied) isn't stopped from being edited
-            why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"))
+            why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"), res.get("trigger") == "cron-root")
             if why and editing is not None and editing.get("source") == res["source"] and \
                     path_look(res["source"]) in ("", "?"):
                 # an unplugged drive mustn't stop you from changing the job's schedule or label: the job itself

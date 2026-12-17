@@ -76,6 +76,7 @@ if __name__ == "__main__":
         BR_SECRET_DIR = HOME / "etc-backupmanager"
         ROOT_LIB_DIR = HOME / "usr-local-lib-backupmanager"
         OUTBOX_BASE = HOME / "var-lib-backupmanager-outbox"
+        DISK_STATE_DIR = HOME / "var-lib-backupmanager"
         demo_seed()
         install_demo_fakes()
         if "--screenshots" in sys.argv[1:]:

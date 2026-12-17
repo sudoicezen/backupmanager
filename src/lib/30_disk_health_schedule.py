@@ -134,39 +134,115 @@ def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, 
     return base, svc, tmr
 
 
+DISK_STATE_DIR = Path("/var/lib/backupmanager")      # (the daily check's memory: root writes it, the Disk Health page reads it)
+
+# THE RULE: what the daily check remembers, by which key, and for how long (decided 2026-12-16; docs/DECISIONS.md). Change it here, nowhere else.
+# - WHAT: every warning that was told, until the same thing was CHECKED AGAIN AND PASSED: one file disk-said-KEY, its first line
+#   "#device|model|serial|date", then one warning per line (@DISK@ for the name the device has today).
+# - NOT CHECKED (asleep, unplugged, SMART or the counters can't be read, not mounted, the tool is missing) clears nothing, is never called
+#   healthy, and sends no "ok" check-in. It's no news either: nothing is sent for it, and the same warning isn't news when it's back.
+# - KEY: a disk by its serial number. Where two disks gave the same one (a dock with one chip for both bays; noted in disk-twins-SERIAL), or it
+#   has none: with its WWN, or else the port it's on (udev's ID_PATH), or its name. A Btrfs filesystem by its UUID, a ZFS pool by its name.
+# - HOW LONG: no limit. It ends with a check that passed, or with "Forget this disk" on the Disk Health page (a disk that's gone for good).
+# - An alert goes out when a warning is found that isn't in the file. The file is written once the alert was handed over.
+# - "ok" is checked in once, when no warning is open any more.
+DISK_KEYS_BASH = r"""
+dkey() { head -n 1 | tr -d '\n' | tr -cd 'A-Za-z0-9_.-'; }
+disk_keys() {   # "DEVICE KEY SERIAL" (- = none) for each disk SMART can be asked about
+    local d s w p m; local -a D=(); local -A S=() W=() NS=() NW=()
+    # (no SMART to read: compressed-memory swap, loop / network block devices, a virtual machine's own disks — else a
+    # "can't be read for a week" line every day that never goes away)
+    # (ZFS volumes, SD cards / eMMC, network and mirrored block devices have none either; a bcache's own disks are listed too)
+    for d in $(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do
+        case "$(basename "$d")" in zd*|mmcblk*|rbd*|drbd*|bcache*|zram*|loop*|nbd*|ram*|vd*|xvd*) continue ;; esac
+        D+=("$d"); s=$(lsblk -dno SERIAL "$d" 2>/dev/null | dkey); S[$d]=$s
+        [ -n "$s" ] && NS[$s]=$(( ${NS[$s]:-0} + 1 ))
+    done
+    for d in "${D[@]}"; do
+        s=${S[$d]}; W[$d]=""
+        [ -n "$s" ] && (( NS[$s] == 1 )) && [ ! -e "$STATE/disk-twins-$s" ] && continue
+        W[$d]=$(lsblk -dno WWN "$d" 2>/dev/null | dkey); w="$s~${W[$d]}"; NW[$w]=$(( ${NW[$w]:-0} + 1 ))
+    done
+    for d in "${D[@]}"; do
+        s=${S[$d]}; w="$s~${W[$d]}"
+        if [ -n "$s" ] && (( NS[$s] == 1 )) && [ ! -e "$STATE/disk-twins-$s" ]; then echo "$d $s $s"; continue; fi
+        m=""; [ -n "$s" ] && m=$(cat "$STATE/disk-twins-$s" 2>/dev/null)
+        if [ -n "${W[$d]}" ] && (( NW[$w] == 1 )) && [ "$m" != port ]; then p=$w; m=wwn
+        else
+            p=$(udevadm info -q property -n "$d" 2>/dev/null | sed -n 's/^ID_PATH=//p' | dkey); p="$s~${p:-${d##*/}}"; m=port
+        fi
+        # (noted for good: alone in its dock tomorrow, it's still this one of the two)
+        [ -n "$s" ] && [ -w "$STATE" ] && [ -z "${BM_LOOK:-}" ] && echo "$m" > "$STATE/disk-twins-$s"
+        echo "$d $p ${s:--}"
+    done
+}
+"""
+
+
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
 export LC_ALL=C   # (numbers as 1,234: other languages write 1.234, and a worn disk wasn't reported)
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
 {outbox_bash("disk-health", "", "Disk health")}
 STATE=/var/lib/backupmanager; mkdir -p "$STATE"
-MSG=(); SIGS=(); SEEN=" "
-say() {{ MSG+=("$1"); SIGS+=("$1"); }}
-# what was last found on each disk, kept by its serial number: a disk that's asleep or unplugged today isn't "healthy
-# again", and the same problem isn't news when it's back
-said_last() {{   # (asleep, or not readable today: what it had still counts)
-    local L
-    while IFS= read -r L; do [ -n "$L" ] && {{ MSG+=("${{L//@DISK@/$d}}"); SIGS+=("$ID $L"); }}; done 2>/dev/null < "$STATE/disk-said-$ID"
+MSG=(); SIGS=(); NEW=0; NOTCHK=()
+declare -A NOW=() INFO=() PASSED=() FRESH=()      # (by key: today's warnings; what it is; really checked today; has a new warning)
+# What was told is kept in disk-said-KEY until that disk, filesystem or pool was checked again and passed. Asleep, unplugged, unreadable is
+# "not checked": it clears nothing and is never called healthy. (A disk that's gone for good: "Forget this disk" in backupmanager.)
+{DISK_KEYS_BASH.strip()}
+found() {{   # found KEY NAME WARNING [SERIAL-ONLY KEY]: a warning seen today (@DISK@ in it = NAME)
+    local L="${{3//$'\\n'/ | }}"
+    MSG+=("${{3//@DISK@/"$2"}}"); SIGS+=("$1 $L"); NOW[$1]+="$L"$'\\n'
+    grep -qxF -- "$L" "$STATE/disk-said-$1" 2>/dev/null && return
+    [ -n "${{4:-}}" ] && grep -qxF -- "$L" "$STATE/disk-said-$4" 2>/dev/null && return      # (told before the two disks were told apart)
+    NEW=1; FRESH[$1]=1
 }}
-for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
-    command -v smartctl >/dev/null || break
-    # (no SMART to read: compressed-memory swap, loop / network block devices, a virtual machine's own disks — else a
-    # "can't be read for a week" line every day that never goes away)
-    # (ZFS volumes, SD cards / eMMC, network and mirrored block devices have none either; a bcache's own disks are listed too)
-    case "$(basename "$d")" in zd*|mmcblk*|rbd*|drbd*|bcache*|zram*|loop*|nbd*|ram*|vd*|xvd*) continue ;; esac
-    # (the marker follows the disk, not its name: a USB disk is sdb today and sdc tomorrow)
-    ID=$(lsblk -dno SERIAL "$d" 2>/dev/null | tr -cd 'A-Za-z0-9_.-'); ID=${{ID:-$(basename "$d")}}; SEEN+="$ID "
+remember() {{   # remember [told]: without "told", what's new stays unwritten (nobody has heard of it: it's news again tomorrow)
+    local K F L
+    for K in "${{!PASSED[@]}}" "${{!NOW[@]}}"; do
+        F="$STATE/disk-said-$K"
+        [ -n "${{FRESH[$K]:-}}" ] && [ "${{1:-}}" != told ] && continue
+        if [ -n "${{PASSED[$K]:-}}" ]; then
+            [ -z "${{NOW[$K]:-}}" ] && {{ rm -f "$F"; continue; }}
+            printf '#%s\\n%s' "${{INFO[$K]:-}}" "${{NOW[$K]}}" > "$F.tmp" && mv -f "$F.tmp" "$F"
+        else      # (only a part of it could be read: what it had stays)
+            [ -s "$F" ] || printf '#%s\\n' "${{INFO[$K]:-}}" > "$F"
+            while IFS= read -r L; do [ -n "$L" ] && ! grep -qxF -- "$L" "$F" && printf '%s\\n' "$L" >> "$F"; done <<< "${{NOW[$K]}}"
+        fi
+    done
+}}
+open_elsewhere() {{   # what's still open on what wasn't checked today, each with the name it had
+    local F K H L D M S
+    for F in "$STATE"/disk-said-*; do
+        [ -f "$F" ] && [[ "$F" != *.tmp ]] || continue
+        K="${{F##*/disk-said-}}"; [ -n "${{PASSED[$K]:-}}" ] && continue
+        H=$(head -n 1 "$F"); D="" M="" S=""; [[ "$H" == "#"* ]] && IFS='|' read -r D M S _ <<< "${{H#\\#}}"
+        M="${{M:-$D}}"; M="${{M:-disk}}"; S="${{S:-$K}}"
+        while IFS= read -r L; do
+            [[ -z "$L" || "$L" == "#"* ]] && continue
+            [[ $'\\n'"${{NOW[$K]:-}}" == *$'\\n'"$L"$'\\n'* ]] && continue      # (named above)
+            printf '%s %s\\n' "$K" "${{L//@DISK@/"$M ($S)"}}"
+        done < "$F"
+    done
+}}
+command -v smartctl >/dev/null || NOTCHK+=("every disk's SMART values: smartctl isn't installed")
+mapfile -t DISKS < <(command -v smartctl >/dev/null && disk_keys)
+declare -A ALIKE=() ALIKE_OK=()      # (the key an older check used for this disk → how many disks it stood for, how many were read today)
+for ROW in "${{DISKS[@]}}"; do
+    read -r d ID SERIAL <<< "$ROW"
+    OLD=$SERIAL; [ "$OLD" = - ] && OLD=$(basename "$d"); [ "$OLD" = "$ID" ] && OLD=""
+    [ -n "$OLD" ] && ALIKE[$OLD]=$(( ${{ALIKE[$OLD]:-0}} + 1 ))
     DL=()
     # (one question, and none to a disk that's asleep: asking would spin it up — it's checked on a day it's awake;
     # -n standby,7: exit status 7 = it was asleep, left alone)
     # (-l error / -l selftest: only when the logs are read does smartctl's exit status report errors in them and a
     # failed self-test)
     A=$(smartctl -n standby,7 -H -A -l error -l selftest "$d" 2>/dev/null); HRC=$?
-    K="$STATE/disk-checked-$(basename "$d")"
+    K="$STATE/disk-checked-$ID"      # (by its key: the name sdb may be another disk tomorrow)
     if (( HRC == 7 )); then
         # (asleep at every daily check for a week — a backup disk that spins down early: woken once, so it's never
         # left unchecked for good)
-        [ -n "$(find "$K" -mtime -7 2>/dev/null)" ] && {{ said_last; continue; }}
+        [ -n "$(find "$K" -mtime -7 2>/dev/null)" ] && {{ NOTCHK+=("$d: asleep"); continue; }}
         A=$(smartctl -H -A -l error -l selftest "$d" 2>/dev/null); HRC=$?
     fi
     # (a USB enclosure or adapter that doesn't pass SMART through by itself — external backup disks, the very ones
@@ -181,18 +257,23 @@ for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
             fi
             if (( ! (BRC & 3) )); then A="$B"; HRC=$BRC; break; fi
         done
-        (( HRC == 7 )) && {{ said_last; continue; }}      # (asleep, and checked within the week: left alone)
+        (( HRC == 7 )) && {{ NOTCHK+=("$d: asleep"); continue; }}      # (asleep, and checked within the week: left alone)
     fi
+    INFO[$ID]="$d|$(lsblk -dno MODEL "$d" 2>/dev/null | head -n 1 | tr -d '|' | sed 's/ *$//')|$SERIAL|$(date +%F)"
     U="$STATE/disk-unreadable-$ID"
     if (( HRC & 3 )); then
         # (still unreadable: said once it's been so for a week — never left out without a word)
         [ -e "$U" ] || touch "$U" 2>/dev/null
-        said_last
-        [ -z "$(find "$U" -mtime -7 2>/dev/null)" ] && say "⚠️ $d: its health (SMART) can't be read here for a week now — a USB enclosure that doesn't pass it through? It isn't being watched."
+        NOTCHK+=("$d: its SMART values can't be read")
+        [ -z "$(find "$U" -mtime -7 2>/dev/null)" ] && found "$ID" "$d" "⚠️ @DISK@: its health (SMART) can't be read here for a week now — a USB enclosure that doesn't pass it through? It isn't being watched."
         continue
     fi
     rm -f "$U"
-    (( HRC & 7 )) || touch "$K" 2>/dev/null     # (only when it really answered: a disk that couldn't be asked is tried again)
+    # (bit 2 = a part of it couldn't be read: that's a check only when both the verdict and the values came)
+    if (( ! (HRC & 4) )) || grep -q 'SMART Health Status: *OK' <<< "$A" ||
+            {{ grep -q 'self-assessment test result: PASSED' <<< "$A" && grep -qE '^(ID# ATTRIBUTE_NAME|Critical Warning:)' <<< "$A"; }}; then
+        touch "$K" 2>/dev/null; PASSED[$ID]=1; [ -n "$OLD" ] && ALIKE_OK[$OLD]=$(( ${{ALIKE_OK[$OLD]:-0}} + 1 ))
+    else NOTCHK+=("$d: only a part of its SMART values can be read"); fi
     # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
     (( HRC & 8 )) && DL+=("❌ @DISK@: SMART says the disk is failing — back it up and replace it")
     # (the other warnings smartctl's exit status carries — smartctl(8) RETURN VALUES)
@@ -210,62 +291,135 @@ for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     [ -n "$cw" ] && [ "$cw" != "0x00" ] && DL+=("❌ @DISK@: NVMe critical warning $cw")
     pu=$(awk -F: '/Percentage Used/{{gsub(/[ %]/,"",$2); print $2}}' <<< "$A")
     [[ "$pu" =~ ^[0-9]+$ ]] && [ "$pu" -ge 90 ] && DL+=("⚠️ @DISK@: the SSD has used $pu% of its rated writes — plan to replace it")
-    rm -f "$STATE/disk-said-$ID"
-    for L in "${{DL[@]}}"; do
-        MSG+=("${{L//@DISK@/$d}}"); SIGS+=("$ID $L"); printf '%s\\n' "$L" >> "$STATE/disk-said-$ID"
-    done
+    for L in "${{DL[@]}}"; do found "$ID" "$d" "$L" "$OLD"; done
 done
-# (a disk that isn't here today - unplugged: remembered for 30 days, not shown)
-HELD=()
-for F in "$STATE"/disk-said-*; do
-    [ -f "$F" ] || continue
-    ID=${{F##*/disk-said-}}; [[ "$SEEN" == *" $ID "* ]] && continue
-    if [ -z "$(find "$F" -mtime -30 2>/dev/null)" ]; then rm -f "$F"; continue; fi
-    while IFS= read -r L; do HELD+=("$ID $L"); done < "$F"
-done
+# (a note under the shared serial number, from before the disks were told apart: it ends once each of them was checked)
+for OLD in "${{!ALIKE[@]}}"; do [ "${{ALIKE[$OLD]}}" = "${{ALIKE_OK[$OLD]:-0}}" ] && PASSED[$OLD]=1; done
 if command -v zpool >/dev/null; then
     Z=$(zpool status -x 2>/dev/null)
-    [ -n "$Z" ] && ! grep -q "all pools are healthy\\|no pools available" <<< "$Z" && say "❌ ZFS: $(head -n 6 <<< "$Z")"
+    if grep -q "no pools available" <<< "$Z"; then :
+    elif [ -z "$Z" ]; then NOTCHK+=("ZFS pools: zpool gave no answer")
+    else
+        mapfile -t BADP < <(grep -q "all pools are healthy" <<< "$Z" || {{ sed -n 's/^ *pool: //p' <<< "$Z" | grep . || echo; }})
+        # (each pool that's here and isn't named was checked and is fine; an exported one, or one whose disk is away, isn't on this list)
+        PASSED[zfs-pools]=1
+        while IFS= read -r P; do [ -n "$P" ] && PASSED["zfs-$(tr -c 'A-Za-z0-9_.-' _ <<< "$P" | sed 's/_$//')"]=1; done < <(zpool list -H -o name 2>/dev/null)
+        for P in "${{BADP[@]}}"; do
+            PK=zfs-pools; T="$Z"
+            [ -n "$P" ] && {{ PK="zfs-$(tr -c 'A-Za-z0-9_.-' _ <<< "$P" | sed 's/_$//')"
+                T=$(awk -v p="$P" '/^ *pool: /{{n = $0; sub(/^ *pool: /, "", n); on = (n == p)}} on' <<< "$Z"); }}
+            PASSED[$PK]=1; INFO[$PK]="ZFS pool $P||$P|$(date +%F)"
+            found "$PK" "$P" "❌ ZFS: $(head -n 6 <<< "$T")"
+        done
+    fi
 fi
 if command -v btrfs >/dev/null; then
     # (one line per filesystem — once, even mounted at / and /home — and a mount path with a space in it decoded:
     # findmnt writes it as \x20, which btrfs couldn't open, so that disk was never checked)
-    while read -r mraw; do
-        m=$(printf '%b' "$mraw")
-        E=$(btrfs device stats "$m" 2>/dev/null | awk '$2!=0')
-        [ -n "$E" ] && say "⚠️ Btrfs $m has errors: $(head -n 4 <<< "$E")"
+    while read -r mraw FK; do
+        m=$(printf '%b' "$mraw"); FK="btrfs-$(tr -cd 'A-Za-z0-9_.-' <<< "$FK")"; INFO[$FK]="Btrfs filesystem at $m||${{FK#btrfs-}}|$(date +%F)"
+        ST=$(btrfs device stats "$m" 2>/dev/null); SRC=$?
+        E=$(awk '$2!=0' <<< "$ST" | grep .)
+        [ -n "$E" ] && found "$FK" "$m" "⚠️ Btrfs @DISK@ has errors: $(head -n 4 <<< "$E")"
         # data kept two ways at once (e.g. RAID1 and single): written while a disk was missing — those parts have
         # one copy only until converted back
-        MIX=$(btrfs filesystem df "$m" 2>/dev/null | awk -F'[,:]' '/^(Data|Metadata)/ && $0 !~ /used=0\\.00/ {{print $1}}' | sort | uniq -d | paste -sd ' ')
-        [ -n "$MIX" ] && say "⚠️ Btrfs $m: some $MIX is stored with a different layout than the rest (written while a disk was missing?) - convert it back: btrfs balance start -dconvert=raid1,soft -mconvert=raid1,soft $m (use your layout)"
-    done < <(findmnt -rn -t btrfs -o TARGET,UUID | awk '{{k = ($2 == "" ? $1 : $2)}} !seen[k]++ {{print $1}}')
+        DF=$(btrfs filesystem df "$m" 2>/dev/null); DRC=$?
+        MIX=$(awk -F'[,:]' '/^(Data|Metadata)/ && $0 !~ /used=0\\.00/ {{print $1}}' <<< "$DF" | sort | uniq -d | paste -sd ' ')
+        [ -n "$MIX" ] && found "$FK" "$m" "⚠️ Btrfs @DISK@: some $MIX is stored with a different layout than the rest (written while a disk was missing?) - convert it back: btrfs balance start -dconvert=raid1,soft -mconvert=raid1,soft @DISK@ (use your layout)"
+        if (( SRC == 0 && DRC == 0 )); then PASSED[$FK]=1; else NOTCHK+=("Btrfs $m: its error counters can't be read"); fi
+    done < <(findmnt -rn -t btrfs -o TARGET,UUID | awk '{{k = ($2 == "" ? $1 : $2)}} !seen[k]++ {{print $1, k}}')
     # (one per filesystem: by its UUID — or by its path, when findmnt has no UUID for it)
 fi
+mapfile -t HELD < <(open_elsewhere)      # ("KEY warning": open, and not checked today)
 SIG=$(printf '%s\\n' "${{SIGS[@]}}" "${{HELD[@]}}" | grep . | sort | md5sum | cut -c1-12)
 BEFORE=$(cat "$STATE/disk-health.sig" 2>/dev/null)
-[ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(uname -n).") && SIG=test
-[ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
-# (what was reported before problems were kept for each disk: the same one isn't sent again)
-[ "$1" != "--test" ] && [ ${{#MSG[@]}} -gt 0 ] && [ "$BEFORE" = "$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)" ] && {{ printf '%s\\n' "$SIG" > "$STATE/disk-health.sig"; exit 0; }}
-# (nothing wrong on the disks that are here; the one that had it isn't. Only that one is noted as reported from now on:
-# anything else that was wrong and is fine again must be reported when it comes back)
-[ ${{#MSG[@]}} -eq 0 ] && [ ${{#HELD[@]}} -gt 0 ] && {{ [ -n "$BEFORE" ] && printf '%s\\n' "$SIG" > "$STATE/disk-health.sig"; exit 0; }}
-# (healthy again after a problem: said once, so the repeat rule starts over — the next problem is reported)
-[ ${{#MSG[@]}} -eq 0 ] && {{ [ -f "$STATE/disk-health.sig" ] && bm_outbox "" "" "" ok; rm -f "$STATE/disk-health.sig"; exit 0; }}
-[ "$SIG" = "$BEFORE" ] && exit 0      # already reported
+[ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(uname -n).") && SIG=test && HELD=()
+if [ "$1" = "--dry-run" ]; then      # (only looks: what it finds counts as told after an alert)
+    if [ ${{#MSG[@]}} -gt 0 ]; then printf '%s\\n' "${{MSG[@]}}"
+    elif (( ${{#HELD[@]}} + ${{#NOTCHK[@]}} )); then echo "Nothing wrong on what could be checked."
+    else echo "All disks look healthy."; fi
+    (( ${{#HELD[@]}} )) && {{ echo; echo "Still open, not checked now:"; printf '  %s\\n' "${{HELD[@]#* }}"; }}
+    (( ${{#NOTCHK[@]}} )) && {{ echo; echo "Not checked now:"; printf '  %s\\n' "${{NOTCHK[@]}}"; }}
+    exit 0
+fi
+if [ "$SIG" != test ]; then
+    # (what was reported before warnings were kept for each disk: the same ones aren't sent again)
+    (( NEW )) && [ "$BEFORE" = "$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)" ] && {{ NEW=0; FRESH=(); }}
+    remember      # (what passed is cleared; new warnings are written once they're handed over)
+    if (( ! NEW )); then
+        if (( ${{#MSG[@]}} + ${{#HELD[@]}} )); then      # (known already, or on something that wasn't checked: nothing to say)
+            [ -n "$BEFORE" ] && printf '%s\\n' "$SIG" > "$STATE/disk-health.sig"; exit 0
+        fi
+        # (every warning ended with a check that passed: said once)
+        [ -f "$STATE/disk-health.sig" ] && {{ bm_outbox "" "" "" ok || exit 0; }}; rm -f "$STATE/disk-health.sig"; exit 0
+    fi
+fi
 TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
+(( ${{#HELD[@]}} )) && TEXT+=$'\\n\\nStill open, not checked today (asleep, unplugged or unreadable):\\n'$(printf '%s\\n' "${{HELD[@]#* }}" | head -c 800)
 SENT=0
 # handed to your backupmanager (📮 outbox): it sends it on as you — Discord and the other services — and keeps
 # trying for two days if they can't be reached
 bm_outbox "🩺 Disk health problem on $(uname -n)" 15158332 "$TEXT" && SENT=1
 # remembered once it's handed over (not handed over — no outbox yet: tried again tomorrow)
 # (a test never replaces what was last reported: a real problem isn't sent again because of it)
-if [ "$SENT" = 1 ]; then [ "$SIG" = test ] || echo "$SIG" > "$STATE/disk-health.sig"; else
-    # (nobody has heard of it: not kept as known either, or a disk unplugged now would come back as already reported)
-    [ "$SIG" = test ] || rm -f "$STATE"/disk-said-*
+if [ "$SENT" = 1 ]; then [ "$SIG" = test ] || {{ remember told; echo "$SIG" > "$STATE/disk-health.sig"; }}; else
     printf '%s\\n' "${{MSG[@]}}"; exit 1
 fi
 """
+
+
+def disks_connected() -> set[str] | None:
+    """The keys (and serial numbers) of every disk, Btrfs filesystem and ZFS pool that's here now, as the daily check names them.
+    None: it can't be told."""
+    script = f"STATE={shlex.quote(str(DISK_STATE_DIR))}; BM_LOOK=1\n{DISK_KEYS_BASH}\ndisk_keys"
+    rc, out = _run_quiet(["bash", "-c", script], timeout=30)
+    rows = [l.split() for l in out.splitlines() if l.startswith("/dev/") and len(l.split()) == 3] if rc == 0 else []
+    if not rows:
+        return None
+    here = {x for r in rows for x in (r[1], r[2], r[0].rsplit("/", 1)[-1])} - {"-"}
+    rc, out = _run_quiet(["lsblk", "-rno", "UUID"], timeout=15)
+    if rc != 0:
+        return None
+    here |= {f"btrfs-{u.strip()}" for u in out.split()}
+    if shutil.which("zpool"):
+        rc, out = _run_quiet(["zpool", "list", "-H", "-o", "name"], timeout=15)
+        if rc == 0:
+            here |= {"zfs-" + re.sub(r"[^A-Za-z0-9_.-]", "_", p) for p in out.splitlines() if p.strip()} | {"zfs-pools"}
+        else:
+            here |= {f.name[len("disk-said-"):] for f in DISK_STATE_DIR.glob("disk-said-zfs-*")}      # (couldn't look: counts as here)
+    return here
+
+
+def disks_away() -> list[dict]:
+    """What has an open warning and isn't connected now: {key, name, serial, seen, lines}. Empty when that can't be told."""
+    out = []
+    try:
+        files = [f for f in sorted(DISK_STATE_DIR.glob("disk-said-*")) if f.suffix != ".tmp"]
+        here = disks_connected() if files else set()
+        for f in files if here is not None else []:
+            key = f.name[len("disk-said-"):]
+            if key in here or not re.fullmatch(r"[A-Za-z0-9_.~-]+", key):
+                continue
+            text = f.read_text(errors="replace").splitlines()
+            head = (text[0][1:].split("|") + [""] * 4)[:4] if text and text[0].startswith("#") else [""] * 4
+            dev, model, serial, seen = (x.strip() for x in head)
+            serial = key if serial in ("", "-") else serial
+            name = model or (dev if not dev.startswith("/dev/") else "") or "Disk"
+            lines = [l.replace("@DISK@", name) for l in text if l.strip() and not l.startswith("#")]
+            out.append({"key": key, "name": name, "serial": serial, "seen": seen or time.strftime("%Y-%m-%d", time.localtime(f.stat().st_mtime)),
+                        "lines": lines})
+    except OSError:
+        debug_swallowed("disks_away")
+    return out
+
+
+def forget_disk(key: str) -> tuple[bool, str]:
+    """Drop the open warning of a disk that isn't connected (looked at once more). Needs cached sudo. Plugged in again, it's checked like any other."""
+    if key not in {d["key"] for d in disks_away()}:
+        return False, "It's connected now (or that can't be told), so nothing was changed. The next daily check looks at it."
+    files = [str(DISK_STATE_DIR / f"disk-{what}-{key}") for what in ("said", "unreadable", "checked")]
+    rc, out = _run_quiet(["sudo", "-n", "rm", "-f", "--", *files], timeout=30)
+    return rc == 0, "" if rc == 0 else out.strip()[-300:]
 
 
 # =========================================================================================

@@ -1064,6 +1064,53 @@ def br_places_comment(job: dict) -> str:
     return "\n".join(f"# bm-place: {h} -> {r}" for h, r in sorted(br_places(job).items())) or "# bm-place: (none)"
 
 
+def br_links_seen(d: dict) -> dict[str, dict]:
+    """One destination's folders that are reached through a link: where each leads, for the restore script on a computer where
+    the link isn't there. name: what the folder is called in the snapshots (at Backrest's container paths: the mapping says it).
+    mount: the disk it's on ("": not known). links: the links on the way, each with where it leads, in the order to make them."""
+    real, maps = bool(d.get("real_paths")), d.get("maps") or []
+    names = {h.rstrip("/") or "/": x for h, x in br_reads(d)[2].items()} if real else {}
+    if real:
+        folders = br_live_paths(d) + [m["host"] for m in br_mapped_inside(d)]
+    else:
+        folders = [m["host"] for m in maps] or list(d.get("paths") or [])
+    old, out = d.get("links_seen") or {}, {}
+    for h in dict.fromkeys(x.rstrip("/") or "/" for x in folders if x.startswith("/")):
+        r = root_realpath(h)
+        if r in (h, "/"):
+            continue
+        links, at = [], ""
+        for part in h.strip("/").split("/"):
+            to = root_realpath(f"{at}/{part}")
+            if to != f"{at}/{part}":
+                links.append([f"{at}/{part}", to])
+            at = to.rstrip("/")
+        mount = _mount_of(r)[1]
+        before = old.get(h) or {}
+        if mount == "/":      # (an empty folder: the bare place of a disk that isn't connected now looks just like that)
+            try:
+                mount = "/" if os.listdir(r) else ""
+            except PermissionError:
+                pass
+            except OSError:
+                mount = ""
+        if before.get("real") == r and before.get("mount") and len(before["mount"]) > len(mount):
+            mount = before["mount"]      # (its disk is away: what was seen when it was there holds)
+        out[h] = {"real": r, "mount": mount, "links": links}
+        if not maps or real:
+            out[h]["name"] = names.get(h) or (h if real else br_given(h, r))
+    return out
+
+
+def br_note_links(job: dict) -> None:
+    """Written down in the plan's settings (so in every config backup) whenever its script is written. The name's ending keeps
+    it out of the Activity Log: nobody changed a setting."""
+    for d in br_dests(job):
+        d["links_seen"] = br_links_seen(d)
+        if not d["links_seen"]:
+            del d["links_seen"]
+
+
 def br_place_changes(job: dict) -> list[str]:
     """Folders whose real place differs from what the plan's installed script recorded (a folder you moved — or one
     swapped for a link by something running as you). Read from root's copy; [] when it can't be read or recorded none."""
@@ -1316,6 +1363,7 @@ WantedBy=timers.target
         ok, err = _sudo_install_file(content, dest, mode)
         if not ok:
             return False, f"Could not install {dest}: {err}"
+    br_note_links(job)
     if not timer:   # (stopped before its file goes: systemd keeps a running timer in memory, on its old schedule)
         subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
         subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)

@@ -279,6 +279,7 @@
                     ok, msg = apply_sync_job(self.state, job)
                 elif kind == "backrest":
                     ok, msg = install_br_job(job, None)
+                    save_state(self.state)
                 elif kind == "snapshot":
                     ok, msg = generate_snapshot_job(job)
                 elif kind == "cfgbak":

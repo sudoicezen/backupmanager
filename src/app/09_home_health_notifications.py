@@ -244,6 +244,7 @@
                 n_br += ok_br
                 if not ok_br:
                     notes.append(f"⚠️ Backrest plan {bj.get('plan_id') or bj.get('name')}: {m_br}")
+            save_state(self.state)      # (where its linked folders lead, noted as its script is written)
         self._result("📡 Check-ins", not notes,
                      f"Updated {n_sync - len(notes)} sync job(s) and {n_br} Backrest plan(s)." +
                      ("\n" + "\n".join(notes) if notes else ""))
@@ -434,6 +435,7 @@
 
         def work_() -> None:
             notes = rewrite_all_job_files(self.state, root_ok)
+            save_state(self.state)
             ok = (root_ok or not root) and not any(x.startswith("⚠️") for x in notes)
             self.call_from_thread(self._result, "🔔 Notifications", ok, prefix + " ".join(notes) + "\n\n" + (
                 "Every job now sends to the webhook chosen on 📋 Who Alerts Where." if ok else

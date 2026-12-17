@@ -569,6 +569,7 @@
         try:
             if kind == "backrest":
                 ok, m = install_br_job(job, None)
+                save_state(self.state)
             elif kind == "sync":
                 ok, m = apply_sync_job(self.state, job)
             elif kind in ("restic", "borg", "kopia", "tar"):

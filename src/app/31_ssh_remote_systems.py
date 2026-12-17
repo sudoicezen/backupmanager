@@ -639,6 +639,17 @@
                 self._open_ssh_setup(v["target"], v["port"])
         self.push_screen(NetworkScanModal(), picked)
 
+    @staticmethod
+    def _ssh_key_cfg(user: str, host: str, port: str, key: str) -> dict:
+        """What the key wizard is asked for a host and a key file (none = the key you have, or the usual name for a new one)."""
+        mine = list_local_ssh_pubkeys() if not key else []
+        path = os.path.expanduser(key) if key else mine[0]["priv_path"] if mine else str(SSH_DIR / "id_ed25519")
+        if path.endswith(".pub") and os.path.isfile(path[:-4]):      # (the public half was picked)
+            path = path[:-4]
+        path = path if os.path.isabs(path) else str(SSH_DIR / path)
+        have = os.path.lexists(path) or os.path.exists(f"{path}.pub")      # (only the .pub: the key is on a stick, or in an agent)
+        return {"target": f"{user}@{host}", "port": port, "gen_new": not have, "key_name": path, "selected_pub": f"{path}.pub" if have else ""}
+
     def _ssh_add_manual(self) -> None:
         keys = list_local_ssh_pubkeys()
         default_key = keys[0]["pub_path"][:-4] if keys else str(SSH_DIR / "id_ed25519")
@@ -669,11 +680,7 @@
                 user, host = host.split("@", 1)
             key = v["key_file"].strip()
             if v["how"] == "copy":
-                pub = os.path.expanduser(key) + ".pub" if key else ""
-                self._run_ssh_key_wizard({"target": f"{user}@{host}", "port": port,
-                                          "gen_new": not (pub and os.path.exists(pub)),
-                                          "key_name": os.path.basename(os.path.expanduser(key)) or "id_ed25519",
-                                          "selected_pub": pub if pub and os.path.exists(pub) else ""})
+                self._run_ssh_key_wizard(self._ssh_key_cfg(user, host, port, key))
             elif v["how"] == "have":
                 self._ssh_add_test(user, host, port, key)
             else:
@@ -721,12 +728,7 @@
             self._confirm("❌ The key login didn't work",
                           f"{user}@{host}:{port} said: {why}\n\nCopy your key to it now? (It asks the host's "
                           "password once.) Cancel = the host isn't added.", "Copy My Key",
-                          lambda: self._run_ssh_key_wizard({
-                              "target": f"{user}@{host}", "port": port,
-                              "gen_new": not os.path.exists(os.path.expanduser(key) + ".pub"),
-                              "key_name": os.path.basename(os.path.expanduser(key)) or "id_ed25519",
-                              "selected_pub": os.path.expanduser(key) + ".pub"
-                              if os.path.exists(os.path.expanduser(key) + ".pub") else ""}), "primary")
+                          lambda: self._run_ssh_key_wizard(self._ssh_key_cfg(user, host, port, key)), "primary")
         self.call_from_thread(failed)
 
     def _handle_ssh_button(self, bid: str) -> bool:

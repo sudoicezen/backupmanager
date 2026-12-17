@@ -391,17 +391,43 @@
 
         SSH_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         if gen_new or not selected_pub:
-            priv_path = SSH_DIR / key_name
+            # (a key anywhere on this computer may be named by its full path)
+            priv_path = Path(os.path.expanduser(key_name)) if key_name.startswith(("/", "~/")) else SSH_DIR / key_name
             pub_path = Path(f"{priv_path}.pub")
         else:
             pub_path = Path(selected_pub)
             priv_path = pub_path.with_suffix("")
 
+        if gen_new and os.path.lexists(priv_path) and pub_path.exists():
+            self._result("🔑 SSH key", False, f"{priv_path} exists already, and the hosts, syncs and backups that use it would be locked out "
+                         "by a new key in its place. Nothing was changed: choose another name for the new key, or use the one you have.")
+            return
+
         results: list[tuple[dict, str]] = []  # (target, "ok" | "copy-failed" | "verify-failed: why")
         with self.suspend():
             many = len(targets) > 1
             print(f"\n=== Guided SSH Key Setup — {len(targets)} host(s) ===\n")
-            if gen_new or not pub_path.exists():
+            # (never over a private key that's there: ssh-keygen only asks "Overwrite (y/n)?", and with y the key every other host,
+            # sync and backup logs in with is gone. Its public half, when that's missing, is made from it)
+            if os.path.lexists(priv_path):
+                print(f">>> Using your key {priv_path}\n")
+                if not pub_path.exists():
+                    print("    Its public half (.pub) is missing and is made from it now (a passphrase is asked for if it has one).\n")
+                    made = subprocess.run(["ssh-keygen", "-y", "-f", str(priv_path)], stdout=subprocess.PIPE, text=True)
+                    why = "" if made.returncode == 0 and made.stdout.strip() else "ssh-keygen couldn't read the key."
+                    if not why:
+                        try:
+                            with open(pub_path, "x") as fh:
+                                fh.write(made.stdout.strip() + "\n")
+                        except OSError as e:
+                            why = f"{pub_path}: {e.strerror or e}"
+                    if why:
+                        print(f"\n❌ The public half couldn't be made, so nothing was copied: {why}")
+                        press_enter("Press Enter to return to Backup Manager...")
+                        self.refresh_all()
+                        return
+            elif gen_new or not pub_path.exists():
+                priv_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 print(f">>> Generating Ed25519 SSH key pair at {priv_path}")
                 print("    A passphrase means a stolen copy of the key is useless. Leave it empty only if rclone or\n"
                       "    scheduled backups must use this key on their own (then keep it for backups only).\n")

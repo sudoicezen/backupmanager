@@ -417,26 +417,37 @@
 
     def _scp_check_and_run(self, h: dict, direction: str, src: str, dst: str, o: dict) -> None:
         """Find out whether the copy would overwrite something, ask if so, then copy."""
-        name = os.path.basename(src.rstrip("/")) or src
-
-        def check() -> tuple[str | None, bool | None]:   # over ssh: in the background
+        def check() -> tuple[str, str | None, bool | None]:   # over ssh: in the background
             # (three answers: there, not there, or not known — a timeout, a refused login, a folder it couldn't
             # enter. "Not known" is never "not there": a cancelled copy is offered for deleting only when it was new)
             why = ssh_host_problem(h)
             if why:
-                return why, False
+                return src, why, False
+            name = os.path.basename(src.rstrip("/")) or src
+            if direction == "down" and (name in ("/", ".", "..") or src.rstrip("/").startswith("~") and "/" not in src.rstrip("/")):
+                # ("~" has no name of its own: scp put what's in it straight into the folder here, over files with the same names,
+                # and none of them was asked about. Its real name makes it a folder, and what is looked for below)
+                rc, out = self._scp_ssh(h, f"cd {self._rq(src.rstrip('/') or '/')} 2>/dev/null && printf 'AT:%s\\n' \"$(pwd)\"")
+                real = next((ln[3:] for ln in out.splitlines() if ln.startswith("AT:/")), "") if rc == 0 else ""
+                if not real.strip("/"):
+                    return src, (f"Nothing was copied: {src} " + ("is the whole computer. Pick a folder in it." if real else
+                                 "couldn't be looked up there. Type the full path.")), None
+                return real, None, os.path.lexists(os.path.join(dst, os.path.basename(real)))
             if direction == "up":
                 rc, out = self._scp_ssh(h, f"cd {self._rq(dst)} 2>/dev/null || {{ echo NOCD; exit 0; }}; "
                                            f"test -e {shlex.quote(name)} || test -L {shlex.quote(name)} && echo EXISTS || echo FREE")
                 words = out.split()
-                return None, (True if "EXISTS" in words else False if rc == 0 and words == ["FREE"] else None)
-            return None, os.path.lexists(os.path.join(dst, name))
-        self._in_background(check, lambda res: self._scp_checked(h, direction, src, dst, o, name, *res),
-                            f"⏳ Checking {self._scp_target(h)}…")
+                return src, None, (True if "EXISTS" in words else False if rc == 0 and words == ["FREE"] else None)
+            return src, None, os.path.lexists(os.path.join(dst, name))
+        self._in_background(check, lambda res: self._scp_checked(h, direction, res[0], dst, o, os.path.basename(res[0].rstrip("/")) or
+                                                                 res[0], *res[1:]), f"⏳ Checking {self._scp_target(h)}…")
 
     def _scp_checked(self, h: dict, direction: str, src: str, dst: str, o: dict, name: str, why: str | None,
                      exists: bool | None) -> None:
         self.set_status("")
+        if why and exists is None:
+            self._result("⬇ Download", False, why)
+            return
         if why:   # checked again here, so 🔁 Run Selected Again can't skip it either
             self._result("SSH key required", False, f"Copying files needs a key login to {self._scp_target(h)}. {why}")
             return
@@ -542,7 +553,9 @@
         far = self._rq if v < (9, 0) else str
         if (8, 7) <= v < (9, 0):      # (there both ways exist, and which is the default depends on the distribution: the old one, said)
             args.insert(1, "-O")
-        rsrc = f"{t}:{far(src)}" if direction == "down" else src
+        shown_src = f"{t}:{src}" if direction == "down" else src
+        # (from OpenSSH 9 on, [ ] * ? in the name of a download are a pattern: "report[1].pdf" brought report1.pdf, over the one here)
+        rsrc = src if direction == "up" else f"{t}:" + (re.sub(r"([\\*?\[\]])", r"\\\1", src) if far is str else far(src))
         rdst = f"{t}:{far(dst)}" if direction == "up" else dst
         args += [rsrc, rdst]
         name = os.path.basename(src.rstrip("/")) or src
@@ -639,7 +652,7 @@
             self.call_from_thread(self.refresh_scp_page)
             if ok:
                 msg = (f"✅ Done — {human_size(total)} in {fmt_duration(int(el))}"
-                       + (f" ({human_size(total / max(el, 0.1))}/s)" if total else "") + f"\n{rsrc} → {rdst}")
+                       + (f" ({human_size(total / max(el, 0.1))}/s)" if total else "") + f"\n{shown_src} → {rdst}")
             elif run["cancelled"]:
                 msg = f"⏹ Stopped. Part of {name} may already be at {rdst} — copy it again to finish."
             else:

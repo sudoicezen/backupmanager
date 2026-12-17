@@ -173,8 +173,10 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
             # (Kopia stops at the first file that's there already: the missing ones after it never came back. It goes on with
             # --ignore-errors — and then always ends "fine", so its own words decide: anything but "already exists" is a failure)
             return ["bash", "-c", 'mkdir -p -- "$1" || exit 1; shift; O=$(mktemp) || exit 1; "$@" 2>&1 | tee "$O"; R=${PIPESTATUS[0]}; '
-                    'if grep -iE "error|fail|denied" "$O" | grep -v "^Restored " | grep -viq "already exist"; then R=1; fi; rm -f "$O"; exit $R', "bash",
-                    os.path.dirname(dest) or "/", "kopia", "snapshot", "restore", "--no-overwrite-files", "--ignore-errors",
+                    'if tr "\\r" "\\n" < "$O" | grep -iE "error|fail|denied" | grep -vE "^(Restored|Processed) " | '
+                    'grep -viqE "already exist|not overwrite existing"; then R=1; fi; rm -f "$O"; exit $R', "bash",
+                    os.path.dirname(dest) or "/", "kopia", "snapshot", "restore", "--no-overwrite-files",
+                    "--no-overwrite-symlinks", "--ignore-errors",
                     snap["root"] + rel, dest], env
         flags: list[str] = []
         # (Kopia makes no folders for a single file: without them it failed, and every restore drill with it)
@@ -1577,6 +1579,92 @@ SYNC_TOOLS = [("rclone — cloud remotes, two-way sync", "rclone"),
               ("rsync — local disks & SSH hosts (user@host:/path)", "rsync")]
 
 
+
+
+RESTORE_NOTES_DIR = CONFIG_DIR / "restoring" / "app"       # (never in a config backup)
+RESTORE_SLUG = "no-log-for-restores"
+
+
+def restore_note_id(cmd: list[str]) -> str:
+    """The same restore, started again, has the same note."""
+    return hashlib.sha256("\0".join(cmd).encode(errors="surrogateescape")).hexdigest()[:16]
+
+
+def restore_note(cmd: list[str], places: list[str], replaces: bool) -> None:
+    """Before a restore starts: where it writes. The note goes when it ended well — until then files there may be half
+    written, and "only restore missing files" goes by their names alone (restic, Kopia and tar all do)."""
+    f = RESTORE_NOTES_DIR / f"{restore_note_id(cmd)}.json"
+    try:
+        RESTORE_NOTES_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"places": places, "replaces": replaces, "when": time.time(), "again": f.exists()}))
+        os.replace(tmp, f)
+    except OSError:
+        debug_swallowed("restore note")
+
+
+def restore_note_done(cmd: list[str], ok: bool, started: bool = True) -> None:
+    """The restore ended. Well: its note goes. It never started (the repository was busy): as it was before."""
+    f = RESTORE_NOTES_DIR / f"{restore_note_id(cmd)}.json"
+    try:
+        n = json.loads(f.read_text())
+        if ok or (not started and not n.get("again")):
+            f.unlink(missing_ok=True)
+        if ok and n.get("replaces"):
+            restore_replaced(n["places"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def restore_places(where: str, target: str, paths: list[str]) -> list[str]:
+    """The folders or files a restore writes: paths as they were backed up, in a separate folder or where they were."""
+    return [os.path.normpath(os.path.join(target, p.lstrip("/")) if where == "folder" else p) for p in paths or ["/"]]
+
+
+def restore_overlap(a: list[str], b: list[str]) -> bool:
+    return any(x == y or x.startswith(y.rstrip("/") + "/") or y.startswith(x.rstrip("/") + "/") for x in a for y in b)
+
+
+def restore_unfinished(places: list[str]) -> float:
+    """When a restore into one of these places was started that never ended well — 0: there's none."""
+    last, done = 0.0, {}
+    if not RESTORE_NOTES_DIR.is_dir():
+        return last
+    for d in TASKS_DIR.glob("*/rc"):      # (one that went on by itself after backupmanager was closed, and ended well)
+        m = task_meta(d.parent)
+        try:
+            if str(m.get("slug", "")).startswith(RESTORE_SLUG + "-") and d.read_text().strip() == "0":
+                done[str(m["slug"])[len(RESTORE_SLUG) + 1:]] = d.stat().st_mtime
+        except OSError:
+            continue
+    replaced: list[str] = []
+    for f in list(RESTORE_NOTES_DIR.glob("*.json")):
+        try:
+            n = json.loads(f.read_text())
+            when, its = float(n["when"]), [str(p) for p in n["places"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if done.get(f.stem, 0.0) >= when:
+            f.unlink(missing_ok=True)
+            replaced += its if n.get("replaces") else []
+        elif not any(os.path.lexists(p) for p in its):      # (what it wrote is gone)
+            f.unlink(missing_ok=True)
+        elif restore_overlap(its, places):
+            last = max(last, when)
+    if replaced:
+        restore_replaced(replaced)
+        return restore_unfinished(places)
+    return last
+
+
+def restore_replaced(places: list[str]) -> None:
+    """A restore that replaces what's there ended well: what earlier ones left half in these places is whole."""
+    for f in RESTORE_NOTES_DIR.glob("*.json") if RESTORE_NOTES_DIR.is_dir() else []:
+        try:
+            if all(any(p == x or p.startswith(x.rstrip("/") + "/") for x in places) for p in json.loads(f.read_text())["places"]):
+                f.unlink(missing_ok=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
 
 
 def restore_needs_agree(v: dict) -> bool:

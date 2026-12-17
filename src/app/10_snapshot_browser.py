@@ -155,8 +155,13 @@
                                            *[a for x in u["cut"] for a in ("--exclude", restic_literal(x))], *ow))
             return [c for i, c in enumerate(cmds) if c not in cmds[:i]], left     # (the same restore once, never twice)
 
+        def places(v: dict) -> list[str]:
+            if v["where"] == "folder":
+                return restore_places("folder", os.path.expanduser(v["target"].strip()), guard_paths)
+            return [os.path.normpath(u["to"] + "/" + u["inc"].lstrip("/")) for p in guard_paths for u in units(p)] or ["/"]
+
         def go(v: dict | None) -> None:
-            if not v:
+            if not v or self._restore_cut_off(v, places(v), "always", go):
                 return
             # (sudo first: what's read from the backup to build the command needs it too)
             if ctx["sudo"] and not self._prime_sudo():
@@ -180,6 +185,8 @@
                     return
                 self.call_from_thread(start, cmds, left)
 
+            replaces = v.get("overwrite") not in ("never", "if-newer")
+
             def start(cmds: list[list[str]], left: list[str]) -> None:
                 if not cmds:
                     self._result("♻️ Restore", False, "Nothing to restore." + ("\n\n" + "\n".join(left) if left else ""))
@@ -190,6 +197,7 @@
                     full = ["sudo", "-n", "sh", "-c", " && ".join(shlex.join(c[2:]) for c in cmds)]
                 else:
                     full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
+                restore_note(full, places(v), replaces)
                 self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full, left)
 
             self.set_status("⏳ Getting the restore ready…")
@@ -199,10 +207,29 @@
         self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate,
                                    agree=restore_needs_agree), go)
 
+    def _restore_cut_off(self, v: dict, places: list[str], replace: str, go) -> bool:
+        """"Never replace" goes by names: a file an earlier restore left half written would stay like that, and it ends
+        "done". True: it's asked here what to do, and go() follows."""
+        if v.get("overwrite") not in ("never", "if-newer") or v.get("cut_off_asked"):
+            return False
+        when = restore_unfinished(places)
+        if not when:
+            return False
+        then = {**v, "cut_off_asked": True}
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(when))
+        self._menu_fns(f"⚠️ A restore into this place, started {at}, didn't finish (or it's still running).\n\nFiles it was "
+                       "writing may be there only half, and your choice leaves every file that's there as it is.", [
+                           ("♻️ Replace the files that differ from the backup (recommended; also ones you changed since)",
+                            lambda: go({**then, "overwrite": replace})),
+                           ("📄 Leave every file that's there as it is — I looked, none is half", lambda: go(then)),
+                           ("✖ Don't restore now", lambda: self.set_status("Nothing was restored."))])
+        return True
+
     @work(group="snap-restore")
     async def _snapshot_restore_run(self, title: str, cmd: list[str], left: list[str] | None = None) -> None:
-        rc, _out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
-                                                        "no-log-for-restores", True)
+        rc, out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
+                                                       f"{RESTORE_SLUG}-{restore_note_id(cmd)}", True)
+        restore_note_done(cmd, rc == 0, out != "busy")
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
         if left:
             self._result("♻️ Restore", rc == 0, ("Done, but for:" if rc == 0 else f"The restore failed (exit {rc}). Also not put "
@@ -250,12 +277,16 @@
             if not v:
                 return
             t = os.path.expanduser(v["target"].strip())
+            places = restore_places(v["where"], t, guard_paths or list(ctx.get("sources") or []))
+            if self._restore_cut_off(v, places, "replace", go):
+                return
             try:
                 cmd, env = snap_restore_cmd(ctx, snap, path, t, v["where"] == "original", v.get("overwrite", ""))
             except Exception as e:
                 self.set_status(f"❌ {e}")
                 return
             dest = t if v["where"] == "folder" else "the original location"
+            restore_note(cmd, places, v.get("overwrite") != "never")
             self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
 
         # (a typed "I agree" only where something of yours can be overwritten — a new, separate folder touches nothing)
@@ -264,7 +295,9 @@
 
     @work(group="snap-restore")
     async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:
-        rc, _o = await self._run_backup_with_progress(title, cmd, env, RESTIC_LOGS_DIR, "no-log-for-restores", False)
+        rc, out = await self._run_backup_with_progress(title, cmd, env, RESTIC_LOGS_DIR,
+                                                       f"{RESTORE_SLUG}-{restore_note_id(cmd)}", False)
+        restore_note_done(cmd, rc == 0, out != "busy")
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
 
     def _engine_ctx(self, engine: str, job: dict, idx: int = 1) -> dict:

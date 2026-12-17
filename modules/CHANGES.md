@@ -61,6 +61,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **10** (not released yet) — Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off.
 - **9** (not released yet) — a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows.
 - **7** (not released yet) — a conversion to a normal job that's cut off half-way is said by the Setup Doctor (the plan's
   timer was already off, so nothing backed its folders up).
@@ -88,6 +89,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Disk tools (`disktools`)
 
+- **7** (not released yet) — an extended partition shows what is inside it, and is protected like it.
 - **6** (not released yet) — drives and their fstab lines are matched more strictly; a changed or busy drive is asked about again.
 - **4** (not released yet) — Delete Partition takes the partition's number from the kernel, not from its name.
 - **3** (2026-12-15) — the same-drive check is part of every drive-writing step (no tool can miss
@@ -97,6 +99,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **9** (not released yet) — a tunnel of any name is told from your local network.
 - **8** (not released yet) — importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key.
 - **7** (not released yet) — 📥 Import works (it showed the private key on the screen as the error); "only these users" routing
   comes up; a deploy never replaces the host's own config, nor sends a network it is on itself into the tunnel; a new tunnel

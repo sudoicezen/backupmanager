@@ -4,10 +4,10 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 9,
-   "sha256": "ac4a7cb555b7e5465ab7c6e390546bc85e2b09a91871fdb52554fe881e1678c1",
+   "version": 10,
+   "sha256": "24b05b0c47751928c796b79bb722721e6cd96e63cb8b790790a42ca0b4bbaff1",
    "core_min": "2026.12.16.1",
-   "notes": "a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows"
+   "notes": "Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off"
   },
   "container_common.py": {
    "id": "container_common",
@@ -18,10 +18,10 @@
   },
   "disktools.py": {
    "id": "disktools",
-   "version": 6,
-   "sha256": "9e61c7a35290bbc35b1ec7f388ca5180f70ad54a4300cfece58539e4d2373764",
+   "version": 7,
+   "sha256": "fd8986e87235a822781dc1a8677030a4c0b811c3caf4252aecb1684af460c31b",
    "core_min": "2026.12.16.1",
-   "notes": "drives and their fstab lines are matched more strictly; a changed or busy drive is asked about again"
+   "notes": "an extended partition shows what is inside it, and is protected like it"
   },
   "docker.py": {
    "id": "docker",
@@ -74,10 +74,10 @@
   },
   "wireguard.py": {
    "id": "wireguard",
-   "version": 8,
-   "sha256": "e38596b64426dec3368c93a81a9b9aae2dd9466780e8c42d62056b02f31dffe5",
+   "version": 9,
+   "sha256": "9fb97c6cd7c885bf11876988861cb3309148b6605c8f70f3eff068923affcc16",
    "core_min": "2026.12.16.1",
-   "notes": "importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key"
+   "notes": "a tunnel of any name is told from your local network"
   }
  }
 }

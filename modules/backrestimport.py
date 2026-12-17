@@ -304,7 +304,8 @@ def br_probe(view: dict, password: str) -> dict:
     # (the same refusals as when the plan is saved, before root starts anything with these settings)
     rcf = view.get("rclone_conf", "")
     data = read_bytes_maybe_root(rcf) if rcf and not root_may_read(rcf) else None
-    bad = br_flags_problem([view]) or root_address_problem(view["uri"]) or (root_conf_problem(data) if data else None)
+    bad = br_flags_problem([view]) or root_address_problem(view["uri"]) or (
+        root_conf_problem(data, str((view.get("env") or {}).get("RCLONE_CONFIG_PASS", ""))) if data else None)
     if bad:
         return {"error": f"not checked: {bad}"}
     with tempfile.TemporaryDirectory(prefix="bm-br-") as td:
@@ -375,17 +376,14 @@ def br_convert_main(job: dict) -> dict:
 
 def br_convert_sources(job: dict) -> list[str]:
     """The real folders the converted job backs up (every destination backs up the same ones — else it's refused)."""
-    return list(dict.fromkeys(br_live_paths(br_convert_main(job))))
+    return list(br_reads(br_convert_main(job))[0])
 
 
 def br_convert_excludes(d: dict) -> list[str]:
     """A destination's excludes, as they read on the real folders (a container path → the real one)."""
-    out = []
+    out, (given, _inside, links) = [], br_reads(d)
     for e in d.get("excludes") or []:
-        if e.startswith("/"):
-            out.append(br_real_path(e, d.get("maps") or []) or e)
-        else:
-            out.append(br_real_path(br_rel_abs(e), d.get("maps") or []) or e)
+        out += br_only_inside(br_follow(br_real_path(e if e.startswith("/") else br_rel_abs(e), d.get("maps") or []) or e, links), list(given))
     return list(dict.fromkeys(out))
 
 
@@ -421,13 +419,19 @@ def br_convert_blockers(job: dict, state: dict) -> list[str]:
     if len(paths) > 1:
         out.append("Its destinations back up different folders (merged plans). A normal job backs up one set of "
                    "folders to every destination: ✂️ split the plan first, then convert each.")
+    shares = [x for x in br_reads(br_convert_main(job))[1]
+              if os.path.ismount(x) and _run_quiet(["findmnt", "-n", "-o", "FSTYPE", "-M", x], timeout=10)[1].strip() in NETWORK_FS]
+    if shares:
+        out.append(f"A network share is mounted inside one of its folders ({', '.join(shares)[:120]}): the plan backs it up, a "
+                   "normal job leaves out network shares inside a folder. Keep it as a plan.")
     if not br_convert_sources(job):
         out.append("It has no folders on this computer to back up.")
     return out
 
 
 def br_convert_job(job: dict, state: dict, extra_excludes: list[str] | None = None) -> dict:
-    """The normal restic job this plan becomes (passwords and logins are filled in by the app: they're root's)."""
+    """The normal restic job this plan becomes (passwords and logins are filled in by the app: they're root's). extra_excludes: real
+    files and folders to leave out, not patterns."""
     names = {j["name"] for j in state.get("restic_jobs", [])}
     name, i = job["name"], 2
     while name in names:
@@ -444,17 +448,15 @@ def br_convert_job(job: dict, state: dict, extra_excludes: list[str] | None = No
         return {"repo": d["uri"], "import_existing": True, "tag": br_forget_tag(d) if d.get("tags") else name,
                 "host": d.get("host") or "", "disabled": bool(d.get("disabled")), **keep}
     main = repo(dests[0])
-    excl = list(dict.fromkeys(br_convert_excludes(br_convert_main(job)) + list(extra_excludes or [])))
-    out = {"name": name, "sources": br_convert_sources(job), "excludes": "\n".join(excl),
-           "schedule": job.get("schedule") or "manual", "timer_enabled": bool(job.get("timer_enabled", True)),
+    excl = list(dict.fromkeys(br_convert_excludes(br_convert_main(job)) + [path_as_exclude("restic", p) for p in extra_excludes or []]))
+    out = {"name": name, "sources": br_convert_sources(job), "excludes": "\n".join(excl) if len(excl) != 1 or "," not in excl[0] else excl_text(excl),
+           "schedule": job.get("schedule") or "manual", "timer_enabled": bool(job.get("timer_enabled", True) or job.get("converting")),      # (converting: off because the last try was cut off)
            "converted_from": job.get("plan_id") or job["name"], "created": time.time(), **main,
            "extra_repos": [repo(d) for d in dests[1:]]}
     out["source"] = out["sources"][0]
-    for k in ("alert", "alert_extras", "alert_repeat", "pre_steps", "pre_strict"):
+    for k in ("alert", "alert_extras", "alert_repeat", "pre_steps", "pre_strict", "limits"):
         if k in job:
             out[k] = json.loads(json.dumps(job[k]))
-    if (job.get("limits") or {}).get("auto_unlock"):
-        out["limits"] = {"auto_unlock": True}
     return out
 
 
@@ -484,6 +486,9 @@ def br_convert_probe(repo: str, pass_file: str, env_file: str, host: str, tag: s
     except (OSError, ValueError):
         pass
     env.update(RESTIC_REPOSITORY=repo, RESTIC_PASSWORD_FILE=pass_file)
+    bad = restic_repo_not_yours(repo)
+    if bad:
+        return False, bad, []
     cmd = ["restic", "snapshots", "--no-lock", "--json"] + (["--host", host] if host else []) + \
           (["--tag", tag] if tag else [])
     try:
@@ -492,8 +497,8 @@ def br_convert_probe(repo: str, pass_file: str, env_file: str, host: str, tag: s
         return False, str(e), []
     if r.returncode != 0:
         return False, (r.stderr.strip().splitlines() or ["it didn't open"])[-1][:200], []
-    if "://" not in repo and ":" not in repo.split("/", 1)[0] and not os.access(os.path.join(repo, "locks"), os.W_OK):
-        return False, "you can read it but not write to it (it belongs to root?)", []
+    if restic_not_read(r.stderr):
+        return False, f"you can't read all of its backups: {restic_not_read(r.stderr)}", []
     try:
         snaps = sorted(json.loads(r.stdout or "[]") or [], key=lambda s: s.get("time", ""))
     except ValueError:
@@ -759,7 +764,12 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 results = [(c, br_probe(c, c["password"])) for c in chosen]
                 self.call_from_thread(self._br_confirm, results, opts, container)
 
-            self.run_worker(probe, thread=True, group="backrest")
+            def start() -> None:
+                self.run_worker(probe, thread=True, group="backrest")
+            # (yours too when they're to use it. Declined: those plans are listed with why, or keep Backrest's)
+            mine = [{**c, "rclone_conf": str(rclone_config_path())} for c in chosen
+                    if opts["userconf"] and str(c["uri"]).startswith("rclone:") and not _uses_own_rclone_conf(c)]
+            self._root_rclone_first([("backrest", c) for c in chosen + mine], start, start)
 
         self.push_screen(FormModal("📋 Backrest plans to migrate", fields, "Check Repositories ›", "primary", validate),
                          go)
@@ -999,7 +1009,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                            "label": f"Leave the {len(unreadable)} unreadable item(s) out (they're excluded), and convert"})
 
         def go(v: dict | None) -> None:
-            if not v:
+            if v is None:      # (nothing unreadable: a form without a question answers {} — and the button did nothing)
                 return
             if unreadable and not v.get("excl"):
                 self._result("🔄 Convert", False, "Not converted: the job would skip those items on every run. Make "
@@ -1018,56 +1028,101 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
     def _br_convert_work(self, job: dict, draft: dict) -> None:
         """In this order, so nothing runs twice and every step can be undone: the plan off (and not running), your
         copies of its passwords, the old snapshots tagged, the job written. Any step failing puts it all back."""
-        name = job.get("plan_id") or job["name"]
-        notes: list[str] = []
-        written: list[Path] = []
-        was_on = bool(job.get("timer_enabled", True))
+        run: dict = {"was_on": bool(job.get("timer_enabled", True) or job.get("converting")), "written": [], "made": False, "notes": []}
+        try:
+            why = self._br_convert_steps(job, draft, run)
+        except Exception as e:  # noqa: BLE001 — (a full disk, say: the plan was left switched off, and nothing said so)
+            debug_swallowed("_br_convert_work")
+            why = "" if run.get("done") else f"It stopped half-way: {e}"      # (done: only a window about it failed)
+        if why:
+            self._br_convert_undo(job, draft, run, why)
 
-        def undo(why: str) -> None:
-            for f in written:
-                with contextlib.suppress(OSError):
-                    f.unlink()
-            job.pop("converting", None)
-            if was_on and not job.get("timer_enabled", True):
-                job["timer_enabled"] = True
-                install_br_job(job, None)
+    def _br_convert_undo(self, job: dict, draft: dict, run: dict, why: str) -> None:
+        """Everything the convert did, taken back. The plan can't be switched on again (sudo forgot your password meanwhile)? Then
+        that's said, and it stays marked as cut off: the Doctor and the overdue alerts know it too."""
+        name = job.get("plan_id") or job["name"]
+        self.state["restic_jobs"] = [j for j in self.state.get("restic_jobs", []) if j is not draft]
+        if run["made"]:
+            try:
+                remove_restic_job_files(draft["name"])
+            except Exception:  # noqa: BLE001 — (the plan must get its timer back whatever this says)
+                debug_swallowed("_br_convert_undo")
+        for f in run["written"]:
+            with contextlib.suppress(OSError):
+                f.unlink()
+        left = ""
+        if run["was_on"] and not job.get("timer_enabled", True):
+            job["timer_enabled"] = True
+            left = br_put_back(job)
+            job["timer_enabled"] = not left
+        if not left:
+            br_runs_again(job, self.state)
+        job.pop("converted_to", None)
+        with contextlib.suppress(OSError):
             save_state(self.state)
-            self.call_from_thread(self._result, "🔄 Not converted", False,
-                                  f"{why}\n\nNothing was changed: the plan runs as before." +
-                                  ("\n" + "\n".join(notes) if notes else ""))
+        notes = "\n" + "\n".join(run["notes"]) if run["notes"] else ""
+        if not left:
+            self.call_from_thread(self._result, "🔄 Not converted", False, f"{why}\n\nNothing was changed: the plan runs as before.{notes}")
+            return
+
+        def again() -> None:
+            if not self._prime_sudo():
+                return
+            job["timer_enabled"] = True
+            bad = br_put_back(job)
+            job["timer_enabled"] = not bad
+            if not bad:
+                br_runs_again(job, self.state)
+            save_state(self.state)
+            self.refresh_all()
+            self._result("🔄 Not converted", not bad, bad or f"The plan '{name}' is on again and runs as before.")
+        self.call_from_thread(self._menu_fns, f"❌ Not converted: {why}{notes}\n\n⚠️ The plan '{name}' is still switched OFF: nothing backs up its "
+                              f"folders now. {left}", [("▶ Switch the plan back on now (sudo may ask for your password)", again),
+                                                      ("Later (🩺 Doctor keeps showing it)", lambda: None)])
+
+    def _br_convert_steps(self, job: dict, draft: dict, run: dict) -> str:
+        """The convert itself; "" when it went through, else why not (run: what there is to undo)."""
+        name, notes, written = job.get("plan_id") or job["name"], run["notes"], run["written"]
         # 1. the plan off first — and not mid-run: restic tag needs the repository to itself
         # (written down first: cut off half-way, the plan was off, the new job not there, and nobody told)
-        job["converting"] = draft["name"]
-        save_state(self.state)
-        if was_on:
+        if run["was_on"]:      # (a plan you had switched off yourself isn't waiting for anything)
+            job["converting"] = draft["name"]
+            save_state(self.state)
+            before = job.get("timer_enabled", True)
             job["timer_enabled"] = False
             okp, msgp = install_br_job(job, None)
             if not okp:
-                job["timer_enabled"] = True
-                return undo(f"The plan's timer couldn't be switched off ({msgp}).")
-        rc, out = _run_quiet(["sudo", "-n", "systemctl", "is-active", f"{br_unit_base(job)}.service"], timeout=15)
+                job["timer_enabled"] = before
+                return f"The plan's timer couldn't be switched off ({msgp})."
+        rc, out = _run_quiet(["systemctl", "is-active", f"{br_unit_base(job)}.service"], timeout=15)
         if out.strip() in ("active", "activating"):
-            return undo("The plan is running right now. Convert it once it's finished.")
+            return "The plan is running right now. Convert it once it's finished."
         # 2. your own private copies of its passwords and logins
         for i, (d, r) in enumerate(zip(br_dests(job), [draft] + draft["extra_repos"])):
             pw, env = br_convert_secret_bytes(d)
             if pw is None:
-                return undo(f"{_no_login(d['uri'])}: its password couldn't be read (or it's empty).")
+                return f"{_no_login(d['uri'])}: its password couldn't be read (or it's empty)."
             RESTIC_SECRETS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-            pf = RESTIC_SECRETS_DIR / f"{draft['name']}--{i}.pass"
-            with contextlib.suppress(UnicodeDecodeError):
-                keep_old_password(pf, pw.decode())
-            for f, data in ((pf, pw), (RESTIC_SECRETS_DIR / f"{draft['name']}--{i}.env", env)):
+            # (never over a file that holds something else: a job split off an earlier convert of this plan may use it)
+            stem, n = f"{draft['name']}--{i}", 2
+            while any(f.exists() and f.read_bytes() != data for f, data in ((RESTIC_SECRETS_DIR / f"{stem}.pass", pw), (RESTIC_SECRETS_DIR / f"{stem}.env", env))):
+                stem, n = f"{draft['name']}--{i}-{n}", n + 1
+            pf = RESTIC_SECRETS_DIR / f"{stem}.pass"
+            for f, data in ((pf, pw), (RESTIC_SECRETS_DIR / f"{stem}.env", env)):
                 if f.suffix == ".env" and not data.strip():
                     continue
+                if not f.exists():
+                    written.append(f)
                 fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(data)
                 os.chmod(f, 0o600)
-                written.append(f)
                 r["password_file" if f.suffix == ".pass" else "env_file"] = str(f)
         # 3. the old snapshots: the app's tag, so retention thins them with the new ones (one history)
         for r in [draft] + draft["extra_repos"]:
+            bad = restic_repo_not_yours(r["repo"])      # (the plan may have run since the check: root wrote the newest one)
+            if bad:
+                return f"{_no_login(r['repo'])}: {bad}"
             env = dict(os.environ, RESTIC_REPOSITORY=r["repo"], RESTIC_PASSWORD_FILE=r["password_file"])
             if r.get("env_file"):
                 env.update(read_env_file(r["env_file"]))
@@ -1077,20 +1132,24 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3600,
                                      stdin=subprocess.DEVNULL)
             except (OSError, subprocess.TimeoutExpired) as e:
-                return undo(f"{_no_login(r['repo'])}: tagging the old snapshots didn't finish ({e}).")
+                return f"{_no_login(r['repo'])}: tagging the old snapshots didn't finish ({e})."
             if res.returncode != 0:
-                return undo(f"{_no_login(r['repo'])}: tagging the old snapshots failed: "
+                return (f"{_no_login(r['repo'])}: tagging the old snapshots failed: "
                             f"{(res.stderr.strip().splitlines() or ['?'])[-1][:200]}")
+            if restic_not_read(res.stderr):
+                return (f"{_no_login(r['repo'])}: you can't read all of its backups, so the job couldn't clean up there: "
+                        f"{restic_not_read(res.stderr)}")
             notes.append(f"✅ old snapshots tagged in {_no_login(r['repo'])}")
-        # 4. the job, its files and timer
+        # 4. the job: its steps, limits, script and timer
+        run["made"] = True
         self.state.setdefault("restic_jobs", []).append(draft)
-        ok, msg = generate_restic_backup_files(draft, self.state)
+        ok, msg = write_whole_job("restic", draft, self.state)
         if not ok:
-            self.state["restic_jobs"] = [j for j in self.state["restic_jobs"] if j is not draft]
-            return undo(f"The job couldn't be written ({msg}). (The old snapshots keep the extra tag: harmless.)")
+            return f"The job couldn't be written ({msg}). (The old snapshots keep the extra tag: harmless.)"
         job["converted_to"] = draft["name"]
         job.pop("converting", None)
         save_state(self.state)
+        run["done"] = True
         log_activity("backrest", f"Plan '{name}' converted to the normal job '{draft['name']}'",
                      "the plan's timer is off; turning it back on (and the job's off) undoes it")
         steps = len(draft.get("pre_steps") or [])
@@ -1098,9 +1157,20 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         if steps:
             out.append(f"⚠️ Its {steps} before-backup step(s) now run as you, not root: 🗄️ check them (a dump into a "
                        "root-owned folder, or docker without the docker group, would fail — the run says so with ⚠️).")
+        need = []
+        with contextlib.suppress(Exception):      # (a slow or odd folder: the window after this one looks again)
+            locs = job_marker_locations("restic", draft)
+            need = [i["location"] for i in marker_repair_items(self.state, locs, check_markers(locs))]
+        if need:
+            out += ["⚠️ It doesn't run yet: a normal job only backs up a folder that has its .sync marker (so an unplugged drive is never "
+                    "taken for an empty folder). Not there yet:", *[f"  {x}" for x in need],
+                    "You can make them in the window in front of this one. Until then nothing backs these folders up.", ""]
         out += ["To undo: turn the plan's timer back on (⏯ on the Backrest page) and this job's off.",
                 "Run it once now (▶) to see the first run."]
         self.call_from_thread(self.refresh_all)
         self.call_from_thread(self._show_text, "🔄 Converted", "\n".join(out))
+        # (offered, never made by itself: the folder may be a disk that isn't mounted now)
+        self.call_from_thread(self._job_markers, "restic", draft, True)
+        return ""
 
 _attach_app_methods(_ModuleAppMethods)

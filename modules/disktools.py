@@ -191,8 +191,12 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             self.set_status(f"✅ Deleted {d['path']}." if ok else "⚠️ Deleting failed — see the terminal output.")
             self.refresh_disks_page()
 
-        self._disk_guarded(d, "🗑 Delete Partition", "[bold red]Deletes this partition and everything on it.[/bold red]",
-                           [], "Delete Partition", go)
+        what = "[bold red]Deletes this partition and everything on it.[/bold red]"
+        if d.get("logicals"):      # (they have no entry of their own outside it: they all go)
+            rows = {x["path"]: x for x in getattr(self, "disk_rows", [])}
+            what = ("[bold red]Deletes this extended partition AND every partition inside it, with everything on them:[/bold red]\n" +
+                    "\n".join("    • " + self._disk_label(rows[p]).replace("[", "\\[") for p in d["logicals"] if p in rows))
+        self._disk_guarded(d, "🗑 Delete Partition", what, [], "Delete Partition", go, delete=True)
 
     def _disk_wipe(self, d: dict) -> None:
         mib = d["size"] // 1048576
@@ -384,7 +388,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
     def _disk_nuke(self, d: dict) -> None:
         block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
         if block:
-            self._show_text("Can't nuke a drive that's in use", block)
+            self._show_text("That's an extended partition" if d.get("extended") else "Can't nuke a drive that's in use", block)
             return
         if warn:
             self._show_text("☢ Refused", f"{warn}.\n\nNUKE never touches a drive that holds this system, its boot "
@@ -395,7 +399,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             return
         short = d["path"].rsplit("/", 1)[-1]
         kids = [x for x in getattr(self, "disk_rows", []) if x.get("parent") == d["path"]]
-        inside = "\n".join(f"    • {x['path'].rsplit('/', 1)[-1]}: {human_size(x['size'])} {x['fstype'] or ''} "
+        inside = "\n".join(f"    • {x['path'].rsplit('/', 1)[-1]}: {human_size(x['size'])} {x['fstype'] or extended_text(x)} "
                            f"{('“' + x['label'] + '”') if x['label'] else ''}" for x in kids) or \
             (f"    • {d['fstype'] or 'no filesystem'} {d['label']}")
         hours = d["size"] / (150 * 1048576) / 3600

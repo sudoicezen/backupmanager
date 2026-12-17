@@ -2042,7 +2042,9 @@ def _has_timeout() -> bool:
     return _TIMEOUT_TOOL
 
 
-def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
+def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None,
+               warned: list | None = None) -> tuple[int, str]:
+    """(exit code, what it printed — with its errors when it failed). warned: gets the error lines also when it ended well."""
     run, limit = cmd, timeout
     if cmd[:2] == ["sudo", "-n"] and len(cmd) > 2 and not cmd[2].startswith("-") and "=" not in cmd[2] and _has_timeout():
         # (root's command can't be stopped from here: the time limit did nothing, and the app waited for it. Root's own "timeout" can)
@@ -2051,6 +2053,8 @@ def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, inp
         res = subprocess.run(run, capture_output=True, text=True, errors="replace", timeout=limit, input=input,
                              env={**os.environ, "LC_ALL": "C", **(env or {})})
         out = res.stdout + ("\n" + res.stderr if res.returncode else "")
+        if warned is not None:
+            warned += res.stderr.splitlines()
         if run is not cmd and res.returncode in (124, 137):
             out += f"\nstopped after {int(timeout)} seconds: it took too long"
         if _DEBUG_HOOK:
@@ -2702,25 +2706,46 @@ def fstab_verify(text: str, baseline: str | None = None) -> tuple[bool, str]:
     return True, report
 
 
+def _surely_gone(path: str) -> bool:
+    """No such file or folder (a pattern: none that matches). One you may not look at isn't gone."""
+    import glob
+    if glob.glob(path):
+        return False
+    try:
+        os.stat(os.path.dirname(re.split(r"[*?\[]", path)[0]) if glob.has_magic(path) else path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return glob.has_magic(path)
+
+
 def fstab_source_problem(e: dict) -> str | None:
-    """A local disk entry that would hang the next boot: its device isn't there and it has no nofail."""
+    """A local entry that would hang the next boot: what it mounts (a disk, a folder, an image, a pool) isn't there and
+    it has no nofail."""
     opts = fstab_options(e["options"]).split(",")
-    if e["type"] in NETWORK_FS or e["type"] in ("swap", "tmpfs", "proc", "sysfs", "devpts", "none") \
-            or "nofail" in opts or "noauto" in opts or "bind" in opts:
+    if e["type"] in NETWORK_FS or e["type"] in ("swap", "tmpfs", "proc", "sysfs", "devpts") \
+            or "nofail" in opts or "noauto" in opts or "_netdev" in opts:
         return None
     spec = e["spec"]
-    if re.match(r"^(UUID|LABEL|PARTUUID|PARTLABEL)=", spec):
+    if e["type"] == "zfs":
+        rc, out = _run_quiet(["zfs", "list", "-H", "-o", "name", spec], timeout=10) if shutil.which("zfs") else (1, "does not exist")
+        found = rc == 0 or not re.search("does not exist|no such pool", out)     # (only a clear no counts)
+    elif re.match(r"^(UUID|LABEL|PARTUUID|PARTLABEL)=", spec):
         found = shutil.which("findfs") and _run_quiet(["findfs", spec], timeout=10)[0] == 0
         if not found and Path("/dev/disk").is_dir():
             key, _, val = spec.partition("=")
             found = Path(f"/dev/disk/by-{key.lower()}/{val}").exists()
     elif spec.startswith("/dev/"):
         found = Path(spec).exists()
+    elif spec.startswith("/") and not spec.startswith("//"):
+        # (a bind mount's folder, a loop file — or a pool's folders, /mnt/a=RW:/mnt/disk*: one that's there is enough to start)
+        found = any(not _surely_gone(p) for p in [spec] + [re.sub(r"=[^=/]*$", "", x) for x in spec.split(":")])
     else:
         return None
     if found:
         return None
-    return (f"{spec} isn't connected right now. Without 'nofail' in the options the computer would stop at "
+    return (f"{spec} isn't {'there' if spec.startswith('/') and not spec.startswith('/dev/') else 'connected'} right now. Without 'nofail' in the options the computer would stop at "
             "boot (emergency mode) whenever it's missing — add nofail (or noauto), or connect the disk first.")
 
 
@@ -2939,11 +2964,42 @@ def device_family(d: dict, rows: list[dict]) -> list[dict]:
     paths, out = {d["path"]}, [x for x in rows if x["path"] == d["path"]][:1] or [d]
     grew = True
     while grew:
-        more = {x["path"]: x for x in rows if x.get("parent") in paths and x["path"] not in paths}
+        held = {p for x in out for p in x.get("logicals") or []}
+        more = {x["path"]: x for x in rows if (x.get("parent") in paths or x["path"] in held) and x["path"] not in paths}
         paths |= set(more)
         out += more.values()
         grew = bool(more)
     return out
+
+
+def mark_extended(rows: list[dict]) -> None:
+    """An MBR disk's extended partition only holds the list of the logical ones (sda5, sda6…): lsblk shows it as an empty 1 KB
+    partition and hangs them under the disk, yet they all go with it. Marked here: "extended", and "logicals" = those."""
+    for d in rows:
+        if d.get("type") != "part":
+            continue
+        mates = [(x["path"], partition_number(x["path"])) for x in rows if x.get("type") == "part" and x["path"] != d["path"]
+                 and x.get("parent") in (d.get("parent"), d["path"])]
+        kind = d.get("parttype") or ""
+        if kind:
+            ext = bool(re.fullmatch(r"0x0*(5|f|85)", kind.lower()))
+        else:      # (no type known: the kernel gives an extended one a size of 1 KB, 4 KB on a disk with 4K blocks)
+            ext = 0 < int(d.get("size") or 0) <= 4096 and (partition_number(d["path"]) or 9) <= 4 and any((n or 0) >= 5 for _p, n in mates)
+        if ext:
+            # (one whose number isn't known counts as inside: better named once too often)
+            d["extended"], d["logicals"] = True, [p for p, n in mates if n is None or n >= 5]
+
+
+def extended_text(d: dict) -> str:
+    """'extended (holds sda5, sda6)' — in place of "no filesystem"; "" for anything else."""
+    if not d.get("extended"):
+        return ""
+    return f"extended (holds {', '.join(os.path.basename(p) for p in d['logicals']) or 'no partitions'})"
+
+
+def device_busy(d: dict, rows: list[dict]) -> bool:
+    """Mounted, or a disk / extended partition with a mounted partition."""
+    return bool(d["mounts"]) or any(x["mounts"] for x in rows if x.get("parent") == d["path"] or x["path"] in (d.get("logicals") or []))
 
 
 def spec_is_device(spec: str, x: dict) -> bool:
@@ -3013,7 +3069,7 @@ def list_block_devices() -> tuple[list[dict], str]:
     if not shutil.which("lsblk"):
         return [], "lsblk is not installed (util-linux)."
     rc, out = _run_quiet(["lsblk", "-J", "-b", "-p", "-o",
-                          "NAME,KNAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL,PKNAME,RM,RO,TRAN"],
+                          "NAME,KNAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL,PKNAME,RM,RO,TRAN,PARTTYPE"],
                          timeout=30)
     if rc != 0:
         return [], out.strip() or "lsblk failed"
@@ -3067,12 +3123,14 @@ def list_block_devices() -> tuple[list[dict], str]:
                 "tran": n.get("tran") or "", "depth": depth, "stable": stable, "stable_kind": kind,
                 "seq": disk_seq(kname) or disk_seq(parent),
                 "children": [c.get("kname") or c.get("name") for c in n.get("children") or []],
+                "parttype": n.get("parttype") or "",
             })
             walk(n.get("children") or [], depth + 1, kname, portable)
 
     walk(data.get("blockdevices") or [], 0, "")
     # zram / loop / rom devices are never what you want to partition or mount here
     flat = [d for d in flat if not d["path"].startswith(("/dev/zram", "/dev/loop", "/dev/sr", "/dev/ram"))]
+    mark_extended(flat)
     return flat, ""
 
 
@@ -3129,6 +3187,11 @@ def protected_devices() -> dict[str, str]:
                 if str(vd.get("path", "")).startswith("/dev/"):
                     for a in _ancestors(os.path.realpath(vd["path"])):
                         out.setdefault(a, f"a disk of the virtual machine '{vm['name']}'")
+    # (an extended partition goes with what's in it: lsblk doesn't name it above its logical partitions)
+    for x in list_block_devices()[0] if out else []:
+        hit = next((p for p in x.get("logicals") or [] if p in out), None)
+        if hit:
+            out.setdefault(x["path"], f"{out[hit]}, on {os.path.basename(hit)} inside it")
     return out
 
 
@@ -3249,20 +3312,30 @@ def _wipe_all_steps(dev: str) -> list[list[str]]:
     return [["sudo", "wipefs", "-a", x] for x in parts[::-1]] + [["sudo", "wipefs", "-a", dev]]
 
 
-def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
+def device_guard(dev: dict, devices: list[dict], protected: dict[str, str], delete: bool = False) -> tuple[str | None, str | None]:
     """(hard block, overridable warning) for a destructive action on dev: a mounted device (or one with a
-    mounted partition) can't be changed at all; one holding the system or a home folder needs an override."""
+    mounted partition) can't be changed at all; one holding the system or a home folder needs an override.
+    delete: its entry in the partition table goes — the only thing that can be done to an extended partition."""
     by_path = {d["path"]: d for d in devices}
+    if dev.get("extended") and not delete:
+        names = ", ".join(os.path.basename(p) for p in dev["logicals"])
+        return (f"{dev['path']} is an extended partition: it holds no files, only the list of the partitions inside it"
+                f"{f' ({names})' if names else ''}. Written over, all of those would be gone. Pick "
+                + ("one of those instead, or " if names else "") + "🗑 Delete Partition for the extended one"
+                + (" with everything in it." if names else ".")), None
     family = [dev["path"]]
     i = 0
     while i < len(family):
-        for c in (by_path.get(family[i]) or {}).get("children", []):
+        x = by_path.get(family[i]) or {}
+        for c in [*x.get("children", []), *(x.get("logicals") or [])]:
             if c not in family:
                 family.append(c)
         i += 1
     block, _w = member_guard(dev, family, by_path)
     if block:
         return block, None
+    if dev.get("extended"):      # (one inside it that's mounted: no override — the partition table can't change under it)
+        protected = {k: w for k, w in protected.items() if not any((by_path.get(f) or {}).get("mounts") for f in family)}
     for k in family:
         why = protected.get(k)
         if why:
@@ -3271,7 +3344,10 @@ def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> t
     for k in family:
         mps = [m for m in (by_path.get(k) or {}).get("mounts", []) if m]
         if mps:
-            return f"{k} is in use ({', '.join(mps)}). Unmount it first (fstab page → ⏏ Unmount).", None
+            how = ("That's the running system: it can only be done from another one, a rescue USB for example." if "/" in mps else
+                   f"Turn the swap off first (sudo swapoff {k}), and switch off its line in /etc/fstab." if mps == ["[SWAP]"] else
+                   "Unmount it first (fstab page → ⏏ Unmount).")
+            return f"{k} is in use ({', '.join(mps)}). {how}", None
     # one filesystem over several disks (Btrfs RAID): only one of them shows as mounted, the others are just as busy
     for k in family:
         d = by_path.get(k) or {}
@@ -4048,6 +4124,54 @@ def br_map_order(maps: list[dict]) -> list[dict]:
     return out
 
 
+def br_left_out(snap: str, p: str, excludes: list[str] | None) -> bool:
+    """Does the plan itself leave out this folder, mounted inside its folder p? (Or all that's in it: cache/*.)"""
+    names = snap.strip("/").split("/")
+    below = len([x for x in p.split("/") if x])
+    return any(br_under(snap, (e if e.startswith("/") else br_rel_abs(e)).rstrip("/") or "/") if "/" in e and not re.search(r"[*?\[]", e) else
+               any(br_glob_parts(pat, names[:k]) for pat in br_glob_split(e) for k in range(below + 1, len(names) + 1))
+               for e in excludes or [] if e)
+
+
+def br_glob_split(e: str) -> list[list[str]]:
+    """An exclude as restic reads it, part by part ("**" first when it may match anywhere); one that means everything in a
+    folder (cache/*, cache/**) as that folder too."""
+    parts = ([] if e.startswith("/") else ["**"]) + [x for x in e.split("/") if x]
+    return [parts] + ([parts[:-1]] if parts[-1:] in (["*"], ["**"]) and [x for x in parts[:-1] if x != "**"] else [])
+
+
+def br_glob_parts(pat: list[str], names: list[str]) -> bool:
+    """Does the pattern mean exactly this folder?"""
+    if not pat:
+        return not names
+    if pat[0] == "**":
+        return any(br_glob_parts(pat[1:], names[i:]) for i in range(len(names) + 1))
+    return bool(names) and fnmatch.fnmatchcase(names[0], pat[0]) and br_glob_parts(pat[1:], names[1:])
+
+
+def br_only_inside(e: str, given: list[str], any_case: bool = False) -> list[str]:
+    """An exclude by name ("cache") for folders that are read at another place than the plan calls them: restic looks for
+    the name in the WHOLE path, so one on the way to the folder (/mnt/cache/photos) left out the folder itself, without a
+    word. Then it's asked for inside the folders only; else it stays as it is."""
+    name = e[4:] if e.startswith("/**/") else e
+    if name.startswith(("/", "!")) or not name:
+        return [e]
+    low = (lambda x: x.lower()) if any_case else (lambda x: x)
+    for g in given:
+        names = [low(x) for x in g.split("/") if x]
+        if any(br_glob_parts(["**", *[low(x) for x in name.split("/") if x]], names[:k]) for k in range(1, len(names) + 1)):
+            return [f"{restic_literal(x.rstrip('/'))}/**/{name}" for x in given]
+    return [e]
+
+
+def br_mapped_inside(job: dict) -> list[dict]:
+    """The mappings that put a folder INSIDE one of the plan's folders (and that it doesn't leave out): folders the plan
+    names itself, whatever kind of disk or share they are on."""
+    tops = [p.rstrip("/") or "/" for p in job.get("paths") or []]
+    return [m for m in job.get("maps") or [] for s in [m["snap"].rstrip("/") or "/"] if any(
+        s != p and br_under(s, p) and not br_left_out(s, p, job.get("excludes")) for p in tops)]
+
+
 def br_expand(path: str, maps: list[dict], excludes: list[str] | None = None) -> list[str]:
     """A plan folder → the folders on this computer it really is. A folder that is itself only a parent of mapped
     folders (plan backs up /immich, the container has /immich/core and /immich/upload mounted from two different
@@ -4064,10 +4188,7 @@ def br_expand(path: str, maps: list[dict], excludes: list[str] | None = None) ->
     out = [r] if r else []
     for snap, host in inner:
         top = not r and not any(o != snap and br_under(snap, o) for o, _h in inner)
-        names = snap[len(p.rstrip("/")):].strip("/").split("/")
-        left_out = any(br_under(snap, (e if e.startswith("/") else br_rel_abs(e)).rstrip("/") or "/") if "/" in e else
-                       any(fnmatch.fnmatchcase(n, e) for n in names) for e in excludes or [] if e)
-        if any(br_under(host, o) for o in out) or (left_out and not top):
+        if any(br_under(host, o) for o in out) or (br_left_out(snap, p, excludes) and not top):
             continue      # (read along with a folder already listed — root never reads one folder inside another)
         out = [o for o in out if not br_under(o, host)] + [host]
     return out
@@ -4081,6 +4202,54 @@ def br_live_paths(job: dict) -> list[str]:
             if r not in out:
                 out.append(r)
     return out
+
+
+def br_given(h: str, real: str = "") -> str:
+    """What restic is given for a folder: the folder itself — and for a link, the one it leads to (restic saves a link as
+    a link: the snapshot held no files, the run said ✅ and the older snapshots that had them were thinned). A link higher
+    up in the path is fine. real: where it leads, when that's known already."""
+    r = real or root_realpath(h)
+    p = h.rstrip("/") or "/"
+    if r == p or r == root_realpath(os.path.dirname(p)).rstrip("/") + "/" + os.path.basename(p):
+        return h
+    return r
+
+
+def br_reads(job: dict) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """One destination's folders at their real places, as root reads them: (the ones restic is given → their recorded
+    place, the ones that come along inside one of those → their place, the plan's own names that read differently → what
+    they're called in the first two: a link, say). Every folder the plan names is in the first or the second — also one
+    mapped inside another folder, which br_live_paths doesn't list."""
+    given: dict[str, str] = {}
+    named: dict[str, str] = {}
+    for h in br_live_paths(job):
+        r = root_realpath(h)
+        named[h] = br_given(h, r) if h.startswith("/") else h
+        given.setdefault(named[h], r)
+    for h in [br_real_path(p, job.get("maps") or []) for p in job.get("paths") or []] + [
+            m["host"].rstrip("/") or "/" for m in br_mapped_inside(job)]:
+        if h and h not in named:
+            named[h] = r = root_realpath(h)
+            given.setdefault(r, r)
+    # (one inside another comes along with it, and isn't given to restic by itself: nothing pins it, so a folder on the way
+    # to it swapped for a link would lead root elsewhere — and root's layer refuses a folder inside another)
+    saved = {x: r for x, r in given.items() if not any(r != o and br_under(r, o) for o in given.values())}
+    inside, seen_as = {}, {}
+    for x, r in given.items():
+        if x not in saved:
+            o, o_r = next((o, o_r) for o, o_r in saved.items() if br_under(r, o_r))
+            seen_as[x] = o.rstrip("/") + r[len(o_r.rstrip("/")):]      # (its name under the folder it comes along with)
+            inside[seen_as[x]] = r
+    return saved, inside, {h: seen_as.get(t, t) for h, t in named.items() if seen_as.get(t, t) != h}
+
+
+def br_follow(e: str, links: dict[str, str]) -> str:
+    """An exclude written under a link's path, as it reads on the folder the link leads to."""
+    a = e if e.startswith("/") else br_rel_abs(e) if "/" in e else ""
+    for h in sorted(links, key=len, reverse=True):
+        if a and br_under(a, h.rstrip("/")):
+            return links[h].rstrip("/") + a[len(h.rstrip("/")):]
+    return e
 
 
 def br_added_problem(job: dict, added: list[str], snaps: list[str] | None = None) -> str | None:
@@ -4125,6 +4294,8 @@ def br_added_problem(job: dict, added: list[str], snaps: list[str] | None = None
         if not os.path.exists(p) and _run_quiet(["sudo", "-n", "test", "-e", p], timeout=10)[0] != 0:
             # (as you first; a folder only root may open — Docker's own, say — through sudo)
             return f"{a} isn't there (moved, renamed, or a drive that isn't plugged in?)."
+        if root_realpath(p) == "/":
+            return f"{a} is a link to the whole computer: pick the folders to back up."
     return None
 
 
@@ -4147,6 +4318,63 @@ def br_dests(job: dict) -> list[dict]:
     """A migrated plan's destinations: itself, plus the plans merged into it (each keeps its own repository,
     password, host name, tags, excludes and retention, so every repository's history continues unchanged)."""
     return [job] + list(job.get("merged_plans") or [])
+
+
+BR_LEFT_OUT_BASH = r"""
+bm_left_out() {   # bm_left_out [inner] → NETX: what's mounted inside the plan's folders and isn't this computer's files
+    local M
+    NETX=()
+    while IFS= read -r M; do bm_leave_out "$M" "a network / cloud mount, not this computer's files"; done < <(bm_net_mounts "${PATHS[@]}")
+    [ "$1" = inner ] || return 0
+    while IFS= read -r M; do bm_leave_out "$M" "a system / temporary filesystem, an automount point or someone's own FUSE mount"; done < <(bm_inner_skip "${PATHS[@]}")
+}
+bm_leave_out() {   # MOUNT WHY → into NETX. Never a folder the plan names itself (NAMED): that one was chosen, whatever it is on
+    local M="$1" N D E KEEP=() TODO=() NAMES
+    for N in "${NAMED[@]}"; do
+        N="${N%/}"
+        [ "$N" = "$M" ] && return 0
+        [[ "$N" == "$M"/* ]] && KEEP+=("$N")
+    done
+    if [ ${#KEEP[@]} = 0 ]; then
+        echo "    left out ($2): $M"; NETX+=(--exclude "$(bm_literal "$M")"); return 0
+    fi
+    # (restic leaves out everything in a folder that's left out, one named by itself too. So: every other name in it, by patterns —
+    # never a list of what's in it: a share can hold 100000 files, or not let itself be listed)
+    echo "    left out ($2), but not the plan's own folder(s) in it (${KEEP[*]}): $M"
+    TODO=("$M")
+    while [ ${#TODO[@]} -gt 0 ]; do
+        D="${TODO[0]}"; TODO=("${TODO[@]:1}"); NAMES=()
+        for N in "${KEEP[@]}"; do
+            [[ "$N" == "$D"/* ]] || continue
+            E="${N#"$D"/}"; NAMES+=("${E%%/*}")
+            [ "$E" = "${E%%/*}" ] && continue
+            E="$D/${E%%/*}"      # (a folder on the way — unless it's named itself: then all of it is wanted)
+            bm_one_of "$E" "${KEEP[@]}" "${TODO[@]}" || TODO+=("$E")
+        done
+        while IFS= read -r E; do NETX+=(--exclude "$(bm_literal "$D")/$E"); done < <(bm_all_but "${NAMES[@]}")
+    done
+}
+bm_one_of() { local N="$1" X; shift; for X in "$@"; do [ "$X" = "$N" ] && return 0; done; return 1; }   # ITEM LIST…
+bm_all_but() {   # NAME… → patterns that match every name but these: for "ab" those are  a  [^a]*  a[^b]*  ab?*
+    local LC_ALL=C.UTF-8 N P C X I SET DONE=$'\n' TWO
+    TWO="é"
+    for N in "$@"; do
+        for (( I = 0; I <= ${#N}; I++ )); do
+            P="${N:0:I}"
+            [[ "$DONE" == *$'\n'"$P"$'\n'* ]] && continue
+            DONE+="$P"$'\n'; SET=""; C=0
+            for X in "$@"; do
+                [ "$X" = "$P" ] && { C=1; continue; }
+                [[ "${X:0:I}" == "$P" ]] && SET+="\\${X:I:1}"
+            done
+            [ -z "$P" ] || [ $C = 1 ] || bm_literal "$P"$'\n'
+            # (no UTF-8 here: a letter of two bytes can't be told from its half. What begins the same is then kept: more, never less)
+            [[ "$SET" == *[!\ -~]* && ${#TWO} != 1 ]] && break
+            if [ -n "$SET" ]; then printf '%s[^%s]*\n' "$(bm_literal "$P")" "$SET"; else printf '%s?*\n' "$(bm_literal "$P")"; fi
+        done
+    done
+}
+"""
 
 
 def br_script(job: dict) -> str:
@@ -4191,32 +4419,43 @@ def br_script(job: dict) -> str:
     for i, d in enumerate(dests):
         d_real = bool(d.get("real_paths"))
         d_maps = d.get("maps") or []
+        # (a link named as a folder: restic is given what it leads to. On container paths the mapping does that already)
+        saved, inside, links = br_reads(d) if d_real else ({}, {}, {})
+        if not d_real and not d_maps:
+            links = {p: br_given(p) for p in d.get("paths") or [] if p.startswith("/") and br_given(p) != p}
 
-        def ex(e: str, d_real=d_real, d_maps=d_maps) -> str:   # excludes follow the folders
+        def ex(e: str, d_real=d_real, d_maps=d_maps, links=links) -> str:   # excludes follow the folders
             if not d_real:
-                return e
+                return br_follow(e, links)
             if e.startswith("/"):
-                return br_real_path(e, d_maps) or e
+                return br_follow(br_real_path(e, d_maps) or e, links)
             # 'immich/core/database' (matches anywhere) named a container folder: on the real folders it's the
             # real one — left as it was, it would match nothing and the folder would be backed up after all
-            return br_real_path(br_rel_abs(e), d_maps) or e
+            return br_follow(br_real_path(br_rel_abs(e), d_maps) or e, links)
+
+        def exs(es, flag: str, d_real=d_real, links=links, ex=ex) -> list[str]:
+            return [f"--{flag} {q(x)}" for e in es or [] for x in (
+                br_only_inside(ex(e), paths_d, flag == "iexclude") if d_real or links else [ex(e)])]
         # (the folders the "emptied" check looks at, on this computer: a plan still on container paths too (round 7 —
         # imported plans had no check), but only when EVERY one of its folders maps to a real one — one known only
         # inside the container: no check (never a guess that holds thinning))
         # (a plan without mappings — Backrest ran on this computer — names the real folders themselves)
         parts = [br_live_paths(d)] if d_real else [br_expand(p, d_maps, d.get("excludes")) for p in d.get("paths") or []]
+        # (each where its files really are: a look at the link itself finds none, ever)
+        parts = [[links.get(x) or (x if d_real or not x.startswith("/") else br_given(x)) for x in part] for part in parts]
         known = [x for part in parts for x in part if x.startswith("/")]   # each is looked at by itself: away, or
         #   empty now with files at an earlier run — whatever the plan's other folders are
         chk = known if all(part and all(x.startswith("/") for x in part) for part in parts) else []
-        # (what root attaches for the real folders: the ones it reads — one inside another comes along with it)
-        live = br_live_paths(d) if d_real else []
-        places_d = {x: r for x, r in br_places(d, single=True).items() if x in live} if d_real else {}
-        saved = {x: r for x, r in places_d.items() if not any(
-            x != o and br_under(x, o) and r == o_r.rstrip("/") + x[len(o.rstrip("/")):] for o, o_r in places_d.items())}
-        # (one that comes along isn't given to restic by itself either: nothing pins it, so a folder on the way to it swapped
-        # for a link would lead root elsewhere. It is still missed when it's gone)
-        inside = [x for x in places_d if x not in saved]
-        d_paths = " ".join(q(x) for x in ([x for x in live if x not in inside] if d_real else d.get("paths") or []))
+        # (one mapped inside another of its folders too: a share that isn't mounted is just an empty folder there)
+        known = known + ([*saved, *inside] if d_real else [br_given(m["host"]) for m in br_mapped_inside(d)])
+        if d_real:
+            paths_d, named = list(saved), [*saved, *inside]
+        else:
+            paths_d = list(dict.fromkeys(links.get(p, p) for p in d.get("paths") or []))
+            named = paths_d + [m["snap"].rstrip("/") for m in br_mapped_inside(d)]
+        d_paths = " ".join(q(x) for x in paths_d)
+        link_tip = ("🔁 Switch to Real Paths backs up what it leads to" if d_maps and not d_real else
+                    "open the plan (✏️ Edit) and save it: what it leads to is backed up then")
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
         if any(int(v) for v in (d.get("retention") or {}).values()):
@@ -4235,38 +4474,44 @@ def br_script(job: dict) -> str:
        FLAGS=({' '.join(q(f) for f in br_split_flags(d.get('repo_flags')))})
 {('       bm_sftp_ka && FLAGS+=(-o ' + q(SFTP_KEEPALIVE_OPT) + ')   # ssh keepalive: a dropped network noticed in ~3 minutes' + chr(10)) if sftp_keepalive_wanted(d.get('uri', ''), br_split_flags(d.get('repo_flags'))) else ''}       TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
        FIRST_TAG={q(br_forget_tag(d)) if d.get('tags') else '""'}
-       EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []] + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
+       EXCL=({' '.join(exs(d.get('excludes'), "exclude") + exs(d.get('iexcludes'), "iexclude") + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
        BFLAGS=({' '.join(q(f) for f in br_split_flags(d.get('flags')))})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        EMPTYCHK=({' '.join(q(x) for x in dict.fromkeys(chk))})
        KNOWN=({' '.join(q(x) for x in dict.fromkeys(known))})
-       SAVED=({' '.join(q(x + '::' + r) for x, r in saved.items())})
-       INSIDE=({' '.join(q(x) for x in inside)})
+       NAMED=({' '.join(q(x) for x in dict.fromkeys(named))})
+       SAVED=({' '.join(q(x + '::' + r) for x, r in saved.items()) if d_real else ''})
+       INSIDE=({' '.join(q(x + '::' + r) for x, r in inside.items()) if d_real else ''})
+       LINKS=({' '.join(q(x + '::' + root_realpath(x)) for x in links)}); LINKTIP={q(link_tip)}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   # (the real folders: each still where it was when the plan was saved — not a link to /root or /etc)
                   # (one that leads elsewhere stops it; one that isn't there was left out above)
                   '        bm_same_place "${SAVED[@]}" || exit 22\n'
                   # (network / cloud mounts inside the real folders are left out — as in the namespace)
-                  '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
-                  'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
+                  '        bm_left_out\n'
                   # (behind root's own layer: nothing of yours on the way to the folders while restic reads them)
                   '        BM_SHIELD_PAIRS=$(printf "%s\\n" "${SAVED[@]}") BM_SHIELD_EXTRA="$RESTIC_REPOSITORY" '
                   'bm_shielded restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" ${BM_PARENT:+--parent "$BM_PARENT"} "${TAGS[@]}" "${EXCL[@]}" '
                   '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        ' + ('${BM_VIEW_NS:+nsenter -t "$BM_VIEW_NS" -m --} ' if job.get("snap_view") else '') +
-                  'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
+                  'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$BM_D"\n'
                   '    fi')
     where = ", ".join(br_live_paths(job) if real else (job.get("paths") or []))
     view_start = view_end = ""
     if job.get("snap_view"):
         # (📸 from a snapshot: after the pre-backup steps — a database dump is IN the snapshot — every folder of every
         # destination frozen at one moment; when it can't be, the live files are backed up and the alert says why)
-        live = list(dict.fromkeys(p for d in dests for p in br_live_paths(d)))
+        # (every folder that's read, one mapped inside another too: a share there is hidden by the outer one's snapshot)
+        pins: dict[str, str] = {}
+        for d in dests:
+            sv, ins, ln = br_reads(d)
+            pins.update({**sv, **ins, **{h: root_realpath(h) for h in ln}})
+        live = list(pins)
         view_start = ('\nVIEWRUN=""\nif [ -z "$DRY" ]; then\n'
-                      '    if BM_VIEW_WHY=$(bm_same_place ' + " ".join(q(x + "::" + br_places(job).get(x, root_realpath(x))) for x in live) +
+                      '    if BM_VIEW_WHY=$(bm_same_place ' + " ".join(q(x + "::" + r) for x, r in pins.items()) +
                       ') && bm_view_start ' + q(snapview_tag("backrest", job["name"])) + ' ' + " ".join(q(x) for x in live) + '; then\n'
                       # (chained: the pre-backup steps' own EXIT trap — what starts paused containers again — still runs)
                       '        _bm_view_prev() { _BM_VIEW_PREV=$1; }; _BM_VIEW_PREV=""; _BM_T="$(trap -p EXIT)"\n'
@@ -4359,6 +4604,7 @@ bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / 
         for S in "$@"; do S="${{S%/}}"; [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"; done
     done | sort -u
 }}
+{BR_LEFT_OUT_BASH}
 bm_same_place() {{   # PATH::REAL… — each folder still resolves to where it did when the plan was saved
     local P R
     for P in "$@"; do
@@ -4372,8 +4618,8 @@ if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
 {view_inner}{mounts}
     use_dest "${{3:-0}}"
-    NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this computer's files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${{PATHS[@]}}")
-    while IFS= read -r M; do echo "    left out (a system / temporary filesystem, an automount point or someone's own FUSE mount): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_inner_skip "${{PATHS[@]}}")
+    for P in "${{NAMED[@]}}"; do [ -L "${{P%/}}" ] && echo "    only the link itself is saved, not its files: $P leads to $(readlink -- "${{P%/}}")"; done
+    bm_left_out inner
     exec restic "${{FLAGS[@]}}" $BM_RESTIC_FLAGS backup $2 --host "$HOST" ${{BM_PARENT:+--parent "$BM_PARENT"}} "${{TAGS[@]}}" "${{EXCL[@]}}" "${{NETX[@]}}" "${{BFLAGS[@]}}" "${{PATHS[@]}}"
 fi
 
@@ -4383,11 +4629,11 @@ case "$1" in
   --prune)   # every destination (BM_DEST=N: only that one); switched-off ones are left alone
     if [ -n "${{BM_DEST:-}}" ]; then DS="$BM_DEST"; else DS=$(seq 0 $((NDEST - 1))); fi
     PRC=0
-    for D in $DS; do
+    for BM_D in $DS; do
       (
-        use_dest "$D"
-        [ "$ON" = 1 ] || {{ echo "--- destination $((D + 1)): switched off - not pruned"; exit 0; }}
-        [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $(repo_show)"
+        use_dest "$BM_D"
+        [ "$ON" = 1 ] || {{ echo "--- destination $((BM_D + 1)): switched off - not pruned"; exit 0; }}
+        [ "$NDEST" -gt 1 ] && echo "--- destination $((BM_D + 1))/$NDEST: $(repo_show)"
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "        ")}
         restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"
       ) || PRC=$?
@@ -4414,31 +4660,47 @@ echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['p
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
 RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(uname -n)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
-for D in $(seq 0 $((NDEST - 1))); do
+for BM_D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
-    use_dest "$D"; GONE=()
+    use_dest "$BM_D"; GONE=(); LINKAWAY=(); LINKSAY=()
     WHERE="$PLAN → $(repo_show)"
-    [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $WHERE"
+    [ "$NDEST" -gt 1 ] && echo "--- destination $((BM_D + 1))/$NDEST: $WHERE"
     if [ "$ON" != 1 ]; then
         echo "    switched off in backupmanager (✏️ Edit) — skipped"
         echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 4
     fi
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
-    DLOG="$RES.d$D"
+    DLOG="$RES.d$BM_D"
     # (continue from the plan's newest snapshot: with a folder added, restic's own pick — same folders — finds none
     # and would read everything again; this way only the new folder is read)
     export BM_PARENT; BM_PARENT=$(bm_last_snap)
     # (a folder that isn't there is skipped, the others are backed up. Worked out HERE, never inside the block below: what is set on
     # the left of a pipe is lost — the skip was then said as "✅", and the old snapshots holding that folder were removed)
     if [ "$REAL" = 1 ]; then
-        GOP=(); GOS=(); for P in "${{PATHS[@]}}"; do if [ -d "$P" ] || [ -f "$P" ]; then GOP+=("$P"); else GONE+=("$P"); fi; done
-        for P in "${{INSIDE[@]}}"; do [ -e "$P" ] || GONE+=("$P"); done
-        for P in "${{SAVED[@]}}"; do [ -e "${{P%%::*}}" ] && GOS+=("$P"); done
+        GOP=(); GOS=(); for P in "${{PATHS[@]}}"; do
+            if [ -f "$P" ] && bm_one_of "$P" "${{LINKS[@]#*::}}"; then LINKAWAY+=("$P"); LINKSAY+=("$P (a link leads to this file: name a folder instead)")
+            elif [ -d "$P" ] || [ -f "$P" ]; then GOP+=("$P")
+            else GONE+=("$P"); fi
+        done
+        for P in "${{INSIDE[@]}}"; do
+            R=$(realpath -e -- "${{P%%::*}}" 2>/dev/null)
+            if [ -z "$R" ]; then GONE+=("${{P%%::*}}")
+            elif [ "$R" != "${{P#*::}}" ]; then LINKAWAY+=("${{P%%::*}}"); LINKSAY+=("${{P%%::*}} (leads to $R now, not where it did when the plan was saved. Moved it? $LINKTIP)"); fi
+        done
+        for P in "${{SAVED[@]}}"; do bm_one_of "${{P%%::*}}" "${{GOP[@]}}" && GOS+=("$P"); done
         [ ${{#GOP[@]}} -gt 0 ] && {{ PATHS=("${{GOP[@]}}"); SAVED=("${{GOS[@]}}"); }}
     fi
+    # (a link named as a folder: the place it led to when the plan was saved is read, whatever it leads to now)
+    for P in "${{LINKS[@]}}"; do
+        R=$(realpath -e -- "${{P%%::*}}" 2>/dev/null)
+        [ "$R" = "${{P#*::}}" ] || [ ! -e "${{P#*::}}" ] || {{ LINKAWAY+=("${{P%%::*}}"); LINKSAY+=("${{P%%::*}} (a link that leads to ${{R:-nothing}} now; ${{P#*::}} was backed up, where it led when the plan was saved. Changed it? Open the plan (✏️ Edit) and save it)"); }}
+    done
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}
+    while IFS= read -r P; do
+        P="${{P#*not its files: }}"; LINKAWAY+=("${{P%% leads to *}}"); LINKSAY+=("$P (a link: only the link was saved, not the files. $LINKTIP)")
+    done < <(grep "^    only the link itself is saved, not its files: /" "$DLOG")
     SNAP=$(grep -oE "^snapshot [0-9a-f]+ saved" "$DLOG" | tail -n 1 | awk '{{print $2}}')
     ADDED=$(grep -E "^Added to the repository" "$DLOG" | tail -n 1 | sed 's/^Added to the repository: //')
     DONE="${{SNAP:+snapshot $SNAP}}${{ADDED:+, added $ADDED}}"
@@ -4465,18 +4727,18 @@ for D in $(seq 0 $((NDEST - 1))); do
     if [ ${{#EMPTYCHK[@]}} -gt 0 ]; then
         SRC_EMPTY=1
         for S in "${{EMPTYCHK[@]}}"; do
-            [ -d "$S" ] || {{ SRC_EMPTY=0; break; }}
+            [ -d "$S" ] && [ ! -L "${{S%/}}" ] || {{ SRC_EMPTY=0; break; }}
             [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} ! -name '~$*' ! -name '.~lock.*#' ! -name '*.tmp' ! -name '*.part' -print -quit 2>/dev/null)" ] && SRC_EMPTY=0
         done
     fi
     # (skipped, or not there at the place its container path stands for: the snapshot is made without it, and the old ones hold
     # its last good copy)
     if [ "$REAL" != 1 ]; then for S in "${{KNOWN[@]}}"; do [ -e "$S" ] || GONE+=("$S"); done; fi
-    AWAY=("${{GONE[@]}}"); MEANT=()
+    AWAY=("${{GONE[@]}}" "${{LINKAWAY[@]}}"); MEANT=()
     # (empty now, with files at an earlier run, while others still have theirs: a drive that isn't mounted looks just like that)
     HADNOTE=""
     if [ "$SRC_EMPTY" != 1 ]; then for S in "${{KNOWN[@]}}"; do
-        [ -d "$S" ] || continue
+        [ -d "$S" ] && [ ! -L "${{S%/}}" ] || continue      # (a link by now: said above)
         HN="{BR_CACHE_DIR}/.had-files-{jobhash}-$(printf '%s' "$S" | md5sum | cut -c1-12)"
         if [ -n "$(find "$S" -mindepth 1 ! -type d ! -name .sync ! -name {q(CRUMB_NAME)} -print -quit 2>/dev/null)" ]; then {{ : > "$HN" && touch -d "@$BM_T0" "$HN"; }} 2>/dev/null
         elif [ -e "$HN" ]; then GONE+=("$S (empty now, it had files before)"); AWAY+=("$S"); HADNOTE="$HADNOTE $HN"
@@ -4514,8 +4776,13 @@ for D in $(seq 0 $((NDEST - 1))); do
         [ "${{HL:-1}}" = 0 ] && rm -f -- "$HELD_F"
         [ "${{HN:-0}}" -gt 0 ] && echo "    $HN snapshot(s) kept since files went missing are cleaned up like the others again"
     fi
+    if [ ${{#LINKSAY[@]}} -gt 0 ]; then
+        {{ printf '      🔗 %s\\n' "${{LINKSAY[@]}}"; echo "      Old snapshots were NOT thinned: they may hold files that aren't backed up now"; }} | tee -a "$RES"; RES_RC=3
+    fi
     if [ ${{#GONE[@]}} -gt 0 ]; then
         echo "      📂 not there, so skipped: ${{GONE[*]}} - the rest was backed up. Old snapshots were NOT thinned: they hold its last good copy${{HADNOTE:+. Meant to be empty? Then run: sudo rm$HADNOTE}}" | tee -a "$RES"; RES_RC=3
+    elif [ ${{#LINKSAY[@]}} -gt 0 ]; then
+        echo "Retention: not this run (see above)."
     elif [ "$SRC_EMPTY" = 1 ]; then
         echo "      ⚠️ its folders hold no files - old snapshots were NOT thinned this run (deleted by mistake?)" >> "$RES"; RES_RC=3
     elif [ "$BACK_HOLD" != 0 ]; then
@@ -4534,7 +4801,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     # (once a week per destination, whenever the plan runs — not only on Sundays: a plan that never runs on a
     # Sunday would never free space, and its repository would grow until the disk is full)
     # (the job's own marker — two jobs of one plan id (two Backrest configs) never share it: each prunes its own)
-    PRUNED="{BR_CACHE_DIR}/.pruned-{hashlib.sha256((str(job['name']) + '|' + str(job.get('plan_id') or '')).encode()).hexdigest()[:12]}-$D"
+    PRUNED="{BR_CACHE_DIR}/.pruned-{hashlib.sha256((str(job['name']) + '|' + str(job.get('plan_id') or '')).encode()).hexdigest()[:12]}-$BM_D"
     if [ "$PRUNE_WEEKLY" = 1 ] && [ -z "$(find "$PRUNED" -mmin -10080 2>/dev/null)" ]; then
         echo "--- weekly prune ---"
         if restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"; then
@@ -4549,7 +4816,7 @@ for D in $(seq 0 $((NDEST - 1))); do
   # (any other ending is a failure too: a destination stopped part-way — the stuck-job watchdog, a refused folder —
   # must never pass for a success)
   case $DRC in 0) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; 1) FAILED=$((FAILED + 1)) ;;
-      *) FAILED=$((FAILED + 1)); echo "❌ destination $((D + 1)): stopped before it finished (exit $DRC)" >> "$RES" ;; esac
+      *) FAILED=$((FAILED + 1)); echo "❌ destination $((BM_D + 1)): stopped before it finished (exit $DRC)" >> "$RES" ;; esac
 done{view_end}
 [ -n "${{BM_PRESTEP_WARN:-}}" ] && {{ echo "⚠️ $BM_PRESTEP_WARN" >> "$RES"; WARNED=1; }}   # (the end isn't ✅)
 ALL=$(cat "$RES")
@@ -4689,9 +4956,12 @@ def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
     for d in br_dests(job):   # (a config that would make root run a program: never installed — an old copy neither)
         rc = d.get("rclone_conf", "")
         data = read_bytes_maybe_root(rc) if rc and br_rclone_conf(d) != rc else None
-        why = root_conf_problem(data) if data else None
+        why = root_conf_problem(data, str((d.get("env") or {}).get("RCLONE_CONFIG_PASS", ""))) if data else None
         if why:
             return False, f"{rc} can't go to root as it is: {why}"
+    ok, err = rclone_agreed_save()
+    if not ok:
+        return False, f"couldn't note which rclone settings you allowed: {err}"
     for data, dest in br_root_copies(job):
         have = subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0
         if data is None:   # (its source is gone or can't be read: the copy root has stays; none at all → said)
@@ -4722,6 +4992,8 @@ def br_places(job: dict, single: bool = False) -> dict[str, str]:
     for d in ([job] if single else br_dests(job)):
         for h in [m["host"] for m in d.get("maps") or []] + (br_live_paths(d) if d.get("real_paths") else []):
             out[h] = root_realpath(h)
+        if not d.get("maps") and not d.get("real_paths"):   # (Backrest ran here: only a link is read somewhere else)
+            out.update({p: root_realpath(p) for p in d.get("paths") or [] if p.startswith("/") and br_given(p) != p})
     return out
 
 
@@ -4747,6 +5019,7 @@ def br_place_changes(job: dict) -> list[str]:
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     """Root files: secrets (0600), script, service, timer — and the drill script, which has the plan's destinations
     written into it. Needs cached sudo."""
+    BR_WROTE.discard(job["name"])
     changed = br_place_changes(job)
     if changed and not job.pop("_places_ok", False):
         # (root would back up whatever is there now: never recorded without you looking first)
@@ -4771,14 +5044,17 @@ BR_FLAG_DENY_RE = re.compile(r"(\.(program|command|args)\b|--password-command|--
 BR_FILE_FLAG_RE = re.compile(r"^--?(files-from[a-z-]*|exclude-file|iexclude-file|password-file|repository-file|"
                              r"tls-client-cert|cacert)(=|$)|^-(p)(=|$)", re.I)
 BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|PS4|PROMPT_COMMAND|"
-                            r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|GIT_[A-Z_]*|RCLONE_CONFIG|RCLONE_METADATA_MAPPER|"
+                            r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|SSH_SK_HELPER|SSH_SK_PROVIDER|GIT_[A-Z_]*|RCLONE_CONFIG|RCLONE_METADATA_MAPPER|"
+                            r"RCLONE_PLUGIN_PATH|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|"
                             r"RCLONE_[A-Z0-9_]*SSH[A-Z0-9_]*|RCLONE_[A-Z0-9_]*ARGS|"
                             r"[A-Z0-9_]*_(COMMAND|PROGRAM|CMD))$")
+# (settings files ssh's libraries read, which can name code to load: only ones root alone can change)
+BR_ENV_LIB_RE = re.compile(r"^(OPENSSL_CONF|OPENSSL_CONF_INCLUDE|OPENSSL_MODULES|OPENSSL_ENGINES|KRB5_CONFIG)$")
 # The plan script's own variables (its restic options, where it appends its report…): a plan's saved settings never
 # set them — left out of root's copy of those settings, with a note. Never a refusal: a plan imported by an old
 # release with such a name must keep being written (review of 2026-12-15).
-BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|INSIDE|KEEP|KNOWN|"
-                            r"LOG|MAXUNUSED|NDEST|NETX|OFF|ON|PATHS|PLAN|PRC|PRUNE_WEEKLY|RC|REAL|RES|RESD|RES_RC|RUN_LOG|"
+BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|BUSY|D|DLOG|DONE|DRY|DS|EXCL|FAILED|FIRST_TAG|FLAGS|HOST|INSIDE|KEEP|KNOWN|LINKAWAY|LINKS|LINKSAY|LINKTIP|NAMED|"
+                            r"L0|LOG|LOG_DIR|MAXUNUSED|NDEST|NETX|OFF|ON|PATHS|PLAN|PRC|PRUNE_WEEKLY|RC|REAL|RES|RESD|RES_RC|RL|RUN_LOG|"
                             r"SAVED|SNAP|TAGS|UNREAD|VIEWRUN|WARNED|WHERE)$")
 
 
@@ -4795,12 +5071,21 @@ def br_flags_problem(plans: list[dict]) -> str | None:
                 path = fl.split("=", 1)[1] if "=" in fl else (fls[i + 1] if i + 1 < len(fls) else "")
                 if not path.startswith("/") or home_re.match(path):
                     return f"the option {fl[:60]!r} would make root read a file in a home folder"
+        why, asks = root_env_check(d.get("env") or {})
+        if why or asks:
+            return why or root_asks_text(asks)
         for k, v in (d.get("env") or {}).items():
+            if str(k).startswith("RCLONE_CONFIG_"):      # (looked at just above)
+                continue
             if BR_ENV_DENY_RE.match(str(k)):
                 return f"the environment setting {k!r} would change what root runs or reads"
-            # (a file of settings can name a program to run — AWS's credential_process: only one root alone can change)
+            if BR_ENV_LIB_RE.match(str(k)) and v and not all(
+                    x.startswith("/") and (root_may_read(x) or os.path.isdir(x) and root_safe_dir(x)) for x in str(v).split(":")):
+                return f"the environment setting {k!r} points to {v}, which isn't root's alone and can name code for root to load"
+            # (a file of settings can name a program to run — AWS's credential_process: only one root alone can change. A path without
+            # its first / is found all the same: root's jobs start in /)
             if re.fullmatch(r"(AWS|RCLONE|B2|AZURE|GOOGLE|OS)_[A-Z0-9_]*(FILE|CREDENTIALS)", str(k)) and \
-                    str(v).startswith(("/", "~")) and not root_may_read(os.path.expanduser(str(v))):
+                    ("/" in str(v) or str(v).startswith("~")) and not str(v).lstrip().startswith("{") and not root_may_read(os.path.expanduser(str(v))):
                 return f"the environment setting {k!r} points to {v}, a file that isn't root's alone"
     return None
 
@@ -4879,30 +5164,65 @@ def br_plan_problem(job: dict) -> str | None:
     return f"Backrest plan {job.get('name')!r} not written: {bad}." if bad else None
 
 
+def br_put_back(job: dict, prev: dict | None = None, steps: bool = False) -> str:
+    """A change to a plan that didn't go through: its settings as they were, and root's files written from them again (steps: its steps
+    too). "" when that worked — else what to tell: "nothing was changed" was said while the plan didn't run any more."""
+    if prev is not None:
+        job.clear()
+        job.update(prev)
+    wrote = prev is None or job["name"] in BR_WROTE      # (refused before anything was written: the plan runs on as it did, whatever comes now)
+    try:
+        ok, msg = install_br_job(job, None)
+        if ok and steps:
+            ok, msg = install_pre_hook("backrest", job)
+    except Exception as e:  # noqa: BLE001 — (a full disk, say: whoever puts a plan back has to hear it)
+        ok, msg = False, str(e)
+    return "" if ok or not wrote else (f"⚠️ '{job.get('plan_id') or job.get('name')}' couldn't be put back as it was ({msg}), so it may not run now. "
+                          "Open it with ✏️ Edit and save it.")
+
+
+def br_runs_again(job: dict, state: dict) -> None:
+    """The plan's timer is on again: a convert of it that was cut off is over. What it had written of the new job goes, its timer may be on
+    while the job isn't in the list (both backed up), and so does the note (switched off on purpose later, the Doctor said "cut off" again)."""
+    name = job.pop("converting", None)
+    if not name or name in {str(j.get("name")) for j in state.get("restic_jobs", []) + [x.get("job") or {} for x in state.get("set_aside") or []]}:
+        return
+    try:
+        remove_restic_job_files(name)      # (its password copies stay: what else may use them can't be told from here)
+    except Exception:  # noqa: BLE001
+        debug_swallowed("br_runs_again")
+
+
+BR_WROTE: set[str] = set()      # plans whose last install wrote something of root's (it may have failed after that)
+
+
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     bad = br_plan_problem(job)
     return (False, bad) if bad else __install_br_job(job, password)
 
 
 def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
-    for d in job.get("merged_plans") or []:
-        br_remove_side_units(d)
     base = br_unit_base(job)
     secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
+    # root's own copies of rclone configs your user can change, and of login addresses (re-copied on every install). First of all:
+    # they can be refused, and then nothing of what root runs now may have changed (its settings, a merged plan's own check)
+    ok, err = br_ensure_root_files(job, refresh=True)
+    if not ok:
+        return False, err
+    BR_WROTE.add(job["name"])      # (from here on something of root's has changed: a failure is put back)
+    for d in job.get("merged_plans") or []:
+        br_remove_side_units(d)
     if password is not None:
         ok, err = _sudo_install_bytes(password.encode(), Path(str(secret) + ".pass"), 0o600)
         if not ok:
             return False, f"Couldn't store the password: {err}"
+        BR_WROTE.add(job["name"])
     env_text = "".join(f"{k}={shlex.quote(v)}\n" for k, v in job.get("env", {}).items()
                        if not BR_ENV_SKIP_RE.match(str(k)))
     ok, err = _sudo_install_bytes(env_text.encode(), Path(str(secret) + ".env"), 0o600)
     if not ok:
         return False, f"Couldn't store the environment: {err}"
-    # root's own copies of rclone configs your user can change, and of login addresses (re-copied on every install)
-    ok, err = br_ensure_root_files(job, refresh=True)
-    if not ok:
-        return False, err
     script_dest = ROOT_LIB_DIR / f"{base}.sh"
     timer = job.get("schedule", "")
     steps = [(br_script(job), script_dest, "0700"),
@@ -4944,7 +5264,9 @@ WantedBy=timers.target
             return False, f"Installed, but the timer didn't start: {(res.stderr or res.stdout).strip()}"
         return True, f"Installed {base} (schedule {timer})."
     if timer:   # timer switched off on purpose: make sure it really is
-        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        res = subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True, text=True)
+        if res.returncode != 0:      # (a convert went on, and the plan and the new job both ran)
+            return False, f"Installed, but its timer couldn't be switched off: {(res.stderr or res.stdout or '').strip()}"
     return True, f"Installed {base}" + (" (manual runs only)." if not timer else " (timer off).")
 
 
@@ -7650,6 +7972,8 @@ def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, st
     sec = rclone_conf_sections(theirs).get(remote)
     if not sec:
         return False, f"{job['rclone_conf']} has no remote called {remote}"
+    if why := root_conf_problem(mine.encode("utf-8", "surrogateescape")):      # (the plan would be refused with it: asked before anything changes)
+        return False, f"your rclone config can't go to root as it is: {why}"
     have = rclone_conf_sections(mine)
     norm = lambda t: "\n".join(sorted(ln.strip() for ln in t.splitlines()[1:] if ln.strip()))  # noqa: E731
     name = remote
@@ -7660,6 +7984,11 @@ def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, st
             name, i = f"{remote}-backrest{i}", i + 1
     if name not in have:
         body = sec.split("\n", 1)[1] if "\n" in sec else ""
+        copied = f"[{name}]\n{body}".encode("utf-8", "surrogateescape")
+        # (renamed here: what you allowed for it under its old name is the same setting)
+        ROOT_RCLONE_OK.update(rclone_setting_id(r, k, v) for r, k, v in root_conf_check(copied)[1] if rclone_setting_id(remote, k, v) in rclone_agreed())
+        if why := root_conf_problem(copied):
+            return False, f"its remote can't go to root from your config: {why}"
         mine_path.parent.mkdir(parents=True, exist_ok=True)
         if mine_path.exists():
             shutil.copy2(mine_path, str(mine_path) + ".bak-backupmanager")
@@ -11491,17 +11820,121 @@ def root_read_foreign_folders(job: dict) -> list[str]:
     return out
 
 
-# (programs rclone runs on THIS computer — never the server-side ones sftp's own setup saves: md5sum_command,
-# sha1sum_command… and server_command run on the server)
-ROOT_CONF_COMMAND_KEYS = re.compile(r"^(ssh|metadata_mapper|(?!((md5|sha1|sha256|crc32|blake3|xxh3|xxh128)sum|server)"
-                                    r"_command$).*_command)$", re.I)
-# (a line of it: opening, key, closing — rclone reads "key: value", quoted keys and dotted ones (global.x, override.x) too)
-RCLONE_CONF_LINE = re.compile(r"^(\s*[\"'`]*)([A-Za-z0-9_.\-]+)([\"'`]*\s*[=:]\s*)(.+?)\s*$")
+# What root may use from an rclone config (and from RCLONE_CONFIG_* in a plan's environment) is an allow-list (the owner, 2026-12-16): the settings
+# of rclone's own backends that only say where, who and how ("rclone config providers" of 1.76, and what older versions saved). Anything else is shown
+# and asked about once ("Allow this one too"); what makes rclone RUN a program here is never root's. Not in it on purpose: cache's folders, unix_socket
+# and kerberos_ccache (places on this computer root would write to or follow). The ..._command ones in it run on the server.
+RCLONE_SAFE_KEYS = frozenset("""
+2fa access access_grant access_key_id access_scopes access_tier access_token account account_id acknowledge_abuse acl action_policy
+adjust_media_files_extensions allow_import_name_change allow_insecure_tls_ciphers alternate_export anonymous api_key api_password api_secret api_url
+api_version app_folder app_id app_key app_secret app_token app_version apple_id application_credential_id application_credential_name
+application_credential_secret archive_tier_delete ask_password attempt_resume_upload auth auth_owner_only auth_redirect auth_token auth_url auth_version
+authorization authorization_expiry auto_size av_override base_folder_uuid batch_commit_timeout batch_mode batch_size batch_timeout bearer_token
+blake3sum_command box_config_file box_sub_type bucket_acl bucket_object_lock_enabled bucket_policy_only bypass_governance_retention cache_time
+case_insensitive case_sensitive cdn check_hash checkpoint chunk_clean_interval chunk_no_memory chunk_size chunk_total_size ciphers client_access_token
+client_certificate_password client_certificate_path client_credentials client_id client_refresh_token client_salted_key_pass client_secret
+client_send_certificate_chain client_uid close_timeout cloud_name cloud_region commit_retries compartment concurrency config_credentials config_file
+config_profile configversion connection_retries connection_string connections cookies copy_concurrency copy_cutoff copy_is_hardlink copy_links
+copy_shortcut_content copy_timeout copy_total_concurrency crc32sum_command create_library create_policy data_transfer_protection db_purge db_wait_time debug
+decompress delete_snapshots deleted_id delta description device device_id directory_bucket directory_markers directory_name_encryption disable_checksum
+disable_concurrent_reads disable_concurrent_writes disable_epsv disable_fetching_member_count disable_hashcheck disable_http2 disable_instance_discovery
+disable_mlsd disable_site_permission disable_tls13 disable_utf8 discard doi doi_resolver_api_url domain download_auth_duration download_url drive_id
+drive_type effective_upload_time email enable_caching encoding endpoint endpoint_type env_auth eventually_consistent_delay explicit_tls export_formats
+expose_onenote_files fail_hard fast_list_bug_fix fatal_if_no_space fetch_until_empty_page file_password filename_encoding filename_encryption folder_password
+force_list_hidden force_path_style formats front_endpoint hard_delete hash_memory_limit hash_type hashes headers hide_special_share hns host
+host_key_algorithms host_keys hostname http_proxy ibm_api_key ibm_iam_endpoint ibm_resource_instance_id idle_timeout impersonate impersonate_admin
+import_formats include_archived info_age item_derive item_metadata keep_revision_forever key key_exchange key_file key_file_pass key_pem key_use_agent
+known_hosts_file leave_parts_on_error level library library_key lifecycle link_password link_scope link_type links list_chunk list_folder_burst
+list_folder_limit list_folder_window list_page_size list_parallelism list_url_encode list_version list_versions_oldest_first location location_constraint macs
+mailbox_password master_key master_keys max_age max_stream_size max_upload_parts maximal_summary_chunk_size md5_memory_limit md5sum_command media_extensions
+memory_pool_flush_time memory_pool_use_mmap meta_format metadata_enforce_expansive_access metadata_labels metadata_owner metadata_permissions
+metadata_restore_special_bits might_gzip min_free_space minimal_chunk_size mnemonic mode mountid mountpoint msi_client_id msi_mi_res_id msi_object_id
+multithread_upload name_format namenode namespace nextcloud_chunk_size no_check_bucket no_check_certificate no_check_container no_check_updated
+no_check_upload no_chunk no_clone no_data_encryption no_escape no_head no_head_object no_head_size no_head_time no_large_objects no_media_link no_preallocate
+no_set_modtime no_slash no_sparse no_system_metadata no_versions nounc object_acl object_lock_legal_hold_status object_lock_mode object_lock_retain_until_date
+object_lock_set_after_upload object_lock_supported one_file_system only_signed original_file_size otp_secret_key owncloud_exclude_mounts
+owncloud_exclude_shares owned_by pacer_burst pacer_min_sleep partial_page_fetch_threshold pass pass_bad_blocks passphrase password password2 path_override
+permanent_token pin_host_key plex_insecure plex_password plex_token plex_url plex_username port private_access_key private_key profile project_number protocol
+provider proxy pubkey pubkey_file public_access public_key quirks ram_cache_limit read_only read_retries read_size refresh_token region remote remotes
+replace_existing_draft requester_pays resource_key resource_url role_arn role_external_id role_session_duration role_session_name root_folder_id
+root_folder_slug root_id root_namespace root_prefix rps sas_url satellite_address scope scope_access scope_role sdk_log_mode search_policy secret
+secret_access_key server_command server_side_across_configs server_side_encryption service service_account_credentials service_account_file
+service_principal_file service_principal_name session_id session_token set_env set_modtime setmtime sha1sum_command sha256sum_command share_name
+shared_credentials_file shared_files shared_folder shared_folders shared_with_me shell_type show_all_exports show_all_gdocs show_mapping shut_timeout
+sign_accept_encoding site size_as_quota skip_checksum_gphotos skip_dangling_shortcuts skip_exports skip_gdocs skip_hash_validation skip_links
+skip_project_folders skip_shared_folders skip_shortcuts skip_specials skip_unowned_folders socks_proxy speedup_enable speedup_file_patterns speedup_max_disk
+speedup_max_memory spn spoof_ua sse_customer_algorithm sse_customer_key sse_customer_key_base64 sse_customer_key_file sse_customer_key_md5
+sse_customer_key_sha256 sse_kms_key_id starred_only start_from start_year stop_on_download_limit stop_on_upload_limit storage_class storage_policy
+storage_tier storage_url strict_names sts_endpoint subsystem suffix team_drive templink_threshold tenant tenant_api_version tenant_domain tenant_id tenant_url
+test_mode time_type tls tls_cache_size tmp_wait_time token token_expiry token_url tokenurl tpslimit tpslimit_burst transactions trashed_only trust_token type
+unicode_normalization upload_concurrency upload_cutoff upload_prefix upload_preset upload_resume_limit upload_tags upload_wait upload_wait_per_gb upstreams
+url use_accelerate_endpoint use_accept_encoding_gzip use_already_exists use_arn_region use_arrow_list use_az use_copy_blob use_created_date
+use_data_integrity_protections use_dual_stack use_emulator use_fstat use_https use_insecure_cipher use_kerberos use_msi use_multipart_etag
+use_multipart_uploads use_presigned_request use_segments_container use_shared_date use_trash use_unsigned_payload use_x_id user user_agent user_id
+user_project username v2_auth v2_download_min_size vendor version version_at version_deleted versions wait_archive web_token workers workspace_id workstation
+writes writing_mdtm xxh128sum_command xxh3sum_command zero_size_links zone
+""".split())
+# (a "global." or "override." line in a remote is one of rclone's own options, for the whole run or for that remote: the ones about speed, the
+# network and comparing)
+RCLONE_SAFE_GLOBALS = frozenset("""
+allow_https_downgrade bind buffer_size bwlimit ca_cert check_first checkers checksum client_cert client_key client_pass contimeout default_time
+disable_http2 disable_http_keep_alives expect_continue_timeout fast_list header header_download header_upload http_proxy ignore_size ignore_times immutable
+inplace links list_cutoff low_level_retries max_backlog max_buffer_memory max_connections metadata modify_window multi_thread_chunk_size multi_thread_cutoff
+multi_thread_streams multi_thread_write_buffer_size no_check_certificate no_gzip_encoding no_traverse no_unicode_normalization no_update_dir_modtime
+no_update_modtime partial_suffix retries retries_sleep server_side_across_configs size_only streaming_upload_cutoff timeout tpslimit tpslimit_burst transfers
+use_cookies use_mmap use_server_modtime user_agent
+""".split())
+RCLONE_PROGRAM_KEYS = re.compile(r"^ssh$|(^|_)(command|cmd|program|exec|executable|script|hook|mapper|plugin)$")
+# (exactly as Go's TrimSpace does it, which reads the config for rclone)
+RCLONE_SPACES = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
 def rclone_conf_key(key: str) -> str:
     """The setting a config line is about: "global." and "override." only say where it counts."""
     return re.sub(r"^((global|override)\.)+", "", key.lower()).replace("-", "_")
+
+
+def rclone_conf_read(text: str) -> list[tuple[int, str, str, str, str]]:
+    """Every setting of an rclone config, exactly as rclone reads it (its parser, goconfig): (line number from 0, remote, key, value, the line up to
+    and with its = or :). The ONE reader for everything root gets: "key: value" counts, `…` and \"\"\"…\"\"\" around a key or value are taken off, plain
+    quotes around a value stay part of it. ValueError (the line's number, from 1) where rclone itself stops."""
+    out, remote = [], "DEFAULT"
+    for n, raw in enumerate(text.removeprefix("\ufeff").split("\n")):     # (only there: other "line ends" are just spaces to it)
+        ln = raw.strip(RCLONE_SPACES)
+        if not ln or ln[0] in "#;":
+            continue
+        if ln[0] == "[" and ln[-1] == "]":
+            remote = ln[1:-1].strip(RCLONE_SPACES)
+            continue
+        if not remote:      # (a setting below "[]")
+            raise ValueError(n + 1)
+        quote = '"""' if ln.startswith('"""') and len(ln) >= 6 else ln[0] if ln[0] in "\"`" else ""
+        end = ln.find(quote, len(quote)) if quote else 0
+        sep = re.compile("[=:]").search(ln, end) if end >= 0 else None
+        if not sep or sep.start() == 0:
+            raise ValueError(n + 1)
+        key = ln[len(quote):end] if quote else ln[:sep.start()].strip(RCLONE_SPACES)
+        val = ln[sep.end():].strip(RCLONE_SPACES)
+        quote = "`" if val[:1] == "`" and len(val) >= 2 else '"""' if val.startswith('"""') and len(val) >= 6 else ""
+        if quote:
+            end = val.rfind(quote, len(quote))
+            if end < 0:
+                raise ValueError(n + 1)
+            val = val[len(quote):end]
+        out.append((n, remote, key, val, ln[:sep.end()]))
+    return out
+
+
+def rclone_file_key(key: str) -> bool:
+    """Does this setting (rclone_conf_key) name a file rclone reads?"""
+    return key.endswith("_file") and key != "bwlimit_file" or key in ("client_certificate_path", "ca_cert", "client_cert", "client_key")
+
+
+def rclone_file_path(val: str) -> str:
+    """The file such a setting names, as it's meant for you (~ and $HOME: your home folder). "" when that can't be told: not a full path (root's
+    jobs start in /, so "home/you/key" would still be found), or another variable in it."""
+    p = os.path.expanduser(re.sub(r"^\$(HOME\b|\{HOME\})", "~", val))
+    return p if p.startswith("/") and not re.search(r"\$(\{|[A-Za-z_])", p) else ""
 
 
 def rclone_wrapped_settings(val: str, several: bool = False) -> bool:
@@ -11524,69 +11957,176 @@ def rclone_wrapped_settings(val: str, several: bool = False) -> bool:
     return False
 
 
-def _rclone_conf_plain(data: bytes) -> str | None:
-    """An encrypted rclone config's settings, read with the password stored for jobs (RCLONE_PASS_FILE) — through
-    rclone's environment, never a command line; a private temporary copy. None when it can't be read."""
-    try:
-        pw = RCLONE_PASS_FILE.read_text().rstrip("\r\n")
-    except OSError:
-        return None
-    if not pw or not shutil.which("rclone"):
+def _rclone_conf_plain(data: bytes, password: str = "") -> list[tuple[int, str, str, str, str]] | None:
+    """An encrypted rclone config's settings, like rclone_conf_read's, asked of rclone itself: with the plan's own password, the one stored for jobs
+    (RCLONE_PASS_FILE) or this session's — through rclone's environment, never a command line; a private temporary copy. None: can't be read."""
+    pws = [password]
+    with contextlib.suppress(OSError):
+        pws.append(RCLONE_PASS_FILE.read_text().rstrip("\r\n"))
+    pws.append(os.environ.get("RCLONE_CONFIG_PASS", ""))
+    if not any(pws) or not shutil.which("rclone"):
         return None
     fd, tmp = tempfile.mkstemp(prefix="bm-rc-", suffix=".conf")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")}
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        r = subprocess.run(["rclone", "--config", tmp, "config", "show"], capture_output=True, text=True, timeout=30,
-                           env={**os.environ, "RCLONE_CONFIG_PASS": pw, "RCLONE_ASK_PASSWORD": "false"})
-        return r.stdout if r.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
+        for pw in dict.fromkeys(p for p in pws if p):
+            with contextlib.suppress(subprocess.TimeoutExpired, ValueError, AttributeError):
+                r = subprocess.run(["rclone", "--config", tmp, "config", "dump"], capture_output=True, timeout=30,
+                                   env={**env, "RCLONE_CONFIG_PASS": pw, "RCLONE_ASK_PASSWORD": "false"})
+                if r.returncode == 0:
+                    return [(0, remote, k, str(v), k + " =") for remote, kv in json.loads(r.stdout).items() for k, v in kv.items()]
+        return None
+    except OSError:
         return None
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
 
 
-def root_conf_problem(data: bytes) -> str | None:
-    """Why an rclone config must not go to root as it is: a setting that makes rclone RUN a program (an sftp remote's
-    `ssh = …`, a `…_command`) — root would run it at every run, and the config is yours to change. Checked like a
-    Backrest plan's own options (round 6, the owner's strict rule)."""
-    text = data.decode("utf-8", "replace")
-    if rclone_conf_encrypted(text):
-        text = _rclone_conf_plain(data)   # (read with its stored password; none stored: root couldn't open it either)
-        if text is None:
-            return None
-    encrypted = rclone_conf_encrypted(data.decode("utf-8", "replace"))
-    for ln in text.split("\n"):     # (only there, as rclone does: other "line ends" are just spaces to it)
-        kv = RCLONE_CONF_LINE.match(ln)
-        if not kv:
-            continue
-        shown, key, val = kv.group(2), rclone_conf_key(kv.group(2)), kv.group(4)
-        if re.search(r"%\([^)]*\)s", val):     # (rclone puts another line's value there: what it says can't be checked)
-            return (f"its `{shown}` uses `%(…)s`, which stands for another line of the config. Write the value itself "
-                    "there, or run this job as you")
-        if key in ("remote", "remotes", "upstreams") and rclone_wrapped_settings(val, key != "remote"):
-            # (the address itself is never shown: its settings can hold a password)
-            return (f"its `{shown} = …` has rclone settings inside the address, and those can make rclone "
-                    "run a program. Put them in the remote it names instead (rclone config: a line of their own there, "
-                    "like `shared_with_me = true`), or run this job as you")
-        if ROOT_CONF_COMMAND_KEYS.match(key):
-            return (f"its setting `{shown} = …` makes rclone run a program — root would run it at every run. "
-                    "Use rclone's own SSH (key_file) for that remote, or run this job as you")
-        if key in ("shared_credentials_file", "config_file"):
-            f = os.path.expanduser(val)
-            if b"credential_process" in (read_bytes_maybe_root(f) or b"" if os.path.lexists(f) else b""):
-                return (f"its `{shown}` ({f}) has a credential_process line — a program root would run. Put the "
-                        "keys in the remote itself, or run this job as you")
+def root_setting_verdict(key: str, val: str, encrypted: bool = False) -> tuple[str, str]:
+    """May root use this setting of an rclone config? ("ok", ""), ("ask", "") — not a known one, you decide — or ("no", why). key and val as
+    rclone_conf_read gives them."""
+    name, said = rclone_conf_key(key), shown_exactly(key, markup=False)
+    if re.search(r"%\([^)]*\)s", val):     # (rclone puts another line's value there: what it says can't be checked)
+        return "no", (f"its `{said}` uses `%(…)s`, which stands for another line of the config. Write the value itself "
+                      "there, or run this job as you")
+    if name in ("remote", "remotes", "upstreams") and rclone_wrapped_settings(val, name != "remote"):
+        # (the address itself is never shown: its settings can hold a password)
+        return "no", (f"its `{said} = …` has rclone settings inside the address, and those can make rclone "
+                      "run a program. Put them in the remote it names instead (rclone config: a line of their own there, "
+                      "like `shared_with_me = true`), or run this job as you")
+    known = name in RCLONE_SAFE_GLOBALS if "global." in key.lower() else \
+        name in RCLONE_SAFE_KEYS or "override." in key.lower() and name in RCLONE_SAFE_GLOBALS
+    if not known and RCLONE_PROGRAM_KEYS.search(name):
+        return "no", (f"its setting `{said} = …` makes rclone run a program — root would run it at every run. "
+                      "Use rclone's own SSH (key_file) for that remote, or run this job as you")
+    if rclone_file_key(name) and val and (known or rclone_file_path(val)):      # (one that isn't known may be no path at all: you see it)
+        f = rclone_file_path(val)
+        if not f:
+            return "no", f"its `{said}` ({val}) isn't the full path of a file. Write it out from / on, or run this job as you"
+        if name in ("shared_credentials_file", "config_file") and \
+                b"credential_process" in (read_bytes_maybe_root(f) or b"" if os.path.lexists(f) else b"").lower():
+            return "no", (f"its `{said}` ({f}) has a credential_process line — a program root would run. Put the "
+                          "keys in the remote itself, or run this job as you")
         # (an encrypted config can't be given root's own copies of the files it names — root_rclone_conf_copy
         # rewrites plain text only: a key file root may not use as it is would be read from your folders)
-        if encrypted and key.endswith("_file"):
-            val = os.path.expanduser(val)
-            if val.startswith("/") and not os.path.isdir(val) and not root_may_read(val):
-                return (f"it's encrypted and its `{shown}` is {val} — a file root would read from your folders "
-                        "at every run. Move that file somewhere only root can change, or use a config that isn't "
-                        "encrypted, or run this job as you")
-    return None
+        if encrypted and not os.path.isdir(f) and not root_may_read(f):
+            return "no", (f"it's encrypted and its `{said}` is {f} — a file root would read from your folders "
+                          "at every run. Move that file somewhere only root can change, or use a config that isn't "
+                          "encrypted, or run this job as you")
+    return ("ok", "") if known else ("ask", "")
+
+
+def root_conf_check(data: bytes, password: str = "") -> tuple[str | None, list[tuple[str, str, str]]]:
+    """An rclone config on its way to root: (why it can't go there at all, or None; the settings you haven't allowed yet: [(remote, key, value)]).
+    password: what opens an encrypted one, when a Backrest plan brings its own."""
+    text = data.decode("utf-8", "surrogateescape")
+    encrypted = rclone_conf_encrypted(text)
+    if encrypted:
+        found = _rclone_conf_plain(data, password)
+        if found is None:       # (a plan's own password could still open it later, unchecked)
+            return ("it's encrypted and couldn't be opened to look at it. Yours: 🩺 Setup Doctor › its row "
+                    "'rclone settings' stores the password. A plan's own: RCLONE_CONFIG_PASS among the plan's settings. Or run this job as you"), []
+    else:
+        try:
+            found = rclone_conf_read(text)
+        except ValueError as e:
+            return f"rclone can't read its line {e}. Put that line right (rclone config)", []
+    asks, agreed = [], None
+    for _n, remote, key, val, _left in found:
+        kind, why = root_setting_verdict(key, val, encrypted)
+        if kind == "no":
+            return why, []
+        if kind == "ask":
+            agreed = rclone_agreed() if agreed is None else agreed
+            if rclone_setting_id(remote, key, val) not in agreed and (remote, key, val) not in asks:
+                asks.append((remote, key, val))
+    return None, asks
+
+
+def root_env_check(env: dict) -> tuple[str | None, list[tuple[str, str, str]]]:
+    """The same rule for rclone settings in a plan's environment (RCLONE_CONFIG_NAS_TYPE=… makes or changes the remote "nas"; RCLONE_ALIAS_REMOTE=…
+    sets it for all of a kind): (why not, or None; what you haven't allowed yet: [("", name, value)]). The value is never quoted there."""
+    asks = []
+    for k, v in env.items():
+        k, v = str(k), str(v)
+        if m := re.match(r"RCLONE_[A-Z0-9_]*_(REMOTES?|UPSTREAMS)$", k):
+            if rclone_wrapped_settings(v, m.group(1) != "REMOTE"):
+                return f"the environment setting {k!r} has rclone settings inside the address, and those can make root run a program", []
+        if not k.startswith("RCLONE_CONFIG_") or k in ("RCLONE_CONFIG_PASS", "RCLONE_CONFIG_DIR"):
+            continue
+        parts = k[len("RCLONE_CONFIG_"):].lower().split("_")
+        ends = ["_".join(parts[i:]) for i in range(1, len(parts))]      # (where the remote's name ends can't be told: each could be the setting)
+        if not ends:
+            continue
+        known = [e for e in ends if e in RCLONE_SAFE_KEYS]
+        if {"ssh", "bearer_token_command", "metadata_mapper"} & set(ends) or not known and RCLONE_PROGRAM_KEYS.search(ends[0]):
+            return f"the environment setting {k!r} makes rclone run a program — root would run it at every run", []
+        if v and any(map(rclone_file_key, known)) and not (rclone_file_path(v) == v and root_may_read(v)):
+            return f"the environment setting {k!r} points to {v}, a file that isn't root's alone", []
+        if not known and rclone_setting_id("", k, v) not in rclone_agreed():
+            asks.append(("", k, v))
+    return None, asks
+
+
+ROOT_RCLONE_AGREED = ROOT_SYNC_STATE_DIR / f"rclone-{os.getuid()}.agreed"      # root's own list of what you allowed (only root can add to it)
+ROOT_RCLONE_OK: set[str] = set()      # … and what you just said yes to: added to it when root's copy is made
+
+
+def rclone_setting_id(remote: str, key: str, val: str) -> str:
+    """One allowed setting: this value of it, in this remote (another value is asked about again). A hash: a value can be a secret."""
+    return hashlib.sha256(json.dumps([remote, key, val]).encode()).hexdigest()
+
+
+def rclone_agreed() -> set[str]:
+    return set((read_bytes_maybe_root(str(ROOT_RCLONE_AGREED)) or b"").decode("ascii", "replace").split()) | ROOT_RCLONE_OK
+
+
+def rclone_agreed_save() -> tuple[bool, str]:
+    """What you just allowed goes into root's own list. Needs cached sudo; nothing new: nothing done."""
+    have = set((read_bytes_maybe_root(str(ROOT_RCLONE_AGREED)) or b"").decode("ascii", "replace").split())
+    if ROOT_RCLONE_OK <= have:
+        return True, ""
+    return _sudo_install_bytes(("\n".join(sorted(have | ROOT_RCLONE_OK)) + "\n").encode(), ROOT_RCLONE_AGREED, 0o644)
+
+
+def root_asks_text(asks: list[tuple[str, str, str]]) -> str:
+    """Why root's copy waits for you: the settings (never their values: this goes into messages and logs), and where you're asked."""
+    names = ", ".join(shown_exactly(f"`{k}`" + (f" (remote {r})" if r else ""), markup=False) for r, k, _v in asks)
+    return (f"root hasn't been allowed to use this rclone setting yet: {names}. Nothing changed: what root runs now goes on as before. To allow it: save or "
+            "import the job again, or 🩺 Setup Doctor › 🔄 Rewrite All Job Files for all of them. That shows the exact setting and asks")
+
+
+def root_conf_problem(data: bytes, password: str = "") -> str | None:
+    """Why an rclone config must not go to root as it is (None: it may): a setting that makes rclone RUN a program — root would run it at every run,
+    and the config is yours to change — or one you haven't allowed yet. Checked like a Backrest plan's own options (round 6, the owner's strict rule)."""
+    why, asks = root_conf_check(data, password)
+    return why or (root_asks_text(asks) if asks else None)
+
+
+def root_rclone_new(jobs: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]]:
+    """Every rclone setting these root jobs (kind, job) bring that you haven't allowed yet: [(where it is, remote, key, value)]."""
+    out: list[tuple[str, str, str, str]] = []
+    synced = False
+    for kind, j in jobs:
+        if kind == "sync":
+            if synced or j.get("trigger") != "cron-root" or j.get("tool") == "rsync":
+                continue
+            synced = True
+            with contextlib.suppress(OSError):
+                out += [("your rclone config", *a) for a in root_conf_check(Path(rclone_config_path()).read_bytes())[1]]
+        elif kind == "backrest":
+            for d in br_dests(j):
+                env = d.get("env") or {}
+                rc = d.get("rclone_conf", "")
+                data = read_bytes_maybe_root(rc) if rc and not root_may_read(rc) else None      # (a plan being imported has no name yet)
+                if data:
+                    out += [(rc, *a) for a in root_conf_check(data, str(env.get("RCLONE_CONFIG_PASS", "")))[1]]
+                out += [(f"the environment of plan {d.get('plan_id') or d.get('name')}", *a) for a in root_env_check(env)[1]]
+    seen: set[tuple[str, str, str]] = set()
+    return [x for x in out if x[1:] not in seen and not seen.add(x[1:])]
 
 
 def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes, list[tuple[bytes, Path]]]:
@@ -11594,28 +12134,27 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
     service_account_file, a known_hosts_file…) when your user could change them: root then never reads a file
     in your folders (a link put there could make root log in with its own key, or read root's files).
     Returns (the config with those paths pointing at root's copies, [(file data, root path)])."""
-    text = data.decode("utf-8", "replace")
+    text = data.decode("utf-8", "surrogateescape")
     if rclone_conf_encrypted(text):
         return data, []   # (encrypted: can't be read here — copied as it is)
-    out, extra, section = [], [], ""
-    for ln in text.removesuffix("\n").split("\n"):
-        m = re.match(r"^\s*\[(.+)\]\s*$", ln)
-        if m:   # (a short hash too: [a b] and [a_b] must never share a file)
-            section = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1)) + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:6]
-        kv = RCLONE_CONF_LINE.match(ln)
-        if kv and section:
-            val = os.path.expanduser(kv.group(4))
-            # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
-            # remote's `remote = /home/…`) is left as it is. One root may not use directly is copied for root, read
-            # through the one reader; one that isn't there is said by the caller (None) — never left pointing into
-            # a home folder)
-            if kv.group(2).lower().endswith("_file") and val.startswith("/") and not os.path.isdir(val) \
-                    and not root_may_read(val):
-                dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
-                extra.append((read_bytes_maybe_root(val) if os.path.lexists(val) else None, dest))
-                ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
-        out.append(ln)
-    return ("\n".join(out) + "\n").encode(), extra
+    try:
+        found = rclone_conf_read(text)
+    except ValueError:    # (rclone stops at it too: root_conf_problem says so)
+        return data, []
+    lines, extra = text.removesuffix("\n").split("\n"), []
+    for n, remote, key, val, left in found:
+        # (only files a remote names — key_file, service_account_file, known_hosts_file…: a folder (a crypt
+        # remote's `remote = /home/…`) is left as it is. One root may not use directly is copied for root, read
+        # through the one reader; one that isn't there is said by the caller (None) — never left pointing into
+        # a home folder)
+        f = rclone_file_path(val) if val and rclone_file_key(rclone_conf_key(key)) else ""
+        if f and not os.path.isdir(f) and not root_may_read(f):
+            # (a short hash too: [a b] and [a_b] must never share a file)
+            section = re.sub(r"[^A-Za-z0-9_.-]", "_", remote) + "-" + hashlib.md5(remote.encode("utf-8", "surrogateescape")).hexdigest()[:6]
+            dest = dest_dir / f"{tag}-{section}-{re.sub(r'[^A-Za-z0-9_.-]', '_', key)}"
+            extra.append((read_bytes_maybe_root(f) if os.path.lexists(f) else None, dest))
+            lines[n] = f"{left} {dest}"
+    return ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape"), extra
 
 
 # an encrypted rclone config, opened by jobs that run without you: its password in a file only you can read (root's
@@ -11698,6 +12237,9 @@ def install_root_rclone_config() -> tuple[bool, str]:
     why = root_conf_problem(data)
     if why:
         return False, f"Your rclone config can't go to root as it is: {why}"
+    ok, err = rclone_agreed_save()
+    if not ok:
+        return False, f"couldn't note which rclone settings you allowed: {err}"
     data, extra = root_rclone_conf_copy(data, ROOT_SYNC_STATE_DIR, f"rclone-{os.getuid()}")
     if any(fdata is None for fdata, _d in extra):   # (a key file it names can't be read: nothing changed, said)
         return False, "a key file your rclone config names isn't there or can't be read — root's copy wasn't changed"
@@ -12568,6 +13110,25 @@ def sync_protect_home(job: dict) -> str:
     return "yes"
 
 
+def sync_root_props(job: dict) -> list[str]:
+    """What root's service of a sync is given: HOME=/root as cron gave it, and the wall before the home folders."""
+    wall = sync_protect_home(job) if sync_scheduler(job) == "timer" else ""
+    return [f"Environment=HOME={ROOT_SYNC_STATE_DIR if wall == 'yes' else '/root'}"] + ([f"ProtectHome={wall}"] if wall else [])
+
+
+def root_sync_now_cmd(job: dict, argv: list[str]) -> tuple[str, list[str]]:
+    """▶ Sync now of a sync root runs: (its unit, the command). As a unit of its own, like its timer's run, so ⏹ Stop can
+    reach all of it by name. The command has to be started from this terminal's own session: sudo remembers your
+    password per terminal, so in a new session it refuses (it's only not seen where sudo never asks). systemd-run waits
+    and passes the script's output and its exit code on (3, 4, 7, 12… have a meaning)."""
+    unit = f"bm-sync-now-{re.sub(r'[^A-Za-z0-9_.-]', '-', str(job['id']))[:100]}-{secrets.token_hex(3)}.service"
+    return unit, ["sudo", "-n", "systemd-run", "--quiet", "--collect", "--wait", "--pipe", f"--unit={unit}",
+                  f"--description=backupmanager: sync {job['id']}, started by hand",
+                  *[x for p in sync_root_props(job) for x in ("-p", p)],
+                  # (systemd expands $… in a unit's arguments: $$ hands the script a plain $)
+                  argv[0], *[a.replace("$", "$$") for a in argv[1:]]]
+
+
 def sync_timer_units(job: dict, script: Path | str, oncal: str) -> tuple[str, str]:
     """The service (runs the script once, like cron did) and its timer. Persistent=true: a run missed while the
     computer was off happens soon after it starts again (cron skipped it). A run still going when the next is due
@@ -12585,11 +13146,9 @@ Type=oneshot
 ExecStart="{systemd_quote(script)}" --cron
 StandardOutput=null
 StandardError=null
-{(('Environment=HOME=/root' + chr(10)) if sync_protect_home(job) != "yes" else
-   (f'Environment=HOME={ROOT_SYNC_STATE_DIR}' + chr(10))) +
-  ((f'ProtectHome={sync_protect_home(job)}' + chr(10) +
-    '# (an extra wall: the home folders are hidden from this sync, or read-only where it reads yours — added by '
-    'backupmanager 2026.12.10.240)' + chr(10)) if sync_protect_home(job) else '') if root else ''}"""
+{(chr(10).join(sync_root_props({**job, 'scheduler': 'timer'})) + chr(10) +
+  ('# (an extra wall: the home folders are hidden from this sync, or read-only where it reads yours — added by '
+   'backupmanager 2026.12.10.240)' + chr(10) if sync_protect_home(job) else '')) if root else ''}"""
     timer = f"""[Unit]
 Description=backupmanager schedule for sync {job['id']}
 
@@ -12686,6 +13245,12 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
         run_systemctl_user("daemon-reload")
         run_systemctl_user("reset-failed", unit)
         notes.append(f"removed {unit}")
+    if job.get("trigger") == "cron-root":     # (a timer of yours left by an undo or a restore from before: both would run it)
+        notes += remove_sync_timer({**job, "trigger": "cron-user"})
+    elif keep_trigger != "cron-root" and (left := sync_timer_paths({**job, "trigger": "cron-root"})[1]).exists():
+        # (the other way round, root's: only said — what's known here is that this job isn't root's)
+        notes.append(f"⚠️ root still has a timer for this sync from an earlier setting ({left.name}), so root runs it too. Take it "
+                     f"away: sudo systemctl disable --now {left.name} && sudo rm {left} {left.with_suffix('.service')}")
     if keep_trigger != "cron-user" and shutil.which("crontab") and cron_entry_present(job["id"]):
         ok, msg = crontab_set_entry(job["id"], None)
         notes.append("removed user cron entry" if ok else f"couldn't edit your crontab: {msg}")
@@ -12831,6 +13396,23 @@ def _bash_unq(s: str) -> str:
     return s.replace('\\"', '"').replace("\\$", "$").replace("\\`", "`").replace("\\\\", "\\")
 
 
+def sync_put_back(state: dict, job: dict, prev: dict) -> str:
+    """A change to a sync that didn't go through: its settings as they were, and its files and trigger set up from them again. "" when
+    that worked — else what to tell. What the change had already put in place is told to apply_sync_job as the setup to take down: it
+    only looks at the trigger it's given, so left out, the new one (root's too) went on running next to the old one, on no page."""
+    torn = job.get("id", "") in SYNC_TORN_DOWN      # (refused before that: the old one is still there and runs on, whatever comes now)
+    installed = json.loads(json.dumps(job if torn else prev))
+    prev = json.loads(json.dumps(prev))
+    job.clear()
+    job.update(prev)
+    try:
+        ok, msg = apply_sync_job(state, job, installed)
+    except Exception as e:  # noqa: BLE001 — (whoever puts a sync back has to hear it)
+        ok, msg = False, str(e)
+    return "" if ok or not torn else (f"⚠️ '{sync_name(job)}' couldn't be put back as it was ({msg}), so it may not run now. Open it with ✏️ Edit "
+                          "and save it.")
+
+
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
     if job.get("trigger") == "cron-root":
@@ -12874,7 +13456,9 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             content = render_sync_script(state, job)
             if job.get("trigger") == "cron-root":
                 if job.get("tool") != "rsync":
-                    install_root_rclone_config()
+                    ok_c, err_c = install_root_rclone_config()
+                    if not ok_c:      # (▶ Sync now uses root's copy: the one from before)
+                        notes.append(f"⚠️ root's copy of your rclone config wasn't renewed: {err_c}")
                 copy_pins_for_root([job["source"], *sync_dests(job)])
                 ok_o, err_o = install_outbox()
                 if not ok_o:
@@ -15275,6 +15859,45 @@ def restic_literal(path: str) -> str:
     return re.sub(r"([\[\]*?\\])", r"\\\1", path)
 
 
+def path_as_exclude(kind: str, path: str, source: str = "") -> str:
+    """A real file or folder as an exclude: [ ] * ? and \\ in its name match themselves, in each tool's own way. ('Film [2020]'
+    left out 'Film 2' instead, and itself stayed in every backup.) source: the job's folder it's in."""
+    head = source.rstrip("/") if kind == "kopia" and source and path.startswith(source.rstrip("/") + "/") else ""
+    rest = path[len(head):]      # (Kopia's script looks for the job's folder at the start, as it is)
+    rest = re.sub(r"([\[*?])", r"[\1]", rest) if kind == "borg" else restic_literal(rest)
+    # (excludes are kept one per line, without spaces around them: such a character matches as "any one")
+    return head + re.sub(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|\s$", "?", rest)
+
+
+def restic_not_read(stderr: str) -> str:
+    """The line in which restic says it left a snapshot out because it couldn't read it ("" = none): it skips such a snapshot, and still ends
+    with 0. (A cache folder it can't make isn't that.)"""
+    for ln in (stderr or "").splitlines():
+        low = ln.lower()
+        if low.startswith("ignoring ") or ("permission denied" in low and re.search(r"<?(snapshot|index|key|data|lock|config)s?[/>]", low)
+                                           and "cache" not in low):
+            return ln.strip()[:200]
+    return ""
+
+
+def restic_repo_not_yours(repo: str) -> str:
+    """Why a repository on this computer can't be used as you, with the fix ("" = it can, or it isn't on this computer): files of it
+    root wrote. restic tries such a file for a minute, skips it and ends well."""
+    top = repo[6:] if repo.startswith("local:") else repo
+    if not top.startswith("/"):
+        return ""
+    # (only the repository's own parts: a disk's lost+found beside them is always root's)
+    parts = [p for p in (os.path.join(top, x) for x in ("config", "keys", "snapshots", "index", "data", "locks")) if os.path.lexists(p)]
+    if not parts:
+        return ""
+    _rc, out = _run_quiet(["find", *parts, "(", "!", "-readable", "-o", "-type", "d", "!", "-writable", ")", "-print", "-quit"], timeout=300)
+    bad = (out.splitlines() or [""])[0]
+    if not bad.startswith("/"):
+        return ""
+    return (f"you {'can read it but not write to it' if os.access(bad, os.R_OK) else "can't read all of it"} ({bad} belongs to root?). Make it all "
+            f"yours, right before you try again: sudo chown -R \"$USER\": {shlex.quote(top)}")
+
+
 def restic_repos(job: dict) -> list[dict]:
     """The job's repositories: the main one first, then any extra destinations."""
     main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
@@ -16744,7 +17367,7 @@ fi
 """
 
 
-def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], str, list[str]]:
+def resolve_link_sources(sources: list[str], excludes: str, kind: str = "restic") -> tuple[list[str], str, list[str]]:
     """A source folder given as a link (Documents -> /data/docs): backup tools save a link as a link — the backup
     would hold no files. Saved as the folder it points to instead, and an exclude written under the link's path
     follows it. Returns (sources, excludes, notes said to you)."""
@@ -16762,7 +17385,8 @@ def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], 
     for i, ex in enumerate(parts):
         for old, new in moved:
             if ex == old or ex.startswith(old + "/"):
-                parts[i] = new + ex[len(old):]
+                # (tar's and Kopia's scripts look for the job's folder at the start, as it is)
+                parts[i] = (path_as_exclude(kind, new) if kind in ("restic", "borg") else new) + ex[len(old):]
     return out, (excl_text(parts) if moved else excludes), notes
 
 
@@ -17577,10 +18201,13 @@ def _tar_script_body(job: dict) -> str:
     srcs = [os.path.expanduser(s).rstrip("/") for s in job_sources(job)]
     top = os.path.dirname(srcs[0]).rstrip("/") if len(srcs) == 1 else ""
     excludes, inside = tar_slash_excludes(excl_list(job.get("excludes", "")), srcs, top)
-    full = [ex for ex in excludes if any(ex.startswith(s + "/") for s in srcs)]
+    owner = {ex: s for ex in excludes for s in srcs if ex.startswith(s + "/")}
+    full = [ex for ex in excludes if ex in owner]
     flag = lambda x: '--exclude="' + _bash_dq(x) + '"'  # noqa: E731
+    # (the job's own folder in it is a name, not a pattern: "Docs [old]")
+    below_top = lambda ex: path_as_exclude("tar", owner[ex][len(top) + 1:]) + ex[len(owner[ex]):].rstrip("/")  # noqa: E731
     exclude_flags = " ".join([flag(ex) for ex in excludes if ex not in full] +
-                             (["--anchored", *(flag(ex[len(top) + 1:].rstrip("/")) for ex in full), *map(flag, inside), "--no-anchored"]
+                             (["--anchored", *(flag(below_top(ex)) for ex in full), *map(flag, inside), "--no-anchored"]
                               if full or inside else []))
     repos = restic_repos(job)
     dests = [r["repo"] for r in repos]
@@ -18236,6 +18863,8 @@ _bm_view_start() {
     chmod 600 "$BM_VIEW_LIST"
     for S in "$@"; do
         S=$(realpath -m -- "$S"); S="${S%/}"
+        # (one file, mounted from inside another of the folders: it's in that one's snapshot)
+        if [[ -f "$S" ]]; then for N in "$@"; do N=$(realpath -m -- "$N"); [[ "$S" == "${N%/}"/* ]] && continue 2; done; fi
         [[ -d "$S" ]] || { BM_VIEW_WHY="$S isn't there"; return 1; }
         FS=$(findmnt -n -o FSTYPE --target "$S" 2>/dev/null | tail -n 1); DS=$(findmnt -n -o SOURCE --target "$S" 2>/dev/null | tail -n 1)
         MP=$(findmnt -n -o TARGET --target "$S" 2>/dev/null | tail -n 1)
@@ -18259,7 +18888,9 @@ _bm_view_start() {
             [[ "$T" == zfs && "$M" == */.zfs/snapshot/* ]] && continue
             case "$T" in
                 zfs) grep -qxF "$M" < <(cut -f2 "$BM_VIEW_LIST") || { BM_VIEW_WHY="the ZFS dataset at $M isn't part of $DS's pool tree - can't be frozen with it"; return 1; } ;;
-                fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|virtiofs|smbfs|fuse.gvfsd-fuse|fuse.kio-fuse|fuse.blobfuse2|fuse.mountpoint-s3|fuse.juicefs|afs|lustre) ;;
+                fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|virtiofs|smbfs|fuse.gvfsd-fuse|fuse.kio-fuse|fuse.blobfuse2|fuse.mountpoint-s3|fuse.juicefs|afs|lustre)
+                    # (left out anyway — but one of the folders asked for is read as asked: not from under the snapshot)
+                    for N in "$@"; do N=$(realpath -m -- "$N"); [[ "$N" == "$M" || "$N" == "$M"/* ]] && { BM_VIEW_WHY="$N is on a network share inside $S - the snapshot would hide it"; return 1; }; done ;;
                 proc|sysfs|devtmpfs|devpts|cgroup|cgroup2|debugfs|tracefs|bpf|nsfs|binfmt_misc|securityfs|pstore|efivarfs|configfs|fusectl|mqueue|hugetlbfs|autofs) ;;
                 *) BM_VIEW_WHY="$M ($T) is mounted inside $S and isn't a ZFS dataset of it - the snapshot would hide it"; return 1 ;;
             esac
@@ -21030,13 +21661,14 @@ exit "${{PF:-0}}"
 
 
 ROOT_DIR_GUARD_BASH = r"""bm_enter_root_dir() {   # bm_enter_root_dir DIR MODE: work only inside a folder that only root can change
-    local WANT
+    local WANT AT
     [[ -L "$1" ]] && { echo "$1 is a link — refusing to work through it"; return 1; }
     WANT=$(realpath -m -- "$1") || return 1
     if [[ ! -e "$1" ]]; then mkdir -p -m "$2" -- "$1" || return 1; fi
     cd -P -- "$1" || return 1
     # where it really is now (a folder swapped for a link meanwhile lands somewhere else: refused)
-    [[ "$(pwd -P)" == "$WANT" ]] || { echo "$1 changed while it was opened — refusing"; return 1; }
+    AT=$(pwd -P); [[ "$AT" == //* ]] && AT="${AT#/}"   # (bash keeps two slashes at the start, as in //home; realpath doesn't)
+    [[ "$AT" == "$WANT" ]] || { echo "$1 changed while it was opened — refusing"; return 1; }
     # (a folder your user owns, or one others may write to, could hold links that aim root's deletes elsewhere;
     # an existing folder's permissions are never changed here)
     [[ "$(stat -c %u .)" == 0 ]] || { echo "$1 isn't root's own folder — make it root's (sudo chown root: $1) or pick another"; return 1; }
@@ -21332,7 +21964,7 @@ zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{RE
             f'[ "$(realpath -e -- "$SRC" 2>/dev/null)" = {q(os.path.realpath(job["source"]))} ] || '
             'fail "$SRC leads somewhere else now than when this replication was saved - not sent. If you moved it, save the '
             'replication again"\n')
-        body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
+        body = f"""UP=$(dirname "$SRC"); SNAPDIR="${{UP%/}}/.{REP_PREFIX}-$(basename "$SRC")"   # (right under /, like /home: one slash)
 # (a disk mounted at its own folder, /mnt/data: the folder beside it is on another disk, and Btrfs can't put a snapshot
 # there - its snapshots go in a folder inside it instead)
 fs_of() {{ findmnt -nvo UUID -T "$1" 2>/dev/null | tail -n 1; }}
@@ -22077,7 +22709,8 @@ RESTORE_KIT_SH = r'''#!/usr/bin/env bash
 #    6. looks at the folders of every job, next to its newest copy (a backup, or the other side of a sync):
 #         nothing missing      → the job is turned on again, as it was
 #         files are missing    → you're asked: bring them back (a sync runs the other way round, once) and then turn
-#                                it on, or leave the job paused. Nothing that's there is replaced or deleted
+#                                it on, or leave the job paused. Nothing that's there is replaced or deleted (but the
+#                                files an earlier run of this script had begun to bring back and never finished)
 #         can't tell           → its drive isn't connected, or there's no copy: the job stays paused
 #
 #  Nothing in here is specific to one computer: it reads everything from the archive. It's written next to
@@ -22091,7 +22724,7 @@ for a in "$@"; do
         --data) DATA=1 ;;
         --dry-run|-n) DRY=1 ;;
         --from=*) FROM="${a#--from=}" ;;
-        -h|--help) sed -n '2,/^# ====.*$/p;' "$0" | head -n 45; exit 0 ;;
+        -h|--help) sed -n '2,/^# ====.*$/p;' "$0" | head -n 46; exit 0 ;;
         *) ARCHIVE="$a" ;;
     esac
 done
@@ -22347,8 +22980,10 @@ elif cmd == "remap":   # FILE: the old home folder in it becomes this one
     new = remap(data, os.fsencode(man["home"]), os.fsencode(HOME))
     if new != data:
         with open(p, "wb") as fh: fh.write(new)
-elif cmd == "fstab":   # OLD CURRENT WORK → what to do with each line that isn't in CURRENT \x20 its mount point as written \x20 the line
+elif cmd in ("fstab", "ready", "keeps"):   # OLD CURRENT WORK → what to do with each line that isn't in CURRENT \x20 its mount point as written \x20 the line
     # add: now. later: it would cover what's in use until the next start. home, system: never added on its own. away: its drive isn't here
+    # ready HOW LINE MOUNT-POINT… → yes: nothing it needs is on one of these (they couldn't be mounted); later: and it's there
+    # keeps LINE → yes: it can't stop a start of this computer, also when it can't be mounted
     def plain(x): return re.sub(rb"\\(040|011|012|134)", lambda m: bytes([int(m.group(1), 8)]), x)
     def rows(p):
         try: L = open(p, "rb").read().split(b"\n")
@@ -22364,7 +22999,34 @@ elif cmd == "fstab":   # OLD CURRENT WORK → what to do with each line that isn
         except OSError: return False
         return plain(v.strip(b'"')) in [re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]), n) for n in names]
     def covers(mp, paths): return any(under(b, a) for a in (mp, os.path.realpath(mp)) for p in paths for b in (p, os.path.realpath(p)))
+    def parts(spec):      # the folders or image a bind mount, loop file or mergerfs pool (/mnt/a=RW:/mnt/disk*) is made of
+        spec = plain(spec)
+        return [os.path.normpath(os.fsdecode(re.sub(rb"=[^=/]*$", b"", x))) for x in spec.split(b":") if x] if spec.startswith(b"/") and not spec.startswith((b"//", b"/dev/")) else []
+    def leans(spec, mps):      # is some of that on one of these mount points? (/mnt/disk* is on /mnt/disk2)
+        import fnmatch
+        for x in parts(spec):
+            a = x.split("/")
+            for m in mps:
+                b = m.split("/")
+                if len(a) >= len(b) and all(p == q or fnmatch.fnmatchcase(p, q) for p, q in zip(b, a)): return True
+        return False
+    def net(f):      # (systemd's own list: these belong to remote-fs.target, which never stops a start)
+        return re.sub(rb"^fuse\.", b"", f[2]) in (b"afs", b"ceph", b"cifs", b"smb3", b"smbfs", b"sshfs", b"ncpfs", b"ncp", b"nfs", b"nfs4", b"gfs", b"gfs2", b"glusterfs",
+                                                 b"pvfs2", b"ocfs2", b"lustre", b"davfs") or (len(f) > 3 and b"_netdev" in f[3].split(b","))
+    if cmd != "fstab":
+        f = os.fsencode(sys.argv[4 if cmd == "ready" else 3]).split()
+        if cmd == "keeps": ok = net(f) or (len(f) > 3 and bool({b"nofail", b"noauto", b"x-systemd.automount"} & set(f[3].split(b","))))
+        else:
+            ok = not leans(f[0], sys.argv[5:])
+            if ok and sys.argv[3] == "later" and not net(f):
+                import glob, shutil, subprocess
+                if f[2] == b"zfs": ok = bool(shutil.which("zfs")) and subprocess.call(["zfs", "list", "-H", plain(f[0])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+                elif parts(f[0]): ok = all(os.path.exists(x) or glob.glob(x) for x in parts(f[0]))
+                else: ok = here(f[0]) and (f[0].startswith(b"/dev/") or b"=" in f[0] or f[2] in (b"tmpfs", b"ramfs", b"devtmpfs"))
+        if ok: print("yes")
+        sys.exit(0)
     have = {mp for _, _, mp in rows(sys.argv[4])}
+    todo = []
     for ln, f, mp in rows(sys.argv[3]):
         if not mp.startswith("/") or mp in ("/", "/boot", "/boot/efi", "/efi") or f[2] == b"swap" or mp in have: continue
         if not here(f[0]): how = "away"
@@ -22372,7 +23034,18 @@ elif cmd == "fstab":   # OLD CURRENT WORK → what to do with each line that isn
         elif covers(mp, ["/usr/bin", "/usr/local/lib/backupmanager", "/etc/systemd/system", "/etc/backupmanager", "/var/lib/backupmanager"]): how = "system"
         elif not os.path.ismount(mp) and (covers(mp, [sys.argv[5]]) or mp in ("/tmp", "/var/tmp", "/var/log", "/var/cache", "/run", "/run/lock", "/dev", "/dev/shm")): how = "later"
         else: how = "add"
-        sys.stdout.buffer.write(how.encode() + b" " + f[1] + b" " + ln + b"\n")
+        todo.append([how, f, mp, ln])
+    # (made of what's on a drive that isn't here: as little here as that drive — a bind mount of a folder, a pool of disks)
+    more = True
+    while more:
+        gone = [mp for how, _, mp, _ in todo if how == "away" and not os.path.ismount(mp)]
+        more = [x for x in todo if x[0] in ("add", "later") and leans(x[1][0], gone)]
+        for x in more: x[0] = "away"
+    # (what a line is made of, and the folder it's in, are mounted before it)
+    while todo:
+        x = next((x for x in todo if not any(y is not x and (leans(x[1][0], [y[2]]) or (under(x[2], y[2]) and x[2] != y[2])) for y in todo)), todo[0])
+        todo.remove(x)
+        sys.stdout.buffer.write(x[0].encode() + b" " + x[1][1] + b" " + x[3] + b"\n")
 elif cmd == "tools":
     st = state(); names = {os.path.basename(f["path"]) for f in man["files"]}
     need = set()
@@ -22403,7 +23076,7 @@ KX, KC, KARG = sys.argv[1], sys.argv[2], sys.argv[3:]
 sys.argv = [sys.argv[0], KX, "none"]
 import hashlib, io, os
 exec(compile(open(os.path.join(os.path.dirname(os.path.abspath(KX)), "h.py")).read(), "h.py", "exec"))
-import calendar, fnmatch, subprocess, tempfile, time
+import calendar, contextlib, fnmatch, subprocess, tempfile, threading, time
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True)     # (a file name may hold any bytes)
 W = os.path.dirname(os.path.abspath(KX))
 OLD = man.get("home") or HOME
@@ -22420,6 +23093,103 @@ def saved(p):   # a settings file: where it belongs, else (a dry run) the copy i
     return p
 def local(p): return p.startswith("/")
 class No(Exception): pass
+# ----- a restore that's cut off (or a full disk) leaves files that are there and not whole: each restore notes what it brings before it starts, and
+# the note only goes when the tool ended well. Which are half: changed while it ran. What you changed since is yours
+NOTES = CFG + "/restoring"
+HALF = """import json,os,stat,sys
+def see(p):      # o: begun by it. t: begun by it, or yours - it was touched since. n: yours, written since
+    if p.startswith(n['skip']): return
+    q=p
+    while ok and len(q)>1:
+        if q in ok: return
+        q=os.path.dirname(q)
+    try: s=os.lstat(p)
+    except OSError: return
+    m,c=s.st_mtime,s.st_ctime
+    if not stat.S_ISREG(s.st_mode) or c<lo-120: return
+    if c>hi+10:
+        if m<lo-2: return
+        k='n' if m>hi+60 else 't'
+    elif n['torn']: k='t'
+    # (a tool that gives a file its date only when it's all there: done - but not the last minutes, a power cut may have lost them)
+    elif n['stamps'] and m<lo-2 and c<hi-120: return
+    else: k='o'
+    sys.stdout.buffer.write(k.encode()+os.fsencode(p)+b'\\0')
+for n in json.loads(sys.stdin.buffer.read()):
+    ok,lo,hi=set(n['ok']),n['lo'],n['hi']
+    for x in [''] if n['names'] is None else n['names']:
+        p=os.path.join(n['dir'],x) if x else n['dir']
+        if os.path.isdir(p) and not os.path.islink(p):
+            for d,_,fs in os.walk(p):
+                for f in fs: see(os.path.join(d,f))
+        else: see(p)"""
+def notes():
+    out = []
+    for f in sorted(os.listdir(NOTES)) if os.path.isdir(NOTES) else []:
+        if not f.endswith(".json"): continue
+        try: n = json.load(open(f"{NOTES}/{f}"))
+        except (OSError, ValueError): continue
+        n.update(file=f"{NOTES}/{f[:-5]}", torn=False, skip=os.path.realpath(NOTES) + "/")
+        try: n["lo"], n["hi"] = [float(x) for x in open(n["file"] + ".beat").read().split()]
+        except (OSError, ValueError): n.update(lo=0, hi=time.time(), torn=True)
+        out.append(n)
+    return out
+def halves(N=None):      # path → o, t or n
+    got = {}
+    N = notes() if N is None else N
+    for root in (False, True):
+        L = [n for n in N if bool(n["root"]) == root]
+        for x in py(HALF, root=root, data=json.dumps(L).encode()).split(b"\0") if L else []:
+            k, p = x[:1].decode(), os.fsdecode(x[1:])
+            if x and "otn".index(k) <= "otn".index(got.get(p, "n")): got[p] = k
+    return got
+def write_note(f, n):
+    with open(f + ".tmp", "w") as fh:
+        json.dump({k: n[k] for k in ("key", "dir", "names", "root", "stamps", "ok")}, fh); fh.flush(); os.fsync(fh.fileno())
+    os.replace(f + ".tmp", f + ".json")
+def drop_note(f):
+    for x in (".json", ".beat", ".tmp"):
+        try: os.unlink(f + x)
+        except OSError: pass
+class noted:      # with noted(…): the tool runs, and brings these names (None: everything)
+    def __init__(s, key, to, names, root, stamps):
+        s.n = {"key": key, "dir": os.path.realpath(to), "names": names, "root": root, "stamps": stamps, "ok": []}
+        s.done = [os.path.join(s.n["dir"], x) for x in names] if names is not None else [s.n["dir"]]
+        s.f, s.stop, s.lo, s.hi = f"{NOTES}/{time.time_ns()}-{os.getpid()}", threading.Event(), time.time(), time.time()
+    def beat(s):      # (written over in place: that needs no room on a full disk. lo, hi: a clock that's put right meanwhile)
+        s.lo, s.hi = min(s.lo, time.time()), max(s.hi, time.time())
+        os.pwrite(s.fd, b"%018.6f %018.6f\n" % (s.lo, s.hi), 0); os.fdatasync(s.fd)
+    def __enter__(s):
+        try:
+            os.makedirs(NOTES, 0o700, exist_ok=True)
+            s.fd = os.open(s.f + ".beat", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            s.beat(); write_note(s.f, s.n)
+            d = os.open(NOTES, os.O_RDONLY); os.fsync(d); os.close(d)
+        except OSError as e:
+            drop_note(s.f); raise No(f"can't write down what's being brought back in {NOTES} ({e.strerror or e}): nothing was brought")
+        def go():
+            while not s.stop.wait(5):
+                try: s.beat()
+                except OSError: pass
+        s.t = threading.Thread(target=go, daemon=True); s.t.start()
+    def __exit__(s, typ, *_):
+        s.stop.set(); s.t.join()
+        try: s.beat()
+        except OSError: pass
+        os.close(s.fd)
+        if typ is None:
+            drop_note(s.f)
+            for n in notes():      # (an earlier note is done when nothing it left half is still like that - where that can be seen: not on a drive that's away)
+                if not (under(n["dir"], s.n["dir"]) or under(s.n["dir"], n["dir"])) or away(n["dir"]): continue
+                n["ok"] = sorted({*n["ok"], *s.done})
+                if not any(k != "n" for k in halves([n]).values()) and not os.path.exists("/proc/" + n["file"].split("-")[-1]): drop_note(n["file"])
+                else: write_note(n["file"], n)
+        elif issubclass(typ, (No, OSError)) and not halves([dict(s.n, lo=s.lo, hi=s.hi, torn=False, skip=NOTES + "/")]): drop_note(s.f)      # (nothing was begun)
+def covered(p, base, names):      # is this path one of these names in base, or in one of them?
+    if not under(p, base): return False
+    r = p[len(base.rstrip("/")) + 1:]
+    while r and r not in names: r = os.path.dirname(r)
+    return bool(r)
 def call(argv, pre="", root=False, data=None, ok=(0,), cwd=None):
     # (the names as arguments of their own, never inside one long command text: that may hold 128 KB)
     full = (SUDO if root else []) + ["bash", "-c", pre + (f"cd {shlex.quote(cwd)} && " if cwd else "") + 'exec "$@"', "kit", *argv]
@@ -22454,7 +23224,7 @@ def shown(t): return time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t els
 
 # ----- backups: snapshots (newest first), the files in one, and bringing chosen ones back -----
 class Restic:
-    note, root, flags = "", False, []
+    note, root, flags, stamps = "", False, [], False
     def __init__(s, j, n):
         r = ([{"repo": j["repo"], "password_file": j.get("password_file"), "env_file": j.get("env_file", "")}] + list(j.get("extra_repos") or []))[n - 1]
         tag = j.get("tag") or j["name"]
@@ -22487,6 +23257,7 @@ class Restic:
             for b in batches(lambda m: ["--include", lit("/" + m)] if m else [], miss or [""]) if miss else [[]]:
                 call(["restic", *s.flags, "restore", f"{sid}:{frm}", "--target", to, *b], s.pre, s.root)
         else:     # (an older restic only restores whole paths: beside the folder first, then each thing into its place)
+            py("import os,re,shutil,sys\nfor n in os.listdir(sys.argv[1]):\n    m=re.fullmatch(r'\\.bm-restoring-(\\d+)',n)\n    if m and not os.path.exists('/proc/'+m[1]): shutil.rmtree(os.path.join(sys.argv[1],n))", to, root=s.root)    # (one that was cut off)
             t = f"{to}/.bm-restoring-{os.getpid()}"
             call(["mkdir", "-m", "700", t], root=s.root)
             try:
@@ -22523,7 +23294,7 @@ class Backrest(Restic):
                  + (f"export RCLONE_CONFIG={q(rc)}; " if rc else "") + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; "
                  + f"if [ -f {q(sec + '.repo')} ]; then export RESTIC_REPOSITORY_FILE={q(sec + '.repo')}; else export RESTIC_REPOSITORY_FILE={q(uri_file(d['uri'], 'c-%s-%d' % (slugged(d['name']), n)))}; fi; ")
 class Borg:
-    note, root = "", False
+    note, root, stamps = "", False, True
     def __init__(s, j, n):
         r = ([{"repo": j["repo"], "tag": j.get("tag", "")}] + list(j.get("extra_repos") or []))[n - 1]
         s.repo, s.name = real(r["repo"]), r.get("tag") or j["name"]
@@ -22550,7 +23321,7 @@ class Borg:
         for b in batches(lambda m: ["pp:" + (frm.strip("/") + ("/" + m if m else "")).lstrip("/")], miss or [""]):
             call(["borg", "extract", *strip, f"{s.repo}::{sid}", *b], s.pre, ok=(0, 1), cwd=base)
 class Kopia:
-    note, root = "", False
+    note, root, stamps = "", False, True
     def __init__(s, j, n):
         r = ([{"repo": j["repo"]}] + list(j.get("extra_repos") or []))[n - 1]
         pf = saved(real(r.get("password_file") or j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass"))
@@ -22571,9 +23342,15 @@ class Kopia:
         out = call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n")    # ("ID/folder/file")
         return [(frm.rstrip("/") + x[len(sid):].rstrip("/"), x.endswith("/"), 0) for x in out if x.startswith(sid + "/")]
     def bring(s, sid, frm, to, miss, over):
-        call([*s.k, "snapshot", "restore", *([] if over else ["--skip-existing"]), sid, to], s.pre)
+        if over: call([*s.k, "snapshot", "restore", sid, to], s.pre); return
+        # (--skip-existing only skips a file that's the same: one you changed was replaced. With these it goes round all that's there, counts each
+        # one as an error and ends "fine" whatever happened - so its own words decide)
+        out = call(["bash", "-c", 'exec "$@" 2>&1', "kopia", *s.k, "snapshot", "restore", "--no-overwrite-files", "--no-overwrite-symlinks", "--ignore-errors", sid, to], s.pre)
+        bad = [x for x in re.split(r"[\r\n]+", out.decode(errors="replace")) if re.search("error|fail|denied", x, re.I) and not re.match("Restored |Processed ", x)
+               and not re.search("already exist|not overwrite existing", x, re.I)]
+        if bad: raise No(bad[-1].strip()[:300])
 class Tar:
-    note, root = "", False
+    note, root, stamps = "", False, False      # (stamps: a file only gets its date when it's whole. tar and restic also date one that an error cut short)
     def __init__(s, j, n):
         r = ([{"repo": j["repo"]}] + list(j.get("extra_repos") or []))[n - 1]
         s.dir, s.name, s.src = real(r["repo"]).rstrip("/"), r.get("tag") or j.get("tag") or j["name"], [was(x) for x in sources(j)]
@@ -22675,7 +23452,7 @@ def in_copy(R, frm, to):     # its newest snapshots there that hold files of thi
             up = os.path.dirname(base)
             return sid, when, [(os.path.basename(base), False)], next((m for p, d, m in R.last[1] if p == up and d), 0), when != L[0][1], True
         inside = [(p[len(base) + 1:], d) for p, d, _ in R.last[1] if p.startswith(base + "/")]
-        inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT]
+        inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT and not under(os.path.join(to, p), NOTES)]     # (notes of a restore that was going on)
         if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1], False
     return None
 def check_backup(kind, j, only):
@@ -22710,18 +23487,22 @@ def check_backup(kind, j, only):
             at, old = (os.path.dirname(to), os.path.dirname(frm)) if one else (to, frm)
             gone = lost(at, [p for p, _ in inside], R[n].root)
             files = [p for p, d in inside if not d]; miss = [p for p in files if p in gone]
+            cut, mine = half(at, files), sorted(half(at, files, "n"))
             # (a folder that's gone as a whole is asked for once, not file by file)
             top = [p for p, _ in inside if p in gone and os.path.dirname(p) not in gone]
-            res.append({"to": to, "dir": at, "frm": old, "one": inside[0][0] if one else "", "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) else "part", "sid": sid, "when": shown(when),
+            res.append({"to": to, "dir": at, "frm": old, "one": inside[0][0] if one else "", "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) and not cut else "part", "cut": len(cut), "mine": len(mine), "mine_eg": mine[:3], "sid": sid, "when": shown(when),
                         "older": older, "n": len(miss), "miss": top, "eg": miss[:3], "mode": mode, "odd": len(odd), "note": R[n].note, "off": off(kind, j, n)})
             if miss and (R[n].note or off(kind, j, n)): res[-1]["state"] = "unsure"
             if not miss and off(kind, j, n): res[-1]["state"] = "unsure"
     for n, why in bad:
         if not any(r["state"] == "error" for r in res): res.append({"to": dests(kind, j)[n - 1], "state": "unseen", "why": why})
     return res
-def lost(base, names, root):     # which of these aren't there (as root when only root may look)
+def lost(base, names, root):     # which of these aren't there (as root when only root may look), or only half: begun by a restore that never finished
     code = "import os,sys; b=os.fsencode(sys.argv[1]); sys.stdout.buffer.write(b'\\0'.join(x for x in sys.stdin.buffer.read().split(b'\\0') if x and not os.path.lexists(os.path.join(b,x))))"
-    return {os.fsdecode(x) for x in py(code, base, root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x}
+    return {os.fsdecode(x) for x in py(code, base, root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x} | half(base, names)
+def half(base, names, kinds="ot"):
+    H, b = {p for p, k in halves().items() if k in kinds}, os.path.realpath(base)
+    return {x for x in names if os.path.join(b, x) in H} if H else set()
 
 COMMANDS = re.compile(r"^(ssh|(?!(md5sum|sha1sum|server)_command$).*_command)$", re.I)
 def for_root(files=False):    # why root may not use your rclone config: something in it runs a program, or names a file of yours. (Asked of rclone itself, run
@@ -22812,7 +23593,18 @@ def check_sync(j, only):
     elif j.get("mode", "oneway") == "oneway":
         for r in res:
             if r["state"] == "unseen": r["state"] = "blind"
+    # (a file that a backup's restore left half is newer than the good one on the other side: this sync would put it over that)
+    own = {os.path.join(os.path.realpath(src), x) for r in res for x in r.get("again", [])}      # (its own: it brings them again)
+    H = [p for p, k in halves().items() if k != "n" and p not in own]
+    for p in [src] + ([real(d) for d in sync_dests(j)] if j.get("mode") == "bisync" else []) if H else []:
+        b = os.path.realpath(p)
+        L = sorted(x[len(b.rstrip("/")) + 1:] for x in H if under(x, b)) if local(p) else []
+        if L: res.append({"to": p, "state": "half", "n": len(L), "eg": L[:3]})
     return res
+def begun(j, src):      # what this sync's own "bring them back" left half (an rclone before 1.63 writes right under the file's name)
+    if not local(src): return []
+    N = [n for n in notes() if n["key"] == f"sync:{j['id']}"]; b = os.path.realpath(src)
+    return sorted(p[len(b.rstrip("/")) + 1:] for p, k in halves(N).items() if k != "n" and under(p, b)) if N else []
 def check_pair(j, src, n):
     raw = sync_dests(j)[n - 1]; dst = real(raw); root = j.get("trigger") == "cron-root"
     if local(dst) and away(dst): raise No(f"{away(dst)} isn't connected (the drive or share it's on)")
@@ -22822,16 +23614,19 @@ def check_pair(j, src, n):
     look = src
     if local(src) and j.get("tool") == "rsync" and not there(src, root): look = tempfile.mkdtemp(dir=W)    # (rsync needs a folder, also to only look)
     miss, _, _ = reverse(j, look, dst, True, "")
+    again = begun(j, src)
+    if again:
+        have = set(reverse(j, tempfile.mkdtemp(dir=W), dst, True, "")[0]); again = [x for x in again if x in have]; miss += again
     newer, how = [], "time"
     if not empty and j.get("mode") != "bisync":
         how = "time" if keeps_times(j, src) and keeps_times(j, dst) else "size"
         a, b, _ = reverse(j, look, dst, True, how)
         newer = [x for x in b or a if x not in set(miss)]
-    r = {"to": src, "frm": dst, "at": n, "n": len(miss), "eg": (miss + newer)[:3], "newer": len(newer), "how": how, "two": j.get("mode") == "bisync", "copy": j.get("mode") == "copy"}
+    r = {"to": src, "frm": dst, "at": n, "n": len(miss), "eg": (miss + newer)[:3], "newer": len(newer), "how": how, "two": j.get("mode") == "bisync", "copy": j.get("mode") == "copy", "cut": len(again), "again": again}
     if empty: r["state"] = "empty" if miss else "nocopy"; r["why"] = f"{dst} has no files either"
     # (two-way: what's only on the other side comes over in its own first run, which never deletes)
     elif not (miss or newer): r["state"] = "ok"
-    elif r["two"]: r["state"] = "part" if knows(j, raw) else "ok"
+    elif r["two"]: r["state"] = "part" if again or knows(j, raw) else "ok"
     else: r["state"] = "unsure" if newer and how == "size" else "part"
     return r
 
@@ -22900,13 +23695,13 @@ elif KC == "some":     # --from=local|cloud: its places of that kind (nothing: a
 elif KC == "place":
     kind, j = J[KARG[0]]
     for n in ([int(KARG[1])] if len(KARG) > 1 else range(1, len(dests(kind, j)) + 1)): print(f"{n}) {dests(kind, j)[n - 1]}" + (" (switched off: may be old)" if off(kind, j, n) else ""))
-elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure | blind | nocopy | away | error; then what to say
+elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure | blind | nocopy | half | away | error; then what to say
     kind, j = J[KARG[0]]; only = [int(n) for n in KARG[1:]]
     try: res = (check_sync if kind == "sync" else lambda j, o: check_backup(kind, j, o))(j, only)
     except (No, OSError, KeyError, IndexError, ValueError) as e: res = [{"to": "", "state": "error", "why": str(e) or type(e).__name__}]
     with open(f"{W}/chk.json", "w") as fh: json.dump(res, fh)
     S = [r["state"] for r in res]
-    print(next((x for x in ("error", "away", "unsure", "empty", "part", "nocopy", "blind") if x in S), "ok"))
+    print(next((x for x in ("error", "away", "half", "unsure", "empty", "part", "nocopy", "blind") if x in S), "ok"))
     said = set()
     for r in res:
         s, t = r["state"], r["to"]
@@ -22918,17 +23713,20 @@ elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure 
             said.add(x)
         elif s == "empty": print(f"EMPTY or gone: {t} - {r['n']} file(s) are in {of}")
         elif s in ("part", "unsure"):
-            print(f"{t}: " + (" and ".join(x for x in (f"{r['n']} file(s) in {of} aren't here" if r["n"] else "", f"{r.get('newer')} file(s) are " + ("newer" if r.get("how") == "time" else "different") + f" in {of}" if r.get("newer") else "") if x) or f"everything in {of} is here") + eg)
+            print(f"{t}: " + (" and ".join(x for x in (f"{r['n'] - r.get('cut', 0)} file(s) in {of} aren't here" if r["n"] > r.get("cut", 0) else "",
+                f"{r.get('cut')} file(s) were only brought back in part, by a restore that didn't finish (they're in {of})" if r.get("cut") else "", f"{r.get('newer')} file(s) are " + ("newer" if r.get("how") == "time" else "different") + f" in {of}" if r.get("newer") else "") if x) or f"everything in {of} is here") + eg)
             if r.get("two"): print("  (this two-way sync would delete them on the other side too)")
             if r.get("off"): print("  (that place is switched off in the settings: its copy may be old)")
             if r.get("newer") and r.get("how") == "size": print("  (that place keeps no file times, so there's no telling which are newer: look yourself)")
             if r.get("copy"): print("  (this job never deletes: files you removed here yourself count too)")
+        elif s == "half": print(f"{t}: {r['n']} file(s) were only brought back in part, by a restore that didn't finish{eg}. Bring them back with the backup job they came from first: this sync would put them over the good copies")
         elif s == "away": print(f"{r['why']} isn't connected (the drive or share it's on)")
         elif s == "nocopy": print(f"can't tell for {t}: {r['why']}")
         elif s == "unseen": print(f"not looked at: {t} - {r['why']}. If it holds newer files, run this again when it's there")
         elif s == "blind": print(f"not looked at: {t} - {r['why']}. This sync deletes there what isn't here, so it stays off until that was compared")
         else: print(f"couldn't look: {r['why']}")
         if r.get("note"): print(f"  ({r['note']})")
+        if r.get("mine"): print(f"  ({r['mine']} file(s) here were changed after a restore that didn't finish, and are left as they are - have a look at them: {', '.join(r['mine_eg'])}{', …' if r['mine'] > 3 else ''})")
         if r.get("older"): print(f"  (newer backups hold nothing of {t}: this is the newest that does)")
         if r.get("odd"): print(f"  ({r['odd']} file(s) there have names that can't be compared: look yourself)")
 elif KC in ("bring", "whole"):     # KEY: what the last check found missing comes back — or (whole) everything as it was in that backup
@@ -22948,13 +23746,17 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
                 here = local(r["to"]); new = here and folder(r["to"], root)
                 # (looked at first: only what's missing or newer is asked for, and what was there keeps its owner and permissions —
                 # a copy on a USB stick or a share knows neither)
+                cut = begun(j, r["to"]) if r.get("again") else []; cut = [x for x in r["again"] if x in cut] if cut else []      # (kept aside: then it's missing)
+                if cut: py("import os,shutil,sys\na,k=map(os.fsencode,sys.argv[1:])\nfor p in sys.stdin.buffer.read().split(b'\\0'):\n    q=os.path.join(a,k,p); os.makedirs(os.path.dirname(q),exist_ok=True); shutil.move(os.path.join(a,p),q)",
+                           r["to"], KEPT, root=root, data=b"\0".join(os.fsencode(x) for x in cut))
                 newer = reverse(j, r["to"], r["frm"], True, r["how"])[0 if j.get("tool") != "rsync" else 1] if r.get("newer") else []
                 miss, _, dirs = reverse(j, r["to"], r["frm"], True, "")
-                names = b"\0".join(os.fsencode(x) for x in [*miss, *dirs, *newer, *(f"{KEPT}/{x}" for x in newer)])
+                names = b"\0".join(os.fsencode(x) for x in [*miss, *dirs, *newer, *(f"{KEPT}/{x}" for x in newer + cut)])
                 was_so = py(STAT, r["to"], root=root, data=names) if here else b""
                 try:
-                    if newer: reverse(j, r["to"], r["frm"], False, r["how"], newer)
-                    reverse(j, r["to"], r["frm"], False, "", None if new else miss + dirs)
+                    with noted(KARG[0], r["to"], miss + newer, root, True) if here and j.get("tool") != "rsync" else contextlib.nullcontext():
+                        if newer: reverse(j, r["to"], r["frm"], False, r["how"], newer)
+                        reverse(j, r["to"], r["frm"], False, "", None if new else miss + dirs)
                 finally:
                     if here: py(OWN, r["to"], root=root, data=was_so.strip() + b"\n" + names)
                 continue
@@ -22964,7 +23766,20 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
             if KC == "bring":       # (another place may have brought some of them back already)
                 gone = lost(to, r["miss"], root); miss = [x for x in r["miss"] if x in gone]
                 if not miss: continue
-            try: ENGINE[kind](j, r["at"]).bring(r["sid"], r["frm"], to, miss, KC == "whole")
+            E, b, H = ENGINE[kind](j, r["at"]), os.path.realpath(to), halves()
+            H = {p: k for p, k in H.items() if k != "n" and (under(p, b) if miss is None else covered(p, b, set(miss)))}
+            kept = [p for p, k in H.items() if k == "t"] if KC == "bring" else []      # (it may be yours: kept beside, like a settings file)
+            if kept:
+                x = ".before-restore-" + os.environ.get("KIT_STAMP", "x")
+                py("import os,sys\nfor p in sys.stdin.buffer.read().split(b'\\0'): os.rename(p,p+os.fsencode(sys.argv[1]))", x, root=root, data=b"\0".join(os.fsencode(p) for p in kept))
+                print(f"{len(kept)} file(s) were touched since they were brought back in part: kept beside as *{x}", file=sys.stderr)
+            again = [p for p, k in H.items() if k == "o"] if KC == "bring" else []
+            try:
+                with noted(KARG[0], to, miss, root, E.stamps):
+                    # (Kopia goes round what's there, whole or not; restic can't write into a read-only file it left)
+                    if again: py("import os,sys\nfor p in sys.stdin.buffer.read().split(b'\\0'): os.unlink(p) if sys.argv[1]=='1' else os.chmod(p,os.lstat(p).st_mode&0o777|0o200)",
+                                 "1" if kind == "kopia" else "0", root=root, data=b"\0".join(os.fsencode(p) for p in again))
+                    E.bring(r["sid"], r["frm"], to, miss, KC == "whole" or (bool(again) and kind != "kopia"))
             finally:
                 if new and r.get("mode"): call(["chmod", "%o" % r["mode"], to], root=root)
         except (No, OSError, ValueError) as e:     # (one folder's trouble never keeps the others away)
@@ -22972,6 +23787,9 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
             if x not in bad: bad.append(x)
     if bad:
         print("\n".join(bad)); sys.exit(1)
+elif KC == "fine":     # "it's fine as it is": what its restores left is as it should be
+    for n in notes():
+        if n["key"] == KARG[0]: drop_note(n["file"])
 elif KC == "marker":
     kind, j = J[KARG[0]]
     try:
@@ -23182,12 +24000,49 @@ cron_line() {   # cron_line user|root ID → the line that runs this sync there 
     $S crontab -l 2>/dev/null | grep -E "# backupmanager-sync:${2}[[:space:]]*$" | head -n 1
 }
 step "4. /etc/fstab and crontab (only lines that are missing)"
+NOTDONE=()      # (what was skipped or went wrong: said again at the end)
+fstab_out() {   # fstab_out LINE: the line just added goes out again
+    local f t; f=$(readlink -f /etc/fstab) || return 1
+    t="$f.restoring-$STAMP"
+    # shellcheck disable=SC2024
+    L="$1" LC_ALL=C awk '{ a[NR]=$0; if ($0 == ENVIRON["L"]) n=NR } END { for (i=1; i<=NR; i++) if (i != n) print a[i]; exit !n }' < <($SUDO cat "$f") > "$WORK/fstab-new" &&
+        [ -s "$WORK/fstab-new" ] && $SUDO cp -p "$f" "$t" && $SUDO tee "$t" < "$WORK/fstab-new" >/dev/null && same "$SUDO" "$WORK/fstab-new" "$t" && $SUDO mv -f "$t" "$f" && return 0
+    $SUDO rm -f "$t" 2>/dev/null
+    return 1
+}
+fstab_mount() {   # fstab_mount add|later: these lines, now. (later: only looked at) What doesn't work never stays in /etc/fstab, where it could stop the next start
+    local how mp line m
+    while read -r how mp line; do
+        [ "$how" = "$1" ] || continue
+        m=${mp//\\040/ }; m=${m//\\011/$'\t'}; m=${m//\\012/$'\n'}; m=${m//\\134/\\}
+        if [ "$DRY" = 1 ]; then asroot mkdir -p "$m"; continue; fi
+        if [ "$(H ready "$how" "$line" "${BADMP[@]}")" = yes ]; then
+            asroot mkdir -p "$m"
+            [ "$how" = later ] && continue
+            mountpoint -q "$m" && continue
+            asroot mount "$m" </dev/null && continue
+        fi
+        BADMP+=("$m")
+        if [ "$(H keeps "$line")" = yes ]; then
+            warn "Couldn't mount $m (sudo mount \"$m\" says why). Its line stays in /etc/fstab: it can't stop this computer from starting."
+            awk '("," $4 ",") ~ /,noauto,/ { exit 1 }' <<<"$line" && NOTDONE+=("$m couldn't be mounted")
+        elif fstab_out "$line"; then
+            warn "Couldn't mount $m, so its line was taken out of /etc/fstab again (it could stop the next start of this computer):"; say "    $line"
+            NOTDONE+=("$m couldn't be mounted: its line isn't in /etc/fstab (run this again when what it needs is here)")
+        else
+            warn "Couldn't mount $m, and its line couldn't be taken out of /etc/fstab. TAKE IT OUT YOURSELF before you restart this computer, or it may not start:"; say "    $line"
+            NOTDONE+=("TAKE THIS LINE OUT of /etc/fstab before a restart: $line")
+        fi
+    done <<<"$TAB"
+}
 FSTAB=$(find "$X/files/root/etc" -maxdepth 1 -name fstab 2>/dev/null | head -n 1)
 if [ -n "$FSTAB" ]; then
-    TAB=$(H fstab "$FSTAB" /etc/fstab "$WORK") || { warn "Couldn't compare the old /etc/fstab with this one: no line was added."; TAB="?"; }
+    TAB=$(H fstab "$FSTAB" /etc/fstab "$WORK") || { warn "Couldn't compare the old /etc/fstab with this one: no line was added."; TAB="?"; NOTDONE+=("the old /etc/fstab couldn't be compared with this one"); }
     lines() { sed -n "s/^$1 [^ ]* /    /p" <<<"$TAB"; }
     if [ -n "$(lines away)" ]; then     # (its line could stop the next start of this computer)
         warn "These were in the old /etc/fstab, but their drives aren't connected here - not added (connect them and run this again):"; lines away
+        n=$(lines away | awk '("," $4 ",") !~ /,noauto,/ { n++ } END { print n+0 }')      # (noauto: a CD drive, a disk mounted by hand)
+        [ "$n" = 0 ] || NOTDONE+=("$n line(s) of the old /etc/fstab: their drives aren't connected")
     fi
     if [ -n "$(lines home)" ]; then     # (it would hide the settings just put back - and a home folder that isn't yours could keep you from logging in)
         warn "These were in the old /etc/fstab, but would be mounted over your home folder or the settings just put back - not added. To have them there again: add them yourself (man fstab), restart, and run this script again."; lines home
@@ -23200,21 +24055,19 @@ if [ -n "$FSTAB" ]; then
         [ -n "$(lines later)" ] && { say "Of these, only mounted from the next start on (that place is in use now):"; lines later; }
         if ask "Add them to /etc/fstab (the current file is kept as /etc/fstab.before-restore-$STAMP) and mount them now?" y; then
             if [ -e /etc/fstab ] && ! asroot cp -p /etc/fstab "/etc/fstab.before-restore-$STAMP"; then
-                warn "Couldn't keep a copy of /etc/fstab: nothing was added to it."
+                warn "Couldn't keep a copy of /etc/fstab: nothing was added to it."; NOTDONE+=("the lines for /etc/fstab weren't added")
             elif ! printf '\n# added by backupmanager-restore.sh %s\n%s\n' "$STAMP" "$(sed -nE 's/^(add|later) [^ ]* //p' <<<"$TAB")" | asroot tee -a /etc/fstab >/dev/null; then
-                warn "Couldn't add them to /etc/fstab: it's put back as it was."
+                warn "Couldn't add them to /etc/fstab: it's put back as it was."; NOTDONE+=("the lines for /etc/fstab weren't added")
                 asroot cp -p "/etc/fstab.before-restore-$STAMP" /etc/fstab
             else
                 [ "$DRY" = 1 ] || ok "Added."
                 asroot systemctl daemon-reload
                 # (now: the jobs' folders and copies on them are looked at in step 6)
-                while read -r how mp _; do
-                    case "$how" in add|later) ;; *) continue ;; esac
-                    mp=${mp//\\040/ }; mp=${mp//\\011/$'\t'}; mp=${mp//\\012/$'\n'}; mp=${mp//\\134/\\}
-                    asroot mkdir -p "$mp"
-                    [ "$how" = later ] || [ "$DRY" = 1 ] || mountpoint -q "$mp" || asroot mount "$mp" </dev/null || warn "Couldn't mount $mp (sudo mount \"$mp\" says why)."
-                done <<<"$TAB"
+                BADMP=(); fstab_mount add; fstab_mount later
+                [ ${#BADMP[@]} -eq 0 ] || asroot systemctl daemon-reload
             fi
+        else
+            NOTDONE+=("the mounts of the old /etc/fstab weren't added")
         fi
     elif [ -z "$TAB" ]; then
         ok "Nothing missing in /etc/fstab."
@@ -23246,7 +24099,7 @@ for who in user root; do
     [ "$who" = root ] && ADD="" || ADD=$(grep -vF '# backupmanager-sync:' <<<"$ADD")
     [ -n "$ADD" ] || continue
     say "Missing from the $who crontab:"; say "$ADD" | sed 's/^/    /'
-    if ask "Add them?" y; then cron_set "$who" "" "$ADD"; fi
+    if ask "Add them?" y; then cron_set "$who" "" "$ADD" || NOTDONE+=("lines for the $who crontab"); else NOTDONE+=("lines for the $who crontab"); fi
 done
 
 # ---------- 5. turn things on ----------
@@ -23269,9 +24122,9 @@ turn_on() {   # turn_on UNIT ROOT
             $SUDO grep -qsF -- "$b" "$u" && miss="$b"
         done
     done
-    [ -n "$miss" ] && { warn "Not turned on: $unit ($miss couldn't be put back)"; return 1; }
-    if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (sudo systemctl status $unit)"; return 1; }
-    else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (systemctl --user status $unit)"; return 1; }; fi
+    [ -n "$miss" ] && { warn "Not turned on: $unit ($miss couldn't be put back)"; NOTDONE+=("$unit isn't turned on"); return 1; }
+    if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (sudo systemctl status $unit)"; NOTDONE+=("$unit couldn't be started"); return 1; }
+    else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || { warn "Couldn't start $unit (systemctl --user status $unit)"; NOTDONE+=("$unit couldn't be started"); return 1; }; fi
 }
 # (root's jobs leave their alerts in this folder, for you: without it they reached nobody)
 if grep -q "^backupmanager-outbox-$(id -u)\." <<<"$UNITS"; then
@@ -23315,14 +24168,18 @@ look() {   # look KEY [N…] → ST, SAID: next to every place it's in (or only 
     ST=${L%%$'\n'*}; SAID=${L#*$'\n'}; ONLY="$only"
 }
 bring() {   # bring KEY [whole] → true when nothing is missing any more
-    local E how="${2:-bring}"
+    local E how="${2:-bring}" bad=""
     if [ "$DRY" = 1 ]; then say "   would bring the missing files back"; return 1; fi
     say "   Bringing them back… (this can take long)"
-    E=$(D "$how" "$1") || warn "$E"
+    E=$(D "$how" "$1") || { bad=1; warn "$E"; }
     # shellcheck disable=SC2086
     look "$1" $ONLY; say "$SAID" | sed 's/^/   /'
     [ "${KINDOF[$1]}" = sync ] && BACKSYNC=1
-    [ "$ST" = ok ]
+    [ -n "$bad" ] || { [ "$ST" = ok ]; return; }
+    # (it ended with an error: never "whole", whatever it looks like)
+    [ "$ST" = ok ] && { ST=unsure; SAID="bringing its files back ended with an error: ${E%%$'\n'*}"; say "   But $SAID"; }
+    WHY[$1]=$(grep -v '^whole: ' <<<"$SAID" | head -n 1)
+    return 1
 }
 agree() { local AG; read -r -p "   Type I agree to continue: " AG </dev/tty || AG=""; [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "   Skipped."; return 1; }; }
 decide() {   # decide KEY [last] → PLAN[KEY]: on | pause
@@ -23365,7 +24222,7 @@ decide() {   # decide KEY [last] → PLAN[KEY]: on | pause
             3) if [ "$ST" != nocopy ] && [ "$(D deletes "$key")" = yes ]; then
                    warn "This sync then DELETES on the other side what isn't here."; agree || continue
                fi
-               PLAN[$key]=on; return ;;
+               D fine "$key"; PLAN[$key]=on; return ;;
             4) if [ "$some" = 1 ] && [ "${KINDOF[$key]}" != sync ]; then
                    warn "This writes the backed-up files over whatever is there now (newer files are replaced)."
                    agree && bring "$key" whole && { PLAN[$key]=on; return; }
@@ -23459,7 +24316,12 @@ fi
 if [ ${#BADF[@]} -gt 0 ]; then
     warn "NOT complete: ${#BADF[@]} file(s) couldn't be put back (listed above). Make room, then run this again - it goes on where it stopped."
 elif [ "$DRY" = 1 ]; then say "That's what would be done; nothing was changed."
-elif [ ${#PAUSED[@]} -gt 0 ]; then warn "Set up again, but ${#PAUSED[@]} job(s) are paused (listed above)."
+elif [ -n "${SKIP_FILES:-}" ]; then warn "You chose not to put the files back: no settings, scripts or service files came back, and nothing was turned on."
+elif [ ${#PAUSED[@]} -gt 0 ] || [ ${#NOTDONE[@]} -gt 0 ] || [ -n "${SKIP_UNITS:-}" ]; then
+    warn "Set up again, but not all of it:"
+    [ -n "${SKIP_UNITS:-}" ] && say "    • nothing was turned on (you chose that): no timer, mount or service runs yet"
+    [ ${#PAUSED[@]} -gt 0 ] && say "    • ${#PAUSED[@]} job(s) are paused (listed above)"
+    for n in "${NOTDONE[@]}"; do say "    • $n"; done
 else say "Your backups, syncs and mounts are set up again."; fi
 say "Check them with:"
 say "    systemctl --user list-timers         systemctl --user --failed"
@@ -23837,6 +24699,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
     skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
+                 "restoring",   # (what a restore on THIS computer is bringing back)
                  "modules", "official-plugins"}   # (add-on files: checked by their own fingerprints, never restored)
     # bin/: the program copies the timers run — only CFGBAK_BIN_KEPT go along (backupmanager.py's copy never)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
@@ -27459,6 +28322,8 @@ offer to turn it on.
   formatted (ext4, xfs, btrfs, exFAT, FAT32, NTFS) and added to fstab.
 - **➕ Add Partition…** — a new partition in free space (size like `20G`, or `100%`).
 - **🧹 Format…**, **🗑 Delete Partition…**, **📂 Mount (fstab)…**.
+- **An extended partition** (older MBR disks) holds no files, only the list of the partitions inside it (`sda5`, `sda6`…).
+  It can only be deleted, and they all go with it: the window names each one.
 - **🧨 Wipe…** — erase filesystem signatures (fast), zero the first 10 MiB, or zero the whole device with
   `dd`. `dd` doesn't create partitions — partitions are made with `parted`; `dd` only erases (or images).
 - **🖥 Partition Editor** opens `cfdisk` (or `parted`) in the terminal for anything else.
@@ -27668,6 +28533,9 @@ Each mount needs its own service name and its own empty mount point.
   really changed, *🛟 Lost .sync Markers…* (every job) or *🧷 .sync Markers of the Job…* (Enter on a
   job) shows what was recorded and what's there now and lets you re-establish it. Saving a job whose
   side has no marker asks right away. Syncs that would loop through a mount of the same remote are refused.
+- **A sync that runs as root** uses root's own copy of your rclone settings, and only settings known to be safe for it.
+  One it doesn't know (an option of a newer rclone, say) is shown exactly as it is, and you decide: *Allow This One Too*.
+  Until you do, root's syncs go on with the copy they have. Settings that make rclone start a program are never root's.
 - **Skip these** (in the job's editor): names, paths or patterns the job leaves alone — never copied, and
   never deleted on the other side either. For a new job it suggests what to leave out, each with its reason
   (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want
@@ -28547,6 +29415,7 @@ def tasks_running() -> list[tuple[str, dict]]:
 def tasks_cleanup(days: int = 14) -> None:
     if not TASKS_DIR.is_dir():
         return
+    restore_unfinished([])      # (a restore that ended well on its own: its task says so, and goes here)
     for d in TASKS_DIR.iterdir():
         try:
             age = time.time() - d.stat().st_mtime
@@ -34713,6 +35582,33 @@ def install_limits(kind: str, job: dict) -> tuple[bool, str]:
     return True, "Saved."
 
 
+def write_job_side_files(kind: str, job: dict) -> tuple[bool, str]:
+    """What a job's script reads beside itself: its steps before a run and its limits (a job of yours; a plan's are root's)."""
+    try:
+        ok, msg = install_pre_hook(kind, job)
+        if not ok:
+            return False, f"its steps before a backup weren't written: {msg}"
+        if job.get("limits"):
+            ok, msg = install_limits(kind, job)
+            if not ok:
+                return False, f"its limits weren't written: {msg}"
+    except OSError as e:
+        return False, f"its steps or limits couldn't be written ({e.strerror or e})"
+    return True, ""
+
+
+def write_whole_job(kind: str, job: dict, state: dict) -> tuple[bool, str]:
+    """Everything of a job: its steps and limits, then its script and timer. In this order: a script doesn't say that its steps' file is
+    missing, so a run that started in between went without the database dump. Every way to make a job out of another uses this."""
+    ok, msg = write_job_side_files(kind, job)
+    if not ok:
+        return False, msg
+    try:
+        return (generate_restic_backup_files if kind == "restic" else generate_engine_backup_files)(job, state)
+    except OSError as e:
+        return False, f"its script couldn't be written ({e.strerror or e})"
+
+
 # --- stale-lock removal before prune / check (≡ Actions → Unlock Repository → Always) ---
 def unlock_flag_path(kind: str, job: dict) -> Path:
     return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".unlock")
@@ -35113,6 +36009,8 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
         return 0, 0, 1
+    if err:
+        log(f"⚠️ {err}")
     snap = snaps[0]
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
     files: list[dict] = []
@@ -36405,7 +37303,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     link_notes = []
     for j in state.get("restic_jobs", []) + state.get("backup_jobs", []):
         srcs = j.get("sources") or ([j["source"]] if j.get("source") else [])
-        new, excl, ln = resolve_link_sources(srcs, j.get("excludes", ""))
+        new, excl, ln = resolve_link_sources(srcs, j.get("excludes", ""), j.get("engine") or "restic")
         if ln:
             j["sources"], j["source"], j["excludes"] = new, new[0], excl
             link_notes += [f"🔗 {j.get('name')}: {x}" for x in ln]
@@ -36934,7 +37832,7 @@ def _tool_trouble(e: Exception) -> str:
 
 def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
     """Restore points of a repository, newest first, as dicts with id/short_id/time/hostname/paths/tags/size.
-    Couldn't list them (a missing program and a time limit included): (None, why)."""
+    Couldn't list them (a missing program and a time limit included): (None, why). A list with snapshots missing: (the rest, that)."""
     try:
         return _snap_list_read(ctx)
     except (OSError, subprocess.SubprocessError, ValueError) as e:
@@ -36944,7 +37842,8 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
 def _snap_list_read(ctx: dict) -> tuple[list[dict] | None, str]:
     kind = ctx.get("kind", "restic")
     if kind == "restic":
-        rc, out = _run_quiet(restic_ctx_cmd(ctx, "snapshots", "--json", *ctx.get("filter", [])), timeout=600)
+        said: list[str] = []
+        rc, out = _run_quiet(restic_ctx_cmd(ctx, "snapshots", "--json", *ctx.get("filter", [])), timeout=600, warned=said)
         try:
             snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
         except ValueError:
@@ -36953,7 +37852,10 @@ def _snap_list_read(ctx: dict) -> tuple[list[dict] | None, str]:
             return None, out
         for sn in snaps:
             sn["size"] = (sn.get("summary") or {}).get("total_bytes_processed")
-        return sorted(snaps, key=lambda x: x.get("time", ""), reverse=True), ""
+        # (an unreadable one is left out of the list by restic, which then ends well: yours may not be the newest)
+        left = restic_not_read("\n".join(said))
+        return (sorted(snaps, key=lambda x: x.get("time", ""), reverse=True),
+                f"This list isn't complete: restic couldn't read every snapshot ({left})" if left else "")
     if kind == "borg":
         # this job's archives only (<prefix>-<date> — so job "home" never lists "home-docs"): a repository can be
         # shared by several jobs. A repository you imported keeps showing everything (its older archives were named
@@ -37463,19 +38365,24 @@ def _rule_for(path: str, name: str) -> dict | None:
 
 def tar_archive_base(names: list[str], sources: list[str], default: str = "/") -> str:
     """The folder a tar archive's paths are relative to. Stored by full path (several folders: home/alex/Photos/…)
-    → "/"; one folder stored as <name>/… → the folder that holds it."""
+    → "/"; one folder stored as <name>/… → the folder that holds it. default: the job's own layout today."""
     # (a leading "./" or "/" goes — never the dot of a hidden folder: .config/x is in ".config", not "config")
-    tops = {t for t in (re.sub(r"^(?:\./|/)+", "", n).split("/")[0] for n in names) if t not in ("", ".")}
+    inside = {re.sub(r"^(?:\./|/)+", "", n).rstrip("/") for n in names} - {"", "."}
+    tops = {n.split("/")[0] for n in inside}
     if not tops:
         return default
-    full = {s.strip("/").split("/")[0] for s in sources if s.strip("/")}
-    if any("/" in s.strip("/") for s in sources) and tops <= full:
+    roots = [s.strip("/") for s in sources if s.strip("/")]
+    by_path = any("/" in r for r in roots) and tops <= {r.split("/")[0] for r in roots}
+    # one folder: its name is the only top-level entry
+    above = {os.path.dirname(s.rstrip("/")) or "/" for s in sources if tops == {os.path.basename(s.rstrip("/"))}}
+    if by_path and not above:
         return "/"
-    for s in sources:   # one folder: its name is the only top-level entry
-        s = s.rstrip("/")
-        if tops == {os.path.basename(s)}:
-            return os.path.dirname(s) or "/"
-    return default
+    if by_path and not tops & inside:
+        # both could be meant: /home/alex/home holds home/…, and so does a full path. One folder's archive always has the
+        # folder itself in it ("home"), one made by full paths never has the folders above the ones it was given
+        return "/" if any(n == r or n.startswith(r + "/") for n in inside for r in roots) else default
+    # (two folders of that name in the job: which one it was can't be told, and the wrong one would be written over)
+    return above.pop() if len(above) == 1 else default
 
 
 def exclude_pattern(kind: str, path: str, source: str, name_wide: str = "", tar_base: str = "/") -> str:
@@ -37485,15 +38392,16 @@ def exclude_pattern(kind: str, path: str, source: str, name_wide: str = "", tar_
     if kind == "kopia":
         # (the full path: the script turns it into a rule for the ONE folder that holds it — a "/build" rule went to
         # every folder of the job, and left out ~/Documents/build too)
-        return path if os.path.relpath(path, source) != "." else "/"
+        return path_as_exclude(kind, path, source) if os.path.relpath(path, source) != "." else "/"
     if kind == "tar":
-        return os.path.relpath(path, tar_base)
-    return path
+        return path_as_exclude(kind, os.path.relpath(path, tar_base))
+    return path_as_exclude(kind, path)
 
 
 def exclude_advice(kind: str, job: dict, state: dict, budget: float = 60.0, cancel=None) -> dict:
     """Scan a job's folders for things worth excluding. {'items': [...], 'overlaps': [...], 'partial': bool}."""
-    sources = [os.path.realpath(os.path.expanduser(s)) for s in
+    # (as the job has them: with /home a link to /var/home, the real paths matched nothing in the backup)
+    sources = [os.path.normpath(os.path.expanduser(s)) for s in
                (job.get("paths") or [] if kind == "backrest" else job_sources(job))]
     tar_base = os.path.dirname(sources[0]) if len(sources) == 1 else "/"
     current = excl_list(job.get("excludes") or [])
@@ -37508,15 +38416,17 @@ def exclude_advice(kind: str, job: dict, state: dict, budget: float = 60.0, canc
         for r in restic_repos(j2):
             rp = os.path.realpath(os.path.expanduser(r["repo"])) if r["repo"].startswith(("/", "~")) else ""
             for src in sources:
-                if rp and (rp == src or rp.startswith(src.rstrip("/") + "/")) and rp != src:
-                    items[rp] = {"path": rp, "size": 0, "done": True, "safe": True, "source": src,
+                real = os.path.realpath(src)
+                if rp and rp != real and rp.startswith(real.rstrip("/") + "/"):
+                    here = os.path.join(src, os.path.relpath(rp, real))
+                    items[here] = {"path": here, "size": 0, "done": True, "safe": True, "source": src,
                                  "why": f"holds the backups of {k2} job '{j2['name']}' — a backup of backups "
                                         "only wastes space", "name": ""}
     for src in sources:
         if not os.path.isdir(src):
             continue
         try:
-            dev = os.lstat(src).st_dev
+            dev = os.stat(src).st_dev      # (a link to another disk: where it leads)
         except OSError:
             continue
         for root, dirs, files in os.walk(src, onerror=lambda e: None):
@@ -38147,8 +39057,10 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
             # (Kopia stops at the first file that's there already: the missing ones after it never came back. It goes on with
             # --ignore-errors — and then always ends "fine", so its own words decide: anything but "already exists" is a failure)
             return ["bash", "-c", 'mkdir -p -- "$1" || exit 1; shift; O=$(mktemp) || exit 1; "$@" 2>&1 | tee "$O"; R=${PIPESTATUS[0]}; '
-                    'if grep -iE "error|fail|denied" "$O" | grep -v "^Restored " | grep -viq "already exist"; then R=1; fi; rm -f "$O"; exit $R', "bash",
-                    os.path.dirname(dest) or "/", "kopia", "snapshot", "restore", "--no-overwrite-files", "--ignore-errors",
+                    'if tr "\\r" "\\n" < "$O" | grep -iE "error|fail|denied" | grep -vE "^(Restored|Processed) " | '
+                    'grep -viqE "already exist|not overwrite existing"; then R=1; fi; rm -f "$O"; exit $R', "bash",
+                    os.path.dirname(dest) or "/", "kopia", "snapshot", "restore", "--no-overwrite-files",
+                    "--no-overwrite-symlinks", "--ignore-errors",
                     snap["root"] + rel, dest], env
         flags: list[str] = []
         # (Kopia makes no folders for a single file: without them it failed, and every restore drill with it)
@@ -38465,7 +39377,8 @@ class SnapshotBrowserModal(ModalScreen[None]):
         if not self.snaps:
             self.status("This repository has no snapshots yet.")
             return
-        self.status(f"{len(self.snaps)} snapshot(s). Open one to see its files.")
+        self.status(f"⚠️ {len(self.snaps)} snapshot(s). {escape_markup(err)}" if err else
+                    f"{len(self.snaps)} snapshot(s). Open one to see its files.")
         self.open_snapshot(self.snaps[0])
 
     def open_snapshot(self, sn: dict) -> None:
@@ -39551,6 +40464,110 @@ SYNC_TOOLS = [("rclone — cloud remotes, two-way sync", "rclone"),
               ("rsync — local disks & SSH hosts (user@host:/path)", "rsync")]
 
 
+
+
+RESTORE_NOTES_DIR = CONFIG_DIR / "restoring" / "app"       # (never in a config backup)
+RESTORE_SLUG = "no-log-for-restores"
+
+
+def restore_note_id(cmd: list[str]) -> str:
+    """The same restore, started again, has the same note."""
+    return hashlib.sha256("\0".join(cmd).encode(errors="surrogateescape")).hexdigest()[:16]
+
+
+def restore_note(cmd: list[str], places: list[str], replaces: bool) -> None:
+    """Before a restore starts: where it writes. The note goes when it ended well — until then files there may be half
+    written, and "only restore missing files" goes by their names alone (restic, Kopia and tar all do)."""
+    f = RESTORE_NOTES_DIR / f"{restore_note_id(cmd)}.json"
+    try:
+        mounts = sorted({mountpoint_of(p) for p in places})
+    except OSError:      # (a folder only root may look into)
+        mounts = []
+    try:
+        RESTORE_NOTES_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"places": places, "replaces": replaces, "when": time.time(), "again": f.exists(),
+                                   "mounts": mounts}))
+        os.replace(tmp, f)
+    except OSError:
+        debug_swallowed("restore note")
+
+
+def restore_note_done(cmd: list[str], ok: bool, started: bool = True) -> None:
+    """The restore ended. Well: its note goes. It never started (the repository was busy): as it was before."""
+    f = RESTORE_NOTES_DIR / f"{restore_note_id(cmd)}.json"
+    try:
+        n = json.loads(f.read_text())
+        if ok or (not started and not n.get("again")):
+            f.unlink(missing_ok=True)
+        if ok and n.get("replaces"):
+            restore_replaced(n["places"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def restore_places(where: str, target: str, paths: list[str]) -> list[str]:
+    """The folders or files a restore writes: paths as they were backed up, in a separate folder or where they were."""
+    return [os.path.normpath(os.path.join(target, p.lstrip("/")) if where == "folder" else p) for p in paths or ["/"]]
+
+
+def restore_overlap(a: list[str], b: list[str]) -> bool:
+    return any(x == y or x.startswith(y.rstrip("/") + "/") or y.startswith(x.rstrip("/") + "/") for x in a for y in b)
+
+
+def restore_unfinished(places: list[str]) -> float:
+    """When a restore into one of these places was started that never ended well — 0: there's none."""
+    last, done = 0.0, {}
+    if not RESTORE_NOTES_DIR.is_dir():
+        return last
+    for d in TASKS_DIR.glob("*/rc"):      # (one that went on by itself after backupmanager was closed, and ended well)
+        m = task_meta(d.parent)
+        try:
+            if str(m.get("slug", "")).startswith(RESTORE_SLUG + "-") and d.read_text().strip() == "0":
+                done[str(m["slug"])[len(RESTORE_SLUG) + 1:]] = d.stat().st_mtime
+        except OSError:
+            continue
+    replaced: list[str] = []
+    for f in list(RESTORE_NOTES_DIR.glob("*.json")):
+        try:
+            n = json.loads(f.read_text())
+            when, its = float(n["when"]), [str(p) for p in n["places"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if done.get(f.stem, 0.0) >= when:
+            f.unlink(missing_ok=True)
+            replaced += its if n.get("replaces") else []
+        elif not any(os.path.lexists(p) for p in its) and all(os.path.ismount(m) for m in n.get("mounts") or ["/"]):
+            # (what it wrote is gone - not only its drive, unplugged: that's often what cut it off - or it has only just started)
+            if time.time() - when > 600 and f.stem not in restores_running():
+                f.unlink(missing_ok=True)
+        elif restore_overlap(its, places):
+            last = max(last, when)
+    if replaced:
+        restore_replaced(replaced)
+        return restore_unfinished(places)
+    return last
+
+
+def restores_running() -> set[str]:
+    return {str(m.get("slug", ""))[len(RESTORE_SLUG) + 1:] for _d, m in tasks_running()}
+
+
+def restore_looked(places: list[str]) -> None:
+    """You looked: no file there is half. Not asked again — but for a restore that's still running."""
+    restore_replaced(places, restores_running())
+
+
+def restore_replaced(places: list[str], but: set[str] | None = None) -> None:
+    """A restore that replaces what's there ended well: what earlier ones left half in these places is whole."""
+    for f in RESTORE_NOTES_DIR.glob("*.json") if RESTORE_NOTES_DIR.is_dir() else []:
+        if f.stem in (but or ()):
+            continue
+        try:
+            if all(any(p == x or p.startswith(x.rstrip("/") + "/") for x in places) for p in json.loads(f.read_text())["places"]):
+                f.unlink(missing_ok=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
 
 
 def restore_needs_agree(v: dict) -> bool:
@@ -41402,7 +42419,7 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         logs = f"journalctl --user -u {base}.service"
     if kind in ("restic", "borg", "kopia", "tar", "backrest", "sync"):
         hook = pre_hook_path(kind, job)
-        f(hook, "pre-backup steps (database dumps, pausing containers, commands)", root=kind == "backrest", main=False)
+        f(hook, "pre-backup steps (database dumps, pausing containers, commands)", root=_root_hook(kind, job), main=False)
         for b, what in ((check_unit_base(kind, job), "repository check"), (drill_unit_base(kind, job), "restore drill")):
             for d, root in ((SYSTEMD_USER_DIR, False), (sysd, True)):
                 for ext in ("service", "timer"):
@@ -43925,6 +44942,9 @@ def doctor_checks(state: dict) -> list[dict]:
                 unchecked.append((kind, job))
                 continue
             if "pre-backup" in x["what"] and not x["exists"]:
+                if job.get("pre_steps"):     # (a run says nothing: it just goes without them)
+                    add("❌", kind, job, f"its {len(job['pre_steps'])} step(s) before each run (a database dump, pausing an app…) don't run: "
+                        f"{x['path']} is missing", "Write the job's files again", "regen")
                 continue
             if not x["exists"] and x["secret"] and str(x["path"]).endswith((".pass", "password")):
                 add("❌", kind, job, f"its password file {x['path']} is missing: the job can't open its repository",
@@ -44019,6 +45039,11 @@ def doctor_checks(state: dict) -> list[dict]:
                 "while the last one is still going", "Move it to a systemd timer (catches up after a power cut; "
                 "same schedule" + ("; as you, it then runs only while you're logged in unless lingering is on)"
                                    if job.get("trigger") == "cron-user" else ")"), "totimer")
+    for kind, job in all_jobs(state):      # (kept in the settings, but not where the job reads them: a job split off or converted by an older version)
+        lim = job.get("limits") or {}
+        if kind in ("restic", "borg", "kopia", "tar") and any(lim.get(k) for k in ("up_kib", "down_kib", "window", "battery", "metered", "auto_unlock")) \
+                and not limits_path(kind, job).exists():
+            add("⚠️", kind, job, f"its limits don't apply: {limits_path(kind, job)} is missing", "Write the job's files again", "regen")
     for c in merge_candidates(state):
         add("🔀", c["kind"], c["a"], f"backs up the same folders as '{c['b']['name']}' (to a different place)"
             + (f" — the same database is dumped {c['double_dumps'] + 1}× per round" if c["double_dumps"] else ""),
@@ -44039,7 +45064,7 @@ def doctor_checks(state: dict) -> list[dict]:
                     f"the NEW password is only in {f}", "If that job's backups say \"wrong password\", put this password in its password "
                     "file (⚙️ Edit). If they work, delete this file", "")
     for j in state.get("backrest_jobs", []):
-        if j.get("converting") and not j.get("converted_to"):
+        if j.get("converting") and j.get("timer_enabled") is False:
             add("❌", "backrest", j, "its conversion to a normal job was cut off half-way: the plan is switched off, so nothing backs "
                 "these folders up", "Backrest page › Enter on it › ⏯ switch its timer back on, then convert it again", "")
     try:
@@ -44697,6 +45722,8 @@ def uninstall_plan(state: dict) -> dict:
     if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
         root_files.add(str(ROOT_RCLONE_CONFIG))
     root_files.update(str(p) for p in Path(ROOT_SYNC_STATE_DIR).glob(f"rclone-{os.getuid()}-*"))   # (its key files)
+    if Path(ROOT_RCLONE_AGREED).exists():   # (which of its settings you allowed for root)
+        root_files.add(str(ROOT_RCLONE_AGREED))
     if Path(ROOT_RCLONE_PASS).exists() or Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of its password
         root_files.add(str(ROOT_RCLONE_PASS))
     if outbox_dir().exists():
@@ -45836,7 +46863,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "05f7aad951fb10b6fa85902e74d7f2787e93ba7e69fed3ac6a9da4576bd0fdd1",
+               "sha256": "8136fde48fe916d07f4abd58dce394b54dc0a1c516510542a06c33dca8606b1c",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -48427,6 +49454,7 @@ class BackupManagerApp(App):
         removed_mounts = 0
         removed_syncs = 0
         removed_restic = 0
+        unchanged: list[str] = []   # syncs with other destinations too, whose script couldn't be changed
         root_kept: list[str] = []   # syncs root still runs (its schedule couldn't be taken down): kept, said
 
         if cascade:
@@ -48471,8 +49499,13 @@ class BackupManagerApp(App):
                 elif len(remaining_dests) < len(dest_parts):   # (only some destinations used it: the rest stay)
                     old = dict(s)
                     set_sync_dests(s, remaining_dests)
-                    apply_sync_job(self.state, s, old)
-                    removed_syncs += 1
+                    if s.get("trigger") == "cron-root":
+                        self._prime_sudo()
+                    if apply_sync_job(self.state, s, old)[0]:
+                        removed_syncs += 1
+                    else:      # (its script still names it: listed that way, and said)
+                        sync_put_back(self.state, s, old)
+                        unchanged.append(s.get("label") or s["id"])
 
             # (a job's destinations one by one: only those on this remote go — a job whose FIRST destination is on it
             # but that has others is kept as it is and named, to be edited: its other destinations stay protected)
@@ -48510,6 +49543,8 @@ class BackupManagerApp(App):
 
         kept = (f" ⚠️ Still run by root (its schedule couldn't be taken down — remove again): {', '.join(root_kept)}."
                 if root_kept else "")
+        if unchanged:
+            kept += f" ⚠️ Still set to copy to {prefix} too, which fails now: {', '.join(unchanged)} — open and take it out."
         if to_edit:
             kept += (f" ⚠️ Kept, to edit: {', '.join(to_edit)} — their first destination was on {prefix}; "
                      "their other destinations stay as they are.")
@@ -48959,12 +49994,17 @@ class BackupManagerApp(App):
             self.set_status(f"⏳ Saving sync job {job['id']}…")
             self._sync_save_worker(job, old, create_marker, note)
 
-        if cmds:
-            self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], commit,
-                                    lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its "
-                                                         "pre-sync steps, or let it run as you instead of as root."))
-            return
-        commit()
+        def commands() -> None:
+            if cmds:
+                self._root_commands_ask([("sync", {**probe, "label": probe.get("label") or "This sync"}, cmds)], commit,
+                                        lambda: self._result("🔐 Root's commands", True, "Nothing was saved. Open the sync again and take the command out of its "
+                                                             "pre-sync steps, or let it run as you instead of as root."))
+            else:
+                commit()
+        # (an rclone setting root hasn't been allowed yet comes first)
+        self._root_rclone_first([("sync", probe)], commands, lambda: self._result(
+            "🔐 Root's rclone settings", True, "Nothing was saved. Take that setting out of the remote (rclone config), or let the sync run as you "
+            "instead of as root."))
 
     @work(thread=True, group="sync-save")
     def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:
@@ -49025,9 +50065,8 @@ class BackupManagerApp(App):
             job.pop("paused")
         ok, msg = apply_sync_job(self.state, job, old)
         if not ok:
-            job.clear()
-            job.update(old)
-            apply_sync_job(self.state, job)
+            left = sync_put_back(self.state, job, old)
+            msg += f"\n\n{left}" if left else ""
         save_state(self.state)
         if ok:
             log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
@@ -49754,24 +50793,29 @@ class BackupManagerApp(App):
                                # (0 for the script is "no cap": none at all is said as such)
                                ["--allow-deletes", "none" if allow_deletes == 0 else str(max(0, int(allow_deletes))), allow_dest, str(allow_changed)]
                                if allow_deletes or allow_changed else [])
-        if job.get("trigger") == "cron-root":
-            cmd = ["sudo", "-n"] + cmd
+        root, unit = job.get("trigger") == "cron-root", ""
+        if root:
+            unit, cmd = root_sync_now_cmd(job, cmd)
         arrow = "<->" if job.get("mode") == "bisync" else "->"
         label = "Bisync --resync" if force_resync else f"Sync ({job.get('mode', 'oneway')})"
         where = f"{job['source']} {arrow} {job['dest']}"
         self.set_status(f"{label} running: {where} ...")
         try:
             # (its own process group: ⏹ Stop reaches everything it started — each destination runs in the
-            # background inside the script — the way systemd stops a timer's run)
+            # background inside the script — the way systemd stops a timer's run. Root's is a unit instead, and sudo
+            # stays in this terminal's session: in a new one it doesn't find your password and refuses. A group of its
+            # own there too: Ctrl+C at a password question ended the waiting sudo, and the run went on unseen)
+            apart = {"start_new_session": True} if not root else \
+                {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
             proc = await asyncio.create_subprocess_exec(      # (no keyboard: never a prompt on the app's screen)
                 *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                start_new_session=True)
+                **apart)
             # (shown under ⚡ Running now and in 📈 progress like a backup — the owner, 2026-12-14)
             ms = self.__dict__.setdefault("_manual_syncs", {})
             sid = str(job["id"])
             self._stopped_units = getattr(self, "_stopped_units", set()) - {f"manual:{sid}"}
             if sid not in ms or ms[sid]["proc"].returncode is not None:   # (▶ twice: the first run stays listed)
-                ms[sid] = {"proc": proc, "start": time.time(), "job": job, "root": job.get("trigger") == "cron-root"}
+                ms[sid] = {"proc": proc, "start": time.time(), "job": job, "root": root, "unit": unit}
             try:
                 _, stderr = await proc.communicate()
             finally:
@@ -49779,6 +50823,8 @@ class BackupManagerApp(App):
                     ms.pop(sid, None)
             self.refresh_active_jobs_table()
             err = stderr.decode("utf-8", errors="replace").strip()
+            if root and proc.returncode == 203 and not err:      # (systemd's own code: it couldn't start the script)
+                err = f"root's script for it ({script.name}) isn't there or can't be started — open the sync and press Save"
             if proc.returncode == 0:
                 self.set_status(f"✅ {label} finished: {where} — {sync_last_run(job).split('· ', 1)[-1]}")
                 self._refresh_last_run_column()
@@ -50023,7 +51069,10 @@ class BackupManagerApp(App):
             strip_progress_lines(log_path)
         elapsed = fmt_duration(int(time.time() - start))
         final_ok = (rc == 0 or (restic and rc == 3)) and not run["cancelled"]
-        final_msg = (f"⏹ Cancelled after {elapsed}. Nothing half-finished is kept — the next run carries on."
+        final_msg = (f"⏹ Cancelled after {elapsed}. " + ("The files it was writing may be there only half: restore them again, with "
+                                                         "\"Replace them\"." if slug.startswith(RESTORE_SLUG + "-") and (
+                                                             RESTORE_NOTES_DIR / f"{slug[len(RESTORE_SLUG) + 1:]}.json").exists() else
+                                                         "Nothing half-finished is kept — the next run carries on.")
                      if run["cancelled"] else
                      f"✅ Finished in {elapsed}." if rc == 0 else
                      (f"⚠️ Finished in {elapsed}, but some files couldn't be read (see the log)." if restic and rc == 3
@@ -51561,15 +52610,26 @@ class BackupManagerApp(App):
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
             off = []
+            here = {x.get("id"): x for x in before.get("syncs") or [] if isinstance(x, dict)}
+            # (root runs it here, you did in that backup: root's timer has to go, or both run it)
+            sudo = not any((here.get(j.get("id")) or {}).get("trigger") == "cron-root" for j in jobs) or self._prime_sudo()
             for j in jobs:
                 # ("Turn back on…" unticked: what didn't run here before doesn't start either — paused, ready to be resumed)
                 if not reenable and j.get("trigger") in ("realtime", "cron-user") and not j.get("paused") and \
                         not any(x.get("id") == j.get("id") and not x.get("paused") for x in before.get("syncs") or []):
                     j["paused"] = True
                     off.append(sync_name(j))
-                if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab"):
+                was = here.get(j.get("id")) or {}
+                if sync_on_cron(j) and j.get("trigger") == "cron-user" and not shutil.which("crontab") and was.get("trigger") != "cron-root":
                     continue
-                ok, msg = apply_sync_job(self.state, j, dict(j))
+                if was.get("trigger") != "cron-root":
+                    ok, msg = apply_sync_job(self.state, j, dict(j))
+                else:
+                    ok, msg = apply_sync_job(self.state, j, copy.deepcopy(was)) if sudo else (False, "sudo wasn't given")
+                    if not ok and (not sudo or j["id"] not in SYNC_TORN_DOWN):     # (root's is still in place: shown as that)
+                        j.clear()
+                        j.update(copy.deepcopy(was))
+                        msg = f"stays as it was here (root runs it), because root's schedule couldn't be taken away: {msg}"
                 if not ok:
                     rep["enable_failed"].append(f"sync job {j['id']}: {msg}")
                 elif j.get("trigger") in ("realtime", "cron-user") and not j.get("paused"):
@@ -52025,9 +53085,8 @@ class BackupManagerApp(App):
         bj["paths"].append(snap)
         ok, msg = install_br_job(bj, None)
         if not ok:
-            bj.clear()
-            bj.update(prev)
-            install_br_job(bj, None)
+            left = br_put_back(bj, prev)
+            msg += f"\n\n{left}" if left else ""
         else:
             cfg.setdefault("protected_by", []).append(f"Backrest plan {name}")
         save_state(self.state)
@@ -53313,7 +54372,7 @@ class BackupManagerApp(App):
             old = v["old"]
 
             def fits(x: dict) -> bool:
-                if x["type"] not in ("disk", "part") or x["mounts"] or x.get("fstype") == "zfs_member":
+                if x["type"] not in ("disk", "part") or x["mounts"] or x.get("extended") or x.get("fstype") == "zfs_member":
                     return False
                 busy = zpool_member_disks(status_all, getattr(self, "disk_rows", []) or [])
                 top = x
@@ -54744,6 +55803,8 @@ class BackupManagerApp(App):
         if u.get("manual"):      # (a sync ▶ started here: its whole process group, as systemd stops a timer's run)
             m = getattr(self, "_manual_syncs", {}).get(u["sync_id"])
             if m and m["proc"].returncode is None:
+                if m.get("root") and not self._prime_sudo():     # (asked for like a timer's run: a long sync outlives sudo's 15 minutes)
+                    return
                 self._stopped_units = getattr(self, "_stopped_units", set()) | {f"manual:{u['sync_id']}"}
                 self.set_status(f"⏹ Stopping {u['label']}…")
                 self._stop_manual_sync(m)
@@ -54763,10 +55824,10 @@ class BackupManagerApp(App):
     @work(group="stop-sync")
     async def _stop_manual_sync(self, m: dict) -> None:
         """SIGINT to the run's process group (rclone finishes the file it's on and stops, the script writes its
-        status), SIGTERM after 20 s if anything is still there. A root run: through sudo (its processes are root's).
+        status), SIGTERM after 20 s if anything is still there. A root run is a unit: systemctl signals all of it.
         Also when the script itself has ended: a step it ran in the background ignores SIGINT (bash does that to "&"
         jobs) and would go on to the real sync — whatever is left in its group gets SIGTERM at once."""
-        pgid = m["proc"].pid          # (its own session: the group id is the script's — or sudo's — pid)
+        pgid = m["proc"].pid          # (its own session: the group id is the script's pid)
 
         async def send(sig) -> bool:
             if m.get("root"):
@@ -54774,8 +55835,12 @@ class BackupManagerApp(App):
                     self.set_status("❌ A sync run as root can only be stopped with your sudo password — open the "
                                     "Syncs page's ⚡ Active Running Sync Jobs, or stop it in a terminal.")
                     return False
-                await asyncio.to_thread(_run_quiet, ["sudo", "-n", "kill", f"-{sig.name[3:]}", "--", f"-{pgid}"],
-                                        timeout=15)
+                for _ in range(10):      # (pressed right after ▶: the unit may not be there yet)
+                    rc, _out = await asyncio.to_thread(
+                        _run_quiet, ["sudo", "-n", "systemctl", "kill", f"--signal={sig.name}", m["unit"]], timeout=15)
+                    if rc == 0 or m["proc"].returncode is not None:
+                        break
+                    await asyncio.sleep(0.5)
             else:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(pgid, sig)
@@ -55050,7 +56115,9 @@ class BackupManagerApp(App):
 
         def commands(v: dict) -> tuple[list[list[str]], list[str]]:
             """(the restic commands, what can't be put back and why). Looks into the backup: never on the screen's thread."""
-            ow = ["--overwrite", v["overwrite"]] if newer and v.get("overwrite") else []
+            # (after a restore that didn't finish, size and date prove nothing: "always" compares what's in the files, and writes what differs)
+            how = "always" if v.get("overwrite") == "if-changed" and restore_unfinished(places(v)) else v.get("overwrite")
+            ow = ["--overwrite", how] if newer and how else []
             if v["where"] == "folder":
                 t = os.path.expanduser(v["target"].strip())
                 if ctx["sudo"] and v.get("mine"):
@@ -55086,8 +56153,13 @@ class BackupManagerApp(App):
                                            *[a for x in u["cut"] for a in ("--exclude", restic_literal(x))], *ow))
             return [c for i, c in enumerate(cmds) if c not in cmds[:i]], left     # (the same restore once, never twice)
 
+        def places(v: dict) -> list[str]:
+            if v["where"] == "folder":
+                return restore_places("folder", os.path.expanduser(v["target"].strip()), guard_paths)
+            return [os.path.normpath(u["to"] + "/" + u["inc"].lstrip("/")) for p in guard_paths for u in units(p)] or ["/"]
+
         def go(v: dict | None) -> None:
-            if not v:
+            if not v or self._restore_cut_off(v, places(v), "always", go):
                 return
             # (sudo first: what's read from the backup to build the command needs it too)
             if ctx["sudo"] and not self._prime_sudo():
@@ -55111,6 +56183,8 @@ class BackupManagerApp(App):
                     return
                 self.call_from_thread(start, cmds, left)
 
+            replaces = v.get("overwrite") not in ("never", "if-newer")
+
             def start(cmds: list[list[str]], left: list[str]) -> None:
                 if not cmds:
                     self._result("♻️ Restore", False, "Nothing to restore." + ("\n\n" + "\n".join(left) if left else ""))
@@ -55121,6 +56195,7 @@ class BackupManagerApp(App):
                     full = ["sudo", "-n", "sh", "-c", " && ".join(shlex.join(c[2:]) for c in cmds)]
                 else:
                     full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
+                restore_note(full, places(v), replaces)
                 self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full, left)
 
             self.set_status("⏳ Getting the restore ready…")
@@ -55130,10 +56205,30 @@ class BackupManagerApp(App):
         self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate,
                                    agree=restore_needs_agree), go)
 
+    def _restore_cut_off(self, v: dict, places: list[str], replace: str, go) -> bool:
+        """"Never replace" goes by names: a file an earlier restore left half written would stay like that, and it ends
+        "done". True: it's asked here what to do, and go() follows."""
+        if v.get("overwrite") not in ("never", "if-newer") or v.get("cut_off_asked"):
+            return False
+        when = restore_unfinished(places)
+        if not when:
+            return False
+        then = {**v, "cut_off_asked": True}
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(when))
+        self._menu_fns(f"⚠️ A restore into this place, started {at}, didn't finish (or it's still running).\n\nFiles it was "
+                       "writing may be there only half, and your choice leaves every file that's there as it is.", [
+                           ("♻️ Replace the files that differ from the backup (recommended; also ones you changed since)",
+                            lambda: go({**then, "overwrite": replace})),
+                           ("📄 Leave every file that's there as it is — I looked, none is half",
+                            lambda: (restore_looked(places), go(then))),
+                           ("✖ Don't restore now", lambda: self.set_status("Nothing was restored."))])
+        return True
+
     @work(group="snap-restore")
     async def _snapshot_restore_run(self, title: str, cmd: list[str], left: list[str] | None = None) -> None:
-        rc, _out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
-                                                        "no-log-for-restores", True)
+        rc, out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
+                                                       f"{RESTORE_SLUG}-{restore_note_id(cmd)}", True)
+        restore_note_done(cmd, rc == 0, out != "busy")
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
         if left:
             self._result("♻️ Restore", rc == 0, ("Done, but for:" if rc == 0 else f"The restore failed (exit {rc}). Also not put "
@@ -55181,12 +56276,16 @@ class BackupManagerApp(App):
             if not v:
                 return
             t = os.path.expanduser(v["target"].strip())
+            places = restore_places(v["where"], t, guard_paths or list(ctx.get("sources") or []))
+            if self._restore_cut_off(v, places, "replace", go):
+                return
             try:
                 cmd, env = snap_restore_cmd(ctx, snap, path, t, v["where"] == "original", v.get("overwrite", ""))
             except Exception as e:
                 self.set_status(f"❌ {e}")
                 return
             dest = t if v["where"] == "folder" else "the original location"
+            restore_note(cmd, places, v.get("overwrite") != "never")
             self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
 
         # (a typed "I agree" only where something of yours can be overwritten — a new, separate folder touches nothing)
@@ -55195,7 +56294,9 @@ class BackupManagerApp(App):
 
     @work(group="snap-restore")
     async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:
-        rc, _o = await self._run_backup_with_progress(title, cmd, env, RESTIC_LOGS_DIR, "no-log-for-restores", False)
+        rc, out = await self._run_backup_with_progress(title, cmd, env, RESTIC_LOGS_DIR,
+                                                       f"{RESTORE_SLUG}-{restore_note_id(cmd)}", False)
+        restore_note_done(cmd, rc == 0, out != "busy")
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
 
     def _engine_ctx(self, engine: str, job: dict, idx: int = 1) -> dict:
@@ -55607,14 +56708,41 @@ class BackupManagerApp(App):
                       "\n\nAre they yours, and do you know what they do? If you didn't add them, cancel: something else may have put them "
                       "in your settings.", "Let Root Run It", yes, variant="error", **({"on_cancel": otherwise} if otherwise else {}))
 
-    def _root_commands_first(self, root_ok: bool, go) -> None:
-        """Before every job's files are written again: commands root doesn't run yet (a restored or copied setup) are shown once, all together.
-        Declined: the rest is written, and those steps are named."""
-        found = root_commands_all_new(self.state) if root_ok else []
-        if found:
-            self._root_commands_ask(found, go, go)
-        else:
+    def _root_rclone_first(self, jobs: list[tuple[str, dict]], go, otherwise=None) -> None:
+        """Before root gets a copy of an rclone config for these root jobs (kind, job): settings in it that aren't on the known list are shown exactly
+        as they are and allowed one by one value ("Allow this one too"). Nothing new: straight on. Declined: otherwise(), or nothing."""
+        found = root_rclone_new(jobs)
+        if not found:
             go()
+            return
+        one = len(found) == 1
+        text = "\n\n".join(f"{shown_exactly(where)}:\n    " + shown_exactly(f"[{r}] " if r else "") + shown_exactly(f"{k} = {v}")
+                           for where, r, k, v in found)
+
+        def yes() -> None:
+            ROOT_RCLONE_OK.update(rclone_setting_id(r, k, v) for _w, r, k, v in found)
+            # (never the values: one can be a password)
+            log_activity("Root", f"Allowed {len(found)} rclone setting(s) for root", ", ".join(f"[{r}] {k}" if r else k for _w, r, k, _v in found)[:500])
+            go()
+        self._confirm("🔐 Allow " + ("this rclone setting" if one else "these rclone settings") + " for root too?",
+                      "Root uses a copy of your rclone settings, and only with settings known to be safe for it. " +
+                      ("This one isn't" if one else "These aren't") + " on that list:\n\n" + text +
+                      "\n\nIt may well be fine: an option of a newer rclone, say. Did you put it there, and do you know what it does? If not, "
+                      "cancel: something else may have. Your yes is for exactly this value; a changed one is asked about again.",
+                      "Allow This One Too" if one else "Allow These Too", yes, variant="error", on_cancel=otherwise,
+                      footer="What root runs now goes on as before until you decide. Your own rclone settings aren't changed.")
+
+    def _root_commands_first(self, root_ok: bool, go) -> None:
+        """Before every job's files are written again: rclone settings root may not use yet and commands root doesn't run yet (a restored or copied
+        setup, a newer rclone) are shown once, all together. Declined: the rest is written, and those jobs or steps are named."""
+        def commands() -> None:
+            found = root_commands_all_new(self.state) if root_ok else []
+            if found:
+                self._root_commands_ask(found, go, go)
+            else:
+                go()
+        self._root_rclone_first([("sync", j) for j in self.state.get("syncs") or []] +
+                                [("backrest", j) for j in self.state.get("backrest_jobs") or []] if root_ok else [], commands, commands)
 
     def _presteps_dialog(self, kind: str, job: dict, draft_cb=None) -> None:
         """A small menu: test, detect databases, add / remove steps, what happens when a step fails.
@@ -55720,10 +56848,20 @@ class BackupManagerApp(App):
             elif a == "test":
                 if kind == "backrest" and not self._prime_sudo():
                     return
+                if draft_cb and kind == "backrest":      # (root runs them: the same questions as when they're saved)
+                    bad = root_steps_problem(steps)
+                    if bad:
+                        self._result("🗄️ Testing pre-backup steps", False, f"Not tested: {bad}.")
+                        return
+                    new = root_commands_new(kind, job)
+                    if new:
+                        self._root_commands_ask([(kind, job, new)], lambda: go("test"),
+                                                lambda: self._presteps_dialog(kind, job, draft_cb))
+                        return
                 if draft_cb:   # not saved yet: test a temporary copy
                     cli = ("docker" if shutil.which("docker") else "podman") if kind == "backrest" else \
                         (container_cli_plain() or "docker")
-                    text = pre_hook_script(steps, cli)
+                    text = pre_hook_script(steps, cli, kind == "backrest")
                     fd, tmp = tempfile.mkstemp(prefix="bm-presteps-", suffix=".sh")
                     with os.fdopen(fd, "w") as fh:
                         fh.write(text)
@@ -56120,6 +57258,12 @@ class BackupManagerApp(App):
                       "Switch & test", lambda: self._br_switch_confs([job]), "primary")
 
     def _br_switch_confs(self, jobs: list[dict]) -> None:
+        # (root reads your config from then on: a setting in it root may not use yet is asked about now — in both, the remote is copied over)
+        mine = str(rclone_config_path())
+        self._root_rclone_first([("backrest", {**j, "rclone_conf": rc}) for j in jobs for rc in (j.get("rclone_conf", ""), mine)],
+                                lambda: self._br_switch_confs_start(jobs))
+
+    def _br_switch_confs_start(self, jobs: list[dict]) -> None:
         self.set_status(f"🔗 Switching {len(jobs)} plan(s) to this computer's rclone config…")
         self.notify("Switching… this takes a few seconds.", title="🔗 rclone config", timeout=4)
         self.run_worker(lambda: self._br_switch_confs_work(jobs), thread=True, group="br-conf", exclusive=True)
@@ -56135,16 +57279,17 @@ class BackupManagerApp(App):
             if ok:
                 iok, imsg = install_br_job(job, None)
                 ok, msg = (ok and iok), (msg if iok else imsg)
+                if not iok:      # (its settings named your config, while root went on with the other)
+                    msg = f"{imsg}. {br_put_back(job, prev) or 'It still uses the config it had.'}"
             if ok:   # prove it works before keeping it
                 tok, tmsg = br_test_repo(job)
                 if tok:
                     msg += f"\n    🧪 test: {tmsg}"
                 else:
-                    job.clear()
-                    job.update(prev)
-                    install_br_job(job, None)
-                    ok, msg = False, (f"the test failed, so it was switched back to Backrest's rclone config "
-                                      f"(backups keep working as before).\n    🧪 {tmsg}")
+                    left = br_put_back(job, prev)
+                    ok, msg = False, ((f"the test failed. {left}" if left else
+                                       "the test failed, so it was switched back to Backrest's rclone config "
+                                       "(backups keep working as before).") + f"\n    🧪 {tmsg}")
             if (job.get("check") or {}).get("enabled"):
                 install_check("backrest", job, self.state)
             notes.append(("✅ " if ok else "❌ ") + f"{job['name']}: {msg}")
@@ -57187,11 +58332,17 @@ class BackupManagerApp(App):
                 self._result("🔐 Encrypted", False, "That job isn't there any more, so nothing was done.")
                 return
             job = now
+            if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                self._result("🔐 Encrypted", False, "Root runs this sync, so this needs sudo, and it wasn't given. Nothing was changed.")
+                return
             old = json.loads(json.dumps(job))
             set_sync_dests(job, [crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
                                  for d in sync_dests(job)])
             ok, msg = apply_sync_job(self.state, job, old)
-            for d in sync_dests(job):
+            if not ok:      # (listed as encrypted while its script went on copying plain files)
+                bad = sync_put_back(self.state, job, old)
+                msg = f"Not switched: it still copies plain files to {remote}. {msg}" + (f"\n{bad}" if bad else "")
+            for d in sync_dests(job) if ok else []:
                 if d.startswith(crypt + ":"):
                     ensure_sync_marker(d, self.state.get("mounts", []), create_folder=True)
             save_state(self.state)
@@ -57390,7 +58541,8 @@ class BackupManagerApp(App):
             def do() -> None:
                 ok, msg = self._merge_apply(kind, keep, other, schedule, excl, mode)
                 if not ok:
-                    self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged job: {msg}")
+                    self._result("🔀 Merge", False, ("Not merged" if "couldn't be put back" in msg else "Nothing changed") +
+                                 f" — couldn't write the merged job: {msg}")
                     return
                 save_state(self.state)
                 self.refresh_all()
@@ -57449,23 +58601,21 @@ class BackupManagerApp(App):
                 ok, msg = install_pre_hook("backrest", keep)
                 msg = "" if ok else msg
             if not ok:
-                keep.clear()
-                keep.update(before)
-                install_br_job(keep, None)
-                install_pre_hook("backrest", keep)
-                return False, msg
-            if unlock_on:
-                install_limits("backrest", keep)
+                left = br_put_back(keep, before, steps=True)
+                return False, msg + (f"\n{left}" if left else "")
+            okl, msgl = install_limits("backrest", keep) if unlock_on else (True, "")
             br_unschedule(other)
             self.state["backrest_jobs"].remove(other)
-            return True, ""
+            if keep["timer_enabled"]:
+                br_runs_again(keep, self.state)
+            return True, "" if okl else f"⚠️ its limits weren't written: {msgl}"
         pool = self._jobs_of(kind)
         before = json.loads(json.dumps(keep))
         if kind == "restic" and mode == "copy" and env_login_clash(keep, other):
             mode = "backup"    # (both need a login of the same kind: a copy could never run — its own backup instead)
         merge_jobs(keep, other, schedule, excl, mode, kind)
         keep["timer_enabled"] = bool(before.get("timer_enabled", True) or other.get("timer_enabled", True))
-        ok, msg = self._regenerate_job(kind, keep)
+        ok, msg = write_whole_job(kind, keep, self.state)      # (with the steps and limits that came with the job folded in)
         timer_only = not ok and "but timer enable failed" in msg   # the script is written; only systemd said no
         if timer_only:
             ok, msg = True, ("⚠️ its timer couldn't be switched on (" + msg.split("failed:", 1)[-1].strip()[:120] +
@@ -57474,12 +58624,13 @@ class BackupManagerApp(App):
         if not ok:
             keep.clear()
             keep.update(before)
-            self._regenerate_job(kind, keep)
-            return False, msg
-        if keep.get("pre_steps"):
-            install_pre_hook(kind, keep)
-        if (keep.get("limits") or {}).get("auto_unlock") and not (before.get("limits") or {}).get("auto_unlock"):
-            install_limits(kind, keep)   # 'always unlock' came with the job folded in: flag file + restic() wrapper
+            if not keep.get("limits"):
+                for f in (limits_path(kind, keep), unlock_flag_path(kind, keep)):
+                    with contextlib.suppress(OSError):
+                        f.unlink()
+            okb, msgb = write_whole_job(kind, keep, self.state)
+            return False, msg + ("" if okb or "but timer enable failed" in msgb else
+                                 f"\n⚠️ '{keep['name']}' couldn't be put back as it was either ({msgb}): open it with ✏️ Edit and save it.")
         pool.remove(other)
         if kind == "restic":
             with contextlib.suppress(OSError):
@@ -57560,19 +58711,16 @@ class BackupManagerApp(App):
                             if ok:
                                 taken, gone = take_down_sync_job(self.state, o)
                                 if not taken:   # (root still runs it: the merge is undone — two jobs on the same
-                                    keep.clear()   # place would sync it twice)
-                                    keep.update(old)
-                                    apply_sync_job(self.state, keep)
+                                    left = sync_put_back(self.state, keep, old)   # place would sync it twice)
                                     ok, msg = False, ("root's schedule for it couldn't be taken down, so nothing was "
-                                                      "merged: " + "; ".join(gone))
+                                                      "merged: " + "; ".join([*gone, *([left] if left else [])]))
                                 else:
                                     okh, mh = install_pre_hook("sync", keep)
                                     if not okh:
                                         msg = f"its steps weren't written: {mh}"
                             else:
-                                keep.clear()
-                                keep.update(old)
-                                apply_sync_job(self.state, keep)
+                                left = sync_put_back(self.state, keep, old)
+                                msg += f" {left}" if left else ""
                             res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
                                        + ("" if ok and "steps weren't" not in msg else f": {msg}"))
                             continue
@@ -57583,7 +58731,8 @@ class BackupManagerApp(App):
                         ok, msg = self._merge_apply(g["kind"], keep, o, sched, excl, mode)
                         res.append(("✅" if ok else "❌") + f" {g['kind']} '{o['name']}' → '{keep['name']}'"
                                    + ((f"\n     {msg}" if msg else "") if ok else
-                                      f": nothing changed — couldn't write the merged job's files: {msg}"))
+                                      (": not merged" if "couldn't be put back" in msg else ": nothing changed") +
+                                      f" — couldn't write the merged job's files: {msg}"))
                     save_state(self.state)
                 log_activity("Merge", f"Merged {sum(r.startswith('✅') for r in res)} job(s) into their twins",
                              "\n".join(res))
@@ -57631,18 +58780,15 @@ class BackupManagerApp(App):
                 merge_syncs(keep, other, when)
                 ok, msg = apply_sync_job(self.state, keep, old)
                 if not ok:
-                    keep.clear()
-                    keep.update(old)
-                    apply_sync_job(self.state, keep)
-                    self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged sync: {msg}")
+                    left = sync_put_back(self.state, keep, old)
+                    self._result("🔀 Merge", False, f"{'Not merged' if left else 'Nothing changed'} — couldn't write the merged sync: {msg}" +
+                                 (f"\n\n{left}" if left else ""))
                     return
                 taken, gone = take_down_sync_job(self.state, other)
                 if not taken:   # (root still runs the old one: undone — both would sync the place)
-                    keep.clear()
-                    keep.update(old)
-                    apply_sync_job(self.state, keep)
-                    self._result("🔀 Merge", False, f"Nothing changed — root's schedule for '{sync_name(other)}' "
-                                 "couldn't be taken down:\n" + "\n".join(gone))
+                    left = sync_put_back(self.state, keep, old)
+                    self._result("🔀 Merge", False, f"{'Not merged' if left else 'Nothing changed'} — root's schedule for '{sync_name(other)}' "
+                                 "couldn't be taken down:\n" + "\n".join(gone) + (f"\n\n{left}" if left else ""))
                     return
                 okh, mh = install_pre_hook("sync", keep)
                 save_state(self.state)
@@ -59278,7 +60424,7 @@ class BackupManagerApp(App):
             made = []
             for i in sorted(idxs, reverse=True):      # from the back, so the numbers stay right
                 new = split_restic_dest(job, i, self.state)
-                ok, msg = generate_restic_backup_files(new, self.state)
+                ok, msg = write_whole_job("restic", new, self.state)      # (its limits too: they were shown and didn't apply)
                 made.append(("✅ " if ok or "timer" in msg else "⚠️ ") + f"'{new['name']}' → {new['repo']}" +
                             ("" if ok else f" ({msg[:120]})"))
             ok, msg = generate_restic_backup_files(job, self.state)
@@ -60164,10 +61310,10 @@ class BackupManagerApp(App):
             return
         try:
             if act == "regen":
-                if kind in ("backrest", "snapshot") and not self._prime_sudo():
+                if (kind == "snapshot" or _root_hook(kind, job)) and not self._prime_sudo():
                     return
                 if kind in ("restic", "borg", "kopia", "tar"):
-                    ok, msg = self._regenerate_job(kind, job)
+                    ok, msg = write_whole_job(kind, job, self.state)
                 elif kind == "sync":
                     ok, msg = apply_sync_job(self.state, job)
                 elif kind == "backrest":
@@ -60180,6 +61326,9 @@ class BackupManagerApp(App):
                     generate_mount_service(job)
                     run_systemctl_user("daemon-reload")
                     msg = "Mount service rewritten."
+                if ok and kind in ("sync", "backrest") and job.get("pre_steps"):
+                    okp, msgp = install_pre_hook(kind, job)
+                    ok, msg = okp, msg if okp else msgp
             elif act.startswith("chmod:"):
                 os.chmod(act[6:], 0o600)
                 msg = f"{act[6:]} is private again (600)."
@@ -60205,6 +61354,7 @@ class BackupManagerApp(App):
                 if ok and verb == "enable" and unit.endswith(".timer") and isinstance(job, dict):
                     job["timer_enabled"] = True       # remembered: saving the job keeps it on
                     job.pop("timer_disabled", None)
+                    br_runs_again(job, self.state)
                     save_state(self.state)
         except Exception as e:  # noqa: BLE001
             ok, msg = False, str(e)
@@ -60319,6 +61469,45 @@ class BackupManagerApp(App):
         if self._ns_offer("firewall"):
             self.call_after_refresh(lambda: self._fw_restore(pick=path))
 
+    def _undo_sync_change(self, link: dict) -> tuple[bool, list[str]]:
+        """↩ Undo for a sync that was edited or removed: (done, what to say). The version that's installed now goes to
+        apply_sync_job with it, so root's timer (or yours) of the version taken back doesn't go on running."""
+        ident, syncs = link.get("id", ""), self.state.setdefault("syncs", [])
+        find = lambda lst: next((j for j in lst if isinstance(j, dict) and _act_ident(_act_clean(j)) == ident), None)  # noqa: E731
+        trial = {"syncs": list(syncs)}
+        ok, msg = activity_undo_entry(trial, link)
+        job, live = find(trial["syncs"]), find(syncs)
+        if not ok or job is None:
+            return False, ["It wasn't there before that change. Remove it on its own page." if ok else msg]
+        if "cron-root" in (job.get("trigger"), (live or {}).get("trigger")) and not self._prime_sudo():
+            return False, ["It's run by root (before or after that change), so this needs sudo, and it wasn't given. Nothing was changed."]
+        if live is None:      # (it was removed: nothing of it is installed)
+            job.pop("script_path", None)      # (as ♻ Deleted does: a two-way sync starts afresh, or files deleted meanwhile were deleted on the other side)
+            syncs.append(job)
+            try:
+                ok2, m2 = apply_sync_job(self.state, job)
+            except Exception as e:  # noqa: BLE001
+                ok2, m2 = False, f"its files couldn't be written: {e}"
+        else:
+            was = json.loads(json.dumps(live))
+            live.clear()
+            live.update(job)
+            job = live
+            try:
+                ok2, m2 = apply_sync_job(self.state, job, was)
+            except Exception as e:  # noqa: BLE001 — (a full disk, a setting from an old copy: never left half changed)
+                ok2, m2 = False, f"its files couldn't be written: {e}"
+            if not ok2:
+                try:
+                    bad = sync_put_back(self.state, job, was)
+                except Exception as e:  # noqa: BLE001
+                    bad = f"⚠️ Its script and schedule couldn't be written again: {e}\nOpen it and press Save."
+                save_state(self.state)
+                return False, [f"It stays the way it is now, because the version from before couldn't be set up: {m2}"] + ([bad] if bad else [])
+        okh, mh = install_pre_hook("sync", job) if ok2 else (True, "")
+        return True, [msg, f"Its script and trigger were rewritten: {m2}" if ok2 else f"⚠️ {m2}"] + (
+            [] if okh else [f"⚠️ Its steps weren't written: {mh}"])
+
     def _act_undo(self, a: dict, link: dict) -> None:
         key, ident = link.get("key", ""), link.get("id", "")
         name = f"'{ident}'" if ident else f"the '{key.replace('_', ' ')}' setting"
@@ -60332,7 +61521,14 @@ class BackupManagerApp(App):
 
         def go() -> None:
             gone = now() if added else None
-            if gone is None:
+            sync = gone is None and key == "syncs" and bool(ident)
+            if sync:
+                try:
+                    ok, notes = self._undo_sync_change(link)
+                except Exception as e:  # noqa: BLE001
+                    ok, notes = False, [f"Rewriting its files failed: {e}\nOpen the sync and press Save."]
+                msg = "\n".join(notes)
+            elif gone is None:
                 ok, msg = activity_undo_entry(self.state, link)
                 notes = [msg]
             else:      # (what it runs goes first: a declined sudo or a failure leaves everything as it was)
@@ -60351,7 +61547,7 @@ class BackupManagerApp(App):
                 self._result("↩ Undo", False, msg)
                 return
             save_state(self.state)
-            job = now() if ident and isinstance(self.state.get(key), list) else None
+            job = now() if ident and not sync and isinstance(self.state.get(key), list) else None
             try:
                 if job is not None and key == "restic_jobs":
                     ok2, m2 = self._regenerate_job("restic", job)
@@ -60359,9 +61555,6 @@ class BackupManagerApp(App):
                 elif job is not None and key == "backup_jobs":
                     ok2, m2 = self._regenerate_job(job.get("engine", "borg"), job)
                     notes.append("Its script and timer were rewritten." if ok2 else f"⚠️ {m2}")
-                elif job is not None and key == "syncs":
-                    ok2, m2 = apply_sync_job(self.state, job)
-                    notes.append("Its script and trigger were rewritten." if ok2 else f"⚠️ {m2}")
                 elif job is not None:
                     notes.append("Only the settings were put back — open it on its page and press Save (or "
                                  "Restart) so its service files match.")
@@ -60867,6 +62060,11 @@ class BackupManagerApp(App):
                     if need_root and not self._prime_sudo():
                         self._result("♻ Restore", False, "This needs sudo (it puts back root-owned files).")
                         return
+                    # (an rclone setting root may not use yet: asked here, the deleted job is in no list the Doctor goes through)
+                    self._root_rclone_first([("backrest" if m["kind"] == "br" else m["kind"], m["entry"])] if need_root else [], places, lambda: self._result(
+                        "♻ Restore", False, "Not restored: root may not use that rclone setting. The deleted copy stays here."))
+
+                def places() -> None:
                     if m["kind"] == "br":   # (root has no record of its folders any more: you look first, as on saving)
                         seen = copy.deepcopy(m["entry"])
                         seen.pop("_places_ok", None)
@@ -62246,6 +63444,9 @@ class BackupManagerApp(App):
             lim["auto_unlock"] = bool(v.get("auto_unlock"))
 
             def put_in() -> tuple[bool, str]:
+                if root_rclone_new([("backrest", new)]):
+                    self._root_rclone_first([("backrest", new)], put_in)
+                    return False, "waiting for your answer about what root may use"
                 cmds = root_commands_new("backrest", new)
                 if cmds:
                     self._root_commands_ask([("backrest", new, cmds)], put_in)
@@ -62258,6 +63459,8 @@ class BackupManagerApp(App):
                 more.append(install_pre_hook("backrest", new))
                 if (new.get("check") or {}).get("enabled"):      # (or a destination switched on now was never checked)
                     more.append(install_check("backrest", new, self.state)[:2])
+                if new["timer_enabled"]:
+                    br_runs_again(new, self.state)
                 job.clear()
                 job.update(new)
                 save_state(self.state)
@@ -62348,8 +63551,11 @@ class BackupManagerApp(App):
             self._result("🔁 Real paths", False, "These folders don't exist on this computer, so the backup would "
                          "fail:\n  " + "\n  ".join(gone) + "\n\nFix the mapping (✏️ Edit…) or create them first.")
             return
+
+        def real_name(r: str) -> str:
+            return r if br_given(r) == r else f"{br_given(r)} ({r} is a link to it)"
         body = ("New snapshots will hold the folders under their real names:\n" +
-                "\n".join(f"  {p}  →  {', '.join(rs)}" for p, rs in pairs) +
+                "\n".join(f"  {p}  →  {', '.join(real_name(r) for r in rs)}" for p, rs in pairs) +
                 ("\n  (a folder made of several mounted folders becomes those folders — everything that was "
                  "in it is still backed up)" if any(len(rs) > 1 or (maps and br_real_path(p, maps) is None)
                                                   for p, rs in pairs) else "") +
@@ -62373,10 +63579,9 @@ class BackupManagerApp(App):
             job.update(new)
             ok, msg = install_br_job(job, None)
             if not ok:
-                job.clear()
-                job.update(prev)
-                install_br_job(job, None)
-                self._result("🔁 Real paths", False, f"Couldn't update the plan (nothing changed): {msg}")
+                left = br_put_back(job, prev)
+                self._result("🔁 Real paths", False, f"Couldn't update the plan{'' if left else ' (nothing changed)'}: {msg}" +
+                             (f"\n\n{left}" if left else ""))
                 return
             save_state(self.state)
             self.refresh_all()
@@ -62467,6 +63672,8 @@ class BackupManagerApp(App):
                                  timeout=30)
             if rc == 0:   # (saved only when systemd did it — the setting never says the opposite of what runs)
                 job["timer_enabled"] = not on
+                if not on:
+                    br_runs_again(job, self.state)
                 save_state(self.state)
             self.refresh_backrest_page()
             self.set_status((f"⏸ Timer off for {job['plan_id']}." if on else f"▶ Timer on for {job['plan_id']}.")
@@ -63234,7 +64441,7 @@ class BackupManagerApp(App):
                     notes.insert(0, d["model"])
                 indent = ("  " * (d["depth"] - 1) + "└ ") if d["depth"] else ""
                 t.add_row(indent + d["stable"], d["path"].rsplit("/", 1)[-1], human_size(d["size"]), d["type"],
-                          d["fstype"] or "—", d["label"], ", ".join(d["mounts"]), " · ".join(notes))
+                          d["fstype"] or extended_text(d) or "—", d["label"], ", ".join(d["mounts"]), " · ".join(notes))
             msg = err or (f"{len(devices)} device(s); {len({k for k in protected})} protected. Stable names "
                           "(/dev/disk/by-id, /dev/zvol) don't change when disks are added or reordered.")
             self.query_one("#disks-summary", Label).update(msg)
@@ -63251,7 +64458,7 @@ class BackupManagerApp(App):
 
     @staticmethod
     def _disk_summary(d: dict) -> str:
-        bits = [human_size(d["size"]), d["type"], d["fstype"] or "no filesystem"]
+        bits = [human_size(d["size"]), d["type"], d["fstype"] or extended_text(d) or "no filesystem"]
         if d["label"]:
             bits.append(f"label '{d['label']}'")
         if d["model"]:
@@ -63259,11 +64466,12 @@ class BackupManagerApp(App):
         return f"[bold]{d['stable']}[/bold]\n  = {d['path']} · " + " · ".join(bits)
 
     def _disk_guarded(self, d: dict, title: str, what: str, extra: list[dict], button: str, go,
-                      typed: bool = True, validate_extra=None) -> None:
+                      typed: bool = True, validate_extra=None, delete: bool = False) -> None:
         erases = typed
-        block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
+        block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}), delete)
         if block:
-            self._show_text("Can't change a device that's in use", block)
+            self._show_text("That's an extended partition" if d.get("extended") and not delete else
+                            "Can't change a device that's in use", block)
             return
         short = d["path"].rsplit("/", 1)[-1]
         fields: list[dict] = [{"kind": "note", "value": self._disk_summary(d)},
@@ -63292,10 +64500,10 @@ class BackupManagerApp(App):
             return validate_extra(v) if validate_extra else None
 
         self.push_screen(FormModal(title, fields, button, "error", validate),
-                         lambda v: self._disk_go(d, v, go, mounts) if v else None)
+                         lambda v: self._disk_go(d, v, go, mounts, delete) if v else None)
 
-    def _disk_go(self, d: dict, v: dict, go, mounts: list[dict]) -> None:
-        if not self._disk_still_same(d):
+    def _disk_go(self, d: dict, v: dict, go, mounts: list[dict], delete: bool = False) -> None:
+        if not self._disk_still_same(d, delete):
             return
         go(v)
         if v.get("fstab_off"):
@@ -63341,7 +64549,7 @@ class BackupManagerApp(App):
                     self.refresh_fstab_page()      # (its older copy still had the line on: mounting there again was refused)
                 self.notify("Switched off in /etc/fstab (what it mounted is erased): " + ", ".join(e["file"] for e in found), timeout=12)
 
-    def _disk_still_same(self, d: dict) -> bool:
+    def _disk_still_same(self, d: dict, delete: bool = False) -> bool:
         """Right before a disk tool changes anything: the disks are read again — is the kernel name still the SAME
         drive (a USB drive re-plugged while the form was open can get another one's name) and still not in use?
         Said and refused otherwise: nothing is done."""
@@ -63353,8 +64561,10 @@ class BackupManagerApp(App):
         elif now["stable"] != d["stable"] or now["size"] != d["size"] or (d.get("seq") and now.get("seq") != d["seq"]):
             why = (f"{d['path']} is a different drive now ({now['stable']}, {human_size(now['size'])}) — was it "
                    "unplugged and another one plugged in?")
+        elif (now.get("logicals") or []) != (d.get("logicals") or []):
+            why = f"What {d['path']} holds changed meanwhile: {extended_text(now) or 'it is no extended partition now'}."
         else:
-            block, _w = device_guard(now, rows, protected_devices())
+            block, _w = device_guard(now, rows, protected_devices(), delete)
             if block:
                 why = block
         if why:
@@ -63512,30 +64722,31 @@ class BackupManagerApp(App):
         whole = lambda x: x["type"] in ("disk", "zvol")
         part = lambda x: x["type"] == "part"
         anyd = lambda x: x["type"] in ("disk", "zvol", "part")
+        erasable = lambda x: anyd(x) and not x.get("extended")      # (that one can only be deleted, with all it holds)
         return {
             "btn-disk-mount": ("📂 Mount which partition?", lambda x: x["fstype"] and x["fstype"] not in
                                NOT_MOUNTABLE_FS and not x["mounts"],
                                lambda d: self._fs_local_form(self.disk_rows, self.disk_protected, d["path"])),
             "btn-disk-table": ("🧩 New partition table on which disk?", whole, lambda d: self._disk_new_table(d)),
             "btn-disk-addpart": ("➕ Add a partition to which disk?", whole, lambda d: self._disk_add_partition(d)),
-            "btn-disk-format": ("🧹 Format which device?", lambda x: part(x) or (whole(x) and not x["children"]),
+            "btn-disk-format": ("🧹 Format which device?", lambda x: erasable(x) and not (whole(x) and x["children"]),
                                 self._disk_format),
             "btn-disk-delpart": ("🗑 Delete which partition?", part, lambda d: self._disk_delete_partition(d)),
-            "btn-disk-wipe": ("🧨 Wipe which device?", anyd, lambda d: self._disk_wipe(d)),
+            "btn-disk-wipe": ("🧨 Wipe which device?", erasable, lambda d: self._disk_wipe(d)),
             "btn-disk-editor": ("🖥 Open the partition editor on which disk?", whole, self._disk_editor),
             "btn-disk-info": ("ℹ️ Details of which device?", anyd, self._disk_info),
             "btn-disk-guided": ("🧭 Guided partitioning — which disk?", whole, lambda d: self._disk_guided(d)),
             "btn-disk-usb": ("💿 Write the bootable image to which USB drive?", is_usb_drive, self._disk_bootable),
-            "btn-disk-nuke": ("☢ Which drive should be zeroed?", anyd, lambda d: self._disk_nuke(d)),
+            "btn-disk-nuke": ("☢ Which drive should be zeroed?", erasable, lambda d: self._disk_nuke(d)),
             "btn-disk-zpool": ("🗄 Create a ZFS pool",
-                               lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_zfs_pool),
+                               lambda x: erasable(x) and not (whole(x) and x["children"]), self._disk_zfs_pool),
             "btn-disk-mkbtrfs": ("🌳 Create a Btrfs filesystem",
-                                 lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_btrfs_new),
+                                 lambda x: erasable(x) and not (whole(x) and x["children"]), self._disk_btrfs_new),
         }
 
     def _disk_label(self, d: dict) -> str:
         prot = getattr(self, "disk_protected", {}).get(d["path"])
-        bits = [human_size(d["size"]), d["type"], d["fstype"] or "empty"]
+        bits = [human_size(d["size"]), d["type"], d["fstype"] or extended_text(d) or "empty"]
         if d["label"]:
             bits.append(f"“{d['label']}”")
         if d["model"]:
@@ -63546,9 +64757,7 @@ class BackupManagerApp(App):
 
     def _disk_pick(self, title: str, fits, then) -> None:
         def show(devices: list[dict], protected: dict) -> None:
-            def busy(x: dict) -> bool:      # mounted, or a disk with a mounted partition
-                return bool(x["mounts"]) or any(y["mounts"] for y in devices if y.get("parent") == x["path"])
-            cands = [d for d in devices if fits(d) and (title.startswith("ℹ️") or not busy(d))]
+            cands = [d for d in devices if fits(d) and (title.startswith("ℹ️") or not device_busy(d, devices))]
             if not cands:
                 self._show_text(title.rstrip("?"), "No device fits that action right now.")
                 return
@@ -63585,7 +64794,7 @@ class BackupManagerApp(App):
                                               "unless it's moved to another one)" if d["stable_kind"] == "by-path"
                                               else ""),
             f"Kernel name:  {d['path']}", f"Size:         {human_size(d['size'])} ({d['size']} bytes)",
-            f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or '—'}", f"Label:        {d['label']}",
+            f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or extended_text(d) or '—'}", f"Label:        {d['label']}",
             f"UUID:         {d['uuid']}", f"Model:        {d['model']}", f"Serial:       {d['serial']}",
             f"Connection:   {d['tran']}" if d["tran"] else "", f"Mounted at:   {', '.join(d['mounts']) or '—'}",
             f"🛡 Protected:  {p}" if p else "",
@@ -63598,7 +64807,8 @@ class BackupManagerApp(App):
             return []
         whole, part = d["type"] in ("disk", "zvol"), d["type"] == "part"
         rows = getattr(self, "disk_rows", [])
-        family_mounts = [m for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"] for m in x["mounts"]]
+        family_mounts = [m for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"]
+                         or x["path"] in (d.get("logicals") or []) for m in x["mounts"]]
         prot = getattr(self, "disk_protected", {}).get(d["path"])
         fs = d["fstype"] or ""
         it: list = []
@@ -63620,7 +64830,12 @@ class BackupManagerApp(App):
         if family_mounts:
             it.append((f"⏏ In use ({', '.join(family_mounts)[:50]}) — unmount it on the fstab page",
                        lambda: self._switch_to_view("view-fstab")))
-        if not family_mounts:
+        if d.get("extended"):      # (it holds other partitions, no files: nothing can be made on it or written over it)
+            if "disktools" not in NS_LOADED:
+                it.append(("🧩 Delete it with the partitions in it (the disk tools add-on)…", lambda: self._ns_offer("disktools")))
+            elif not family_mounts:
+                it.append(("🗑 Delete it, with every partition in it…", lambda: self._disk_delete_partition(d)))
+        elif not family_mounts:
             blank = not fs and d["type"] != "zvol" and (part or (whole and not d["children"]))
             make = [("🗄 Create a ZFS pool on it…", lambda: self._disk_zfs_pool(d)),
                     ("🌳 Create a Btrfs filesystem on it…", lambda: self._disk_btrfs_new(d))]
@@ -63682,13 +64897,11 @@ class BackupManagerApp(App):
             return
 
         def show(rows: list[dict], prot: dict) -> None:
-            def busy(x: dict) -> bool:
-                return bool(x["mounts"]) or any(y["mounts"] for y in rows if y.get("parent") == x["path"])
             cands = []
             for x in rows:
                 if x["type"] not in ("disk", "zvol", "part") or (x["type"] in ("disk", "zvol") and x["children"]):
                     continue
-                if busy(x):
+                if device_busy(x, rows):
                     continue
                 block, warn = device_guard(x, rows, prot)
                 if block:
@@ -67767,7 +68980,7 @@ class BackupManagerApp(App):
     def _save_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
         v["excludes"] = excl_text(str(v.get("excludes", "")).splitlines())     # (one per line, as typed)
-        srcs, v["excludes"], link_notes = resolve_link_sources(list(v.get("source") or []), v.get("excludes", ""))
+        srcs, v["excludes"], link_notes = resolve_link_sources(list(v.get("source") or []), v.get("excludes", ""), engine)
         v["source"] = srcs
         for n in link_notes:
             self.notify("🔗 " + n, timeout=12)
@@ -73112,11 +74325,13 @@ class BackupManagerApp(App):
                         f"{d['user']}@{d['host']}", f"mkdir -p {shlex.quote(parent)}"], timeout=30)
         excl = "*.tmp,*.part,*~"
         for x in (fb.get("preset") or {}).get("excludes") or []:     # (a plugin's: e.g. a live database folder)
+            if os.path.isabs(str(x)) and os.path.lexists(str(x)):      # (a real folder, not a pattern)
+                x = path_as_exclude(engine, str(x), next((s for s in fb["sources"] if str(x).startswith(s.rstrip("/") + "/")), ""))
             excl += "," + str(x).replace(",", "?")
         if fb.get("home_all"):
             excl += ",.cache,.local/share/Trash,node_modules,.var/app/*/cache,Downloads/*.iso"
         # (a folder that's a link, like Documents on a second disk: the folder it points to, for every tool)
-        fb["sources"], excl, _notes = resolve_link_sources(list(fb["sources"]), excl)
+        fb["sources"], excl, _notes = resolve_link_sources(list(fb["sources"]), excl, engine)
         _label, kd, kw, km = FB_KEEP[fb["when"]["keep"]]   # (plain archives: the last kd of them)
         own = fb["pw"].get("pw", "") if fb["pw"]["how"] == "own" else ""
         if engine == "restic":
@@ -73141,7 +74356,7 @@ class BackupManagerApp(App):
             job["pre_steps"] = list(fb["preset"]["pre_steps"])
             if fb["preset"].get("pre_strict"):      # (a failed step stops the backup: e.g. no dump, no backup)
                 job["pre_strict"] = True
-            ok_h, msg_h = install_pre_hook("restic" if engine == "restic" else engine, job)
+            ok_h, msg_h = write_job_side_files(engine, job)
             save_state(self.state)
             if not ok_h:
                 self.notify(f"⚠️ The steps before each backup weren't written: {msg_h}", severity="warning", timeout=12)

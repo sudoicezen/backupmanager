@@ -468,7 +468,7 @@ def test_a_refused_plan_changes_nothing_root_has(tmp_path, monkeypatch):
     monkeypatch.setattr(BM, "_sudo_install_bytes", lambda data, dest, mode, **k: (did.append(str(dest)), (True, ""))[1])
     monkeypatch.setattr(BM, "_sudo_install_file", lambda text, dest, mode, **k: (did.append(str(dest)), (True, ""))[1])
     monkeypatch.setattr(BM, "br_remove_side_units", lambda d: did.append("side units of " + d["name"]))
-    job = plan_of("one", uri="rclone:nas:r", rclone_conf=str(cf), env={"A": "new"}, timer_enabled=False, merged_plans=[plan_of("two")])
+    job = plan_of("one", uri="rclone:nas:r", rclone_conf=str(cf), env={"A": "new"}, schedule="", merged_plans=[plan_of("two")])
     ok, why = BM._install_br_job(job, "pw")
     assert not ok and NEW in why and did == []
     cf.write_bytes(conf("type = sftp"))

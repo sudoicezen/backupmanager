@@ -22,9 +22,9 @@
       "notes": "the rehearsal: fixes from the review of 2026-12-16"
     },
     "wireguard": {
-      "version": 8,
+      "version": 9,
       "core_min": "2026.12.10.254",
-      "notes": "importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key"
+      "notes": "a tunnel of any name is told from your local network"
     },
     "firewall": {
       "version": 3,
@@ -37,14 +37,14 @@
       "notes": "share and export files that are not plain text are read and kept as they are"
     },
     "backrestimport": {
-      "version": 9,
+      "version": 10,
       "core_min": "2026.12.10.254",
-      "notes": "a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows"
+      "notes": "Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off"
     },
     "disktools": {
-      "version": 6,
+      "version": 7,
       "core_min": "2026.12.10.254",
-      "notes": "drives and their fstab lines are matched more strictly; a changed or busy drive is asked about again"
+      "notes": "an extended partition shows what is inside it, and is protected like it"
     },
     "remotehealth": {
       "version": 2,

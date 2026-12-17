@@ -578,19 +578,24 @@ def _rule_for(path: str, name: str) -> dict | None:
 
 def tar_archive_base(names: list[str], sources: list[str], default: str = "/") -> str:
     """The folder a tar archive's paths are relative to. Stored by full path (several folders: home/alex/Photos/…)
-    → "/"; one folder stored as <name>/… → the folder that holds it."""
+    → "/"; one folder stored as <name>/… → the folder that holds it. default: the job's own layout today."""
     # (a leading "./" or "/" goes — never the dot of a hidden folder: .config/x is in ".config", not "config")
-    tops = {t for t in (re.sub(r"^(?:\./|/)+", "", n).split("/")[0] for n in names) if t not in ("", ".")}
+    inside = {re.sub(r"^(?:\./|/)+", "", n).rstrip("/") for n in names} - {"", "."}
+    tops = {n.split("/")[0] for n in inside}
     if not tops:
         return default
-    full = {s.strip("/").split("/")[0] for s in sources if s.strip("/")}
-    if any("/" in s.strip("/") for s in sources) and tops <= full:
+    roots = [s.strip("/") for s in sources if s.strip("/")]
+    by_path = any("/" in r for r in roots) and tops <= {r.split("/")[0] for r in roots}
+    # one folder: its name is the only top-level entry
+    above = {os.path.dirname(s.rstrip("/")) or "/" for s in sources if tops == {os.path.basename(s.rstrip("/"))}}
+    if by_path and not above:
         return "/"
-    for s in sources:   # one folder: its name is the only top-level entry
-        s = s.rstrip("/")
-        if tops == {os.path.basename(s)}:
-            return os.path.dirname(s) or "/"
-    return default
+    if by_path and not tops & inside:
+        # both could be meant: /home/alex/home holds home/…, and so does a full path. One folder's archive always has the
+        # folder itself in it ("home"), one made by full paths never has the folders above the ones it was given
+        return "/" if any(n == r or n.startswith(r + "/") for n in inside for r in roots) else default
+    # (two folders of that name in the job: which one it was can't be told, and the wrong one would be written over)
+    return above.pop() if len(above) == 1 else default
 
 
 def exclude_pattern(kind: str, path: str, source: str, name_wide: str = "", tar_base: str = "/") -> str:

@@ -1218,11 +1218,19 @@ BR_ENV_SKIP_RE = re.compile(r"^(BM_[A-Z0-9_]*|ADDED|BFLAGS|BUSY|D|DLOG|DONE|DRY|
                             r"SAVED|SNAP|TAGS|UNREAD|VIEWRUN|WARNED|WHERE)$")
 
 
-def br_flags_problem(plans: list[dict]) -> str | None:
+# ssh options that can't start a program or read a file of yours: a key in root's own places, a port, keep-alive. Only for what's
+# started here by hand (browse, restore): refusing them left an old imported plan without its login (the restore script has the same line)
+SFTP_ARGS_OK_RE = re.compile(r"^(-o|--option=)?sftp\.args=(\s*(-i\s*/(root|etc)/(?!\S*\.\.)[\w./-]+|-p\s*\d+|-[46Cq]|-o\s*(ServerAlive(Interval|CountMax)|ConnectTimeout|Port)[ =]\d+|-o\s*(IdentitiesOnly|BatchMode)[ =]yes)(?=\s|$))*\s*$")
+
+
+def br_flags_problem(plans: list[dict], by_hand: bool = False) -> str | None:
     home_re = re.compile(r"^(~|/home/|/root/|" + re.escape(str(Path.home()).rstrip("/")) + "/)")
     for d in plans:
-        fls = br_split_flags(list(d.get("repo_flags") or []) + list(d.get("flags") or []))   # (word by word, as run)
+        fls = list(d.get("repo_flags") or []) + list(d.get("flags") or [])
+        fls = fls if by_hand else br_split_flags(fls)      # (word by word, as run: by hand they come split already)
         for i, fl in enumerate(fls):
+            if by_hand and SFTP_ARGS_OK_RE.match(fl):
+                continue
             if BR_FLAG_DENY_RE.search(fl):
                 return f"the option {fl[:60]!r} would make root run a program"
             fl = "-p=" + fl[2:] if re.match(r"-p[^=]", fl) else fl        # (-p/a/file)
@@ -1256,7 +1264,7 @@ def root_restic_problem(flags: list | None, repo: str = "", env: dict | None = N
     root. None: they may. Asked in restic_ctx_cmd and restic_env_run, so no page can go round it. Only what can make root run or read
     something of yours — a plan's odd name or folder names never stop anyone from getting files back."""
     env = {k: v for k, v in (env or {}).items() if k != "RCLONE_CONFIG" and not (k == "RESTIC_PASSWORD_COMMAND" and not v)}
-    bad = br_flags_problem([{"repo_flags": list(flags or []), "env": env}]) or root_address_problem(repo)
+    bad = br_flags_problem([{"repo_flags": list(flags or []), "env": env}], by_hand=True) or root_address_problem(repo)
     return bad and (f"not run as root: {bad}. It's in the plan's saved settings ({STATE_FILE}): take it out there, or import the plan "
                     "again (🔁 Migrate from Backrest)")
 

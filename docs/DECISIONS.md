@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [The second full review: what was decided while fixing it (decided 2026-12-17)](#the-second-full-review-what-was-decided-while-fixing-it-decided-2026-12-17)
 - [How fixes are made and when a review is done (decided 2026-12-16)](#how-fixes-are-made-and-when-a-review-is-done-decided-2026-12-16)
 - [The restore script looks at every folder before it turns a job on (decided 2026-12-16)](#the-restore-script-looks-at-every-folder-before-it-turns-a-job-on-decided-2026-12-16)
 - [The microscope review: what was decided while fixing it (decided 2026-12-15)](#the-microscope-review-what-was-decided-while-fixing-it-decided-2026-12-15)
@@ -89,6 +90,135 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## The second full review: what was decided while fixing it (decided 2026-12-17)
+
+Every fix was run by somebody else than its author. Planned for the next release. By area:
+
+### Sync run
+
+- DECISIONS text: The tries of a sync are the script's, not rclone's. rclone's own --retries lists a drive that just dropped out again, finds its empty mount folder and deletes everything on the other side (720 of 720 files, exit 0). rclone now tries once; the script tries up to three times and looks at both .sync markers before each. Two-way runs keep rclone's own retries: as I understand rclone (not checked in its source), those only copy what was queued, and the check after the run covers them.
+- DECISIONS text: A mirror deletes no more than it just counted, plus 10% and 20 files, also when no limit is set. The exact number would have made a folder in use (mail, a browser's files) fail at ordinary runs. An approved run still never goes over the approved number. Where files can't be moved aside in one go (S3, another disk inside the destination), rclone counts moves as deletions, so the limit there is twice that plus the replaced files.
+- DECISIONS text: A side that is gone after a run makes the run an error (exit code 108), never ok and never a question to approve. A side that couldn't be ASKED (no answer from the server, after three tries over about 25 seconds) is an error too, but a two-way pair keeps its state, so a network hiccup never brings deleted files back.
+- DECISIONS text: After a two-way run whose drive went away, the baseline is dropped when the run had ended ok or files are in the bare folder, or when the side is a remote or holds another .sync. The next run deletes nothing, and files deleted since the last good run come back. Nothing written there: the state stays.
+- DECISIONS text: A backup counts only when its destination is still the same place right after it: same disk, same breadcrumb, and for restic the repository still opens. Otherwise that destination failed, nothing is thinned, and no breadcrumb is written there. What was written into the bare folder is said in the message, never deleted.
+
+### Sync settings
+
+- DECISIONS text: Sync now of a root sync runs as a systemd unit of its own (bm-sync-now-<id>-<random>), started from the app's session. Why: sudo remembers the password per terminal and session, so the new session from .252 made sudo refuse. Stop must still reach everything a sync started (.252's reason), so it signals the unit. For existing users: no job file changes. A sudoers rule that allows only the sync script itself, without a password, no longer covers Sync now; it needs systemd-run and systemctl.
+- DECISIONS text: a manual run of a root sync on a systemd timer gets the same HOME and the same wall before the home folders (ProtectHome) as its scheduled run; one on cron gets HOME=/root and no wall. Why: both runs then see the same folders and the same rclone state.
+- DECISIONS text: an undo that can't be set up puts the current settings back instead of showing the older ones with a warning. Why: the page must show what really runs. A removed sync brought back by undo stays listed with the warning, so its settings aren't lost.
+- DECISIONS text: a leftover root timer of a sync that is now yours is only named, with the command to remove it, never deleted by itself. Why: from here it is only known that this job isn't root's. Your own leftover timer of a root sync is removed.
+
+### Backrest plans
+
+- A folder a Backrest plan names itself is backed up whatever it is on (network share, tmpfs, someone's FUSE mount). 'Names itself' means: one of its paths, or a mapping inside one of its paths that the plan doesn't exclude. A share that just happens to be mounted inside a folder, or that only a mapping outside the plan's paths leads to, is still left out. Existing users: the next run uploads what was missed so far.
+- A link named as a folder is followed, not refused: the place it leads to is recorded when the plan is saved, and only that place is read. Why: an imported plan without mappings has no field to change its folders, so refusing would have meant a warning nobody could end. A link into the system's folders or another person's home is asked about first, through the existing typed question. New snapshots show that folder under its real path; older snapshots stay as they are.
+- A link that leads elsewhere after saving: the recorded place is still backed up, with a warning and no thinning. Before, the whole run was refused on real paths, so the other folders got no backup either. Root still never follows the new target.
+- From a snapshot (ZFS): when a folder the plan names is on a share inside a ZFS folder, the run reads the live files and says why. The snapshot laid over it would show that share as an empty folder.
+- Convert to a normal job: refused with the reason when a network share is mounted inside one of the plan's folders and named by it, because a normal job leaves such shares out.
+
+### Convert steps
+
+- One step writes everything of a job (write_whole_job): steps and limits first, then the script and its timer. Why: a script says nothing when its steps' file is missing, so a run in between went without the database dump. If steps or limits can't be written, the convert or merge doesn't happen. Existing jobs: nothing changes until they're saved; the Doctor names the ones whose steps or limits don't apply.
+- Convert to a Normal Job is all or nothing: any failure, also an unexpected one, takes the job's files and password copies away and switches the plan on again. This includes the case where only the new timer can't be switched on. If the plan can't be switched on (sudo forgot the password), that's said, the plan stays marked as cut off, and a button switches it on again.
+- Convert never makes .sync markers itself: the folder may be a disk that isn't mounted at that moment. It opens the marker window and says the job doesn't run until they're there.
+- Convert refuses a repository on this computer that holds files you can't read or folders you can't write to, and gives the chown command. Why: restic skips such files and still ends well, and then every run of the new job failed.
+- A real file or folder turned into an exclude is escaped for each tool. Patterns people typed themselves, and a plan's own excludes, are left as they are.
+- Testing unsaved steps of a Backrest plan follows the same rule as saving them: a command root doesn't run yet is shown and asked about first.
+
+### Root's rclone settings
+
+- Root's rclone settings are an allow-list. Seven changes had each blocked one more spelling. Now only settings known to be safe go to root, read the way rclone reads them. Anything else is shown exactly and needs a typed 'I agree', and a changed value is asked about again. What makes rclone run a program here is never root's. The yes is kept in a file only root can change, as a hash, so nothing running as you can add one and no secret is stored.
+- Existing root jobs: when a setting isn't allowed yet, nothing is installed and the earlier script and earlier copy go on running. The message names the setting, never its value, and says where it is asked: Setup Doctor > Rewrite All Job Files. Such a job counts as not rewritten, so the older-settings question comes back until you allow the setting or take it out.
+- Left out of the list on purpose, so they are asked about: the cache backend's folders, unix_socket and kerberos_ccache. They are places on this computer root would write to or follow.
+- An encrypted rclone config that can't be opened to look at it is refused, with how to store its password. Before, it passed unread and a plan's own password could open it later.
+- OPENSSL_*, KRB5_CONFIG: accepted in a plan only when root alone can change the file or folder, because they can name code to load. The refusal says why; what is installed goes on running.
+- An imported plan is switched to your own rclone config only when that config can go to root. Otherwise it keeps Backrest's, and your config isn't touched.
+
+### Replication, tar, disks, WireGuard
+
+- An extended partition can only be deleted. Format, Wipe, NUKE, a pool, Btrfs or a mirror on it are refused with no override, because writing to it destroys the list of every partition inside and the window could only show an empty 1 KB partition. People keep control: 'Delete Partition' takes it with everything in it (all named, typed confirmation, override when it holds the system), and each partition inside can be handled on its own. A mounted partition inside blocks the delete even when it is protected, as the partition table can't change under it.
+- Where a tar archive's files belong is read from the archive: if the folder itself is in it, it was stored as one folder; if not, by full path. When it can't be told (two folders of the same name in the job, or an archive made by something else), the job's own layout today is used. A file put in a wrong, empty place can be put right; one written over somebody's live files can't.
+- A tunnel is known by what it is (ip's types wireguard and tun), not only by its name: an imported tunnel is called after its file. So the networks of an OpenVPN or other tun tunnel no longer count as 'my local network' either, whatever its name. Names starting with tun or tap were already left out.
+- The check for a folder that was swapped stays as strict as it was. Only the two leading slashes, which bash keeps and realpath doesn't, are treated as one.
+
+### The restore script
+
+- The restore script brings files again that it had begun itself (an exception to 'Nothing that's there is replaced or deleted', 2026-12-16). Why: a file was judged by its name, so one cut off half-way counted as there, its job was turned on, and a mirror could put it over the good copy. Only files changed while that restore ran are replaced. A file written after it is left alone and named. One only touched since is kept beside as *.before-restore-*. 'It's fine as it is' ends it.
+- After a cut-off restore, tar and restic bring every file of that restore again. Borg and Kopia keep the ones that were finished, except those from the last two minutes. Why: tar and restic can give a file its date even when an error cut it short, so the date proves nothing. Given up: time on a second run.
+- When the tool gave an error while bringing files back, the job stays paused even if everything looks there. 'It's fine as it is: turn it on' is still offered.
+- An fstab line whose mount fails is taken out of /etc/fstab again, unless it can't stop a start (network, nofail, noauto, automount). No nofail is added to any line. Why: nofail also drops the waiting, so services and jobs could start before their disk is there. Running the script again offers the line again.
+- A mergerfs pool is held back as a whole when one of its drives isn't connected. Why: step 6 would take the missing drive's files for lost and bring them back onto the other drives.
+- The app asks, and doesn't block, when 'never replace' is chosen for a place where an earlier restore didn't finish. 'Replace the files that differ' comes first, and its label says that it also replaces files you changed since. 'Leave every file that's there' is second.
+
+### Repository passwords
+
+- Changing a repository's password is one shared function for both windows (the owner, 2026-12-16). Who else uses the repository (repo_key) or the password file is looked up first; the old file is copied beside itself, dated and private, and stays, root's too. If that copy can't be made, nothing is changed. A file another backup needs is never written over: this repository's jobs get their own file in restic-secrets. No setting.
+- restic: all changes now add the new password, test it, store it everywhere, and only then remove the old key. 'restic key passwd' is no longer used, because it takes the old password away before any job has the new one. The old key stays while any job or plan couldn't get the new password. As a result 'password only' and 'both: new key' in the key window now do the same thing; both choices were left in place.
+- Borg and Kopia know only one password, so it changes in one go. Until every file has the new one it is kept in restic-secrets/new-password-…, which the Doctor names after a cut-off change.
+- A password typed in an Edit or Add destination window for a file that also opens another backup goes into a file of the job's own, and this is said. If the old password can't be copied first, nothing is saved. An encrypted tar job gets its '.changed' note, so its next run accepts the new password.
+- No SETTINGS_FORMAT change: the job files are the same (the fingerprint test passes).
+
+### Root's plans and restores
+
+- One gate for root's restic commands: the app's own root actions (browse, restore, repair, unlock, key change, sizes, drills) refuse a plan whose options, address or directly passed environment could make root run a program or read your files. No override, as when the plan is saved; the message names the setting and where to take it out. Only those things are checked, not names, folders or unused environment entries: an old imported plan must still give its files back.
+- Root restoring into the original place: links that stand where the backup has folders or files are named, and the restore goes on after a typed yes. Not refused, because a folder you moved looks the same. Not restored as the folder's owner, because container data has several owners. What stays open: a link made while the restore runs; a private mount view would close that, and is a bigger change.
+- Find a File, copying back as root from a ZFS or Btrfs snapshot: with a link on the way to the original place it stops and points to a separate folder, without an override.
+- Root's logs (/var/log/backupmanager): readable by root and this one user only, like root's sync logs. No umask for the whole plan script, because that would change the files your own steps write.
+- Command steps are logged by number, not by text or label (the label is made from the command), and handed over in the environment so `ps` doesn't show them.
+- Bringing back a removed restic job or plan: refused only when another job goes on with the same backups. Borg, Kopia and tar keep the refusal for any shared repository, because their clean-up wasn't shown to stay within one job.
+- A system mount whose entry names something other than a .service directly in /etc/systemd/system: the entry is dropped and no file is touched; the scan can't have written such an entry.
+- The file history reads as root only files backupmanager itself writes as root (its scripts, system units, fstab, crypttab, Samba and NFS files) and their kept originals.
+- An old imported plan may need ssh options for its login. Those that can't start a program (a key in /root or /etc, a port, keep-alive) are let through for browsing and restoring, in the app and the restore script; every other `sftp.args` is refused, and for a plan's own timed run all of them, as before.
+
+### Config backups and passwords
+
+- Config backup without passwords, one gate: a file is judged by what it is. In the settings folder only names on a list are let in; everything else stays out and is named. Why: each earlier leak came from a place nobody had listed. A new file or folder there must be put on the open list or among the secrets; a test fails until it is.
+- Kept versions, crontab lines and .py plugins go in exactly as they are or not at all. Why: a version's name is its checksum, the restore script adds crontab lines next to existing ones, and a changed plugin might not load. Scripts, units, fstab and the settings are still cleaned in place, so a command missing its password should fail visibly instead of a step going missing silently.
+- What the gate leaves out is named in the summary and the run's log but is not a warning: no alert every night, and the archive counts as whole for rotation. A plugin with a login used to be a warning on every run. Only unreadable settings (state.json) are still a warning.
+- rclone.conf and SSH keys have their own tick boxes and go in as they are when ticked. Before, a login inside an address in rclone.conf was cut out, which left that remote broken after a restore.
+- Renaming a job does not carry a hand edit into the new script: it is kept as a copy and named, because the old text holds the old name in its paths.
+
+### Health checks and alerts
+
+- Disk health, the rule: a warning that was told stays open until the same disk, Btrfs filesystem or ZFS pool was checked again and passed. Asleep, unplugged, unreadable, not mounted or a missing tool is 'not checked': nothing is cleared, nothing is sent, no 'ok' check-in. Key: serial number; serial + WWN (else the port, else the device name) where two disks share a serial or have none; Btrfs by UUID, pools by name. Given up: the 30-day limit. A disk gone for good keeps the check-in from going back to 'ok' until it's forgotten.
+- 'Forget this disk' also covers a Btrfs filesystem or ZFS pool that isn't connected, because the same rule would otherwise keep it open for ever. When it can't be told whether something is connected, nothing is offered. After the last open warning is forgotten, the next daily check sends the 'ok' check-in, so the monitor doesn't stay red.
+- An alert names warnings still open on disks that weren't checked today, by model and serial instead of sdb, because that name may belong to another disk by now.
+- Known limit: where two disks share both serial and WWN, they're told apart by the port. If they swap bays, the healthy one's pass ends the other's warning; the failing disk is then reported as new at its next check.
+- A sync that waits for an answer isn't called overdue while its last run is recent and ended as held: its own reminder (weekly, daily or once) covers it. This narrows S7, 'overdue counts from the last good run'.
+- Reports say 'all healthy' only when every job was looked at. With a paused sync, or a job that never ran or is switched off, they say 'no problem found'.
+
+### Firewall, WireGuard, shares, SSH keys
+
+- The order of ufw's rules (one rule instead of a fourth patch). ufw takes the first rule that fits, and adds new ones at the end. (1) One rule per port, protocol and sender: a new one replaces it. (2) What is about less (one sender, one port) stands above what is about more and includes it. (3) A ban stays above every allow and limit it touches, unless rule 2 says otherwise; limit counts as letting in. (4) A new ban goes above every allow and limit it touches. Where an allow would have to go above a narrower ban to work, nothing is changed and the page says what to do. If the rules can't be read, an allow or limit goes to the end and that is said. Used by Add Rule, Turn ufw on, shares and WireGuard. Existing rules are never reordered by themselves.
+- ufw_rule_cmds and its helpers moved from the firewall add-on to the core (src/lib/11_firewall.py), because shares and WireGuard need the order too and work without the firewall add-on.
+- WireGuard deploy to a host whose tunnel runs: 'Restart it now with the new key' (default) or 'Not now' = nothing is installed there and the old key stays on both sides. If the new config doesn't start there, the old one is put back and started. If this computer can't take the new keys, no host is contacted. A running interface of that name that isn't from /etc/wireguard (NetworkManager's) is never taken down: another interface name is asked for.
+- WireGuard tunnels with several servers: 'Everything' goes to the peer that already gets all traffic, remembered for later; the others keep their own networks with every choice. 'Keep it as it is' is always offered for such tunnels.
+- The WireGuard kill switch blocks its users from the moment it is saved, also when the tunnel is down, as the form says. Before, a newly ticked one counted only after the tunnel's first start.
+- Key setup never makes a key over an existing one. If you ask for a brand-new key under a name that is taken, it is refused with the reason, with no override: another name does the same without locking anyone out.
+- SELinux: a shared folder that holds the home folder or keys isn't given Samba's label, because sshd is expected to refuse key logins then. For homes the switch samba_enable_home_dirs is used instead. What an earlier version labelled isn't undone by itself; the review and Stop Sharing show the two commands.
+- A new shared folder belongs to the person sharing it (or the first named user), not to root. Several named users: the SMB review says who can only read, and how to use a group.
+
+### Mounts, remotes and tools
+
+- A mount service you made yourself (or a system one) is never rewritten by a rename, a moved folder, the Doctor or 'rewrite all'. The app names the file and says to change it by hand. Why: editing someone's hand-written unit can break it, and a second unit next to it took the first one's mount away. For existing users: after renaming a remote, such a mount needs one change by hand.
+- Editing your own mount service in the form still makes one of ours in its place. Flags the app has no box for are carried over as they are, what can't be carried over is listed before you save, and your file is kept as .bak-backupmanager.
+- Not carried over on purpose: --daemon (and -wait, -timeout) because systemd starts and watches the mount itself, --ask-password because nobody sees the question, --fast-list because it does nothing on a mount.
+- In restic, Backrest, Borg and Kopia addresses only rclone:NAME: is an rclone remote. A bare b2:, s3: or nas: there belongs to the tool itself.
+- Deleting a remote together with its jobs asks for sudo first when root runs one of those syncs. Without it nothing is deleted.
+- A tool installed as a snap gets no update offer: its note already advises removing the snap, and the two would contradict each other.
+- Finding a file no longer stops at 30 snapshots per folder. The 5-minute limit stays, and what wasn't searched is said.
+
+### Containers and the rehearsal
+
+- Two jobs that stop the same container: the last one starts it. Each running job writes NAME.held (its process and the containers it needs stopped) beside its .resume note; the one that ends first leaves the container to the other. Only within one side: root's jobs and your own still share nothing, as decided on 2026-12-12. Across that line, a container that ran again before the backup ended is logged and alerted. Given up: a counter shared by root's and your jobs, which would let one side hold up the other.
+- A container that couldn't be started again stays noted and is tried at the job's next run; the Setup Doctor and the daily health check say it until then. Only containers: undo steps of virtual machines aren't repeated, because running them twice may not be safe. One that doesn't exist any more is said once. Nothing starts a container right after a reboot by itself: it's the next run, or you.
+- A sync with steps, and every Backrest plan, runs once at a time from before its steps on. A second run started by hand ends with 'already running' (exit 4). A plan's timer run that finds one going ends quietly, and the third in a row alerts, as the other engines do.
+- One recovery rehearsal at a time per computer (all share one network address). The monthly one waits up to 3 hours for another to end and up to 10 minutes for its VM to go, then says why it didn't run. Given up: an address for each rehearsal, because networks already defined on people's computers would have to be changed.
+- A container page that loses its connection keeps showing the last lists, marked as from before, and never asks for the sudo password on its own timed refresh: only 🔄 Refresh or opening the page does.
+- A rehearsal stack that holds only backup, sync or update tools counts as fine (left out on purpose). A service that should run but never got a container makes its stack a problem.
+- Whether a database is ready is asked over TCP inside its container (the image's first-start server doesn't listen there). A database set up to listen on its socket only would be reported as not started.
 
 ## How fixes are made and when a review is done (decided 2026-12-16)
 

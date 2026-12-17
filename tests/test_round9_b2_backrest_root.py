@@ -634,6 +634,24 @@ async def test_restoring_an_engine_job_into_a_closed_folder(bm, monkeypatch, shu
     await with_app(bm, monkeypatch, body)
 
 
+def _ssh(a):
+    return {"uri": "sftp:h:/x", "repo_flags": [f"-o 'sftp.args={a}'"]}
+
+
+# (ssh options an old imported plan may need for its login: harmless ones open it, anything that can run a program doesn't)
+SSH_FINE = [_ssh(a) for a in ("-i /root/.ssh/key", "-p 2222 -i /etc/bm/key", "-o ServerAliveInterval=30 -o ServerAliveCountMax=6", "-o IdentitiesOnly=yes")]
+SSH_BAD = [_ssh(a) for a in ("-o ProxyCommand=/x", "-i /home/alex/.ssh/key", "-i /root/../home/alex/key", "-F /root/x", "-i /root/k -oProxyCommand=x",
+                             "-I /root/lib.so", "-p 22;x", "-o LocalCommand=x", "-o Port=22\\nProxyCommand=x", "-i /root/k\n-o ProxyCommand=x")]
+
+
+def test_harmless_ssh_options_open_an_old_plan():
+    for kw in SSH_FINE:
+        assert not BM.root_restic_problem(BM.br_split_flags(kw["repo_flags"]), kw["uri"]), kw
+        assert BM.br_flags_problem([kw]), kw      # (root's own timed job: as before)
+    for kw in SSH_BAD:
+        assert BM.root_restic_problem(BM.br_split_flags(kw["repo_flags"]), kw["uri"]), kw
+
+
 def test_the_restore_script_refuses_what_the_app_refuses(tmp_path):
     """Its own short copy of the gate; and root's old login file doesn't choose rclone's settings there either."""
     import re
@@ -656,7 +674,7 @@ def test_the_restore_script_refuses_what_the_app_refuses(tmp_path):
     for kw in ({"uri": "sftp:h:/x", "repo_flags": ["-o sftp.command=/x"]}, {"uri": "sftp:h:/x", "repo_flags": ["-o", "rclone.program=/x"]},
                {"repo_flags": ["--password-command=/x"]}, {"uri": "rclone::sftp,ssh=/x:y"}, {"uri": "rclone:nas,ssh=/x:y"}, {"uri": "sftp:-oProxyCommand=x:/y"},
                {"uri": "/srv/a,b"}, {"uri": "rclone:nas:a,b/c:d"}, {"uri": "sftp:me@h:/x-y"}, {"uri": "rest:https://u:p@h:8000/a,b"}, {"uri": "s3:s3.example.com/b"},
-               {"repo_flags": ["--compression max", "--limit-upload=5"]}):
+               {"repo_flags": ["--compression max", "--limit-upload=5"]}, *SSH_FINE, *SSH_BAD):
         p = plan_of(**kw)
         assert opens(**kw) == (not BM.root_restic_problem(BM.br_split_flags(p["repo_flags"]), p["uri"])), kw
     assert opens()

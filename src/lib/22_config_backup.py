@@ -682,7 +682,9 @@ class Backrest(Restic):
             try: s.flags += shlex.split(str(f))
             except ValueError: s.flags.append(str(f))
         # (the settings are a file of the user's, and root runs this: nothing in them may name a program. The app refuses the same)
-        if any(re.search(r"\.(program|command|args)\b|--password-command|--stdin-from-command", f, re.I) for f in s.flags) or \
+        # (ssh options that can't: a key in root's own places, a port, keep-alive)
+        fine = r"^(-o|--option=)?sftp\.args=(\s*(-i\s*/(root|etc)/(?!\S*\.\.)[\w./-]+|-p\s*\d+|-[46Cq]|-o\s*(ServerAlive(Interval|CountMax)|ConnectTimeout|Port)[ =]\d+|-o\s*(IdentitiesOnly|BatchMode)[ =]yes)(?=\s|$))*\s*$"
+        if any(re.search(r"\.(program|command|args)\b|--password-command|--stdin-from-command", f, re.I) and not re.match(fine, f) for f in s.flags) or \
                 re.match(r"(rclone:)?(:|[^/:]*,)|sftp:(//)?([^/@]*@)?-", d["uri"]):
             raise No(f"{d['name']}: an option in its settings (repo_flags or its address) would make root run a program, so it isn't opened. Take it out there")
         # (never the config your user can change, only root's own copy of it: a line in it could run a program as root)

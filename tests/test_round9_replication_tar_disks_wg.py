@@ -33,6 +33,8 @@ def test_replication_of_a_folder_right_under_the_top(tmp_path):
         elif os.path.isdir(f"/{d}"):
             pytest.skip("needs a system with /usr merged")
     (root / "bmsub" / "who").write_text("me")
+    if os.path.isdir("/etc/alternatives"):                 # (awk is a link through it on Debian and Ubuntu)
+        shutil.copytree("/etc/alternatives", root / "etc" / "alternatives", symlinks=True)
     script = rep.script("home", "/bmsub", target="/t/there")
     (tmp_path / "job.sh").write_text(script)
     box = (f'cd "{tmp_path}" || exit 1; R="$PWD/root"; mount --bind /usr "$R/usr" && mount --rbind /proc "$R/proc" && '
@@ -43,6 +45,7 @@ def test_replication_of_a_folder_right_under_the_top(tmp_path):
         pytest.skip("can't mount in a user namespace here")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "incremental: " in r.stdout and len(rep.copies()) == 2
+    assert "command not found" not in r.stdout + r.stderr, r.stderr
     assert (root / ".bmrep-bmsub").is_dir()
 
 
@@ -189,6 +192,13 @@ def test_the_system_inside_it_is_seen(monkeypatch, luks):
     # mounted: no override, also when it's protected
     by, rows = _disks(monkeypatch, holds=inside, luks=luks, mounted="/")
     assert "in use (/)" in BM.device_guard(by["sdx2"], rows, BM.protected_devices(), delete=True)[0]
+    assert "rescue USB" in BM.device_guard(by["sdx2"], rows, {}, delete=True)[0]
+    # swap (sda5 on many older Ubuntu installs) can't be "unmounted": how to let it go is said
+    by, rows = _disks(monkeypatch, luks=luks, mounted="[SWAP]")
+    block = BM.device_guard(by["sdx2"], rows, {inside: "swap space in use"}, delete=True)[0]
+    assert f"swapoff {inside}" in block and "Unmount" not in block
+    by, rows = _disks(monkeypatch, luks=luks, mounted="/music")
+    assert "Unmount it first" in BM.device_guard(by["sdx2"], rows, {}, delete=True)[0]
 
 
 def test_fstab_and_crypttab_of_what_is_inside(monkeypatch, tmp_path):
@@ -295,7 +305,8 @@ def test_parted_takes_what_is_inside_too(tmp_path):
 
 
 # ---------------------------------------------------------------- 4: a tunnel's own networks aren't this computer's LAN
-ROUTES = [("192.168.1.0/24", "eth0"), ("10.9.0.0/24", "office"), ("10.20.0.0/16", "office"), ("10.8.0.0/24", "corp"), ("172.17.0.0/16", "docker0")]
+ROUTES = [("192.168.1.0/24", "eth0"), ("10.9.0.0/24", "office"), ("10.20.0.0/16", "office"), ("10.8.0.0/24", "corp"), ("10.5.0.0/24", "branch"),
+          ("172.17.0.0/16", "docker0")]
 
 
 def _ip(monkeypatch, routes=ROUTES, typed=True):
@@ -303,7 +314,7 @@ def _ip(monkeypatch, routes=ROUTES, typed=True):
         if cmd[:3] == ["ip", "-4", "-j"]:
             return 0, json.dumps([{"dst": d, "dev": v, "scope": "link"} for d, v in routes])
         if cmd[:4] == ["ip", "-j", "link", "show"]:
-            return (0, {"wireguard": '[{"ifname": "office"}]', "tun": '[{"ifname": "corp"}]'}[cmd[-1]]) if typed else (0, "")
+            return (0, {"wireguard": '[{"ifname": "office"}]', "tun": '[{"ifname": "corp"}]', "ovpn": '[{}, {"ifname": "branch"}]'}.get(cmd[-1], "")) if typed else (0, "")
         return 1, ""
     monkeypatch.setattr(BM, "_run_quiet", run)
 

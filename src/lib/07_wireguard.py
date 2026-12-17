@@ -92,7 +92,7 @@ def local_lan_networks() -> list[str]:
     # (tunnels by what they are, not only by name: an imported one is called after its file. Its own networks counted as this
     # computer's LAN were kept OUT of it, and after "Everything" nearly the whole internet was)
     tunnels = set()
-    for kind in ("wireguard", "tun"):
+    for kind in ("wireguard", "tun", "ovpn", "ovpn-dco"):      # (ovpn: OpenVPN's, done by the kernel)
         rc2, links = _run_quiet(["ip", "-j", "link", "show", "type", kind], timeout=10)
         with contextlib.suppress(ValueError, TypeError, AttributeError):
             tunnels |= {x.get("ifname", "") for x in json.loads(links or "[]")} if rc2 == 0 else set()

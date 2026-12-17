@@ -465,7 +465,10 @@ def device_guard(dev: dict, devices: list[dict], protected: dict[str, str], dele
     for k in family:
         mps = [m for m in (by_path.get(k) or {}).get("mounts", []) if m]
         if mps:
-            return f"{k} is in use ({', '.join(mps)}). Unmount it first (fstab page → ⏏ Unmount).", None
+            how = ("That's the running system: it can only be done from another one, a rescue USB for example." if "/" in mps else
+                   f"Turn the swap off first (sudo swapoff {k}), and switch off its line in /etc/fstab." if mps == ["[SWAP]"] else
+                   "Unmount it first (fstab page → ⏏ Unmount).")
+            return f"{k} is in use ({', '.join(mps)}). {how}", None
     # one filesystem over several disks (Btrfs RAID): only one of them shows as mounted, the others are just as busy
     for k in family:
         d = by_path.get(k) or {}

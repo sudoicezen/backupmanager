@@ -1067,7 +1067,8 @@ def br_places_comment(job: dict) -> str:
 def br_links_seen(d: dict) -> dict[str, dict]:
     """One destination's folders that are reached through a link: where each leads, for the restore script on a computer where
     the link isn't there. name: what the folder is called in the snapshots (at Backrest's container paths: the mapping says it).
-    mount: the disk it's on ("": not known). links: the links on the way, each with where it leads, in the order to make them."""
+    mount: the disk it's on ("": not known). links: the links on the way, each with where it leads, in the order to make them.
+    was: what it was called before it led here (the snapshots made until then hold it under that name)."""
     real, maps = bool(d.get("real_paths")), d.get("maps") or []
     names = {h.rstrip("/") or "/": x for h, x in br_reads(d)[2].items()} if real else {}
     if real:
@@ -1076,8 +1077,11 @@ def br_links_seen(d: dict) -> dict[str, dict]:
         folders = [m["host"] for m in maps] or list(d.get("paths") or [])
     old, out = d.get("links_seen") or {}, {}
     for h in dict.fromkeys(x.rstrip("/") or "/" for x in folders if x.startswith("/")):
-        r = root_realpath(h)
-        if r in (h, "/"):
+        r, before = root_realpath(h), old.get(h) or {}
+        if r == "/" or (r == h and not before):
+            continue
+        if r == h and not os.path.lexists(h):      # (the link isn't there right now - gone, or on a disk that's away: what was seen holds)
+            out[h] = before
             continue
         links, at = [], ""
         for part in h.strip("/").split("/"):
@@ -1086,7 +1090,6 @@ def br_links_seen(d: dict) -> dict[str, dict]:
                 links.append([f"{at}/{part}", to])
             at = to.rstrip("/")
         mount = _mount_of(r)[1]
-        before = old.get(h) or {}
         if mount == "/":      # (an empty folder: the bare place of a disk that isn't connected now looks just like that)
             try:
                 mount = "/" if os.listdir(r) else ""
@@ -1098,7 +1101,10 @@ def br_links_seen(d: dict) -> dict[str, dict]:
             mount = before["mount"]      # (its disk is away: what was seen when it was there holds)
         out[h] = {"real": r, "mount": mount, "links": links}
         if not maps or real:
-            out[h]["name"] = names.get(h) or (h if real else br_given(h, r))
+            out[h]["name"] = now = names.get(h) or (h if real else br_given(h, r))
+            past = [x for x in dict.fromkeys([before.get("name"), *(before.get("was") or [])]) if x and x != now]
+            if past:
+                out[h]["was"] = past[:5]
     return out
 
 

@@ -540,7 +540,7 @@ def shown(t): return time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t els
 
 # ----- backups: snapshots (newest first), the files in one, and bringing chosen ones back -----
 class Restic:
-    note, root, flags, stamps, tops = "", False, [], False, ()
+    note, root, flags, stamps, tops, newest = "", False, [], False, (), 0
     def __init__(s, j, n):
         r = ([{"repo": j["repo"], "password_file": j.get("password_file"), "env_file": j.get("env_file", "")}] + list(j.get("extra_repos") or []))[n - 1]
         tag = j.get("tag") or j["name"]
@@ -555,7 +555,8 @@ class Restic:
     def snaps(s, src, frm):
         a = ["restic", *s.flags, "snapshots", "--json", "--tag", s.tag] + (["--host", s.host] if s.host else [])
         L = json.loads(call(a, s.pre, s.root) or b"[]") or []
-        s.tops = next((x.get("paths") or [] for sid, _ in newest_first([(x["id"], moment(x["time"])) for x in L]) for x in L if x["id"] == sid), ())
+        new = newest_first([(x["id"], moment(x["time"])) for x in L])[:1]      # (its newest of all, whatever it holds)
+        s.newest, s.tops = new[0][1] if new else 0, next((x.get("paths") or [] for x in L if new and x["id"] == new[0][0]), ())
         L = [x for x in L if any(under(frm, p.rstrip("/") or "/") or under(p, frm.rstrip("/") or "/") for p in x.get("paths") or [frm])]
         return newest_first([(x["id"], moment(x["time"])) for x in L])
     def files(s, sid, frm):
@@ -696,8 +697,8 @@ class Tar:
         for x in s.read(sid, "LC_ALL=C tar --quoting-style=escape -t").split(b"\n"):
             x = re.sub(rb"\\([0-7]{3}|.)", lambda m: bytes([int(m.group(1), 8)]) if len(m.group(1)) == 3 else {b"n": b"\n", b"t": b"\t", b"r": b"\r", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"v": b"\v"}.get(m.group(1), m.group(1)), x)
             if x: out.append((os.path.join(s.base, os.fsdecode(x)).rstrip("/"), x.endswith(b"/"), 0))
-        if any(p == frm.rstrip("/") and not d for p, d, _ in out):      # (one file - or the folder was a link by then? Only the long list says)
-            if s.read(sid, f"LC_ALL=C tar --no-wildcards -tv -- {shlex.quote(os.path.relpath(frm, s.base))}").startswith(b"l"): s.links.add(frm.rstrip("/"))
+        for f in {p for p, d, _ in out if not d} & {x.rstrip("/") for x in s.src}:      # (one file - or the folder was a link by then? Only the long list says)
+            if s.read(sid, f"LC_ALL=C tar --no-wildcards -tv -- {shlex.quote(os.path.relpath(f, s.base))}").startswith(b"l"): s.links.add(f)
         return out
     def bring(s, sid, frm, to, miss, over):      # (members as they're called in the archive; another user name's folder goes to this one)
         rel = os.path.relpath(frm, s.base)
@@ -730,8 +731,9 @@ def plan_folders(d):      # what one destination of a Backrest plan reads: (the 
         out += L or [(p, p)]
     return list(dict.fromkeys(out))
 def places(kind, j, ns=None):      # every folder of the job, as each of its places calls it → {here: the folder as the settings call it, to: where its files are,
-    # names: {place: what it's called in the backups there, newest way first}, inner: {name: what's in it but is another folder of the job}, mount, links}
-    if kind != "backrest": return [{"here": s, "to": s, "names": dict.fromkeys(range(1, len(dests(kind, j)) + 1), [was(s)]), "inner": {}, "mount": "", "links": []} for s in sources(j)]
+    # names: {place: what it's called in the backups there, newest way first}, inner: {name: what's in it but is another folder of the job}, mount, links,
+    # points: [(a folder in it that the plan mounts another one on, that one)]}
+    if kind != "backrest": return [{"here": s, "to": s, "names": dict.fromkeys(range(1, len(dests(kind, j)) + 1), [was(s)]), "inner": {}, "mount": "", "links": [], "points": []} for s in sources(j)]
     D, out = [j] + list(j.get("merged_plans") or []), {}
     for n in ns or [n for n in range(1, len(D) + 1) if not off(kind, j, n)] or range(1, len(D) + 1):
         d, mine = D[n - 1], []
@@ -740,15 +742,17 @@ def places(kind, j, ns=None):      # every folder of the job, as each of its pla
             # and not on a new computer. Without that note: where it leads here, if it does)
             k = (d.get("links_seen") or {}).get(here) or {}
             to = k.get("real") or os.path.realpath(here)
-            N = [name] if d.get("maps") and not d.get("real_paths") else [k.get("name") or to, to, here, name]
+            N = [name] if d.get("maps") and not d.get("real_paths") else [k.get("name") or to, to, here, *(k.get("was") or []), name]
             N = list(dict.fromkeys(y for x in N for y in (was(x), x)))
-            e = out.setdefault(to, {"here": here, "to": to, "names": {}, "inner": {}, "mount": k.get("mount", ""), "links": []})
+            e = out.setdefault(to, {"here": here, "to": to, "names": {}, "inner": {}, "mount": k.get("mount", ""), "links": [], "points": []})
+            e["mount"] = e["mount"] or k.get("mount", "")
             e["links"] += [x for x in k.get("links") or [] if x not in e["links"]]
             e["names"].setdefault(n, []); e["names"][n] += [x for x in N if x not in e["names"][n]]
             mine.append((to, was(name)))
         # (a disk mounted inside another folder of the plan: its files go to its own place, never into the folder around it)
         for to, name in mine:
             for x in out[to]["names"][n]: out[to]["inner"].setdefault(x, []).extend(y for t, y in mine if y != x and under(y, x) and t != to and not under(t, to))
+            if d.get("maps") and not d.get("real_paths"): out[to]["points"] += [(to.rstrip("/") + y[len(was(name).rstrip("/")):], t) for t, y in mine if y != was(name) and under(y, was(name))]
     return list(out.values())
 
 def jobs():
@@ -784,13 +788,17 @@ def pin(p):
             return dict(x.split("=", 1) for x in t.splitlines() if "=" in x)
         except (OSError, ValueError): pass
     return {}
+def mounted(mp):      # (a folder mounted at another place of the same disk - a bind mount - is on the list, and looks like no mount point)
+    try: L = [re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), x.split()[4]) for x in open("/proc/self/mountinfo", "rb")]
+    except OSError: L = []
+    return os.path.ismount(mp) or os.fsencode(os.path.realpath(mp)) in L
 def away(p, mp=""):   # the drive or share this folder was on isn't connected: files brought "back" would fill the system disk instead. (mp: known already)
     mp = mp or pin(p).get("mount", "")
-    if mp and mp not in ("/", "/home", "/var", "/srv", "/opt", "/usr") and not under(HOME, mp): return "" if os.path.ismount(mp) else mp
+    if mp and mp not in ("/", "/home", "/var", "/srv", "/opt", "/usr") and not under(HOME, mp): return "" if mounted(mp) else mp
     if not mp and p.startswith(("/media/", "/run/media/", "/mnt/")):
         a = p
         while not os.path.isdir(a): a = os.path.dirname(a)
-        if os.stat(a).st_dev == os.stat("/").st_dev: return p
+        if os.stat(a).st_dev == os.stat("/").st_dev and not any(mounted(a[:n]) for n, c in enumerate(a + "/") if n and c == "/"): return p
     return ""
 def skipped(n): return any(fnmatch.fnmatchcase(n, x) for x in SKIP)
 def has_files(p):      # (anything but markers and temporary files)
@@ -822,15 +830,19 @@ def in_copy(R, names, to, inner):     # its newest snapshots there that hold fil
             inside = [(p, d) for p, d in inside if p and p.split("/")[-1] not in LEFT and not under(os.path.join(to, p), NOTES)]     # (notes of a restore that was going on)
             if any(not d for _, d in inside): return sid, when, inside, next((m for p, d, m in R.last[1] if p == base and d), 0), when != L[0][1], False, f
     return None
-def not_there(E, P, R):     # why no backup holds files of this folder: never "there's nothing" when they may be there under another name
-    link = any(getattr(r, "link", "") for r in R if r)
-    why = "only the link itself is in the backups there, not the files it led to" if link else "no backup there holds files of it"
-    if E["links"]: return why + f" (looked for as {' and '.join(dict.fromkeys(x for L in E['names'].values() for x in L))})"
+def unknown(P, R):     # folders in the newest backups that aren't in the settings under any name
     known = [x for e in P for L in e["names"].values() for x in L]
-    other = sorted({x for r in R if r for x in getattr(r, "tops", ()) if not any(under(x, y) or under(y, x) for y in known)})
-    if other: why += (f". But they hold {', '.join(other[:5])}{', …' if len(other) > 5 else ''}, which isn't in the settings by that name: if {E['here']} was a link to "
-                      f"{'that' if len(other) == 1 else 'one of those'}, its files are there. Make the link again (sudo ln -s {shlex.quote(other[0]) if len(other) == 1 else 'FOLDER'} {shlex.quote(E['here'])}) and run this script again")
-    return why
+    return sorted({x for r in R if r for x in getattr(r, "tops", ()) if not any(under(x, y) or under(y, x) for y in known)})
+def they_hold(E, L):
+    one = len(L) == 1
+    x = f"they hold {', '.join(L[:5])}{', …' if len(L) > 5 else ''}, which isn't in the settings by that name: if {E['here']} was a link to {'that' if one else 'one of those'}"
+    if E["links"]: return x + " when they were made, its files are there: bring them back by hand"
+    return x + f", its files are there. Make the link again (sudo ln -s {shlex.quote(L[0]) if one else 'FOLDER'} {shlex.quote(E['here'])}) and run this script again"
+def not_there(E, P, R):     # why no backup holds files of this folder: never "there's nothing" when they may be there under another name
+    why = "only the link itself is in the backups there, not the files it led to" if any(getattr(r, "link", "") for r in R if r) else "no backup there holds files of it"
+    if E["links"]: why += f" (looked for as {' and '.join(dict.fromkeys(x for L in E['names'].values() for x in L))})"
+    L = unknown(P, R)
+    return why + (". But " + they_hold(E, L) if L else "")
 def check_backup(kind, j, only):
     # every place that is on is asked; those whose copy is as new as the newest (within a day: one run fills them one after the other)
     # are each compared: a USB drive last plugged in a month ago is never taken for the newest
@@ -872,8 +884,14 @@ def check_backup(kind, j, only):
             res.append({"to": to, "dir": at, "frm": old, "one": inside[0][0] if one else "", "at": n, "state": "ok" if not miss else "empty" if len(miss) == len(files) and not cut else "part", "cut": len(cut), "mine": len(mine), "mine_eg": mine[:3], "sid": sid, "when": shown(when),
                         "older": older, "n": len(miss), "miss": top, "all": files if rest else [], "eg": miss[:3], "mode": mode, "odd": len(odd), "note": R[n].note, "off": off(kind, j, n)})
             if E["here"] != to: res[-1]["here"] = E["here"]
+            # (an older copy under the old name, and the newest ones hold a folder nobody knows here: the newer files are probably in that one)
+            L = unknown(P, [R[n]]) if kind == "backrest" and R[n].newest > when else []
+            if L: res[-1].update(state="unsure", hint="the newest backups hold nothing under that name. But " + they_hold(E, L))
             if miss and (R[n].note or off(kind, j, n)): res[-1]["state"] = "unsure"
             if not miss and off(kind, j, n): res[-1]["state"] = "unsure"
+    for a, t in dict.fromkeys(tuple(x) for E in P for x in links_other(E) if not away(E["to"], E["mount"] or pin(E["here"]).get("mount", ""))):
+        res.append({"to": a, "state": "elsewhere", "why": f"{a} was a link to {t} on the old computer. Something else is there now, and is left as it is: the job would read that. "
+                    f"Move it away (sudo mv {shlex.quote(a)} {shlex.quote(a + '.other')}) and run this script again: it makes the link"})
     for n, why in bad:
         if not any(r["state"] == "error" for r in res): res.append({"to": dests(kind, j)[n - 1], "state": "unseen", "why": why})
     return res
@@ -1047,11 +1065,14 @@ for d in reversed(need):
     if os.geteuid()==0 and s.st_uid: os.chown(d,s.st_uid,s.st_gid)
 print(1 if need else 0)"""
     return py(code, to, root=root).strip() == b"1"
-def put_links(E):     # the links on the way to this folder that aren't here, made again. What's there under that name stays
+def links_other(E):     # what's here under the name of one of the links on the way, and leads somewhere else: the job would read that, not what came back
+    code = "import os,sys\nfor a,t in zip(sys.argv[1::2],sys.argv[2::2]): print(int(os.path.lexists(a) and os.path.realpath(a)!=os.path.realpath(t)))"
+    return [x for x, n in zip(E["links"], py(code, *[y for x in E["links"] for y in x], root=True).split()) if n == b"1"] if E["links"] else []
+def put_links(E):     # the links on the way to this folder that aren't here, made again. What's there under that name stays (the check says it)
     for at, to in E["links"]:
         x = call([sys.executable or "python3", "-I", "-c", """import os,sys
 a,t=sys.argv[1:]
-if os.path.lexists(a): print('' if os.path.realpath(a)==os.path.realpath(t) else f'{a} was a link to {t} on the old computer. It leads somewhere else here, and is left as it is'); sys.exit()
+if os.path.lexists(a): sys.exit()
 if not os.path.isdir(t): print(f'{a} was a link to {t}: not made again, as {t} is not there'); sys.exit()
 if a.split('/')[1] in ('etc','usr','bin','sbin','lib','lib32','lib64','libx32','boot','dev','proc','sys'): print(f'{a} was a link to {t}: make it yourself, it is in a folder of the system'); sys.exit()
 need,d=[],os.path.dirname(a)
@@ -1061,6 +1082,9 @@ for x in need[::-1]: os.mkdir(x,0o755); os.chown(x,s.st_uid,s.st_gid)
 os.symlink(t,a); os.lchown(a,s.st_uid,s.st_gid)
 print(f'made the link again: {a} -> {t}')""", at, to], root=True).decode(errors="replace").strip()
         if x: print(x)
+def put_points(E):     # (the empty folders the plan's script mounts its other folders on: without them every run fails)
+    for p, t in dict.fromkeys(E["points"]):
+        if there(E["to"], True) and there(t, True) and subprocess.call([*SUDO, "test", "-e", p]) != 0: folder(p, True)
 def put_marker(p, crumbs, here=""):    # the folder is the right one, and whole: its own .sync marker back (never over another one)
     if not local(p):
         return
@@ -1089,13 +1113,13 @@ elif KC == "some":     # --from=local|cloud: its places of that kind (nothing: a
 elif KC == "place":
     kind, j = J[KARG[0]]
     for n in ([int(KARG[1])] if len(KARG) > 1 else range(1, len(dests(kind, j)) + 1)): print(f"{n}) {dests(kind, j)[n - 1]}" + (" (switched off: may be old)" if off(kind, j, n) else ""))
-elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure | blind | nocopy | half | away | error; then what to say
+elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure | elsewhere | blind | nocopy | half | away | error; then what to say
     kind, j = J[KARG[0]]; only = [int(n) for n in KARG[1:]]
     try: res = (check_sync if kind == "sync" else lambda j, o: check_backup(kind, j, o))(j, only)
     except (No, OSError, KeyError, IndexError, ValueError) as e: res = [{"to": "", "state": "error", "why": str(e) or type(e).__name__}]
     with open(f"{W}/chk.json", "w") as fh: json.dump(res, fh)
     S = [r["state"] for r in res]
-    print(next((x for x in ("error", "away", "half", "unsure", "empty", "part", "nocopy", "blind") if x in S), "ok"))
+    print(next((x for x in ("error", "away", "half", "unsure", "empty", "part", "elsewhere", "nocopy", "blind") if x in S), "ok"))
     said = set()
     for r in res:
         s, t = r["state"], r["to"]
@@ -1107,6 +1131,7 @@ elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure 
             said.add(x)
         elif s == "empty": print(f"EMPTY or gone: {t} - {r['n']} file(s) are in {of}")
         elif s in ("part", "unsure"):
+            if r.get("hint"): print(f"can't tell for {t}: {r['hint']}")
             print(f"{t}: " + (" and ".join(x for x in (f"{r['n'] - r.get('cut', 0)} file(s) in {of} aren't here" if r["n"] > r.get("cut", 0) else "",
                 f"{r.get('cut')} file(s) were only brought back in part, by a restore that didn't finish (they're in {of})" if r.get("cut") else "", f"{r.get('newer')} file(s) are " + ("newer" if r.get("how") == "time" else "different") + f" in {of}" if r.get("newer") else "") if x) or f"everything in {of} is here") + eg)
             if r.get("two"): print("  (this two-way sync would delete them on the other side too)")
@@ -1116,10 +1141,12 @@ elif KC == "check":     # KEY [N…] → first line: ok | part | empty | unsure 
         elif s == "half": print(f"{t}: {r['n']} file(s) were only brought back in part, by a restore that didn't finish{eg}. Bring them back with the backup job they came from first: this sync would put them over the good copies")
         elif s == "away": print(f"{r['why']} isn't connected (the drive or share it's on)")
         elif s == "nocopy": print(f"can't tell for {t}: {r['why']}")
+        elif s == "elsewhere": print(r["why"])
         elif s == "unseen": print(f"not looked at: {t} - {r['why']}. If it holds newer files, run this again when it's there")
         elif s == "blind": print(f"not looked at: {t} - {r['why']}. This sync deletes there what isn't here, so it stays off until that was compared")
         else: print(f"couldn't look: {r['why']}")
-        if r.get("here", t) != t: print(f"  ({r['here']} in the settings: a link led from there to {t})")
+        if r.get("here", t) != t and (s, t) not in said: print(f"  ({r['here']} in the settings: a link led from there to {t})")
+        said.add((s, t))
         if r.get("note"): print(f"  ({r['note']})")
         if r.get("mine"): print(f"  ({r['mine']} file(s) here were changed after a restore that didn't finish, and are left as they are - have a look at them: {', '.join(r['mine_eg'])}{', …' if r['mine'] > 3 else ''})")
         if r.get("older"): print(f"  (newer backups hold nothing of {t}: this is the newest that does)")
@@ -1183,9 +1210,9 @@ elif KC in ("bring", "whole"):     # KEY: what the last check found missing come
     if bad:
         print("\n".join(bad)); sys.exit(1)
     try:
-        for E in places(kind, j) if kind == "backrest" else []: put_links(E)
+        for E in places(kind, j) if kind == "backrest" else []: put_links(E); put_points(E)
     except (No, OSError) as e:
-        print(f"a link couldn't be made again: {e}")
+        print(f"a link or a folder to mount on couldn't be made again: {e}")
 elif KC == "fine":     # "it's fine as it is": what its restores left is as it should be
     for n in notes():
         if n["key"] == KARG[0]: drop_note(n["file"])
@@ -1195,7 +1222,7 @@ elif KC == "marker":
         if kind == "sync" and os.path.isdir(real(j["source"])): put_marker(real(j["source"]), j.get("crumbs"))
         for E in places(kind, j) if kind != "sync" else []:
             if os.path.isdir(E["to"]): put_marker(E["to"], j.get("crumbs"), E["here"])
-            put_links(E)
+            put_links(E); put_points(E)
     except (No, OSError) as e:
         print(e); sys.exit(1)
 elif KC == "twoway":
@@ -1577,10 +1604,10 @@ bring() {   # bring KEY [whole] → true when nothing is missing any more
     # shellcheck disable=SC2086
     look "$1" $ONLY; say "$SAID" | sed 's/^/   /'
     [ "${KINDOF[$1]}" = sync ] && BACKSYNC=1
-    [ -n "$bad" ] || { [ "$ST" = ok ]; return; }
+    [ -z "$bad" ] && [ "$ST" = ok ] && return 0
     # (it ended with an error: never "whole", whatever it looks like)
-    [ "$ST" = ok ] && { ST=unsure; SAID="bringing its files back ended with an error: ${E%%$'\n'*}"; say "   But $SAID"; }
-    WHY[$1]=$(grep -v '^whole: ' <<<"$SAID" | head -n 1)
+    [ -n "$bad" ] && [ "$ST" = ok ] && { ST=unsure; SAID="bringing its files back ended with an error: ${E%%$'\n'*}"; say "   But $SAID"; }
+    WHY[$1]=$(grep -v '^whole: \|^  (' <<<"$SAID" | head -n 1)
     return 1
 }
 agree() { local AG; read -r -p "   Type I agree to continue: " AG </dev/tty || AG=""; [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "   Skipped."; return 1; }; }
@@ -1599,7 +1626,7 @@ decide() {   # decide KEY [last] → PLAN[KEY]: on | pause
             look "$key"; say "$SAID" | sed 's/^/   /'
         fi
         if [ "$ST" = ok ]; then PLAN[$key]=on; return; fi
-        WHY[$key]=$(grep -v '^whole: ' <<<"$SAID" | head -n 1)
+        WHY[$key]=$(grep -v '^whole: \|^  (' <<<"$SAID" | head -n 1)
         PLAN[$key]=pause
         # (a folder that's the copy of another job's, or the other way round: asked again once the others were looked at)
         [ "$ST" = nocopy ] && [ "${2:-}" != last ] && { PLAN[$key]=later; say "   Looked at again after the others."; return; }

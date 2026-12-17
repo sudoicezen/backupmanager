@@ -207,7 +207,7 @@ def test_a_disk_mounted_inside_goes_to_its_own_place(tmp_path):
         assert D("check", "backrest:p")[0] == "empty"
         D(how, "backrest:p")
         assert (a / "f").read_text() == "a" and (a / "in/f").read_text() == "in" and (b / "f").read_text() == "pic"
-        assert not (a / "in/pics/f").exists()
+        assert os.listdir(a / "in/pics") == []                       # (what the plan's script mounts the other one on: without it every run failed)
         assert D("check", "backrest:p")[0] == "ok"
         shutil.rmtree(a)
         shutil.rmtree(b)
@@ -234,7 +234,112 @@ def test_links_into_a_home_under_another_user_name(tmp_path):
     assert not old.exists() and D("check", "backrest:p")[0] == "ok"
 
 
+def test_a_link_higher_up_that_leads_elsewhere_here(tmp_path):
+    """/srv -> /disk on the old computer, a folder /srv on the new one: the job was turned on, and backed up what's in that one."""
+    _needs("restic")
+    disk, up = folder(tmp_path / "disk/photos", "photo"), tmp_path / "srv"
+    up.symlink_to(tmp_path / "disk")
+    plan = plan_of(uri=str(tmp_path / "repo"), paths=[str(up / "photos")])
+    _snap(tmp_path, plan, up / "photos")
+    BM.br_note_links(plan)
+    up.unlink()
+    folder(up / "photos", "another")
+    D = _kit(tmp_path, plan)
+    out = D("check", "backrest:p")
+    assert out[0] == "elsewhere" and any(str(up) in x and "left as it is" in x for x in out), out
+    (disk / "f").unlink()
+    assert D("check", "backrest:p")[0] == "empty"                    # (its files come back first)
+    D("bring", "backrest:p")
+    assert D("check", "backrest:p")[0] == "elsewhere" and (disk / "f").read_text() == "photo" and (up / "photos/f").read_text() == "another"
+
+
+@pytest.mark.parametrize("real", [False, True])
+def test_without_the_note_an_old_copy_never_passes_for_the_newest(tmp_path, real):
+    """Older snapshots hold the folder under its old name, the newest ones the place the link led to: a copy of years ago came back, "whole"."""
+    _needs("restic")
+    disk, link = _linked(tmp_path)
+    ct = folder(tmp_path / "ct", "years ago")
+    plan = plan_of(uri=str(tmp_path / "repo"), **({"paths": [str(ct)], "maps": [{"host": str(link), "snap": str(ct)}], "real_paths": True} if real else {"paths": [str(link)]}))
+    if real:
+        _snap(tmp_path, plan, ct, when="2020-12-01 10:00:00")
+    else:
+        link.unlink()
+        _snap(tmp_path, plan, folder(link, "years ago"), when="2020-12-01 10:00:00")
+        shutil.rmtree(link)
+    _snap(tmp_path, plan, disk)
+    link.unlink(missing_ok=True)
+    shutil.rmtree(disk)
+    D = _kit(tmp_path, plan)
+    out = D("check", "backrest:p")
+    assert out[0] == "unsure" and str(disk) in out[1] and f"ln -s {disk} {link}" in out[1], out
+    link.symlink_to(disk)
+    D("check", "backrest:p")
+    D("bring", "backrest:p")
+    assert (disk / "f").read_text() == "photo" and D("check", "backrest:p")[0] == "ok"
+
+
+@pytest.mark.parametrize("now", ["link", "folder"])
+def test_the_link_was_changed_and_no_backup_made_since(tmp_path, now):
+    """The snapshots hold the place it led to before: the settings say so, and it goes where the plan reads now."""
+    _needs("restic")
+    disk, link = _linked(tmp_path)
+    plan = plan_of(uri=str(tmp_path / "repo"), paths=[str(link)])
+    _snap(tmp_path, plan, disk)
+    BM.br_note_links(plan)
+    link.unlink()
+    BM.br_note_links(plan)                                           # (gone right now: what was seen holds)
+    assert plan["links_seen"][str(link)]["real"] == str(disk)
+    if now == "link":
+        (tmp_path / "disk2").mkdir()
+        link.symlink_to(tmp_path / "disk2")
+    else:
+        link.mkdir()
+    to = tmp_path / "disk2" if now == "link" else link
+    for _ in range(2):
+        BM.br_note_links(plan)
+        assert plan["links_seen"][str(link)]["real"] == str(to) and plan["links_seen"][str(link)]["was"] == [str(disk)], plan
+    shutil.rmtree(disk)
+    link.unlink() if now == "link" else link.rmdir()
+    D = _kit(tmp_path, plan)
+    assert D("check", "backrest:p")[0] == "empty"
+    D("bring", "backrest:p")
+    assert (to / "sub/f").read_text() == "deep" and link.is_symlink() == (now == "link") and not disk.exists() and D("check", "backrest:p")[0] == "ok"
+
+
+def test_a_folder_mounted_from_the_same_disk_is_connected(tmp_path):
+    """A bind mount of a folder of the same disk: "isn't connected", for ever."""
+    _needs("restic")
+    if not shutil.which("unshare") or subprocess.run(["unshare", "-rm", "true"], capture_output=True).returncode:
+        pytest.skip("no private mounts here")
+    disk, link = _linked(tmp_path)
+    mnt = tmp_path / "disk"
+    plan = plan_of(uri=str(tmp_path / "repo"), paths=[str(link)])
+    _snap(tmp_path, plan, disk)
+    plan["links_seen"] = {str(link): {"real": str(disk), "mount": str(mnt), "links": [[str(link), str(disk)]], "name": str(disk)}}
+    D = _kit(tmp_path, plan)
+    assert D("check", "backrest:p")[0] == "away"
+    assert D("check", "backrest:p", pre=["unshare", "-rm", "bash", "-c", f'mount --bind "{mnt}" "{mnt}" && exec "$@"', "x"])[0] == "ok"
+
+
 # ---------- every other engine ----------
+def test_tar_with_two_folders_the_second_one_a_link_later(tmp_path):
+    """Only the first folder's link was seen: the newest archive, with nothing but the second one's link in it, was "its copy"."""
+    _needs("tar")
+    a, b, repo = folder(tmp_path / "a", "a"), folder(tmp_path / "b", "b"), tmp_path / "repo"
+    repo.mkdir()
+    for day in (1, 2):
+        subprocess.run(["tar", "-czf", repo / f"j-2026-12-0{day}_01-00-00.tar.gz", "-C", "/", str(a)[1:], str(b)[1:]], check=True)
+        if day == 1:
+            b.rename(tmp_path / "moved")
+            b.symlink_to(tmp_path / "moved")
+    b.unlink()
+    (tmp_path / "pw").write_text("pw\n")
+    D = _helper(tmp_path, {"backup_jobs": [{"name": "j", "engine": "tar", "repo": str(repo), "sources": [str(a), str(b)], "password_file": str(tmp_path / "pw")}]})
+    assert D("check", "tar:j")[0] == "empty"
+    D("bring", "tar:j")
+    assert (b / "f").read_text() == "b" and not b.is_symlink()
+
+
 @pytest.mark.parametrize("engine", ["restic", "borg", "tar"])
 def test_the_other_engines_jobs(tmp_path, engine):
     """Their jobs are saved with what a link leads to: found there, also in another user name's home. And a folder that became a link later:
@@ -297,6 +402,13 @@ def test_the_whole_script_says_what_it_did(tmp_path):
     folder(link, "another")
     r = c.run("--yes")
     assert "left as it is" in r.stdout and (link / "f").read_text() == "another" and not link.is_symlink(), r.stdout[-3000:]
+    # (the job would read that one, and call it a backup: paused, with what to do. The files behind the link come back all the same)
+    assert "1 job(s) are PAUSED" in r.stdout and "left as it is" in r.stdout.split("PAUSED")[1], r.stdout[-3000:]
+    (disk / "f").unlink()
+    r = c.run("--yes", "--data")
+    assert (disk / "f").read_text() == "photo" and "left as it is" in r.stdout.split("PAUSED")[1], r.stdout[-3000:]
+    link.rename(tmp_path / "srv/photos.other")
+    assert "1 of 1 job(s)" in c.run("--yes").stdout and link.is_symlink()
 
 
 # ---------- the app's note ----------

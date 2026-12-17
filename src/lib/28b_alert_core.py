@@ -879,12 +879,7 @@ def install_alert_helper() -> bool:
             m = re.search(r'^APP_VERSION = "([0-9.]+)"', have, re.M)
             if m and version_tuple(m.group(1)) > version_tuple(APP_VERSION):
                 return True   # (an older copy was opened: the newer helper stays)
-        ALERT_BIN.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(ALERT_BIN.parent), prefix=".bm-alert-")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(tmp, 0o700)
-        os.replace(tmp, ALERT_BIN)
+        put_file(ALERT_BIN, text, 0o700, link=False)
         return True
     except OSError:
         return False

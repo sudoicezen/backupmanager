@@ -500,6 +500,7 @@
                     fh.write(f"Borg repository key for {repo} (job {job['name']}), exported "
                              f"{time.strftime('%Y-%m-%d')}.\nRestore it with:  borg key import --paper <repository>\n"
                              "It's protected by the repository password — keep both, apart.\n\n" + out)
+                fsync_folder(path, path.parent)
             except OSError as e:
                 self._result("📤 Borg key", False, f"Couldn't save it: {e}")
                 return

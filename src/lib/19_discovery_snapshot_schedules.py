@@ -559,15 +559,34 @@ def selinux_relabel(path: Path | str, sudo: bool = True) -> None:
     subprocess.run((["sudo", "-n"] if sudo and os.geteuid() != 0 else []) + cmd, capture_output=True)
 
 
-# Root's side of every install: what's sent to it goes into a temporary file of ROOT's, then into place. (It went
-# through a temporary file of yours: anything running as you could change it between the write and the install.)
-ROOT_INSTALL_SH = ('umask 077; T=$(mktemp) || exit 1; cat > "$T" && install -D -m "$1" -o root -g root -- "$T" "$2"; '
-                   'R=$?; rm -f -- "$T"; exit $R')
+# Root's side of every install, as put_file does it for yours: what's sent to it goes into a file of ROOT's beside its place (it went through
+# a temporary one of yours: anything running as you could change it in between), flushed, then moved over the old one. (`install` took the old
+# one away first and flushed nothing: after a power cut all of root's scripts and units were empty.) The same already there: only flushed.
+# $1 = the mode, $2 = the file, $3 = the mode of a folder that has to be made (755). Not run by root (a test): whose it is stays.
+ROOT_INSTALL_SH = r"""umask 077; D=$(dirname -- "$2"); fl() { sync -- "$@" 2>/dev/null || sync; }   # (a folder that can't be flushed by itself: everything)
+[ -d "$D" ] || { install -d -m "${3:-755}" -- "$D" && fl "$(dirname -- "$D")"; } || exit 1
+T=$(mktemp -- "$2.new-XXXXXX") || exit 1
+trap 'rm -f -- "$T"' EXIT; trap 'exit 1' HUP INT TERM
+cat > "$T" && chmod "$1" -- "$T" && { [ "$(id -u)" != 0 ] || chown 0:0 -- "$T"; } || exit 1
+if [ -f "$2" ] && [ ! -L "$2" ] && [ "$(stat -c %a:%u:%g -- "$2")" = "$(stat -c %a:%u:%g -- "$T")" ] && cmp -s -- "$T" "$2"; then
+    fl "$2" "$D"; exit 0
+fi
+sync -- "$T" || exit 1      # (a disk that can't take it: the old one stays)
+mv -fT -- "$T" "$2" || exit 1
+fl "$D"
+"""
 
 
 def root_install(data: bytes, dest: Path | str, mode: str) -> subprocess.CompletedProcess:
     return subprocess.run(["sudo", "-n", "sh", "-c", ROOT_INSTALL_SH, "install", mode, str(dest)], input=data,
                           capture_output=True)
+
+
+def root_systemctl(*args: str) -> subprocess.CompletedProcess:
+    """Root's units switched on or off (needs cached sudo), and the links that makes on the disk."""
+    r = subprocess.run(["sudo", "-n", "systemctl", *args], capture_output=True, text=True)
+    flush_units(SYSTEMD_SYSTEM_DIR)
+    return r
 
 
 def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
@@ -793,8 +812,7 @@ WantedBy=timers.target
         if not ok:
             return False, f"Could not install {dest}: {err}"
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
-    res = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"],
-                         capture_output=True, text=True)
+    res = root_systemctl("enable", "--now", f"{base}.timer")
     if res.returncode != 0:
         return False, f"Installed, but enabling {base}.timer failed: {(res.stderr or res.stdout).strip()}"
     # (a schedule from before the rename that was already written again under the new name — its old timer kept
@@ -802,7 +820,7 @@ WantedBy=timers.target
     legacy = f"rclone-tui-snap-{job['name']}"
     note = ""
     if base != legacy and Path(f"/etc/systemd/system/{legacy}.timer").exists():
-        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{legacy}.timer"], capture_output=True)
+        root_systemctl("disable", "--now", f"{legacy}.timer")
         for p in (Path(f"/etc/systemd/system/{legacy}.timer"), Path(f"/etc/systemd/system/{legacy}.service"),
                   _LEGACY_ROOT_LIB_DIR / f"{legacy}.sh"):
             subprocess.run(["sudo", "-n", "rm", "-f", "--", str(p)], capture_output=True)

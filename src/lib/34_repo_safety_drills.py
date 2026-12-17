@@ -115,7 +115,7 @@ def install_limits(kind: str, job: dict) -> tuple[bool, str]:
             subprocess.run(["sudo", "-n", "rm", "-f", str(flag)], capture_output=True)
     elif lim.get("auto_unlock"):
         HOOKS_DIR.mkdir(parents=True, exist_ok=True)
-        flag.touch()
+        put_file(flag, "", None)
     else:
         flag.unlink(missing_ok=True)
     active = any(lim.get(k) for k in ("up_kib", "down_kib", "window", "battery", "metered", "auto_unlock")) or \
@@ -130,7 +130,7 @@ def install_limits(kind: str, job: dict) -> tuple[bool, str]:
         path.unlink(missing_ok=True)
         return True, "No limits."
     HOOKS_DIR.mkdir(parents=True, exist_ok=True)
-    path.write_text(limits_script(kind, lim, job))
+    put_file(path, limits_script(kind, lim, job), None)
     return True, "Saved."
 
 
@@ -1009,15 +1009,15 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
         if d.get("enabled"):
             _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
             subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
-            r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True, text=True)
+            r = root_systemctl("enable", "--now", f"{base}.timer")
             return r.returncode == 0, r.stderr.strip() or f"Drills scheduled: {d.get('schedule')}."
-        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        root_systemctl("disable", "--now", f"{base}.timer")
         subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
         return True, "Scheduled drills are off."
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    (SYSTEMD_USER_DIR / f"{base}.service").write_text(svc)
+    put_file(SYSTEMD_USER_DIR / f"{base}.service", svc, None)
     if d.get("enabled"):
-        (SYSTEMD_USER_DIR / f"{base}.timer").write_text(tmr)
+        put_file(SYSTEMD_USER_DIR / f"{base}.timer", tmr, None)
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")
         return ok, f"Drills scheduled: {d.get('schedule')}." if ok else out
@@ -1256,7 +1256,7 @@ def remove_job_side_files(kind: str, job: dict, files: list[Path] | None = None)
     crumbs_forget(kind, job)
     for base in (check_unit_base(kind, job), drill_unit_base(kind, job)):
         if root:
-            subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+            root_systemctl("disable", "--now", f"{base}.timer")
         else:
             run_systemctl_user("disable", "--now", f"{base}.timer")
     if root:

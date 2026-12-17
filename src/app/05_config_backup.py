@@ -1357,7 +1357,7 @@
             path = ensure_restic_password_file(slug, custom_pass_file=custom, raw_password=typed, generate_if_missing=make)
             if left:
                 if kind == "tar":      # (its next run takes the new password for its check file: changed on purpose)
-                    path.with_name(path.name + ".changed").write_text(f"{left}\n")
+                    put_file(path.with_name(path.name + ".changed"), f"{left}\n", None)
                 self.notify(f"{left} also opens another backup, so it stays as it is. The password you typed is in a file of its own: {path}",
                             title="🔑 Password file", timeout=15)
             return str(path)

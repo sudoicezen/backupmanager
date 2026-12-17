@@ -182,6 +182,7 @@
                 'echo "CHECKSUM MISMATCH"; exit 3; fi; '
                 'chmod 755 "$d/.backupmanager.py.tmp"; '
                 '[ -f "$d/backupmanager.py" ] && cp -p "$d/backupmanager.py" "$d/backupmanager.py.bak" || true; '
+                'sync "$d/.backupmanager.py.tmp" 2>/dev/null || sync; '
                 'mv -f "$d/.backupmanager.py.tmp" "$d/backupmanager.py"; echo COPIED')
         try:
             cp = subprocess.run(remote_ssh(h, copy), input=data, stdout=subprocess.PIPE, timeout=300)
@@ -814,6 +815,7 @@
                 print("A passphrase means a stolen copy of the key is useless. Leave it empty only for a key that\n"
                       "rclone or scheduled backups must use on their own (then keep it for backups only).\n")
                 res = subprocess.run(cmd)
+                fsync_folder(priv, f"{priv}.pub", SSH_DIR)
                 press_enter()
             self.refresh_ssh_page()
             self.set_status(f"✅ Created {priv}" if res.returncode == 0 else "❌ ssh-keygen did not complete.")

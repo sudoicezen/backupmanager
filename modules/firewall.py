@@ -1158,6 +1158,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     self._result("🕘 Restore", False, "That backup has no ufw files.")
                     return
                 cmds = [["install", "-m", "644" if f.name in ("etc_ufw_ufw.conf", "etc_default_ufw") else "640", str(f), "/" + f.name.replace("_", "/", 2)] for f in files]
+                cmds.append(["sync", "--", *(c[-1] for c in cmds)])      # (empty after a power cut, ufw starts without its rules)
                 # (a copy made while ufw was off says so: "reload" then did nothing, and the next start had no firewall)
                 off = next((bool(re.search(r"^ENABLED=no", f.read_text(errors="replace"), re.M)) for f in files
                             if f.name == "etc_ufw_ufw.conf"), False)

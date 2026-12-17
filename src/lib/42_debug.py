@@ -647,7 +647,7 @@ def br_unschedule(job: dict) -> None:
     """Take a plan's own timer, service and script away — but keep its password and settings files (a merged
     plan still uses them, and splitting it off again needs them)."""
     base = br_unit_base(job)
-    subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    root_systemctl("disable", "--now", f"{base}.timer")
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
                     str(ROOT_LIB_DIR / f"{base}.sh")], capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
@@ -1309,6 +1309,7 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": sev, "job": job_title(kind, job), "problem": problem, "fix": fix, "kind": kind,
                     "ref": job, "action": action})
     unchecked = []
+    emptied, said = emptied_files(state), set()      # (⚡ what a power cut left empty)
     user_timed: list[tuple[str, dict]] = []
     for x in [r_ for r_ in state.get("replications", []) if r_.get("fs") == "zfs" and shutil.which("zfs")]:
         left = zfs_children_left_out(state, x.get("source") or "")
@@ -1357,15 +1358,19 @@ def doctor_checks(state: dict) -> list[dict]:
             if not x["exists"]:
                 add("❌", kind, job, f"{os.path.basename(x['path'])} is missing", "Rewrite the job's files", "regen")
                 continue
+            if file_is_blank(x["path"]) or (x["root"] and not os.access(x["path"], os.R_OK) and root_file_is_blank(x["path"])):
+                bad = next((r_ for r_ in emptied if r_["path"] == os.path.realpath(x["path"]) or r_["path"] == x["path"]), None) or \
+                    {"path": x["path"], "secret": x["secret"], "gone": False, "main": x["main"]}
+                said.add(bad["path"])
+                add("❌", kind, job, emptied_text(bad), "Put the password back (it's on your recovery sheet / in your password manager)" if x["secret"]
+                    else "Write the job's files again", "" if x["secret"] else "regen")
+                continue
             if x["secret"] and not x["root"]:
                 try:
                     st = os.stat(x["path"])
                     if st.st_mode & 0o077:
                         add("⚠️", kind, job, f"password file {x['path']} can be read by others "
                             f"({oct(st.st_mode & 0o777)[2:]})", "chmod 600", f"chmod:{x['path']}")
-                    if os.path.getsize(x["path"]) == 0:
-                        add("❌", kind, job, f"password file {x['path']} is empty", "Put the password back "
-                            "(it's on your recovery sheet / in your password manager)")
                 except OSError:
                     pass
             if _hand_edited(x["path"], db):
@@ -1373,7 +1378,11 @@ def doctor_checks(state: dict) -> list[dict]:
                     "Fine — it's kept; saving the job asks what to do", "")
             if x["unit"].endswith(".timer") and kind not in ("mount",):
                 en, ac = unit_state(x["unit"], x["scope"])
-                if part and en not in ("enabled", "static"):
+                if en == "masked":      # (by a person: a link to /dev/null. An empty file was said above)
+                    sc = "sudo systemctl" if x["scope"] == "system" else "systemctl --user"
+                    add("ℹ️" if off_on_purpose else "⚠️", kind, job, f"its timer {x['unit']} was masked by hand (systemctl mask): nothing can start it",
+                        f"If that isn't wanted any more: {sc} unmask {x['unit']} in a terminal, then save the job again", "")
+                elif part and en not in ("enabled", "static"):
                     if not off_on_purpose:
                         add("⚠️", kind, job, f"its {'repository check' if part == 'check' else 'restore drill'} is scheduled ({sched}), but its "
                             f"timer {x['unit']} is {en or 'not installed'} — so it won't run then", "Turn that timer on",
@@ -1446,6 +1455,14 @@ def doctor_checks(state: dict) -> list[dict]:
                 "while the last one is still going", "Move it to a systemd timer (catches up after a power cut; "
                 "same schedule" + ("; as you, it then runs only while you're logged in unless lingering is on)"
                                    if job.get("trigger") == "cron-user" else ")"), "totimer")
+    for r_ in emptied:
+        if r_["path"] in said or r_["secret"] or r_["gone"]:      # (said above, with the job's other files)
+            continue
+        if r_["kind"] in ("restic", "borg", "kopia", "tar", "backrest", "sync", "snapshot", "cfgbak"):
+            add("❌", r_["kind"], r_["job"], emptied_text(r_), "Write the job's files again", "regen")
+        else:
+            out.append({"sev": "❌", "job": r_["title"], "problem": emptied_text(r_), "fix": "Rewrite All Job Files (writes this one too)",
+                        "kind": "all", "ref": {}, "action": "rewrite-all"})
     for kind, job in all_jobs(state):      # (kept in the settings, but not where the job reads them: a job split off or converted by an older version)
         lim = job.get("limits") or {}
         if kind in ("restic", "borg", "kopia", "tar") and any(lim.get(k) for k in ("up_kib", "down_kib", "window", "battery", "metered", "auto_unlock")) \
@@ -1633,7 +1650,7 @@ def doctor_checks(state: dict) -> list[dict]:
     # job saved while it couldn't be set up said so once; this says it until it's fixed)
     if state_has_root_jobs(state) and not DEMO:
         ob = f"{OUTBOX_UNIT}-{os.getuid()}.path"
-        if _run_quiet(["systemctl", "is-active", ob], timeout=10)[1].strip() != "active":
+        if not any(f"/{OUTBOX_UNIT}-" in r_["path"] for r_ in emptied) and _run_quiet(["systemctl", "is-active", ob], timeout=10)[1].strip() != "active":
             out.append({"sev": "⚠️", "job": "Everything", "problem": f"alerts from the jobs root runs can't reach you — "
                         f"the 📮 outbox ({ob}) isn't running", "fix": "Rewrite All Job Files (sets it up again; needs "
                         "sudo)", "kind": "all", "ref": {}, "action": "rewrite-all"})

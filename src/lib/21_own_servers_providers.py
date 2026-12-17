@@ -91,6 +91,8 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable backupmanager-rest-server >/dev/null
+# (on the disk: after a power cut an empty unit never starts, and an empty login file lets nobody in)
+sync -f /etc/systemd/system /usr/local/bin "$DATA" || sync
 systemctl restart backupmanager-rest-server
 sleep 1
 systemctl is-active --quiet backupmanager-rest-server && echo "✅ rest-server runs on port $PORT (data in $DATA)" || \\
@@ -104,9 +106,7 @@ def rest_server_env_text(user: str, pw: str, host: str, port: int, sub: str = ""
 
 
 def write_rest_env(path: Path, user: str, pw: str, host: str, port: int, sub: str = "") -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(rest_server_env_text(user, pw, host, port, sub))
+    put_file(path, rest_server_env_text(user, pw, host, port, sub))
 
 
 def write_rest_envs(state: dict, path: Path, user: str, pw: str, host: str, port: int) -> None:
@@ -273,16 +273,16 @@ def install_pbs_job(job: dict) -> tuple[bool, str]:
     base = pbs_unit_base(job)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     sp = SCRIPTS_DIR / f"{base}.sh"
-    swap_in_script(sp, pbs_script(job))
+    put_file(sp, pbs_script(job), 0o700)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    (SYSTEMD_USER_DIR / f"{base}.service").write_text(
+    put_file(SYSTEMD_USER_DIR / f"{base}.service",
         f"[Unit]\nDescription=backupmanager: Proxmox Backup Server job {job['name']}\nAfter=network-online.target\n\n"
-        f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart={sp}\n")
+        f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart={sp}\n", None)
     tm = SYSTEMD_USER_DIR / f"{base}.timer"
     run_systemctl_user("daemon-reload")
     if job.get("schedule") and job["schedule"] != "manual":
-        tm.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(job['schedule'])}\n"
-                      "Persistent=true\nRandomizedDelaySec=5m\n\n[Install]\nWantedBy=timers.target\n")
+        put_file(tm, f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(job['schedule'])}\n"
+                      "Persistent=true\nRandomizedDelaySec=5m\n\n[Install]\nWantedBy=timers.target\n", None)
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", tm.name)
         return (True, f"Scheduled ({job['schedule']}).") if ok else (True, f"⚠️ Saved, but the timer couldn't be "
@@ -338,7 +338,7 @@ def remove_snapshot_job(job: dict) -> tuple[bool, str]:
 def _snapshot_remove_root_files(job: dict) -> tuple[bool, str]:
     """Take a snapshot schedule's root files away (its timer stopped first)."""
     base = snapshot_unit_base(job)
-    subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    root_systemctl("disable", "--now", f"{base}.timer")
     res = subprocess.run(
         ["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
          f"/etc/systemd/system/{base}.service", str(_snapshot_lib_dir(base) / f"{base}.sh")],

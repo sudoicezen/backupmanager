@@ -134,8 +134,7 @@ def install_outbox(force: bool = False) -> tuple[bool, str]:
         if not ok:
             return False, f"Couldn't install {dest}: {err}"
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
-    r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.path", f"{base}.timer"],
-                       capture_output=True, text=True)
+    r = root_systemctl("enable", "--now", f"{base}.path", f"{base}.timer")
     if r.returncode != 0:
         return False, f"Couldn't start {base}.path: {(r.stderr or r.stdout).strip()}"
     _OUTBOX_READY.append(True)

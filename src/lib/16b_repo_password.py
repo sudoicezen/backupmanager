@@ -50,16 +50,6 @@ def password_groups(state: dict, kind: str, repo: str, pass_file: str = "", root
     return list(groups.values())
 
 
-def fsync_folder(path) -> None:
-    """A new or renamed file's name, on the disk too."""
-    with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
 NO_PASSWORD_COPY = "no copy of the old password could be made"
 # (root's side: the new password comes on stdin, only to see whether it's another one)
 ROOT_KEEP_PASSWORD_SH = ('umask 077; N=$(cat); [ -s "$1" ] || { echo none; exit 0; }; '
@@ -108,34 +98,16 @@ def keep_password_copy(path: str, new: str, root: bool = False) -> tuple[str, st
         return "", f"{NO_PASSWORD_COPY} ({e.strerror or e})"
 
 
-# (whole and on the disk before it takes the old one's place: never an empty or half-written password file)
-ROOT_WRITE_PASSWORD_SH = ('umask 077; D=$(dirname -- "$1"); [ -d "$D" ] || install -d -m 700 -- "$D" || exit 1; T=$(mktemp "$1.new-XXXXXX") || exit 1; '
-                          'if cat > "$T" && chmod 600 -- "$T" && { sync -- "$T" 2>/dev/null || sync; } && mv -fT -- "$T" "$1"; then '
-                          'sync -- "$D" 2>/dev/null || sync; else rm -f -- "$T"; exit 1; fi')
-
-
 def write_secret_file(path: str, secret: str, sudo: bool = False) -> tuple[bool, str]:
     if sudo:
-        rc, out = _run_quiet(["sudo", "-n", "sh", "-c", ROOT_WRITE_PASSWORD_SH, "write", str(path)], timeout=60, input=secret)
+        rc, out = _run_quiet(["sudo", "-n", "sh", "-c", ROOT_INSTALL_SH, "install", "600", str(path), "700"], timeout=60, input=secret)
         if rc == 0:
             selinux_relabel(path)
         return rc == 0, "" if rc == 0 else out.strip()[-200:] or "root couldn't write it"
-    tmp = ""
     try:
-        path = password_path(path)      # (a link to it stays one: the file others use is the one that changes)
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path)[:80] + ".tmp-", dir=os.path.dirname(path))      # (0600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(secret)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-        fsync_folder(os.path.dirname(path))
+        put_file(password_path(path), secret)      # (a link to it stays one: the file others use is the one that changes)
         return True, ""
     except OSError as e:
-        if tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
         return False, str(e.strerror or e)
 
 
@@ -166,19 +138,7 @@ def _kopia_format_copy(repo: str, name: str, local: Path, put: bool = False) -> 
                     return "none"
             a, b = (local, there) if put else (there, local)
             mode = there.stat().st_mode & 0o777 if put and there.exists() else 0o600
-            fd, tmp = tempfile.mkstemp(prefix=b.name + ".tmp.", dir=b.parent)
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(a.read_bytes())
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.chmod(tmp, mode)
-                os.replace(tmp, b)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
-                raise
-            fsync_folder(b.parent)
+            put_file(b, a.read_bytes(), mode, link=False)
             return ""
         where = repo[len("rclone:"):].rstrip("/")
         there = where + ("" if where.endswith(":") else "/") + name

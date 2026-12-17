@@ -232,14 +232,14 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
         return False, err
     py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    (SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.service").write_text(
+    put_file(SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.service",
         f"[Unit]\nDescription=backupmanager: overdue-backup alerts and weekly digest\n\n"
-        f"[Service]\nType=oneshot\nTimeoutStartSec=2h\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n")
+        f"[Service]\nType=oneshot\nTimeoutStartSec=2h\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n", None)
     timer = SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.timer"
     if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly") or cfg.get("prometheus") or \
             any((state.get("dest_limits") or {}).values()):
-        timer.write_text("[Unit]\nDescription=Daily backupmanager health check\n\n[Timer]\nOnCalendar=*-*-* 09:07:00\n"
-                         "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+        put_file(timer, "[Unit]\nDescription=Daily backupmanager health check\n\n[Timer]\nOnCalendar=*-*-* 09:07:00\n"
+                         "Persistent=true\n\n[Install]\nWantedBy=timers.target\n", None)
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", f"{HEALTH_UNIT}.timer")
         return ok, "Daily health check at 09:07." if ok else out

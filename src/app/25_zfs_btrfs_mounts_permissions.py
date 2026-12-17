@@ -291,6 +291,7 @@
                         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
                         with os.fdopen(fd, "wb") as fh:
                             fh.write(r.stdout)
+                        fsync_folder(dest, LUKS_HEADER_DIR)
                     except OSError as e:
                         err = str(e)
             subprocess.run(["sudo", "-n", "rm", "-rf", "--", tmp], capture_output=True)

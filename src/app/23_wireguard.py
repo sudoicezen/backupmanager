@@ -612,6 +612,7 @@
             n += 1
         with os.fdopen(fd, "w") as fh:
             fh.write(conf)
+        fsync_folder(f, f.parent)      # (its private key is nowhere else)
         peer["conf_file"] = str(f)
         return peer, conf
 
@@ -768,6 +769,7 @@
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(conf)
+            fsync_folder(tmp, tmp.parent)
             ok, msg = apply_wg_tunnel(t)
             if ok:
                 os.replace(tmp, f)

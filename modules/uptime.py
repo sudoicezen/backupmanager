@@ -384,12 +384,12 @@ def install_watch_timer(state: dict) -> tuple[bool, str]:
         return False, err
     py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service").write_text(
+    put_file(SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service",
         "[Unit]\nDescription=backupmanager: uptime monitor (containers, VMs, services, hosts, web pages)\n\n"
-        f"[Service]\nType=oneshot\nExecStart={watch_exec(py)}\nTimeoutStartSec=110\n")
-    (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.timer").write_text(
+        f"[Service]\nType=oneshot\nExecStart={watch_exec(py)}\nTimeoutStartSec=110\n", None)
+    put_file(SYSTEMD_USER_DIR / f"{WATCH_UNIT}.timer",
         "[Unit]\nDescription=backupmanager uptime monitor — every minute\n\n[Timer]\nOnBootSec=1min\n"
-        "OnUnitActiveSec=1min\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n")
+        "OnUnitActiveSec=1min\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n", None)
     run_systemctl_user("daemon-reload")
     ok, out = run_systemctl_user("enable", "--now", f"{WATCH_UNIT}.timer")
     return ok, ("Checks run every minute." if ok else f"The timer couldn't be switched on: {out.strip()[-200:]}")
@@ -428,10 +428,7 @@ def status_password(new: bool = False, path: Path | None = None) -> str:
         except OSError:
             pass
     k = secrets.token_urlsafe(15) if path == STATUS_KEY else secrets.token_urlsafe(24)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(k + "\n")
+    put_file(path, k + "\n")
     return k
 
 
@@ -584,9 +581,9 @@ def install_status_web(state: dict, wait: float = 1.5) -> tuple[bool, str]:
     status_password()
     py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    svc.write_text("[Unit]\nDescription=backupmanager: status web page (read-only)\n\n"
+    put_file(svc, "[Unit]\nDescription=backupmanager: status web page (read-only)\n\n"
                    f"[Service]\nExecStart={py} {CFGBAK_JOB_BIN} --status-web\nRestart=on-failure\nRestartSec=15\n"
-                   "NoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n")
+                   "NoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n", None)
     run_systemctl_user("daemon-reload")
     run_systemctl_user("enable", f"{STATUS_UNIT}.service")
     ok, out = run_systemctl_user("restart", f"{STATUS_UNIT}.service")

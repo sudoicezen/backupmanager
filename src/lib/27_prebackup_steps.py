@@ -848,9 +848,9 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
         strict.unlink(missing_ok=True)
         return True, "No pre-backup steps."
     HOOKS_DIR.mkdir(parents=True, exist_ok=True)
-    swap_in_script(path, pre_hook_script(steps, container_cli_plain() or "docker"))
+    put_file(path, pre_hook_script(steps, container_cli_plain() or "docker"), 0o700)
     if job.get("pre_strict"):
-        strict.write_text("")
+        put_file(strict, "", None)
     else:
         strict.unlink(missing_ok=True)
     return True, f"Saved {len(steps)} step(s)."
@@ -1032,7 +1032,7 @@ def check_script_again(kind: str, job: dict, state: dict) -> None:
     """The job was saved: the check script it has goes along (a destination switched on or added since was never checked)."""
     script = SCRIPTS_DIR / f"{check_unit_base(kind, job)}.sh"
     if script.is_file():
-        swap_in_script(script, check_script(kind, job, state))
+        put_file(script, check_script(kind, job, state), 0o700)
 
 
 def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
@@ -1057,23 +1057,23 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
         if c.get("enabled"):
             _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
             subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
-            r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True, text=True)
+            r = root_systemctl("enable", "--now", f"{base}.timer")
             return r.returncode == 0, (r.stderr.strip() or f"Checks scheduled: {c.get('schedule')}."), script
-        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        root_systemctl("disable", "--now", f"{base}.timer")
         subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
         subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
         return True, "Scheduled checks are off.", script
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     script = SCRIPTS_DIR / f"{base}.sh"
-    swap_in_script(script, text)
+    put_file(script, text, 0o700)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    (SYSTEMD_USER_DIR / f"{base}.service").write_text(
+    put_file(SYSTEMD_USER_DIR / f"{base}.service",
         f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n"
-        f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n")
+        f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n", None)
     timer = SYSTEMD_USER_DIR / f"{base}.timer"
     if c.get("enabled"):
-        timer.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(c.get('schedule') or CHECK_DEFAULT_SCHEDULE)}\n"
-                         "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n")
+        put_file(timer, f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={oncal_days_out(c.get('schedule') or CHECK_DEFAULT_SCHEDULE)}\n"
+                         "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n", None)
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")
         return ok, (f"Checks scheduled: {c.get('schedule')}." if ok else out), script

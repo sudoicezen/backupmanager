@@ -2832,11 +2832,7 @@ def rclone_pass_save(pw: str | None) -> None:
         os.environ.pop("RCLONE_CONFIG_PASS", None)
         return
     RCLONE_PASS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp = tempfile.mkstemp(dir=str(RCLONE_PASS_FILE.parent), prefix=".rcpass-")
-    with os.fdopen(fd, "w") as fh:
-        fh.write(pw)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, RCLONE_PASS_FILE)
+    put_file(RCLONE_PASS_FILE, pw)
     os.environ["RCLONE_CONFIG_PASS"] = pw   # (this app's own rclone calls too)
 
 
@@ -3570,28 +3566,9 @@ def sync_presteps_problem(job: dict) -> str | None:
     return None
 
 
-def swap_in_script(path: Path, content: str, mode: int = 0o700) -> None:
-    """Write a script that may be running right now: a new file swapped in whole. bash reads its script as it goes —
-    rewritten in place, a running backup went on at a random line of the new one, and its result and alert were
-    never sent; a full disk left half a script. (A link stays a link: the file it points to is swapped.)"""
-    real = Path(os.path.realpath(path)) if path.is_symlink() else path
-    tmp = real.with_name(real.name + ".tmp")
-    try:
-        tmp.write_text(content)
-        tmp.chmod(mode)
-        os.replace(tmp, real)
-    except OSError:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
-
-
 def _write_user_script(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     fh_keep(path, "", content)
-    # Write a new file and swap it in: rewriting in place can corrupt a bash process that is
-    # still reading the old one (a running real-time job).
-    swap_in_script(path, content, 0o755)
+    put_file(path, content, 0o755)
 
 
 CRON_RE = re.compile(r"^(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|(\S+\s+){4}\S+)$")
@@ -3621,6 +3598,23 @@ def crontab_read(root: bool = False) -> tuple[bool, str]:
     return True, res.stdout
 
 
+# (Debian, Fedora, openSUSE)
+ROOT_CRON_FLUSH_SH = ('for f in /var/spool/cron/crontabs/root /var/spool/cron/root /var/spool/cron/tabs/root; do '
+                      '[ -f "$f" ] && { sync -- "$f" "${f%/*}" 2>/dev/null || sync; }; done; exit 0')
+
+
+def crontab_to_disk(root: bool = False) -> None:
+    """The crontab that was just written. Yours can't be opened by you, only the `crontab` program can (it flushes what's in
+    it): for its name the whole disk is flushed, and not waited for beyond 6 seconds — a backup being written can take minutes, the window
+    stands still meanwhile, and a name goes to the disk by itself after about 5."""
+    if root:
+        _run_quiet(["sudo", "-n", "sh", "-c", ROOT_CRON_FLUSH_SH], timeout=60)
+        return
+    spool = next((d for d in ("/var/spool/cron", "/var/spool", "/var") if os.access(d, os.R_OK)), "/")
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.Popen(["sync", "-f", spool], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait(timeout=6)
+
+
 def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tuple[bool, str]:
     """Add/replace (line) or remove (None) this job's line; other cron lines are left untouched."""
     ok, current = crontab_read(root)
@@ -3643,6 +3637,7 @@ def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tupl
     res = subprocess.run(_crontab_cmd(root, "-"), input=text, capture_output=True, text=True)
     if res.returncode != 0:
         return False, (res.stderr or res.stdout).strip() or "crontab write failed"
+    crontab_to_disk(root)
     return True, "updated"
 
 
@@ -3806,14 +3801,14 @@ def _install_sync_timer_files(job: dict, sp: Path, tp: Path, service: str, timer
             if not ok:
                 return False, f"couldn't install {path}: {err}"
         subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
-        r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", tp.name], capture_output=True, text=True)
+        r = root_systemctl("enable", "--now", tp.name)
         if r.returncode != 0:
             return False, f"couldn't start {tp.name}: {(r.stderr or r.stdout).strip()[:200]}"
     else:
         try:
             SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-            sp.write_text(service)
-            tp.write_text(timer)
+            put_file(sp, service, None)
+            put_file(tp, timer, None)
         except OSError as e:
             return False, f"couldn't write {tp.name}: {e.strerror or e}"
         run_systemctl_user("daemon-reload")
@@ -3829,7 +3824,7 @@ def remove_sync_timer(job: dict) -> list[str]:
     if job.get("trigger") == "cron-root":
         if job.get("scheduler") != "timer":
             return []
-        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", tp.name], capture_output=True)
+        root_systemctl("disable", "--now", tp.name)
         r = subprocess.run(["sudo", "-n", "rm", "-f", str(sp), str(tp)], capture_output=True, text=True)
         subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
         subprocess.run(["sudo", "-n", "systemctl", "reset-failed", sp.name], capture_output=True)
@@ -4191,7 +4186,7 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             return False, problem
         SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
         unit = sync_unit_name(job)
-        (SYSTEMD_USER_DIR / unit).write_text(f"""[Unit]
+        put_file(SYSTEMD_USER_DIR / unit, f"""[Unit]
 Description=backupmanager real-time sync job {job['id']}
 After=network-online.target
 Wants=network-online.target
@@ -4206,7 +4201,7 @@ TimeoutStopSec=30
 
 [Install]
 WantedBy=default.target
-""")
+""", None)
         run_systemctl_user("daemon-reload")
         run_systemctl_user("enable", unit)
         ok, out = run_systemctl_user("restart", unit)

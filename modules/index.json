@@ -4,10 +4,10 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 11,
-   "sha256": "a40be23e1fc901f0cf27a7d0f624e51a06d88e32453894d420c4d89aa63e48c3",
+   "version": 12,
+   "sha256": "f6f98a85527dc6e3f74999cfadcd31d35e3fe3808f8fd8ece93514b91e719c38",
    "core_min": "2026.12.16.1",
-   "notes": "a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said"
+   "notes": "a converted job's password is on the disk before the plan is switched off"
   },
   "container_common.py": {
    "id": "container_common",
@@ -32,10 +32,10 @@
   },
   "firewall.py": {
    "id": "firewall",
-   "version": 4,
-   "sha256": "78b7628b6fbddfd384c545b576b5027ac08ae194bbdadd6960b38f99e368e979",
+   "version": 5,
+   "sha256": "f28c7aa06e215de9a24921b5a1423732b8c6307e031efdcb30f801198fb80775",
    "core_min": "2026.12.16.1",
-   "notes": "ufw rules are placed by what is in front of them, counted again right before the change; a rule that can't be placed is named"
+   "notes": "the automatic undo's files are whole and on the disk before they count"
   },
   "podman.py": {
    "id": "podman",
@@ -60,24 +60,24 @@
   },
   "uptime.py": {
    "id": "uptime",
-   "version": 3,
-   "sha256": "1f46eda54238288663b25bc057372085b9dbebdb173439bedcc3767d709f3e18",
+   "version": 4,
+   "sha256": "70d008f2b4895665758777ef7e15cd8335c7df08eaecbdaa40a8afd4e74dab38",
    "core_min": "2026.12.16.1",
-   "notes": "checks and the status page: fixes from the review of 2026-12-16"
+   "notes": "the status page's timer survives a power cut right after it was made"
   },
   "vmlab.py": {
    "id": "vmlab",
-   "version": 6,
-   "sha256": "549b310fca78264a57e3a9d548c71812259c03ae079f9daea79c3bf49f3a8093",
+   "version": 7,
+   "sha256": "ac02bb6a5620f06bd9244fa88d84caa1a0cf8493141e7ff3da40ebc6dd5515d1",
    "core_min": "2026.12.16.1",
-   "notes": "one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake"
+   "notes": "the monthly rehearsal's timer survives a power cut right after it was made"
   },
   "wireguard.py": {
    "id": "wireguard",
-   "version": 10,
-   "sha256": "4aa59bc30be759ea0b741306cad92bade347ebce3a4dc6787d13e10eb815c498",
+   "version": 11,
+   "sha256": "412562a5cbb17e3e61fff6b00c0d5c0212cca92feb7e0671ca4a7a453114c68c",
    "core_min": "2026.12.16.1",
-   "notes": "import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder"
+   "notes": "a config is on the disk before it takes the old one's place, here and on the other computer"
   }
  }
 }

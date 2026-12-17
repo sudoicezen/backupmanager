@@ -186,7 +186,7 @@ def write_os_alerts_script(state: dict) -> Path:
     install_job_script_copy()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-    swap_in_script(OS_ALERTS_SCRIPT, script, 0o755)
+    put_file(OS_ALERTS_SCRIPT, script, 0o755)
     return OS_ALERTS_SCRIPT
 
 
@@ -217,14 +217,14 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
                        "🔔 Notifications — and pick it here.")
     write_os_alerts_script(state)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    service.write_text(f"""[Unit]
+    put_file(service, f"""[Unit]
 Description=backupmanager: OS error alerts
 
 [Service]
 Type=oneshot
 ExecStart={OS_ALERTS_SCRIPT}
-""")
-    timer.write_text(f"""[Unit]
+""", None)
+    put_file(timer, f"""[Unit]
 Description=backupmanager: check for OS errors every {cfg['interval']} min
 
 [Timer]
@@ -233,7 +233,7 @@ OnUnitActiveSec={int(cfg['interval'])}min
 
 [Install]
 WantedBy=timers.target
-""")
+""", None)
     run_systemctl_user("daemon-reload")
     ok, out = run_systemctl_user("enable", "--now", timer.name)
     return ok, (f"OS error alerts on: checking every {cfg['interval']} min." if ok else f"Timer didn't start: {out}")
@@ -255,7 +255,7 @@ def _write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         path.parent.chmod(0o700)
-    swap_in_private(path, text.strip() + "\n")
+    put_file(path, text.strip() + "\n")
 
 
 def write_default_channel_file(state: dict) -> None:
@@ -544,6 +544,11 @@ def state_has_root_jobs(state: dict) -> bool:
         bool(state.get("backrest_jobs") or state.get("replications") or state.get("snapshot_jobs"))
 
 
+def rewrite_needs_root(state: dict) -> bool:
+    """Does writing every file again need sudo? (The disk health check's own timer isn't a job: only when a power cut emptied it.)"""
+    return state_has_root_jobs(state) or any(r["root"] for r in emptied_files(state))
+
+
 def root_job_files(state: dict) -> list[str]:
     """Root's own copies of what its jobs need (made when a job is saved — missing after a restore on a new
     computer): replication keys + known hosts, root's rclone config and .sync marker records for root-scheduled
@@ -655,6 +660,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         run_systemctl_user("daemon-reload")
     if root_ok:
         notes += root_job_files(state)
+    notes += rewrite_emptied(state, root_ok)
     if n:
         notes.append(f"Rewrote {n} limits / restore-drill file(s).")
     if skipped:

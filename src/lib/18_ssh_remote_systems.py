@@ -435,6 +435,11 @@ def put(f, text, like):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, real)
+        fd = os.open(real.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
         if tmp.exists():
             tmp.unlink()

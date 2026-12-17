@@ -451,7 +451,7 @@
     def _doctor_rewrite_all(self) -> None:
         """🩺 Setup Doctor › 🔄 Rewrite All Job Files."""
         def go() -> None:
-            root = state_has_root_jobs(self.state)
+            root = rewrite_needs_root(self.state)
             root_ok = self._prime_sudo() if root else False
             self.set_status("🔄 Rewriting every job's files…")
 

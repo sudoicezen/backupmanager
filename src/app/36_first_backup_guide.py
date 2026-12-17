@@ -1024,6 +1024,7 @@
         for src, info, tmp in infos:
             tmp.unlink(missing_ok=True)
             if ok and os.path.isfile(os.path.join(src, ".sync")):
+                fsync_folder(os.path.join(src, ".sync"), src)
                 write_pin(src, info)
         if not ok:
             self._result("🚀 First backup", False, "The .sync safety files couldn't be put in:\n" +

@@ -102,6 +102,35 @@ def disk_health_units(script: Path) -> tuple[str, str]:
     return svc, tmr
 
 
+def install_disk_health(state: dict) -> tuple[bool, str]:
+    """The daily check's script, service and timer (needs cached sudo)."""
+    install_outbox()   # its alerts are sent on by your backupmanager (📮 outbox)
+    script = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
+    svc, tmr = disk_health_units(script)
+    for text, dest, mode in ((disk_health_script(state), script, "0700"), (svc, SYSTEMD_SYSTEM_DIR / f"{DISK_HEALTH_UNIT}.service", "0644"),
+                             (tmr, SYSTEMD_SYSTEM_DIR / f"{DISK_HEALTH_UNIT}.timer", "0644")):
+        ok, err = _sudo_install_file(text, dest, mode)
+        if not ok:
+            return False, err
+    return _root_timer_on(f"{DISK_HEALTH_UNIT}.timer")
+
+
+def install_scrub(kind: str, target: str, name: str, esc: str) -> tuple[bool, str]:
+    """A monthly scrub's service and timer (needs cached sudo)."""
+    base, svc, tmr = scrub_units(kind, target, name, esc)
+    for text, ext in ((svc, "service"), (tmr, "timer")):
+        ok, err = _sudo_install_file(text, SYSTEMD_SYSTEM_DIR / f"{base}.{ext}", "0644")
+        if not ok:
+            return False, err
+    return _root_timer_on(f"{base}.timer")
+
+
+def _root_timer_on(timer: str) -> tuple[bool, str]:
+    _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
+    rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", "--now", timer], timeout=30)
+    return rc == 0, out
+
+
 def root_tool(name: str) -> str:
     """A program root may run: from a root-owned system folder only (never the first one in YOUR program path —
     something running as you could put a fake zpool in ~/.local/bin). The bare name otherwise: systemd then looks
@@ -640,6 +669,8 @@ def health_cell(r: dict) -> str:
         return f"⏳ running, started {fmt_age((time.time() - r['running']) / 86400)}"
     if f == "⚠️" and not r["stale"]:   # (it ran, but left things out: 📄 the list is in Logs › Skipped files)
         return f"⚠️ made {fmt_age(r['age'])}, not everything — 📄 skipped files"
+    if f == "⚠️" and r.get("broken"):
+        return "⚠️ doesn't run: a file of it is empty — 🩺 Setup Doctor"
     if f == "⚠️":
         return "⚠️ overdue — never succeeded" if r["age"] is None else f"⚠️ overdue — last ok {fmt_age(r['age'])}"
     if f == "○":

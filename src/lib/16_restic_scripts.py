@@ -213,7 +213,7 @@ def keep_old_password(p: Path, new: str) -> None:
     if why:
         raise OSError(why)
     if copy:
-        p.with_name(p.name + ".changed").write_text(copy + "\n")
+        put_file(p.with_name(p.name + ".changed"), copy + "\n", None)
         log_activity("Passwords", f"Password for {p.name} changed — the old one kept as {os.path.basename(copy)} (backups made "
                      "before still need it)")
 
@@ -1508,7 +1508,7 @@ log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
-    swap_in_script(script_path, script_content)     # (yours only: an address may hold a login)
+    put_file(script_path, script_content, 0o700)     # (yours only: an address may hold a login)
     check_script_again("restic", job, state)
 
     service_content = f"""[Unit]
@@ -1522,7 +1522,7 @@ ExecStart={script_path}
 StandardOutput=journal
 StandardError=journal
 """
-    service_path.write_text(service_content)
+    put_file(service_path, service_content, None)
 
     if schedule and schedule.lower() != "manual" and timer_wanted:
         timer_content = f"""[Unit]
@@ -1536,7 +1536,7 @@ RandomizedDelaySec=2m
 [Install]
 WantedBy=timers.target
 """
-        timer_path.write_text(timer_content)
+        put_file(timer_path, timer_content, None)
         run_systemctl_user("daemon-reload")
         ok, out = run_systemctl_user("enable", "--now", timer_path.name)
         if not ok:

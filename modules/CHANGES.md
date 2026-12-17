@@ -40,6 +40,7 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Firewall (`firewall`)
 
+- **5** (not released yet) — the automatic undo's files are whole and on the disk before they count.
 - **4** (not released yet) — ufw rules are placed by what is in front of them, counted again right before the change; a rule that can't be placed is named.
 - **3** (not released yet) — ufw: changing an open port to deny, reject or limit really changes it.
 - **2** (not released yet) — the automatic undo of a change made over SSH puts the old rules back for real (ufw that was on,
@@ -64,6 +65,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **12** (not released yet) — a converted job's password is on the disk before the plan is switched off.
 - **11** (not released yet) — a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said.
 - **10** (not released yet) — Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off.
 - **9** (not released yet) — a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows.
@@ -83,6 +85,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Rehearsal (`vmlab`)
 
+- **7** (not released yet) — the monthly rehearsal's timer survives a power cut right after it was made.
 - **6** (not released yet) — one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake.
 - **5** (not released yet) — the rehearsal: fixes from the review of 2026-12-16.
 - **3** (2026-12-15) — ending or removing a rehearsal names what couldn't be removed (restored
@@ -104,6 +107,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **11** (not released yet) — a config is on the disk before it takes the old one's place, here and on the other computer.
 - **10** (not released yet) — import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder.
 - **9** (not released yet) — a tunnel of any name is told from your local network.
 - **8** (not released yet) — importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key.
@@ -128,4 +132,5 @@ versions in backupmanager 2026.12.10.254.
 
 ## Uptime monitor (`uptime`)
 
+- **4** (not released yet) — the status page's timer survives a power cut right after it was made.
 - **3** (not released yet) — checks and the status page: fixes from the review of 2026-12-16.

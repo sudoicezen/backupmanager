@@ -220,7 +220,7 @@ Every fix was run by somebody else than its author. Planned for the next release
 - A rehearsal stack that holds only backup, sync or update tools counts as fine (left out on purpose). A service that should run but never got a container makes its stack a problem.
 - Whether a database is ready is asked over TCP inside its container (the image's first-start server doesn't listen there). A database set up to listen on its socket only would be reported as not started.
 
-### Power safe
+### Power cuts: copies
 
 - 'Done' means on the disk. `sync -f` writes out one filesystem; a sync without -f (coreutils before 8.24) writes out everything. From the documentation and kernel behaviour, not tested on real mounts: over NFS it also commits on the server, over SMB it only hands the data over. FUSE passes nothing on, so for mergerfs and the like every local disk is written out, and sshfs or rclone mounts are skipped. rsync's --fsync was not used: it flushes file by file and needs 3.2.4 on both ends.
 - The limit is 25 minutes, under the watchdog's 30. Over it, the run is an error and the next one tries again. A disk that refuses data makes the next run compare by content even without a restart, because those files may be lost.
@@ -231,6 +231,17 @@ Every fix was run by somebody else than its author. Planned for the next release
 - The note of a cut-off run stays when a job is removed, like '.bringing': the next run on the same folders must still look.
 - Borg's damaged cache is renamed, not deleted, and only after a crash in Borg's cache code, never after one of Borg's own messages about a repository. The renamed folder can be large and is not cleaned up by itself.
 - An empty or all-zero password check of encrypted tar archives is made again with the present password; one that can't be read still stops the backup.
+
+### Power cuts: job files
+
+- One way to put a file in place (2026-12-17): put_file for yours, root_install for root's. Beside its place, flushed, moved over the old one, the folder flushed. Reason: real power cuts left every script, unit and password file of the last 15 seconds empty, and systemd never runs an empty unit. Used for what a job, an alert, a login or a restore needs; not for logs, caches, run status and notes a job makes again.
+- Each file is flushed by itself, not the whole disk once per save: `sync -f` also waits for a backup that is being written, which can take minutes. Cost: about 0.3 s for a save of yours and 0.1 s per root file on a slow hard disk. Exception: your own crontab, which only the crontab program can open, so its disk is flushed, for at most half a minute.
+- The same content with the same rights is not written again, only flushed (an older version may have left it unflushed). Its date then stays, so a job that never ran counts as overdue from when its files last really changed.
+- A job with an empty script, service or timer counts as overdue at once, also when its last backup is from yesterday: it will not run again. A job left out of the overdue check on purpose stays left out.
+- Files that are gone are only reported at the start when this app wrote them on this computer (generated.json) and the job's schedule is on. Settings brought to a new computer don't set it off.
+- An empty file is never kept as 'your version' of a hand-edited file and never remembered as ours.
+- A unit masked by hand stays masked when one of your own jobs is saved (as before). Root's is still unmasked by a save (as before); the Doctor now tells how to unmask instead of offering a button that fails.
+- Copies in Changed Files are not flushed one by one (cost); the one original kept beside a file is.
 
 ## How fixes are made and when a review is done (decided 2026-12-16)
 

@@ -398,9 +398,7 @@
             SERVER_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
             os.chmod(SERVER_SECRETS_DIR, 0o700)
             pf = SERVER_SECRETS_DIR / f"pbs-{v['name'].strip()}.pass"
-            fd = os.open(pf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(v["pw"])
+            put_file(pf, v["pw"])
             kd = [int(x) for x in v["keep"].split("/")] if v["keep"].strip() else []
             job = {"name": v["name"].strip(), "repository": v["repo"].strip(), "password_file": str(pf),
                    "fingerprint": v["fp"].strip(), "namespace": v["ns"].strip(),

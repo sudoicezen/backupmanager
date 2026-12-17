@@ -865,7 +865,9 @@ if $S test -f "/etc/wireguard/$IF.conf"; then
 elif [ -n "$UP" ]; then
   echo "!!! A network interface called $IF runs there, and it isn't from /etc/wireguard (NetworkManager's?). Nothing was changed there: deploy again with another interface name."; exit 7
 fi
-$S install -m 600 "$HOME/.bm-wg-$IF.conf" "/etc/wireguard/$IF.conf" || exit 5
+# (whole and on the disk before it takes the old one's place: empty after a power cut, this computer couldn't be reached any more)
+N="/etc/wireguard/$IF.conf.bm-new"
+$S install -m 600 "$HOME/.bm-wg-$IF.conf" "$N" && { $S sync "$N" 2>/dev/null || sync; } && $S mv -f "$N" "/etc/wireguard/$IF.conf" || { $S rm -f "$N"; exit 5; }
 rm -f "$HOME/.bm-wg-$IF.conf"
 # (which key is in place now — its PUBLIC half, left there: asked for when this connection is lost, also at the very
 # end — restarting the tunnel cuts an SSH that goes through it, while this script still runs to its last line)
@@ -882,9 +884,10 @@ again() {
 if [ "$START" = 1 ] || [ -n "$UP" ]; then
   trap '' HUP
   [ "$START" != 1 ] || $S systemctl enable "wg-quick@$IF" >/dev/null 2>&1
+  $S sync /etc/wireguard /etc/systemd/system /etc/systemd/system/multi-user.target.wants 2>/dev/null || sync
   if ! again; then
     # (it ran before: its old config back, so both sides go on with the old key)
-    if [ -n "$UP" ] && [ -n "$BAK" ] && $S cp -p "$BAK" "/etc/wireguard/$IF.conf" && again; then
+    if [ -n "$UP" ] && [ -n "$BAK" ] && $S cp -p "$BAK" "$N" && { $S sync "$N" 2>/dev/null || sync; } && $S mv -f "$N" "/etc/wireguard/$IF.conf" && again; then
       rm -f "$HOME/.bm-wg-$IF.installed"
       echo "!!! WireGuard didn't start with the new config. The old one is back, and the tunnel there runs with its old key."
       exit 9
@@ -1522,6 +1525,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             n += 1
         with os.fdopen(fd, "w") as fh:
             fh.write(conf)
+        fsync_folder(f, f.parent)      # (its private key is nowhere else)
         peer["conf_file"] = str(f)
         return peer, conf
 
@@ -1678,6 +1682,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(conf)
+            fsync_folder(tmp, tmp.parent)
             ok, msg = apply_wg_tunnel(t)
             if ok:
                 os.replace(tmp, f)

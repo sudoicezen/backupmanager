@@ -742,14 +742,14 @@ def install_dr_timer(r: dict, on: bool) -> tuple[bool, str]:
         return False, err
     py = app_python()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    (SYSTEMD_USER_DIR / f"{base}.service").write_text(
+    put_file(SYSTEMD_USER_DIR / f"{base}.service",
         f"[Unit]\nDescription=backupmanager: monthly recovery rehearsal {r['name']}\n\n"
         f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --dr-auto {shlex.quote(r['dir'])}\n"
         # (cut off — its time was up, a shutdown: the VM and the restored files stayed, unsaid)
         f"ExecStopPost={py} {CFGBAK_JOB_BIN} --dr-cleanup {shlex.quote(r['dir'])}\n"
-        "TimeoutStartSec=10h\nTimeoutStopSec=15min\n")
-    timer.write_text("[Unit]\nDescription=Monthly recovery rehearsal\n\n[Timer]\nOnCalendar=Sun *-*-01..07 03:23\n"
-                     "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+        "TimeoutStartSec=10h\nTimeoutStopSec=15min\n", None)
+    put_file(timer, "[Unit]\nDescription=Monthly recovery rehearsal\n\n[Timer]\nOnCalendar=Sun *-*-01..07 03:23\n"
+                     "Persistent=true\n\n[Install]\nWantedBy=timers.target\n", None)
     run_systemctl_user("daemon-reload")
     ok, out = run_systemctl_user("enable", "--now", timer.name)
     return ok, ("Every first Sunday of the month at 03:23." if ok else out)

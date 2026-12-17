@@ -17,19 +17,19 @@
       "notes": ""
     },
     "vmlab": {
-      "version": 6,
+      "version": 7,
       "core_min": "2026.12.10.254",
-      "notes": "one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake"
+      "notes": "the monthly rehearsal's timer survives a power cut right after it was made"
     },
     "wireguard": {
-      "version": 10,
+      "version": 11,
       "core_min": "2026.12.10.254",
-      "notes": "import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder"
+      "notes": "a config is on the disk before it takes the old one's place, here and on the other computer"
     },
     "firewall": {
-      "version": 4,
+      "version": 5,
       "core_min": "2026.12.10.254",
-      "notes": "ufw rules are placed by what is in front of them, counted again right before the change; a rule that can't be placed is named"
+      "notes": "the automatic undo's files are whole and on the disk before they count"
     },
     "sharing": {
       "version": 6,
@@ -37,9 +37,9 @@
       "notes": "a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner"
     },
     "backrestimport": {
-      "version": 11,
+      "version": 12,
       "core_min": "2026.12.10.254",
-      "notes": "a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said"
+      "notes": "a converted job's password is on the disk before the plan is switched off"
     },
     "disktools": {
       "version": 7,
@@ -52,9 +52,9 @@
       "notes": "a changed host key is said, not \"needs a key login\""
     },
     "uptime": {
-      "version": 3,
+      "version": 4,
       "core_min": "2026.12.10.254",
-      "notes": "checks and the status page: fixes from the review of 2026-12-16"
+      "notes": "the status page's timer survives a power cut right after it was made"
     }
   }
 }

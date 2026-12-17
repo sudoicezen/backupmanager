@@ -466,8 +466,7 @@ def install_replication(job: dict) -> tuple[bool, str]:
             return False, f"Could not install {dest}: {err}"
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
     if len(steps) == 3:
-        r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True,
-                           text=True)
+        r = root_systemctl("enable", "--now", f"{base}.timer")
         if r.returncode != 0:
             return False, f"Installed, but enabling {base}.timer failed: {(r.stderr or r.stdout).strip()}"
         return True, f"Scheduled: {job['schedule']} ({base}.timer)."
@@ -478,7 +477,7 @@ def remove_replication(job: dict, renamed_to: str = "") -> None:
     """Take its timer, script and notes away. renamed_to: it goes on under that name, and its lists of what it sent too
     (without them, what is there already would never be thinned)."""
     base = rep_unit_base(job)
-    subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    root_systemctl("disable", "--now", f"{base}.timer")
     if job.get("fs") == "zfs" and not rep_names_problem(job):
         # its hold on its last base: let go, or that snapshot would never be pruned (the snapshots themselves stay
         # — another replication's runs, or yours, prune them)

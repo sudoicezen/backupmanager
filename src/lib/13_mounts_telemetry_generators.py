@@ -1366,7 +1366,7 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 """
-    service_path.write_text(content)
+    put_file(service_path, content, None)
     return service_path
 
 

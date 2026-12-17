@@ -188,14 +188,9 @@
                 return
             esc = _run_quiet(["systemd-escape", "-p", x["target"]], timeout=5)[1].strip() if x["kind"] == "btrfs" \
                 else x["target"]
-            base, svc, tmr = scrub_units(x["kind"], x["target"], x["name"], esc)
-            ok1, e1 = _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
-            ok2, e2 = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
-            _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
-            rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], timeout=30)
-            ok = ok1 and ok2 and rc == 0
+            ok, out = install_scrub(x["kind"], x["target"], x["name"], esc)
             self._result("🗓 Monthly scrub", ok, f"{x['name']} is scrubbed on the 1st of every month (03:00–05:00)."
-                         if ok else (e1 or e2 or out)[-600:])
+                         if ok else out[-600:])
             self._dh_refresh(prompt=False)
 
         items = [("🧽 Scrub now", now), ("📄 Status", lambda: self._show_text(
@@ -230,16 +225,10 @@
                 self._result("🔔 Disk health alerts", True, "The daily check is off.")
                 self._dh_refresh(prompt=False)
                 return
-            install_outbox()   # its alerts are sent on by your backupmanager (📮 outbox)
-            ok, err = _sudo_install_file(disk_health_script(self.state), script, "0700")
-            svc, tmr = disk_health_units(script)
-            ok2, _ = _sudo_install_file(svc, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.service"), "0644")
-            ok3, _ = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.timer"), "0644")
-            _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
-            rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", "--now", f"{DISK_HEALTH_UNIT}.timer"], timeout=30)
+            ok, err = install_disk_health(self.state)
             _rc, now = _run_quiet(["sudo", "-n", str(script), "--dry-run"], timeout=120)
-            self._result("🔔 Disk health alerts", ok and ok2 and ok3 and rc == 0,
-                         ("Daily check on. Right now:\n\n" + now.strip()) if ok and rc == 0 else (err or out)[-600:])
+            self._result("🔔 Disk health alerts", ok,
+                         ("Daily check on. Right now:\n\n" + now.strip()) if ok else err[-600:])
             self._dh_refresh(prompt=False)
         self.push_screen(FormModal("🔔 Daily disk health check", fields, "Save", "primary"), go)
 

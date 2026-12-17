@@ -547,6 +547,8 @@ BM_HOSTF=(); [[ -n "$BM_HOST" ]] && BM_HOSTF=(--host "$BM_HOST")   # (no name fo
 # line first, then it's matched. One list for the scripts (sed -E, grep -iE) and the app's own hints (Python): only syntax all three know.
 NAMES_OUT = [
     (r'HTTP/[0-9.]+', 'HTTP'), (r'\((401|403)/', r'(status \1 '),      # ("HTTP/1.1 403", Dropbox's "(401/expired_access_token)": no paths)
+    (r'((expired|invalid)_access_token)/', r'\1 '),                    # (Dropbox again: "invalid_access_token/..")
+    (r"""(\[Errno [0-9]+\] [^:]*): ['"].*""", r'\1'),                  # (Borg: "[Errno 13] Permission denied: 'a name'")
     (r'https?://[^ "]*', ''),
     (r"^tar: .*: ", "tar: "),                                          # ("tar: name: Cannot open: why")
     (r": (Failed|failed|Couldn't|couldn't|Can't|can't|error reading|Not) ", r": |\1 "),
@@ -556,9 +558,9 @@ NAMES_OUT = [
     (r'[^ :"(]*/[^ :"]*', ''),                                         # (the rest: one word with a / in it)
 ]
 LOGIN_REFUSED = (r'(status|code|error|response|http|returned)[ :="(]*(401|403)([^a-z0-9_/-]|$)|b2_[a-z_]+: (401|403)|unauthori[sz]ed|'
-                 r'([:(] *| is )forbidden|(401|403)[ :]+forbidden|access ?denied|invalid_grant|'
+                 r'([:(] *| is )forbidden|(401|403)[ :]+forbidden|access ?denied|invalid_grant|: (401|403)$|InvalidAuthenticationToken|: unauthenticated|'
                  r'tokens? (has |is |was )?(been )?(expired|revoked)|authentication failed|InvalidAccessKeyId|SignatureDoesNotMatch|bad_auth_token|'
-                 r'expired_(access_)?token|invalid_access_token')
+                 r'expired_((access|auth)_)?token|invalid_access_token')
 
 
 def names_taken_out(text: str) -> str:
@@ -581,7 +583,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
     # only lines that report a problem (never progress, statistics or "copied x" lines: a file called "forbidden"
     # or "401 files" mustn't decide the reason); the LAST one wins: after retries, that's the final cause
     local E
-    E=$(grep -vE '^\[|^ *[0-9.]+ *(B|KiB|MiB|GiB|TiB)|INFO *:|NOTICE *: ([^F]|F[^a])|Transferred:|Checks:|Elapsed time|^[<>.ch*][fdLDS]' <<<"$T" |
+    E=$(grep -vE '^\[|^ *[0-9.]+ *(B|KiB|MiB|GiB|TiB)|INFO *:|NOTICE *: ([^F]|F[^a]|Fa[^i]|Fai[^l]|Fail[^e]|Faile[^d]|Failed[^ ]|Failed [^t])|Transferred:|Checks:|Elapsed time|^[<>.ch*][fdLDS]' <<<"$T" |
         grep -iE 'error|fatal|fail|denied|refused|unable|cannot|can.t|couldn.t|invalid|expired|forbidden|unauthori[sz]ed|no space|quota|timed out|timeout|no such|not found|does not exist|lock|not (been )?initiali[sz]ed|(status|code|response|http)[ :="(/0-9.]*[ (:"=](401|403)([^a-z0-9_/-]|$)|unreachable|reset by peer')
     E=$(grep -vE '^(sys\.argv|Platform|SSH_ORIGINAL_COMMAND|Borg|PID|Linux): ' <<<"$E")     # (what Borg prints about itself)
     _bm_pick() { grep -iE -- "$1" <<<"$E" | tail -n 1 | sed -E 's/^[^A-Za-z]*(ERROR|NOTICE|INFO|Fatal)? *:? *//' | cut -c1-160; }

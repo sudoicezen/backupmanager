@@ -112,15 +112,35 @@ class Redactor:
                        # (unquoted: runs through , and ; unless they start the next name=value)
                        r"(\"(?:[^\"\\\n]|\\.){2,500}\"?|'[^'\n]{2,500}'?|(?:[^\s'\",;&]|[,;&](?![A-Za-z][\w-]{0,60}=)){2,})")
 
+    # (what comes before it, kept) and a secret known by where it stands: ping / push / webhook addresses
+    # (hc-ping, ntfy topics, n8n, Gotify, Telegram's bots…). Shared the same way
+    SECRET_PLACES = [re.compile(rx) for rx in (
+        r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com|hooks\.zapier\.com)/)(?!\$)[^\s\"'<>]+",
+        r"(?i)(https?://(?:[\w-]+\.)*ntfy[\w-]*(?:\.[\w-]+)+(?::\d+)?/)(?!\$)[^\s\"'<>]+",
+        r"(?i)(https?://api\.telegram\.org/bot)(?!\$)[^\s\"'<>]+",
+        r"(?i)(/api/webhooks/)(?!\$)[^\s\"'<>]+",
+        r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhook(?:s|b2)?|hooks?|api/push|ping|with/key)/)"
+        r"(?=[^\s/\"'<>?]{10,}(?:[/?\s\"'<>]|$))(?=[^\s/\"'<>?]*\d|(?-i:[^\s/\"'<>?]*[A-Z][^\s/\"'<>?]*[a-z])|"
+        r"[^\s/\"'<>?]{20,})(?!\$)[^\s\"'<>]+",
+        r"(?i)(?<![\w+.-])((?:tgram|discord|slack|pover|gotifys?|ntfys?|mailtos?|pbul|matrixs?|msteams|signals?|pushed|ifttt|rockets?|mmosts?)://)"
+        r"(?!\$)[^\s\"'<>]+")]
+
     # a password given as a command's argument: (what comes before it)(it), and the word put in its place. One list for this
     # report and for config backups made without passwords (_no_password_login)
-    _ARG = r"(\"[^\"\n]*\"|'[^'\n]*'|\S+)"
+    # (a quoted word with a quote in it goes whole: 'it'"'"'s', 'it'\''s', "a\"b")
+    _ARG = r"(\"(?:[^\"\\\n]|\\.)*\"|" + SHELL_QUOTED + r"|\S+)"
     ARG_SECRETS = [(re.compile(rx), hidden) for rx, hidden in (
         (r"(\b(?:curl|wget)\b[^\n|;]{0,300}?\s(?:-u|--user|--http-user)(?:[\s=]+|(?=[^\s-])))"
-         r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s\"':]+:(?:\"[^\"\n]*\"|'[^'\n]*'|\S+))", "<login>"),
+         r"(\"(?:[^\"\\\n]|\\.)*\"|" + SHELL_QUOTED + r"|[^\s\"':]+:(?:\"[^\"\n]*\"|'[^'\n]*'|\S+))", "<login>"),
         (r"(\bsshpass\s+-p\s*)" + _ARG, "<hidden>"),
         (r"(?m)((?:^|(?<=[\s|;&\"']))(?:\S*/)?(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)"
-         r"(?:\s+(?!-p)[^\s|;&]+){0,20}\s-p)('[^'\n]*'|\"[^\"\n]*\"|[^\s\"']+)", "<hidden>"),
+         r"(?:\s+(?!-p)[^\s|;&]+){0,20}\s-p)(" + SHELL_QUOTED + r"|\"(?:[^\"\\\n]|\\.)*\"|[^\s\"']+)", "<hidden>"),
+        (r"(\b(?:redis-cli|valkey-cli)\b[^\n|;]{0,200}?\s-a\s+)" + _ARG, "<hidden>"),
+        (r"(\bmongo(?:dump|restore|export|sh)?\b[^\n|;]{0,300}?\s-p[\s=]*)(?!-)" + _ARG, "<hidden>"),
+        (r"(\b(?:7z|7za|7zr|7zz)\s(?:[^\n|;]{0,300}?\s)?-p)(?=\S)" + _ARG, "<hidden>"),
+        (r"(\bzip\s(?:[^\n|;]{0,300}?\s)?-P\s*)" + _ARG, "<hidden>"),
+        (r"(\b(?:smbclient|rpcclient|net)\s(?:[^\n|;]{0,300}?\s)?(?:-U|--user)[\s=]*[^\s%\"']+%)([^\s\"']+)", "<hidden>"),
+        (r"(\s--oauth2-bearer[\s=]+)" + _ARG, "<hidden>"),
         (r"(\bdocker\s+login\b[^\n|;]{0,200}?\s(?:-p|--password)[\s=]+)" + _ARG, "<hidden>"),
         (r"(?im)^((?:(?!\b(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)\b)[^\n]){0,400}?"
          r"\s--?(?:pass|password|passwd|passphrase|token|api[-_]?key)\s+)(?!-)" + _ARG, "<hidden>"),
@@ -212,15 +232,11 @@ class Redactor:
         t = re.sub(r"(?i)(/api/webhooks/)[^\s\"'<>]+", r"\1<secret>", t)
         # private keys: the whole block
         t = self._private_keys(t)
-        # an address whose path IS the secret: ping / push / webhook URLs (hc-ping, ntfy topics, n8n, Gotify…)
-        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com|hooks\.zapier\.com)/)[^\s\"'<>]+",
-                   r"\1<secret>", t)
-        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*ntfy[\w-]*(?:\.[\w-]+)+(?::\d+)?/)[^\s\"'<>]+", r"\1<secret>", t)
+        # an address whose path IS the secret
+        for rx in self.SECRET_PLACES:
+            t = rx.sub(r"\1<secret>", t)
         # well-known token shapes (GitLab, GitHub, Slack, OpenAI-style keys)
         t = re.sub(r"\b(?:glpat-|ghp_|gho_|ghs_|github_pat_|xox[abposr]-|sk-(?:proj-)?)[A-Za-z0-9_-]{16,}", "<token>", t)
-        t = re.sub(r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhooks?|hooks?|api/push|ping|with/key)/)"
-                   r"(?=[^\s/\"'<>?]{10,}(?:[/?\s\"'<>]|$))(?=[^\s/\"'<>?]*\d|(?-i:[^\s/\"'<>?]*[A-Z][^\s/\"'<>?]*[a-z])|"
-                   r"[^\s/\"'<>?]{20,})[^\s\"'<>]+", r"\1<secret>", t)
         # notification-service addresses (Apprise: tgram://, pover://, gotify://, mailtos:// …): everything after
         # the scheme is tokens and logins — only well-known transfer schemes keep their address
         t = re.sub(r"(?i)(?<![\w+.-])((?!(?:https?|ftps?|sftp|ssh|smb|cifs|nfs|rest|s3|b2|gs|azure|swift|file|rclone|"

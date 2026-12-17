@@ -289,9 +289,9 @@
             outside = cfgbak_left_outside(self.state, cats)
         except Exception as e:  # noqa: BLE001 — a full disk: said, it ended the whole app
             ok, msg, where, outside = False, f"It stopped: {type(e).__name__}: {e}\nIs the disk (or /tmp) full?", "", []
-        self.call_from_thread(self._cfgbak_created, ok, msg, where, bool(pw), outside)
+        self.call_from_thread(self._cfgbak_created, ok, msg, where, bool(pw), outside, cats)
 
-    def _cfgbak_created(self, ok: bool, msg: str, where: str, encrypted: bool, outside: list[str]) -> None:
+    def _cfgbak_created(self, ok: bool, msg: str, where: str, encrypted: bool, outside: list[str], cats: set[str]) -> None:
         if not ok:
             self.set_status(f"⚠️ Config backup failed: {msg}")
             self.push_screen(ResticSnapshotsModal("Config Backup Failed", msg))
@@ -304,7 +304,8 @@
                "Keep a copy of them too, or those backups can't be opened on a new computer:", *[f"  • {x}" for x in outside], ""]
               if outside else []),
             "🔒 Encrypted with your passphrase." if encrypted else
-            "⚠️ NOT encrypted — it contains passwords and private keys. Store it somewhere safe.",
+            "⚠️ NOT encrypted — it contains passwords and private keys. Store it somewhere safe." if cats & {"secrets", "sshkeys", "rclone"}
+            else "🔓 Not encrypted. You left out passwords and keys, but it still names your folders, computers and users.",
             "",
             "To restore after reinstalling your OS:",
             "  1. Install backupmanager again (see the README) and start it.",

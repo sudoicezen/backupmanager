@@ -1787,12 +1787,16 @@ def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
 
 # (any query key that names a secret: token, access_token, api_key, client_secret, X-Amz-Signature, auth, passwd…)
 _URL_QS_SECRET_RE = re.compile(r"(?i)([?&][a-z0-9_.-]*(?:token|key|pass|pwd|secret|sig|auth|credential)[a-z0-9_.-]*=)"
-                               r"[^&\s#]+")
+                               r"[^&\s#\"']+")      # (never the quote after it: the rest of a script would be read as text)
 # (user:password@ — a host:port followed by a path is never one: rest:http://nas:8000/alex@laptop keeps its address)
 # (a user never holds "[" — that's an IPv6 address: rest:http://[::1]:8000/alex@laptop is left whole. A ":digits/"
 # right after the user is a port, as URLs read it — a password starting with digits and "/" must be %-encoded anyway)
 # ("user:PASSWORD@host" in the scripts' own comments is an example: their kept versions aren't held back for it)
 _URL_PW_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?!user:(?:PASSWORD|pw)@host\b)([^/\s:@\[\]]{0,256}):(?!\d{1,5}(?:/|$|\s))(\S*)@(?=[^\s@/]+)")
+
+
+# one quoted word of the shell, also with a quote in it: 'it'"'"'s', 'it'\''s'
+SHELL_QUOTED = r"""'[^'\n]*'(?:(?:"'"|\\')'[^'\n]*')*"""
 
 
 def _no_password_login(u: str) -> str:
@@ -1802,27 +1806,56 @@ def _no_password_login(u: str) -> str:
     command then fails out loud instead of giving one away. One function for every value a backup "without passwords" carries."""
     if not isinstance(u, str):
         return u
-    u = _URL_PW_RE.sub(r"\1", u)
-    # (and a secret in an address's query: ?token=…, &key=…, password=, secret=, sig=)
-    u = _URL_QS_SECRET_RE.sub(r"\1", u)
-    u = _SECRET_URL_RE.sub(r"\1", u)
-    u = _RCLONE_CONN_RE.sub(lambda m: re.sub(r",([\w-]+)=(\"[^\"]*\"|[^,]*)(?=[,:])",
-                                             lambda o: f",{o[1]}=" if Redactor.secret_name(o[1]) else o[0], m[0]), u)
-    for rx, _word in Redactor.ARG_SECRETS:
-        u = rx.sub(lambda m: m[0] if _not_a_secret(m[2]) else m[1], u)
-    u = _HEADER_SECRET_RE.sub(lambda m: m[0] if _not_a_secret(m[2]) else m[1], u)
-    u = _QUOTED_SET_RE.sub(lambda m: m[0] if not _names_secret(m[2]) or _not_a_secret(m[3]) else f"{m[1]}{m[2]}={m[1]}", u)
+    # (a command inside quotes, as the job scripts carry your steps: 'PGPASSWORD='"'"'two words'"'"' pg_dump'. Looked at as
+    # the shell will read it — the outer quotes meanwhile a kind of space, so nothing is taken away beyond them)
+    for inner in ("'\"'\"'", "'\\''"):
+        gap = next((c for c in "\x1f\x1e\x1d" if c not in u), "")
+        if inner in u and gap:      # (more than one: quotes in quotes in quotes)
+            as_read = _no_password_login(u.replace("'", gap).replace(inner.replace("'", gap), "'"))
+            u = as_read.replace("'", inner.replace("'", gap)).replace(gap, "'")
+    u = _no_password_address(u)
+    u = _QUOTED_SET_RE.sub(_quoted_set_without_secret, u)
+    u = _JSON_SET_RE.sub(lambda m: m[0] if not _names_secret(m[3]) or _not_a_secret(m[5]) else m[1] + m[2] * 2, u)
     return _SET_RE.sub(_set_without_secret, u)
 
 
-# an address whose path is the secret: whoever has it can post there (a ntfy topic works as a password)
-_SECRET_URL_RE = re.compile(r"(?i)(https?://(?:[\w.-]+/api/webhooks|hooks\.slack\.com|hooks\.zapier\.com|hc-ping\.com|ntfy\.sh)/)"
-                            r"[^\s\"'<>$]+")
+def _no_password_address(u: str) -> str:
+    """The half of it that goes by where a secret stands (an address, a command's argument, a header), not by a NAME=."""
+    u = _URL_PW_RE.sub(r"\1", u)
+    # (and a secret in an address's query: ?token=…, &key=…, password=, secret=, sig=)
+    u = _URL_QS_SECRET_RE.sub(r"\1", u)
+    for rx in Redactor.SECRET_PLACES:
+        u = rx.sub(r"\1", u)
+    u = _TOKEN_SHAPE_RE.sub("", u)
+    u = _RCLONE_CONN_RE.sub(lambda m: re.sub(r",([\w-]+)=(\"[^\"]*\"|[^,]*)(?=[,:])",
+                                             lambda o: f",{o[1]}=" if Redactor.secret_name(o[1]) else o[0], m[0]), u)
+    for rx, _word in Redactor.ARG_SECRETS:
+        # (a word of its own leaves "" behind: without it the next word would be taken for the password, also by the next cleaning)
+        u = rx.sub(lambda m: m[0] if _not_a_secret(m[2]) else m[1] + ('""' if m[1][-1:].isspace() else ""), u)
+    return _HEADER_SECRET_RE.sub(lambda m: m[0] if _not_a_secret(m[2]) else m[1], u)
+
+
+# (a key known by its shape: GitLab, GitHub, Slack, OpenAI-style. Never part of a path)
+_TOKEN_SHAPE_RE = re.compile(r"(?<![\w/.-])(?:glpat-|gh[pos]_|github_pat_|xox[abposr]-|sk-(?:proj-)?(?=[\w-]*\d)(?=[\w-]*[A-Z]))[A-Za-z0-9_-]{16,}")
+# ("token": "…" — in a command's JSON too, where the quotes may be \")
+_JSON_SET_RE = re.compile(r"""((\\?["'])([A-Za-z_][\w-]{0,60})\2\s*:\s*)(\\?["'])([^"'\\\n]*)\4""")
 # (":sftp,host=nas,pass=…:folder" — a remote written out in its address)
 _RCLONE_CONN_RE = re.compile(r":[a-z][a-z0-9 ]{0,20}(?:,[\w-]{1,60}=(?:\"[^\"\n]{0,500}\"|[^,:\s\"']{0,500})){1,30}:")
 _HEADER_SECRET_RE = re.compile(r"(?i)(\b(?:(?:proxy-)?authorization|private-token|x-[\w-]{0,40}(?:token|key))[ \t]*:[ \t]*)([^\"'\n]+)")
 _QUOTED_SET_RE = re.compile(r"([\"'])([A-Za-z_][\w-]{0,60})=([^\"'\n]*)\1")
-_SET_RE = re.compile(r"(?<![\w$.{-])(-{0,2}[A-Za-z_][\w-]{0,60}=)(\\\"[^\"\n]*\"|\"[^\"\n]*\"|'[^'\n]*'|[^\s'\",;&|()]+)")
+_SET_RE = re.compile(r"(?<![\w$.{-])(-{0,2}[A-Za-z_][\w-]{0,60}=)("
+                     r"\\\"[^\"\n]*\"|\"(?:[^\"\\\n]|\\.)*\"|" + SHELL_QUOTED + r"|(?:\\[^\"'\n]|[^\s'\",;&|()\\])+)")
+
+
+def _quoted_set_without_secret(m: re.Match) -> str:
+    """Environment="NAME=two words" → "NAME=". Where the quotes hold a command (bash -c 'PGPASSWORD=x pg_dump …') only the
+    password is for _SET_RE to take: an empty NAME= alone does nothing and says it went well."""
+    words, before = m[3].split(), m.string[max(0, m.start() - 200):m.start()]
+    if not _names_secret(m[2]) or _not_a_secret(m[3]) or m[3][:1].isspace() or \
+            words[1:] and os.path.basename(words[1]) in Redactor.COMMANDS or \
+            re.search(r"(?:\s-\w*c|\b(?:eval|ssh\s[^|;\"']*))\s+$", before):
+        return m[0]
+    return f"{m[1]}{m[2]}={m[1]}"
 
 
 def _names_secret(name: str) -> bool:
@@ -1838,10 +1871,10 @@ def _names_secret(name: str) -> bool:
 
 
 def _not_a_secret(v: str) -> bool:
-    """A value that's no password itself: empty, read from somewhere else ($X, a file's path), yes / no, a small number."""
+    """A value that's no password itself: empty, read from somewhere else ($X, Bearer $X, me:$X, a file's path), yes / no, a small number."""
     v, literal = v.strip(), v.strip().startswith("'")      # ('pa$sword': bash leaves it as it is)
     v = v.strip("\\\"'")
-    var = r"(?:^|:)\$[A-Za-z_{(\d]" if literal else r"\$[A-Za-z_{(\d]"
+    var = r"(?:^|:)\$[A-Za-z_{(\d]" if literal else r"(?:^|[:\s])\$[A-Za-z_{(\d]"
     return not v or re.search(var, v) is not None or v.startswith(("`", "/", "~", "<(")) or \
         re.fullmatch(r"(?i)true|false|yes|no|on|off|none|null|\d{1,3}|%\w|\W", v) is not None
 
@@ -1973,7 +2006,16 @@ CFGBAK_OPEN_FILES = {"state.json", "generated.json", "activity.scrubbed-1", "ano
                      "measured.json", "outbox-seen.json", "pkg-lists-refreshed", "reports-sent.json", "space-said.json",
                      "uptime-addon-missing", "warn-repeat", "watch-state.json", ".damaged-said", ".repaired"}
 CFGBAK_OWN_TICK = {"rclone", "sshkeys"}      # (chosen by themselves: they are keys and logins)
-_PLAIN_SECRET_RE = re.compile(r"(?m)-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY|^[ \t]*(?:export[ \t]+)?([A-Za-z_][\w-]{0,60})[ \t]*[=:][ \t]*(\S.*)$")
+_PLAIN_SECRET_RE = re.compile(r"(?m)-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY|"
+                              r"^[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[\"']?([A-Za-z_][\w-]{0,60})[\"']?[ \t]*[=:][ \t]*(\S.*)$")
+# an rclone config, whatever it's called: which of its settings is a login depends on the storage (B2's is just "key")
+_RCLONE_CONF_RE = re.compile(rb"(?m)^\[[^\]\n]+\][ \t\r]*\n(?:[^\[\n]*\n){0,40}?[ \t]*type[ \t]*=|^RCLONE_ENCRYPT_V")
+# what a Kopia connection may say of where its backups are without giving anything away (B2's login is just "key" here too)
+_KOPIA_PLAIN = {"path", "bucket", "bucketName", "container", "region", "endpoint", "prefix", "host", "port", "username", "url", "keyfile",
+                "knownHostsFile", "remotePath", "rcloneExe", "credentialsFile", "externalSSH", "sshCommand", "sshArguments", "storageAccount",
+                "keyID", "accessKeyID", "dirShards", "fileMode", "dirMode", "uid", "gid", "doNotUseTLS", "doNotVerifyTLS", "readOnly", "pointInTime"}
+# a login written into a program: NAME = "…", "name": "…", f(password="…"). A NAME = something_else is only code
+_CODE_SECRET_RE = re.compile(r"""([A-Za-z_]\w{0,60})["']?\]?\s*(?::[ \t]*[\w.\[\], |]{1,40})?[=:]\s*[rbRB]{0,2}(["'])([^"'\n]+)\2""")
 
 
 def _json_has_secret(v) -> bool:
@@ -1981,6 +2023,14 @@ def _json_has_secret(v) -> bool:
         return any((isinstance(x, str) and isinstance(k, str) and re.fullmatch(r"[A-Za-z][\w-]*", k) is not None and
                     _names_secret(k) and not _not_a_secret(x)) or _json_has_secret(x) for k, x in v.items())
     return any(map(_json_has_secret, v)) if isinstance(v, list) else False
+
+
+def _code_has_secret(text: str) -> bool:
+    """A login written into a Python file (a plugin of yours): it can't be looked at like a shell script, where password=pw is one."""
+    return any(_no_password_address(ln) != ln for ln in text.splitlines()) or \
+        any(_names_secret(m[1]) and not _not_a_secret(m[3]) for m in _CODE_SECRET_RE.finditer(text)) or \
+        any(m[1].lstrip("-")[:1].isupper() or m[1].startswith("--") for m in _SET_RE.finditer(text)
+            if _names_secret(m[1][:-1]) and not _not_a_secret(m[2]) and m[2][:1] not in "\"'\\")
 
 
 def cfgbak_gate(path: str, data: bytes, cat: str, kept: bool = False) -> tuple[bytes | None, str]:
@@ -2003,6 +2053,10 @@ def cfgbak_gate(path: str, data: bytes, cat: str, kept: bool = False) -> tuple[b
         return data, ""
     whole = kept or path.startswith("crontab:") or base.endswith(".py")      # (goes in as it is or not at all: a version's name is its
     #   checksum, a crontab line is added beside the one that's there, a changed plugin might not load)
+    if _RCLONE_CONF_RE.search(data) or base == "rclone.conf":      # (a kept version nobody filed with your remotes: another name's)
+        return None, login
+    if base.endswith(".py"):
+        return (None, login) if _code_has_secret(data.decode("utf-8", "replace")) else (data, "")
     js = None
     if base.endswith((".json", ".config")):
         try:
@@ -2021,13 +2075,14 @@ def cfgbak_gate(path: str, data: bytes, cat: str, kept: bool = False) -> tuple[b
         return out, ""
     if js is not None:
         out = _strip_all_logins(js)
-        if _json_has_secret(js) or whole and out != js:
+        conn = ((js.get("storage") or {}).get("config") if rel[:1] == ("kopia",) and isinstance(js, dict) else None) or {}
+        if _json_has_secret(js) or set(conn) - _KOPIA_PLAIN or whole and out != js:
             return None, login
         return data if out == js else json.dumps(out, indent=2).encode(), ""
     out = text_without_secrets(data)
     if whole and out != data:
         return None, login
-    if not base.endswith((".sh", ".py")):       # (settings written "name = value" — in a script that's code — and whole keys)
+    if not base.endswith(".sh"):       # (settings written "name = value" — in a script that's code — and whole keys)
         for x in _PLAIN_SECRET_RE.finditer(out.decode("utf-8", "replace")):
             if x[1] is None or _names_secret(x[1]) and not _not_a_secret(x[2]):
                 return None, login
@@ -2100,6 +2155,8 @@ def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
                 d["env"] = {k: (v or o["env"].get(k, "")) for k, v in d["env"].items()}
             if d.get("uri") and o.get("uri") and _no_login(o["uri"]) == d["uri"]:
                 d["uri"] = o["uri"]
+            for k in set(d) & set(o) - {"env", "uri", "merged_plans"}:      # (its steps' commands: they were cleaned too)
+                d[k] = _put_back_logins(d[k], o[k])
     for key in ("restic_jobs", "backup_jobs"):   # (the same job, the same address but for its login)
         olds_j = {(j.get("engine"), j.get("name")): j for j in old.get(key) or [] if isinstance(j, dict)}
         for job in new.get(key) or []:

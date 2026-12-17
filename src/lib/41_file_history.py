@@ -92,7 +92,7 @@ def _fh_stored_path(v: dict, d: Path | None = None) -> Path:
     is: a crontab has no file to keep one beside)."""
     d = d or fh_dir()
     own = d / "originals" / "v" / v["stored"]
-    return own if own.exists() else d / "v" / v["stored"]
+    return own if os.path.exists(own) else d / "v" / v["stored"]
 
 
 def fh_secret_path(path: str) -> bool:
@@ -161,15 +161,15 @@ def fh_load(d: Path | None = None) -> dict:
         idx["files"] = {k: r for k, r in idx["files"].items() if not fh_secret_path(k)}
         with contextlib.suppress(Exception):
             fh_save(idx, d)
-    idx["versions"] = [v for v in idx["versions"] if v.get("stored") is None or _fh_stored_path(v, d).exists()]
+    idx["versions"] = [v for v in idx["versions"] if v.get("stored") is None or os.path.exists(_fh_stored_path(v, d))]
     return idx
 
 
 def fh_kept_versions() -> dict[str, str]:
     """Every kept version in the copies folder (and in the default one, when it's another): {where its copy is: which file it's
-    a version of}."""
+    a version of}. (A folder that can't be opened has none to name: os.path.exists, as Path.exists raises there.)"""
     return {str(_fh_stored_path(v, d)): str(v.get("path") or "") for d in {fh_dir(), FH_DIR_DEFAULT}
-            for v in (fh_load(d)["versions"] if (d / "index.json").exists() else []) if v.get("stored")}
+            for v in (fh_load(d)["versions"] if os.path.exists(d / "index.json") else []) if v.get("stored")}
 
 
 def fh_own_files(d: Path) -> list[Path]:

@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import re
+import shlex
+import subprocess
 import tarfile
 import time
 from pathlib import Path
@@ -163,6 +165,7 @@ def test_the_gate_leaves_the_apps_own_files_whole(home):
         n += 1
     assert n >= 8
     for s in ("sort -t, --key=2 x", "TOKEN=$(cat /x)", 'curl -u "me:$PW" https://h', "rest:http://nas:8000/alex@laptop",
+              "sk-2024-holiday-in-sweden", "/srv/ghp_photos_of_the_year_2024", "7z a -p$PW x",
               "RESTIC_PASSWORD_FILE=/srv/pw", "/etc/fstab", "pre --password-file /x"):
         assert BM._no_password_login(s) == s
 
@@ -341,3 +344,94 @@ def test_the_copy_of_the_archives_is_said_only_once_its_there(bm, monkeypatch):
     app.log_streaming = False
     app._sync_saved(job, False, "no room", [], "", False, True)
     assert cfg["linked_syncs"] == [job["id"]] and said[0][1] is False and "no room" in said[0][2]
+
+
+STEPS = [f"PGPASSWORD='{SECRET} two' pg_dump db", f"mysqldump -uroot -p'{SECRET} x' db; redis-cli -a {SECRET} save",
+         f"""sh -c 'curl -d "{{\\"token\\":\\"{SECRET}\\"}}" https://h/x?key={SECRET}'""", f"DB_PASS={SECRET} /srv/dump.sh db",
+         f"curl https://api.telegram.org/bot12:{SECRET}/sendMessage; curl https://kuma.lan/api/push/{SECRET}", f"smbclient -U me%{SECRET} //n/x",
+         f"7z a -p{SECRET} x; mongodump -p {SECRET} --db x", f'X_PASS="a\\"{SECRET}" y', f"sh -c 'TOKEN='\\''a {SECRET}'\\'' y'"]
+
+
+def test_a_job_with_passwords_in_its_steps(home, tmp_path, monkeypatch):
+    """The scripts carry each step in quotes: a password in quotes itself got through there, and "NAME=" was all that was left of some
+    steps (which then "went well" with nothing dumped). What's left is a script bash can read, with every command still in it."""
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    steps = [{"type": "command", "command": c} for c in STEPS]
+    job = {"name": "web", "repo": "/srv/r", "source": "/srv/d", "sources": ["/srv/d"], "password_file": "/srv/pw", "keep_daily": 7,
+           "schedule": "daily", "pre_steps": steps}
+    plan = {"name": "p", "plan_id": "p", "uri": f"rest:https://me:{SECRET}@nas/x", "paths": ["/srv"], "env": {"B2_ACCOUNT_KEY": SECRET},
+            "pre_steps": steps, "merged_plans": [{"name": "q", "uri": f"rest:https://me:{SECRET}@nas/y"}]}
+    st = {**json.loads(json.dumps(BM.DEFAULT_STATE)), "restic_jobs": [job], "backrest_jobs": [plan]}
+    put(BM.STATE_FILE, json.dumps(st))
+    put(BM.HOOKS_DIR / "web.sh", BM.pre_hook_script(steps, "docker"))
+    got, man, _s = archive(st, OPEN, tmp_path)
+    assert not [n for n, d in got.items() if holds_secret(d)] and not man["withheld"]
+    out = next(d for n, d in got.items() if n.endswith("/hooks/web.sh")).decode()
+    put(tmp_path / "x.sh", out)
+    r = subprocess.run(["bash", "-n", str(tmp_path / "x.sh")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    for word in ("pg_dump db", "save", "/srv/dump.sh db", "//n/x", "--db x"):
+        assert any(ln.startswith("bash -c ") and word in ln for ln in out.splitlines()), word      # (what runs, not what's said of it)
+    # back on this computer every step has its password again, a plan's too
+    new = json.loads(next(d for n, d in got.items() if n.endswith("/state.json")))
+    assert BM.cfgbak_keep_secrets(new, json.loads(json.dumps(st))) == st
+
+
+def test_cleaned_once_is_clean():
+    """Cleaned text cleaned again stays as it is: the word after a blanked password was taken for the password the next time."""
+    for c in [*STEPS, *(f"bash -c {shlex.quote(c)}" for c in STEPS), *(f"sh -c {shlex.quote('bash -c ' + shlex.quote(c))}" for c in STEPS)]:
+        once = BM._no_password_login(c)
+        assert SECRET not in once and BM._no_password_login(once) == once, c
+        assert subprocess.run(["bash", "-n", "-c", once], capture_output=True).returncode == 0, once
+
+
+def test_logins_a_storage_just_calls_key(home):
+    """B2's login is named "key", in rclone's and Kopia's files alike; an rclone.conf of another user name is still one."""
+    for name in ("/home/alexold/.config/rclone/rclone.conf", "/home/alexold/mine.conf"):
+        assert BM.cfgbak_gate(name, f"[b]\ntype = b2\naccount = 1\nkey = {SECRET}\n".encode(), "history", True)[0] is None
+    conf = str(BM.CONFIG_DIR / "kopia" / "web.config")
+
+    def kopia(**c):
+        return BM.cfgbak_gate(conf, json.dumps({"storage": {"type": "x", "config": c}, "caching": {"maxCacheSize": 5}}).encode(), "kopia")[0]
+    assert kopia(bucketName="b", keyID="1", key=SECRET) is None and kopia(remotePath="n:x", embeddedConfig=f"[n]\npass = {SECRET}") is None
+    assert kopia(path="/srv/r", fileMode=384, dirMode=448, dirShards=None) and kopia(host="nas", port=22, username="me", keyfile="/k")
+
+
+def test_a_plugin_is_held_back_for_a_login_not_for_code(home):
+    """password=pw in a plugin is code: it was left out of the backup; API_TOKEN = "…", a real one, went along."""
+    p = str(BM.CONFIG_DIR / "plugins" / "mine.py")
+    fine = b"def f(password=None):\n    run(password=password, token=cfg.token)\n    TOKEN = load()\n"
+    assert BM.cfgbak_gate(p, fine, "app") == (fine, "")
+    for bad in (f"API_TOKEN = '{SECRET}'", f"d = {{'password': \"{SECRET}\"}}", f"token: str = '{SECRET}'", f"run('PGPASSWORD={SECRET} pg_dump')",
+                f"get('https://me:{SECRET}@nas/')"):
+        assert BM.cfgbak_gate(p, bad.encode(), "app")[0] is None, bad
+
+
+def test_a_copies_folder_that_cant_be_opened(home, tmp_path, monkeypatch):
+    """The copies folder is there but can't be read: the config backup still goes on (it ended with an error)."""
+    put(BM.STATE_FILE, "{}")
+    real = Path.exists
+
+    def exists(self, *a, **k):
+        if str(self).startswith(str(tmp_path / "shut")):
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **k)
+    (tmp_path / "shut").mkdir()
+    monkeypatch.setattr(BM, "FH_SETTINGS", {"dir": str(tmp_path / "shut")})
+    monkeypatch.setattr(Path, "exists", exists)
+    got, _m, _s = archive({}, {"app", "history"}, tmp_path)
+    assert any(n.endswith("/state.json") for n in got)
+
+
+def test_back_to_cron_keeps_an_edited_timer(home, monkeypatch):
+    """A new schedule no timer can have takes the timer away with the same trigger: an edited one is kept then too."""
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    job = {"id": "docs", "label": "docs", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "cron-user", "scheduler": "timer",
+           "script_path": str(BM.SCRIPTS_DIR / "rclone-sync-docs.sh")}
+    _svc, tmr = BM.sync_timer_paths(job)
+    put(tmr, "made\n").chmod(0o600)
+    BM.gen_record([str(tmr)])
+    tmr.write_text("made\n# MINE\n")
+    BM.teardown_sync_job(job, keep_trigger="cron-user", keep_script=Path(job["script_path"]))
+    copy, = tmr.parent.glob(f"{tmr.name}.hand-edited-*")
+    assert not tmr.exists() and "# MINE" in copy.read_text() and copy.stat().st_mode & 0o777 == 0o600

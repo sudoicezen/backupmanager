@@ -169,6 +169,8 @@ class Engine:
 
     def _unused(self, *args: str) -> set[str] | None:
         rc, out = self.run(*args)
+        if rc != 0 and "filter" in out.lower():
+            return set()                # (an older version that doesn't know this filter: none is called unused, the list itself is fine)
         if rc != 0:
             self.failed = f"{self.name} {args[0]} ls: {(out.strip().splitlines() or ['no answer'])[-1][:200]}"
             return None
@@ -2159,6 +2161,8 @@ class Page:
         def work() -> None:
             info = self.eng.inspect_one(c["name"])
             img = self.eng.inspect_one(info.get("Image") or c["image"]) if info else None
+            if info and img is None and "no such" in self.eng.failed.lower():
+                img = {}                # (it answered: the image was removed since. Asking again would never help)
             if info is None or img is None:
                 # (without the image, its own settings would all be written down as if you had chosen them)
                 self._cant_ask("🧩 To compose", c["name"] if info is None else f"the image of {c['name']}")

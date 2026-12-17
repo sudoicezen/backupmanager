@@ -747,7 +747,7 @@ def install_dr_timer(r: dict, on: bool) -> tuple[bool, str]:
         f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --dr-auto {shlex.quote(r['dir'])}\n"
         # (cut off — its time was up, a shutdown: the VM and the restored files stayed, unsaid)
         f"ExecStopPost={py} {CFGBAK_JOB_BIN} --dr-cleanup {shlex.quote(r['dir'])}\n"
-        "TimeoutStartSec=6h\nTimeoutStopSec=15min\n")
+        "TimeoutStartSec=10h\nTimeoutStopSec=15min\n")
     timer.write_text("[Unit]\nDescription=Monthly recovery rehearsal\n\n[Timer]\nOnCalendar=Sun *-*-01..07 03:23\n"
                      "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
     run_systemctl_user("daemon-reload")

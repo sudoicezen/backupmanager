@@ -585,8 +585,9 @@ def br_script(job: dict) -> str:
                       # seconds of downtime instead of the whole backup)
                       # (only containers / VMs: the steps' "after" actions — like sending a woken NAS back to sleep —
                       # wait for the end of the backup, as always)
-                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" ]]; then\n'
-                      '            echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
+                      # (.held: one that was off is looked at now too - started while the snapshot is copied, it does no harm)
+                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" || -s "${PRE_HOOK%.pre.sh}.held" ]]; then\n'
+                      '            [[ -s "${PRE_HOOK%.pre.sh}.resume" ]] && echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
                       '            bm_resume_containers "${PRE_HOOK%.pre.sh}.resume"\n'
                       '        fi\n'
                       '    else\n'
@@ -1878,7 +1879,8 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
     if stacks or dumps or stacks is None:
         items = []
         if stacks is None:
-            items.append("The compose stacks couldn't be listed when this sheet was made (Docker / Podman didn't answer): make it again.")
+            items.append("The compose stacks couldn't be listed when this sheet was made (Docker / Podman didn't answer, or not "
+                         "without a password): write down where their compose files are.")
         if stacks:
             items.append(("table", ("Stack", "Compose file"), [(x["name"], x["file"]) for x in stacks]))
             items.append("After their folders are restored: cd into each folder, then  docker compose up -d")
@@ -2487,14 +2489,16 @@ def dr_host_stacks() -> list[dict] | None:
         except ValueError:
             rows = None
         if rows is None:
-            silent = True
+            # (it answers, but has no compose to ask - Podman as most systems bring it: then there are no stacks to name)
+            silent = silent or rc == 0 or _run_quiet([cli, "ps", "-q"], timeout=15)[0] != 0
             continue
         res = []
         for r in rows:
             f = (r.get("ConfigFiles") or "").split(",")[0].strip()
             if f:
                 res.append({"name": r.get("Name", ""), "file": f, "dir": os.path.dirname(f)})
-        return res
+        if res:
+            return res
     return None if silent else []
 
 

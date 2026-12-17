@@ -65,7 +65,7 @@
             self.set_status("🔍 Looking for the matching Backrest container…")
 
             def work_() -> None:
-                found, _err = find_backrest_containers()
+                found, err_ = find_backrest_containers()
                 real = os.path.realpath(f)
                 # (the container whose mount holds config.json most closely — a running one first: an old stopped
                 # Backrest, or one mounting / or a whole home, would bring the wrong mappings)
@@ -77,13 +77,13 @@
                             score = (bool(c.get("running")), len(h))
                             if best is None or score > best:
                                 match, best = c, score
-                self.call_from_thread(self._br_file_mappings, f, match)
+                self.call_from_thread(self._br_file_mappings, f, match, err_ if shutil.which("docker") or shutil.which("podman") else "")
 
             self.run_worker(work_, thread=True, group="backrest")
 
         self.push_screen(FormModal("📥 Import from Backrest", fields, "Next ›", "primary", validate), go)
 
-    def _br_file_mappings(self, cfg_path: str, container: dict | None) -> None:
+    def _br_file_mappings(self, cfg_path: str, container: dict | None, unasked: str = "") -> None:
         if container:
             self.set_status(f"Using the folder mappings of container {container['name']}.")
             self._br_load(cfg_path, container["mounts"], container["env"], f"container {container['name']}", container)
@@ -104,7 +104,9 @@
                     needed.append(x)
         lines = "\n".join(f"/folder/on/this/computer:{x}" for x in needed)
         fields = [
-            {"kind": "note", "value": "No running Backrest container matches that config, so tell me which folder on "
+            *([{"kind": "note", "value": f"⚠️ Couldn't ask Docker / Podman about Backrest's container ({escape_markup(unasked.strip()[-200:])}). Does it "
+                                         "run in one? Then close this and try again: its folders are filled in for you."}] if unasked else []),
+            {"kind": "note", "value": ("No running Backrest container matches that config, so tell me" if not unasked else "Or tell me") + " which folder on "
                                       "this computer each Backrest path came from — the same lines as the volumes in "
                                       "your docker-compose / docker run (host:container). Replace the left side of "
                                       "each line; one container path can be split into several lines (e.g. "

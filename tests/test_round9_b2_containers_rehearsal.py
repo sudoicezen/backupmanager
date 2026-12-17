@@ -462,7 +462,11 @@ def test_immich_that_couldnt_be_looked_for_isnt_not_running(monkeypatch):
     assert "Couldn't ask" in app.said[0][1] and "permission denied" in app.said[0][1]
     job = {"name": "immich", "sources": ["/p"], "pre_steps": [{"type": "postgres", "container": "pg", "label": "Immich's database"}]}
     assert im.doctor_rows({}) == [] and "Couldn't ask" in im.doctor_rows({"restic_jobs": [job]})[0]["problem"]
-    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (0, ""))
+    asked = []
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: asked.append(1) or (0, ""))
+    assert im.find_immich(BM) is None and not asked                # (a docker that hangs isn't waited for at each question…)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 11)            # (… but asked again soon)
     assert im.find_immich(BM) is None and im.couldnt_ask() == "" and im.doctor_rows({"restic_jobs": [job]}) == []
 
 
@@ -660,3 +664,112 @@ def test_the_stack_restore_waits_for_the_database_over_tcp(bm, tmp_path, monkeyp
     r = subprocess.run(["bash", "-c", sh], env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=60)
     calls = (tmp_path / "calls").read_text()
     assert r.returncode == 0 and len(re.findall("protocol=tcp", calls.split("exec -i maria")[0])) >= 3, r.stdout + r.stderr + calls
+
+
+# ---------- the second check
+@pytest.mark.parametrize("kind", ["tar", "sync", "plan"])
+def test_a_container_paused_by_podman_is_resumed(tmp_path, monkeypatch, kind):
+    """Podman says Running=false Paused=true of a paused container, and refuses to "start" one: it stayed frozen after every backup."""
+    w = World(tmp_path, monkeypatch)
+    fake(tmp_path / "bin", "docker", DOCKER.replace("@@", shlex.quote(str(tmp_path))).replace('echo "true true"', 'echo "false true"').replace(
+        '== "true true"', '== "false true"').replace("start) [[", 'start) [[ "$(cat "$D/ct/$n")" == "false true" ]] && { echo "must be in Created or Stopped state" >&2; exit 125; }; [['))
+    w.ct("web", "true false")
+    w.job(kind, f"podman{kind}", "web", mode="pause")
+    assert w.run() == 0, w.out()[-2500:]
+    assert len(w.calls("pause")) == 1 and w.ct("web") == "true false" and not w.note.exists(), w.out()[-2500:]
+    # a run that was killed left it paused: the command that's shown is the one that works
+    w.ct("web", "false true")
+    (w.hooks / "x.resume").write_text("unpause docker web\n")
+    assert [x["cmd"] for x in _left(monkeypatch, w)] == ["docker unpause web"]
+    w.ct("web", "false false")
+    assert [x["cmd"] for x in BM.left_stopped()] == ["docker start web"]
+
+
+def test_one_container_noted_in_two_ways_is_no_false_alarm(tmp_path, monkeypatch):
+    """Left by a run that was cut off as "unpause", held by this one as "stop": said to have run while it was copied."""
+    w = World(tmp_path, monkeypatch)
+    w.ct("web", "false false")
+    f = tmp_path / "h.resume"
+    f.write_text("unpause docker web\nstart docker web\n")
+    out = _resume(tmp_path, f'echo "$$ $(bm_ct_since $$)" > {tmp_path}/h.held; echo "held docker web" >> {tmp_path}/h.held', f)
+    assert w.ct("web") == "true false" and "WARNING" not in out and not (tmp_path / "said").exists(), out
+
+
+def test_a_note_whose_containers_run_again_goes(tmp_path, monkeypatch):
+    """Started by hand, its job deleted since: stopped on purpose months later, it was "couldn't be started again" for ever."""
+    w = World(tmp_path, monkeypatch)
+    w.ct("web", "true false")
+    note = w.hooks / "tar-backup-gone.resume"
+    note.write_text("start docker web\n")
+    (tmp_path / "down").touch()
+    assert _left(monkeypatch, w) and note.exists()                 # (couldn't ask: kept)
+    (tmp_path / "down").unlink()
+    holder = subprocess.Popen(["flock", "-o", str(w.hooks / ".containers.lock"), "sleep", "5"])
+    try:
+        until(lambda: (w.hooks / ".containers.lock").exists() and subprocess.run(["flock", "-n", str(w.hooks / ".containers.lock"), "true"]).returncode)
+        assert BM.left_stopped() == [] and note.exists()           # (a job is writing its notes just now: kept)
+    finally:
+        holder.kill()
+        holder.wait()
+    until(lambda: BM.left_stopped() == [] and not note.exists())
+    w.ct("web", "false false")
+    assert BM.left_stopped() == []
+    note.write_text("start docker gone\n-c bash true\n")
+    assert BM.left_stopped() == [] and note.exists()               # (a VM's undo step waits for its next run)
+
+
+@pytest.mark.parametrize("kind", ["sync", "plan"])
+def test_from_a_snapshot_a_container_started_later_is_no_warning(kind):
+    """What's copied is the snapshot: one that was off and is started hours later does no harm. Looked at right after the snapshot."""
+    if kind == "plan":
+        sh = BM.br_script(plan_of(snap_view=True))
+    else:
+        sh = BM.sync_view_vals({"id": "x"}, True)["RUN_ONCE"].replace('if ! bm_root_read_ok "$SOURCE"; then', "if false; then").replace("$EUID -eq 0", "1 -eq 1")
+    part = sh[sh.index("if declare -F bm_resume_containers"):].split("\n        fi\n")[0] + "\nfi" if kind == "plan" else \
+        sh[sh.index('if [[ -n "${PRE_HOOK:-}" ]]'):].split("\n                fi\n")[0] + "\nfi"
+    r = subprocess.run(["bash", "-c", 'D=$(mktemp -d); PRE_HOOK="$D/a.pre.sh"; echo "1 2" > "$D/a.held"; log_msg() { echo "$*"; }\n'
+                        'bm_resume_containers() { echo "ASKED ${1##*/}"; }\n' + part + '\nrm -rf "$D"'], capture_output=True, text=True)
+    assert r.stdout.strip() == "ASKED a.resume" and not r.stderr, (r.stdout, r.stderr, part)
+
+
+def test_no_compose_to_ask_isnt_couldnt_ask(monkeypatch):
+    """Podman without a compose program (as Fedora brings it): every rehearsal and recovery sheet said the stacks "couldn't be listed"."""
+    said = {"docker": {"compose": (1, "Cannot connect"), "ps": (1, "Cannot connect")}, "podman": {"compose": (125, "looking up compose provider failed"), "ps": (0, "")}}
+    have = {"podman"}
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: f"/x/{n}" if n in have else None)
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=0, **_k: said[cmd[0]][cmd[1]])
+    assert BM.dr_host_stacks() == []
+    have.add("docker")
+    assert BM.dr_host_stacks() is None
+    said["podman"]["compose"] = (0, "[]")
+    assert BM.dr_host_stacks() is None                             # (podman's "none" says nothing about docker's)
+    said["podman"]["compose"] = (0, '[{"Name": "a", "ConfigFiles": "/s/a/compose.yml"}]')
+    assert [x["name"] for x in BM.dr_host_stacks()] == ["a"]
+    said["docker"]["compose"] = (0, "[]")
+    assert [x["name"] for x in BM.dr_host_stacks()] == ["a"]
+
+
+def test_an_app_whose_databases_couldnt_be_asked_gets_no_backup(tmp_path, monkeypatch):
+    """Its folders were told, then docker went away: the guide made the app's backup without its database's dump."""
+    monkeypatch.setattr(BM, "_container_cli", lambda: ["docker"])
+    monkeypatch.setattr(BM, "container_cli_plain", lambda: "docker")
+    item, info = {"name": "cloud", "dir": str(tmp_path)}, {"dir": str(tmp_path), "extra": [], "refused": [], "vols": [], "silent": False}
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (1, "Cannot connect to the Docker daemon"))
+    preset, why = BM.fb_kind_preset("app", item, info=info)
+    assert preset is None and "databases of cloud" in why
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (0, "db\tpostgres:16" if "--format" in cmd else "") if "ps" in cmd else (1, "gone"))
+    assert BM.fb_kind_preset("app", item, info=info)[0] is None
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (0, ""))
+    assert BM.fb_kind_preset("app", item, info=info)[0]["sources"] == [str(tmp_path)]
+
+
+def test_an_old_podman_and_a_removed_image(tmp_path, monkeypatch):
+    """A filter it doesn't know took the whole networks list away; an image that was removed since said "try again" for ever."""
+    p = _page(monkeypatch, tmp_path, '[[ "$*" == *dangling* ]] && { echo "Error: invalid filter \\"dangling\\"" >&2; exit 125; }\n'
+              'case "$1 $2" in "network ls") echo \'{"Name":"net","Driver":"bridge"}\' ;; "inspect nc") echo \'[{"Name":"/nc","Image":"sha256:1","Config":{}}]\' ;;\n'
+              '"inspect "*) echo "Error: No such object: $2" >&2; echo "[]"; exit 1 ;; esac\n')
+    assert [(n["name"], n["unused"]) for n in p.eng.networks()] == [("net", False)]
+    got = []
+    p._to_compose_form = lambda c, info, img: got.append(img)
+    p.to_compose({"name": "nc", "image": "nextcloud"})
+    assert got == [{}] and not p.app.said

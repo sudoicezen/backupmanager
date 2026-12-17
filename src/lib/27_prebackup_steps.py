@@ -68,8 +68,10 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
     rm -f -- "${f%.resume}.held"
     [[ -s "$f" || -n "$held" ]] || return 0
     while read -r how cli c; do
-        [[ -n "$c" && "$seen" != *$'\n'"$how $cli $c"$'\n'* ]] || continue
-        seen+="$how $cli $c"$'\n'
+        # (a container once, however often it's noted: "unpause" from a run that was cut off, "start" from this one)
+        out="$cli $c"; [[ "$how" == -c ]] && out="-c $out"
+        [[ -n "$c" && "$seen" != *$'\n'"$out"$'\n'* ]] || continue
+        seen+="$out"$'\n'
         if [[ "$how" == -c ]]; then   # (an undo step: what it says goes to the log — a failure must be seen)
             echo "$(date): undoing: $c"
             out=$("$cli" "$how" "$c" 2>&1) || { echo "$(date): WARNING: undoing failed: $c"; bad+="undoing a step failed: ${out:-$c}"$'\n'; }
@@ -97,8 +99,8 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
             echo "$(date): container $c stays as it is: $by still needs it so, and starts it again when it ends"
             bm_ct_unlock; continue
         fi
-        # (by how it is now: one that was paused is simply off after a restart)
-        case "$st" in "true true") how=unpause ;; "false "*) how=start ;; esac
+        # (by how it is now: one that was paused is simply off after a restart. Podman calls a paused one "not running")
+        case "$st" in *" true") how=unpause ;; "false false") how=start ;; esac
         echo "$(date): ${how/unpause/resum}ing container $c again"
         for out in 2 5 10 0; do "$cli" "$how" "$c" >/dev/null 2>&1 200>&- 204>&- 206>&- && { out=ok; break; }; [[ "$out" == 0 ]] || sleep "${BM_RESUME_WAIT:-$out}"; done
         bm_ct_unlock
@@ -159,6 +161,18 @@ HOLD_BASH = r"""bm_hold() {   # bm_hold CLI NAME stop|pause [OPTIONS of stop]: a
 """
 
 
+def _forget_note(f: Path, lines: list[str]) -> None:
+    """Everything on this note runs again (started by hand): it goes. Kept, it would call a container you stop yourself months
+    later "couldn't be started", for ever when its job was deleted or moved to root - and that job would start it."""
+    import fcntl
+    if any(x.startswith("-c ") for x in lines):
+        return                                             # (undo steps of a virtual machine: its next run does them)
+    with contextlib.suppress(OSError), open(f.parent / ".containers.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)     # (bm_hold writes its notes under this lock: never one of a run that began now)
+        if not f.with_suffix(".held").exists() and f.read_text(errors="replace").splitlines() == lines:
+            f.unlink()
+
+
 def left_stopped() -> list[dict]:
     """Containers a job stopped for its backup and couldn't start again, that are still down while that job isn't running:
     [{"job", "name", "cmd", "asked": whether docker / podman could be asked}]. Your own jobs' notes, and those of root's syncs (its plans' folder is root's alone)."""
@@ -175,12 +189,18 @@ def left_stopped() -> list[dict]:
             pid, since = f.with_suffix(".held").read_text().splitlines()[0].split()
             if Path(f"/proc/{int(pid)}/stat").read_text().rsplit(") ", 1)[1].split()[19] == since:
                 continue                                   # (its run is going on)
+        still = False
         for how, cli, name in {tuple(x.split(None, 2)) for x in lines if len(x.split(None, 2)) == 3 and x.split()[1] in ("docker", "podman")}:
             pre = ["sudo", "-n"] if f.parent == Path(ROOT_LIB_DIR) else []
             rc, st = _run_quiet(pre + [cli, "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", name], timeout=15)
             if (rc == 0 and st.strip() == "true false") or (rc != 0 and "no such" in st.lower()):
                 continue                                   # (it runs again, or there's nothing left to start)
+            still = True
+            if rc == 0:                                    # (by how it is now, as the job does it: paused then, off since a restart)
+                how = "unpause" if st.strip().endswith(" true") else "start"
             out.append({"job": f.stem, "name": name, "cmd": shlex.join((["sudo"] if pre else []) + [cli, how, name]), "asked": rc == 0})
+        if not still and f.parent == HOOKS_DIR:
+            _forget_note(f, lines)
     return sorted(out, key=lambda x: (x["job"], x["name"]))
 
 
@@ -347,9 +367,9 @@ def detect_databases(folders: list[str], excludes: list[str] | None = None) -> d
     linked ("link"): "data" — its own database files are in the backup; "app" — other data of the same app
     (compose project) is; "config" — only its compose / .env files are; "" — not linked. Only "data" and "app"
     count as related: a backup of compose files alone doesn't hold the database, so it doesn't need a dump.
-    Returns {"dbs": [...], "stopped": [...], "notes": [...]}."""
-    res: dict = {"dbs": [], "stopped": [], "notes": []}
+    Returns {"dbs": [...], "stopped": [...], "notes": [...], "silent": docker / podman didn't answer, so "dbs" may lack some}."""
     cli = _container_cli()
+    res: dict = {"dbs": [], "stopped": [], "notes": [], "silent": not cli and bool(shutil.which("docker") or shutil.which("podman"))}
     folders = [f.rstrip("/") for f in folders if f]
     excludes = [e.rstrip("/") for e in excludes or [] if e]
 
@@ -362,7 +382,7 @@ def detect_databases(folders: list[str], excludes: list[str] | None = None) -> d
                             "can't be listed.")
     running = list_db_containers(cli) if cli else []
     if running is None:
-        running = []
+        running, res["silent"] = [], True
         res["notes"].append(f"⚠️ {cli[-1]} didn't answer, so running databases can't be listed now. Try again in a moment.")
     infos: dict[str, dict] = {}
     if running:   # every running container: an app's other containers tell whether its data is backed up
@@ -375,6 +395,7 @@ def detect_databases(folders: list[str], excludes: list[str] | None = None) -> d
         except ValueError:
             pass
         if silent := [c["name"] for c in running if c["name"] not in infos]:
+            res["silent"] = True
             res["notes"].append(f"⚠️ Couldn't ask {cli[-1]} where {', '.join(silent)} keeps its data: whether it belongs to this job isn't known.")
     app_data: dict[str, list[str]] = {}   # compose project → its data folders that are in this backup
     for i in infos.values():

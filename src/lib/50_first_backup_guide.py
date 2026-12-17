@@ -305,6 +305,9 @@ def fb_kind_preset(kind: str, item: dict, mode: str = "snapshot", extra: list[st
         sdir = info["dir"]
         sources = [sdir] + [d for d in (extra or []) if d in info["extra"]]
         res = detect_databases(sources)
+        if res.get("silent"):      # (the backup was made without its database's dump, and nothing said so)
+            return None, (f"Docker / Podman didn't answer when asked for the databases of {item['name']}, so a backup made now could "
+                          "leave them out. Try again in a moment.\n\n" + "\n".join(res["notes"]))
         # (its databases by the app they belong to — a database in a named volume has no folder in the backup, and
         # it's still this app's)
         dbs = [d for d in res.get("dbs", []) if d.get("related") or

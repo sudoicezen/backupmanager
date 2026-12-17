@@ -3302,8 +3302,8 @@ def sync_view_vals(job: dict, on: bool) -> dict:
             elif bm_view_start {shlex.quote(tag)} "$SOURCE"; then
                 VIEWRUN=bm_view_run
                 log_msg "📸 Syncing from a snapshot of $SOURCE taken at $(date +%H:%M:%S)$BM_VIEW_NOTE"
-                if [[ -n "${{PRE_HOOK:-}}" && -s "${{PRE_HOOK%.pre.sh}}.resume" ]]; then
-                    log_msg "  (what the pre-sync steps paused runs again now - the snapshot holds it)"
+                if [[ -n "${{PRE_HOOK:-}}" ]] && [[ -s "${{PRE_HOOK%.pre.sh}}.resume" || -s "${{PRE_HOOK%.pre.sh}}.held" ]]; then
+                    [[ -s "${{PRE_HOOK%.pre.sh}}.resume" ]] && log_msg "  (what the pre-sync steps paused runs again now - the snapshot holds it)"
                     bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
                 fi
             else

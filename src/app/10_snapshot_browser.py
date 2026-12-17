@@ -119,7 +119,9 @@
 
         def commands(v: dict) -> tuple[list[list[str]], list[str]]:
             """(the restic commands, what can't be put back and why). Looks into the backup: never on the screen's thread."""
-            ow = ["--overwrite", v["overwrite"]] if newer and v.get("overwrite") else []
+            # (after a restore that didn't finish, size and date prove nothing: "always" compares what's in the files, and writes what differs)
+            how = "always" if v.get("overwrite") == "if-changed" and restore_unfinished(places(v)) else v.get("overwrite")
+            ow = ["--overwrite", how] if newer and how else []
             if v["where"] == "folder":
                 t = os.path.expanduser(v["target"].strip())
                 if ctx["sudo"] and v.get("mine"):
@@ -221,7 +223,8 @@
                        "writing may be there only half, and your choice leaves every file that's there as it is.", [
                            ("♻️ Replace the files that differ from the backup (recommended; also ones you changed since)",
                             lambda: go({**then, "overwrite": replace})),
-                           ("📄 Leave every file that's there as it is — I looked, none is half", lambda: go(then)),
+                           ("📄 Leave every file that's there as it is — I looked, none is half",
+                            lambda: (restore_looked(places), go(then))),
                            ("✖ Don't restore now", lambda: self.set_status("Nothing was restored."))])
         return True
 

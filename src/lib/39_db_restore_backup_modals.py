@@ -1595,9 +1595,14 @@ def restore_note(cmd: list[str], places: list[str], replaces: bool) -> None:
     written, and "only restore missing files" goes by their names alone (restic, Kopia and tar all do)."""
     f = RESTORE_NOTES_DIR / f"{restore_note_id(cmd)}.json"
     try:
+        mounts = sorted({mountpoint_of(p) for p in places})
+    except OSError:      # (a folder only root may look into)
+        mounts = []
+    try:
         RESTORE_NOTES_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
         tmp = f.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"places": places, "replaces": replaces, "when": time.time(), "again": f.exists()}))
+        tmp.write_text(json.dumps({"places": places, "replaces": replaces, "when": time.time(), "again": f.exists(),
+                                   "mounts": mounts}))
         os.replace(tmp, f)
     except OSError:
         debug_swallowed("restore note")
@@ -1647,8 +1652,10 @@ def restore_unfinished(places: list[str]) -> float:
         if done.get(f.stem, 0.0) >= when:
             f.unlink(missing_ok=True)
             replaced += its if n.get("replaces") else []
-        elif not any(os.path.lexists(p) for p in its):      # (what it wrote is gone)
-            f.unlink(missing_ok=True)
+        elif not any(os.path.lexists(p) for p in its) and all(os.path.ismount(m) for m in n.get("mounts") or ["/"]):
+            # (what it wrote is gone - not only its drive, unplugged: that's often what cut it off - or it has only just started)
+            if time.time() - when > 600 and f.stem not in restores_running():
+                f.unlink(missing_ok=True)
         elif restore_overlap(its, places):
             last = max(last, when)
     if replaced:
@@ -1657,9 +1664,20 @@ def restore_unfinished(places: list[str]) -> float:
     return last
 
 
-def restore_replaced(places: list[str]) -> None:
+def restores_running() -> set[str]:
+    return {str(m.get("slug", ""))[len(RESTORE_SLUG) + 1:] for _d, m in tasks_running()}
+
+
+def restore_looked(places: list[str]) -> None:
+    """You looked: no file there is half. Not asked again — but for a restore that's still running."""
+    restore_replaced(places, restores_running())
+
+
+def restore_replaced(places: list[str], but: set[str] | None = None) -> None:
     """A restore that replaces what's there ended well: what earlier ones left half in these places is whole."""
     for f in RESTORE_NOTES_DIR.glob("*.json") if RESTORE_NOTES_DIR.is_dir() else []:
+        if f.stem in (but or ()):
+            continue
         try:
             if all(any(p == x or p.startswith(x.rstrip("/") + "/") for x in places) for p in json.loads(f.read_text())["places"]):
                 f.unlink(missing_ok=True)

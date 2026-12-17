@@ -1414,7 +1414,7 @@
         final_ok = (rc == 0 or (restic and rc == 3)) and not run["cancelled"]
         final_msg = (f"⏹ Cancelled after {elapsed}. " + ("The files it was writing may be there only half: restore them again, with "
                                                          "\"Replace them\"." if slug.startswith(RESTORE_SLUG + "-") and (
-                                                             RESTORE_NOTES_DIR / f"{restore_note_id(cmd)}.json").exists() else
+                                                             RESTORE_NOTES_DIR / f"{slug[len(RESTORE_SLUG) + 1:]}.json").exists() else
                                                          "Nothing half-finished is kept — the next run carries on.")
                      if run["cancelled"] else
                      f"✅ Finished in {elapsed}." if rc == 0 else

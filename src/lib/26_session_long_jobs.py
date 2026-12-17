@@ -315,6 +315,7 @@ def tasks_running() -> list[tuple[str, dict]]:
 def tasks_cleanup(days: int = 14) -> None:
     if not TASKS_DIR.is_dir():
         return
+    restore_unfinished([])      # (a restore that ended well on its own: its task says so, and goes here)
     for d in TASKS_DIR.iterdir():
         try:
             age = time.time() - d.stat().st_mtime

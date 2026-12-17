@@ -231,7 +231,8 @@
         def yes() -> None:
             for k, j, cmds in found:
                 ROOT_CMDS_OK.update((job_stem(k, j), c) for c in cmds)
-            log_activity("Root", f"Agreed to {sum(len(c) for _k, _j, c in found)} command(s) root runs before a job", text[:500])
+            log_activity("Root", f"Agreed to {sum(len(c) for _k, _j, c in found)} command(s) root runs before a job",
+                         ", ".join(name(j) for _k, j, _c in found)[:500])      # (never the commands: one can hold a password)
             go()
         self._confirm("🔐 Root will run this",
                       "This job runs as root, so these commands of its steps can change anything on this computer:\n\n" + text +

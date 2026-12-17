@@ -374,7 +374,8 @@ def pre_hook_script(steps: list[dict], cli: str, root: bool = False) -> str:
     ordered = [x for x in steps if x["type"] == "wake"] + \
         [x for x in steps if x["type"] not in ("quiesce", "wake", "vm")] + \
         [x for x in steps if x["type"] == "quiesce"] + [x for x in steps if x["type"] == "vm"]
-    for i, st in enumerate(ordered, 1):
+    for st in ordered:
+        i = next(n for n, x in enumerate(steps, 1) if x is st)      # (its number in the list you see: the order here is another)
         # (a step may say which runs its container — Immich under podman on a computer that has docker too)
         scli = st["cli"] if st.get("cli") in ("docker", "podman") else (cli or "docker")
         lines.append(f"# step {i}: " + re.sub(r"[\x00-\x1f\x7f]", " ", str(st.get('label', st['type']))))
@@ -501,14 +502,16 @@ def pre_hook_script(steps: list[dict], cli: str, root: bool = False) -> str:
                 f"    if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
                 f"        echo \"    {_bash_dq(host)} is up\"; sleep 10"]
             if after:   # it was asleep: put it back to sleep when the backup is over (the backup script runs this)
-                lines += [f"        echo {q(after)} > \"${{BM_AFTER_FILE:-${{0%.pre.sh}}.after}}\""]
+                # (it can hold a password: yours / root's alone. The line itself stays as it is: root_commands_new reads it in older files)
+                lines += ["        BM_MASK=$(umask); umask 077", f"        echo {q(after)} > \"${{BM_AFTER_FILE:-${{0%.pre.sh}}.after}}\"",
+                          "        umask \"$BM_MASK\""]
             lines += [f"    else echo \"    FAILED: {_bash_dq(host)} didn't wake up within {wait}s\"; FAIL=1; fi", "fi", ""]
         elif st["type"] == "vm":
             lines += vm_step_bash(st, root) + [""]
         else:
             # (a command can hold a password: the log and the alert name its place in the list, never the command or the label made from
             # it, and it's handed over in the environment, which other accounts can't see — a command line they can, in `ps`)
-            lines += [f"echo \"$(date): running step {i} of {len(ordered)} (a command of yours)\"",
+            lines += [f"echo \"$(date): running step {i} of {len(steps)} (a command of yours)\"",
                       f"BM_STEP={q(st['command'])} bash -c 'S=$BM_STEP; unset BM_STEP; eval \"$S\"' || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
     if quiesce:   # ▶ Test the steps: nothing backs up, so start them again straight away
         lines += ['if [[ -n "${BM_PRESTEP_TEST:-}" ]]; then sleep 2; bm_resume_containers "$RESUME"; fi', ""]

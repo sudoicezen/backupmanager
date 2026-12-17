@@ -543,6 +543,34 @@ BM_HOSTF=(); [[ -n "$BM_HOST" ]] && BM_HOSTF=(--host "$BM_HOST")   # (no name fo
 """
 
 
+# "Login refused", as the tools write it, and never read out of a file's or folder's name ("room-403", "forbidden plants"): names are taken out of a
+# line first, then it's matched. One list for the scripts (sed -E, grep -iE) and the app's own hints (Python): only syntax all three know.
+NAMES_OUT = [
+    (r'HTTP/[0-9.]+', 'HTTP'), (r'\((401|403)/', r'(status \1 '),      # ("HTTP/1.1 403", Dropbox's "(401/expired_access_token)": no paths)
+    (r'https?://[^ "]*', ''),
+    (r"^tar: .*: ", "tar: "),                                          # ("tar: name: Cannot open: why")
+    (r": (Failed|failed|Couldn't|couldn't|Can't|can't|error reading|Not) ", r": |\1 "),
+    (r'(ERROR|NOTICE) *: [^|]*[|]', r'\1 : '),                         # (rclone: "ERROR : name: Failed to copy: why")
+    (r'"[^" ][^"]*/[^"]*"', '""'),                                     # (a quoted path; a quoted reason stays)
+    (r"""(^|[ '"=(])/[^:]*""", r'\1'),                                 # (a full path, spaces and all, ends at the ":" before the reason)
+    (r'[^ :"(]*/[^ :"]*', ''),                                         # (the rest: one word with a / in it)
+]
+LOGIN_REFUSED = (r'(status|code|error|response|http|returned)[ :="(]*(401|403)([^a-z0-9_/-]|$)|b2_[a-z_]+: (401|403)|unauthori[sz]ed|'
+                 r'([:(] *| is )forbidden|(401|403)[ :]+forbidden|access ?denied|invalid_grant|'
+                 r'tokens? (has |is |was )?(been )?(expired|revoked)|authentication failed|InvalidAccessKeyId|SignatureDoesNotMatch|bad_auth_token|'
+                 r'expired_(access_)?token|invalid_access_token')
+
+
+def names_taken_out(text: str) -> str:
+    """Each line of a tool's output without the file names and paths in it (NAMES_OUT)."""
+    out = []
+    for ln in (text or "").splitlines():
+        for pat, rep in NAMES_OUT:
+            ln = re.sub(pat, rep, ln, count=1 if "|" in rep else 0)
+        out.append(ln)
+    return "\n".join(out)
+
+
 # why a run failed, in plain words — read from the tool's own output for that one destination (the matched line is
 # kept in brackets, so nothing is hidden); and which files couldn't be read
 WHY_BASH = r"""
@@ -553,10 +581,14 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
     # only lines that report a problem (never progress, statistics or "copied x" lines: a file called "forbidden"
     # or "401 files" mustn't decide the reason); the LAST one wins: after retries, that's the final cause
     local E
-    E=$(grep -vE '^\[|^ *[0-9.]+ *(B|KiB|MiB|GiB|TiB)|INFO *:|NOTICE *:|Transferred:|Checks:|Elapsed time|^[<>.ch*][fdLDS]' <<<"$T" |
-        grep -iE 'error|fatal|fail|denied|refused|unable|cannot|can.t|couldn.t|invalid|expired|forbidden|unauthori[sz]ed|no space|quota|timed out|timeout|no such|not found|does not exist|lock|not (been )?initiali[sz]ed|[^0-9](401|403)([^0-9]|$)|unreachable|reset by peer')
+    E=$(grep -vE '^\[|^ *[0-9.]+ *(B|KiB|MiB|GiB|TiB)|INFO *:|NOTICE *: ([^F]|F[^a])|Transferred:|Checks:|Elapsed time|^[<>.ch*][fdLDS]' <<<"$T" |
+        grep -iE 'error|fatal|fail|denied|refused|unable|cannot|can.t|couldn.t|invalid|expired|forbidden|unauthori[sz]ed|no space|quota|timed out|timeout|no such|not found|does not exist|lock|not (been )?initiali[sz]ed|(status|code|response|http)[ :="(/0-9.]*[ (:"=](401|403)([^a-z0-9_/-]|$)|unreachable|reset by peer')
     E=$(grep -vE '^(sys\.argv|Platform|SSH_ORIGINAL_COMMAND|Borg|PID|Linux): ' <<<"$E")     # (what Borg prints about itself)
     _bm_pick() { grep -iE -- "$1" <<<"$E" | tail -n 1 | sed -E 's/^[^A-Za-z]*(ERROR|NOTICE|INFO|Fatal)? *:? *//' | cut -c1-160; }
+    _bm_login() {   # the last line that says the login was refused (looked for with the names of files and folders taken out of it)
+        local N; N=$(sed -E @@NAMES_OUT@@ <<<"$E" | grep -niE -- @@LOGIN_REFUSED@@ | tail -n 1 | cut -d: -f1)
+        [[ -n "$N" ]] && E=$(sed -n "${N}p" <<<"$E") _bm_pick ''
+    }
     if L=$(grep -E '^ERROR: Path [12] \(.*(went away while it ran|looked at after the run)' <<<"$E" | tail -n 1 | cut -c8-400); [[ -n "$L" ]]; then
         echo "$L"     # (a sync's own words: what the tool said about it are only the consequences)
     elif L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
@@ -568,7 +600,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         echo "not allowed to write or read there ($L)"
     elif L=$(_bm_pick 'already locked|repository is locked|lock.*(held|timeout)|Failed to create/acquire the lock'); [[ -n "$L" ]]; then
         echo "locked by another run - it goes ahead next time; a lock left by a stopped run is removed on its own ($L)"
-    elif L=$(_bm_pick '(^|[^0-9])(401|403)([^0-9]|$)|unauthori[sz]ed|forbidden|access ?denied|invalid_grant|token (has )?(been )?(expired|revoked)|authentication failed|InvalidAccessKeyId|SignatureDoesNotMatch|bad_auth_token|expired_token'); [[ -n "$L" ]]; then
+    elif L=$(_bm_login); [[ -n "$L" ]]; then
         echo "login rejected - it may have expired: reconnect the remote ($L)"
     elif L=$(_bm_pick 'connection refused|no route to host|timed out|could not resolve|no such host|network is unreachable|connection reset|i/o timeout|temporary failure in name resolution|host key verification failed'); [[ -n "$L" ]]; then
         echo "can't reach it - network, server or drive not available ($L)"
@@ -595,6 +627,8 @@ bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't
     echo "${#E[@]} file(s) couldn't be read - e.g. $(printf '%s' "${E[0]}" | sed -E 's/^error: //' | cut -c1-150)"
 }
 """
+WHY_BASH = WHY_BASH.replace("@@LOGIN_REFUSED@@", shlex.quote(LOGIN_REFUSED)).replace("@@NAMES_OUT@@", " ".join(
+    "-e " + shlex.quote(f"s~{p}~{r}~" + ("" if "|" in r else "g")) for p, r in NAMES_OUT))
 
 
 # what a run did NOT back up, and why: a report file per run that skipped something (attached to its ⚠️ alert), read

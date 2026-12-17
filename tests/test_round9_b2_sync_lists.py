@@ -603,6 +603,24 @@ def test_the_progress_is_still_there_to_read(tmp_path, monkeypatch):
 
 
 # ---------- syncs in a chain after a power cut ----------
+CRASHED = "reboot   system boot  6.8 2026-12-17T08:00:00+00:00\nreboot   system boot  6.8 2026-12-17T07:00:00+00:00\nshutdown system down  6.8 2026-12-01T07:00:00+00:00"
+CLEAN = "reboot   system boot  6.8 2026-12-17T08:00:00+00:00\nshutdown system down  6.8 2026-12-17T07:59:00+00:00\nreboot   system boot  6.8 2026-12-17T07:00:00+00:00"
+
+
+def went_off(tmp_path: Path, jobs: list, how: str) -> None:
+    """How this computer went off last, as `last` tells it."""
+    BM.SYNC_STATUS_DIR.mkdir(parents=True, exist_ok=True)
+    b = tmp_path / "lastbin"
+    if not b.exists():
+        b.mkdir()
+        for j in jobs:
+            p = Path(j["script_path"])
+            assert 'export PATH="' in p.read_text()
+            p.write_text(p.read_text().replace('export PATH="', f'export PATH="{b}:'))
+    (b / "last").write_text(f"#!/bin/bash\ncat <<'E'\n{how}\nE\n")
+    (b / "last").chmod(0o755)
+
+
 def test_the_next_sync_of_a_chain_waits_until_the_first_put_it_right(tmp_path, monkeypatch, quiet):
     _needs("rclone")
     a, b, c = (tmp_path / x for x in "abc")
@@ -615,6 +633,7 @@ def test_the_next_sync_of_a_chain_waits_until_the_first_put_it_right(tmp_path, m
     st = {"syncs": jobs}
     for j in jobs:
         assert BM.apply_sync_job(st, j)[0]
+    went_off(tmp_path, jobs, CRASHED)
     env = {**os.environ, "HUB_LOCK_SETTLE": "0", "BM_LOOK_WAIT": "0"}
     run = lambda j: subprocess.run(["bash", j["script_path"]], capture_output=True, text=True, env=env, timeout=120)  # noqa: E731
     assert run(jobs[0]).returncode == 0
@@ -645,28 +664,108 @@ def test_the_next_sync_of_a_chain_waits_until_the_first_put_it_right(tmp_path, m
     assert run(jobs[1]).returncode == 0
     note.write_text(f"{int(time.time())} {Path('/proc/sys/kernel/random/boot_id').read_text().strip()}\n{b}\n")
     assert run(jobs[1]).returncode == 0
+    # stopped by you (or by the shutdown), and the computer was shut down as it should be: nothing is damaged, nobody waits a day
+    note.write_text(f"{int(time.time()) - 60} other-boot\n{b}\n")
+    went_off(tmp_path, jobs, CLEAN)
+    assert run(jobs[1]).returncode == 0
+    note.write_text(f"{int(time.time()) - 60} failed \n{b}\n")      # (its disk refused it: that has nothing to do with the shutdown)
+    assert run(jobs[1]).returncode == 15
     note.unlink()
 
 
-def test_two_two_way_syncs_with_a_folder_in_common_dont_wait_for_each_other(tmp_path, monkeypatch, quiet):
-    _two_way()
+@pytest.mark.parametrize("kind", ["two two-way syncs with a folder in common", "a copy each way"])
+def test_a_circle_of_syncs_doesnt_wait_for_itself(tmp_path, monkeypatch, quiet, kind):
+    """Both were cut off, and each reads where the other writes: one goes first, the other after it (the notes are the script's own)."""
+    two = kind.startswith("two")
+    _two_way() if two else _needs("rclone")
     d = [tmp_path / x for x in "xyz"]
     for x in d:
         x.mkdir()
         assert BM.ensure_sync_marker(str(x))[0]
     (d[0] / "f").write_text("1")
-    jobs = [{"id": f"tw{n}", "source": str(d[n]), "dest": str(d[n + 1]), "mode": "bisync", "tool": "rclone", "trigger": "manual"} for n in (0, 1)]
+    pairs = [(d[0], d[1]), (d[1], d[2])] if two else [(d[0], d[1]), (d[1], d[0])]
+    jobs = [{"id": f"tw{n}", "source": str(a), "dest": str(b), "mode": "bisync" if two else "copy", "tool": "rclone", "trigger": "manual"}
+            for n, (a, b) in enumerate(pairs)]
     for j in jobs:
         assert BM.apply_sync_job({"syncs": jobs}, j)[0]
-    notes = []
-    for n, j in enumerate(jobs):
-        pair = BM.hashlib.md5(f"{d[n]}|{d[n + 1]}".encode()).hexdigest()[:12]
-        notes.append(BM.SYNC_STATUS_DIR / f"tw{n}.writing.{pair}")
-        notes[-1].write_text(f"{int(time.time()) - 60} other-boot\n{d[n + 1]}\n{d[n]}\n")
+    went_off(tmp_path, jobs, CRASHED)
+    for j, (a, b) in zip(jobs, pairs):
+        pair = BM.hashlib.md5(f"{a}|{b}".encode()).hexdigest()[:12]
+        fn = re.search(r"^bm_note_places\(\) \{.*?^\}", Path(j["script_path"]).read_text(), re.S | re.M).group(0)
+        places = subprocess.run(["bash", "-c", f'{fn}\nbm_note_places'], capture_output=True, text=True,
+                                env={**os.environ, "SOURCE": str(a), "DEST": str(b), "SYNC_MODE": j["mode"]}).stdout
+        assert places.count("\n") == (4 if two else 2)
+        (BM.SYNC_STATUS_DIR / f"{j['id']}.writing.{pair}").write_text(f"{int(time.time()) - 60} other-boot\n{places}")
     env = {**os.environ, "HUB_LOCK_SETTLE": "0", "HUB_LOCK_WAIT": "0", "BM_LOOK_WAIT": "0"}
     run = lambda j: subprocess.run(["bash", j["script_path"]], capture_output=True, text=True, env=env, timeout=120)  # noqa: E731
     assert run(jobs[1]).returncode == 15
     r = run(jobs[0])
     assert r.returncode == 0, r.stderr
     r = run(jobs[1])
-    assert r.returncode == 0 and (d[2] / "f").exists(), r.stderr
+    assert r.returncode == 0 and all((x / "f").exists() for x in (d if two else d[:2])), r.stderr
+
+
+def test_two_syncs_into_one_folder_both_cut_off_are_no_circle(tmp_path, monkeypatch, quiet):
+    """A to B and B to C, both cut off: the second still waits, whatever their names are."""
+    _needs("rclone")
+    a, b, c = (tmp_path / x for x in "abc")
+    for x in (a, b, c):
+        x.mkdir()
+        assert BM.ensure_sync_marker(str(x))[0]
+    jobs = [{"id": i, "source": str(x), "dest": str(y), "mode": "copy", "tool": "rclone", "trigger": "manual"} for i, x, y in (("zfirst", a, b), ("asecond", b, c))]
+    for j in jobs:
+        assert BM.apply_sync_job({"syncs": jobs}, j)[0]
+    went_off(tmp_path, jobs, CRASHED)
+    for j in jobs:
+        pair = BM.hashlib.md5(f"{j['source']}|{j['dest']}".encode()).hexdigest()[:12]
+        (BM.SYNC_STATUS_DIR / f"{j['id']}.writing.{pair}").write_text(f"{int(time.time()) - 60} other-boot\n{j['dest']}\n<{j['source']}\n")
+    env = {**os.environ, "BM_LOOK_WAIT": "0"}
+    rc = [subprocess.run(["bash", jobs[n]["script_path"]], capture_output=True, env=env, timeout=120).returncode for n in (1, 0, 1)]
+    assert rc == [15, 0, 0]
+
+
+def test_remote_settings_that_cant_be_read_arent_far_away(tmp_path, monkeypatch):
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("[al]\ntype = alias\nremote = /home/alex\n")
+    monkeypatch.setattr(BM, "rclone_config_path", lambda: conf)
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (124, ""))      # (rclone didn't answer)
+    assert BM.remote_folders("al:x") is None
+    conf.write_text("")
+    assert BM.remote_folders("al:x") == []
+    # (an alias of an alias with settings of its own: rclone follows those, not the ones under that name)
+    assert BM.remote_folders("w:", {"w": {"type": "alias", "remote": "al,remote=/etc:"}, "al": {"type": "alias", "remote": "/srv/x"}}) is None
+
+
+def test_a_clock_some_hours_back_holds_nothing(tmp_path, monkeypatch):
+    """A computer that also runs Windows starts with its clock some hours wrong, again and again: nothing would ever be cleared."""
+    for kind in ("bash", "python"):
+        note = tmp_path / kind
+        for n in range(6):
+            now = int(1_800_000_000 + n * DAY - (n % 2) * 7 * 3600 - (n % 2) * DAY)
+            if kind == "bash":
+                ok = subprocess.run(["bash", "-c", f"date() {{ echo {now}; }}\n{BM.CLOCK_BASH}\nbm_clock_steady \"$1\"", "x", str(note)]).returncode == 0
+            else:
+                with monkeypatch.context() as m:
+                    m.setattr(BM.time, "time", lambda now=now: now)
+                    ok = BM.clock_steady(note)
+            assert ok, (kind, n)
+
+
+@pytest.mark.parametrize("mode", ["oneway", "copy", "bisync"])
+def test_a_full_disk_waits_in_the_run_that_sees_the_jump(tmp_path, monkeypatch, mode):
+    """"Clear all at once" goes by the date too: with a wrong one today's kept copies went as well."""
+    _needs("rclone")
+    if mode == "bisync":
+        _two_way()
+    s = Sync(tmp_path, monkeypatch, mode, files=5)
+    s.script.write_text(re.sub(r'(?m)^KEEP_LOW="\w*"', 'KEEP_LOW="clear"', s.script.read_text()))
+    off = shifted_clock(tmp_path, s.script)
+    (off.parent / "df").write_text('#!/bin/bash\necho "Avail Use%"\necho "9000000000 95%"\n')      # (nearly full, with room for the run)
+    (off.parent / "df").chmod(0o755)
+    assert s.run() == 0, s.out
+    kept = s.b.parent / KEPT / s.b.name if mode == "bisync" else s.b / KEPT
+    today = kept / f"{time.strftime('%Y-%m-%d')}_000001-{BM.sync_job_tag(s.job)}"
+    today.mkdir(parents=True)
+    off.write_text("400")
+    s.run()
+    assert "the date jumped" in s.log() and today.exists(), s.out

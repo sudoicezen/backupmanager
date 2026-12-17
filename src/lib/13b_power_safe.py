@@ -110,9 +110,9 @@ CLOCK_BASH = r"""bm_clock_steady() {   # bm_clock_steady NOTE: may things go for
     { read -r L G P H X < <(tr -d '\0' < "$1"); } 2>/dev/null
     if (( FIRST )); then L=$N G=0 P=0 H=0      # (the first run: nothing to compare with)
     elif [[ ! "$L $G $P $H" =~ ^[0-9]{1,12}\ [0-9]{1,12}\ [0-9]{1,12}\ [0-9]{1,12}$ ]]; then L=$N G=0 P=0 H=$((N + HOLD)) R=1      # (a damaged note)
-    elif (( N < L - 600 )); then      # (back in time: it was ahead before, or is behind now)
-        (( L - N > 86400 )) && G=0
-        P=0 H=$((N + HOLD)) R=1
+    elif (( N < L - 86400 )); then      # (back in time: it was ahead before, or is behind now. Some hours do no harm: a computer that
+        # also runs Windows starts with them wrong every time, and would never have cleared anything again)
+        G=0 P=0 H=$((N + HOLD)) R=1
     else
         (( P > G )) && G=$(( P < 7776000 ? P : 7776000 ))      # (it went on from there: the computer was off that long, and may be again. 90 days at most)
         P=0
@@ -140,8 +140,8 @@ def clock_steady(note: Path | None = None) -> bool:
             until, steady = now + hold, False
     if not steady:
         pass
-    elif now < last - 600:
-        gap, jump, until, steady = 0 if last - now > 86400 else gap, 0, now + hold, False
+    elif now < last - 86400:
+        gap, jump, until, steady = 0, 0, now + hold, False
     else:
         gap, jump = max(gap, min(jump, 90 * 86400)), 0
         if now - last > 2 * gap + 3 * 86400:
@@ -160,35 +160,46 @@ def clock_steady(note: Path | None = None) -> bool:
 # that's still there after a restart: files changed on the copy since then are compared by what's IN them, once, and put
 # right from the good side (rclone and rsync compare size and date, and both are right on a file of zeros).
 CUT_BASH = r"""bm_boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown; }
-bm_note_places() {   # the folders of this computer this pair writes into, one per line
-    local S
-    for S in "$DEST" "$([[ "$SYNC_MODE" == bisync ]] && printf '%s' "$SOURCE")"; do
-        [[ "$S" == /* && "$S" != *$'\n'* ]] && printf '%s\n' "$(realpath -m -- "$S" 2>/dev/null || printf '%s' "$S")"
+bm_note_places() {   # this pair's folders on this computer, one per line: the ones it writes into; then, each after a "<", the ones it reads
+    local S M
+    for M in "" "<"; do
+        for S in "$SOURCE" "$DEST"; do
+            [[ "$SYNC_MODE" == bisync || "$S" == "$([[ -z "$M" ]] && printf '%s' "$DEST" || printf '%s' "$SOURCE")" ]] || continue
+            [[ "$S" == /* && "$S" != *$'\n'* ]] && printf '%s%s\n' "$M" "$(realpath -m -- "$S" 2>/dev/null || printf '%s' "$S")"
+        done
     done
     return 0
 }
+bm_overlap() { [[ -n "$1" && -n "$2" && ( "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ) ]]; }      # (one folder is the other, or inside it)
 bm_waits_for() {   # syncs in a chain (A to B, then B to C): B may hold files a power cut emptied, and the sync that writes there hasn't
     # put them right yet. Copied on now, they'd stay damaged in C: their size and date are right, so nobody looks again. True:
     # this run waits (UP_JOB, UP_PLACE) - for a day at most, that sync may never run again
-    local F B L R OWN=0 STAMP="${STATUS_FILE%.last}.waits" NOW
-    local -a READS=() W=()
+    local F T B L R HIT STAMP="${STATUS_FILE%.last}.waits" NOW
+    local -a READS=() W=() OWN=()
     UP_JOB="" UP_PLACE=""
     for R in "$SOURCE" "$([[ "$SYNC_MODE" == bisync ]] && printf '%s' "${DESTS[0]}")"; do
         [[ "$R" == /* ]] && READS+=("$(realpath -m -- "$R" 2>/dev/null || printf '%s' "$R")")
     done
-    for F in "${STATUS_FILE%.last}".writing.*; do [[ -f "$F" ]] && OWN=1; done
+    for F in "${STATUS_FILE%.last}".writing.*; do [[ -f "$F" ]] && mapfile -t -O "${#OWN[@]}" OWN < <(tail -n +2 -- "$F" 2>/dev/null | tr -d '\0' | grep -a '^/'); done
     (( ${#READS[@]} )) && for F in "${STATUS_FILE%/*}"/*.writing.* "@@ROOT_STATUS@@"/*.writing.*; do
         [[ -f "$F" && "$F" != *.tmp && "$F" != "${STATUS_FILE%.last}".writing.* ]] || continue
         mapfile -t W < <(tr -d '\0' < "$F" 2>/dev/null)
-        read -r _ B _ <<<"${W[0]:-}"
+        read -r T B _ <<<"${W[0]:-}"
         [[ "$B" == "$(bm_boot_id)" ]] && continue      # (it's running, or it was only ended: nothing is lost)
-        # (two two-way syncs with a folder in common, both cut off: one of them has to go first)
-        (( OWN )) && [[ "$SYNC_MODE" == bisync && ${#W[@]} -gt 2 && "${F##*/}" > "$JOB_ID.writing." ]] && continue
+        HIT=""
         for L in "${W[@]:1}"; do
-            for R in "${READS[@]}"; do
-                [[ -n "$L" && ( "${L%/}/" == "${R%/}/"* || "${R%/}/" == "${L%/}/"* ) ]] && { UP_JOB="${F##*/}" UP_JOB="${UP_JOB%%.writing.*}" UP_PLACE="$L"; break 3; }
-            done
+            for R in "${READS[@]}"; do bm_overlap "$L" "$R" && { HIT="$L"; break 2; }; done
         done
+        [[ -n "$HIT" ]] || continue
+        # (stopped, or it was going on while this computer was shut down as it should be: everything got to the disk)
+        [[ "$B" != failed && "$T" =~ ^[0-9]{1,12}$ && "$(bm_last_stop "$T")" == clean ]] && continue
+        # (a circle - two two-way syncs with a folder in common, or A to B and B to A - both cut off: one of them has to go first)
+        if [[ "${F##*/}" > "$JOB_ID.writing." ]]; then
+            for L in "${W[@]:1}"; do
+                [[ "$L" == "<"* ]] && for R in "${OWN[@]}"; do bm_overlap "${L#<}" "$R" && continue 3; done
+            done
+        fi
+        UP_JOB="${F##*/}" UP_JOB="${UP_JOB%%.writing.*}" UP_PLACE="$HIT"; break
     done
     if [[ -z "$UP_JOB" ]]; then rm -f -- "$STAMP"; return 1; fi
     NOW=$(date +%s)

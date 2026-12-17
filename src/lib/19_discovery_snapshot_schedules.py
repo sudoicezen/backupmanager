@@ -624,7 +624,7 @@ def _snapshot_clock_bash(job: dict) -> str:
     """Before the rotation: "older than N days" counts only when the date can be trusted (one run with the clock a year ahead
     took every snapshot but the newest). The rotation by number goes on."""
     return (CLOCK_BASH.strip() + f'\nif ! bm_clock_steady "{_bash_dq(str(SNAPSHOT_CLOCK_DIR / job["name"]))}" && (( MAX_DAYS > 0 )); then\n'
-            '    echo "The date jumped (this computer was off for long, or its clock is wrong): for 14 days no snapshot goes for its age alone"\n'
+            '    echo "The date jumped (much later than usual, or back: this computer was off for long, the schedule runs seldom, or the clock is wrong): for 14 days no snapshot goes for its age alone"\n'
             "    MAX_DAYS=0\nfi")
 
 

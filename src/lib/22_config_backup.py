@@ -3281,7 +3281,7 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                         stored = True
                     keep, days = int(job.get("keep", 0) or 0), int(job.get("max_days", 0) or 0)
                     if days and not steady:
-                        say("   ℹ️ the date jumped (the computer was off for long, or its clock is wrong): for 14 days no archive goes for its age")
+                        say("   ℹ️ the date jumped (much later than usual, or back: the computer was off for long, this backup runs seldom, or the clock is wrong): for 14 days no archive goes for its age")
                         days = 0
                     if keep or days:
                         stay: list[str] = []

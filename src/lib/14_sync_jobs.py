@@ -217,7 +217,7 @@ bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders old
     # kept file keeps its own old modification time)
     # (only this job's dated folders — and untagged ones from before tags, which no job can tell apart)
     local KR="$1" CUT KN JT
-    (( ${KEEP_DAYS:-14} > 0 && ${BM_CLOCK:-0} )) && return 0      # (the date can't be trusted: see bm_clock_steady)
+    (( ${BM_CLOCK:-0} == 1 || ( ${KEEP_DAYS:-14} > 0 && ${BM_CLOCK:-0} ) )) && return 0      # (the date can't be trusted: see bm_clock_steady)
     JT=$(bm_jt)
     CUT=$(date -d "${KEEP_DAYS:-14} days ago" +%Y-%m-%d 2>/dev/null)   # (0 days: every day before today)
     [[ -n "$CUT" && -n "$KR" && "$KR" == *.backupmanager-kept* ]] || return 0
@@ -302,7 +302,7 @@ bm_kept_tidy() {   # bm_kept_tidy FOLDER [user@host] — at the start of a one-w
 bm_keep_setup() {   # sets KEEPM (rclone's --backup-dir), KDM (this run's folder) and KROOT (where kept folders are)
     KEEPM=(); KROOT=$(bm_kept_root "$DEST"); KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)")
     if [[ -n "$KDM" && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KDM"; then
-        log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+        log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared$( (( BM_CLOCK == 1 )) && echo ", but not today: the date jumped")"
         KDM=""; KEEP_DAYS=0 bm_kept_prune "$KROOT"
     fi
     if [[ -n "$KDM" ]]; then
@@ -432,7 +432,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
         for KN in "$KD1" "$KD2"; do [[ "$KN" == /* ]] && bm_kept_low_space "$KN" && KLOW=1 KDAYS=0; done
     fi
     CUT=$(date -d "$KDAYS days ago" +%Y-%m-%d 2>/dev/null)
-    (( KDAYS > 0 && ${BM_CLOCK:-0} )) && CUT=""      # (the date can't be trusted: nothing goes for its age)
+    (( ${BM_CLOCK:-0} == 1 || ( KDAYS > 0 && ${BM_CLOCK:-0} ) )) && CUT=""      # (the date can't be trusted: nothing goes for its age)
     # (and where .160 kept a local side's copies — with the job's state — until they're all gone)
     for KR in "$KP1" "$KP2" "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path1" \
               "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path2"; do
@@ -464,7 +464,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
         KS="${KS%/}"
         [[ "$KS" == *: ]] && KR="${KS}.backupmanager-kept" || KR="$KS/.backupmanager-kept"
         KC="$CUT"
-        [[ "$KR" == /* && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
+        [[ "$KR" == /* && "$KEEP_LOW" == clear && "${BM_CLOCK:-0}" != 1 ]] && bm_kept_low_space "$KR" && KC=$(date +%Y-%m-%d)
         [[ -n "$KC" ]] || continue
         if [[ "$KR" == /* ]]; then
             # (root deletes only inside a root-only folder: a side that's yours is left as it is)
@@ -1150,7 +1150,7 @@ sync_worker() {
         local BM_CLOCK=0 CLOCK_F="${STATUS_FILE%.last}.clock.${PAIR_HASH:0:12}"
         bm_clock_steady "$CLOCK_F" || BM_CLOCK=$?
         give_back "$CLOCK_F"
-        (( BM_CLOCK == 1 )) && log_msg "Note: the date jumped since the last run (the computer was off for long, or its clock is wrong): kept copies aren't cleared for their age in the next 14 days"
+        (( BM_CLOCK == 1 )) && log_msg "Note: the date jumped since the last run (much later than usual, or back: the computer was off for long, the job runs seldom, or the clock is wrong): kept copies aren't cleared for their age in the next 14 days"
         bm_space_ok || exit 14
         acquire_slot
         if [[ "$SYNC_MODE" == bisync && "$SYNC_TOOL" != rsync ]]; then
@@ -1465,7 +1465,7 @@ sync_worker() {
                 KDM=$(bm_mirror_kept "$DEST" "$(date +%Y-%m-%d_%H%M%S)" rsync)
                 local KEEPR=()
                 if [[ -n "$KDM" && "$KDM" == /* && "$KEEP_LOW" == clear ]] && bm_kept_low_space "$KDM"; then
-                    log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+                    log_msg "Note: $DEST's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared$( (( BM_CLOCK == 1 )) && echo ", but not today: the date jumped")"
                     KDM=""; KEEP_DAYS=0 bm_kept_prune "$KPR"
                 fi
                 if [[ -n "$KDM" ]]; then
@@ -1591,7 +1591,7 @@ sync_worker() {
                 [[ -z "$KD1" && "$SOURCE" == /* ]] && log_msg "Note: what this run deletes or replaces in $SOURCE isn't kept - there's no place beside it on the same disk"
                 [[ -z "$KD2" && "$DEST" == /* ]] && log_msg "Note: what this run deletes or replaces in $DEST isn't kept - there's no place beside it on the same disk"
                 if (( KLOW )); then
-                    log_msg "Note: a side's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared"
+                    log_msg "Note: a side's disk has less than 10% free - nothing is kept this run, and earlier kept copies are cleared$( (( BM_CLOCK == 1 )) && echo ", but not today: the date jumped")"
                     KD1=""; KD2=""
                 fi
                 for KN in "$KD1" "$KD2"; do   # (beside a local folder: private too)
@@ -2431,6 +2431,12 @@ def rclone_bin_version(path: str) -> tuple[int, ...] | None:
     return tuple(int(x or 0) for x in m.groups()) if m else None
 
 
+def rclone_config_has_remotes() -> bool:
+    with contextlib.suppress(OSError), open(rclone_config_path(), errors="replace") as fh:
+        return any(re.match(r"\s*\[.+\]", ln) for ln in fh)
+    return False
+
+
 RCLONE_WRAPPERS = ("alias", "crypt", "chunker", "compress", "hasher", "cache", "archive")      # (each has one address it stands for)
 
 
@@ -2440,17 +2446,20 @@ def remote_folders(place: str, conf: dict | None = None, depth: int = 0) -> list
     place = str(place)[7:] if str(place).startswith("rclone:") else str(place)
     if place.startswith(":local:"):
         place = place[7:]
-    if ":" not in place.split("/", 1)[0]:
+    own = re.match(r"[^/:,]+,", place) is not None and ":" in place      # ("nas,option=…:x": settings of its own in the address)
+    if not own and ":" not in place.split("/", 1)[0]:
         return [os.path.normpath("/" + os.path.expanduser(place).lstrip("/"))]
     if place.startswith(":") or depth > 10:
         return None
     if conf is None:
         conf = rclone_config_dump()
-        if not conf and rclone_config_encrypted():
+        if not conf and (rclone_config_encrypted() or rclone_config_has_remotes()):      # (rclone couldn't read it, or didn't answer)
             return None
     name, sub = place.split(":", 1)
     cfg = conf.get(name.split(",", 1)[0]) or {}
     kind, sub_in = cfg.get("type", ""), sub.strip("/")
+    if own and kind in (*RCLONE_WRAPPERS, "union", "combine", "local"):      # (those can send it elsewhere)
+        return None
     if kind == "local":
         return [os.path.normpath("/" + sub.lstrip("/"))]
     if kind in RCLONE_WRAPPERS:

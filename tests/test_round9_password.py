@@ -154,7 +154,8 @@ def test_a_shared_password_file_still_opens_the_other_backup(world, sharer):
     assert a["password_file"] != str(pf) and _pw(a["password_file"]) == NEW and w.opens(w.one, NEW) and not w.opens(w.one, OLD)
     assert os.stat(a["password_file"]).st_mode & 0o077 == 0
     script = BM.SCRIPTS_DIR / "restic-backup-a.sh" if w.engine == "restic" else BM.backup_script_path(w.engine, "a")
-    assert a["password_file"] in script.read_text()
+    # (Borg reads its password files from a list beside the script since the helper files: 2026-12-18)
+    assert a["password_file"] in script.read_text() + (BM.helper_path(script, "passfiles").read_text() if w.engine == "borg" else "")
     if sharer == "destination":
         assert a["extra_repos"][0]["password_file"] == str(pf)
     assert a["password_file"] in BM.STATE_FILE.read_text()                   # (saved)

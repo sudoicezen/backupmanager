@@ -64,9 +64,9 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
     """Every plain file a job is made of, the cron lines it uses, and how to run it without backupmanager."""
     files: list[dict] = []
 
-    def f(path, what, root=False, unit="", scope="", secret=False, main=True):
+    def f(path, what, root=False, unit="", scope="", secret=False, main=True, empty_ok=False):
         files.append({"path": str(path), "what": what, "root": root, "unit": unit, "scope": scope,
-                      "secret": secret, "main": main and not secret})
+                      "secret": secret, "main": main and not secret, "empty_ok": empty_ok})   # (empty_ok: a list that may be empty)
     run, cron, logs = [], [], ""
     cron_unread = False
     sysd = Path("/etc/systemd/system")
@@ -75,6 +75,10 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         base = f"restic-backup-{name}" if kind == "restic" else backup_unit_base(kind, name)
         script = SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, name)
         f(script, "the backup script (does everything: backup, retention, notifications)")
+        if kind == "restic":
+            for hp, what in zip(restic_helper_paths(name), ("its folders to back up, one per line (the script reads them)",
+                                                            "what it leaves out, one pattern per line (the script reads them)")):
+                f(hp, what, empty_ok=hp.suffix == ".excludes")
         f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service (runs the script)", unit=f"{base}.service",
           scope="user")
         f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
@@ -214,7 +218,7 @@ def artifacts_text(state: dict, kind: str, job: dict) -> str:
         if not x["exists"] and ("pre-backup" in x["what"] or x["unit"].endswith(".timer") and not job_on_schedule(kind, job)):
             continue
         mark = ("🔒 root only, not checked  " if x["exists"] is None else "❌ missing  " if not x["exists"] else
-                "❌ empty    " if file_is_blank(x["path"]) else
+                "❌ empty    " if file_is_blank(x["path"]) and not x.get("empty_ok") else
                 ("✋ edited   " if _hand_edited(x["path"], db) else ""))
         lines.append(f"  {mark}{x['path']}" + ("   (root)" if x["root"] else ""))
         lines.append(f"      {x['what']}" + ("  — keep it private (chmod 600)" if x["secret"] else ""))
@@ -349,8 +353,9 @@ def emptied_files(state: dict) -> list[dict]:
         except OSError:
             continue
         for n in names:
-            # (a sync's helper files that can't be empty: its places and the watcher's list — the others may be)
-            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path|\.source|\.dests|\.watch-exclude)", n)
+            # (helper files that can't be empty: a sync's places and watcher list, a backup's list of folders — the others
+            # (excludes, skip lists) may be)
+            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path|\.source|\.dests|\.watch-exclude|\.sources)", n)
             if not m:
                 continue
             kind, job = stems.get(m[1]) or (("own", {"name": "Monthly disk scrub"}) if m[1].startswith(f"{DISK_HEALTH_UNIT}-scrub-") else ("", {}))
@@ -764,8 +769,9 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # What a full disk can refuse comes first, while the job is still whole (OSError = nothing was changed): its password
     # files (only the ones backupmanager made) under the new name, and room for the new script and the settings.
     copies: dict[str, tuple[Path, Path]] = {}      # password_file as saved → (old file, new file)
-    files = [script, *(SYSTEMD_USER_DIR / f"{b}.{ext}" for b in (base, check_unit_base(kind, job), drill_unit_base(kind, job))
-                       for ext in ("timer", "service"))]
+    files = [script, *(restic_helper_paths(old) if kind == "restic" else []),
+             *(SYSTEMD_USER_DIR / f"{b}.{ext}" for b in (base, check_unit_base(kind, job), drill_unit_base(kind, job))
+               for ext in ("timer", "service"))]
     try:
         with tempfile.TemporaryFile(dir=script.parent if script.parent.is_dir() else CONFIG_DIR) as fh:
             fh.write(b"0" * (2 * len(json.dumps(state)) + (script.stat().st_size if script.is_file() else 0) + 65536))
@@ -809,6 +815,8 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
         run_systemctl_user("disable", "--now", u)
         (SYSTEMD_USER_DIR / u).unlink(missing_ok=True)
     script.unlink(missing_ok=True)
+    for hp in restic_helper_paths(old) if kind == "restic" else []:      # (its lists: the caller writes them under the new name)
+        hp.unlink(missing_ok=True)
     for b in (check_unit_base(kind, job), drill_unit_base(kind, job)):
         run_systemctl_user("disable", "--now", f"{b}.timer")
         for ext in ("timer", "service"):

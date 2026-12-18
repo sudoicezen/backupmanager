@@ -274,6 +274,55 @@ def src_empty_skip_bash(job: dict, engine: str = "restic") -> str:
             "SRC_EMPTY_PRUNE=(" + " ".join(shlex.quote(a) for a in prune) + ")")
 
 
+
+def src_empty_skip_list_bash(engine: str = "restic", excl_var: str = "EXCLUDES") -> str:
+    """src_empty_skip_bash, built by the script itself from the excludes it read from its helper file (the same list the
+    backup leaves out — never a second copy quoted into the script). Run before bm_sources: SOURCE_DIRS is the whole list."""
+    args = []
+    for pat in [".sync", CRUMB_NAME, *RCLONE_BUILTIN_EXCLUDES]:
+        if "/" not in pat:
+            args += ["!", "-name", pat]
+    kopia = engine == "kopia"
+    return ("SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")\nSRC_EMPTY_PRUNE=(-false)\n"
+            f'for _x in "${{{excl_var}[@]}}"; do\n'
+            '    while [[ "$_x" == */ ]]; do _x="${_x%/}"; done\n'
+            '    if [[ "$_x" == /* ]]; then      # (a full path: only when it\'s inside one of the job\'s folders)\n'
+            '        for _s in "${SOURCE_DIRS[@]}"; do\n'
+            '            while [[ "$_s" == */ ]]; do _s="${_s%/}"; done\n'
+            '            [[ "$_x" == "$_s"/* ]] && { SRC_EMPTY_SKIP+=(! -path "$_x" ! -path "$_x/*"); break; }\n'
+            '        done\n'
+            '    elif [[ -n "$_x" && "$_x" != */* ]]; then      # (a plain name)\n'
+            + ('        SRC_EMPTY_SKIP+=(! -name "$_x"); SRC_EMPTY_PRUNE+=(-o -name "$_x")\n' if kopia else
+               '        SRC_EMPTY_SKIP+=(! -name "$_x" ! -path "*/$_x/*")\n') +
+            '    fi\n'
+            'done')
+
+
+# 📄 A restic job's helper files (2026-12-18), beside its script: restic-backup-NAME.sources / .excludes, one per line.
+RESTIC_HELPER_KINDS = ("sources", "excludes")
+
+
+def restic_helpers(job: dict) -> dict:
+    """What goes into them: the folders (in the job's order — CRUMB_SRC_IDS is index-parallel) and the exclude patterns."""
+    return {"sources": helper_text(job_sources(job)), "excludes": helper_text(excl_list(job.get("excludes", "")))}
+
+
+def restic_helper_paths(slug: str) -> list[Path]:
+    return [helper_path(SCRIPTS_DIR / f"restic-backup-{slug}.sh", k) for k in RESTIC_HELPER_KINDS]
+
+
+# Before a backup: both lists were read, there's at least one folder, and as many as the script has breadcrumb ids for
+# (a list changed by hand would pair each folder with another's id). Anything else: nothing is backed up, and it's said.
+RESTIC_LISTS_CHECK_BASH = r"""
+if [[ -n "$BM_LIST_BAD" ]] || (( ${#SOURCE_DIRS[@]} == 0 || ${#SOURCE_DIRS[@]} != ${#CRUMB_SRC_IDS[@]} )); then
+    if [[ -n "$BM_LIST_BAD" ]]; then WHY="a list beside its script is missing or can't be read:$BM_LIST_BAD"
+    elif (( ${#SOURCE_DIRS[@]} == 0 )); then WHY="its list of folders ($SOURCES_FILE) is empty"
+    else WHY="its list of folders ($SOURCES_FILE) doesn't match its script (changed by hand?)"; fi
+    log_line "ABORTED: nothing backed up - $WHY. Save the job again in backupmanager (✏️ Edit, then Save) to write it again."
+    notify_discord "🛑 Restic Backup Aborted (its list of folders)" 15158332 "Nothing was backed up: $WHY. Save the job again in backupmanager (✏️ Edit, then Save) to write it again."
+    exit 1
+fi"""
+
 def keep_old_password(p: Path, new: str) -> None:
     """A password file about to get a DIFFERENT password: the old one is kept beside it (keep_password_copy; OSError when it can't
     be: then the file isn't written either). A ".changed" flag tells an encrypted tar job the change was on purpose (its next run
@@ -918,9 +967,12 @@ def _write_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     discord_webhook = job_webhook_bash(state, job)   # read from the channel's private file at run time
     bm_tag_src = bm_tag_bash("Restic backup", slug)
 
-    # Each line carries its own continuation so an empty list leaves no blank line
-    # (a blank line would end the `restic backup` command early).
-    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
+    # (the folders and the excludes go into helper files beside the script, read by it as written: never quoted into it.
+    # A name with a line break can't be one line of such a file — refused here, before anything is written)
+    problem = line_break_problem([*sources, *excludes])
+    if problem:
+        return False, problem
+    helpers = restic_helpers(job)
     timer_wanted = bool(job.get("timer_enabled", True))
     allow_init = "0" if job.get("import_existing") else "1"
 
@@ -953,6 +1005,9 @@ set -o pipefail
 # Backs the same folders up to every repository below, one after another. A repository that
 # fails doesn't stop the others. --snapshots / --restore use repository 1 unless REPO_INDEX=N
 # (1-based) is set; --prune-only prunes all of them.
+# Reads two files beside it (one per line, taken exactly as written — never run as code):
+#   {helper_path(script_path, "sources").name}  — the folders to back up (a backup stops when it's missing)
+#   {helper_path(script_path, "excludes").name} — what's left out (restic's own patterns, e.g. *.tmp)
 REPOS=({repo_list})
 PASS_FILES=({pass_list})
 ALLOW_INITS=({init_list})   # 0 = imported existing repository: never initialise it
@@ -968,7 +1023,12 @@ KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly hourly last, per re
 HOSTS=({_bash_array(hosts)})   # the host name its snapshots carry ("" = this computer's; a converted Backrest plan: Backrest's)
 APPEND_ONLY=({" ".join("1" if r.get("append_only") else "0" for r in repos)})   # 1 = can't delete there: no prune
 
-SOURCE_DIRS=({_bash_array(sources)})
+SOURCES_FILE={shlex.quote(str(helper_path(script_path, "sources")))}
+EXCLUDES_FILE={shlex.quote(str(helper_path(script_path, "excludes")))}
+{BM_READ_LIST_BASH.strip()}
+BM_LIST_BAD=""      # (checked before a backup: --snapshots and --restore don't need them)
+bm_read_list SOURCE_DIRS "$SOURCES_FILE" 2>/dev/null || BM_LIST_BAD+=" $SOURCES_FILE"
+bm_read_list EXCLUDES "$EXCLUDES_FILE" 2>/dev/null || BM_LIST_BAD+=" $EXCLUDES_FILE"
 SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
 LOG_DIR="{RESTIC_LOGS_DIR}"
 LOCK_FILE="$LOG_DIR/.restic-backup-{slug}.lock"   # in your folder: one in /tmp could be made by anyone to block backups
@@ -1264,8 +1324,9 @@ if [[ "$1" == "--prune-only" ]]; then
     exit $RC_ALL
 fi
 
+{RESTIC_LISTS_CHECK_BASH}
 {marker_check_bash()}
-{src_empty_skip_bash(job)}
+{src_empty_skip_list_bash()}
 {pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
 # (after the steps: one may wake or mount what holds a folder, or fill it with a dump)
 bm_sources Restic "{slug}"
@@ -1388,9 +1449,19 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             log_line "Left out (this job's own repository): $M"
             NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_dests_inside "${{SOURCE_DIRS[@]}}")
-        restic "${{RL[@]}}" backup "${{SOURCE_DIRS[@]}}" \\
+        # (restic says "does not exist, skipping" for a folder that's gone, and ends well: each is looked at first)
+        GONE_NOW=(); for _s in "${{SOURCE_DIRS[@]}}"; do [[ -e "$_s" ]] || GONE_NOW+=("$_s"); done
+        if (( ${{#GONE_NOW[@]}} )); then
+            log_line "ERROR: not backed up to $RESTIC_REPOSITORY: $(printf '%s, ' "${{GONE_NOW[@]}}" | sed 's/, $//') went away just before the backup. Nothing old is removed."
+            notify_discord "⚠️ Restic Backup Failed" 15158332 "${{REPOS[$i]}}: a folder went away just before the backup: $(printf '%s\\n' "${{GONE_NOW[@]}}"). Nothing old is removed; the next run skips it if it's still away."
+            FAILED_REPOS+=("${{REPOS[$i]}} - a folder went away just before the backup")
+            continue
+        fi
+        EXCL_ARGS=(); for _x in "${{EXCLUDES[@]}}"; do EXCL_ARGS+=(--exclude "$_x"); done   # (each one as restic's pattern, as typed)
+        # (the folders: exact names, one per line — --files-from-verbatim; never --files-from, which trims spaces and globs)
+        restic "${{RL[@]}}" backup --files-from-verbatim <(printf '%s\\n' "${{SOURCE_DIRS[@]}}") \\
             --exclude ".sync" --exclude "{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} --exclude-caches "${{NETX[@]}}" \\
-{exclude_flags}            --tag "backupmanager" \\
+            "${{EXCL_ARGS[@]}}" --tag "backupmanager" \\
             --tag "${{REPO_TAGS[$i]:-{slug}}}" "${{BM_BKHOST[@]}}" >>"$RUN_LOG" 2>&1
     fi
     BACKUP_RC=$?
@@ -1674,6 +1745,11 @@ log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
+    for kind, text in helpers.items():     # (its lists first: a run that starts in between finds new lists with the old script,
+        # which doesn't read them — never the new script without its lists)
+        hp, data = helper_path(script_path, kind), text.encode("utf-8", "surrogateescape")
+        fh_keep(hp, "", data)
+        put_file(hp, data, 0o600)
     put_file(script_path, script_content, 0o700)     # (yours only: an address may hold a login)
     check_script_again("restic", job, state)
 
@@ -1728,7 +1804,7 @@ def remove_restic_job_files(slug: str, job: dict | None = None) -> None:
     side, side_units = job_side_paths("restic", job or {"name": slug})
     if job is not None:
         trash_save("restic", job, [SYSTEMD_USER_DIR / timer_name, SYSTEMD_USER_DIR / service_name,
-                                   SCRIPTS_DIR / f"restic-backup-{slug}.sh", *side],
+                                   SCRIPTS_DIR / f"restic-backup-{slug}.sh", *restic_helper_paths(slug), *side],
                    [(timer_name, "user"), *side_units])
     remove_job_side_files("restic", job or {"name": slug}, side)
     skipped_reports_remove(f"restic-{slug}")   # (its 📄 skipped-files reports)
@@ -1738,6 +1814,7 @@ def remove_restic_job_files(slug: str, job: dict | None = None) -> None:
         SYSTEMD_USER_DIR / timer_name,
         SYSTEMD_USER_DIR / service_name,
         SCRIPTS_DIR / f"restic-backup-{slug}.sh",
+        *restic_helper_paths(slug),       # (its lists: after the script that reads them)
     ):
         if p.exists():
             p.unlink()

@@ -260,6 +260,8 @@ ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest
 def under(p, base): return p == base or p.startswith(base.rstrip("/") + "/")
 # (a sync's lists beside its script: backupmanager's SYNC_HELPER_KINDS)
 SYNC_LISTS = (".source", ".dests", ".own-excludes", ".skip", ".watch-exclude", ".places")
+# (a restic or Borg job's lists beside its script: backupmanager's BACKUP_LIST_SUFFIXES)
+BACKUP_LISTS = (".sources", ".excludes", ".repos", ".passfiles", ".crumbdests", ".emptyskip")
 import re
 STORED = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")   # (a saved version's name in 🗂 file history)
 SSHKEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
@@ -313,7 +315,7 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
-        return (d == HOME + "/scripts" and n.endswith(".sh")) or \
+        return (d == HOME + "/scripts" and (n.endswith(".sh") or (n.startswith(("restic-backup-", "borg-backup-")) and n.endswith(BACKUP_LISTS)))) or \
             (n.startswith("rclone-sync-") and n.endswith((".sh",) + SYNC_LISTS) and under(p, HOME))
     if cat == "ssh":
         return d == HOME + "/.ssh"
@@ -2845,9 +2847,10 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
             add("units", Path(up), unit=Path(up).name)
 
     if SCRIPTS_DIR.is_dir():
-        for pat in ("rclone-*.sh", "*-backup-*.sh", "backupmanager-*.sh"):
+        for pat in ("rclone-*.sh", "*-backup-*.sh", "backupmanager-*.sh",
+                    *(f"{e}-backup-*{x}" for e in ("restic", "borg") for x in BACKUP_LIST_SUFFIXES)):
             for p in SCRIPTS_DIR.glob(pat):
-                add("scripts", p)
+                add("scripts", p)     # (a job's lists too: its script reads its folders from them)
     for j in state.get("syncs", []):  # sync scripts can live in a folder of the user's choosing
         if j.get("script_path"):
             sp = Path(j["script_path"])
@@ -3849,6 +3852,10 @@ CFGBAK_SSH_KEY_RE = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTT
 CFGBAK_NOEXEC_CATS = ("sshkeys", "history", "rclone")
 
 
+# (the lists a restic or Borg job keeps beside its script — the restore kit has the same tuple: BACKUP_LISTS)
+BACKUP_LIST_SUFFIXES = (".sources", ".excludes", ".repos", ".passfiles", ".crumbdests", ".emptyskip")
+
+
 def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     """Refuse to write anywhere a config backup has no business touching (crafted archives)."""
     if ".." in dest.parts or not dest.is_absolute():
@@ -3882,8 +3889,9 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat == "units":
         return dest.parent == SYSTEMD_USER_DIR and dest.suffix in (".service", ".timer", ".path")
     if cat == "scripts":
-        if dest.parent == SCRIPTS_DIR and dest.suffix == ".sh":
-            return True
+        if dest.parent == SCRIPTS_DIR and (dest.suffix == ".sh" or (dest.name.startswith(("restic-backup-", "borg-backup-")) and
+                                                                    dest.suffix in BACKUP_LIST_SUFFIXES)):
+            return True      # (a restic or Borg job's lists: its script reads them)
         # per-job sync scripts may sit in a custom folder inside your home
         return dest.name.startswith("rclone-sync-") and dest.name.endswith((".sh", *SYNC_HELPER_SUFFIXES)) and \
             str(dest).startswith(str(HOME).rstrip("/") + "/")

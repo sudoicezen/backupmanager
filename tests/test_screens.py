@@ -4350,7 +4350,7 @@ async def test_dump_folder_outside_the_job_can_be_added(bm, tmp_path):
         await pilot.pause(0.5)
         assert job["sources"] == [str(src), str(dumps)] and dumps.is_dir()
         assert bm.marker_status(str(dumps))["state"] == "ok"            # the new folder has its marker
-        assert str(dumps) in (bm.SCRIPTS_DIR / "restic-backup-dumpjob.sh").read_text()
+        assert str(dumps) in (bm.SCRIPTS_DIR / "restic-backup-dumpjob.sources").read_text().splitlines()   # (its list of folders)
         assert job["pre_steps"][0]["folder"] == str(dumps) and "Added to the folders" in msgs[-1]
         # A folder already inside the job: no question asked.
         done = []

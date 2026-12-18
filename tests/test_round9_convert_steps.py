@@ -566,4 +566,4 @@ def test_the_exclude_advisor_follows_a_link_to_another_disk(tmp_path):
 def test_one_exclude_with_a_comma_stays_one(places):
     job = BM.br_convert_job(_plan(places, excludes=["/data/Invoices, 2024"]), {})
     assert BM.excl_list(job["excludes"]) == ["/data/Invoices, 2024"]
-    assert BM.path_as_exclude("restic", "/d/a\nb") == "/d/a?b" and BM.path_as_exclude("borg", "/d/a ") == "/d/a?"
+    assert BM.path_as_exclude("restic", "/d/a\nb") == "/d/a?b" and BM.path_as_exclude("borg", "/d/a ") == "re:^d/a\\ $"   # (helper files: exact since 2026-12-18, '?' took /d/ab too)
